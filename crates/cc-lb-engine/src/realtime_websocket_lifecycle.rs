@@ -582,6 +582,7 @@ impl Lifecycle {
                     .or_insert(http::HeaderValue::from_static(value));
             }
             Ok(RealtimeWebSocketSession {
+                upstream_kind: record.kind,
                 candidate: WebSocketCandidate {
                     upstream_id: id,
                     upstream_name: record.name.clone(),

@@ -1,3 +1,7 @@
+use crate::subscription_rules::{
+    PricingContext, exempt_from_long_context_surcharge, has_separate_cache_write_surcharge,
+    included_speed_multiplier, scale_price,
+};
 use crate::tier_resolver::{
     apply_threshold_bands, resolve_native_cached_read_rate, resolve_optional_price,
     resolve_tier_rate,
@@ -130,6 +134,41 @@ pub fn virtual_cost_micros_full_with_context_and_provider_writes(
     cache_write_12h_input: Option<u64>,
     service_tier: Option<&str>,
 ) -> Option<ComputedCostBreakdown> {
+    virtual_cost_micros_full_with_context_and_provider_writes_for_context(
+        model,
+        input,
+        output,
+        input_image_tokens,
+        output_image_tokens,
+        cache_creation_input_tokens,
+        cache_creation_5m_input,
+        cache_creation_1h_input,
+        cache_read_input,
+        cache_write_input,
+        cache_write_30m_input,
+        cache_write_12h_input,
+        service_tier,
+        PricingContext::Api,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn virtual_cost_micros_full_with_context_and_provider_writes_for_context(
+    model: &str,
+    input: u64,
+    output: u64,
+    input_image_tokens: u64,
+    output_image_tokens: u64,
+    cache_creation_input_tokens: u64,
+    cache_creation_5m_input: u64,
+    cache_creation_1h_input: u64,
+    cache_read_input: u64,
+    cache_write_input: Option<u64>,
+    cache_write_30m_input: Option<u64>,
+    cache_write_12h_input: Option<u64>,
+    service_tier: Option<&str>,
+    pricing_context: PricingContext,
+) -> Option<ComputedCostBreakdown> {
     let snapshot = global_catalog().current();
     virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
         &snapshot,
@@ -146,6 +185,7 @@ pub fn virtual_cost_micros_full_with_context_and_provider_writes(
         cache_write_30m_input,
         cache_write_12h_input,
         service_tier,
+        pricing_context,
     )
 }
 
@@ -165,6 +205,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     cache_write_30m_input: Option<u64>,
     cache_write_12h_input: Option<u64>,
     service_tier: Option<&str>,
+    pricing_context: PricingContext,
 ) -> Option<ComputedCostBreakdown> {
     let normalized = normalize_model_id(model);
     let Some((model_key, pricing)) = snapshot
@@ -177,7 +218,14 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     };
 
     let tier = canonical_service_tier(service_tier);
-    let base_rate = resolve_tier_rate(pricing, tier.as_deref());
+    let speed_override = included_speed_multiplier(&normalized, tier.as_deref(), pricing_context);
+    let skip_long_context = exempt_from_long_context_surcharge(&normalized, pricing_context);
+    let effective_tier = if speed_override.is_some() {
+        None
+    } else {
+        tier.as_deref()
+    };
+    let base_rate = resolve_tier_rate(pricing, effective_tier);
     let mut input_price = base_rate.input_per_million_usd;
     let mut output_price = base_rate.output_per_million_usd;
     let mut cache_creation_price = resolve_optional_price(
@@ -188,7 +236,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         snapshot
             .cache_creation_per_million_usd_by_tier
             .get(model_key),
-        tier.as_deref(),
+        effective_tier,
     );
     let native_pricing = pricing.native.as_ref().filter(|native| {
         matches!(
@@ -200,7 +248,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         resolve_optional_price(
             snapshot.cache_read_per_million_usd.get(model_key).copied(),
             snapshot.cache_read_per_million_usd_by_tier.get(model_key),
-            tier.as_deref(),
+            effective_tier,
         )
     } else {
         None
@@ -229,25 +277,49 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         .saturating_add(cache_read_input)
         .saturating_add(cache_creation_input_tokens)
         .saturating_add(write_total);
-    apply_threshold_bands(
-        snapshot.above_tokens_rates.get(model_key),
-        gross_input_tokens,
-        tier.as_deref(),
-        &mut input_price,
-        &mut output_price,
-        Some(&mut cache_creation_price),
-        Some(&mut cache_read_price),
-    );
+    if !skip_long_context {
+        apply_threshold_bands(
+            snapshot.above_tokens_rates.get(model_key),
+            gross_input_tokens,
+            effective_tier,
+            &mut input_price,
+            &mut output_price,
+            Some(&mut cache_creation_price),
+            Some(&mut cache_read_price),
+        );
+    }
     if let Some(native) = native_pricing {
-        let rate = resolve_native_cached_read_rate(native, gross_input_tokens, tier.as_deref());
+        let rate = resolve_native_cached_read_rate(
+            native,
+            gross_input_tokens,
+            effective_tier,
+            !skip_long_context,
+        );
         cache_read_price = (rate.status == NativePricingStatus::Known)
             .then_some(rate.price_per_million_usd)
             .flatten();
     }
+    let (input_image_price, output_image_price) = if let Some((num, den)) = speed_override {
+        input_price = scale_price(input_price, num, den);
+        output_price = scale_price(output_price, num, den);
+        cache_creation_price = cache_creation_price.map(|price| scale_price(price, num, den));
+        cache_read_price = cache_read_price.map(|price| scale_price(price, num, den));
+        (
+            pricing
+                .input_image_per_million_usd
+                .map_or(input_price, |price| scale_price(price, num, den)),
+            pricing
+                .output_image_per_million_usd
+                .map_or(output_price, |price| scale_price(price, num, den)),
+        )
+    } else {
+        (
+            pricing.input_image_per_million_usd.unwrap_or(input_price),
+            pricing.output_image_per_million_usd.unwrap_or(output_price),
+        )
+    };
     let input_image_tokens = input_image_tokens.min(input);
     let output_image_tokens = output_image_tokens.min(output);
-    let input_image_price = pricing.input_image_per_million_usd.unwrap_or(input_price);
-    let output_image_price = pricing.output_image_per_million_usd.unwrap_or(output_price);
 
     let generic_creation = cache_creation_input_tokens
         .saturating_sub(cache_creation_5m_input.saturating_add(cache_creation_1h_input));
@@ -286,18 +358,19 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
             0
         });
 
-    let write_30m_micros = cache_write_30m_input.map(|tokens| {
-        component_cost(
-            tokens,
+    let (write_30m_price, write_12h_price) = if has_separate_cache_write_surcharge(pricing_context)
+    {
+        (
             UsdPerMillion::from_micros_usd(input_price.as_micros_usd().saturating_mul(5) / 4),
-        )
-    });
-    let write_12h_micros = cache_write_12h_input.map(|tokens| {
-        component_cost(
-            tokens,
             UsdPerMillion::from_micros_usd(input_price.as_micros_usd().saturating_mul(5) / 2),
         )
-    });
+    } else {
+        (input_price, input_price)
+    };
+    let write_30m_micros =
+        cache_write_30m_input.map(|tokens| component_cost(tokens, write_30m_price));
+    let write_12h_micros =
+        cache_write_12h_input.map(|tokens| component_cost(tokens, write_12h_price));
     let write_micros = cache_write_input.map(|_| {
         write_30m_micros
             .unwrap_or_default()
@@ -1400,5 +1473,514 @@ mod tests {
         assert_native_read_cost(1_000, 19_000, None, None);
         assert_native_read_cost(1_000, 19_001, None, Some((2_000, 9_500, 10)));
         assert_native_read_cost(1_000, 0, None, Some((2_000, 0, 10)));
+    }
+
+    fn openai_subscription_catalog_json(
+        std_input: f64,
+        std_output: f64,
+        std_cached: f64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "gpt-6.2-sol": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0,
+                "input_cost_per_token_ultrafast": std_input * 3.0,
+                "output_cost_per_token_ultrafast": std_output * 3.0,
+                "cache_read_input_token_cost_ultrafast": std_cached * 3.0
+            },
+            "gpt-6.2-astra": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0,
+                "input_cost_per_token_ultrafast": std_input * 3.0,
+                "output_cost_per_token_ultrafast": std_output * 3.0,
+                "cache_read_input_token_cost_ultrafast": std_cached * 3.0
+            },
+            "gpt-6.1-sol": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0,
+                "input_cost_per_token_ultrafast": std_input * 6.0,
+                "output_cost_per_token_ultrafast": std_output * 6.0,
+                "cache_read_input_token_cost_ultrafast": std_cached * 6.0,
+                "input_cost_per_token_above_272k_tokens": std_input * 2.0,
+                "output_cost_per_token_above_272k_tokens": std_output * 1.5,
+                "cache_read_input_token_cost_above_272k_tokens": std_cached * 2.0,
+                "input_cost_per_token_priority_above_272k_tokens": std_input * 4.0,
+                "output_cost_per_token_priority_above_272k_tokens": std_output * 3.0,
+                "cache_read_input_token_cost_priority_above_272k_tokens": std_cached * 4.0
+            },
+            "gpt-6.1-terra": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0
+            },
+            "gpt-6-astra": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0,
+                "input_cost_per_token_ultrafast": std_input * 6.0,
+                "output_cost_per_token_ultrafast": std_output * 6.0,
+                "cache_read_input_token_cost_ultrafast": std_cached * 6.0
+            },
+            "gpt-6-sol": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0
+            },
+            "gpt-6-luna": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0
+            },
+            "gpt-6.1-sol-mini": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_priority": std_input * 2.0,
+                "output_cost_per_token_priority": std_output * 2.0,
+                "cache_read_input_token_cost_priority": std_cached * 2.0,
+                "input_cost_per_token_ultrafast": std_input * 3.0,
+                "output_cost_per_token_ultrafast": std_output * 3.0,
+                "cache_read_input_token_cost_ultrafast": std_cached * 3.0
+            },
+            "fast-keyed-model": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": std_input,
+                "output_cost_per_token": std_output,
+                "cache_read_input_token_cost": std_cached,
+                "input_cost_per_token_fast": std_input * 2.0,
+                "output_cost_per_token_fast": std_output * 2.0,
+                "cache_read_input_token_cost_fast": std_cached * 2.0,
+                "input_cost_per_token_fast_above_272k_tokens": std_input * 4.0,
+                "output_cost_per_token_fast_above_272k_tokens": std_output * 3.0,
+                "cache_read_input_token_cost_fast_above_272k_tokens": std_cached * 4.0
+            }
+        })
+    }
+
+    #[test]
+    fn subscription_pricing_differs_only_where_documented_and_tracks_dynamic_catalog() {
+        use cc_lb_request_log::RequestFunding;
+
+        let _guard = GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let snap1 = parse_litellm_json(
+            &serde_json::to_vec(&openai_subscription_catalog_json(
+                0.000002, 0.000010, 0.0000002,
+            ))
+            .unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse catalog v1");
+        global_catalog().install_snapshot(snap1);
+
+        let cost_for = |model: &str,
+                        input: u64,
+                        output: u64,
+                        cache_read: u64,
+                        tier: Option<&str>,
+                        ctx: PricingContext| {
+            virtual_cost_micros_full_with_context_and_provider_writes_for_context(
+                model, input, output, 0, 0, 0, 0, 0, cache_read, None, None, None, tier, ctx,
+            )
+            .expect("known pricing")
+        };
+
+        let api = PricingContext::Api;
+        let sub_unknown = PricingContext::openai_subscription(None);
+        let sub_included =
+            PricingContext::openai_subscription(Some(RequestFunding::IncludedEstimated));
+        let sub_credits =
+            PricingContext::openai_subscription(Some(RequestFunding::CreditsEstimated));
+
+        // 1. gpt-6.2-{sol,astra} Ultrafast: API 3x promo vs Included 6x vs Credits 3x promo.
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "openai/gpt-6.2-sol"] {
+            assert_eq!(
+                cost_for(
+                    model,
+                    1_000_000,
+                    1_000_000,
+                    1_000_000,
+                    Some("ultrafast"),
+                    api
+                )
+                .total_micros,
+                36_600_000
+            );
+            assert_eq!(
+                cost_for(
+                    model,
+                    1_000_000,
+                    1_000_000,
+                    1_000_000,
+                    Some("ultrafast"),
+                    sub_unknown
+                )
+                .total_micros,
+                73_200_000
+            );
+            assert_eq!(
+                cost_for(
+                    model,
+                    1_000_000,
+                    1_000_000,
+                    1_000_000,
+                    Some("ultrafast"),
+                    sub_included
+                )
+                .total_micros,
+                73_200_000
+            );
+            assert_eq!(
+                cost_for(
+                    model,
+                    1_000_000,
+                    1_000_000,
+                    1_000_000,
+                    Some("ultrafast"),
+                    sub_credits
+                )
+                .total_micros,
+                36_600_000
+            );
+            // Fast / priority on gpt-6.2-* matches API (2x) via dynamic catalog on both.
+            for tier in ["priority", "fast"] {
+                for ctx in [api, sub_included, sub_credits] {
+                    assert_eq!(
+                        cost_for(model, 1_000_000, 1_000_000, 1_000_000, Some(tier), ctx)
+                            .total_micros,
+                        24_400_000,
+                        "{model} tier={tier} ctx={ctx:?}"
+                    );
+                }
+            }
+        }
+
+        // 2. gpt-6.1-sol & gpt-6-astra Ultrafast (short context <=272k): API 6x vs Included 8x vs Credits 6x.
+        for model in ["gpt-6.1-sol", "gpt-6-astra"] {
+            assert_eq!(
+                cost_for(model, 100_000, 100_000, 100_000, Some("ultrafast"), api).total_micros,
+                7_320_000
+            );
+            assert_eq!(
+                cost_for(
+                    model,
+                    100_000,
+                    100_000,
+                    100_000,
+                    Some("ultrafast"),
+                    sub_included
+                )
+                .total_micros,
+                9_760_000
+            );
+            assert_eq!(
+                cost_for(
+                    model,
+                    100_000,
+                    100_000,
+                    100_000,
+                    Some("ultrafast"),
+                    sub_credits
+                )
+                .total_micros,
+                7_320_000
+            );
+        }
+
+        // 3. Fast (priority / fast, short context <=272k): 2.5x Included vs 2x API/Credits.
+        for model in [
+            "gpt-6.1-sol",
+            "gpt-6.1-terra",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+        ] {
+            for tier in ["priority", "fast"] {
+                assert_eq!(
+                    cost_for(model, 100_000, 100_000, 100_000, Some(tier), api).total_micros,
+                    2_440_000
+                );
+                assert_eq!(
+                    cost_for(model, 100_000, 100_000, 100_000, Some(tier), sub_included)
+                        .total_micros,
+                    3_050_000
+                );
+                assert_eq!(
+                    cost_for(model, 100_000, 100_000, 100_000, Some(tier), sub_credits)
+                        .total_micros,
+                    2_440_000
+                );
+            }
+        }
+
+        // 4. Sibling model gpt-6.1-sol-mini must NOT get subscription overrides.
+        assert_eq!(
+            cost_for(
+                "gpt-6.1-sol-mini",
+                1_000_000,
+                1_000_000,
+                1_000_000,
+                Some("ultrafast"),
+                sub_included,
+            )
+            .total_micros,
+            36_600_000
+        );
+        assert_eq!(
+            cost_for(
+                "gpt-6.1-sol-mini",
+                1_000_000,
+                1_000_000,
+                1_000_000,
+                Some("fast"),
+                sub_included,
+            )
+            .total_micros,
+            24_400_000
+        );
+
+        // 5. Dated snapshots match their family.
+        let mut dated_json = openai_subscription_catalog_json(0.000002, 0.000010, 0.0000002);
+        let dated_entry = dated_json["gpt-6.1-sol"].clone();
+        dated_json["gpt-6.1-sol-2026-06-15"] = dated_entry;
+        global_catalog().install_snapshot(
+            parse_litellm_json(
+                &serde_json::to_vec(&dated_json).unwrap(),
+                &cc_lb_clock::TestClock::new_at_secs(1_700_000_001),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            cost_for(
+                "openai/gpt-6.1-sol-2026-06-15",
+                1_000_000,
+                1_000_000,
+                1_000_000,
+                Some("fast"),
+                sub_included,
+            )
+            .total_micros,
+            30_500_000
+        );
+
+        // 6. gpt-6.1-sol long-context exemption (>272k gross input).
+        assert_eq!(
+            cost_for("gpt-6.1-sol", 500_000, 1_000_000, 0, Some("priority"), api).total_micros,
+            34_000_000 // 0.5M * $8/M + 1M * $30/M
+        );
+        assert_eq!(
+            cost_for(
+                "gpt-6.1-sol",
+                500_000,
+                1_000_000,
+                0,
+                Some("fast"),
+                sub_included
+            )
+            .total_micros,
+            27_500_000 // (0.5M * $2 + 1M * $10) * 2.5x, no long-context bump
+        );
+        assert_eq!(
+            cost_for(
+                "gpt-6.1-sol",
+                500_000,
+                1_000_000,
+                0,
+                Some("priority"),
+                sub_credits
+            )
+            .total_micros,
+            22_000_000 // 0.5M * $4/M + 1M * $20/M, no long-context bump
+        );
+
+        // 7. No separate cache-write surcharge on subscription (1x instead of 1.25x / 2.5x).
+        let api_write = virtual_cost_micros_full_with_context_and_provider_writes_for_context(
+            "gpt-6.2-sol",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(1_000_000),
+            Some(600_000),
+            Some(400_000),
+            None,
+            api,
+        )
+        .unwrap();
+        assert_eq!(api_write.cache_write_30m_micros, Some(1_500_000)); // 0.6M * $2 * 1.25
+        assert_eq!(api_write.cache_write_12h_micros, Some(2_000_000)); // 0.4M * $2 * 2.5
+        assert_eq!(api_write.cache_write_micros, Some(3_500_000));
+
+        let sub_write = virtual_cost_micros_full_with_context_and_provider_writes_for_context(
+            "gpt-6.2-sol",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(1_000_000),
+            Some(600_000),
+            Some(400_000),
+            Some("ultrafast"),
+            sub_included,
+        )
+        .unwrap();
+        // Ultrafast 6x standard input ($12/M) at 1x cache-write (no 1.25x/2.5x surcharge).
+        assert_eq!(sub_write.cache_write_30m_micros, Some(7_200_000));
+        assert_eq!(sub_write.cache_write_12h_micros, Some(4_800_000));
+        assert_eq!(sub_write.cache_write_micros, Some(12_000_000));
+
+        // 8. Reverse "fast" -> "priority" lookup for catalog keyed with `_fast` & `_fast_above_272k_tokens`.
+        assert_eq!(
+            cost_for(
+                "fast-keyed-model",
+                500_000,
+                1_000_000,
+                0,
+                Some("priority"),
+                api,
+            )
+            .total_micros,
+            34_000_000
+        );
+
+        // 9. Dynamic base-rate propagation & estimate_max_for_context parity.
+        let mut snap2_json = openai_subscription_catalog_json(0.000004, 0.000020, 0.0000004);
+        // Change gpt-6.2-sol priority in catalog to 3x ($12 / $60) to verify Fast tracks catalog!
+        snap2_json["gpt-6.2-sol"]["input_cost_per_token_priority"] = serde_json::json!(0.000012);
+        snap2_json["gpt-6.2-sol"]["output_cost_per_token_priority"] = serde_json::json!(0.000060);
+        snap2_json["gpt-6.2-sol"]["cache_read_input_token_cost_priority"] =
+            serde_json::json!(0.0000012);
+        global_catalog().install_snapshot(
+            parse_litellm_json(
+                &serde_json::to_vec(&snap2_json).unwrap(),
+                &cc_lb_clock::TestClock::new_at_secs(1_700_000_002),
+            )
+            .unwrap(),
+        );
+        assert_eq!(
+            cost_for(
+                "gpt-6.2-sol",
+                1_000_000,
+                1_000_000,
+                1_000_000,
+                Some("ultrafast"),
+                sub_included
+            )
+            .total_micros,
+            146_400_000 // 6x new Standard ($4/$20/$0.4)
+        );
+        assert_eq!(
+            cost_for(
+                "gpt-6.2-sol",
+                1_000_000,
+                1_000_000,
+                1_000_000,
+                Some("fast"),
+                sub_included
+            )
+            .total_micros,
+            73_200_000 // follows mutated catalog priority rate dynamically
+        );
+        assert_eq!(
+            global_catalog().estimate_max_for_context(
+                "gpt-6.2-sol",
+                1_000_000,
+                1_000_000,
+                Some("ultrafast"),
+                api,
+            ),
+            Some(72_000_000) // 1M*$12 + 1M*$60
+        );
+        assert_eq!(
+            global_catalog().estimate_max_for_context(
+                "gpt-6.2-sol",
+                1_000_000,
+                1_000_000,
+                Some("ultrafast"),
+                sub_unknown,
+            ),
+            Some(144_000_000) // 1M*$24 + 1M*$120
+        );
+        // estimate_max_with_cache_and_images_for_context skips long-context cliff on gpt-6.1-sol sub.
+        assert_eq!(
+            global_catalog().estimate_max_with_cache_and_images_for_context(
+                "gpt-6.1-sol",
+                100_000,
+                100_000,
+                0,
+                true,
+                false,
+                Some("priority"),
+                api,
+            ),
+            Some(22_777_216) // >272K priority rate: 1_048_576 * $16/M + 100_000 * $60/M
+        );
+        assert_eq!(
+            global_catalog().estimate_max_with_cache_and_images_for_context(
+                "gpt-6.1-sol",
+                100_000,
+                100_000,
+                0,
+                true,
+                false,
+                Some("priority"),
+                sub_unknown,
+            ),
+            Some(15_485_760) // 2.5x short-context Standard: 1_048_576 * $10/M + 100_000 * $50/M
+        );
+        assert_eq!(
+            global_catalog().estimate_max_with_cache_and_images_for_context(
+                "gpt-6.1-sol",
+                100_000,
+                100_000,
+                0,
+                true,
+                false,
+                Some("priority"),
+                sub_credits,
+            ),
+            Some(12_388_608) // Credits short-context 2x priority: 1_048_576 * $8/M + 100_000 * $40/M
+        );
     }
 }

@@ -39,10 +39,11 @@ impl SchedulerDispatch {
         let cost = if finalization.usage.provider_cost_unknown {
             ComputedCostBreakdown::unknown()
         } else {
-            cc_lb_pricing::compute_usage_snapshot_cost(
+            cc_lb_pricing::compute_usage_snapshot_cost_with_context(
                 model,
                 &super::lifecycle::usage_snapshot(&finalization.usage),
                 finalization.usage.usage_present,
+                cc_lb_pricing::PricingContext::from_upstream_kind(upstream.kind, None),
             )
         };
         let actual_cost_micros = (cost.pricing_status == cc_lb_pricing::PricingStatus::Known)

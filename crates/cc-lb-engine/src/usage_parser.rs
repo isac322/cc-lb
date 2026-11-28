@@ -85,6 +85,7 @@ pub(crate) struct UsageCounts {
     pub(crate) last_candidates_tokens: u64,
     pub(crate) service_tier: Option<String>,
     pub(crate) service_tier_source: ServiceTierSource,
+    pub(crate) funding: Option<cc_lb_request_log::RequestFunding>,
     pub(crate) pricing_slices: Vec<cc_lb_lifecycle::UsagePricingSlice>,
     pub(crate) iterations: Option<Value>,
     /// Accumulator for the per-frame `delta.estimated_tokens` field surfaced by

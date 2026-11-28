@@ -222,6 +222,19 @@ impl RequestSnapshot {
         &self.keepalive_model
     }
 
+    /// Returns the effective `service_tier` sent by cache keepalive renewals so
+    /// admission reservations match finalizer pricing.
+    pub fn keepalive_service_tier(&self) -> Option<String> {
+        let body = if self.surface.as_deref() == Some("responses") {
+            &self.body
+        } else {
+            &self.keepalive_body
+        };
+        sonic_rs::get_from_slice(body, &["service_tier"])
+            .ok()
+            .and_then(|value| sonic_rs::JsonValueTrait::as_str(&value).map(str::to_owned))
+    }
+
     pub fn prefix_fingerprint(&self) -> Option<&str> {
         self.prefix_fingerprint.as_deref()
     }

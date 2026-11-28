@@ -217,6 +217,7 @@ struct Partial {
     funding: Option<cc_lb_request_log::RequestFunding>,
     funding_response_id: Option<String>,
     funding_ambiguous: bool,
+    funding_header_seen: bool,
     funding_attempt: u32,
     cache_breakpoints: Vec<RequestCacheBreakpoint>,
     termination: Option<TerminationInfo>,
@@ -483,12 +484,41 @@ impl Partial {
         self.estimated_cost_options().unwrap_or_default()
     }
 
+    fn effective_funding(&self) -> Option<cc_lb_request_log::RequestFunding> {
+        if !self.funding_ambiguous
+            && self
+                .funding_response_id
+                .as_ref()
+                .is_none_or(|id| self.provider_session_id.as_ref() == Some(id))
+        {
+            self.funding
+        } else {
+            None
+        }
+    }
+
+    fn pricing_context(&self) -> cc_lb_pricing::PricingContext {
+        cc_lb_pricing::PricingContext::from_upstream_kind_label(
+            self.route
+                .as_ref()
+                .and_then(|route| route.upstream_kind.as_deref()),
+            self.effective_funding(),
+        )
+    }
+
     // Display-only estimate for in-progress rows (authoritative `Priced` arrives
     // at termination). Must never set `self.cost`: that feeds billing/limit
     // reconciliation, which must stay driven solely by the real `Priced` event.
     fn estimated_cost_options(&self) -> Option<CostBreakdownOptions> {
+        let pricing_context = self.pricing_context();
         self.estimated_cost_options_with(|model, usage| {
-            cc_lb_pricing::compute_usage_snapshot_cost(model, usage, true).into()
+            cc_lb_pricing::compute_usage_snapshot_cost_with_context(
+                model,
+                usage,
+                true,
+                pricing_context,
+            )
+            .into()
         })
     }
 
@@ -1454,6 +1484,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.funding = None;
             partial.funding_response_id = None;
             partial.funding_ambiguous = false;
+            partial.funding_header_seen = false;
             if attempt_num > 1 {
                 partial.upstream_response_status = None;
                 partial.bulkhead_wait_ms = None;
@@ -1486,12 +1517,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             if matched_response_id.is_none() {
                 partial.funding_ambiguous = true;
             } else if let Ok(value) = sonic_rs::from_slice::<serde_json::Value>(&frame)
-                && cc_lb_engine::codex_quota_observation::is_main_codex_frame(&value)
-                && let Some(headers) =
-                    cc_lb_engine::codex_quota_observation::websocket_headers(&value)
+                && let Some(funding) = cc_lb_request_log::codex_ws_frame_funding(&value)
             {
-                partial.funding =
-                    cc_lb_engine::codex_quota_observation::funding_from_headers(&headers);
+                partial.funding = funding;
                 partial.funding_response_id = matched_response_id;
             }
         }
@@ -1519,19 +1547,23 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             if protocol.is_some() {
                 partial.protocol = protocol;
             }
-            if (200..300).contains(&status)
-                && headers
+            if (200..300).contains(&status) {
+                let has_codex_headers = headers
                     .provider_headers
                     .keys()
-                    .any(|key| key.starts_with("x-codex-"))
-            {
-                let header_map =
-                    crate::lifecycle_subscription_quota_subscriber::header_map_from_snapshot(
-                        &headers,
-                    );
-                partial.funding =
-                    cc_lb_engine::codex_quota_observation::funding_from_headers(&header_map);
-                partial.funding_response_id = None;
+                    .any(|key| key.starts_with("x-codex-"));
+                if has_codex_headers {
+                    let observed = cc_lb_request_log::funding_from_header_snapshot(&headers);
+                    if partial.funding_header_seen && partial.funding != observed {
+                        partial.funding_ambiguous = true;
+                    } else {
+                        partial.funding = observed;
+                        partial.funding_response_id = None;
+                    }
+                    partial.funding_header_seen = true;
+                } else if partial.funding_header_seen {
+                    partial.funding_ambiguous = true;
+                }
             }
         }
         LifecycleEvent::UsageObserved {
@@ -1772,16 +1804,7 @@ fn finalize_base(
         upstream_error_type: partial.stream_error_type.clone(),
         upstream_error_message: partial.stream_error_message.clone(),
         upstream_error_code: partial.stream_error_code.clone(),
-        funding: if !partial.funding_ambiguous
-            && partial
-                .funding_response_id
-                .as_ref()
-                .is_none_or(|id| partial.provider_session_id.as_ref() == Some(id))
-        {
-            partial.funding
-        } else {
-            None
-        },
+        funding: partial.effective_funding(),
         upstream_http_version: diagnostics.and_then(|d| d.http_version.clone()),
         upstream_request_id: diagnostics.and_then(|d| d.request_id.clone()),
         upstream_content_encoding: diagnostics.and_then(|d| d.content_encoding.clone()),
@@ -2265,6 +2288,178 @@ mod tests {
         let reversed = make_partial(vec![slice_priority, slice_default]);
         assert_eq!(forward.cost_options().total, Some(3_000_000));
         assert_eq!(reversed.cost_options().total, Some(3_000_000));
+    }
+
+    #[test]
+    fn estimated_cost_options_tracks_openai_oauth_upstream_and_funding() {
+        use cc_lb_pricing::{CatalogSnapshot, CatalogStatus, Pricing, TierRate, UsdPerMillion};
+        use cc_lb_request_log::RequestFunding;
+        use std::collections::BTreeMap;
+
+        struct RestoreCatalog(std::sync::Arc<CatalogSnapshot>);
+        impl Drop for RestoreCatalog {
+            fn drop(&mut self) {
+                cc_lb_pricing::global_catalog().install_snapshot(self.0.as_ref().clone());
+            }
+        }
+
+        let prev = cc_lb_pricing::global_catalog().current();
+        let _restore = RestoreCatalog(prev.clone());
+        let mut snap = prev.as_ref().clone();
+        snap.status = CatalogStatus::Ok;
+        snap.models.insert(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                native: None,
+                by_tier: BTreeMap::from([(
+                    "ultrafast".to_owned(),
+                    TierRate {
+                        input_per_million_usd: UsdPerMillion::from_whole_usd(6),
+                        output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    },
+                )]),
+            },
+        );
+        cc_lb_pricing::global_catalog().install_snapshot(snap);
+
+        let route_with_kind = |kind: &str| cc_lb_lifecycle::RouteInfo {
+            cache_breakpoints: None,
+            cache_prefix_hash: None,
+            upstream_id: uuid::Uuid::nil(),
+            upstream_name: kind.to_owned(),
+            model: Some("gpt-6.2-sol".to_owned()),
+            upstream_kind: Some(kind.to_owned()),
+            route_ms: None,
+            routing_trace: None,
+            predicted_cache_read_tokens: None,
+            matched_v3_cache_key: None,
+            breakpoint_content_block_index: None,
+            matched_content_block_index: None,
+            lookback_distance: None,
+            predicted_cache_creation_tokens_5m: None,
+            predicted_cache_creation_tokens_1h: None,
+            token_estimate_source: None,
+            cache_value_micros: None,
+            formula_winner_upstream_id: None,
+            kept_upstream_id: None,
+            quota_urgency_5h: None,
+            quota_urgency_7d: None,
+            quota_urgency_combined: None,
+            quota_warning_multiplier: None,
+        };
+
+        let mut partial = Partial {
+            route: Some(route_with_kind("openai_api_key")),
+            usage: UsageSnapshot {
+                input_tokens: 1_000_000,
+                output_tokens: 1_000_000,
+                service_tier: Some("ultrafast".to_owned()),
+                ..Default::default()
+            },
+            usage_seen: true,
+            ..Default::default()
+        };
+        assert_eq!(partial.cost_options().total, Some(36_000_000));
+
+        partial.route = Some(route_with_kind("openai_oauth"));
+        assert_eq!(partial.cost_options().total, Some(72_000_000));
+
+        partial.funding = Some(RequestFunding::CreditsEstimated);
+        partial.funding_response_id = Some("resp_est_1".to_owned());
+        partial.provider_session_id = Some("resp_est_1".to_owned());
+        assert_eq!(partial.cost_options().total, Some(36_000_000));
+
+        partial.funding_ambiguous = true;
+        assert_eq!(partial.cost_options().total, Some(72_000_000));
+
+        // Intra-attempt conflicting UpstreamResponseStarted headers mark ambiguity,
+        // and a subsequent UpstreamAttempt resets header tracking cleanly.
+        let mut attempt_partial = Partial::default();
+        merge(
+            &mut attempt_partial,
+            LifecycleEvent::RouteCompleted {
+                event_id: eid("intra"),
+                result: Ok(route_with_kind("openai_oauth")),
+                routing_trace: None,
+            },
+        );
+        merge(
+            &mut attempt_partial,
+            LifecycleEvent::UpstreamAttempt {
+                event_id: eid("intra"),
+                attempt_num: 1,
+                upstream_id: uuid::Uuid::nil(),
+            },
+        );
+        let codex_headers = |used: &str, credits: bool| {
+            let mut headers = cc_lb_request_log::HeaderSnapshot::default();
+            headers.provider_headers.insert(
+                "x-codex-primary-window-minutes".to_owned(),
+                "300".to_owned(),
+            );
+            headers
+                .provider_headers
+                .insert("x-codex-primary-used-percent".to_owned(), used.to_owned());
+            headers.provider_headers.insert(
+                "x-codex-secondary-window-minutes".to_owned(),
+                "10080".to_owned(),
+            );
+            headers
+                .provider_headers
+                .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+            if credits {
+                headers
+                    .provider_headers
+                    .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+                headers
+                    .provider_headers
+                    .insert("x-codex-credits-balance".to_owned(), "2.0".to_owned());
+            }
+            headers
+        };
+        let started = |headers| LifecycleEvent::UpstreamResponseStarted {
+            event_id: eid("intra"),
+            status: 200,
+            headers,
+            observed_at_unix_millis: None,
+            bulkhead_wait_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            shape_ms: None,
+            sign_ms: None,
+            upstream_ttfb_ms: None,
+            protocol: None,
+        };
+        merge(&mut attempt_partial, started(codex_headers("50", false)));
+        assert_eq!(
+            attempt_partial.effective_funding(),
+            Some(RequestFunding::IncludedEstimated)
+        );
+        assert!(!attempt_partial.funding_ambiguous);
+        merge(&mut attempt_partial, started(codex_headers("100", true)));
+        assert!(attempt_partial.funding_ambiguous);
+        assert_eq!(attempt_partial.effective_funding(), None);
+        merge(
+            &mut attempt_partial,
+            LifecycleEvent::UpstreamAttempt {
+                event_id: eid("intra"),
+                attempt_num: 2,
+                upstream_id: uuid::Uuid::nil(),
+            },
+        );
+        assert!(!attempt_partial.funding_ambiguous);
+        merge(&mut attempt_partial, started(codex_headers("100", true)));
+        assert_eq!(
+            attempt_partial.effective_funding(),
+            Some(RequestFunding::CreditsEstimated)
+        );
+        assert!(!attempt_partial.funding_ambiguous);
     }
 
     #[test]

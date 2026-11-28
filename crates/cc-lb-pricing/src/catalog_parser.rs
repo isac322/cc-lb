@@ -495,6 +495,7 @@ fn parse_above_token_key(key: &str, base: &str) -> Option<(u64, Option<String>)>
     {
         let canonical = match candidate.to_ascii_lowercase().as_str() {
             "priority" => "priority",
+            "fast" => "fast",
             "batch" | "batches" => "batch",
             "flex" => "flex",
             "ultrafast" => "ultrafast",

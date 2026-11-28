@@ -1884,6 +1884,112 @@ async fn renewal_reconciles_real_reservation_once_before_forget() {
 }
 
 #[tokio::test]
+async fn cache_keepalive_reservation_uses_snapshot_service_tier_on_openai_oauth() {
+    use bytes::Bytes;
+    use cc_lb_pricing::{PriceCatalog, TierRate};
+    use cc_lb_storage_api::CacheKeepaliveSessionStore;
+
+    let fixture = Fixture::new_with_upstream_kind(UpstreamKind::OpenaiOauth).await;
+    let catalog = PriceCatalog::new_empty();
+    catalog.install_snapshot(CatalogSnapshot {
+        models: std::collections::HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                native: None,
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: std::collections::BTreeMap::from([(
+                    "ultrafast".to_owned(),
+                    TierRate {
+                        input_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                        output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    },
+                )]),
+            },
+        )]),
+        status: CatalogStatus::Ok,
+        ..CatalogSnapshot::empty_cost_disabled()
+    });
+
+    // ~400 bytes -> ~100 input tokens + max_output_tokens=16 -> 116 tokens.
+    // 1x Standard = $1,160 micros; 6x OAuth Included ultrafast = $6,960 micros.
+    // A 3,000 micro cap allows 1x (if service_tier were dropped) and rejects 6x.
+    let key_id = create_accounting_key(&fixture, LimitKind::CostUsd, 3_000).await;
+    let capture_snapshot = |service_tier: Option<&str>| {
+        let mut payload = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "input": "a".repeat(320)
+        });
+        if let Some(tier) = service_tier {
+            payload["service_tier"] = serde_json::Value::String(tier.to_owned());
+        }
+        RequestSnapshot::capture_openai(
+            url::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap(),
+            ::http::Method::POST,
+            ::http::HeaderMap::new(),
+            Bytes::from(serde_json::to_vec(&payload).unwrap()),
+            fixture.upstream_id,
+            cc_lb_storage_api::CacheTtl::Ttl5m,
+            524_288,
+        )
+        .expect("capture openai snapshot")
+    };
+
+    let ultrafast_snapshot = capture_snapshot(Some("ultrafast"));
+    assert_eq!(
+        ultrafast_snapshot.keepalive_service_tier().as_deref(),
+        Some("ultrafast")
+    );
+    let standard_snapshot = capture_snapshot(None);
+    assert_eq!(standard_snapshot.keepalive_service_tier(), None);
+
+    let limit_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(SystemClock),
+    );
+    let pusher: Arc<dyn CacheKeepaliveTaskPusher> = Arc::new(fixture.backend.backend.clone());
+    let mut enqueue_req = fixture.enqueue_request();
+    enqueue_req.accounting_key_id = Some(key_id.clone());
+    enqueue_req.snapshot = capture_snapshot(Some("ultrafast"));
+    fixture
+        .enqueuer(Arc::clone(&pusher))
+        .enqueue_cache_keepalive(enqueue_req)
+        .await
+        .expect("enqueue keepalive session");
+    let record = CacheKeepaliveSessionStore::get_cache_keepalive_session(
+        fixture.storage.as_ref(),
+        "session-hash",
+    )
+    .await
+    .expect("load session")
+    .expect("session record exists");
+
+    let dispatch = fixture.dispatch_with_limit_engine_and_catalog(pusher, limit_engine, catalog);
+
+    let err = dispatch
+        .reserve_cache_keepalive(&record, &ultrafast_snapshot)
+        .await
+        .err()
+        .expect("6x ultrafast OAuth renewal must exceed 3_000 micro CostUsd cap");
+    assert!(
+        err.to_string().contains("CostUsd"),
+        "expected CostUsd limit rejection, got: {err:?}"
+    );
+
+    let reserved = match dispatch
+        .reserve_cache_keepalive(&record, &standard_snapshot)
+        .await
+    {
+        Ok(reserved) => reserved,
+        Err(err) => panic!("1x Standard renewal fits under 3_000 micro cap: {err:?}"),
+    };
+    assert!(reserved.is_some());
+}
+
+#[tokio::test]
 async fn renewal_reconcile_false_errors_before_forget_and_lifecycle_publish() {
     // Given
     let fixture = Fixture::new().await;

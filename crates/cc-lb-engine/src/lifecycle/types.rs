@@ -701,6 +701,49 @@ pub trait LimitCostEstimator: Send + Sync {
             service_tier,
         )
     }
+
+    fn estimate_max_with_local_cache_and_images_for_context(
+        &self,
+        model: &str,
+        input: cc_lb_pricing::LocalCacheInputEstimate,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        let _ = pricing_context;
+        self.estimate_max_with_local_cache_and_images(
+            model,
+            input,
+            max_output,
+            use_image_rates,
+            service_tier,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn estimate_max_with_cache_and_images_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        estimated_cache_tokens: u64,
+        can_cross_cache_cliff: bool,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        let _ = pricing_context;
+        self.estimate_max_with_cache_and_images(
+            model,
+            max_input,
+            max_output,
+            estimated_cache_tokens,
+            can_cross_cache_cliff,
+            use_image_rates,
+            service_tier,
+        )
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1005,6 +1048,7 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         cache_write_input_tokens_30m: u.cache_write_input_tokens_30m,
         cache_write_input_tokens_12h: u.cache_write_input_tokens_12h,
         service_tier: u.service_tier.clone(),
+        funding: u.funding,
     }
 }
 

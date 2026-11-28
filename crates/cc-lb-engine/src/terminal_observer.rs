@@ -35,7 +35,7 @@
 
 use std::error::Error as StdError;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -412,6 +412,7 @@ struct Inner {
     /// instead of reaching the bus.
     authn_reached: AtomicBool,
     funding_ambiguous: AtomicBool,
+    funding_attempt: AtomicU32,
     started_unix_ms: u64,
     started: Instant,
     state: Mutex<TerminalState>,
@@ -494,6 +495,7 @@ impl LifecycleContext {
                 finalized: AtomicBool::new(false),
                 authn_reached: AtomicBool::new(false),
                 funding_ambiguous: AtomicBool::new(false),
+                funding_attempt: AtomicU32::new(1),
                 authentication_completed_emitted: AtomicBool::new(false),
                 limit_reservation: Mutex::new(None),
             }),
@@ -1080,20 +1082,25 @@ impl Inner {
     /// Publish a lifecycle event on the bus, or buffer it until the request
     /// reaches authentication.
     fn emit_or_buffer(&self, event: LifecycleEvent) {
-        if matches!(
-            &event,
+        match &event {
+            LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
+                self.funding_attempt.store(*attempt_num, Ordering::Release);
+                self.funding_ambiguous.store(false, Ordering::Release);
+            }
             LifecycleEvent::RequestFundingObserved {
+                attempt_num,
                 ambiguous: true,
                 ..
+            } if *attempt_num == self.funding_attempt.load(Ordering::Acquire) => {
+                self.funding_ambiguous.store(true, Ordering::Release);
             }
-        ) || matches!(
-            &event,
             LifecycleEvent::UpstreamQuotaFrameObserved {
                 matched_response_id: None,
                 ..
+            } => {
+                self.funding_ambiguous.store(true, Ordering::Release);
             }
-        ) {
-            self.funding_ambiguous.store(true, Ordering::Release);
+            _ => {}
         }
         if self.authn_reached.load(Ordering::Acquire) {
             self.bus.publish_lifecycle(event);
@@ -2833,6 +2840,57 @@ mod tests {
             panic!("expected request termination");
         };
         assert!(funding_ambiguous);
+    }
+
+    #[tokio::test]
+    async fn upstream_attempt_resets_funding_ambiguous_and_ignores_stale_attempt_ambiguity() {
+        let bus = Arc::new(InMemoryBus::new());
+        let mut rx = subscribe(&bus);
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let observer = LifecycleContext::new(
+            "req_funding_retry_reset".to_owned(),
+            bus.clone() as Arc<dyn RequestEventBus>,
+            &clock,
+        );
+
+        observer.mark_authn_reached();
+        observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 1,
+            upstream_id: Uuid::new_v4(),
+        });
+        observer.emit_lifecycle(LifecycleEvent::RequestFundingObserved {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 1,
+            funding: None,
+            response_id: None,
+            ambiguous: true,
+        });
+        observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 2,
+            upstream_id: Uuid::new_v4(),
+        });
+        // Late ambiguous observation from superseded attempt 1 must not clobber attempt 2.
+        observer.emit_lifecycle(LifecycleEvent::RequestFundingObserved {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 1,
+            funding: None,
+            response_id: None,
+            ambiguous: true,
+        });
+        observer.finish();
+
+        let mut terminated = None;
+        while let Ok(event) = rx.try_recv() {
+            if let LifecycleEvent::RequestTerminated {
+                funding_ambiguous, ..
+            } = event
+            {
+                terminated = Some(funding_ambiguous);
+            }
+        }
+        assert_eq!(terminated, Some(false));
     }
 
     fn direct_touch_fixture(

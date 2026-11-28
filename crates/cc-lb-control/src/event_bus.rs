@@ -591,13 +591,21 @@ fn fanout_lifecycle_event(inner: &Arc<InMemoryBusInner>, event: LifecycleEvent) 
     }
     if matches!(&event, LifecycleEvent::UpstreamQuotaFrameObserved { .. }) {
         // Account-only frames feed only the quota subscriber. A request
-        // identity is required before the assembler may create a row.
+        // identity is required before the assembler or pricing subscriber may
+        // associate it with a request row.
         let request_scoped = matches!(
             &event,
             LifecycleEvent::UpstreamQuotaFrameObserved { event_id, .. }
                 if !event_id.is_empty()
         );
         if request_scoped {
+            try_send_subscriber(
+                subs.pricing_tx.as_ref(),
+                "lifecycle_pricing_full",
+                "lifecycle pricing subscriber mpsc full; dropping event (pricing may be missing)",
+                "lifecycle pricing subscriber mpsc closed",
+                &event,
+            );
             send_to_assembler(&subs, event.clone());
         }
         if let Some(tx) = subs.subscription_quota_tx.as_ref()
@@ -608,6 +616,13 @@ fn fanout_lifecycle_event(inner: &Arc<InMemoryBusInner>, event: LifecycleEvent) 
         return;
     }
     if matches!(&event, LifecycleEvent::RequestFundingObserved { .. }) {
+        try_send_subscriber(
+            subs.pricing_tx.as_ref(),
+            "lifecycle_pricing_full",
+            "lifecycle pricing subscriber mpsc full; dropping event (pricing may be missing)",
+            "lifecycle pricing subscriber mpsc closed",
+            &event,
+        );
         send_to_assembler(&subs, event);
         return;
     }
@@ -1444,5 +1459,64 @@ mod tests {
             tokio::task::yield_now().await;
         }
         assert_eq!(bus.assembler_overflow_in_flight(), 0);
+    }
+
+    #[tokio::test]
+    async fn pricing_subscriber_receives_request_scoped_funding_and_quota_events_only() {
+        let bus = InMemoryBus::new();
+        let mut assembler_rx = bus.attach_lifecycle_assembler(16);
+        let mut pricing_rx = bus.attach_lifecycle_pricing(16);
+        let mut quota_rx = bus.attach_lifecycle_subscription_quota(16);
+
+        bus.publish_lifecycle(LifecycleEvent::UpstreamQuotaFrameObserved {
+            event_id: String::new(),
+            upstream_id: uuid::Uuid::nil(),
+            observed_at_unix_millis: 1,
+            frame: bytes::Bytes::from_static(b"{}"),
+            matched_response_id: None,
+        });
+        bus.publish_lifecycle(LifecycleEvent::UpstreamQuotaFrameObserved {
+            event_id: "evt-req-1".to_owned(),
+            upstream_id: uuid::Uuid::nil(),
+            observed_at_unix_millis: 2,
+            frame: bytes::Bytes::from_static(b"{}"),
+            matched_response_id: Some("resp_1".to_owned()),
+        });
+        bus.publish_lifecycle(LifecycleEvent::RequestFundingObserved {
+            event_id: "evt-req-1".to_owned(),
+            attempt_num: 1,
+            funding: Some(cc_lb_request_log::RequestFunding::CreditsEstimated),
+            response_id: Some("resp_1".to_owned()),
+            ambiguous: false,
+        });
+
+        let pricing_first = pricing_rx
+            .try_recv()
+            .expect("request quota frame reaches pricing");
+        assert_eq!(pricing_first.event_id(), "evt-req-1");
+        assert_eq!(pricing_first.kind(), "upstream_quota_frame_observed");
+        let pricing_second = pricing_rx
+            .try_recv()
+            .expect("request funding reaches pricing");
+        assert_eq!(pricing_second.event_id(), "evt-req-1");
+        assert_eq!(pricing_second.kind(), "request_funding_observed");
+        assert!(pricing_rx.try_recv().is_err());
+
+        let asm_first = assembler_rx
+            .try_recv()
+            .expect("request quota frame reaches assembler");
+        assert_eq!(asm_first.event_id(), "evt-req-1");
+        let asm_second = assembler_rx.try_recv().expect("funding reaches assembler");
+        assert_eq!(asm_second.event_id(), "evt-req-1");
+        assert!(assembler_rx.try_recv().is_err());
+
+        let quota_account = quota_rx
+            .try_recv()
+            .expect("account quota reaches quota subscriber");
+        assert_eq!(quota_account.event_id(), "");
+        let quota_req = quota_rx
+            .try_recv()
+            .expect("request quota reaches quota subscriber");
+        assert_eq!(quota_req.event_id(), "evt-req-1");
     }
 }

@@ -5,6 +5,7 @@ mod cost;
 pub mod lifecycle_pricing_subscriber;
 pub mod loader;
 mod loader_cache;
+mod subscription_rules;
 mod tier_resolver;
 
 use std::collections::{BTreeMap, HashMap};
@@ -15,11 +16,13 @@ use serde::{Deserialize, Serialize};
 
 pub use cost::{
     cache_creation_1h_micros_from_input, virtual_cost_micros_full_with_context_and_provider_writes,
+    virtual_cost_micros_full_with_context_and_provider_writes_for_context,
 };
 use cost::{
     record_missing_price_field, resolved_cache_creation_1h_price,
     virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot,
 };
+pub use subscription_rules::PricingContext;
 use tier_resolver::{resolve_optional_price, resolve_tier_rate};
 
 #[cfg(test)]
@@ -49,6 +52,7 @@ fn compute_usage_fields_cost_in_snapshot(
     cache_write_evidence: Option<cc_lb_request_log::RequestCacheEvidence>,
     service_tier: Option<&str>,
     usage_present: bool,
+    pricing_context: PricingContext,
 ) -> ComputedCostBreakdown {
     if !usage_present
         || cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
@@ -70,6 +74,7 @@ fn compute_usage_fields_cost_in_snapshot(
         cache_write_input_tokens_30m,
         cache_write_input_tokens_12h,
         service_tier,
+        pricing_context,
     )
     .unwrap_or_else(ComputedCostBreakdown::unknown)
 }
@@ -92,6 +97,7 @@ pub(crate) fn compute_usage_fields_cost(
     cache_write_evidence: Option<cc_lb_request_log::RequestCacheEvidence>,
     service_tier: Option<&str>,
     usage_present: bool,
+    pricing_context: PricingContext,
 ) -> ComputedCostBreakdown {
     if !usage_present
         || cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
@@ -116,6 +122,7 @@ pub(crate) fn compute_usage_fields_cost(
         cache_write_evidence,
         service_tier,
         usage_present,
+        pricing_context,
     )
 }
 
@@ -124,6 +131,7 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
     snapshot: &CatalogSnapshot,
     model: &str,
     slices: &[cc_lb_lifecycle::UsagePricingSlice],
+    pricing_context: PricingContext,
 ) -> ComputedCostBreakdown {
     if slices.is_empty() {
         return ComputedCostBreakdown::unknown();
@@ -146,6 +154,12 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
         }
     };
     for slice in slices {
+        let slice_context = match pricing_context {
+            PricingContext::Api => PricingContext::Api,
+            PricingContext::OpenaiSubscription { funding } => PricingContext::OpenaiSubscription {
+                funding: slice.funding.or(funding),
+            },
+        };
         let slice_cost = compute_usage_fields_cost_in_snapshot(
             snapshot,
             model,
@@ -163,6 +177,7 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             slice.cache_write_evidence,
             slice.service_tier.as_deref(),
             true,
+            slice_context,
         );
         if slice_cost.pricing_status == PricingStatus::Unknown {
             return ComputedCostBreakdown::unknown();
@@ -196,12 +211,13 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
 pub(crate) fn compute_usage_slices_cost(
     model: &str,
     slices: &[cc_lb_lifecycle::UsagePricingSlice],
+    pricing_context: PricingContext,
 ) -> ComputedCostBreakdown {
     if slices.is_empty() {
         return ComputedCostBreakdown::unknown();
     }
     let snapshot = global_catalog().current();
-    compute_usage_slices_cost_in_snapshot(&snapshot, model, slices)
+    compute_usage_slices_cost_in_snapshot(&snapshot, model, slices, pricing_context)
 }
 
 /// Prices a normalized usage snapshot without treating absent or invalid usage as free.
@@ -210,11 +226,21 @@ pub fn compute_usage_snapshot_cost(
     usage: &cc_lb_lifecycle::UsageSnapshot,
     usage_present: bool,
 ) -> ComputedCostBreakdown {
+    compute_usage_snapshot_cost_with_context(model, usage, usage_present, PricingContext::Api)
+}
+
+/// Prices a normalized usage snapshot for an explicit upstream [`PricingContext`].
+pub fn compute_usage_snapshot_cost_with_context(
+    model: &str,
+    usage: &cc_lb_lifecycle::UsageSnapshot,
+    usage_present: bool,
+    pricing_context: PricingContext,
+) -> ComputedCostBreakdown {
     if usage_present
         && usage.cache_write_evidence != Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
         && !usage.pricing_slices.is_empty()
     {
-        return compute_usage_slices_cost(model, &usage.pricing_slices);
+        return compute_usage_slices_cost(model, &usage.pricing_slices, pricing_context);
     }
     compute_usage_fields_cost(
         model,
@@ -232,6 +258,7 @@ pub fn compute_usage_snapshot_cost(
         usage.cache_write_evidence,
         usage.service_tier.as_deref(),
         usage_present,
+        pricing_context,
     )
 }
 
@@ -837,7 +864,32 @@ impl PriceCatalog {
         max_output: u64,
         service_tier: Option<&str>,
     ) -> Option<u64> {
-        self.estimate_max_with_cache(model, max_input, max_output, 0, false, service_tier)
+        self.estimate_max_for_context(
+            model,
+            max_input,
+            max_output,
+            service_tier,
+            PricingContext::Api,
+        )
+    }
+
+    pub fn estimate_max_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
+        self.estimate_max_with_cache_for_context(
+            model,
+            max_input,
+            max_output,
+            0,
+            false,
+            service_tier,
+            pricing_context,
+        )
     }
 
     pub fn estimate_max_with_cache(
@@ -849,7 +901,29 @@ impl PriceCatalog {
         can_cross_cache_cliff: bool,
         service_tier: Option<&str>,
     ) -> Option<u64> {
-        self.estimate_max_with_cache_and_images(
+        self.estimate_max_with_cache_for_context(
+            model,
+            max_input,
+            max_output,
+            estimated_cache_tokens,
+            can_cross_cache_cliff,
+            service_tier,
+            PricingContext::Api,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_max_with_cache_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        estimated_cache_tokens: u64,
+        can_cross_cache_cliff: bool,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
+        self.estimate_max_with_cache_and_images_for_context(
             model,
             max_input,
             max_output,
@@ -857,6 +931,7 @@ impl PriceCatalog {
             can_cross_cache_cliff,
             false,
             service_tier,
+            pricing_context,
         )
     }
 
@@ -879,58 +954,59 @@ impl PriceCatalog {
         use_image_rates: bool,
         service_tier: Option<&str>,
     ) -> Option<u64> {
-        let normalized = normalize_model_id(model);
+        self.estimate_max_with_cache_and_images_for_context(
+            model,
+            max_input,
+            max_output,
+            estimated_cache_tokens,
+            can_cross_cache_cliff,
+            use_image_rates,
+            service_tier,
+            PricingContext::Api,
+        )
+    }
+
+    /// Context-aware admission cost estimate with cache cliff and optional image rates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn estimate_max_with_cache_and_images_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        estimated_cache_tokens: u64,
+        can_cross_cache_cliff: bool,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
         let snapshot = self.current();
-        let Some((model_key, base_pricing)) = snapshot
-            .models
-            .get_key_value(model)
-            .or_else(|| snapshot.models.get_key_value(&normalized))
-        else {
-            record_missing_price_field(&normalized, "model");
-            return None;
-        };
-        let tier = canonical_service_tier(service_tier);
-        let resolved = resolve_tier_rate(base_pricing, tier.as_deref());
-        let mut input_price = resolved.input_per_million_usd;
-        let mut output_price = resolved.output_per_million_usd;
-        let mut cache_creation_price = resolve_optional_price(
-            snapshot
-                .cache_creation_per_million_usd
-                .get(model_key)
-                .copied(),
-            snapshot
-                .cache_creation_per_million_usd_by_tier
-                .get(model_key),
-            tier.as_deref(),
-        );
-        let mut cache_read_price = resolve_optional_price(
-            snapshot.cache_read_per_million_usd.get(model_key).copied(),
-            snapshot.cache_read_per_million_usd_by_tier.get(model_key),
-            tier.as_deref(),
-        );
-        let bands = snapshot.above_tokens_rates.get(model_key);
-        let effective_cache_tokens = if can_cross_cache_cliff {
-            let max_threshold_bound = bands
-                .and_then(|b| b.keys().next_back().copied())
-                .map(|t| t.saturating_add(1))
-                .unwrap_or(0);
-            let worst_case_gross = OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS.max(max_threshold_bound);
-            estimated_cache_tokens.max(worst_case_gross.saturating_sub(max_input))
-        } else {
-            estimated_cache_tokens
-        };
-        let gross_input = max_input.saturating_add(effective_cache_tokens);
-        crate::tier_resolver::apply_threshold_bands(
-            bands,
-            gross_input,
-            tier.as_deref(),
-            &mut input_price,
-            &mut output_price,
-            Some(&mut cache_creation_price),
-            Some(&mut cache_read_price),
-        );
-        let mut cache_unit_price = input_price;
-        for candidate in [cache_creation_price, cache_read_price]
+        let resolved = resolve_admission_rates_for_context(
+            &snapshot,
+            model,
+            service_tier,
+            pricing_context,
+            use_image_rates,
+            |bands| {
+                let effective_cache_tokens = if can_cross_cache_cliff {
+                    let max_threshold_bound = bands
+                        .and_then(|b| b.keys().next_back().copied())
+                        .map(|t| t.saturating_add(1))
+                        .unwrap_or(0);
+                    let worst_case_gross =
+                        OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS.max(max_threshold_bound);
+                    estimated_cache_tokens.max(worst_case_gross.saturating_sub(max_input))
+                } else {
+                    estimated_cache_tokens
+                };
+                (
+                    effective_cache_tokens,
+                    max_input.saturating_add(effective_cache_tokens),
+                )
+            },
+        )?;
+        let effective_cache_tokens = resolved.extra;
+        let mut cache_unit_price = resolved.input_price;
+        for candidate in [resolved.cache_creation_price, resolved.cache_read_price]
             .into_iter()
             .flatten()
         {
@@ -938,23 +1014,15 @@ impl PriceCatalog {
                 cache_unit_price = candidate;
             }
         }
-        let non_cache_input_price = if use_image_rates {
-            max_price(input_price, base_pricing.input_image_per_million_usd)
-        } else {
-            input_price
-        };
-        let non_cache_output_price = if use_image_rates {
-            max_price(output_price, base_pricing.output_image_per_million_usd)
-        } else {
-            output_price
-        };
-        let input_cost =
-            u128::from(max_input) * u128::from(non_cache_input_price.as_micros_usd()) / 1_000_000;
+        let input_cost = u128::from(max_input)
+            * u128::from(resolved.non_cache_input_price.as_micros_usd())
+            / 1_000_000;
         let cache_cost = u128::from(effective_cache_tokens)
             * u128::from(cache_unit_price.as_micros_usd())
             / 1_000_000;
-        let output_cost =
-            u128::from(max_output) * u128::from(non_cache_output_price.as_micros_usd()) / 1_000_000;
+        let output_cost = u128::from(max_output)
+            * u128::from(resolved.non_cache_output_price.as_micros_usd())
+            / 1_000_000;
         let total = input_cost
             .saturating_add(cache_cost)
             .saturating_add(output_cost);
@@ -968,7 +1036,31 @@ impl PriceCatalog {
         max_output: u64,
         service_tier: Option<&str>,
     ) -> Option<u64> {
-        self.estimate_max_with_local_cache_and_images(model, input, max_output, false, service_tier)
+        self.estimate_max_with_local_cache_for_context(
+            model,
+            input,
+            max_output,
+            service_tier,
+            PricingContext::Api,
+        )
+    }
+
+    pub fn estimate_max_with_local_cache_for_context(
+        &self,
+        model: &str,
+        input: LocalCacheInputEstimate,
+        max_output: u64,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
+        self.estimate_max_with_local_cache_and_images_for_context(
+            model,
+            input,
+            max_output,
+            false,
+            service_tier,
+            pricing_context,
+        )
     }
 
     /// Conservatively estimates admission cost for disjoint cache regions,
@@ -981,51 +1073,42 @@ impl PriceCatalog {
         use_image_rates: bool,
         service_tier: Option<&str>,
     ) -> Option<u64> {
-        let normalized = normalize_model_id(model);
+        self.estimate_max_with_local_cache_and_images_for_context(
+            model,
+            input,
+            max_output,
+            use_image_rates,
+            service_tier,
+            PricingContext::Api,
+        )
+    }
+
+    /// Context-aware admission cost estimate for disjoint cache regions and optional image rates.
+    pub fn estimate_max_with_local_cache_and_images_for_context(
+        &self,
+        model: &str,
+        input: LocalCacheInputEstimate,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<u64> {
         let snapshot = self.current();
-        let Some((model_key, base_pricing)) = snapshot
-            .models
-            .get_key_value(model)
-            .or_else(|| snapshot.models.get_key_value(&normalized))
-        else {
-            record_missing_price_field(&normalized, "model");
-            return None;
-        };
-        let tier = canonical_service_tier(service_tier);
-        let resolved = resolve_tier_rate(base_pricing, tier.as_deref());
-        let mut input_price = resolved.input_per_million_usd;
-        let mut output_price = resolved.output_per_million_usd;
-        let mut cache_creation_price = resolve_optional_price(
-            snapshot
-                .cache_creation_per_million_usd
-                .get(model_key)
-                .copied(),
-            snapshot
-                .cache_creation_per_million_usd_by_tier
-                .get(model_key),
-            tier.as_deref(),
-        );
-        let mut cache_read_price = resolve_optional_price(
-            snapshot.cache_read_per_million_usd.get(model_key).copied(),
-            snapshot.cache_read_per_million_usd_by_tier.get(model_key),
-            tier.as_deref(),
-        );
         let gross_input = input
             .uncached_input_tokens
             .saturating_add(input.cache_prefix_5m_tokens)
             .saturating_add(input.cache_prefix_1h_tokens);
-        crate::tier_resolver::apply_threshold_bands(
-            snapshot.above_tokens_rates.get(model_key),
-            gross_input,
-            tier.as_deref(),
-            &mut input_price,
-            &mut output_price,
-            Some(&mut cache_creation_price),
-            Some(&mut cache_read_price),
-        );
+        let resolved = resolve_admission_rates_for_context(
+            &snapshot,
+            model,
+            service_tier,
+            pricing_context,
+            use_image_rates,
+            |_| ((), gross_input),
+        )?;
 
-        let mut cache_5m_unit_price = input_price;
-        for candidate in [cache_creation_price, cache_read_price]
+        let mut cache_5m_unit_price = resolved.input_price;
+        for candidate in [resolved.cache_creation_price, resolved.cache_read_price]
             .into_iter()
             .flatten()
         {
@@ -1034,23 +1117,13 @@ impl PriceCatalog {
             }
         }
         let mut cache_1h_unit_price = cache_5m_unit_price;
-        let derived_1h_price = resolved_cache_creation_1h_price(input_price);
+        let derived_1h_price = resolved_cache_creation_1h_price(resolved.input_price);
         if derived_1h_price.as_micros_usd() > cache_1h_unit_price.as_micros_usd() {
             cache_1h_unit_price = derived_1h_price;
         }
-        let non_cache_input_price = if use_image_rates {
-            max_price(input_price, base_pricing.input_image_per_million_usd)
-        } else {
-            input_price
-        };
-        let non_cache_output_price = if use_image_rates {
-            max_price(output_price, base_pricing.output_image_per_million_usd)
-        } else {
-            output_price
-        };
 
         let input_cost = u128::from(input.uncached_input_tokens)
-            * u128::from(non_cache_input_price.as_micros_usd())
+            * u128::from(resolved.non_cache_input_price.as_micros_usd())
             / 1_000_000;
         let cache_5m_cost = u128::from(input.cache_prefix_5m_tokens)
             * u128::from(cache_5m_unit_price.as_micros_usd())
@@ -1058,8 +1131,9 @@ impl PriceCatalog {
         let cache_1h_cost = u128::from(input.cache_prefix_1h_tokens)
             * u128::from(cache_1h_unit_price.as_micros_usd())
             / 1_000_000;
-        let output_cost =
-            u128::from(max_output) * u128::from(non_cache_output_price.as_micros_usd()) / 1_000_000;
+        let output_cost = u128::from(max_output)
+            * u128::from(resolved.non_cache_output_price.as_micros_usd())
+            / 1_000_000;
         let total = input_cost
             .saturating_add(cache_5m_cost)
             .saturating_add(cache_1h_cost)
@@ -1070,6 +1144,114 @@ impl PriceCatalog {
     pub fn status(&self) -> CatalogStatus {
         self.current().status
     }
+}
+
+struct ResolvedAdmissionRates<T> {
+    input_price: UsdPerMillion,
+    cache_creation_price: Option<UsdPerMillion>,
+    cache_read_price: Option<UsdPerMillion>,
+    non_cache_input_price: UsdPerMillion,
+    non_cache_output_price: UsdPerMillion,
+    extra: T,
+}
+
+fn resolve_admission_rates_for_context<T>(
+    snapshot: &CatalogSnapshot,
+    model: &str,
+    service_tier: Option<&str>,
+    pricing_context: PricingContext,
+    use_image_rates: bool,
+    compute_gross_input: impl FnOnce(Option<&BTreeMap<u64, ThresholdBand>>) -> (T, u64),
+) -> Option<ResolvedAdmissionRates<T>> {
+    let normalized = normalize_model_id(model);
+    let Some((model_key, base_pricing)) = snapshot
+        .models
+        .get_key_value(model)
+        .or_else(|| snapshot.models.get_key_value(&normalized))
+    else {
+        record_missing_price_field(&normalized, "model");
+        return None;
+    };
+    let tier = canonical_service_tier(service_tier);
+    let speed_override = subscription_rules::included_speed_multiplier(
+        &normalized,
+        tier.as_deref(),
+        pricing_context,
+    );
+    let skip_long_context =
+        subscription_rules::exempt_from_long_context_surcharge(&normalized, pricing_context);
+    let effective_tier = if speed_override.is_some() {
+        None
+    } else {
+        tier.as_deref()
+    };
+    let resolved = resolve_tier_rate(base_pricing, effective_tier);
+    let mut input_price = resolved.input_per_million_usd;
+    let mut output_price = resolved.output_per_million_usd;
+    let mut cache_creation_price = resolve_optional_price(
+        snapshot
+            .cache_creation_per_million_usd
+            .get(model_key)
+            .copied(),
+        snapshot
+            .cache_creation_per_million_usd_by_tier
+            .get(model_key),
+        effective_tier,
+    );
+    let mut cache_read_price = resolve_optional_price(
+        snapshot.cache_read_per_million_usd.get(model_key).copied(),
+        snapshot.cache_read_per_million_usd_by_tier.get(model_key),
+        effective_tier,
+    );
+    let bands = (!skip_long_context)
+        .then(|| snapshot.above_tokens_rates.get(model_key))
+        .flatten();
+    let (extra, gross_input) = compute_gross_input(bands);
+    crate::tier_resolver::apply_threshold_bands(
+        bands,
+        gross_input,
+        effective_tier,
+        &mut input_price,
+        &mut output_price,
+        Some(&mut cache_creation_price),
+        Some(&mut cache_read_price),
+    );
+    if let Some((num, den)) = speed_override {
+        input_price = subscription_rules::scale_price(input_price, num, den);
+        output_price = subscription_rules::scale_price(output_price, num, den);
+        cache_creation_price =
+            cache_creation_price.map(|price| subscription_rules::scale_price(price, num, den));
+        cache_read_price =
+            cache_read_price.map(|price| subscription_rules::scale_price(price, num, den));
+    }
+    let scaled_input_image = base_pricing.input_image_per_million_usd.map(|price| {
+        speed_override.map_or(price, |(num, den)| {
+            subscription_rules::scale_price(price, num, den)
+        })
+    });
+    let scaled_output_image = base_pricing.output_image_per_million_usd.map(|price| {
+        speed_override.map_or(price, |(num, den)| {
+            subscription_rules::scale_price(price, num, den)
+        })
+    });
+    let non_cache_input_price = if use_image_rates {
+        max_price(input_price, scaled_input_image)
+    } else {
+        input_price
+    };
+    let non_cache_output_price = if use_image_rates {
+        max_price(output_price, scaled_output_image)
+    } else {
+        output_price
+    };
+    Some(ResolvedAdmissionRates {
+        input_price,
+        cache_creation_price,
+        cache_read_price,
+        non_cache_input_price,
+        non_cache_output_price,
+        extra,
+    })
 }
 
 fn max_price(generic: UsdPerMillion, image: Option<UsdPerMillion>) -> UsdPerMillion {

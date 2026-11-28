@@ -339,19 +339,555 @@ fn compute_usage_slices_cost_uses_single_coherent_snapshot_regardless_of_global_
         &gen1,
         MODEL,
         &[default_slice.clone(), priority_slice.clone()],
+        crate::PricingContext::Api,
     );
     let gen1_reversed = crate::compute_usage_slices_cost_in_snapshot(
         &gen1,
         MODEL,
         &[priority_slice.clone(), default_slice.clone()],
+        crate::PricingContext::Api,
     );
     assert_eq!(gen1_forward.total_micros, 3_000_000);
     assert_eq!(gen1_reversed.total_micros, 3_000_000);
 
     // Global lookup similarly uses gen2 coherently (3 + 6 = 9M micros) in both orders.
-    let global_forward =
-        crate::compute_usage_slices_cost(MODEL, &[default_slice.clone(), priority_slice.clone()]);
-    let global_reversed = crate::compute_usage_slices_cost(MODEL, &[priority_slice, default_slice]);
+    let global_forward = crate::compute_usage_slices_cost(
+        MODEL,
+        &[default_slice.clone(), priority_slice.clone()],
+        crate::PricingContext::Api,
+    );
+    let global_reversed = crate::compute_usage_slices_cost(
+        MODEL,
+        &[priority_slice, default_slice],
+        crate::PricingContext::Api,
+    );
     assert_eq!(global_forward.total_micros, 9_000_000);
     assert_eq!(global_reversed.total_micros, 9_000_000);
+}
+
+#[test]
+fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules() {
+    use crate::catalog_parser::parse_litellm_json;
+    use cc_lb_lifecycle::{RouteInfo, TerminationReason, UsagePricingSlice};
+    use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    let _guard = crate::GLOBAL_TEST_LOCK
+        .lock()
+        .expect("global catalog test lock");
+    let catalog_json = serde_json::json!({
+        "gpt-6.2-sol": {
+            "litellm_provider": "openai",
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.000010,
+            "cache_read_input_token_cost": 0.0000002,
+            "input_cost_per_token_priority": 0.000004,
+            "output_cost_per_token_priority": 0.000020,
+            "cache_read_input_token_cost_priority": 0.0000004,
+            "input_cost_per_token_ultrafast": 0.000006,
+            "output_cost_per_token_ultrafast": 0.000030,
+            "cache_read_input_token_cost_ultrafast": 0.0000006
+        }
+    });
+    crate::global_catalog().install_snapshot(
+        parse_litellm_json(
+            &serde_json::to_vec(&catalog_json).unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse openai catalog"),
+    );
+
+    let make_route = |kind: &str| LifecycleEvent::RouteCompleted {
+        event_id: "evt".to_owned(),
+        result: Ok(RouteInfo {
+            cache_breakpoints: None,
+            cache_prefix_hash: None,
+            upstream_id: Uuid::nil(),
+            upstream_name: kind.to_owned(),
+            model: Some("gpt-6.2-sol".to_owned()),
+            upstream_kind: Some(kind.to_owned()),
+            route_ms: None,
+            routing_trace: None,
+            predicted_cache_read_tokens: None,
+            matched_v3_cache_key: None,
+            breakpoint_content_block_index: None,
+            matched_content_block_index: None,
+            lookback_distance: None,
+            predicted_cache_creation_tokens_5m: None,
+            predicted_cache_creation_tokens_1h: None,
+            token_estimate_source: None,
+            cache_value_micros: None,
+            formula_winner_upstream_id: None,
+            kept_upstream_id: None,
+            quota_urgency_5h: None,
+            quota_urgency_7d: None,
+            quota_urgency_combined: None,
+            quota_warning_multiplier: None,
+        }),
+        routing_trace: None,
+    };
+
+    let usage_1m = |tier: &str| UsageSnapshot {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        service_tier: Some(tier.to_owned()),
+        ..UsageSnapshot::default()
+    };
+
+    // 1. Same gpt-6.2-sol ultrafast usage differs between openai_api_key (3x=$36M) and openai_oauth (6x=$72M).
+    let mut api_partial = Partial::new(std::time::Instant::now());
+    merge(&mut api_partial, make_route("openai_api_key"));
+    merge(
+        &mut api_partial,
+        LifecycleEvent::UsageObserved {
+            event_id: "evt".to_owned(),
+            usage: usage_1m("ultrafast"),
+            source: UsageSource::NonStreamBody,
+        },
+    );
+    assert_eq!(
+        compute_cost(&api_partial).unwrap().total_micros,
+        Some(36_000_000)
+    );
+
+    let mut oauth_partial = Partial::new(std::time::Instant::now());
+    merge(&mut oauth_partial, make_route("openai_oauth"));
+    merge(
+        &mut oauth_partial,
+        LifecycleEvent::UsageObserved {
+            event_id: "evt".to_owned(),
+            usage: usage_1m("ultrafast"),
+            source: UsageSource::NonStreamBody,
+        },
+    );
+    assert_eq!(
+        compute_cost(&oauth_partial).unwrap().total_micros,
+        Some(72_000_000)
+    );
+
+    // 2. HTTP x-codex-* CreditsEstimated switches openai_oauth ultrafast back to API 3x promo.
+    let mut credits_headers = HeaderSnapshot::default();
+    credits_headers.provider_headers.insert(
+        "x-codex-primary-window-minutes".to_owned(),
+        "300".to_owned(),
+    );
+    credits_headers
+        .provider_headers
+        .insert("x-codex-primary-used-percent".to_owned(), "100".to_owned());
+    credits_headers.provider_headers.insert(
+        "x-codex-secondary-window-minutes".to_owned(),
+        "10080".to_owned(),
+    );
+    credits_headers
+        .provider_headers
+        .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+    credits_headers
+        .provider_headers
+        .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+    merge(
+        &mut oauth_partial,
+        LifecycleEvent::UpstreamAttempt {
+            event_id: "evt".to_owned(),
+            attempt_num: 1,
+            upstream_id: Uuid::nil(),
+        },
+    );
+    merge(
+        &mut oauth_partial,
+        LifecycleEvent::UpstreamResponseStarted {
+            event_id: "evt".to_owned(),
+            status: 200,
+            headers: credits_headers,
+            bulkhead_wait_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            shape_ms: None,
+            sign_ms: None,
+            upstream_ttfb_ms: None,
+            observed_at_unix_millis: None,
+            protocol: None,
+        },
+    );
+    assert_eq!(
+        compute_cost(&oauth_partial).unwrap().total_micros,
+        Some(36_000_000)
+    );
+
+    // 3. WS quota frame matches StreamCompleted provider_session_id even when usage_present == false.
+    let mut ws_partial = Partial::new(std::time::Instant::now());
+    merge(&mut ws_partial, make_route("openai_oauth"));
+    merge(
+        &mut ws_partial,
+        LifecycleEvent::UpstreamAttempt {
+            event_id: "evt".to_owned(),
+            attempt_num: 1,
+            upstream_id: Uuid::nil(),
+        },
+    );
+    let quota_frame = serde_json::to_vec(&serde_json::json!({
+        "type": "codex.rate_limits",
+        "rate_limits": {
+            "primary": {"used_percent": 100, "window_minutes": 300},
+            "secondary": {"used_percent": 50, "window_minutes": 10080}
+        },
+        "credits": {"has_credits": true, "unlimited": false}
+    }))
+    .unwrap();
+    merge(
+        &mut ws_partial,
+        LifecycleEvent::UpstreamQuotaFrameObserved {
+            event_id: "evt".to_owned(),
+            upstream_id: Uuid::nil(),
+            observed_at_unix_millis: 1,
+            frame: quota_frame.into(),
+            matched_response_id: Some("resp_ws_1".to_owned()),
+        },
+    );
+    merge(
+        &mut ws_partial,
+        LifecycleEvent::UsageObserved {
+            event_id: "evt".to_owned(),
+            usage: usage_1m("ultrafast"),
+            source: UsageSource::Final,
+        },
+    );
+    merge(
+        &mut ws_partial,
+        LifecycleEvent::StreamCompleted {
+            event_id: "evt".to_owned(),
+            result: Ok(StreamSuccess {
+                provider_session_id: Some("resp_ws_1".to_owned()),
+                usage_present: false,
+                ..StreamSuccess::default()
+            }),
+        },
+    );
+    assert_eq!(
+        compute_cost(&ws_partial).unwrap().total_micros,
+        Some(36_000_000)
+    );
+
+    // Ambiguous WS funding falls back from CreditsEstimated to Included 6x.
+    merge(
+        &mut ws_partial,
+        LifecycleEvent::RequestFundingObserved {
+            event_id: "evt".to_owned(),
+            attempt_num: 1,
+            funding: Some(RequestFunding::CreditsEstimated),
+            response_id: Some("resp_ws_1".to_owned()),
+            ambiguous: true,
+        },
+    );
+    assert_eq!(
+        compute_cost(&ws_partial).unwrap().total_micros,
+        Some(72_000_000)
+    );
+
+    // 4. Failover from openai_oauth -> openai_api_key clears OAuth context, and reverse failover applies 6x.
+    let mut failover_partial = oauth_partial;
+    merge(
+        &mut failover_partial,
+        LifecycleEvent::UpstreamAttempt {
+            event_id: "evt".to_owned(),
+            attempt_num: 2,
+            upstream_id: Uuid::nil(),
+        },
+    );
+    merge(&mut failover_partial, make_route("openai_api_key"));
+    assert_eq!(
+        compute_cost(&failover_partial).unwrap().total_micros,
+        Some(36_000_000)
+    );
+
+    // 5. Fanout slices preserve openai_oauth context per slice.
+    let mut sliced = Partial::new(std::time::Instant::now());
+    merge(&mut sliced, make_route("openai_oauth"));
+    merge(
+        &mut sliced,
+        LifecycleEvent::UsageObserved {
+            event_id: "evt".to_owned(),
+            source: UsageSource::NonStreamBody,
+            usage: UsageSnapshot {
+                input_tokens: 2_000_000,
+                output_tokens: 2_000_000,
+                service_tier: Some("ultrafast".to_owned()),
+                pricing_slices: vec![
+                    UsagePricingSlice {
+                        input_tokens: 1_000_000,
+                        output_tokens: 1_000_000,
+                        service_tier: Some("default".to_owned()),
+                        ..UsagePricingSlice::default()
+                    },
+                    UsagePricingSlice {
+                        input_tokens: 1_000_000,
+                        output_tokens: 1_000_000,
+                        service_tier: Some("ultrafast".to_owned()),
+                        ..UsagePricingSlice::default()
+                    },
+                ],
+                ..UsageSnapshot::default()
+            },
+        },
+    );
+    // default(1M,1M)=$12M + ultrafast(6x=$72M) = $84M.
+    assert_eq!(
+        compute_cost(&sliced).unwrap().total_micros,
+        Some(84_000_000)
+    );
+
+    // Also verify end-to-end handle_event propagates RequestTerminated.funding_ambiguous.
+    let bus = super::tests::TestBus::new();
+    let mut rx = bus.subscribe_lifecycle();
+    let mut partials = HashMap::new();
+    handle_event(&bus, &mut partials, 16, make_route("openai_oauth"));
+    handle_event(
+        &bus,
+        &mut partials,
+        16,
+        LifecycleEvent::UpstreamAttempt {
+            event_id: "evt".to_owned(),
+            attempt_num: 1,
+            upstream_id: Uuid::nil(),
+        },
+    );
+    handle_event(
+        &bus,
+        &mut partials,
+        16,
+        LifecycleEvent::RequestFundingObserved {
+            event_id: "evt".to_owned(),
+            attempt_num: 1,
+            funding: Some(RequestFunding::CreditsEstimated),
+            response_id: None,
+            ambiguous: false,
+        },
+    );
+    handle_event(
+        &bus,
+        &mut partials,
+        16,
+        LifecycleEvent::UsageObserved {
+            event_id: "evt".to_owned(),
+            usage: usage_1m("ultrafast"),
+            source: UsageSource::NonStreamBody,
+        },
+    );
+    handle_event(
+        &bus,
+        &mut partials,
+        16,
+        LifecycleEvent::RequestTerminated {
+            event_id: "evt".to_owned(),
+            reason: TerminationReason::Success,
+            client_status: 200,
+            duration_ms: 1,
+            first_body_chunk_ms: None,
+            first_content_delta_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            internal_errors: Vec::new(),
+            proxy_setup_ms: None,
+            request_body_read_ms: None,
+            request_body_bytes: None,
+            finalize_ms: None,
+            setup_timings: Default::default(),
+            io_timings: Default::default(),
+            upstream_body_ms: None,
+            event_kind: None,
+            funding_ambiguous: true,
+            upstream_ttfb_ms: None,
+            protocol: None,
+        },
+    );
+    let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced event emitted") else {
+        panic!("expected Priced event");
+    };
+    assert_eq!(cost.total_micros, Some(72_000_000));
+}
+
+#[test]
+fn openai_oauth_fanout_slices_carry_per_slice_funding_across_included_credits_rollover() {
+    use crate::catalog_parser::parse_litellm_json;
+    use cc_lb_lifecycle::{RouteInfo, UsagePricingSlice};
+    use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+    use uuid::Uuid;
+
+    struct RestoreCatalog(std::sync::Arc<crate::CatalogSnapshot>);
+    impl Drop for RestoreCatalog {
+        fn drop(&mut self) {
+            crate::global_catalog().install_snapshot(self.0.as_ref().clone());
+        }
+    }
+
+    let _guard = crate::GLOBAL_TEST_LOCK
+        .lock()
+        .expect("global catalog test lock");
+    let _restore = RestoreCatalog(crate::global_catalog().current());
+    let catalog_json = serde_json::json!({
+        "gpt-6.2-sol": {
+            "litellm_provider": "openai",
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.000010,
+            "cache_read_input_token_cost": 0.0000002,
+            "input_cost_per_token_ultrafast": 0.000006,
+            "output_cost_per_token_ultrafast": 0.000030,
+            "cache_read_input_token_cost_ultrafast": 0.0000006
+        }
+    });
+    crate::global_catalog().install_snapshot(
+        parse_litellm_json(
+            &serde_json::to_vec(&catalog_json).unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse openai catalog"),
+    );
+
+    let make_response_started = |used_percent: &str, has_credits: bool| {
+        let mut headers = HeaderSnapshot::default();
+        headers.provider_headers.insert(
+            "x-codex-primary-window-minutes".to_owned(),
+            "300".to_owned(),
+        );
+        headers.provider_headers.insert(
+            "x-codex-primary-used-percent".to_owned(),
+            used_percent.to_owned(),
+        );
+        headers.provider_headers.insert(
+            "x-codex-secondary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        );
+        headers
+            .provider_headers
+            .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+        if has_credits {
+            headers
+                .provider_headers
+                .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+            headers
+                .provider_headers
+                .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+        }
+        LifecycleEvent::UpstreamResponseStarted {
+            event_id: "evt".to_owned(),
+            status: 200,
+            headers,
+            observed_at_unix_millis: None,
+            bulkhead_wait_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            shape_ms: None,
+            sign_ms: None,
+            upstream_ttfb_ms: None,
+            protocol: None,
+        }
+    };
+
+    let mut partial = Partial::new(std::time::Instant::now());
+    merge(
+        &mut partial,
+        LifecycleEvent::RouteCompleted {
+            event_id: "evt".to_owned(),
+            result: Ok(RouteInfo {
+                cache_breakpoints: None,
+                cache_prefix_hash: None,
+                upstream_id: Uuid::nil(),
+                upstream_name: "openai_oauth".to_owned(),
+                model: Some("gpt-6.2-sol".to_owned()),
+                upstream_kind: Some("openai_oauth".to_owned()),
+                route_ms: None,
+                routing_trace: None,
+                predicted_cache_read_tokens: None,
+                matched_v3_cache_key: None,
+                breakpoint_content_block_index: None,
+                matched_content_block_index: None,
+                lookback_distance: None,
+                predicted_cache_creation_tokens_5m: None,
+                predicted_cache_creation_tokens_1h: None,
+                token_estimate_source: None,
+                cache_value_micros: None,
+                formula_winner_upstream_id: None,
+                kept_upstream_id: None,
+                quota_urgency_5h: None,
+                quota_urgency_7d: None,
+                quota_urgency_combined: None,
+                quota_warning_multiplier: None,
+            }),
+            routing_trace: None,
+        },
+    );
+    merge(
+        &mut partial,
+        LifecycleEvent::UpstreamAttempt {
+            event_id: "evt".to_owned(),
+            attempt_num: 1,
+            upstream_id: Uuid::nil(),
+        },
+    );
+    merge(&mut partial, make_response_started("99", false));
+    assert_eq!(
+        partial.effective_funding(),
+        Some(RequestFunding::IncludedEstimated)
+    );
+    merge(&mut partial, make_response_started("100", true));
+    assert!(
+        partial.funding_ambiguous,
+        "conflicting fan-out response headers within one attempt must flag request-level ambiguity"
+    );
+    assert_eq!(partial.effective_funding(), None);
+
+    // Per-slice funding prices slice 0 at 6x Included ($72M) and slice 1 at 3x API/Credits ($36M)
+    // = $108M regardless of slice order.
+    let included_slice = UsagePricingSlice {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        service_tier: Some("ultrafast".to_owned()),
+        funding: Some(RequestFunding::IncludedEstimated),
+        ..UsagePricingSlice::default()
+    };
+    let credits_slice = UsagePricingSlice {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        service_tier: Some("ultrafast".to_owned()),
+        funding: Some(RequestFunding::CreditsEstimated),
+        ..UsagePricingSlice::default()
+    };
+    for slices in [
+        vec![included_slice.clone(), credits_slice.clone()],
+        vec![credits_slice, included_slice],
+    ] {
+        merge(
+            &mut partial,
+            LifecycleEvent::UsageObserved {
+                event_id: "evt".to_owned(),
+                source: UsageSource::NonStreamBody,
+                usage: UsageSnapshot {
+                    input_tokens: 2_000_000,
+                    output_tokens: 2_000_000,
+                    service_tier: Some("ultrafast".to_owned()),
+                    pricing_slices: slices,
+                    ..UsageSnapshot::default()
+                },
+            },
+        );
+        assert_eq!(
+            compute_cost(&partial).unwrap().total_micros,
+            Some(108_000_000)
+        );
+    }
+
+    // A later UpstreamAttempt clears intra-attempt ambiguity state cleanly.
+    merge(
+        &mut partial,
+        LifecycleEvent::UpstreamAttempt {
+            event_id: "evt".to_owned(),
+            attempt_num: 2,
+            upstream_id: Uuid::nil(),
+        },
+    );
+    assert!(!partial.funding_ambiguous);
+    assert!(!partial.funding_header_seen);
 }

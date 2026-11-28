@@ -328,6 +328,32 @@ impl Fixture {
             limit_engine,
             keepalive_dispatcher,
             Config::default(),
+            cc_lb_pricing::global_catalog().clone(),
+        )
+    }
+
+    pub(super) fn dispatch_with_limit_engine_and_catalog(
+        &self,
+        pusher: Arc<dyn CacheKeepaliveTaskPusher>,
+        limit_engine: Arc<LimitEngine>,
+        price_catalog: Arc<cc_lb_pricing::PriceCatalog>,
+    ) -> SchedulerDispatch {
+        let keepalive_dispatcher = Arc::new(
+            AnthropicKeepaliveDispatcher::new(
+                self.dynamic_view.clone(),
+                self.storage_dyn.clone(),
+                self.http.clone(),
+                Arc::new(SystemClock),
+            )
+            .with_timeout(Duration::from_secs(1)),
+        );
+        self.dispatch_with_storage(
+            self.storage_dyn.clone(),
+            pusher,
+            limit_engine,
+            keepalive_dispatcher,
+            Config::default(),
+            price_catalog,
         )
     }
 
@@ -355,6 +381,7 @@ impl Fixture {
             ),
             keepalive_dispatcher,
             Config::default(),
+            cc_lb_pricing::global_catalog().clone(),
         )
     }
 
@@ -365,6 +392,7 @@ impl Fixture {
         limit_engine: Arc<LimitEngine>,
         keepalive_dispatcher: Arc<dyn KeepaliveDispatcher>,
         config: Config,
+        price_catalog: Arc<cc_lb_pricing::PriceCatalog>,
     ) -> SchedulerDispatch {
         let stores = Arc::new(Stores {
             upstreams: storage.clone(),
@@ -399,7 +427,7 @@ impl Fixture {
             subscription_quota_cache: Arc::new(SubscriptionQuotaCache::new()),
             cancel: CancellationToken::new(),
             replica_id: None,
-            price_catalog: cc_lb_pricing::global_catalog().clone(),
+            price_catalog,
             key_store: Arc::new(cc_lb_control::api_keys::key_store::KeyStore::new(
                 self.storage.clone(),
             )),
@@ -428,6 +456,7 @@ impl Fixture {
             limit_engine,
             keepalive_dispatcher,
             config,
+            cc_lb_pricing::global_catalog().clone(),
         )
     }
 

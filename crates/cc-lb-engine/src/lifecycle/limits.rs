@@ -311,6 +311,7 @@ pub(super) struct ActiveLimit {
     pub(super) request: LimitRequest,
     pub(super) fanout_multiplier: i64,
     pub(super) service_tier: Option<String>,
+    pub(super) pricing_context: cc_lb_pricing::PricingContext,
     pub(super) reservation: Option<LimitReservation>,
 }
 pub(super) fn attach_limit_headers_from_engine(

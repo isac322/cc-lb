@@ -305,7 +305,7 @@ impl SchedulerDispatch {
         }
     }
 
-    async fn reserve_cache_keepalive(
+    pub(super) async fn reserve_cache_keepalive(
         &self,
         record: &CacheKeepaliveSessionRecord,
         snapshot: &RequestSnapshot,
@@ -329,14 +329,26 @@ impl SchedulerDispatch {
         } else {
             0
         };
+        let upstream_kind = cc_lb_storage_api::UpstreamStore::get_by_id(
+            self.storage.as_ref(),
+            snapshot.upstream_id,
+        )
+        .await
+        .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?
+        .map(|upstream| upstream.kind);
+        let pricing_context = upstream_kind.map_or(cc_lb_pricing::PricingContext::Api, |kind| {
+            cc_lb_pricing::PricingContext::from_upstream_kind(kind, None)
+        });
         let input_estimate = snapshot.cache_input_token_estimate();
+        let service_tier = snapshot.keepalive_service_tier();
         let cost_estimate_micros = self
             .price_catalog
-            .estimate_max(
+            .estimate_max_for_context(
                 model,
                 input_estimate,
                 u64::try_from(max_tokens).unwrap_or(0),
-                None,
+                service_tier.as_deref(),
+                pricing_context,
             )
             .map(|cost| i64::try_from(cost).unwrap_or(i64::MAX));
         let view = self.dynamic_view.load();
