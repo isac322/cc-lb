@@ -1,0 +1,76 @@
+{
+  "pr": 1434,
+  "afterSource": "52d24f2d9729c2b666219b192c48c0a8c4fa399b",
+  "surface": "Request events table service_tier badge visibility, built-in review Kind column width, compact two-badge whole-pill overflow behavior, and Request detail drawer across Overview, Logs, Principals, and Upstreams",
+  "widths": [
+    390,
+    1280,
+    1440
+  ],
+  "heights": [
+    800,
+    844,
+    900
+  ],
+  "fixture": "Synthetic sanitized Admin fixture covering OpenAI priority (review kind), ultrafast, default (hidden), auto (hidden), and Gemini high + flex rows",
+  "backend": "Production Admin Web bundle served via bun run preview (Vite preview) with Playwright route intercepts returning sanitized fixtures",
+  "captureScript": "Out-of-tree Playwright (Chromium) capture script asserting zero horizontal overflow, zero partial badge slices, whole-pill overflow on two-badge compact rows, unclipped built-in review Kind badge, drawer Service tier visibility/omission, and zero console/page/HTTP errors",
+  "browser": "Chromium",
+  "checks": [
+    {
+      "name": "overview-1440-dark",
+      "outcome": "passed",
+      "details": "Overview / at 1440x900 dark: scrollWidth=1440<=1440, priority/ultrafast/review unclipped, 0 partial badge slices, 0 default/auto badges."
+    },
+    {
+      "name": "overview-1280-dark",
+      "outcome": "passed",
+      "details": "Overview / at 1280x800 dark: scrollWidth=1280<=1280, priority/ultrafast/review unclipped, 0 partial badge slices."
+    },
+    {
+      "name": "logs-1440-dark",
+      "outcome": "passed",
+      "details": "Logs /logs at 1440x900 dark: scrollWidth=1440<=1440, priority/ultrafast/review unclipped, multi-badge flex dropped whole cleanly."
+    },
+    {
+      "name": "drawer-priority-and-omission-1440-dark",
+      "outcome": "passed",
+      "details": "Request detail drawer shows Service tier priority/ultrafast/flex and omits base default tier."
+    },
+    {
+      "name": "logs-1440-light",
+      "outcome": "passed",
+      "details": "Logs /logs at 1440x900 light: scrollWidth=1440<=1440, zero partial badge slices."
+    },
+    {
+      "name": "logs-1280-dark",
+      "outcome": "passed",
+      "details": "Logs /logs at 1280x800 dark (sidebar expanded): scrollWidth=1280<=1280, 0 partial slices, priority/ultrafast/review rendered cleanly."
+    },
+    {
+      "name": "logs-390-dark",
+      "outcome": "passed",
+      "details": "Logs /logs at 390x844 dark mobile cards: scrollWidth=390<=390, 0 overflow."
+    },
+    {
+      "name": "principals-1440-dark",
+      "outcome": "passed",
+      "details": "Principals /principals at 1440x900 dark: scrollWidth=1440<=1440, 0 partial badge slices."
+    },
+    {
+      "name": "principals-1280-dark",
+      "outcome": "passed",
+      "details": "Principals /principals at 1280x800 dark: scrollWidth=1280<=1280, priority/ultrafast/HIGH+flex/review all unclipped."
+    },
+    {
+      "name": "upstreams-1440-dark",
+      "outcome": "passed",
+      "details": "Upstreams /upstreams at 1440x900 dark: scrollWidth=1440<=1440, 0 partial badge slices."
+    },
+    {
+      "name": "upstreams-1280-dark",
+      "outcome": "passed",
+      "details": "Upstreams /upstreams at 1280x800 dark: scrollWidth=1280<=1280, 0 partial badge slices."
+    }
+  ]
+}
