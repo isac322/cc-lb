@@ -2427,7 +2427,8 @@ async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
                 }
             }),
             (Some(100), Some(60), Some(40)),
-            Some(2446),
+            // OpenaiOauth cache writes bill at 1x input rate (1024*2 + 16*3 + 60*2 + 40*2 = 2296).
+            Some(2296),
             1024,
         ),
         (
@@ -2575,15 +2576,15 @@ async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
         assert_eq!(inline.cache_write_input_tokens_12h, writes.2);
         assert_eq!(
             inline.cost_cache_write_micros,
-            expected_cost.and(writes.0.map(|tokens| if tokens == 0 { 0 } else { 350 }))
+            expected_cost.and(writes.0.map(|tokens| if tokens == 0 { 0 } else { 200 }))
         );
         assert_eq!(
             inline.cost_cache_write_30m_micros,
-            expected_cost.and(writes.1.map(|_| 150))
+            expected_cost.and(writes.1.map(|_| 120))
         );
         assert_eq!(
             inline.cost_cache_write_12h_micros,
-            expected_cost.and(writes.2.map(|_| 200))
+            expected_cost.and(writes.2.map(|_| 80))
         );
         let turn: (i64, Option<i64>, Option<String>) = sqlx::query_as(
             "SELECT input_tokens, CASE WHEN cost_known != 0 THEN cost_micros END, accounting_key_id FROM cache_keepalive_turns",
