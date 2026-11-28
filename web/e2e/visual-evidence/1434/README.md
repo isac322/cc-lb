@@ -14,8 +14,10 @@ Captured from commit `52d24f2d9729c2b666219b192c48c0a8c4fa399b` against the buil
 | Logs & Events | 1280x800 | Dark | [after-logs-1280-dark.png](./after-logs-1280-dark.png) | Sidebar expanded desktop baseline with unclipped `priority`, `ultrafast`, and `review` Kind |
 | Logs & Events | 390x844 | Dark | [after-logs-390-dark.png](./after-logs-390-dark.png) | Mobile card layout with 0 horizontal overflow |
 | Principals | 1440x900 | Dark | [after-principals-1440-dark.png](./after-principals-1440-dark.png) | Principal request table badges & `review` Kind unclipped |
+| Principals (scrolled right) | 1440x900 | Dark | [after-principals-cost-1440-dark.png](./after-principals-cost-1440-dark.png) | Right-scrolled split pane showing `Cost` header and unclipped per-request USD values |
 | Principals | 1280x800 | Dark | [after-principals-1280-dark.png](./after-principals-1280-dark.png) | Compact-desktop principal table unclipped (including `high` + `flex`) |
 | Upstreams | 1440x900 | Dark | [after-upstreams-1440-dark.png](./after-upstreams-1440-dark.png) | Upstream request table badges & `review` Kind unclipped |
+| Upstreams (scrolled right) | 1440x900 | Dark | [after-upstreams-cost-1440-dark.png](./after-upstreams-cost-1440-dark.png) | Right-scrolled split pane showing `Cost` header and unclipped per-request USD values |
 | Upstreams | 1280x800 | Dark | [after-upstreams-1280-dark.png](./after-upstreams-1280-dark.png) | Compact-desktop upstream table unclipped |
 
 All captures passed horizontal-overflow checks, zero console/page/HTTP errors, zero unexpected `default`/`auto` badges, zero partial badge slices, and visual inspection of every PNG. Only synthetic demo entities appear.

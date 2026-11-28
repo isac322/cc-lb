@@ -58,6 +58,11 @@
       "details": "Principals /principals at 1440x900 dark: scrollWidth=1440<=1440, 0 partial badge slices."
     },
     {
+      "name": "principals-cost-1440-dark",
+      "outcome": "passed",
+      "details": "Principals /principals scrolled right at 1440x900 dark: Cost header and $0.0042, $0.0061 visible inside scroller (1440<=1440)."
+    },
+    {
       "name": "principals-1280-dark",
       "outcome": "passed",
       "details": "Principals /principals at 1280x800 dark: scrollWidth=1280<=1280, priority/ultrafast/HIGH+flex/review all unclipped."
@@ -66,6 +71,11 @@
       "name": "upstreams-1440-dark",
       "outcome": "passed",
       "details": "Upstreams /upstreams at 1440x900 dark: scrollWidth=1440<=1440, 0 partial badge slices."
+    },
+    {
+      "name": "upstreams-cost-1440-dark",
+      "outcome": "passed",
+      "details": "Upstreams /upstreams scrolled right at 1440x900 dark: Cost header and $0.0042, $0.0061 visible inside scroller (1440<=1440)."
     },
     {
       "name": "upstreams-1280-dark",
