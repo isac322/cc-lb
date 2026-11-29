@@ -311,6 +311,7 @@ mod tests {
 
         let exhausted_with_bad_sibling = json!({
             "type": "codex.rate_limits",
+            "limit_id": "codex",
             "rate_limits": {
                 "primary": {"used_percent": 100, "window_minutes": 10080},
                 "secondary": {"used_percent": 10, "window_minutes": 60}
@@ -319,6 +320,34 @@ mod tests {
         });
         assert_eq!(
             funding_from_headers(&websocket_headers(&exhausted_with_bad_sibling).unwrap()),
+            None
+        );
+
+        let exhausted_with_empty_placeholder = json!({
+            "type": "codex.rate_limits",
+            "limit_id": "codex",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"used_percent": 0, "window_minutes": 0}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&exhausted_with_empty_placeholder).unwrap()),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        let exhausted_with_reset_only_sibling = json!({
+            "type": "codex.rate_limits",
+            "limit_id": "codex",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"reset_at": 1_900_000_000u64}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&exhausted_with_reset_only_sibling).unwrap()),
             None
         );
     }
