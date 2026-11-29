@@ -1295,12 +1295,17 @@ pub(super) fn header_snapshot_from(
             let next = value.to_str().ok();
             match provider_headers.entry(name_lc.to_owned()) {
                 std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(cc_lb_request_log::fold_codex_header_value(None, next).to_owned());
+                    slot.insert(
+                        cc_lb_request_log::fold_codex_header_value(name_lc, None, next).to_owned(),
+                    );
                 }
                 std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    let merged =
-                        cc_lb_request_log::fold_codex_header_value(Some(slot.get().as_str()), next)
-                            .to_owned();
+                    let merged = cc_lb_request_log::fold_codex_header_value(
+                        name_lc,
+                        Some(slot.get().as_str()),
+                        next,
+                    )
+                    .to_owned();
                     slot.insert(merged);
                 }
             }
@@ -1743,9 +1748,14 @@ mod lifecycle_model_identity_tests {
             rebuilt
         };
 
-        // Identical repeated credits-limit-reached must preserve the explicit denial for quota routing
-        // while keeping single-window exhausted funding as None.
-        for (first, second) in [("true", "true"), ("True", "true")] {
+        // Identical or equivalent repeated credits-limit-reached must preserve the explicit denial
+        // for quota routing while keeping single-window exhausted funding as None.
+        for (first, second) in [
+            ("true", "true"),
+            ("True", "true"),
+            ("1", "true"),
+            ("true", "1"),
+        ] {
             let mut repeated_denial = build_base();
             repeated_denial.append(
                 "x-codex-credits-limit-reached",
@@ -1782,6 +1792,48 @@ mod lifecycle_model_identity_tests {
                     "source={source} ({first},{second})"
                 );
             }
+        }
+
+        // Mixed-validity credit flags (explicit denial alongside a malformed positive flag) must
+        // fail closed for funding while preserving the explicit denial for quota routing across
+        // both raw headers and reconstructed snapshots.
+        let mut mixed_validity = HeaderMap::new();
+        mixed_validity.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        mixed_validity.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        mixed_validity.insert(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_static("true"),
+        );
+        mixed_validity.insert(
+            "x-codex-credits-unlimited",
+            HeaderValue::from_static("maybe"),
+        );
+        assert_both_adapters(
+            &mixed_validity,
+            None,
+            "mixed-validity limit-reached+unlimited",
+        );
+        for (source, map) in [
+            ("raw", mixed_validity.clone()),
+            ("snapshot", reconstruct_snapshot_headers(&mixed_validity)),
+        ] {
+            let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+            let credits = observations
+                .iter()
+                .find(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::Unified)
+                .unwrap_or_else(|| panic!("expected Unified observation for {source} mixed"));
+            assert_eq!(
+                credits.credits.as_ref().and_then(|c| c.limit_reached),
+                Some(true),
+                "source={source}"
+            );
+            assert_eq!(credits.fallback_available, Some(false), "source={source}");
         }
 
         // Conflicting repeated or non-UTF-8 credits-limit-reached must fail closed on both funding

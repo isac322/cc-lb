@@ -276,9 +276,18 @@ pub fn parse_openai_codex_quota_headers(headers: &http::HeaderMap) -> Vec<Unifie
 }
 
 fn parse_codex_credits(headers: &http::HeaderMap) -> Option<SubscriptionQuotaCredits> {
-    let has_credits = parse_codex_bool_header(headers, "x-codex-credits-has-credits").ok()?;
-    let unlimited = parse_codex_bool_header(headers, "x-codex-credits-unlimited").ok()?;
-    let limit_reached = parse_codex_bool_header(headers, "x-codex-credits-limit-reached").ok()?;
+    let has_credits_res = parse_codex_bool_header(headers, "x-codex-credits-has-credits");
+    let unlimited_res = parse_codex_bool_header(headers, "x-codex-credits-unlimited");
+    let limit_reached_res = parse_codex_bool_header(headers, "x-codex-credits-limit-reached");
+    let limit_reached_invalid = limit_reached_res.is_err();
+    let filter_availability = |res: Result<Option<bool>, ()>| match res {
+        Ok(Some(true)) if limit_reached_invalid => None,
+        Ok(value) => value,
+        Err(()) => None,
+    };
+    let has_credits = filter_availability(has_credits_res);
+    let unlimited = filter_availability(unlimited_res);
+    let limit_reached = limit_reached_res.ok().flatten();
     let balance = headers
         .get("x-codex-credits-balance")
         .and_then(|value| value.to_str().ok())

@@ -150,7 +150,7 @@ fn preserves_identical_repeated_denial_and_suppresses_conflicting_or_corrupt_cre
         map
     };
 
-    for (first, second) in [("true", "true"), ("True", "true")] {
+    for (first, second) in [("true", "true"), ("True", "true"), ("1", "true")] {
         let mut identical = base_headers();
         identical.append(
             "x-codex-credits-limit-reached",
@@ -176,6 +176,38 @@ fn preserves_identical_repeated_denial_and_suppresses_conflicting_or_corrupt_cre
             Some(true)
         );
     }
+
+    let mut mixed_validity = HeaderMap::new();
+    mixed_validity.insert(
+        "x-codex-primary-window-minutes",
+        HeaderValue::from_static("10080"),
+    );
+    mixed_validity.insert(
+        "x-codex-primary-used-percent",
+        HeaderValue::from_static("100"),
+    );
+    mixed_validity.insert(
+        "x-codex-credits-limit-reached",
+        HeaderValue::from_static("true"),
+    );
+    mixed_validity.insert(
+        "x-codex-credits-unlimited",
+        HeaderValue::from_static("maybe"),
+    );
+    let mixed_obs = parse_openai_codex_quota_headers(&mixed_validity);
+    let mixed_credits = mixed_obs
+        .iter()
+        .find(|obs| obs.window == SubscriptionQuotaWindow::Unified)
+        .expect("mixed validity must preserve explicit credit denial");
+    assert_eq!(mixed_credits.fallback_available, Some(false));
+    assert_eq!(
+        mixed_credits.credits.as_ref().and_then(|c| c.limit_reached),
+        Some(true)
+    );
+    assert_eq!(
+        mixed_credits.credits.as_ref().and_then(|c| c.unlimited),
+        None
+    );
 
     for (first, second) in [("true", "false"), ("false", "true")] {
         let mut conflicting = base_headers();

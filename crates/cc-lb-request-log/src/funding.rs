@@ -39,15 +39,46 @@ struct ParsedWindowSlots {
 /// parsers detect corruption instead of dropping the header silently).
 pub const INVALID_CODEX_HEADER_SENTINEL: &str = "\u{FFFD}";
 
+fn parse_codex_bool(value: &str) -> Option<bool> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn is_codex_bool_header(name: &str) -> bool {
+    matches!(
+        name,
+        "x-codex-credits-has-credits"
+            | "x-codex-credits-unlimited"
+            | "x-codex-credits-limit-reached"
+    )
+}
+
 /// Folds repeated `x-codex-*` header values into a single scalar value,
-/// preserving identical (trimmed, ASCII case-insensitive) duplicates and
-/// returning [`INVALID_CODEX_HEADER_SENTINEL`] when any occurrence is non-UTF-8
-/// (`None`) or repeated occurrences disagree.
-pub fn fold_codex_header_value<'a>(current: Option<&'a str>, next: Option<&'a str>) -> &'a str {
+/// preserving identical duplicates (and equivalent boolean spellings on
+/// `x-codex-credits-{has-credits,unlimited,limit-reached}`) while returning
+/// [`INVALID_CODEX_HEADER_SENTINEL`] when any occurrence is non-UTF-8 (`None`)
+/// or repeated occurrences disagree.
+pub fn fold_codex_header_value<'a>(
+    name: &str,
+    current: Option<&'a str>,
+    next: Option<&'a str>,
+) -> &'a str {
     match (current, next) {
         (_, None) => INVALID_CODEX_HEADER_SENTINEL,
         (Some(INVALID_CODEX_HEADER_SENTINEL), _) => INVALID_CODEX_HEADER_SENTINEL,
         (None, Some(val)) => val,
+        (Some(prev), Some(val)) if is_codex_bool_header(name) => {
+            match (parse_codex_bool(prev), parse_codex_bool(val)) {
+                (Some(a), Some(b)) if a == b => prev,
+                _ => INVALID_CODEX_HEADER_SENTINEL,
+            }
+        }
         (Some(prev), Some(val)) if prev.trim().eq_ignore_ascii_case(val.trim()) => prev,
         (Some(_), Some(_)) => INVALID_CODEX_HEADER_SENTINEL,
     }
@@ -140,16 +171,7 @@ pub fn funding_from_codex_header_lookup<'a>(
     let parse_optional_bool = |name| -> Option<Option<bool>> {
         match get(name) {
             None => Some(None),
-            Some(value) => {
-                let trimmed = value.trim();
-                if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
-                    Some(Some(true))
-                } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
-                    Some(Some(false))
-                } else {
-                    None
-                }
-            }
+            Some(value) => parse_codex_bool(value).map(Some),
         }
     };
     let limit_reached = parse_optional_bool("x-codex-credits-limit-reached")?.unwrap_or(false);

@@ -10,6 +10,7 @@ pub fn funding_from_headers(headers: &HeaderMap) -> Option<RequestFunding> {
         let mut merged: Option<&str> = None;
         for value in headers.get_all(name) {
             merged = Some(cc_lb_request_log::fold_codex_header_value(
+                name,
                 merged,
                 value.to_str().ok(),
             ));
