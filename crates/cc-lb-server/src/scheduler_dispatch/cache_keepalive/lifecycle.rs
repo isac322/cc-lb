@@ -176,6 +176,7 @@ pub(super) fn publish_renewal_lifecycle(
         internal_errors: Vec::new(),
         io_timings: Default::default(),
         event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
+        funding_attempt: Some(1),
         funding_ambiguous: false,
         funding: input.usage.funding,
         funding_response_id: None,

@@ -20196,4 +20196,290 @@ pub(crate) mod tests {
                 .await;
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_multiplexed_ambiguity_cleared_on_oauth_failover_and_terminal_carries_attempt_credits()
+     {
+        use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
+        use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
+        use cc_lb_control::api_keys::principal_view::{
+            DialectCache, PrincipalView, RouterPipelineCache,
+        };
+        use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
+        use cc_lb_domain::TerminalStrategy;
+        use cc_lb_request_log::RequestFunding;
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+        use cc_lb_upstream::{
+            ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer,
+            SignerError, SignerFactory, SigningCapability, UpstreamError,
+        };
+
+        struct DummySignerFactory;
+        impl ApiKeyAwareSignerFactory for DummySignerFactory {
+            fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+                Arc::new(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl SignerFactory for DummySignerFactory {
+            async fn build(
+                &self,
+                _upstream: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn Signer>, SignerError> {
+                Ok(Arc::new(DummySigner))
+            }
+        }
+        struct DummySigner;
+        #[async_trait::async_trait]
+        impl Signer for DummySigner {
+            async fn sign(
+                &self,
+                shaped: ShapedRequest,
+                capability: &mut SigningCapability,
+            ) -> Result<SignedRequest, SignerError> {
+                Ok(SignedRequest::from_shaped(shaped, capability))
+            }
+            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+                RetryDecision::Fail
+            }
+        }
+        struct UnusedDispatcher;
+        #[async_trait::async_trait]
+        impl crate::UpstreamDispatch for UnusedDispatcher {
+            async fn dispatch(
+                &self,
+                _request: SignedRequest,
+            ) -> Result<http::Response<crate::Body>, crate::DispatchError> {
+                unreachable!("unused dispatcher in ws failover funding test")
+            }
+        }
+
+        const NOW_SECS: u64 = 1_700_000_000;
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .expect("open db"),
+        );
+        storage.initialize().await.expect("migrate db");
+        let keys = Arc::new(KeyStore::new(storage));
+        let (_record, secret) = keys
+            .create(
+                DIRECT_PRINCIPAL,
+                CreateParams {
+                    label: "ws-mux-failover-credits".to_owned(),
+                    description: None,
+                    expires_at_unix_secs: None,
+                    limit_overrides: Vec::new(),
+                },
+            )
+            .await
+            .expect("issue key");
+        let pipeline = Arc::new(RouterPipelineCache {
+            user_filters: Vec::new(),
+            terminal: TerminalStrategy::FirstPick,
+            instantiation_error: None,
+            provider_filters: None,
+        });
+        let mut chains = HashMap::new();
+        chains.insert(
+            DIRECT_PRINCIPAL.to_owned(),
+            (Some(pipeline), DialectCache::Inherit),
+        );
+        let pview = Arc::new(PrincipalView::for_tests(
+            DIRECT_PRINCIPAL,
+            true,
+            vec!["*".to_owned()],
+            Vec::new(),
+            chains,
+        ));
+        let authn = Arc::new(BuiltinAuthn::new(keys, clock.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            secret.expose().parse().expect("valid auth header"),
+        );
+        let auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("auth");
+
+        let api_key_id = Uuid::from_u128(0x1111);
+        let oauth_a_id = Uuid::from_u128(0x2222);
+        let upstreams = vec![
+            UpstreamRecord {
+                id: api_key_id,
+                name: "api-key-primary".to_owned(),
+                kind: StorageRecordKind::OpenaiApiKey,
+                enabled: true,
+                ..Default::default()
+            },
+            UpstreamRecord {
+                id: oauth_a_id,
+                name: "oauth-a".to_owned(),
+                kind: StorageRecordKind::OpenaiOauth,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let dynamic = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(pview)
+            .upstream_records(upstreams)
+            .build();
+        let dynamic_view = Arc::new(DynamicViewHolder::new(dynamic));
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let mut rx = bus.attach_lifecycle_pricing(64);
+        let lifecycle = Arc::new(
+            Lifecycle::new_with_dynamic_view(
+                authn,
+                dynamic_view,
+                Arc::new(UnusedDispatcher),
+                crate::LifecycleConfig::default(),
+                clock,
+            )
+            .with_event_bus(bus),
+        );
+
+        let mut gw = ResponsesWebSocketGateway::new(lifecycle, &auth, headers, 1_024 * 1_024, 16);
+        let lane_frame = |lane: &str| {
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "type": "response.create",
+                    "stream_id": lane,
+                    "model": "gpt-6.2-sol",
+                    "service_tier": "ultrafast",
+                    "store": false,
+                    "input": [{"role": "user", "content": lane}]
+                }))
+                .unwrap(),
+            )
+        };
+        let d1 = gw
+            .client_message(auth.clone(), lane_frame("lane-1"))
+            .await
+            .expect("admit lane-1")
+            .expect("dispatch lane-1");
+        gw.assign_connection(d1.turn_id, 1, api_key_id, "api-key-primary");
+        gw.validate_send(d1.turn_id).await.expect("validate lane-1");
+        let _ = gw.sent(d1.turn_id);
+
+        let d2 = gw
+            .client_message(auth.clone(), lane_frame("lane-2"))
+            .await
+            .expect("admit lane-2")
+            .expect("dispatch lane-2");
+        let turn2_event_id = gw.turns[&d2.turn_id]
+            .prepared
+            .observer
+            .as_ref()
+            .expect("observer attached")
+            .event_id()
+            .to_owned();
+        gw.assign_connection(d2.turn_id, 1, api_key_id, "api-key-primary");
+        gw.validate_send(d2.turn_id).await.expect("validate lane-2");
+        // Multiplexing on the shared API-key socket emits pre-response attempt-1 ambiguity.
+        let _ = gw.sent(d2.turn_id);
+        assert!(gw.turns[&d2.turn_id].funding_ambiguous);
+
+        // Pre-response 429 on lane-2 triggers live failover onto OAuth candidate.
+        let rate_limited = Bytes::from(
+            serde_json::json!({
+                "type": "error",
+                "status": 429,
+                "stream_id": "lane-2",
+                "error": {"code": "rate_limit_exceeded", "message": "rate limited"}
+            })
+            .to_string(),
+        );
+        let failover = gw
+            .provider_message_with_pool_and_opcode(
+                1,
+                &rate_limited,
+                false,
+                &WsRelayPoolSnapshot::default(),
+            )
+            .await
+            .expect("429 fails over");
+        assert_eq!(failover.dispatches.len(), 1);
+        assert_eq!(failover.dispatches[0].candidates[0].upstream_id, oauth_a_id);
+
+        gw.mark_failover_replacement_dialed(d2.turn_id);
+        gw.assign_connection(d2.turn_id, 2, oauth_a_id, "oauth-a");
+        gw.validate_send(d2.turn_id)
+            .await
+            .expect("validate failover send on oauth");
+        assert_eq!(gw.turns[&d2.turn_id].attempt_num, 2);
+        let _ = gw.sent(d2.turn_id);
+
+        for frame in [
+            Bytes::from_static(
+                br#"{"type":"response.created","stream_id":"lane-2","response":{"id":"resp_ws_failover_credits","status":"in_progress","store":false}}"#,
+            ),
+            Bytes::from_static(
+                br#"{"type":"codex.rate_limits","stream_id":"lane-2","response_id":"resp_ws_failover_credits","limit_id":"codex","primary":{"window_minutes":300,"used_percent":100.0},"secondary":{"window_minutes":10080,"used_percent":50.0},"credits":{"has_credits":true,"unlimited":false,"balance":"5.00"}}"#,
+            ),
+            Bytes::from_static(
+                br#"{"type":"response.completed","stream_id":"lane-2","response":{"id":"resp_ws_failover_credits","status":"completed","service_tier":"ultrafast","usage":{"input_tokens":100,"output_tokens":100}}}"#,
+            ),
+        ] {
+            assert!(
+                gw.provider_message_with_pool_and_opcode(
+                    2,
+                    &frame,
+                    false,
+                    &WsRelayPoolSnapshot::default(),
+                )
+                .await
+                .expect("oauth response frame")
+                .forward
+            );
+        }
+        gw.finish_turn(d1.turn_id, None);
+
+        let mut saw_attempt1_ambig = false;
+        let mut saw_attempt2 = false;
+        let mut terminal = None;
+        while let Ok(event) = rx.try_recv() {
+            if event.event_id() != &turn2_event_id {
+                continue;
+            }
+            match event {
+                LifecycleEvent::RequestFundingObserved {
+                    attempt_num: 1,
+                    ambiguous: true,
+                    ..
+                } => saw_attempt1_ambig = true,
+                LifecycleEvent::UpstreamAttempt { attempt_num: 2, .. } => saw_attempt2 = true,
+                LifecycleEvent::RequestTerminated {
+                    funding_attempt,
+                    funding_ambiguous,
+                    funding,
+                    funding_response_id,
+                    upstream_kind,
+                    ..
+                } => {
+                    terminal = Some((
+                        funding_attempt,
+                        funding_ambiguous,
+                        funding,
+                        funding_response_id,
+                        upstream_kind,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_attempt1_ambig);
+        assert!(saw_attempt2);
+        assert_eq!(
+            terminal,
+            Some((
+                Some(2),
+                false,
+                Some(RequestFunding::CreditsEstimated),
+                None,
+                Some("openai_oauth".to_owned()),
+            ))
+        );
+    }
 }

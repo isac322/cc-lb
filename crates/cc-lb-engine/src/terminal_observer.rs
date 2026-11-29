@@ -561,6 +561,39 @@ impl LifecycleContext {
         self.lock_state().protocol = Some(protocol);
     }
 
+    pub(crate) fn set_retained_http_funding(
+        &self,
+        attempt_num: u32,
+        status: StatusCode,
+        headers: &cc_lb_request_log::HeaderSnapshot,
+    ) {
+        let target_attempt = attempt_num.max(1);
+        if target_attempt != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        let is_2xx = status.is_success();
+        let has_codex_headers = is_2xx
+            && headers
+                .provider_headers
+                .keys()
+                .any(|key| key.starts_with("x-codex-"));
+        let funding = if has_codex_headers {
+            cc_lb_request_log::funding_from_header_snapshot(headers)
+        } else {
+            None
+        };
+        let mut state = self.lock_state();
+        if target_attempt != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        self.inner.funding_ambiguous.store(false, Ordering::Release);
+        self.inner.funding_recorded.store(true, Ordering::Release);
+        state.funding = funding;
+        state.funding_response_id = None;
+        state.funding_2xx_seen = is_2xx;
+        state.funding_header_seen = has_codex_headers;
+    }
+
     pub(crate) fn record_attempt_funding(
         &self,
         attempt_num: u32,
@@ -609,7 +642,7 @@ impl LifecycleContext {
                 self.inner.funding_ambiguous.store(true, Ordering::Release);
                 state.funding = None;
                 state.funding_response_id = None;
-                self.inner.funding_recorded.store(false, Ordering::Release);
+                self.inner.funding_recorded.store(true, Ordering::Release);
             }
         }
     }
@@ -1205,11 +1238,20 @@ impl Inner {
                 ambiguous: true,
                 ..
             } if *attempt_num == self.funding_attempt.load(Ordering::Acquire) => {
-                self.funding_ambiguous.store(true, Ordering::Release);
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                if *attempt_num == self.funding_attempt.load(Ordering::Acquire) {
+                    self.funding_ambiguous.store(true, Ordering::Release);
+                    state.funding = None;
+                    state.funding_response_id = None;
+                    self.funding_recorded.store(true, Ordering::Release);
+                }
             }
             LifecycleEvent::RequestFundingObserved {
                 attempt_num,
-                funding: Some(funding),
+                funding,
                 response_id,
                 ambiguous: false,
                 ..
@@ -1218,9 +1260,11 @@ impl Inner {
                     .state
                     .lock()
                     .expect("terminal observer state mutex poisoned");
-                state.funding = Some(*funding);
-                state.funding_response_id = response_id.clone();
-                self.funding_recorded.store(true, Ordering::Release);
+                if *attempt_num == self.funding_attempt.load(Ordering::Acquire) {
+                    state.funding = *funding;
+                    state.funding_response_id = response_id.clone();
+                    self.funding_recorded.store(true, Ordering::Release);
+                }
             }
             LifecycleEvent::UpstreamQuotaFrameObserved {
                 matched_response_id: None,
@@ -1289,6 +1333,7 @@ impl Inner {
             for event in pending {
                 self.bus.publish_lifecycle(event);
             }
+            let funding_attempt = Some(self.funding_attempt.load(Ordering::Acquire).max(1));
             let funding_ambiguous = self.funding_ambiguous.load(Ordering::Acquire);
             let funding = (!funding_ambiguous).then_some(state.funding).flatten();
             let funding_response_id = if !funding_ambiguous && funding.is_some() {
@@ -1317,6 +1362,7 @@ impl Inner {
                     finalize_ms: state.finalize_ms,
                     internal_errors: state.internal_errors.clone(),
                     event_kind: state.event_kind,
+                    funding_attempt,
                     funding_ambiguous,
                     funding,
                     funding_response_id,
@@ -3458,5 +3504,128 @@ mod tests {
             ),
             (None, None, false)
         );
+    }
+
+    #[tokio::test]
+    async fn terminal_snapshot_reports_funding_attempt_and_retained_http_funding_override() {
+        use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+
+        let mut credits_headers = HeaderSnapshot::default();
+        credits_headers.provider_headers.insert(
+            "x-codex-primary-window-minutes".to_owned(),
+            "300".to_owned(),
+        );
+        credits_headers
+            .provider_headers
+            .insert("x-codex-primary-used-percent".to_owned(), "100".to_owned());
+        credits_headers.provider_headers.insert(
+            "x-codex-secondary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        );
+        credits_headers
+            .provider_headers
+            .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+        credits_headers
+            .provider_headers
+            .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+        credits_headers
+            .provider_headers
+            .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+
+        let started_with = |event_id: &str, headers| LifecycleEvent::UpstreamResponseStarted {
+            event_id: event_id.to_owned(),
+            status: 200,
+            headers,
+            bulkhead_wait_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            shape_ms: None,
+            sign_ms: None,
+            upstream_ttfb_ms: None,
+            observed_at_unix_millis: None,
+            protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+        };
+
+        let bus = Arc::new(InMemoryBus::new());
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let read_terminated = |rx: &mut tokio::sync::broadcast::Receiver<LifecycleEvent>| {
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    funding_attempt,
+                    funding_ambiguous,
+                    funding,
+                    funding_response_id,
+                    ..
+                } = event
+                {
+                    observed = Some((
+                        funding_attempt,
+                        funding_ambiguous,
+                        funding,
+                        funding_response_id,
+                    ));
+                }
+            }
+            observed.expect("RequestTerminated emitted")
+        };
+
+        // 1) Retained Credits HTTP response clears prior same-attempt ambiguity and reports attempt 1.
+        {
+            let mut rx = subscribe(&bus);
+            let observer = LifecycleContext::new(
+                "req_retained_credits".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                event_id: observer.event_id().to_owned(),
+                attempt_num: 1,
+                upstream_id: Uuid::new_v4(),
+            });
+            observer.emit_lifecycle(started_with(observer.event_id(), HeaderSnapshot::default()));
+            observer.emit_lifecycle(started_with(observer.event_id(), credits_headers.clone()));
+            observer.set_retained_http_funding(1, StatusCode::OK, &credits_headers);
+            // Mismatched attempt number must be ignored without clobbering attempt 1 state.
+            observer.set_retained_http_funding(2, StatusCode::OK, &HeaderSnapshot::default());
+            observer.finish();
+
+            assert_eq!(
+                read_terminated(&mut rx),
+                (Some(1), false, Some(RequestFunding::CreditsEstimated), None)
+            );
+        }
+
+        // 2) Retained headerless HTTP response clears prior Credits ambiguity and reports None,
+        //    and UpstreamAttempt(2) advances terminal `funding_attempt` to Some(2).
+        {
+            let mut rx = subscribe(&bus);
+            let observer = LifecycleContext::new(
+                "req_retained_headerless_and_attempt2".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                event_id: observer.event_id().to_owned(),
+                attempt_num: 1,
+                upstream_id: Uuid::new_v4(),
+            });
+            observer.emit_lifecycle(started_with(observer.event_id(), credits_headers.clone()));
+            observer.emit_lifecycle(started_with(observer.event_id(), HeaderSnapshot::default()));
+            observer.set_retained_http_funding(1, StatusCode::OK, &HeaderSnapshot::default());
+            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                event_id: observer.event_id().to_owned(),
+                attempt_num: 2,
+                upstream_id: Uuid::new_v4(),
+            });
+            // Mismatched attempt 1 override must be ignored once attempt 2 started.
+            observer.set_retained_http_funding(1, StatusCode::OK, &credits_headers);
+            observer.finish();
+
+            assert_eq!(read_terminated(&mut rx), (Some(2), false, None, None));
+        }
     }
 }

@@ -183,6 +183,7 @@ fn handle_event(
     }
 
     if let LifecycleEvent::RequestTerminated {
+        funding_attempt,
         funding_ambiguous,
         funding,
         funding_response_id,
@@ -196,10 +197,26 @@ fn handle_event(
                 partial.upstream_kind = Some(upstream_kind);
                 partial.openai_enterprise_plan = openai_enterprise_plan;
             }
-            partial.funding_ambiguous |= funding_ambiguous;
-            if !partial.funding_ambiguous && funding.is_some() {
-                partial.funding = funding;
-                partial.funding_response_id = funding_response_id;
+            if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
+                if terminal_attempt >= partial.funding_attempt {
+                    partial.funding_attempt = terminal_attempt;
+                    partial.funding_ambiguous = funding_ambiguous;
+                    if funding_ambiguous {
+                        partial.funding = None;
+                        partial.funding_response_id = None;
+                    } else {
+                        partial.funding = funding;
+                        partial.funding_response_id = funding_response_id;
+                    }
+                    partial.funding_2xx_seen = false;
+                    partial.funding_header_seen = false;
+                }
+            } else {
+                partial.funding_ambiguous |= funding_ambiguous;
+                if !partial.funding_ambiguous && funding.is_some() {
+                    partial.funding = funding;
+                    partial.funding_response_id = funding_response_id;
+                }
             }
             if let Some(breakdown) = compute_cost(&partial) {
                 bus.publish_lifecycle(LifecycleEvent::Priced {
@@ -744,6 +761,7 @@ mod tests {
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -798,6 +816,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -893,6 +912,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -1017,6 +1037,7 @@ mod tests {
                             io_timings: Default::default(),
                             upstream_body_ms: None,
                             event_kind: None,
+                            funding_attempt: None,
                             funding_ambiguous: false,
                             funding: None,
                             funding_response_id: None,

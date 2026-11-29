@@ -6126,6 +6126,13 @@ impl Lifecycle {
                 retry_body = Some(next);
             }
             response = inspected;
+            if let Some(observer) = observer.as_ref() {
+                observer.set_retained_http_funding(
+                    attempt_num,
+                    response.status(),
+                    &header_snapshot_from(response.headers(), routed.record.kind),
+                );
+            }
         }
 
         let proxy_setup_ms = duration_to_ms(dispatch_started.saturating_duration_since(started));

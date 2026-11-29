@@ -10476,3 +10476,217 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
         assert_eq!(route_ent, Some(expected_route_enterprise));
     }
 }
+
+#[tokio::test]
+async fn openai_oauth_truncation_retry_binds_terminal_funding_to_retained_response() {
+    use cc_lb_request_log::RequestFunding;
+
+    struct NoopAffinityStore;
+    #[async_trait]
+    impl UpstreamAffinityStore for NoopAffinityStore {
+        async fn resolve_upstream_affinities(
+            &self,
+            _keys: &[UpstreamAffinityKey],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<Vec<UpstreamAffinityBinding>> {
+            Ok(Vec::new())
+        }
+
+        async fn read_upstream_owner_epoch(
+            &self,
+            _upstream_id: cc_lb_storage_api::UpstreamRecordId,
+            _expected_spec_revision: u64,
+        ) -> cc_lb_storage_api::StorageResult<Option<u64>> {
+            Ok(Some(0))
+        }
+
+        async fn bind_upstream_affinities(
+            &self,
+            _bindings: &[UpstreamAffinityBinding],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<()> {
+            Ok(())
+        }
+
+        async fn purge_expired_upstream_affinities(
+            &self,
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+            _batch_size: usize,
+        ) -> cc_lb_storage_api::StorageResult<u64> {
+            Ok(0)
+        }
+    }
+
+    let overflow_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_trunc_ovf\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_trunc_ovf\",\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"overflow\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120},\"output\":[]}}\n\n",
+    );
+    let ok_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_trunc_ok\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_trunc_ok\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":60,\"output_tokens\":15,\"total_tokens\":75},\"output\":[]}}\n\n",
+    );
+
+    #[derive(Clone, Copy)]
+    enum RetryKind {
+        Ok,
+        ReadError,
+    }
+
+    let build_sse_response = |with_credits: bool, kind: RetryKind| {
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream");
+        if with_credits {
+            builder = builder
+                .header("x-codex-primary-window-minutes", "300")
+                .header("x-codex-primary-used-percent", "100")
+                .header("x-codex-secondary-window-minutes", "10080")
+                .header("x-codex-secondary-used-percent", "50")
+                .header("x-codex-credits-has-credits", "true")
+                .header("x-codex-credits-balance", "5.00");
+        }
+        let body = match kind {
+            RetryKind::Ok => Body::from(ok_sse),
+            RetryKind::ReadError => Body::from_stream(async_stream::stream! {
+                yield Err::<Bytes, _>(std::io::Error::other("injected retry body read error"));
+            }),
+        };
+        builder.body(body).expect("response builds")
+    };
+    let build_overflow_response = |with_credits: bool| {
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream");
+        if with_credits {
+            builder = builder
+                .header("x-codex-primary-window-minutes", "300")
+                .header("x-codex-primary-used-percent", "100")
+                .header("x-codex-secondary-window-minutes", "10080")
+                .header("x-codex-secondary-used-percent", "50")
+                .header("x-codex-credits-has-credits", "true")
+                .header("x-codex-credits-balance", "5.00");
+        }
+        builder
+            .body(Body::from(overflow_sse))
+            .expect("overflow response")
+    };
+
+    for (tag, initial_credits, retry_credits, retry_kind, expected_funding) in [
+        (
+            "headerless-overflow-to-credits-success",
+            false,
+            true,
+            RetryKind::Ok,
+            Some(RequestFunding::CreditsEstimated),
+        ),
+        (
+            "credits-overflow-retains-initial-on-headerless-retry-error",
+            true,
+            false,
+            RetryKind::ReadError,
+            Some(RequestFunding::CreditsEstimated),
+        ),
+        (
+            "headerless-overflow-retains-initial-on-credits-retry-error",
+            false,
+            true,
+            RetryKind::ReadError,
+            None,
+        ),
+        (
+            "credits-overflow-to-headerless-success",
+            true,
+            false,
+            RetryKind::Ok,
+            None,
+        ),
+    ] {
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let mut rx = subscribe_lifecycle(&bus);
+        let mut record = upstream_record_with_kind(StorageRecordKind::OpenaiOauth);
+        record.id = Uuid::new_v4();
+        let view = provenance_view(
+            failure_principal_view(
+                "principal-test",
+                (
+                    None,
+                    cc_lb_control::api_keys::principal_view::DialectCache::Explicit(
+                        cc_lb_control::api_keys::principal_view::ShapePluginCache {
+                            dialect: Arc::new(RawPassthroughDialect {
+                                base_url: Url::parse("https://chatgpt.com/backend-api/codex")
+                                    .expect("test URL parses"),
+                                openai_oauth: true,
+                            }),
+                        },
+                    ),
+                ),
+            ),
+            Arc::new(TestSignerFactory),
+            vec![record],
+        );
+        let dispatcher = Arc::new(QueueDispatch::new(vec![
+            Ok(build_overflow_response(initial_credits)),
+            Ok(build_sse_response(retry_credits, retry_kind)),
+        ]));
+        let lifecycle = provenance_lifecycle(view, dispatcher.clone(), &bus)
+            .with_upstream_affinity_store(Arc::new(NoopAffinityStore));
+
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/v1/responses")
+            .header("x-api-key", failure_key_fixture().plaintext.as_str())
+            .body(Bytes::from_static(
+                br#"{"model":"gpt-6.2-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}],"stream":true,"store":false,"truncation":"auto"}"#,
+            ))
+            .expect("request builds");
+        let auth = lifecycle
+            .authenticate(req.headers())
+            .await
+            .expect("request authenticates");
+        let response = lifecycle
+            .handle(req, &auth)
+            .await
+            .expect("lifecycle handles request");
+        let (status, body) = collect_response_body(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{tag}: body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(dispatcher.call_count(), 2, "{tag}");
+
+        let events = drain_events(&mut rx);
+        let terminal = events
+            .iter()
+            .find_map(|event| match event {
+                cc_lb_lifecycle::LifecycleEvent::RequestTerminated {
+                    funding_attempt,
+                    funding_ambiguous,
+                    funding,
+                    upstream_kind,
+                    ..
+                } => Some((
+                    *funding_attempt,
+                    *funding_ambiguous,
+                    *funding,
+                    upstream_kind.clone(),
+                )),
+                _ => None,
+            })
+            .expect("RequestTerminated emitted");
+        assert_eq!(
+            terminal,
+            (
+                Some(1),
+                false,
+                expected_funding,
+                Some("openai_oauth".to_owned()),
+            ),
+            "{tag}: events={events:?}"
+        );
+    }
+}

@@ -313,6 +313,7 @@ fn lifecycle_event(profile: Profile, op: EventOp) -> LifecycleEvent {
             io_timings: Default::default(),
             upstream_body_ms: Some(profile.token_base() + 10),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,

@@ -699,6 +699,7 @@ fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: true,
             funding: None,
             funding_response_id: None,
@@ -1225,6 +1226,7 @@ fn openai_oauth_terminal_funding_recovers_dropped_quota_frame_when_response_id_m
                     io_timings: Default::default(),
                     upstream_body_ms: None,
                     event_kind: None,
+                    funding_attempt: None,
                     funding_ambiguous: terminal_funding_ambiguous,
                     funding: Some(RequestFunding::CreditsEstimated),
                     funding_response_id: Some("resp_ws_1".to_owned()),
@@ -1377,6 +1379,7 @@ fn openai_oauth_terminal_funding_prices_credits_when_stream_completed_is_dropped
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: funding_response_id.map(str::to_owned),
@@ -1581,6 +1584,7 @@ fn openai_oauth_terminal_routed_context_recovers_dropped_route_and_rejects_unest
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -1719,6 +1723,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -1826,6 +1831,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -1938,6 +1944,7 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: None,
@@ -2073,6 +2080,7 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: true,
                 funding: None,
                 funding_response_id: None,
@@ -2080,6 +2088,374 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::Http),
+            },
+        );
+        let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
+            panic!("expected Priced event");
+        };
+        assert_eq!(cost.total_micros, Some(72_000_000));
+    }
+}
+
+#[test]
+fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguity() {
+    use crate::catalog_parser::parse_litellm_json;
+    use cc_lb_lifecycle::{RouteInfo, TerminationReason, UsageSnapshot, UsageSource};
+    use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+    use uuid::Uuid;
+
+    struct RestoreCatalog(std::sync::Arc<crate::CatalogSnapshot>);
+    impl Drop for RestoreCatalog {
+        fn drop(&mut self) {
+            crate::global_catalog().install_snapshot(self.0.as_ref().clone());
+        }
+    }
+
+    let _guard = crate::GLOBAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = RestoreCatalog(crate::global_catalog().current());
+    let catalog_json = serde_json::json!({
+        "gpt-6.2-sol": {
+            "litellm_provider": "openai",
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.000010,
+            "input_cost_per_token_ultrafast": 0.000006,
+            "output_cost_per_token_ultrafast": 0.000030
+        }
+    });
+    crate::global_catalog().install_snapshot(
+        parse_litellm_json(
+            &serde_json::to_vec(&catalog_json).unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse openai catalog"),
+    );
+
+    let route_for = |event_id: &str, kind: &str| LifecycleEvent::RouteCompleted {
+        event_id: event_id.to_owned(),
+        result: Ok(RouteInfo {
+            cache_breakpoints: None,
+            cache_prefix_hash: None,
+            upstream_id: Uuid::nil(),
+            upstream_name: kind.to_owned(),
+            model: Some("gpt-6.2-sol".to_owned()),
+            upstream_kind: Some(kind.to_owned()),
+            route_ms: None,
+            routing_trace: None,
+            predicted_cache_read_tokens: None,
+            matched_v3_cache_key: None,
+            breakpoint_content_block_index: None,
+            matched_content_block_index: None,
+            lookback_distance: None,
+            predicted_cache_creation_tokens_5m: None,
+            predicted_cache_creation_tokens_1h: None,
+            token_estimate_source: None,
+            cache_value_micros: None,
+            formula_winner_upstream_id: None,
+            kept_upstream_id: None,
+            quota_urgency_5h: None,
+            quota_urgency_7d: None,
+            quota_urgency_combined: None,
+            quota_warning_multiplier: None,
+            openai_enterprise_plan: false,
+        }),
+        routing_trace: None,
+    };
+
+    let usage_event = |event_id: &str| LifecycleEvent::UsageObserved {
+        event_id: event_id.to_owned(),
+        usage: UsageSnapshot {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            service_tier: Some("ultrafast".to_owned()),
+            ..UsageSnapshot::default()
+        },
+        source: UsageSource::Final,
+    };
+
+    let credits_headers = || {
+        let mut headers = HeaderSnapshot::default();
+        headers.provider_headers.insert(
+            "x-codex-primary-window-minutes".to_owned(),
+            "300".to_owned(),
+        );
+        headers
+            .provider_headers
+            .insert("x-codex-primary-used-percent".to_owned(), "100".to_owned());
+        headers.provider_headers.insert(
+            "x-codex-secondary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        );
+        headers
+            .provider_headers
+            .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+        headers
+            .provider_headers
+            .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+        headers
+            .provider_headers
+            .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+        headers
+    };
+
+    let bus = super::tests::TestBus::new();
+
+    // 1) WS attempt-1 ambiguity + dropped `UpstreamAttempt(2)` + attempt-2 verified terminal Credits => 3x (36M).
+    // 2) Same with attempt-2 `funding_ambiguous: true` => 6x Included (72M).
+    // 3) Attempt-1 Credits + dropped `UpstreamAttempt(2)` + attempt-2 `funding: None` => 6x Included (72M).
+    // 4) Attempt-2 unvalidated `funding_response_id` without matching `StreamCompleted` => 6x Included (72M).
+    for (tag, prior_ambiguous, prior_funding, term_ambig, term_funding, term_resp_id, expected) in [
+        (
+            "ws-failover-clears-ambiguity",
+            true,
+            None,
+            false,
+            Some(RequestFunding::CreditsEstimated),
+            None,
+            36_000_000_i64,
+        ),
+        (
+            "ws-failover-attempt2-still-ambiguous",
+            true,
+            None,
+            true,
+            None,
+            None,
+            72_000_000_i64,
+        ),
+        (
+            "ws-failover-clears-prior-credits",
+            false,
+            Some(RequestFunding::CreditsEstimated),
+            false,
+            None,
+            None,
+            72_000_000_i64,
+        ),
+        (
+            "ws-failover-unvalidated-resp-id-fails-closed",
+            true,
+            None,
+            false,
+            Some(RequestFunding::CreditsEstimated),
+            Some("resp_ws_2"),
+            72_000_000_i64,
+        ),
+    ] {
+        let mut rx = bus.subscribe_lifecycle();
+        let mut partials = HashMap::new();
+        handle_event(&bus, &mut partials, 16, route_for(tag, "openai_key"));
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::UpstreamAttempt {
+                event_id: tag.to_owned(),
+                attempt_num: 1,
+                upstream_id: Uuid::nil(),
+            },
+        );
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::RequestFundingObserved {
+                event_id: tag.to_owned(),
+                attempt_num: 1,
+                funding: prior_funding,
+                response_id: None,
+                ambiguous: prior_ambiguous,
+            },
+        );
+        // `UpstreamAttempt(2)` and replacement `RouteCompleted` are both dropped before usage & terminal.
+        handle_event(&bus, &mut partials, 16, usage_event(tag));
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::RequestTerminated {
+                event_id: tag.to_owned(),
+                reason: TerminationReason::Success,
+                client_status: 200,
+                duration_ms: 1,
+                first_body_chunk_ms: None,
+                first_content_delta_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                internal_errors: Vec::new(),
+                proxy_setup_ms: None,
+                request_body_read_ms: None,
+                request_body_bytes: None,
+                finalize_ms: None,
+                setup_timings: Default::default(),
+                io_timings: Default::default(),
+                upstream_body_ms: None,
+                event_kind: None,
+                funding_attempt: Some(2),
+                funding_ambiguous: term_ambig,
+                funding: term_funding,
+                funding_response_id: term_resp_id.map(str::to_owned),
+                upstream_kind: Some("openai_oauth".to_owned()),
+                openai_enterprise_plan: false,
+                upstream_ttfb_ms: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
+            },
+        );
+        let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
+            panic!("expected Priced event");
+        };
+        assert_eq!(cost.total_micros, Some(expected), "{tag}");
+    }
+
+    // 5) HTTP truncation same-attempt override: headerless 200 + Credits 200 sets `funding_ambiguous`
+    //    on attempt 1, then retained-response terminal `funding_attempt: Some(1)` overrides to 3x (36M).
+    {
+        let mut rx = bus.subscribe_lifecycle();
+        let mut partials = HashMap::new();
+        let eid = "http-truncation-override-credits";
+        handle_event(&bus, &mut partials, 16, route_for(eid, "openai_oauth"));
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::UpstreamAttempt {
+                event_id: eid.to_owned(),
+                attempt_num: 1,
+                upstream_id: Uuid::nil(),
+            },
+        );
+        for headers in [HeaderSnapshot::default(), credits_headers()] {
+            handle_event(
+                &bus,
+                &mut partials,
+                16,
+                LifecycleEvent::UpstreamResponseStarted {
+                    event_id: eid.to_owned(),
+                    status: 200,
+                    headers,
+                    bulkhead_wait_ms: None,
+                    dns_ms: None,
+                    connect_ms: None,
+                    connection_reused: None,
+                    shape_ms: None,
+                    sign_ms: None,
+                    upstream_ttfb_ms: None,
+                    observed_at_unix_millis: None,
+                    protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                },
+            );
+        }
+        assert!(partials[eid].funding_ambiguous);
+        handle_event(&bus, &mut partials, 16, usage_event(eid));
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::RequestTerminated {
+                event_id: eid.to_owned(),
+                reason: TerminationReason::Success,
+                client_status: 200,
+                duration_ms: 1,
+                first_body_chunk_ms: None,
+                first_content_delta_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                internal_errors: Vec::new(),
+                proxy_setup_ms: None,
+                request_body_read_ms: None,
+                request_body_bytes: None,
+                finalize_ms: None,
+                setup_timings: Default::default(),
+                io_timings: Default::default(),
+                upstream_body_ms: None,
+                event_kind: None,
+                funding_attempt: Some(1),
+                funding_ambiguous: false,
+                funding: Some(RequestFunding::CreditsEstimated),
+                funding_response_id: None,
+                upstream_kind: Some("openai_oauth".to_owned()),
+                openai_enterprise_plan: false,
+                upstream_ttfb_ms: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+            },
+        );
+        let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
+            panic!("expected Priced event");
+        };
+        assert_eq!(cost.total_micros, Some(36_000_000));
+    }
+
+    // 6) HTTP truncation same-attempt override when retained response is headerless while initial
+    //    Credits 200 arrived (second `UpstreamResponseStarted` dropped): clears stale Credits to 6x (72M).
+    {
+        let mut rx = bus.subscribe_lifecycle();
+        let mut partials = HashMap::new();
+        let eid = "http-truncation-override-headerless";
+        handle_event(&bus, &mut partials, 16, route_for(eid, "openai_oauth"));
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::UpstreamAttempt {
+                event_id: eid.to_owned(),
+                attempt_num: 1,
+                upstream_id: Uuid::nil(),
+            },
+        );
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::UpstreamResponseStarted {
+                event_id: eid.to_owned(),
+                status: 200,
+                headers: credits_headers(),
+                bulkhead_wait_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                shape_ms: None,
+                sign_ms: None,
+                upstream_ttfb_ms: None,
+                observed_at_unix_millis: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+            },
+        );
+        handle_event(&bus, &mut partials, 16, usage_event(eid));
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::RequestTerminated {
+                event_id: eid.to_owned(),
+                reason: TerminationReason::Success,
+                client_status: 200,
+                duration_ms: 1,
+                first_body_chunk_ms: None,
+                first_content_delta_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                internal_errors: Vec::new(),
+                proxy_setup_ms: None,
+                request_body_read_ms: None,
+                request_body_bytes: None,
+                finalize_ms: None,
+                setup_timings: Default::default(),
+                io_timings: Default::default(),
+                upstream_body_ms: None,
+                event_kind: None,
+                funding_attempt: Some(1),
+                funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
+                upstream_kind: Some("openai_oauth".to_owned()),
+                openai_enterprise_plan: false,
+                upstream_ttfb_ms: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
             },
         );
         let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {

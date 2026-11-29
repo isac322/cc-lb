@@ -1242,6 +1242,7 @@ async fn handle_event(
         io_timings,
         internal_errors,
         event_kind,
+        funding_attempt,
         funding_ambiguous,
         funding,
         funding_response_id,
@@ -1273,6 +1274,9 @@ async fn handle_event(
             partial.connect_ms = *connect_ms;
             partial.connection_reused = *connection_reused;
             partial.internal_errors = internal_errors.clone();
+            if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
+                partial.funding_attempt = terminal_attempt;
+            }
             partial.funding_ambiguous = *funding_ambiguous;
             if !partial.funding_ambiguous && funding.is_some() {
                 partial.funding = *funding;
@@ -1323,10 +1327,26 @@ async fn handle_event(
         // authoritative.
         partial.event_kind = partial.event_kind.or(*event_kind);
         partial.protocol = partial.protocol.or(*protocol);
-        partial.funding_ambiguous |= *funding_ambiguous;
-        if !partial.funding_ambiguous && funding.is_some() {
-            partial.funding = *funding;
-            partial.funding_response_id = funding_response_id.clone();
+        if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
+            if terminal_attempt >= partial.funding_attempt {
+                partial.funding_attempt = terminal_attempt;
+                partial.funding_ambiguous = *funding_ambiguous;
+                if *funding_ambiguous {
+                    partial.funding = None;
+                    partial.funding_response_id = None;
+                } else {
+                    partial.funding = *funding;
+                    partial.funding_response_id = funding_response_id.clone();
+                }
+                partial.funding_2xx_seen = false;
+                partial.funding_header_seen = false;
+            }
+        } else {
+            partial.funding_ambiguous |= *funding_ambiguous;
+            if !partial.funding_ambiguous && funding.is_some() {
+                partial.funding = *funding;
+                partial.funding_response_id = funding_response_id.clone();
+            }
         }
         if let Some(upstream_kind) = upstream_kind {
             partial.terminal_upstream_kind = Some(upstream_kind.clone());
@@ -2824,6 +2844,7 @@ mod tests {
                         io_timings: Default::default(),
                         upstream_body_ms: None,
                         event_kind: None,
+                        funding_attempt: None,
                         funding_ambiguous: false,
                         funding: None,
                         funding_response_id: None,
@@ -2921,6 +2942,7 @@ mod tests {
                         io_timings: Default::default(),
                         upstream_body_ms: None,
                         event_kind: None,
+                        funding_attempt: None,
                         funding_ambiguous: false,
                         funding: None,
                         funding_response_id: None,
@@ -3038,6 +3060,7 @@ mod tests {
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous,
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: Some("resp_ws_1".to_owned()),
@@ -3262,6 +3285,7 @@ mod tests {
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -3342,6 +3366,7 @@ mod tests {
                 connection_reused: None,
                 internal_errors: Vec::new(),
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -3379,6 +3404,7 @@ mod tests {
                 connection_reused: None,
                 internal_errors: Vec::new(),
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -3474,6 +3500,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -3550,6 +3577,7 @@ mod tests {
                 connection_reused: None,
                 internal_errors: Vec::new(),
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -3616,6 +3644,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -3673,6 +3702,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -3730,6 +3760,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -3776,6 +3807,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -3825,6 +3857,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -3878,6 +3911,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -3936,6 +3970,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4001,6 +4036,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4070,6 +4106,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4124,6 +4161,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4434,6 +4472,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4478,6 +4517,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4535,6 +4575,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4615,6 +4656,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4666,6 +4708,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: Some(4),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -4916,6 +4959,7 @@ mod tests {
                 request_body_bytes: None,
                 finalize_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -5231,6 +5275,7 @@ mod tests {
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -5308,6 +5353,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -5537,6 +5583,7 @@ mod tests {
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
@@ -5652,6 +5699,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -5907,6 +5955,7 @@ mod tests {
             },
             upstream_body_ms: Some(12),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -6106,6 +6155,7 @@ mod tests {
             connection_reused: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -6240,6 +6290,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -6622,6 +6673,7 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -7713,6 +7765,7 @@ mod tests {
                     io_timings: Default::default(),
                     upstream_body_ms: None,
                     event_kind: None,
+                    funding_attempt: None,
                     funding_ambiguous: false,
                     funding: None,
                     funding_response_id: None,
@@ -7776,6 +7829,7 @@ mod tests {
                     upstream_ttfb_ms: terminal_ttfb,
                     upstream_body_ms: Some(50),
                     event_kind: None,
+                    funding_attempt: None,
                     funding_ambiguous: false,
                     funding: None,
                     funding_response_id: None,
@@ -7866,6 +7920,7 @@ mod tests {
             finalize_ms: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
@@ -7897,6 +7952,357 @@ mod tests {
             row.error_code.as_deref(),
             Some("terminated_without_partial")
         );
+    }
+
+    #[test]
+    fn assembler_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguity() {
+        use cc_lb_pricing::{CatalogSnapshot, CatalogStatus, Pricing, TierRate, UsdPerMillion};
+        use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+        use std::collections::BTreeMap;
+
+        struct RestoreCatalog(std::sync::Arc<CatalogSnapshot>);
+        impl Drop for RestoreCatalog {
+            fn drop(&mut self) {
+                cc_lb_pricing::global_catalog().install_snapshot(self.0.as_ref().clone());
+            }
+        }
+
+        let _catalog_guard = GLOBAL_CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = cc_lb_pricing::global_catalog().current();
+        let _restore = RestoreCatalog(prev.clone());
+        let mut snap = prev.as_ref().clone();
+        snap.status = CatalogStatus::Ok;
+        snap.models.insert(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                native: None,
+                by_tier: BTreeMap::from([(
+                    "ultrafast".to_owned(),
+                    TierRate {
+                        input_per_million_usd: UsdPerMillion::from_whole_usd(6),
+                        output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    },
+                )]),
+            },
+        );
+        cc_lb_pricing::global_catalog().install_snapshot(snap);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let store = CapturingStore::default();
+                let metrics = noop_metrics();
+                let mut writer = RowWriter::default();
+                let mut partials = HashMap::new();
+
+                let route_event = |event_id: &EventId, kind: &str| LifecycleEvent::RouteCompleted {
+                    event_id: event_id.clone(),
+                    result: Ok(cc_lb_lifecycle::RouteInfo {
+                        cache_breakpoints: None,
+                        cache_prefix_hash: None,
+                        upstream_id: uuid::Uuid::nil(),
+                        upstream_name: kind.to_owned(),
+                        model: Some("gpt-6.2-sol".to_owned()),
+                        upstream_kind: Some(kind.to_owned()),
+                        route_ms: None,
+                        routing_trace: None,
+                        predicted_cache_read_tokens: None,
+                        matched_v3_cache_key: None,
+                        breakpoint_content_block_index: None,
+                        matched_content_block_index: None,
+                        lookback_distance: None,
+                        predicted_cache_creation_tokens_5m: None,
+                        predicted_cache_creation_tokens_1h: None,
+                        token_estimate_source: None,
+                        cache_value_micros: None,
+                        formula_winner_upstream_id: None,
+                        kept_upstream_id: None,
+                        quota_urgency_5h: None,
+                        quota_urgency_7d: None,
+                        quota_urgency_combined: None,
+                        quota_warning_multiplier: None,
+                        openai_enterprise_plan: false,
+                    }),
+                    routing_trace: None,
+                };
+                let usage_event = |event_id: &EventId| LifecycleEvent::UsageObserved {
+                    event_id: event_id.clone(),
+                    usage: UsageSnapshot {
+                        input_tokens: 100_000,
+                        output_tokens: 100_000,
+                        service_tier: Some("ultrafast".to_owned()),
+                        ..Default::default()
+                    },
+                    source: UsageSource::Final,
+                };
+                let credits_headers = || {
+                    let mut headers = HeaderSnapshot::default();
+                    headers.provider_headers.insert(
+                        "x-codex-primary-window-minutes".to_owned(),
+                        "300".to_owned(),
+                    );
+                    headers
+                        .provider_headers
+                        .insert("x-codex-primary-used-percent".to_owned(), "100".to_owned());
+                    headers.provider_headers.insert(
+                        "x-codex-secondary-window-minutes".to_owned(),
+                        "10080".to_owned(),
+                    );
+                    headers
+                        .provider_headers
+                        .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+                    headers
+                };
+
+                // 1) WS attempt-1 ambiguity + dropped `UpstreamAttempt(2)` + terminal attempt-2 Credits
+                //    persists CreditsEstimated and fallback cost at 3x (3.6M micros).
+                let id_ws = eid("asm-ws-failover-override");
+                for event in [
+                    route_event(&id_ws, "openai_key"),
+                    LifecycleEvent::UpstreamAttempt {
+                        event_id: id_ws.clone(),
+                        attempt_num: 1,
+                        upstream_id: uuid::Uuid::nil(),
+                    },
+                    LifecycleEvent::RequestFundingObserved {
+                        event_id: id_ws.clone(),
+                        attempt_num: 1,
+                        funding: None,
+                        response_id: None,
+                        ambiguous: true,
+                    },
+                    usage_event(&id_ws),
+                    LifecycleEvent::RequestTerminated {
+                        event_id: id_ws,
+                        reason: TerminationReason::Success,
+                        client_status: 101,
+                        duration_ms: 5,
+                        request_body_read_ms: None,
+                        request_body_bytes: None,
+                        finalize_ms: None,
+                        first_body_chunk_ms: None,
+                        first_content_delta_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        internal_errors: Vec::new(),
+                        proxy_setup_ms: None,
+                        setup_timings: Default::default(),
+                        io_timings: Default::default(),
+                        upstream_body_ms: None,
+                        event_kind: None,
+                        funding_attempt: Some(2),
+                        funding_ambiguous: false,
+                        funding: Some(RequestFunding::CreditsEstimated),
+                        funding_response_id: None,
+                        upstream_kind: Some("openai_oauth".to_owned()),
+                        openai_enterprise_plan: false,
+                        upstream_ttfb_ms: None,
+                        protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
+                    },
+                ] {
+                    handle_event(
+                        &store,
+                        None,
+                        metrics.as_ref(),
+                        &mut writer,
+                        &mut partials,
+                        DEFAULT_ASSEMBLER_MAP_CAP,
+                        event,
+                    )
+                    .await;
+                }
+
+                // 2) HTTP truncation same-attempt override (clearing ambiguity to Credits -> 3.6M).
+                let id_trunc_credits = eid("asm-trunc-credits");
+                for event in [
+                    route_event(&id_trunc_credits, "openai_oauth"),
+                    LifecycleEvent::UpstreamAttempt {
+                        event_id: id_trunc_credits.clone(),
+                        attempt_num: 1,
+                        upstream_id: uuid::Uuid::nil(),
+                    },
+                    LifecycleEvent::UpstreamResponseStarted {
+                        event_id: id_trunc_credits.clone(),
+                        status: 200,
+                        headers: HeaderSnapshot::default(),
+                        bulkhead_wait_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        shape_ms: None,
+                        sign_ms: None,
+                        upstream_ttfb_ms: None,
+                        observed_at_unix_millis: None,
+                        protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                    },
+                    LifecycleEvent::UpstreamResponseStarted {
+                        event_id: id_trunc_credits.clone(),
+                        status: 200,
+                        headers: credits_headers(),
+                        bulkhead_wait_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        shape_ms: None,
+                        sign_ms: None,
+                        upstream_ttfb_ms: None,
+                        observed_at_unix_millis: None,
+                        protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                    },
+                    usage_event(&id_trunc_credits),
+                    LifecycleEvent::RequestTerminated {
+                        event_id: id_trunc_credits,
+                        reason: TerminationReason::Success,
+                        client_status: 200,
+                        duration_ms: 5,
+                        request_body_read_ms: None,
+                        request_body_bytes: None,
+                        finalize_ms: None,
+                        first_body_chunk_ms: None,
+                        first_content_delta_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        internal_errors: Vec::new(),
+                        proxy_setup_ms: None,
+                        setup_timings: Default::default(),
+                        io_timings: Default::default(),
+                        upstream_body_ms: None,
+                        event_kind: None,
+                        funding_attempt: Some(1),
+                        funding_ambiguous: false,
+                        funding: Some(RequestFunding::CreditsEstimated),
+                        funding_response_id: None,
+                        upstream_kind: Some("openai_oauth".to_owned()),
+                        openai_enterprise_plan: false,
+                        upstream_ttfb_ms: None,
+                        protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                    },
+                ] {
+                    handle_event(
+                        &store,
+                        None,
+                        metrics.as_ref(),
+                        &mut writer,
+                        &mut partials,
+                        DEFAULT_ASSEMBLER_MAP_CAP,
+                        event,
+                    )
+                    .await;
+                }
+
+                // 3) HTTP truncation same-attempt override (clearing stale Credits to None -> 7.2M).
+                let id_trunc_none = eid("asm-trunc-none");
+                for event in [
+                    route_event(&id_trunc_none, "openai_oauth"),
+                    LifecycleEvent::UpstreamAttempt {
+                        event_id: id_trunc_none.clone(),
+                        attempt_num: 1,
+                        upstream_id: uuid::Uuid::nil(),
+                    },
+                    LifecycleEvent::UpstreamResponseStarted {
+                        event_id: id_trunc_none.clone(),
+                        status: 200,
+                        headers: credits_headers(),
+                        bulkhead_wait_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        shape_ms: None,
+                        sign_ms: None,
+                        upstream_ttfb_ms: None,
+                        observed_at_unix_millis: None,
+                        protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                    },
+                    usage_event(&id_trunc_none),
+                    LifecycleEvent::RequestTerminated {
+                        event_id: id_trunc_none,
+                        reason: TerminationReason::Success,
+                        client_status: 200,
+                        duration_ms: 5,
+                        request_body_read_ms: None,
+                        request_body_bytes: None,
+                        finalize_ms: None,
+                        first_body_chunk_ms: None,
+                        first_content_delta_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        internal_errors: Vec::new(),
+                        proxy_setup_ms: None,
+                        setup_timings: Default::default(),
+                        io_timings: Default::default(),
+                        upstream_body_ms: None,
+                        event_kind: None,
+                        funding_attempt: Some(1),
+                        funding_ambiguous: false,
+                        funding: None,
+                        funding_response_id: None,
+                        upstream_kind: Some("openai_oauth".to_owned()),
+                        openai_enterprise_plan: false,
+                        upstream_ttfb_ms: None,
+                        protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+                    },
+                ] {
+                    handle_event(
+                        &store,
+                        None,
+                        metrics.as_ref(),
+                        &mut writer,
+                        &mut partials,
+                        DEFAULT_ASSEMBLER_MAP_CAP,
+                        event,
+                    )
+                    .await;
+                }
+
+                force_flush_terminations(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                )
+                .await;
+
+                let rows = store.rows.lock().expect("rows lock");
+                let row_for = |event_id: &str| {
+                    rows.iter()
+                        .find(|r| r.event_id.as_deref() == Some(event_id))
+                        .expect("row persisted")
+                };
+
+                let ws_row = row_for("asm-ws-failover-override");
+                assert_eq!(ws_row.funding, Some(RequestFunding::CreditsEstimated));
+                assert_eq!(ws_row.cost_usd_micros, Some(3_600_000));
+
+                let trunc_credits_row = row_for("asm-trunc-credits");
+                assert_eq!(
+                    trunc_credits_row.funding,
+                    Some(RequestFunding::CreditsEstimated)
+                );
+                assert_eq!(trunc_credits_row.cost_usd_micros, Some(3_600_000));
+
+                let trunc_none_row = row_for("asm-trunc-none");
+                assert_eq!(trunc_none_row.funding, None);
+                assert_eq!(trunc_none_row.cost_usd_micros, Some(7_200_000));
+            });
     }
 }
 

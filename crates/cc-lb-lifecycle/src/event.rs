@@ -298,6 +298,18 @@ pub enum LifecycleEvent {
         /// classify the request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_kind: Option<cc_lb_request_log::RequestEventKind>,
+        /// Attempt number whose funding state (`funding_ambiguous`, `funding`,
+        /// `funding_response_id`) this terminal snapshot reports.
+        ///
+        /// `None` on legacy or synthetic terminal events without
+        /// producer-tracked attempt funding; `Some(n)` (`n >= 1`) on
+        /// producer-emitted terminal events. When `Some(n)` matches or
+        /// advances past a subscriber's last observed `UpstreamAttempt`, this
+        /// validated terminal funding state overrides earlier attempt-scoped
+        /// observations (including stale ambiguity from a retried attempt or
+        /// a discarded truncation response).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        funding_attempt: Option<u32>,
         /// Whether late or ambiguous quota evidence invalidated funding.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         funding_ambiguous: bool,
