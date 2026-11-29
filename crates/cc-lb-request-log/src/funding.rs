@@ -29,19 +29,49 @@ struct ParsedWindowSlots {
     seven_day: Option<f64>,
 }
 
+/// Marker stored when an upstream response repeats an `x-codex-*` header or
+/// sends non-UTF-8 bytes so funding parsers fail closed instead of picking the
+/// first or last value.
+///
+/// Uses `"\u{FFFD}"` because `http::HeaderValue::to_str()` only yields visible
+/// ASCII (no collision with valid headers), while `http::HeaderValue::from_str()`
+/// rejects it so `header_map_from_snapshot` skips corrupted or conflicting
+/// headers rather than persisting sentinel text into quota string fields.
+pub const INVALID_CODEX_HEADER_SENTINEL: &str = "\u{FFFD}";
+
+/// Folds repeated `x-codex-*` header values into a single scalar value,
+/// returning [`INVALID_CODEX_HEADER_SENTINEL`] when any occurrence is non-UTF-8
+/// (`None`) or when a header appears more than once.
+pub fn fold_codex_header_value<'a>(current: Option<&'a str>, next: Option<&'a str>) -> &'a str {
+    match (current, next) {
+        (_, None) => INVALID_CODEX_HEADER_SENTINEL,
+        (Some(INVALID_CODEX_HEADER_SENTINEL), _) => INVALID_CODEX_HEADER_SENTINEL,
+        (None, Some(val)) => val,
+        (Some(_), Some(_)) => INVALID_CODEX_HEADER_SENTINEL,
+    }
+}
+
 impl ParsedWindowSlots {
     /// Parses and records one Codex quota slot (`primary` or `secondary`),
-    /// returning `None` on malformed, unsupported, or duplicate windows and
-    /// skipping Codex's empty-window placeholder (`used_percent == 0`,
-    /// `window_minutes` absent or `0`, and no reset header/field).
-    fn record_slot(&mut self, minutes: Option<u64>, used: f64, has_reset: bool) -> Option<()> {
+    /// returning `None` on malformed, unsupported, or duplicate windows. When
+    /// `allow_empty_placeholder` is `true` (HTTP headers), Codex's empty-window
+    /// placeholder (`used_percent == 0`, `window_minutes` absent or `0`, and no
+    /// reset header) is skipped as absent.
+    fn record_slot(
+        &mut self,
+        minutes: Option<u64>,
+        used: f64,
+        has_reset: bool,
+        allow_empty_placeholder: bool,
+    ) -> Option<()> {
         if !used.is_finite() || used < 0.0 {
             return None;
         }
-        // Match OpenAI Codex CLI (`codex-api/src/rate_limits.rs`): a slot with zero
-        // usage, zero or omitted window_minutes, and no reset represents an absent
-        // secondary window rather than an unsupported 0-minute duration.
-        if used == 0.0 && minutes.is_none_or(|m| m == 0) && !has_reset {
+        // Match OpenAI Codex CLI (`codex-api/src/rate_limits.rs`): on HTTP headers, a
+        // slot with zero usage, zero or omitted window_minutes, and no reset represents
+        // an absent secondary window; WebSocket payloads represent absent windows as
+        // missing or `null`, so partial JSON objects must still fail closed.
+        if allow_empty_placeholder && used == 0.0 && minutes.is_none_or(|m| m == 0) && !has_reset {
             return Some(());
         }
         let duplicate = match minutes? {
@@ -87,8 +117,14 @@ pub fn funding_from_codex_header_lookup<'a>(
     for window in ["primary", "secondary"] {
         let raw_minutes = get(&format!("x-codex-{window}-window-minutes"));
         let raw_used = get(&format!("x-codex-{window}-used-percent"));
-        let has_reset = get(&format!("x-codex-{window}-reset-at")).is_some()
-            || get(&format!("x-codex-{window}-reset-after-seconds")).is_some();
+        let raw_reset_at = get(&format!("x-codex-{window}-reset-at"));
+        let raw_reset_after = get(&format!("x-codex-{window}-reset-after-seconds"));
+        if raw_reset_at.is_some_and(|v| v == INVALID_CODEX_HEADER_SENTINEL)
+            || raw_reset_after.is_some_and(|v| v == INVALID_CODEX_HEADER_SENTINEL)
+        {
+            return None;
+        }
+        let has_reset = raw_reset_at.is_some() || raw_reset_after.is_some();
         if raw_minutes.is_none() && raw_used.is_none() && !has_reset {
             continue;
         }
@@ -97,16 +133,27 @@ pub fn funding_from_codex_header_lookup<'a>(
             None => None,
             Some(raw) => Some(raw.trim().parse::<u64>().ok()?),
         };
-        slots.record_slot(minutes, used, has_reset)?;
+        slots.record_slot(minutes, used, has_reset, true)?;
     }
-    let flag = |name| {
-        get(name).is_some_and(|value| {
-            let trimmed = value.trim();
-            trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
-        })
+    let parse_optional_bool = |name| -> Option<Option<bool>> {
+        match get(name) {
+            None => Some(None),
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+                    Some(Some(true))
+                } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+                    Some(Some(false))
+                } else {
+                    None
+                }
+            }
+        }
     };
-    let credits_available = !flag("x-codex-credits-limit-reached")
-        && (flag("x-codex-credits-has-credits") || flag("x-codex-credits-unlimited"));
+    let limit_reached = parse_optional_bool("x-codex-credits-limit-reached")?.unwrap_or(false);
+    let has_credits = parse_optional_bool("x-codex-credits-has-credits")?.unwrap_or(false);
+    let unlimited = parse_optional_bool("x-codex-credits-unlimited")?.unwrap_or(false);
+    let credits_available = !limit_reached && (has_credits || unlimited);
     classify_window_funding(slots, credits_available)
 }
 
@@ -159,29 +206,29 @@ pub fn codex_ws_frame_funding(value: &Value) -> Option<Option<RequestFunding>> {
                 None | Some(Value::Null) => continue,
                 Some(slot) => slot.as_object()?,
             };
-            let has_reset = meter.get("reset_at").is_some_and(|v| !v.is_null())
-                || meter
-                    .get("reset_after_seconds")
-                    .is_some_and(|v| !v.is_null());
             let used = meter.get("used_percent").and_then(Value::as_f64)?;
             let minutes = match meter.get("window_minutes") {
                 None | Some(Value::Null) => None,
                 Some(v) => Some(v.as_u64()?),
             };
-            slots.record_slot(minutes, used, has_reset)?;
+            slots.record_slot(minutes, used, false, false)?;
         }
-        let credits = value.get("credits").and_then(Value::as_object);
-        let bool_flag = |field: &str| {
-            credits
-                .and_then(|c| c.get(field))
-                .and_then(Value::as_bool)
-                .unwrap_or(false)
+        let credits = match value.get("credits") {
+            None | Some(Value::Null) => None,
+            Some(c) => Some(c.as_object()?),
+        };
+        let optional_bool_flag = |field: &str| -> Option<Option<bool>> {
+            match credits.and_then(|c| c.get(field)) {
+                None | Some(Value::Null) => Some(None),
+                Some(v) => v.as_bool().map(Some),
+            }
         };
         let credits_depleted = value.get("rate_limit_reached_type").and_then(Value::as_str)
             == Some("workspace_member_credits_depleted");
-        let limit_reached = credits_depleted || bool_flag("overage_limit_reached");
-        let has_credits = bool_flag("has_credits");
-        let unlimited = bool_flag("unlimited");
+        let limit_reached =
+            credits_depleted || optional_bool_flag("overage_limit_reached")?.unwrap_or(false);
+        let has_credits = optional_bool_flag("has_credits")?.unwrap_or(false);
+        let unlimited = optional_bool_flag("unlimited")?.unwrap_or(false);
         let credits_available = !limit_reached && (has_credits || unlimited);
         classify_window_funding(slots, credits_available)
     })();
@@ -674,7 +721,9 @@ mod tests {
             );
         }
 
-        for empty_ws in [
+        // WebSocket payloads represent absent windows solely as missing or `null`
+        // slots, so partial or zero-duration sibling objects must fail closed.
+        for fail_closed_ws in [
             json!({
                 "type": "codex.rate_limits",
                 "rate_limits": {
@@ -693,9 +742,53 @@ mod tests {
             }),
         ] {
             assert_eq!(
-                codex_ws_frame_funding(&empty_ws),
-                Some(Some(RequestFunding::CreditsEstimated)),
-                "empty_ws={empty_ws}"
+                codex_ws_frame_funding(&fail_closed_ws),
+                Some(None),
+                "fail_closed_ws={fail_closed_ws}"
+            );
+        }
+
+        // Corrupted or ambiguous credit flags and sentinels must fail closed rather
+        // than defaulting `!limit_reached` to `true`.
+        for invalid_credit_headers in [
+            vec![
+                ("x-codex-primary-window-minutes", "10080"),
+                ("x-codex-primary-used-percent", "100"),
+                ("x-codex-credits-has-credits", "true"),
+                (
+                    "x-codex-credits-limit-reached",
+                    INVALID_CODEX_HEADER_SENTINEL,
+                ),
+            ],
+            vec![
+                ("x-codex-primary-window-minutes", "10080"),
+                ("x-codex-primary-used-percent", "100"),
+                ("x-codex-credits-has-credits", "true"),
+                ("x-codex-credits-limit-reached", "maybe"),
+            ],
+            vec![
+                ("x-codex-primary-window-minutes", "10080"),
+                ("x-codex-primary-used-percent", "20"),
+                ("x-codex-credits-has-credits", INVALID_CODEX_HEADER_SENTINEL),
+            ],
+            vec![
+                ("x-codex-primary-window-minutes", "10080"),
+                ("x-codex-primary-used-percent", "100"),
+                ("x-codex-secondary-used-percent", "0"),
+                ("x-codex-secondary-reset-at", INVALID_CODEX_HEADER_SENTINEL),
+                ("x-codex-credits-has-credits", "true"),
+            ],
+        ] {
+            let mut snapshot = crate::HeaderSnapshot::default();
+            for (k, v) in &invalid_credit_headers {
+                snapshot
+                    .provider_headers
+                    .insert((*k).to_owned(), (*v).to_owned());
+            }
+            assert_eq!(
+                funding_from_header_snapshot(&snapshot),
+                None,
+                "invalid_credit_headers={invalid_credit_headers:?}"
             );
         }
     }

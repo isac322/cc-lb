@@ -7,7 +7,14 @@ use serde_json::Value;
 
 pub fn funding_from_headers(headers: &HeaderMap) -> Option<RequestFunding> {
     cc_lb_request_log::funding_from_codex_header_lookup(|name| {
-        headers.get(name).and_then(|value| value.to_str().ok())
+        let mut merged: Option<&str> = None;
+        for value in headers.get_all(name) {
+            merged = Some(cc_lb_request_log::fold_codex_header_value(
+                merged,
+                value.to_str().ok(),
+            ));
+        }
+        merged
     })
 }
 
@@ -333,7 +340,33 @@ mod tests {
             "credits": {"has_credits": true, "unlimited": false}
         });
         assert_eq!(
-            funding_from_headers(&websocket_headers(&exhausted_with_empty_placeholder).unwrap()),
+            cc_lb_request_log::codex_ws_frame_funding(&exhausted_with_empty_placeholder),
+            Some(None)
+        );
+
+        let mut http_empty_placeholder = HeaderMap::new();
+        http_empty_placeholder.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_static("0"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("0"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-credits-has-credits",
+            HeaderValue::from_static("true"),
+        );
+        assert_eq!(
+            funding_from_headers(&http_empty_placeholder),
             Some(RequestFunding::CreditsEstimated)
         );
 

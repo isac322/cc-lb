@@ -1290,10 +1290,25 @@ pub(super) fn header_snapshot_from(
     );
     for (name, value) in headers.iter() {
         let name_lc = name.as_str();
+        let is_codex = name_lc.starts_with("x-codex-");
+        if is_codex {
+            let next = value.to_str().ok();
+            match provider_headers.entry(name_lc.to_owned()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(cc_lb_request_log::fold_codex_header_value(None, next).to_owned());
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let merged =
+                        cc_lb_request_log::fold_codex_header_value(Some(slot.get().as_str()), next)
+                            .to_owned();
+                    slot.insert(merged);
+                }
+            }
+            continue;
+        }
         let Ok(val) = value.to_str() else { continue };
         let is_anthropic = name_lc.starts_with("anthropic-ratelimit-")
             || cc_lb_domain::ANTHROPIC_IDENTITY_HEADERS.contains(&name_lc);
-        let is_codex = name_lc.starts_with("x-codex-");
         let is_openai_standard = is_openai && name_lc.starts_with("x-ratelimit-");
         let is_common = matches!(
             name_lc,
@@ -1302,7 +1317,7 @@ pub(super) fn header_snapshot_from(
         if is_anthropic || is_common {
             anthropic_headers.insert(name_lc.to_owned(), val.to_owned());
         }
-        if is_codex || is_openai_standard || (is_gemini && name_lc == "x-goog-request-id") {
+        if is_openai_standard || (is_gemini && name_lc == "x-goog-request-id") {
             provider_headers.insert(name_lc.to_owned(), val.to_owned());
         }
     }
@@ -1606,5 +1621,124 @@ mod lifecycle_model_identity_tests {
             Some("models/path-model"),
         );
         assert_eq!(metadata.canonical_model_id, "path-model");
+    }
+
+    #[test]
+    fn codex_header_adapters_fail_closed_on_non_utf8_and_repeated_headers() {
+        use cc_lb_request_log::{RequestFunding, funding_from_header_snapshot};
+        use http::{HeaderMap, HeaderValue};
+
+        let build_base = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            headers.insert(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static("100"),
+            );
+            headers.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            headers
+        };
+
+        let assert_both_adapters =
+            |headers: &HeaderMap, expected: Option<RequestFunding>, label: &str| {
+                let snapshot =
+                    super::header_snapshot_from(headers, super::StorageUpstreamKind::OpenaiOauth);
+                assert_eq!(
+                    funding_from_header_snapshot(&snapshot),
+                    expected,
+                    "snapshot adapter mismatch ({label})"
+                );
+                assert_eq!(
+                    crate::codex_quota_observation::funding_from_headers(headers),
+                    expected,
+                    "direct HeaderMap adapter mismatch ({label})"
+                );
+            };
+
+        // Sanity check valid single-window response produces CreditsEstimated on both adapters.
+        assert_both_adapters(
+            &build_base(),
+            Some(RequestFunding::CreditsEstimated),
+            "valid pro",
+        );
+
+        // Non-UTF-8 secondary-window-minutes alongside secondary used_percent=0 must NOT silently drop
+        // secondary-window-minutes and turn the slot into an empty-window placeholder.
+        let mut non_utf8_minutes = build_base();
+        non_utf8_minutes.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        non_utf8_minutes.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("0"),
+        );
+        assert_both_adapters(&non_utf8_minutes, None, "non-utf8 window-minutes");
+
+        // Non-UTF-8 reset-at alongside secondary used_percent=0 must fail closed.
+        let mut non_utf8_reset = build_base();
+        non_utf8_reset.insert(
+            "x-codex-secondary-reset-at",
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        non_utf8_reset.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("0"),
+        );
+        assert_both_adapters(&non_utf8_reset, None, "non-utf8 reset-at");
+
+        // Non-UTF-8 limit-reached must fail closed rather than evaluating `!false == true`.
+        let mut non_utf8_limit = build_base();
+        non_utf8_limit.insert(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_both_adapters(&non_utf8_limit, None, "non-utf8 limit-reached");
+
+        // Conflicting repeated secondary-window-minutes must fail closed regardless of header order.
+        for (first, second) in [("60", "0"), ("0", "60"), ("300", "300")] {
+            let mut repeated = build_base();
+            repeated.append(
+                "x-codex-secondary-window-minutes",
+                HeaderValue::from_static(first),
+            );
+            repeated.append(
+                "x-codex-secondary-window-minutes",
+                HeaderValue::from_static(second),
+            );
+            repeated.insert(
+                "x-codex-secondary-used-percent",
+                HeaderValue::from_static("0"),
+            );
+            assert_both_adapters(
+                &repeated,
+                None,
+                &format!("repeated window-minutes {first},{second}"),
+            );
+        }
+
+        // Conflicting repeated credits-limit-reached must fail closed in both orders.
+        for (first, second) in [("true", "false"), ("false", "true")] {
+            let mut repeated_flag = build_base();
+            repeated_flag.append(
+                "x-codex-credits-limit-reached",
+                HeaderValue::from_static(first),
+            );
+            repeated_flag.append(
+                "x-codex-credits-limit-reached",
+                HeaderValue::from_static(second),
+            );
+            assert_both_adapters(
+                &repeated_flag,
+                None,
+                &format!("repeated limit-reached {first},{second}"),
+            );
+        }
     }
 }
