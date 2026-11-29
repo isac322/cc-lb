@@ -1879,5 +1879,92 @@ mod lifecycle_model_identity_tests {
                 );
             }
         }
+
+        // Numerically equivalent repeated meter values (e.g. `100` vs `100.0`, `010080` vs `10080`)
+        // must survive both funding adapters and raw/snapshot quota parsing in either order.
+        for (first, second) in [("100", "100.0"), ("100.0", "100")] {
+            let mut numeric_equiv = HeaderMap::new();
+            numeric_equiv.append(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("010080"),
+            );
+            numeric_equiv.append(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            numeric_equiv.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(first),
+            );
+            numeric_equiv.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(second),
+            );
+            numeric_equiv.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            assert_both_adapters(
+                &numeric_equiv,
+                Some(RequestFunding::CreditsEstimated),
+                &format!("numeric equiv {first},{second}"),
+            );
+            for (source, map) in [
+                ("raw", numeric_equiv.clone()),
+                ("snapshot", reconstruct_snapshot_headers(&numeric_equiv)),
+            ] {
+                let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+                let seven_day = observations
+                    .iter()
+                    .find(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::SevenDay)
+                    .unwrap_or_else(|| {
+                        panic!("expected SevenDay observation for {source} ({first},{second})")
+                    });
+                assert_eq!(
+                    seven_day.utilization,
+                    Some(1.0),
+                    "source={source} ({first},{second})"
+                );
+                assert_eq!(
+                    seven_day.status,
+                    Some(cc_lb_storage_api::SubscriptionQuotaStatus::Rejected),
+                    "source={source} ({first},{second})"
+                );
+            }
+        }
+
+        // Conflicting repeated percentages must still fail closed on funding and suppress 7d on snapshot.
+        for (first, second) in [("100", "50"), ("50", "100")] {
+            let mut conflicting_pct = HeaderMap::new();
+            conflicting_pct.insert(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            conflicting_pct.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(first),
+            );
+            conflicting_pct.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(second),
+            );
+            conflicting_pct.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            assert_both_adapters(
+                &conflicting_pct,
+                None,
+                &format!("conflicting pct {first},{second}"),
+            );
+            let rebuilt = reconstruct_snapshot_headers(&conflicting_pct);
+            let observations = cc_lb_quota::parse_openai_codex_quota_headers(&rebuilt);
+            assert!(
+                !observations
+                    .iter()
+                    .any(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::SevenDay),
+                "conflicting percentages should suppress 7d on snapshot ({first},{second}): {observations:?}"
+            );
+        }
     }
 }

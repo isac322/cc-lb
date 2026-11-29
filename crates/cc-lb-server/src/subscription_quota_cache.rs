@@ -650,4 +650,114 @@ mod tests {
             assert_eq!(credits.fallback_available(), Some(false), "{label}");
         }
     }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn equivalent_numeric_codex_meter_snapshot_updates_cached_allowance() {
+        use cc_lb_lifecycle::LifecycleEvent;
+        use cc_lb_request_log::HeaderSnapshot;
+        use http::{HeaderMap, HeaderValue};
+        use std::collections::BTreeMap;
+        use tokio::sync::mpsc;
+
+        for (first, second) in [("100", "100.0"), ("100.0", "100")] {
+            let cache = Arc::new(SubscriptionQuotaCache::new());
+            let upstream_id = Uuid::from_u128(101);
+
+            let mut seed_headers = HeaderMap::new();
+            seed_headers.insert(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            seed_headers.insert(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static("50"),
+            );
+            seed_headers.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            for sample in
+                cc_lb_quota::build_subscription_quota_samples(&seed_headers, upstream_id, 1_000)
+            {
+                cache.upsert_observation(upstream_id, &sample);
+            }
+            let seeded = cache.snapshot_for_upstream(upstream_id, 1_000, 60);
+            let seeded_7d = seeded.iter().find(|s| s.window == "7d").expect("seeded 7d");
+            assert_eq!(seeded_7d.utilization, Some(0.5), "{first},{second}");
+            assert_eq!(
+                seeded_7d.status.as_deref(),
+                Some("allowed"),
+                "{first},{second}"
+            );
+
+            let mut folded_pct: Option<&str> = None;
+            for raw in [first, second] {
+                folded_pct = Some(cc_lb_request_log::fold_codex_header_value(
+                    "x-codex-primary-used-percent",
+                    folded_pct,
+                    Some(raw),
+                ));
+            }
+            let snapshot = HeaderSnapshot {
+                provider_headers: BTreeMap::from([
+                    (
+                        "x-codex-primary-window-minutes".to_owned(),
+                        "10080".to_owned(),
+                    ),
+                    (
+                        "x-codex-primary-used-percent".to_owned(),
+                        folded_pct.unwrap().to_owned(),
+                    ),
+                ]),
+                ..Default::default()
+            };
+
+            let (tx, rx) = mpsc::channel(8);
+            let subscriber_cache: Arc<dyn SubscriptionQuotaCacheLike> = cache.clone();
+            let handle = cc_lb_event_pipeline::spawn_lifecycle_subscription_quota_subscriber(
+                rx,
+                Some(subscriber_cache),
+                None,
+            );
+
+            let event_id = format!("equiv-{first}-{second}");
+            tx.send(LifecycleEvent::UpstreamAttempt {
+                event_id: event_id.clone(),
+                attempt_num: 1,
+                upstream_id,
+            })
+            .await
+            .unwrap();
+            tx.send(LifecycleEvent::UpstreamResponseStarted {
+                event_id,
+                status: 200,
+                headers: snapshot,
+                bulkhead_wait_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                shape_ms: None,
+                sign_ms: None,
+                upstream_ttfb_ms: None,
+                observed_at_unix_millis: Some(2_000),
+                protocol: None,
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            handle.shutdown().await;
+
+            let updated = cache.snapshot_for_upstream(upstream_id, 2_000, 60);
+            let updated_7d = updated
+                .iter()
+                .find(|s| s.window == "7d")
+                .expect("updated 7d");
+            assert_eq!(updated_7d.utilization, Some(1.0), "{first},{second}");
+            assert_eq!(
+                updated_7d.status.as_deref(),
+                Some("rejected"),
+                "{first},{second}"
+            );
+        }
+    }
 }

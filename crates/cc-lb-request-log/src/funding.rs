@@ -59,11 +59,35 @@ fn is_codex_bool_header(name: &str) -> bool {
     )
 }
 
+fn parse_finite_f64(value: &str) -> Option<f64> {
+    value.trim().parse::<f64>().ok().filter(|n| n.is_finite())
+}
+
+fn is_codex_percent_header(name: &str) -> bool {
+    matches!(
+        name,
+        "x-codex-primary-used-percent" | "x-codex-secondary-used-percent"
+    )
+}
+
+fn is_codex_u64_header(name: &str) -> bool {
+    matches!(
+        name,
+        "x-codex-primary-window-minutes"
+            | "x-codex-secondary-window-minutes"
+            | "x-codex-primary-reset-at"
+            | "x-codex-secondary-reset-at"
+            | "x-codex-primary-reset-after-seconds"
+            | "x-codex-secondary-reset-after-seconds"
+    )
+}
+
 /// Folds repeated `x-codex-*` header values into a single scalar value,
-/// preserving identical duplicates (and equivalent boolean spellings on
-/// `x-codex-credits-{has-credits,unlimited,limit-reached}`) while returning
-/// [`INVALID_CODEX_HEADER_SENTINEL`] when any occurrence is non-UTF-8 (`None`)
-/// or repeated occurrences disagree.
+/// preserving identical duplicates, equivalent boolean spellings on
+/// `x-codex-credits-{has-credits,unlimited,limit-reached}`, and numerically
+/// equivalent finite percentages or unsigned-integer meter/reset headers,
+/// while returning [`INVALID_CODEX_HEADER_SENTINEL`] when any occurrence is
+/// non-UTF-8 (`None`) or repeated occurrences disagree.
 pub fn fold_codex_header_value<'a>(
     name: &str,
     current: Option<&'a str>,
@@ -76,6 +100,18 @@ pub fn fold_codex_header_value<'a>(
         (Some(prev), Some(val)) if is_codex_bool_header(name) => {
             match (parse_codex_bool(prev), parse_codex_bool(val)) {
                 (Some(a), Some(b)) if a == b => prev,
+                _ => INVALID_CODEX_HEADER_SENTINEL,
+            }
+        }
+        (Some(prev), Some(val)) if is_codex_percent_header(name) => {
+            match (parse_finite_f64(prev), parse_finite_f64(val)) {
+                (Some(a), Some(b)) if a == b => prev,
+                _ => INVALID_CODEX_HEADER_SENTINEL,
+            }
+        }
+        (Some(prev), Some(val)) if is_codex_u64_header(name) => {
+            match (prev.trim().parse::<u64>(), val.trim().parse::<u64>()) {
+                (Ok(a), Ok(b)) if a == b => prev,
                 _ => INVALID_CODEX_HEADER_SENTINEL,
             }
         }
