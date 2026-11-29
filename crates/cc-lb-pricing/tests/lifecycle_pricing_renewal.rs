@@ -87,7 +87,6 @@ async fn renewal_is_priced_only_after_terminal() {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -184,7 +183,6 @@ async fn send_renewal_pricing_inputs(tx: &mpsc::Sender<LifecycleEvent>, event_id
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
-            openai_enterprise_plan: false,
         }),
         routing_trace: None,
     })

@@ -16,7 +16,6 @@ pub(super) struct RenewalLifecycleInput<'a> {
     pub(super) record: &'a CacheKeepaliveSessionRecord,
     pub(super) thread_id: Option<String>,
     pub(super) upstream: &'a UpstreamRecord,
-    pub(super) openai_enterprise_plan: bool,
     pub(super) model: &'a str,
     pub(super) usage: &'a RenewalUsage,
     pub(super) reservation_id: Option<String>,
@@ -81,11 +80,7 @@ pub(super) fn publish_renewal_lifecycle(
     });
     event_bus.publish_lifecycle(LifecycleEvent::RouteCompleted {
         event_id: input.event_id.to_owned(),
-        result: Ok(route_info(
-            input.upstream,
-            input.model,
-            input.openai_enterprise_plan,
-        )),
+        result: Ok(route_info(input.upstream, input.model)),
         routing_trace: None,
     });
     if let Some(reservation_id) = input.reservation_id {
@@ -181,7 +176,6 @@ pub(super) fn publish_renewal_lifecycle(
         funding: input.usage.funding,
         funding_response_id: None,
         upstream_kind: Some(upstream_kind_label(input.upstream.kind).to_owned()),
-        openai_enterprise_plan: input.openai_enterprise_plan,
         upstream_ttfb_ms: None,
         protocol: None,
     });
@@ -236,7 +230,7 @@ pub(super) fn usage_snapshot(usage: &RenewalUsage) -> UsageSnapshot {
     }
 }
 
-fn route_info(upstream: &UpstreamRecord, model: &str, openai_enterprise_plan: bool) -> RouteInfo {
+fn route_info(upstream: &UpstreamRecord, model: &str) -> RouteInfo {
     RouteInfo {
         cache_breakpoints: None,
         cache_prefix_hash: None,
@@ -261,7 +255,6 @@ fn route_info(upstream: &UpstreamRecord, model: &str, openai_enterprise_plan: bo
         quota_urgency_7d: None,
         quota_urgency_combined: None,
         quota_warning_multiplier: None,
-        openai_enterprise_plan,
     }
 }
 

@@ -247,4 +247,79 @@ mod tests {
         assert_eq!(overage_headers["x-codex-credits-limit-reached"], "true");
         assert_eq!(funding_from_headers(&overage_headers), None);
     }
+
+    #[test]
+    fn pro_weekly_only_and_single_5h_exhaustion_estimate_credits() {
+        let mut pro_7d_only = json!({
+            "type": "codex.rate_limits",
+            "plan_type": "pro",
+            "rate_limits": {
+                "primary": {"used_percent": 40, "window_minutes": 10080, "reset_at": 1_900_500_000u64},
+                "secondary": null
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            None
+        );
+
+        pro_7d_only["rate_limits"]["primary"]["used_percent"] = json!(100);
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        pro_7d_only["credits"] = json!({"has_credits": false, "unlimited": true});
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        pro_7d_only["credits"] =
+            json!({"has_credits": true, "unlimited": false, "overage_limit_reached": true});
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            None
+        );
+
+        let single_5h_exhausted = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 300, "reset_at": 1_900_000_000u64},
+                "secondary": null
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&single_5h_exhausted).unwrap()),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        let duplicate_7d = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"used_percent": 10, "window_minutes": 10080}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&duplicate_7d).unwrap()),
+            None
+        );
+
+        let exhausted_with_bad_sibling = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"used_percent": 10, "window_minutes": 60}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&exhausted_with_bad_sibling).unwrap()),
+            None
+        );
+    }
 }

@@ -13,6 +13,8 @@
 //! - <https://developers.openai.com/api/docs/guides/fast-mode>
 //! - <https://developers.openai.com/api/docs/guides/ultrafast-mode>
 //! - <https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing>
+//! - <https://help.openai.com/en/articles/20001415-chatgpt-rate-card-enterprise-token-based-pricing>
+//! - <https://help.openai.com/en/articles/12642688>
 //!
 //! Documented differences for `openai_oauth`:
 //! 1. Included-usage speed multipliers (`funding` is `None` or `IncludedEstimated`):
@@ -26,9 +28,9 @@
 //!      - `gpt-6-astra`, `gpt-6.1-sol`: 8x (`8/1`) of Standard 1x (API / Credits overage is 6x).
 //!    - `CreditsEstimated` overage uses the network catalog API tier rates directly.
 //! 2. Long-context surcharge exemption (all subscription usage):
-//!    - `gpt-6.1-sol`: exempt from long-context (`above_*_tokens`) surcharges.
-//!    - Verified ChatGPT Enterprise plan sessions signed in with ChatGPT (`enterprise_plan`):
-//!      exempt from the 272K long-context threshold across Codex models.
+//!    - All Codex usage signed in with ChatGPT (`openai_oauth`, across all plans and
+//!      models, both Included and Credits overage): no 272K-input-token pricing
+//!      threshold and no long-context surcharge (`above_*_tokens` bands skipped).
 //! 3. Cache-write surcharge exemption (all subscription usage):
 //!    - Codex billing has no separate cache-write charge; any reported `cache_write_*`
 //!      tokens are priced at 1x effective `input_price` rather than 1.25x / 2.5x.
@@ -51,10 +53,6 @@ pub enum PricingContext {
         /// Unknown (`None`) assumes included-usage multipliers for speed tiers so
         /// cost attribution and admission reservations remain conservative.
         funding: Option<RequestFunding>,
-        /// Verified ChatGPT Enterprise plan evidence for the selected
-        /// `openai_oauth` upstream. OpenAI's Enterprise rate card removes the
-        /// 272K long-context threshold for Codex signed in with ChatGPT.
-        enterprise_plan: bool,
     },
 }
 
@@ -64,10 +62,7 @@ impl PricingContext {
     }
 
     pub const fn openai_subscription(funding: Option<RequestFunding>) -> Self {
-        Self::OpenaiSubscription {
-            funding,
-            enterprise_plan: false,
-        }
+        Self::OpenaiSubscription { funding }
     }
 
     pub fn from_upstream_kind(
@@ -75,31 +70,17 @@ impl PricingContext {
         funding: Option<RequestFunding>,
     ) -> Self {
         match kind {
-            cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription {
-                funding,
-                enterprise_plan: false,
-            },
+            cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
             _ => Self::Api,
         }
     }
 
     pub fn from_upstream_kind_label(label: Option<&str>, funding: Option<RequestFunding>) -> Self {
         match label {
-            Some(kind) if kind.eq_ignore_ascii_case("openai_oauth") => Self::OpenaiSubscription {
-                funding,
-                enterprise_plan: false,
-            },
+            Some(kind) if kind.eq_ignore_ascii_case("openai_oauth") => {
+                Self::OpenaiSubscription { funding }
+            }
             _ => Self::Api,
-        }
-    }
-
-    pub const fn with_enterprise_plan(self, enterprise_plan: bool) -> Self {
-        match self {
-            Self::Api => Self::Api,
-            Self::OpenaiSubscription { funding, .. } => Self::OpenaiSubscription {
-                funding,
-                enterprise_plan,
-            },
         }
     }
 
@@ -112,7 +93,6 @@ impl PricingContext {
             self,
             Self::OpenaiSubscription {
                 funding: None | Some(RequestFunding::IncludedEstimated),
-                ..
             }
         )
     }
@@ -127,59 +107,50 @@ struct SubscriptionModelOverride {
     /// Multiplier relative to Standard (1x) for `ultrafast` on Included usage.
     /// `None` means subscription matches the network catalog's API tier rate.
     included_ultrafast: Option<(u64, u64)>,
-    /// Exempt from long-context (`above_*_tokens`) surcharges on all subscription usage
-    /// (both Included and Credits overage).
-    exempt_long_context: bool,
 }
 
 /// Single source of truth for model-specific OpenAI subscription (`openai_oauth`)
 /// pricing differences relative to the network API catalog.
 ///
 /// Models not listed here inherit every rate directly from the network catalog
-/// (still without separate API cache-write surcharges). Adding or updating a model
-/// requires editing only one entry in this table.
+/// (still exempt from API long-context thresholds and separate cache-write
+/// surcharges). Adding or updating a model requires editing only one entry in
+/// this table.
 const OPENAI_SUBSCRIPTION_OVERRIDES: &[SubscriptionModelOverride] = &[
     SubscriptionModelOverride {
         family: "gpt-6.2-astra",
         included_fast: None,
         included_ultrafast: Some((6, 1)),
-        exempt_long_context: false,
     },
     SubscriptionModelOverride {
         family: "gpt-6.2-sol",
         included_fast: None,
         included_ultrafast: Some((6, 1)),
-        exempt_long_context: false,
     },
     SubscriptionModelOverride {
         family: "gpt-6.1-sol",
         included_fast: Some((5, 2)),
         included_ultrafast: Some((8, 1)),
-        exempt_long_context: true,
     },
     SubscriptionModelOverride {
         family: "gpt-6.1-terra",
         included_fast: Some((5, 2)),
         included_ultrafast: None,
-        exempt_long_context: false,
     },
     SubscriptionModelOverride {
         family: "gpt-6-astra",
         included_fast: Some((5, 2)),
         included_ultrafast: Some((8, 1)),
-        exempt_long_context: false,
     },
     SubscriptionModelOverride {
         family: "gpt-6-sol",
         included_fast: Some((5, 2)),
         included_ultrafast: None,
-        exempt_long_context: false,
     },
     SubscriptionModelOverride {
         family: "gpt-6-luna",
         included_fast: Some((5, 2)),
         included_ultrafast: None,
-        exempt_long_context: false,
     },
 ];
 
@@ -209,22 +180,11 @@ pub(crate) fn included_speed_multiplier(
     }
 }
 
-/// Returns whether the model is exempt from long-context (`above_*_tokens`)
-/// surcharges under OpenAI subscription billing.
-pub(crate) fn exempt_from_long_context_surcharge(
-    normalized_model: &str,
-    context: PricingContext,
-) -> bool {
-    match context {
-        PricingContext::Api => false,
-        PricingContext::OpenaiSubscription {
-            enterprise_plan, ..
-        } => {
-            enterprise_plan
-                || find_model_override(normalized_model)
-                    .is_some_and(|rule| rule.exempt_long_context)
-        }
-    }
+/// Returns whether the billing context is exempt from API long-context
+/// (`above_*_tokens`) surcharges. OpenAI subscription (`openai_oauth`) billing
+/// has no 272K threshold or long-context surcharge across all plans and models.
+pub(crate) const fn exempt_from_long_context_surcharge(context: PricingContext) -> bool {
+    context.is_openai_subscription()
 }
 
 /// Returns whether the billing context applies the separate API cache-write
@@ -313,7 +273,6 @@ mod tests {
             ),
             PricingContext::OpenaiSubscription {
                 funding: Some(RequestFunding::IncludedEstimated),
-                enterprise_plan: false,
             }
         );
         assert_eq!(
@@ -325,26 +284,11 @@ mod tests {
         );
         assert_eq!(
             PricingContext::from_upstream_kind_label(Some("OpenAI_OAuth"), None),
-            PricingContext::OpenaiSubscription {
-                funding: None,
-                enterprise_plan: false,
-            }
+            PricingContext::OpenaiSubscription { funding: None }
         );
         assert_eq!(
             PricingContext::from_upstream_kind_label(Some("openai_api_key"), None),
             PricingContext::Api
-        );
-        assert_eq!(
-            PricingContext::Api.with_enterprise_plan(true),
-            PricingContext::Api
-        );
-        assert_eq!(
-            PricingContext::openai_subscription(Some(RequestFunding::CreditsEstimated))
-                .with_enterprise_plan(true),
-            PricingContext::OpenaiSubscription {
-                funding: Some(RequestFunding::CreditsEstimated),
-                enterprise_plan: true,
-            }
         );
         assert!(PricingContext::openai_subscription(None).uses_included_usage_multipliers());
         assert!(
@@ -376,9 +320,7 @@ mod tests {
                 rule.family
             );
             assert!(
-                rule.included_fast.is_some()
-                    || rule.included_ultrafast.is_some()
-                    || rule.exempt_long_context,
+                rule.included_fast.is_some() || rule.included_ultrafast.is_some(),
                 "no-op entry `{}` should be omitted from OPENAI_SUBSCRIPTION_OVERRIDES",
                 rule.family
             );
@@ -456,27 +398,15 @@ mod tests {
             }
         }
 
-        // Long-context surcharge exemption applies to all OpenAI subscription usage for gpt-6.1-sol
-        // (both Included and Credits), and not to Api or sibling models.
+        // Long-context surcharge exemption applies to ALL OpenAI subscription contexts
+        // (unknown, Included, Credits) across all models, and NEVER to PricingContext::Api.
         for sub_ctx in [
             PricingContext::openai_subscription(None),
             PricingContext::openai_subscription(Some(RequestFunding::IncludedEstimated)),
             PricingContext::openai_subscription(Some(RequestFunding::CreditsEstimated)),
         ] {
-            assert!(exempt_from_long_context_surcharge("gpt-6.1-sol", sub_ctx));
-            assert!(exempt_from_long_context_surcharge(
-                "gpt-6.1-sol-2026-06-15",
-                sub_ctx
-            ));
-            assert!(!exempt_from_long_context_surcharge(
-                "gpt-6.1-sol-mini",
-                sub_ctx
-            ));
-            assert!(!exempt_from_long_context_surcharge("gpt-6.2-sol", sub_ctx));
+            assert!(exempt_from_long_context_surcharge(sub_ctx));
         }
-        assert!(!exempt_from_long_context_surcharge(
-            "gpt-6.1-sol",
-            PricingContext::Api
-        ));
+        assert!(!exempt_from_long_context_surcharge(PricingContext::Api));
     }
 }

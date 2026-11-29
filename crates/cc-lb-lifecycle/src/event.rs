@@ -327,10 +327,6 @@ pub enum LifecycleEvent {
         /// context and misprice an OAuth or failover settlement.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         upstream_kind: Option<String>,
-        /// Final routed OpenAI Enterprise plan flag mirrored alongside
-        /// `upstream_kind` from the latest successful `RouteCompleted`.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        openai_enterprise_plan: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<cc_lb_request_log::RequestProtocol>,
     },

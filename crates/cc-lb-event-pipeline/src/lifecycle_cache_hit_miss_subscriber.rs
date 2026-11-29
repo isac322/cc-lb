@@ -530,7 +530,6 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
-                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         }
@@ -561,7 +560,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         }

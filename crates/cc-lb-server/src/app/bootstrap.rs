@@ -2571,7 +2571,6 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: Some("anthropic_key".to_owned()),
-                openai_enterprise_plan: false,
                 protocol: None,
             });
 

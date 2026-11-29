@@ -1150,7 +1150,6 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                openai_enterprise_plan: false,
                 protocol: None,
             });
         }
@@ -1249,7 +1248,6 @@ mod tests {
                         funding: None,
                         funding_response_id: None,
                         upstream_kind: None,
-                        openai_enterprise_plan: false,
                         protocol: None,
                     });
                 }
@@ -1455,7 +1453,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             protocol: None,
         });
         assert_eq!(bus.assembler_overflow_in_flight(), 2);

@@ -23,6 +23,32 @@ impl RequestFunding {
     }
 }
 
+/// Classifies parsed main-limit windows (`5h` and `7d`).
+///
+/// `IncludedEstimated` requires both windows to be present and below `100.0`%.
+/// `CreditsEstimated` triggers whenever both windows are valid OR a single
+/// valid window (e.g., ChatGPT Pro 7d-only plans) is exhausted (`>= 100.0`%)
+/// with available/unlimited credits and no malformed/unknown sibling slot.
+fn classify_window_funding(
+    five_hour: Option<f64>,
+    seven_day: Option<f64>,
+    credits_available: bool,
+) -> Option<RequestFunding> {
+    match (five_hour, seven_day) {
+        (Some(five_hour), Some(seven_day)) => {
+            if five_hour < 100.0 && seven_day < 100.0 {
+                Some(RequestFunding::IncludedEstimated)
+            } else {
+                credits_available.then_some(RequestFunding::CreditsEstimated)
+            }
+        }
+        (Some(used), None) | (None, Some(used)) => {
+            (used >= 100.0 && credits_available).then_some(RequestFunding::CreditsEstimated)
+        }
+        (None, None) => None,
+    }
+}
+
 /// Extracts [`RequestFunding`] from Codex `x-codex-*` header values using a
 /// caller-supplied case-insensitive header lookup.
 pub fn funding_from_codex_header_lookup<'a>(
@@ -31,32 +57,32 @@ pub fn funding_from_codex_header_lookup<'a>(
     let mut five_hour = None;
     let mut seven_day = None;
     for window in ["primary", "secondary"] {
-        let minutes = get(&format!("x-codex-{window}-window-minutes"))?
-            .parse::<u64>()
-            .ok()?;
-        let used = get(&format!("x-codex-{window}-used-percent"))?
-            .parse::<f64>()
-            .ok()?;
+        let raw_minutes = get(&format!("x-codex-{window}-window-minutes"));
+        let raw_used = get(&format!("x-codex-{window}-used-percent"));
+        let (raw_minutes, raw_used) = match (raw_minutes, raw_used) {
+            (None, None) => continue,
+            (Some(minutes), Some(used)) => (minutes, used),
+            (Some(_), None) | (None, Some(_)) => return None,
+        };
+        let minutes = raw_minutes.parse::<u64>().ok()?;
+        let used = raw_used.parse::<f64>().ok()?;
         if !used.is_finite() || used < 0.0 {
             return None;
         }
-        match minutes {
-            300 => five_hour = Some(used),
-            10_080 => seven_day = Some(used),
+        let duplicate = match minutes {
+            300 => five_hour.replace(used).is_some(),
+            10_080 => seven_day.replace(used).is_some(),
             _ => return None,
+        };
+        if duplicate {
+            return None;
         }
-    }
-    let (Some(five_hour), Some(seven_day)) = (five_hour, seven_day) else {
-        return None;
-    };
-    if five_hour < 100.0 && seven_day < 100.0 {
-        return Some(RequestFunding::IncludedEstimated);
     }
     let flag =
         |name| get(name).is_some_and(|value| value.eq_ignore_ascii_case("true") || value == "1");
-    (!flag("x-codex-credits-limit-reached")
-        && (flag("x-codex-credits-has-credits") || flag("x-codex-credits-unlimited")))
-    .then_some(RequestFunding::CreditsEstimated)
+    let credits_available = !flag("x-codex-credits-limit-reached")
+        && (flag("x-codex-credits-has-credits") || flag("x-codex-credits-unlimited"));
+    classify_window_funding(five_hour, seven_day, credits_available)
 }
 
 /// Extracts [`RequestFunding`] from a sanitized [`crate::HeaderSnapshot`] when
@@ -105,23 +131,23 @@ pub fn codex_ws_frame_funding(value: &Value) -> Option<Option<RequestFunding>> {
         let mut five_hour = None;
         let mut seven_day = None;
         for window in ["primary", "secondary"] {
-            let meter = limits.get(window).and_then(Value::as_object)?;
+            let meter = match limits.get(window) {
+                None | Some(Value::Null) => continue,
+                Some(slot) => slot.as_object()?,
+            };
             let minutes = meter.get("window_minutes").and_then(Value::as_u64)?;
             let used = meter.get("used_percent").and_then(Value::as_f64)?;
             if !used.is_finite() || used < 0.0 {
                 return None;
             }
-            match minutes {
-                300 => five_hour = Some(used),
-                10_080 => seven_day = Some(used),
+            let duplicate = match minutes {
+                300 => five_hour.replace(used).is_some(),
+                10_080 => seven_day.replace(used).is_some(),
                 _ => return None,
+            };
+            if duplicate {
+                return None;
             }
-        }
-        let (Some(five_hour), Some(seven_day)) = (five_hour, seven_day) else {
-            return None;
-        };
-        if five_hour < 100.0 && seven_day < 100.0 {
-            return Some(RequestFunding::IncludedEstimated);
         }
         let credits = value.get("credits").and_then(Value::as_object);
         let bool_flag = |field: &str| {
@@ -135,7 +161,8 @@ pub fn codex_ws_frame_funding(value: &Value) -> Option<Option<RequestFunding>> {
         let limit_reached = credits_depleted || bool_flag("overage_limit_reached");
         let has_credits = bool_flag("has_credits");
         let unlimited = bool_flag("unlimited");
-        (!limit_reached && (has_credits || unlimited)).then_some(RequestFunding::CreditsEstimated)
+        let credits_available = !limit_reached && (has_credits || unlimited);
+        classify_window_funding(five_hour, seven_day, credits_available)
     })();
     Some(funding)
 }
@@ -269,5 +296,229 @@ mod tests {
 
         let non_quota = json!({"type": "response.completed"});
         assert_eq!(codex_ws_frame_funding(&non_quota), None);
+    }
+
+    #[test]
+    fn single_exhausted_window_estimates_credits_and_malformed_sibling_fails_closed() {
+        // Pro plan (7d-only window, secondary absent): <100% remains None, >=100% with credits
+        // (has_credits or unlimited) estimates CreditsEstimated, limit_reached/no-credits -> None.
+        let header_cases = [
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "45"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                Some(RequestFunding::CreditsEstimated),
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-credits-unlimited", "true"),
+                ],
+                Some(RequestFunding::CreditsEstimated),
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-credits-has-credits", "false"),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-credits-has-credits", "true"),
+                    ("x-codex-credits-limit-reached", "true"),
+                ],
+                None,
+            ),
+            // 5h-only window (secondary absent)
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "300"),
+                    ("x-codex-primary-used-percent", "45"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "300"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                Some(RequestFunding::CreditsEstimated),
+            ),
+            // Exhausted 7d in secondary when primary is absent
+            (
+                vec![
+                    ("x-codex-secondary-window-minutes", "10080"),
+                    ("x-codex-secondary-used-percent", "100"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                Some(RequestFunding::CreditsEstimated),
+            ),
+            // Fail closed: duplicate window duration
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-secondary-window-minutes", "10080"),
+                    ("x-codex-secondary-used-percent", "20"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "300"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-secondary-window-minutes", "300"),
+                    ("x-codex-secondary-used-percent", "20"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                None,
+            ),
+            // Fail closed: exhausted primary + unknown/malformed/partial sibling
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-secondary-window-minutes", "60"),
+                    ("x-codex-secondary-used-percent", "10"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-secondary-window-minutes", "300"),
+                    ("x-codex-secondary-used-percent", "-1"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                None,
+            ),
+            (
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-secondary-window-minutes", "300"),
+                    ("x-codex-credits-has-credits", "true"),
+                ],
+                None,
+            ),
+        ];
+        for (pairs, expected) in header_cases {
+            let mut snapshot = crate::HeaderSnapshot::default();
+            for (k, v) in &pairs {
+                snapshot
+                    .provider_headers
+                    .insert((*k).to_owned(), (*v).to_owned());
+            }
+            assert_eq!(
+                funding_from_header_snapshot(&snapshot),
+                expected,
+                "headers={pairs:?}"
+            );
+        }
+
+        // Mirror WebSocket `codex.rate_limits` checks:
+        assert_eq!(
+            codex_ws_frame_funding(&json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 45, "window_minutes": 10080},
+                    "secondary": null
+                },
+                "credits": {"has_credits": true}
+            })),
+            Some(None)
+        );
+        assert_eq!(
+            codex_ws_frame_funding(&json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 10080},
+                    "secondary": null
+                },
+                "credits": {"has_credits": true, "unlimited": false}
+            })),
+            Some(Some(RequestFunding::CreditsEstimated))
+        );
+        assert_eq!(
+            codex_ws_frame_funding(&json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 10080}
+                },
+                "credits": {"has_credits": false, "unlimited": true}
+            })),
+            Some(Some(RequestFunding::CreditsEstimated))
+        );
+        assert_eq!(
+            codex_ws_frame_funding(&json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 300},
+                    "secondary": null
+                },
+                "credits": {"has_credits": true}
+            })),
+            Some(Some(RequestFunding::CreditsEstimated))
+        );
+        for invalid_ws in [
+            json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 10080},
+                    "secondary": null
+                },
+                "credits": {"has_credits": true, "overage_limit_reached": true}
+            }),
+            json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 10080},
+                    "secondary": {"used_percent": 10, "window_minutes": 10080}
+                },
+                "credits": {"has_credits": true}
+            }),
+            json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 10080},
+                    "secondary": {"used_percent": 10, "window_minutes": 60}
+                },
+                "credits": {"has_credits": true}
+            }),
+            json!({
+                "type": "codex.rate_limits",
+                "rate_limits": {
+                    "primary": {"used_percent": 100, "window_minutes": 10080},
+                    "secondary": "corrupt"
+                },
+                "credits": {"has_credits": true}
+            }),
+        ] {
+            assert_eq!(
+                codex_ws_frame_funding(&invalid_ws),
+                Some(None),
+                "ws={invalid_ws}"
+            );
+        }
     }
 }

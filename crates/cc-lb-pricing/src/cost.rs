@@ -219,7 +219,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
 
     let tier = canonical_service_tier(service_tier);
     let speed_override = included_speed_multiplier(&normalized, tier.as_deref(), pricing_context);
-    let skip_long_context = exempt_from_long_context_surcharge(&normalized, pricing_context);
+    let skip_long_context = exempt_from_long_context_surcharge(pricing_context);
     let effective_tier = if speed_override.is_some() {
         None
     } else {
@@ -2180,101 +2180,193 @@ mod tests {
     }
 
     #[test]
-    fn enterprise_plan_exempts_openai_oauth_from_272k_long_context_threshold() {
+    fn all_openai_oauth_subscriptions_exempt_272k_long_context_threshold() {
         use cc_lb_request_log::RequestFunding;
 
         let mut catalog_json = openai_subscription_catalog_json(0.000002, 0.000010, 0.0000002);
-        catalog_json["gpt-6.2-sol"]["input_cost_per_token_above_272k_tokens"] =
-            serde_json::json!(0.000004);
-        catalog_json["gpt-6.2-sol"]["output_cost_per_token_above_272k_tokens"] =
-            serde_json::json!(0.000015);
-        catalog_json["gpt-6.2-sol"]["cache_read_input_token_cost_above_272k_tokens"] =
-            serde_json::json!(0.0000004);
+        // Set exact documented gpt-6.2-sol API long-context (>272K) rates including 0.10/0.20 cache read
+        // and 3x ultrafast promotion rates ($6/$30 short -> $12/$45 long, cached $0.30 -> $0.60).
+        for model in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.3-sol",
+        ] {
+            catalog_json[model] = serde_json::json!({
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000002,
+                "output_cost_per_token": 0.000010,
+                "cache_read_input_token_cost": 0.0000001,
+                "input_cost_per_token_priority": 0.000004,
+                "output_cost_per_token_priority": 0.000020,
+                "cache_read_input_token_cost_priority": 0.0000002,
+                "input_cost_per_token_ultrafast": 0.000006,
+                "output_cost_per_token_ultrafast": 0.000030,
+                "cache_read_input_token_cost_ultrafast": 0.0000003,
+                "input_cost_per_token_above_272k_tokens": 0.000004,
+                "output_cost_per_token_above_272k_tokens": 0.000015,
+                "cache_read_input_token_cost_above_272k_tokens": 0.0000002,
+                "input_cost_per_token_priority_above_272k_tokens": 0.000008,
+                "output_cost_per_token_priority_above_272k_tokens": 0.000030,
+                "cache_read_input_token_cost_priority_above_272k_tokens": 0.0000004,
+                "input_cost_per_token_ultrafast_above_272k_tokens": 0.000012,
+                "output_cost_per_token_ultrafast_above_272k_tokens": 0.000045,
+                "cache_read_input_token_cost_ultrafast_above_272k_tokens": 0.0000006,
+            });
+        }
 
         let snap = parse_litellm_json(
             &serde_json::to_vec(&catalog_json).unwrap(),
             &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
         )
-        .expect("parse local enterprise catalog");
+        .expect("parse local subscription catalog");
+        let _lock = crate::GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let catalog = crate::PriceCatalog::new_empty();
         catalog.install_snapshot(snap.clone());
 
         let api = PricingContext::Api;
-        let api_enterprise_flag = PricingContext::Api.with_enterprise_plan(true);
         let sub_unknown = PricingContext::openai_subscription(None);
         let sub_included =
             PricingContext::openai_subscription(Some(RequestFunding::IncludedEstimated));
         let sub_credits =
             PricingContext::openai_subscription(Some(RequestFunding::CreditsEstimated));
-        let ent_unknown = sub_unknown.with_enterprise_plan(true);
-        let ent_included = sub_included.with_enterprise_plan(true);
-        let ent_credits = sub_credits.with_enterprise_plan(true);
 
-        // 500k input + 100k output (> 272k):
-        // - long-context band: 0.5M * $4 + 0.1M * $15 = 3_500_000
-        // - short-context exempt: 0.5M * $2 + 0.1M * $10 = 2_000_000
-        for ctx in [
-            api,
-            api_enterprise_flag,
-            sub_unknown,
-            sub_included,
-            sub_credits,
+        // 1. Default tier (>272k):
+        //    - API: 500k*$4/M + 500k*$0.20/M + 100k*$15/M = 2_000_000 + 100_000 + 1_500_000 = 3_600_000
+        //    - Any OAuth subscription (Included/Unknown/Credits, any model):
+        //      500k*$2/M + 500k*$0.10/M + 100k*$10/M = 1_000_000 + 50_000 + 1_000_000 = 2_050_000
+        for model in [
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-sol",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6-luna",
+            "gpt-6.3-sol",
         ] {
-            let actual = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
-                &snap,
-                "gpt-6.2-sol",
-                500_000,
-                100_000,
-                0,
-                0,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                None,
-                None,
-                ctx,
-            )
-            .expect("non-exempt context should price");
-            assert_eq!(actual.total_micros, 3_500_000, "context={ctx:?}");
-            assert_eq!(
-                catalog.estimate_max_with_cache_and_images_for_context(
-                    "gpt-6.2-sol",
-                    500_000,
-                    100_000,
-                    0,
-                    false,
-                    false,
-                    None,
-                    ctx,
-                ),
-                Some(3_500_000),
-                "admission non-exempt context={ctx:?}"
-            );
+            let api_default =
+                virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                    &snap, model, 500_000, 100_000, 0, 0, 0, 0, 0, 500_000, None, None, None, None,
+                    api,
+                )
+                .expect("api price");
+            assert_eq!(api_default.total_micros, 3_600_000, "model={model}");
+
+            for ctx in [sub_unknown, sub_included, sub_credits] {
+                let sub_default =
+                    virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                        &snap, model, 500_000, 100_000, 0, 0, 0, 0, 0, 500_000, None, None, None,
+                        None, ctx,
+                    )
+                    .expect("sub default price");
+                assert_eq!(sub_default.input_micros, 1_000_000, "{model} {ctx:?}");
+                assert_eq!(sub_default.cache_read_micros, 50_000, "{model} {ctx:?}");
+                assert_eq!(sub_default.output_micros, 1_000_000, "{model} {ctx:?}");
+                assert_eq!(sub_default.total_micros, 2_050_000, "{model} {ctx:?}");
+            }
         }
 
-        for ctx in [ent_unknown, ent_included, ent_credits] {
-            let actual = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+        // 2. gpt-6.2-sol Ultrafast with cached-read-driven >272K context (e.g. 10k in + 300k cached + 1k out):
+        //    - API:        10k*$12 + 300k*$0.60 + 1k*$45 = 120k + 180k + 45k = 345_000
+        //    - Included:   10k*$12 + 300k*$0.60 + 1k*$60 = 120k + 180k + 60k = 360_000 (NOT 24/1.20/90 = 690_000!)
+        //    - Credits:    10k*$6  + 300k*$0.30 + 1k*$30 = 60k  + 90k  + 30k = 180_000 (short-context 3x!)
+        let api_ultra = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap,
+            "gpt-6.2-sol",
+            10_000,
+            1_000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            300_000,
+            None,
+            None,
+            None,
+            Some("ultrafast"),
+            api,
+        )
+        .unwrap();
+        assert_eq!(api_ultra.total_micros, 345_000);
+        for ctx in [sub_unknown, sub_included] {
+            let sub_ultra = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
                 &snap,
+                "gpt-6.2-sol",
+                10_000,
+                1_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                300_000,
+                None,
+                None,
+                None,
+                Some("ultrafast"),
+                ctx,
+            )
+            .unwrap();
+            assert_eq!(sub_ultra.input_micros, 120_000);
+            assert_eq!(sub_ultra.cache_read_micros, 180_000);
+            assert_eq!(sub_ultra.output_micros, 60_000);
+            assert_eq!(sub_ultra.total_micros, 360_000);
+        }
+        let credits_ultra = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap,
+            "gpt-6.2-sol",
+            10_000,
+            1_000,
+            0,
+            0,
+            0,
+            0,
+            0,
+            300_000,
+            None,
+            None,
+            None,
+            Some("ultrafast"),
+            sub_credits,
+        )
+        .unwrap();
+        assert_eq!(credits_ultra.total_micros, 180_000);
+
+        // 3. Admission estimation on gpt-6.2-sol (explicit >272K AND opaque cache cliff)
+        //    exempts ALL OpenaiSubscription contexts while retaining >272K band for Api.
+        assert_eq!(
+            catalog.estimate_max_with_cache_and_images_for_context(
                 "gpt-6.2-sol",
                 500_000,
                 100_000,
                 0,
-                0,
-                0,
-                0,
-                0,
-                0,
+                false,
+                false,
                 None,
+                api,
+            ),
+            Some(3_500_000) // 500k*$4 + 100k*$15
+        );
+        assert_eq!(
+            catalog.estimate_max_with_cache_and_images_for_context(
+                "gpt-6.2-sol",
+                100_000,
+                100_000,
+                0,
+                true,
+                false,
                 None,
-                None,
-                None,
-                ctx,
-            )
-            .expect("enterprise OAuth context should price");
-            assert_eq!(actual.total_micros, 2_000_000, "context={ctx:?}");
+                api,
+            ),
+            Some(5_694_304) // 1_048_576*$4 + 100k*$15
+        );
+        for ctx in [sub_unknown, sub_included, sub_credits] {
             assert_eq!(
                 catalog.estimate_max_with_cache_and_images_for_context(
                     "gpt-6.2-sol",
@@ -2286,12 +2378,9 @@ mod tests {
                     None,
                     ctx,
                 ),
-                Some(2_000_000),
-                "admission enterprise context={ctx:?}"
+                Some(2_000_000), // 500k*$2 + 100k*$10
+                "admission sub >272k ctx={ctx:?}"
             );
-            // With opaque cache cliff enabled and max_input=100k, skipping threshold bands
-            // applies short-context $2/M to the 1 MiB cliff instead of above-272k $4/M:
-            // 1_048_576 * $2/M + 100_000 * $10/M = 3_097_152 vs 5_694_304.
             assert_eq!(
                 catalog.estimate_max_with_cache_and_images_for_context(
                     "gpt-6.2-sol",
@@ -2303,23 +2392,10 @@ mod tests {
                     None,
                     ctx,
                 ),
-                Some(3_097_152),
-                "opaque cliff enterprise context={ctx:?}"
+                Some(3_097_152), // 1_048_576*$2 + 100k*$10
+                "admission sub opaque cliff ctx={ctx:?}"
             );
         }
-        assert_eq!(
-            catalog.estimate_max_with_cache_and_images_for_context(
-                "gpt-6.2-sol",
-                100_000,
-                100_000,
-                0,
-                true,
-                false,
-                None,
-                sub_credits,
-            ),
-            Some(5_694_304)
-        );
     }
 
     #[test]

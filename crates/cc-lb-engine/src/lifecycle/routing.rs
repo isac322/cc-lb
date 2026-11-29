@@ -460,7 +460,6 @@ pub(super) struct RoutedUpstream<'v> {
     pub(super) selected_cache_score: Option<CacheScore>,
     pub(super) selected_cache_match: Option<SelectedCacheMatch>,
     pub(super) cache_bundle: PromptCacheBundle,
-    pub(super) openai_enterprise_plan: bool,
     pub(super) route_ms: u64,
 }
 
@@ -487,18 +486,12 @@ impl<'v> RoutedUpstream<'v> {
             selected_cache_score,
             selected_cache_match,
             cache_bundle: PromptCacheBundle::default(),
-            openai_enterprise_plan: false,
             route_ms,
         }
     }
 
     pub(super) fn with_cache_bundle(mut self, cache_bundle: PromptCacheBundle) -> Self {
         self.cache_bundle = cache_bundle;
-        self
-    }
-
-    pub(super) fn with_openai_enterprise_plan(mut self, openai_enterprise_plan: bool) -> Self {
-        self.openai_enterprise_plan = openai_enterprise_plan;
         self
     }
 }
@@ -630,7 +623,6 @@ pub(super) fn route_info_for_routed(
             .and_then(|candidate| candidate.quota_urgency_combined),
         quota_warning_multiplier: selected_quota_candidate
             .map(|candidate| candidate.warning_multiplier),
-        openai_enterprise_plan: routed.openai_enterprise_plan,
     }
 }
 
@@ -807,8 +799,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             selected_cache_matches.remove(&upstream_id),
             duration_to_ms(route_start.elapsed()),
         )
-        .with_cache_bundle(self.cache_bundles.for_upstream(record).clone())
-        .with_openai_enterprise_plan(self.view.is_openai_enterprise_upstream(record.id));
+        .with_cache_bundle(self.cache_bundles.for_upstream(record).clone());
         tracing::warn!(
             from_upstream = %failed.record.name,
             from_upstream_id = %failed_id,

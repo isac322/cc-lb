@@ -10191,15 +10191,14 @@ fn responses_usage_value_to_counts_preserves_oauth_priority_over_first_event_nes
 }
 
 #[tokio::test]
-async fn http_admission_and_settlement_share_single_routed_enterprise_plan_across_midflight_view_swap()
- {
+async fn http_admission_and_settlement_exempt_openai_oauth_272k_while_api_key_applies_threshold() {
     use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
     use cc_lb_control::api_keys::limit_engine::LimitEngine;
     use cc_lb_pricing::{
         CatalogSnapshot, CatalogStatus, Pricing, ThresholdBand, ThresholdRate, UsdPerMillion,
     };
     use cc_lb_storage_api::principal::{Limit, LimitKind};
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::BTreeMap;
 
     struct LocalCatalogEstimator(Arc<cc_lb_pricing::PriceCatalog>);
     impl LimitCostEstimator for LocalCatalogEstimator {
@@ -10291,26 +10290,16 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
         }
     }
 
-    struct SwappingLimitSubjectProvider {
-        subject: AuthLimitSubject,
-        holder: Arc<DynamicViewHolder>,
-        next_enterprise_set: HashSet<Uuid>,
-    }
+    struct StaticLimitSubjectProvider(AuthLimitSubject);
     #[async_trait]
-    impl LimitSubjectProvider for SwappingLimitSubjectProvider {
+    impl LimitSubjectProvider for StaticLimitSubjectProvider {
         async fn limit_subject(
             &self,
             _ctx: &RequestContext,
             _principal: &Principal,
             _authn_success: &AuthnSuccess,
         ) -> Option<AuthLimitSubject> {
-            let current = self.holder.load();
-            self.holder.store(
-                DynamicViewBuilder::from_view(&current)
-                    .openai_enterprise_upstreams(self.next_enterprise_set.clone())
-                    .build(),
-            );
-            Some(self.subject.clone())
+            Some(self.0.clone())
         }
 
         async fn revalidate_limit_subject(
@@ -10319,9 +10308,8 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
             _principal: &Principal,
             _authn_success: &AuthnSuccess,
         ) -> Option<AuthLimitSubject> {
-            (subject.principal_id == self.subject.principal_id
-                && subject.key_id == self.subject.key_id)
-                .then(|| self.subject.clone())
+            (subject.principal_id == self.0.principal_id && subject.key_id == self.0.key_id)
+                .then(|| self.0.clone())
         }
     }
 
@@ -10358,8 +10346,8 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
     });
 
     // At 500k output + 400k input (>272k):
-    // Enterprise exempt: 400k*$2/M + 500k*$10/M = 5_800_000 micros.
-    // Non-enterprise:    400k*$20/M + 500k*$20/M = 18_000_000 micros.
+    // OAuth subscription (exempt): 400k*$2/M + 500k*$10/M = 5_800_000 micros.
+    // API key (>272k surcharge):   400k*$20/M + 500k*$20/M = 18_000_000 micros.
     // A 10_000_000 micros CostUsd cap separates them cleanly.
     let long_input = "x".repeat(1_600_000);
     let req_body = serde_json::to_vec(&serde_json::json!({
@@ -10371,30 +10359,29 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
     }))
     .unwrap();
 
-    for (initial_enterprise, swapped_enterprise, expect_status, expected_route_enterprise) in [
-        // Routing saw non-Enterprise (higher 18M > 10M cap) -> must reject even if view swaps to Enterprise.
-        (false, true, StatusCode::TOO_MANY_REQUESTS, false),
-        // Routing saw Enterprise (lower 5.8M < 10M cap) -> must admit & emit `openai_enterprise_plan = true`
-        // even if view swaps to non-Enterprise before `limit_subject` completes.
-        (true, false, StatusCode::OK, true),
+    for (kind, expect_status, expected_upstream_kind) in [
+        (
+            StorageRecordKind::OpenaiApiKey,
+            StatusCode::TOO_MANY_REQUESTS,
+            "openai_api_key",
+        ),
+        (
+            StorageRecordKind::OpenaiOauth,
+            StatusCode::OK,
+            "openai_oauth",
+        ),
     ] {
         let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
         let mut rx = subscribe_lifecycle(&bus);
-        let mut upstream = upstream_record_with_kind(StorageRecordKind::OpenaiOauth);
+        let mut upstream = upstream_record_with_kind(kind);
         upstream.base_url = Some(
-            url::Url::parse("https://chatgpt.com/backend-api/codex").expect("valid codex base URL"),
+            url::Url::parse(if kind == StorageRecordKind::OpenaiOauth {
+                "https://chatgpt.com/backend-api/codex"
+            } else {
+                "https://api.openai.com/v1"
+            })
+            .expect("valid upstream base URL"),
         );
-        let up_id = upstream.id;
-        let initial_set = if initial_enterprise {
-            HashSet::from([up_id])
-        } else {
-            HashSet::new()
-        };
-        let swapped_set = if swapped_enterprise {
-            HashSet::from([up_id])
-        } else {
-            HashSet::new()
-        };
         let limit = Limit {
             kind: LimitKind::CostUsd,
             window_secs: 60,
@@ -10405,7 +10392,6 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
             .signer_factory(Arc::new(TestSignerFactory))
             .principal_view(pview)
             .upstream_records(vec![upstream])
-            .openai_enterprise_upstreams(initial_set)
             .build();
         let holder = Arc::new(DynamicViewHolder::new(view));
         let ok_sse = concat!(
@@ -10432,15 +10418,11 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
         .with_event_bus(bus.clone() as Arc<dyn RequestEventBus>)
         .with_limit_engine(
             limit_engine,
-            Arc::new(SwappingLimitSubjectProvider {
-                subject: AuthLimitSubject {
-                    principal_id: "principal-test".to_owned(),
-                    key_id: fixture.key_id.clone(),
-                    record: fixture.record.clone(),
-                },
-                holder: Arc::clone(&holder),
-                next_enterprise_set: swapped_set,
-            }),
+            Arc::new(StaticLimitSubjectProvider(AuthLimitSubject {
+                principal_id: "principal-test".to_owned(),
+                key_id: fixture.key_id.clone(),
+                record: fixture.record.clone(),
+            })),
         )
         .with_limit_cost_estimator(Arc::new(LocalCatalogEstimator(Arc::clone(&catalog))));
 
@@ -10463,17 +10445,17 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
         assert_eq!(
             status,
             expect_status,
-            "initial={initial_enterprise} swapped={swapped_enterprise} body={}",
+            "kind={kind:?} body={}",
             String::from_utf8_lossy(&resp_body)
         );
         let events = drain_events(&mut rx);
-        let route_ent = events.iter().find_map(|event| match event {
+        let route_kind = events.iter().find_map(|event| match event {
             cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
                 result: Ok(info), ..
-            } => Some(info.openai_enterprise_plan),
+            } => info.upstream_kind.clone(),
             _ => None,
         });
-        assert_eq!(route_ent, Some(expected_route_enterprise));
+        assert_eq!(route_kind.as_deref(), Some(expected_upstream_kind));
     }
 }
 

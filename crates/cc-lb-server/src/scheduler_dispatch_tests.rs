@@ -1979,7 +1979,7 @@ async fn cache_keepalive_reservation_uses_snapshot_service_tier_on_openai_oauth(
         "expected CostUsd limit rejection, got: {err:?}"
     );
 
-    let (reserved, enterprise_plan) = match dispatch
+    let reserved = match dispatch
         .reserve_cache_keepalive(&record, &standard_snapshot)
         .await
     {
@@ -1987,7 +1987,6 @@ async fn cache_keepalive_reservation_uses_snapshot_service_tier_on_openai_oauth(
         Err(err) => panic!("1x Standard renewal fits under 3_000 micro cap: {err:?}"),
     };
     assert!(reserved.is_some());
-    assert!(!enterprise_plan);
 }
 
 #[tokio::test]
@@ -2030,7 +2029,6 @@ async fn renewal_reconcile_false_errors_before_forget_and_lifecycle_publish() {
                 input_tokens: 100,
                 ..RenewalUsage::default()
             },
-            openai_enterprise_plan: false,
             status: 200,
             duration: Duration::from_millis(7),
             request_start_ms: 0,
@@ -6772,16 +6770,16 @@ async fn openai_oauth_renewal_credits_headers_price_at_api_tier_across_all_surfa
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and_metadata() {
+async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_threshold() {
     use cc_lb_aead::{EncryptedOAuthTokens, GeminiOAuthProfile, OAuthTokenBundle};
-    use cc_lb_control::DynamicViewBuilder;
     use cc_lb_control::api_keys::limit_engine::RejectReason;
     use cc_lb_control::event_bus::RequestEventUpdate;
     use cc_lb_pricing::{ThresholdBand, ThresholdRate};
     use cc_lb_storage_api::{
         UpstreamStore, UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+        UpstreamUpdate,
     };
-    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::collections::{BTreeMap, HashMap};
 
     let _catalog_guard = install_custom_test_pricing(CatalogSnapshot {
         payload_hash: String::new(),
@@ -6825,26 +6823,13 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
     })
     .await;
 
-    // Claimed plan = plus, bound account = acct-plan-change.
-    const PLUS_JWT: &str = "header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1wbGFuLWNoYW5nZSIsImNoYXRncHRfcGxhbl90eXBlIjoicGx1cyJ9fQ.signature";
-    let meta_record = |upstream_id, plan: &str| UpstreamSubscriptionMetadataRecord {
-        upstream_id,
-        organization_uuid: None,
-        organization_role: None,
-        workspace_role: None,
-        observed_at_unix_millis: 1_700_000_000_000,
-        last_error: None,
-        raw_roles: None,
-        raw_bootstrap: Some(format!(
-            r#"{{"oauth_account":{{"account_id":"acct-plan-change","plan":"{plan}"}}}}"#
-        )),
-    };
+    const TEAM_JWT: &str = "header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC10ZWFtIiwiY2hhdGdwdF9wbGFuX3R5cGUiOiJ0ZWFtIn19.signature";
 
     // Uncached 300k + cached 50k = 350k gross (>272k) + output 100k:
-    // - Enterprise (exempt):     300k*$2/M  + 100k*$10/M + 50k*$0.2/M = 1_610_000 micros
-    // - Non-enterprise (>272k):  300k*$20/M + 100k*$20/M + 50k*$2/M   = 8_100_000 micros
+    // - OpenaiOauth (any plan, exempt): 300k*$2/M  + 100k*$10/M + 50k*$0.2/M = 1_610_000 micros
+    // - OpenaiApiKey (>272k surcharge): 300k*$20/M + 100k*$20/M + 50k*$2/M   = 8_100_000 micros
     let response_body = serde_json::json!({
-        "id": "resp_renewal_ent_plan",
+        "id": "resp_renewal_272k",
         "service_tier": "default",
         "usage": {
             "input_tokens": 350_000,
@@ -6863,146 +6848,88 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
         .unwrap(),
     );
 
-    for (
-        stale_view_enterprise,
-        committed_plan,
-        mid_http_plan,
-        mid_http_view_enterprise,
-        cap_micros,
-        expected_enterprise,
-        expected_cost,
-    ) in [
-        // Stale view says non-Enterprise, storage committed Enterprise, mid-HTTP flips both to plus:
-        // cap 2_500_000 only admits Enterprise reservation (~600k vs ~6M) and settles at 1_610_000.
+    for (upstream_kind, cap_micros, expected_cost, expected_kind_label) in [
         (
-            false,
-            "enterprise",
-            "plus",
-            false,
+            UpstreamKind::OpenaiOauth,
             2_500_000_i64,
-            true,
             1_610_000_i64,
+            "openai_oauth",
         ),
-        // Stale view says Enterprise, storage committed team, mid-HTTP flips both to enterprise:
-        // must still apply 272k surcharge (8_100_000) bound at dispatch.
         (
-            true,
-            "team",
-            "enterprise",
-            true,
+            UpstreamKind::OpenaiApiKey,
             10_000_000_i64,
-            false,
             8_100_000_i64,
+            "openai_key",
         ),
     ] {
-        let fixture = Fixture::new_with_upstream_kind(UpstreamKind::OpenaiOauth).await;
+        let fixture = Fixture::new_with_upstream_kind(upstream_kind).await;
         enable_openai_responses_keepalive(&fixture);
 
-        let bundle = OAuthTokenBundle {
-            access_token: PLUS_JWT.to_owned(),
-            refresh_token: "refresh-token".to_owned(),
-            expires_at_unix_secs: 2_000_000_000,
-            refresh_token_expires_at_unix_secs: None,
-            account_id: Some("acct-plan-change".to_owned()),
-            project_id: None,
-            oauth_profile: GeminiOAuthProfile::default(),
-            scopes: Vec::new(),
-            never_refresh: false,
-        };
-        let encrypted =
-            EncryptedOAuthTokens::encrypt(&fixture.aead, &bundle, fixture.upstream_id.as_bytes())
-                .expect("encrypt oauth tokens");
-        UpstreamStore::store_oauth_tokens(
-            fixture.storage.as_ref(),
-            fixture.upstream_id,
-            1,
-            encrypted,
-            false,
-        )
-        .await
-        .expect("store oauth tokens");
-        UpstreamSubscriptionMetadataStore::put_upstream_subscription_metadata(
-            fixture.storage.as_ref(),
-            &meta_record(fixture.upstream_id, committed_plan),
-        )
-        .await
-        .expect("store initial committed metadata");
-
-        let stale_ent = if stale_view_enterprise {
-            HashSet::from([fixture.upstream_id])
+        if upstream_kind == UpstreamKind::OpenaiOauth {
+            let bundle = OAuthTokenBundle {
+                access_token: TEAM_JWT.to_owned(),
+                refresh_token: "refresh-token".to_owned(),
+                expires_at_unix_secs: 2_000_000_000,
+                refresh_token_expires_at_unix_secs: None,
+                account_id: Some("acct-team".to_owned()),
+                project_id: None,
+                oauth_profile: GeminiOAuthProfile::default(),
+                scopes: Vec::new(),
+                never_refresh: false,
+            };
+            let encrypted = EncryptedOAuthTokens::encrypt(
+                &fixture.aead,
+                &bundle,
+                fixture.upstream_id.as_bytes(),
+            )
+            .expect("encrypt oauth tokens");
+            UpstreamStore::store_oauth_tokens(
+                fixture.storage.as_ref(),
+                fixture.upstream_id,
+                1,
+                encrypted,
+                false,
+            )
+            .await
+            .expect("store oauth tokens");
+            UpstreamSubscriptionMetadataStore::put_upstream_subscription_metadata(
+                fixture.storage.as_ref(),
+                &UpstreamSubscriptionMetadataRecord {
+                    upstream_id: fixture.upstream_id,
+                    organization_uuid: None,
+                    organization_role: None,
+                    workspace_role: None,
+                    observed_at_unix_millis: 1_700_000_000_000,
+                    last_error: None,
+                    raw_roles: None,
+                    raw_bootstrap: Some(
+                        r#"{"oauth_account":{"account_id":"acct-team","plan":"team"}}"#.to_owned(),
+                    ),
+                },
+            )
+            .await
+            .expect("store team metadata");
+            fixture.http.return_responses_sse(response_body.clone());
         } else {
-            HashSet::new()
-        };
-        let stale_view = DynamicViewBuilder::from_view(&fixture.dynamic_view().load())
-            .openai_enterprise_upstreams(stale_ent)
-            .build();
-        fixture.dynamic_view().store(stale_view);
-
-        struct BeforeDispatchHookDispatcher<F: Fn() + Send + Sync> {
-            inner: Arc<dyn KeepaliveDispatcher>,
-            before_dispatch: F,
+            let ciphertext = fixture
+                .aead
+                .encrypt(b"sk-openai-fixture", fixture.upstream_id.as_bytes())
+                .expect("encrypt api key");
+            UpstreamStore::update(
+                fixture.storage.as_ref(),
+                fixture.upstream_id,
+                1,
+                UpstreamUpdate {
+                    api_key_ciphertext: Some(ciphertext),
+                    ..UpstreamUpdate::default()
+                },
+            )
+            .await
+            .expect("store api key ciphertext");
+            fixture
+                .http
+                .return_status(StatusCode::OK, response_body.clone());
         }
-        #[async_trait]
-        impl<F: Fn() + Send + Sync + 'static> KeepaliveDispatcher for BeforeDispatchHookDispatcher<F> {
-            async fn dispatch(
-                &self,
-                snapshot: &RequestSnapshot,
-                context: KeepaliveDispatchContext,
-            ) -> DispatchOutcome {
-                (self.before_dispatch)();
-                self.inner.dispatch(snapshot, context).await
-            }
-        }
-
-        // Mutate BOTH storage metadata and DynamicView in two windows:
-        // (1) between `reserve_cache_keepalive`/`authorize_cache_keepalive_dispatch` and `dispatch`,
-        // (2) while the renewal HTTP call is in flight.
-        let flip_plan = |storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
-                         view: Arc<DynamicViewHolder>,
-                         upstream_id: uuid::Uuid,
-                         plan: &str,
-                         view_enterprise: bool| {
-            let flipped_meta = meta_record(upstream_id, plan);
-            move || {
-                tokio::task::block_in_place(|| {
-                    tokio::runtime::Handle::current().block_on(async {
-                        UpstreamSubscriptionMetadataStore::put_upstream_subscription_metadata(
-                            storage.as_ref(),
-                            &flipped_meta,
-                        )
-                        .await
-                        .expect("metadata flip");
-                    });
-                });
-                let next_ent = if view_enterprise {
-                    HashSet::from([upstream_id])
-                } else {
-                    HashSet::new()
-                };
-                let current = view.load();
-                view.store(
-                    DynamicViewBuilder::from_view(&current)
-                        .openai_enterprise_upstreams(next_ent)
-                        .build(),
-                );
-            }
-        };
-        let pre_dispatch_flip = flip_plan(
-            fixture.storage.clone(),
-            fixture.dynamic_view(),
-            fixture.upstream_id,
-            mid_http_plan,
-            mid_http_view_enterprise,
-        );
-        let mid_http_flip = flip_plan(
-            fixture.storage.clone(),
-            fixture.dynamic_view(),
-            fixture.upstream_id,
-            mid_http_plan,
-            mid_http_view_enterprise,
-        );
-        fixture.http.return_responses_sse(response_body.clone());
-        fixture.http.run_on_next_dispatch(Arc::new(mid_http_flip));
 
         let key_id = create_accounting_key(&fixture, LimitKind::CostUsd, cap_micros).await;
         let bus = fixture.event_bus();
@@ -7030,8 +6957,13 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
         let mut request = fixture.enqueue_request();
         request.accounting_key_id = Some(key_id.clone());
         request.config_snapshot.snapshot_max_bytes = 2_000_000;
+        let snapshot_url = if upstream_kind == UpstreamKind::OpenaiOauth {
+            "https://chatgpt.com/backend-api/codex/responses"
+        } else {
+            "https://api.openai.com/v1/responses"
+        };
         request.snapshot = RequestSnapshot::capture_openai(
-            url::Url::parse("https://chatgpt.com/backend-api/codex/responses").expect("openai url"),
+            url::Url::parse(snapshot_url).expect("openai url"),
             ::http::Method::POST,
             ::http::HeaderMap::new(),
             snapshot_body.clone(),
@@ -7046,15 +6978,10 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
             .await
             .expect("enqueue renewal");
         let job = fixture.pending_keepalive_job(1).await;
-        let wrapped_dispatcher: Arc<dyn KeepaliveDispatcher> =
-            Arc::new(BeforeDispatchHookDispatcher {
-                inner: fixture.default_keepalive_dispatcher(),
-                before_dispatch: pre_dispatch_flip,
-            });
         let dispatch = fixture.dispatch_with_limit_engine_and_keepalive_dispatcher(
             pusher,
             limit_engine.clone(),
-            wrapped_dispatcher,
+            fixture.default_keepalive_dispatcher(),
         );
         assert!(matches!(
             dispatch
@@ -7096,22 +7023,22 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
                 0,
                 Some(remaining),
             )
-            .expect("remaining headroom reflects dispatch-bound plan");
+            .expect("remaining headroom reflects expected renewal cost");
 
         pricing.shutdown().await;
         assembler.shutdown().await;
 
-        let route_ent = std::iter::from_fn(|| lifecycle_rx.try_recv().ok()).find_map(|event| {
+        let route_kind = std::iter::from_fn(|| lifecycle_rx.try_recv().ok()).find_map(|event| {
             if let LifecycleEvent::RouteCompleted {
                 result: Ok(info), ..
             } = event
             {
-                Some(info.openai_enterprise_plan)
+                info.upstream_kind
             } else {
                 None
             }
         });
-        assert_eq!(route_ent, Some(expected_enterprise));
+        assert_eq!(route_kind.as_deref(), Some(expected_kind_label));
 
         let finals = std::iter::from_fn(|| updates_rx.try_recv().ok())
             .filter_map(|update| {
