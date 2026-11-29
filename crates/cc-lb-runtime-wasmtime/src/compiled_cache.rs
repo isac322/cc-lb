@@ -80,6 +80,13 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum GaugePublish {
+    Always,
+    OnChange,
+    Never,
+}
+
 struct GlobalCacheTotals {
     totals: Mutex<(usize, usize)>,
 }
@@ -97,10 +104,10 @@ impl GlobalCacheTotals {
         new_entries: usize,
         published_bytes: &mut usize,
         new_bytes: usize,
-        publish_if_unchanged: bool,
+        publish: GaugePublish,
     ) {
         let changed = *published_entries != new_entries || *published_bytes != new_bytes;
-        if !changed && !publish_if_unchanged {
+        if !changed && !matches!(publish, GaugePublish::Always) {
             return;
         }
         let mut totals = self.totals.lock();
@@ -116,8 +123,10 @@ impl GlobalCacheTotals {
             *published_entries = new_entries;
             *published_bytes = new_bytes;
         }
-        metrics::gauge!("cc_lb_compiled_module_cache_entries").set(totals.0 as f64);
-        metrics::gauge!("cc_lb_compiled_module_cache_bytes").set(totals.1 as f64);
+        if !matches!(publish, GaugePublish::Never) {
+            metrics::gauge!("cc_lb_compiled_module_cache_entries").set(totals.0 as f64);
+            metrics::gauge!("cc_lb_compiled_module_cache_bytes").set(totals.1 as f64);
+        }
     }
 }
 
@@ -283,12 +292,17 @@ impl CompiledModuleCache {
 impl Drop for CompiledModuleCache {
     fn drop(&mut self) {
         let state = self.state.get_mut();
+        let publish = if std::thread::panicking() {
+            GaugePublish::Never
+        } else {
+            GaugePublish::OnChange
+        };
         self.global_totals.sync_and_publish(
             &mut state.published_entries,
             0,
             &mut state.published_bytes,
             0,
-            false,
+            publish,
         );
     }
 }
@@ -324,7 +338,7 @@ fn sync_cache_size_metrics(state: &mut CacheState, global_totals: &GlobalCacheTo
         new_entries,
         &mut state.published_bytes,
         new_bytes,
-        true,
+        GaugePublish::Always,
     );
 }
 
@@ -639,6 +653,28 @@ mod tests {
             cache_b
                 .get_or_compile([8u8; 32], || compile_with_size(40))
                 .expect("b insert after a panic drop");
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_entries"), 1.0);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_bytes"), 40.0);
+        });
+
+        // If a cache owned inside the panicking recorder scope drops during unwind, `Drop`
+        // retracts its contribution without calling back into the panicking recorder.
+        let unwind_drop_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            metrics::with_local_recorder(&PanickingBytesRecorder, || {
+                let cache_unwind = CompiledModuleCache::with_totals_for_test(
+                    CacheLimits {
+                        max_bytes: MAX_COMPILED_MODULE_CACHE_BYTES,
+                        max_entries: 4,
+                    },
+                    Arc::clone(&totals),
+                );
+                let _ = cache_unwind.get_or_compile([9u8; 32], || compile_with_size(80));
+            });
+        }));
+        assert!(unwind_drop_res.is_err());
+
+        metrics::with_local_recorder(&normal_recorder, || {
+            cache_b.retain_warm_content(HashSet::new());
             assert_eq!(read_gauge("cc_lb_compiled_module_cache_entries"), 1.0);
             assert_eq!(read_gauge("cc_lb_compiled_module_cache_bytes"), 40.0);
         });
