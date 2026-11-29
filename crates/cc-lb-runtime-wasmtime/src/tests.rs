@@ -252,4 +252,9 @@ fn separate_pooling_runtimes_do_not_share_compiled_instance_pre() {
         ),
         "same WasmtimeRuntime must still reuse its own per-runtime compiled cache",
     );
+    assert!(
+        rt_a.compiled_cache
+            .shares_global_totals_with(&rt_b.compiled_cache),
+        "separate runtimes must publish cumulative entries and bytes into one shared totals ledger",
+    );
 }

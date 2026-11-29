@@ -1,7 +1,7 @@
 //! Per-`WasmtimeRuntime` (`Engine`-scoped) bounded cache for immutable compiled Wasm artifacts.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use parking_lot::{Condvar, Mutex};
 use wasmtime::InstancePre;
@@ -80,11 +80,51 @@ impl Drop for InFlightGuard<'_> {
     }
 }
 
+struct GlobalCacheTotals {
+    totals: Mutex<(usize, usize)>,
+}
+
+impl GlobalCacheTotals {
+    fn new() -> Self {
+        Self {
+            totals: Mutex::new((0, 0)),
+        }
+    }
+
+    fn apply_delta(
+        &self,
+        prev_entries: usize,
+        new_entries: usize,
+        prev_bytes: usize,
+        new_bytes: usize,
+    ) {
+        if prev_entries == new_entries && prev_bytes == new_bytes {
+            return;
+        }
+        let mut totals = self.totals.lock();
+        totals.0 = totals
+            .0
+            .saturating_sub(prev_entries)
+            .saturating_add(new_entries);
+        totals.1 = totals
+            .1
+            .saturating_sub(prev_bytes)
+            .saturating_add(new_bytes);
+        metrics::gauge!("cc_lb_compiled_module_cache_entries").set(totals.0 as f64);
+        metrics::gauge!("cc_lb_compiled_module_cache_bytes").set(totals.1 as f64);
+    }
+}
+
+static GLOBAL_CACHE_TOTALS: LazyLock<Arc<GlobalCacheTotals>> =
+    LazyLock::new(|| Arc::new(GlobalCacheTotals::new()));
+
 struct CacheState {
     entries: HashMap<[u8; 32], CacheEntry>,
     in_flight: HashMap<[u8; 32], Arc<InFlight>>,
     warm_keys: HashSet<[u8; 32]>,
     total_bytes: usize,
+    published_entries: usize,
+    published_bytes: usize,
     next_use: u64,
 }
 
@@ -93,33 +133,52 @@ struct CacheState {
 ///
 /// Each cached [`InstancePre`](wasmtime::InstancePre) embeds a compiled
 /// [`Module`](wasmtime::Module) bound to one `Engine` (including its allocator
-/// and epoch state), so entries must never be shared across runtimes.
+/// and epoch state), so entries must never be shared across runtimes. Live
+/// caches aggregate their occupied entries and bytes into one synchronized
+/// process-wide totals ledger for Prometheus gauges.
 pub(crate) struct CompiledModuleCache {
     limits: CacheLimits,
+    global_totals: Arc<GlobalCacheTotals>,
     state: Mutex<CacheState>,
 }
 
 impl CompiledModuleCache {
-    fn new(limits: CacheLimits) -> Self {
+    fn with_totals(limits: CacheLimits, global_totals: Arc<GlobalCacheTotals>) -> Self {
         Self {
             limits,
+            global_totals,
             state: Mutex::new(CacheState {
                 entries: HashMap::new(),
                 in_flight: HashMap::new(),
                 warm_keys: HashSet::new(),
                 total_bytes: 0,
+                published_entries: 0,
+                published_bytes: 0,
                 next_use: 0,
             }),
         }
     }
 
     pub(crate) fn production() -> Self {
-        Self::new(CacheLimits::production())
+        Self::with_totals(CacheLimits::production(), Arc::clone(&GLOBAL_CACHE_TOTALS))
     }
 
     #[cfg(test)]
     pub(crate) fn new_for_test() -> Self {
-        Self::production()
+        Self::with_totals(
+            CacheLimits::production(),
+            Arc::new(GlobalCacheTotals::new()),
+        )
+    }
+
+    #[cfg(test)]
+    fn with_totals_for_test(limits: CacheLimits, global_totals: Arc<GlobalCacheTotals>) -> Self {
+        Self::with_totals(limits, global_totals)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_global_totals_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.global_totals, &other.global_totals)
     }
 
     pub(crate) fn get_or_compile<F>(
@@ -147,7 +206,6 @@ impl CompiledModuleCache {
                         Arc::clone(&entry.instance_pre)
                     };
                     metrics::counter!("cc_lb_compiled_module_cache_hits_total").increment(1);
-                    record_cache_size_metrics(&state);
                     LookupResult::Hit(instance_pre)
                 } else if let Some(flight) = state.in_flight.get(&key) {
                     LookupResult::Wait(Arc::clone(flight))
@@ -196,7 +254,7 @@ impl CompiledModuleCache {
             }
             state.total_bytes = state.total_bytes.saturating_add(compiled_bytes);
             evict_to_limits(&mut state, self.limits);
-            record_cache_size_metrics(&state);
+            sync_cache_size_metrics(&mut state, &self.global_totals);
         }
 
         let mut guard = leader_guard;
@@ -211,7 +269,17 @@ impl CompiledModuleCache {
         let mut state = self.state.lock();
         state.warm_keys = warm_keys;
         evict_to_limits(&mut state, self.limits);
-        record_cache_size_metrics(&state);
+        sync_cache_size_metrics(&mut state, &self.global_totals);
+    }
+}
+
+impl Drop for CompiledModuleCache {
+    fn drop(&mut self) {
+        let state = self.state.get_mut();
+        self.global_totals
+            .apply_delta(state.published_entries, 0, state.published_bytes, 0);
+        state.published_entries = 0;
+        state.published_bytes = 0;
     }
 }
 
@@ -238,9 +306,17 @@ fn evict_to_limits(state: &mut CacheState, limits: CacheLimits) {
     }
 }
 
-fn record_cache_size_metrics(state: &CacheState) {
-    metrics::gauge!("cc_lb_compiled_module_cache_entries").set(state.entries.len() as f64);
-    metrics::gauge!("cc_lb_compiled_module_cache_bytes").set(state.total_bytes as f64);
+fn sync_cache_size_metrics(state: &mut CacheState, global_totals: &GlobalCacheTotals) {
+    let new_entries = state.entries.len();
+    let new_bytes = state.total_bytes;
+    global_totals.apply_delta(
+        state.published_entries,
+        new_entries,
+        state.published_bytes,
+        new_bytes,
+    );
+    state.published_entries = new_entries;
+    state.published_bytes = new_bytes;
 }
 
 #[cfg(test)]
@@ -364,5 +440,79 @@ mod tests {
         cache
             .get_or_compile(panic_key, || compile_trivial(&engine, &linker))
             .expect("in_flight entry cleared by Drop guard after panic");
+    }
+
+    #[test]
+    fn gauge_totals_aggregate_across_live_caches_and_decrement_on_eviction_and_drop() {
+        let engine = build_hot_engine(&HotEngineConfig::default()).expect("engine");
+        let linker = Linker::new(&engine);
+        let compile_with_size = |bytes: usize| {
+            let module =
+                wasmtime::Module::new(&engine, b"\0asm\x01\x00\x00\x00").expect("trivial module");
+            let pre = linker.instantiate_pre(&module).expect("instantiate_pre");
+            Ok::<_, WasmtimeRuntimeError>((Arc::new(pre), bytes))
+        };
+
+        let recorder = metrics_exporter_prometheus::PrometheusBuilder::new().build_recorder();
+        let handle = recorder.handle();
+        let read_gauge = |metric: &str| -> f64 {
+            let rendered = handle.render();
+            let prefix = format!("{metric} ");
+            rendered
+                .lines()
+                .find_map(|line| line.strip_prefix(&prefix))
+                .and_then(|value| value.trim().parse::<f64>().ok())
+                .unwrap_or_else(|| {
+                    panic!("missing gauge `{metric}` in Prometheus output:\n{rendered}")
+                })
+        };
+
+        let totals = Arc::new(GlobalCacheTotals::new());
+        metrics::with_local_recorder(&recorder, || {
+            let cache_a = CompiledModuleCache::with_totals_for_test(
+                CacheLimits {
+                    max_bytes: MAX_COMPILED_MODULE_CACHE_BYTES,
+                    max_entries: 2,
+                },
+                Arc::clone(&totals),
+            );
+            let cache_b = CompiledModuleCache::with_totals_for_test(
+                CacheLimits {
+                    max_bytes: MAX_COMPILED_MODULE_CACHE_BYTES,
+                    max_entries: 4,
+                },
+                Arc::clone(&totals),
+            );
+
+            cache_a
+                .get_or_compile([1u8; 32], || compile_with_size(64))
+                .expect("a1");
+            cache_a
+                .get_or_compile([2u8; 32], || compile_with_size(96))
+                .expect("a2");
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_entries"), 2.0);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_bytes"), 160.0);
+
+            cache_b
+                .get_or_compile([3u8; 32], || compile_with_size(40))
+                .expect("b1");
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_entries"), 3.0);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_bytes"), 200.0);
+
+            // Inserting a 3rd entry into A evicts A's oldest entry (64 bytes), leaving A=96+100=196 + B=40.
+            cache_a
+                .get_or_compile([4u8; 32], || compile_with_size(100))
+                .expect("a3");
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_entries"), 3.0);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_bytes"), 236.0);
+
+            drop(cache_b);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_entries"), 2.0);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_bytes"), 196.0);
+
+            drop(cache_a);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_entries"), 0.0);
+            assert_eq!(read_gauge("cc_lb_compiled_module_cache_bytes"), 0.0);
+        });
     }
 }
