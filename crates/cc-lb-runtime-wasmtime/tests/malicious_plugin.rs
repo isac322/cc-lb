@@ -513,7 +513,7 @@ fn infinite_loop_is_preempted_during_admission_and_hot_path_and_after_runtime_dr
     );
 
     // 2. Hot-path infinite loop (passes probe when input_len > 0, hangs when input_len == 0)
-    // preempts even after the runtime that originally compiled/cached InstancePre is dropped!
+    // preempts even after the runtime that compiled `InstancePre` is dropped!
     let response = FilterResponse {
         results: Box::new([PerCandidateReason {
             upstream_id: Box::from("11111111-1111-1111-1111-111111111111"),
@@ -543,7 +543,7 @@ fn infinite_loop_is_preempted_during_admission_and_hot_path_and_after_runtime_dr
         1,
     );
 
-    // First runtime compiles and caches `InstancePre`, then is dropped!
+    // First runtime compiles `InstancePre`, then is dropped while dispatch still holds the cell!
     let rt1 = Arc::new(
         WasmtimeRuntime::new_with_execution_timeout(
             Default::default(),
@@ -561,7 +561,7 @@ fn infinite_loop_is_preempted_during_admission_and_hot_path_and_after_runtime_dr
     let dispatch_from_rt1 = WasmPluginWireDispatch::from_slot(slot1, rt1.config_arc());
     drop(rt1);
 
-    // Second runtime reuses cached `InstancePre` whose underlying Engine belonged to dropped `rt1`.
+    // Second runtime compiles its own `InstancePre` bound to `rt2`'s Engine and also preempts.
     let rt2 = Arc::new(
         WasmtimeRuntime::new_with_execution_timeout(
             Default::default(),
@@ -575,7 +575,7 @@ fn infinite_loop_is_preempted_during_admission_and_hot_path_and_after_runtime_dr
             "hot-loop-drop-2",
             &hot_loop_wasm,
         )
-        .expect("register on rt2 hits cache");
+        .expect("register on rt2 succeeds");
     let dispatch_from_rt2 = WasmPluginWireDispatch::from_slot(slot2, rt2.config_arc());
 
     let err1 = dispatch_from_rt1
@@ -585,6 +585,6 @@ fn infinite_loop_is_preempted_during_admission_and_hot_path_and_after_runtime_dr
 
     let err2 = dispatch_from_rt2
         .call_filter_scoped(&[], <[u8]>::to_vec)
-        .expect_err("cached InstancePre on rt2 must still preempt");
+        .expect_err("InstancePre on rt2 must still preempt");
     assert!(err2.is_epoch_interrupt(), "got {err2:?}");
 }

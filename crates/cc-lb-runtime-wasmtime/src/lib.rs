@@ -38,7 +38,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use budget::StoreBudget;
-use compiled_cache::process_wide_compiled_module_cache;
+use compiled_cache::CompiledModuleCache;
 use parking_lot::RwLock;
 use wasmtime::{Engine, Linker};
 
@@ -48,6 +48,7 @@ pub struct WasmtimeRuntime {
     linker: Arc<Linker<HostState>>,
     config: Arc<HotEngineConfig>,
     store_budget: Arc<StoreBudget>,
+    compiled_cache: Arc<CompiledModuleCache>,
     epoch_deadline_ticks: u64,
     slots: RwLock<HashMap<RuntimeSlotKey, Arc<LoadedPluginSlot>>>,
 }
@@ -74,6 +75,7 @@ impl WasmtimeRuntime {
                 config.pool_total_core_instances,
                 epoch_deadline_ticks,
             )),
+            compiled_cache: Arc::new(CompiledModuleCache::production()),
             epoch_deadline_ticks,
             config: Arc::new(config),
             slots: RwLock::new(HashMap::new()),
@@ -113,6 +115,7 @@ impl WasmtimeRuntime {
             wasm_bytes,
             &self.config,
             self.epoch_deadline_ticks,
+            Some(&self.compiled_cache),
         )?;
         Ok(inspection)
     }
@@ -185,6 +188,7 @@ impl WasmtimeRuntime {
             wasm_bytes,
             &self.config,
             self.epoch_deadline_ticks,
+            Some(&self.compiled_cache),
         )?;
         let new_cell = PluginCell {
             instance_pre,
@@ -248,7 +252,7 @@ impl WasmtimeRuntime {
                 .filter(|(key, _)| keep.contains(*key))
                 .map(|(_, slot)| slot.current.load().content_hash)
                 .collect();
-            process_wide_compiled_module_cache().retain_warm_content(warm_content);
+            self.compiled_cache.retain_warm_content(warm_content);
             let orphan_keys: Vec<RuntimeSlotKey> = slots
                 .keys()
                 .filter(|k| !keep.contains(*k))

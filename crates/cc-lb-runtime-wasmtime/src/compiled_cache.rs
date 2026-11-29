@@ -1,7 +1,7 @@
-//! Process-wide bounded cache for immutable compiled Wasm artifacts.
+//! Per-`WasmtimeRuntime` (`Engine`-scoped) bounded cache for immutable compiled Wasm artifacts.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 
 use parking_lot::{Condvar, Mutex};
 use wasmtime::InstancePre;
@@ -11,9 +11,6 @@ use crate::error::WasmtimeRuntimeError;
 
 pub(crate) const MAX_COMPILED_MODULE_CACHE_BYTES: usize = 48 * 1024 * 1024;
 const MAX_COMPILED_MODULE_CACHE_ENTRIES: usize = 64;
-
-static PROCESS_WIDE_COMPILED_MODULE_CACHE: LazyLock<Arc<CompiledModuleCache>> =
-    LazyLock::new(|| Arc::new(CompiledModuleCache::new(CacheLimits::production())));
 
 #[derive(Clone, Copy)]
 struct CacheLimits {
@@ -91,7 +88,12 @@ struct CacheState {
     next_use: u64,
 }
 
-/// Bounded, single-flight cache for immutable compiled module artifacts.
+/// Bounded, single-flight cache for immutable compiled module artifacts
+/// scoped to a single [`WasmtimeRuntime`](crate::WasmtimeRuntime) (`Engine`).
+///
+/// Each cached [`InstancePre`](wasmtime::InstancePre) embeds a compiled
+/// [`Module`](wasmtime::Module) bound to one `Engine` (including its allocator
+/// and epoch state), so entries must never be shared across runtimes.
 pub(crate) struct CompiledModuleCache {
     limits: CacheLimits,
     state: Mutex<CacheState>,
@@ -111,9 +113,13 @@ impl CompiledModuleCache {
         }
     }
 
+    pub(crate) fn production() -> Self {
+        Self::new(CacheLimits::production())
+    }
+
     #[cfg(test)]
     pub(crate) fn new_for_test() -> Self {
-        Self::new(CacheLimits::production())
+        Self::production()
     }
 
     pub(crate) fn get_or_compile<F>(
@@ -207,10 +213,6 @@ impl CompiledModuleCache {
         evict_to_limits(&mut state, self.limits);
         record_cache_size_metrics(&state);
     }
-}
-
-pub(crate) fn process_wide_compiled_module_cache() -> Arc<CompiledModuleCache> {
-    Arc::clone(&PROCESS_WIDE_COMPILED_MODULE_CACHE)
 }
 
 fn bump_use(next_use: &mut u64) -> u64 {
