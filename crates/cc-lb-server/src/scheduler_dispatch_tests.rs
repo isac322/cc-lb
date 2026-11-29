@@ -1884,6 +1884,113 @@ async fn renewal_reconciles_real_reservation_once_before_forget() {
 }
 
 #[tokio::test]
+async fn cache_keepalive_reservation_uses_snapshot_service_tier_on_openai_oauth() {
+    use bytes::Bytes;
+    use cc_lb_pricing::{PriceCatalog, TierRate};
+    use cc_lb_storage_api::CacheKeepaliveSessionStore;
+
+    let fixture = Fixture::new_with_upstream_kind(UpstreamKind::OpenaiOauth).await;
+    let catalog = PriceCatalog::new_empty();
+    catalog.install_snapshot(CatalogSnapshot {
+        models: std::collections::HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                native: None,
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: std::collections::BTreeMap::from([(
+                    "ultrafast".to_owned(),
+                    TierRate {
+                        input_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                        output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    },
+                )]),
+            },
+        )]),
+        status: CatalogStatus::Ok,
+        ..CatalogSnapshot::empty_cost_disabled()
+    });
+
+    // ~400 bytes -> ~100 input tokens + max_output_tokens=16 -> 116 tokens.
+    // 1x Standard = $1,160 micros; 6x OAuth Included ultrafast = $6,960 micros.
+    // A 3,000 micro cap allows 1x (if service_tier were dropped) and rejects 6x.
+    let key_id = create_accounting_key(&fixture, LimitKind::CostUsd, 3_000).await;
+    let capture_snapshot = |service_tier: Option<&str>| {
+        let mut payload = serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "input": "a".repeat(320)
+        });
+        if let Some(tier) = service_tier {
+            payload["service_tier"] = serde_json::Value::String(tier.to_owned());
+        }
+        RequestSnapshot::capture_openai(
+            url::Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap(),
+            ::http::Method::POST,
+            ::http::HeaderMap::new(),
+            Bytes::from(serde_json::to_vec(&payload).unwrap()),
+            fixture.upstream_id,
+            cc_lb_storage_api::CacheTtl::Ttl5m,
+            524_288,
+        )
+        .expect("capture openai snapshot")
+    };
+
+    let ultrafast_snapshot = capture_snapshot(Some("ultrafast"));
+    assert_eq!(
+        ultrafast_snapshot.keepalive_service_tier().as_deref(),
+        Some("ultrafast")
+    );
+    let standard_snapshot = capture_snapshot(None);
+    assert_eq!(standard_snapshot.keepalive_service_tier(), None);
+
+    let limit_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(SystemClock),
+    );
+    let pusher: Arc<dyn CacheKeepaliveTaskPusher> = Arc::new(fixture.backend.backend.clone());
+    let mut enqueue_req = fixture.enqueue_request();
+    enqueue_req.accounting_key_id = Some(key_id.clone());
+    enqueue_req.snapshot = capture_snapshot(Some("ultrafast"));
+    fixture
+        .enqueuer(Arc::clone(&pusher))
+        .enqueue_cache_keepalive(enqueue_req)
+        .await
+        .expect("enqueue keepalive session");
+    let record = CacheKeepaliveSessionStore::get_cache_keepalive_session(
+        fixture.storage.as_ref(),
+        "session-hash",
+    )
+    .await
+    .expect("load session")
+    .expect("session record exists");
+
+    let dispatch = fixture.dispatch_with_limit_engine_and_catalog(pusher, limit_engine, catalog);
+
+    let err = dispatch
+        .reserve_cache_keepalive(&record, &ultrafast_snapshot)
+        .await
+        .err()
+        .expect("6x ultrafast OAuth renewal must exceed 3_000 micro CostUsd cap");
+    assert!(
+        err.to_string().contains("CostUsd"),
+        "expected CostUsd limit rejection, got: {err:?}"
+    );
+
+    let (reserved, enterprise_plan) = match dispatch
+        .reserve_cache_keepalive(&record, &standard_snapshot)
+        .await
+    {
+        Ok(reserved) => reserved,
+        Err(err) => panic!("1x Standard renewal fits under 3_000 micro cap: {err:?}"),
+    };
+    assert!(reserved.is_some());
+    assert!(!enterprise_plan);
+}
+
+#[tokio::test]
 async fn renewal_reconcile_false_errors_before_forget_and_lifecycle_publish() {
     // Given
     let fixture = Fixture::new().await;
@@ -1923,6 +2030,7 @@ async fn renewal_reconcile_false_errors_before_forget_and_lifecycle_publish() {
                 input_tokens: 100,
                 ..RenewalUsage::default()
             },
+            openai_enterprise_plan: false,
             status: 200,
             duration: Duration::from_millis(7),
             request_start_ms: 0,
@@ -1991,7 +2099,7 @@ async fn renewal_reconcile_false_errors_before_forget_and_lifecycle_publish() {
 #[tokio::test]
 async fn observe_only_renewal_writes_priced_durable_row_and_projection_without_limit_decision() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 10);
     let bus = fixture.event_bus();
@@ -2049,7 +2157,7 @@ async fn observe_only_renewal_writes_priced_durable_row_and_projection_without_l
 #[tokio::test]
 async fn repeated_null_key_renewals_remain_observe_only() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 10);
     let bus = fixture.event_bus();
@@ -2193,7 +2301,7 @@ async fn real_request_reseeds_observe_only_session_without_double_reserve() {
 #[tokio::test]
 async fn renewal_inline_price_matches_pricing_subscriber_priced_event() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 0);
     let bus = fixture.event_bus();
@@ -2301,6 +2409,8 @@ fn enable_openai_responses_keepalive(fixture: &Fixture) {
 async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
     use cc_lb_request_log::RequestEventUpdate;
 
+    let _catalog_guard = install_test_pricing().await;
+
     for (present, response_body, writes, expected_cost, expected_input) in [
         (
             true,
@@ -2321,7 +2431,8 @@ async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
                 }
             }),
             (Some(100), Some(60), Some(40)),
-            Some(2446),
+            // OpenaiOauth cache writes bill at 1x input rate (1024*2 + 16*3 + 60*2 + 40*2 = 2296).
+            Some(2296),
             1024,
         ),
         (
@@ -2400,7 +2511,6 @@ async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
             0,
         ),
     ] {
-        install_test_pricing();
         let fixture =
             Fixture::new_with_upstream_kind(cc_lb_storage_api::upstream::UpstreamKind::OpenaiOauth)
                 .await;
@@ -2469,15 +2579,15 @@ async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
         assert_eq!(inline.cache_write_input_tokens_12h, writes.2);
         assert_eq!(
             inline.cost_cache_write_micros,
-            expected_cost.and(writes.0.map(|tokens| if tokens == 0 { 0 } else { 350 }))
+            expected_cost.and(writes.0.map(|tokens| if tokens == 0 { 0 } else { 200 }))
         );
         assert_eq!(
             inline.cost_cache_write_30m_micros,
-            expected_cost.and(writes.1.map(|_| 150))
+            expected_cost.and(writes.1.map(|_| 120))
         );
         assert_eq!(
             inline.cost_cache_write_12h_micros,
-            expected_cost.and(writes.2.map(|_| 200))
+            expected_cost.and(writes.2.map(|_| 80))
         );
         let turn: (i64, Option<i64>, Option<String>) = sqlx::query_as(
             "SELECT input_tokens, CASE WHEN cost_known != 0 THEN cost_micros END, accounting_key_id FROM cache_keepalive_turns",
@@ -2689,7 +2799,7 @@ async fn saturated_lifecycle_bus_still_persists_and_reconciles_once() {
 #[tokio::test]
 async fn renewal_response_persists_one_attributed_event_and_projection_set() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 10);
     let key_store = KeyStore::new(fixture.storage.clone());
@@ -2832,7 +2942,7 @@ async fn assert_input_headroom(
 }
 
 async fn assert_mid_cycle_accounting(clear: bool, result: MidCycleResult) {
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     match result {
         MidCycleResult::Hit | MidCycleResult::SyntheticUnsupported => {
@@ -3074,7 +3184,34 @@ async fn stored_request_events(fixture: &Fixture) -> Vec<cc_lb_storage_api::Requ
         .collect()
 }
 
-fn install_test_pricing() {
+#[must_use]
+struct GlobalCatalogTestGuard {
+    prev: CatalogSnapshot,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for GlobalCatalogTestGuard {
+    fn drop(&mut self) {
+        global_catalog().install_snapshot(self.prev.clone());
+    }
+}
+
+fn global_catalog_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
+async fn install_custom_test_pricing(snapshot: CatalogSnapshot) -> GlobalCatalogTestGuard {
+    let guard = global_catalog_test_lock().lock().await;
+    let prev = (*global_catalog().current()).clone();
+    global_catalog().install_snapshot(snapshot);
+    GlobalCatalogTestGuard {
+        prev,
+        _guard: guard,
+    }
+}
+
+async fn install_test_pricing() -> GlobalCatalogTestGuard {
     let mut models = std::collections::HashMap::new();
     models.insert(
         "claude-test".to_owned(),
@@ -3088,7 +3225,25 @@ fn install_test_pricing() {
             by_tier: std::collections::BTreeMap::new(),
         },
     );
-    global_catalog().install_snapshot(CatalogSnapshot {
+    models.insert(
+        "gpt-6.2-sol".to_owned(),
+        Pricing {
+            native: None,
+            model: "gpt-6.2-sol".to_owned(),
+            input_per_million_usd: UsdPerMillion::from_whole_usd(10),
+            output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+            input_image_per_million_usd: None,
+            output_image_per_million_usd: None,
+            by_tier: std::collections::BTreeMap::from([(
+                "ultrafast".to_owned(),
+                cc_lb_pricing::TierRate {
+                    input_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                },
+            )]),
+        },
+    );
+    install_custom_test_pricing(CatalogSnapshot {
         payload_hash: String::new(),
         fetched_at_ms: 0,
         models,
@@ -3099,7 +3254,8 @@ fn install_test_pricing() {
         cache_read_per_million_usd_by_tier: std::collections::HashMap::new(),
         above_tokens_rates: std::collections::HashMap::new(),
         status: CatalogStatus::Ok,
-    });
+    })
+    .await
 }
 
 fn saturate_lifecycle_bus(fixture: &Fixture) -> Vec<tokio::sync::mpsc::Receiver<LifecycleEvent>> {
@@ -5330,7 +5486,7 @@ async fn partial_keepalive_preservation_stops_but_keeps_paid_usage() {
 }
 
 async fn assert_partial_keepalive_preservation(fixture: &Fixture, storage: Arc<dyn Storage>) {
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     fixture.http.requests.lock().expect("requests").clear();
     fixture.http.return_status(
         StatusCode::OK,
@@ -6434,4 +6590,539 @@ async fn usage_prune_continuation_enqueue_failure_returns_retryable_error() {
         !err.is_fatal_retry_error(),
         "continuation enqueue failure must remain retryable: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn openai_oauth_renewal_credits_headers_price_at_api_tier_across_all_surfaces() {
+    use cc_lb_control::api_keys::limit_engine::RejectReason;
+    use cc_lb_control::event_bus::RequestEventUpdate;
+    use cc_lb_request_log::RequestFunding;
+
+    let _catalog_guard = install_test_pricing().await;
+
+    let mut credits_headers = ::http::HeaderMap::new();
+    credits_headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+    credits_headers.insert("x-codex-primary-used-percent", "100".parse().unwrap());
+    credits_headers.insert("x-codex-secondary-window-minutes", "10080".parse().unwrap());
+    credits_headers.insert("x-codex-secondary-used-percent", "50".parse().unwrap());
+    credits_headers.insert("x-codex-credits-has-credits", "true".parse().unwrap());
+    credits_headers.insert("x-codex-credits-balance", "5.00".parse().unwrap());
+
+    let response_body = serde_json::json!({
+        "id": "resp_renewal_credits",
+        "service_tier": "ultrafast",
+        "usage": {
+            "input_tokens": 1000,
+            "output_tokens": 500,
+            "input_tokens_details": { "cached_tokens": 0 }
+        }
+    });
+
+    for (headers, expected_funding, expected_total, expected_in, expected_out) in [
+        (
+            credits_headers,
+            Some(RequestFunding::CreditsEstimated),
+            45_000_i64,
+            30_000_i64,
+            15_000_i64,
+        ),
+        (
+            ::http::HeaderMap::new(),
+            None,
+            90_000_i64,
+            60_000_i64,
+            30_000_i64,
+        ),
+    ] {
+        let fixture = Fixture::new_with_upstream_kind(UpstreamKind::OpenaiOauth).await;
+        enable_openai_responses_keepalive(&fixture);
+        fixture
+            .http
+            .return_responses_sse_with_headers(response_body.clone(), headers);
+
+        let cap_micros = 200_000_i64;
+        let key_id = create_accounting_key(&fixture, LimitKind::CostUsd, cap_micros).await;
+        let bus = fixture.event_bus();
+        let pricing_rx = bus.attach_lifecycle_pricing(64);
+        let assembler_rx = bus.attach_lifecycle_assembler(64);
+        let mut lifecycle_rx = bus.subscribe_lifecycle();
+        let mut updates_rx = bus.subscribe();
+        let pricing = cc_lb_pricing::spawn_lifecycle_pricing_subscriber(
+            pricing_rx,
+            bus.clone() as Arc<dyn RequestEventBus>,
+        );
+        let assembler =
+            cc_lb_event_pipeline::lifecycle_event_assembler::spawn_request_event_assembler(
+                assembler_rx,
+                fixture.storage.clone(),
+                Some(bus.clone() as Arc<dyn RequestEventBus>),
+                Arc::new(cc_lb_observability::NoopMetricsHook),
+            );
+
+        let limit_engine = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(SystemClock),
+        );
+        let pusher: Arc<dyn CacheKeepaliveTaskPusher> = Arc::new(fixture.backend.backend.clone());
+        let mut request = fixture.enqueue_request();
+        request.accounting_key_id = Some(key_id.clone());
+        request.snapshot = RequestSnapshot::capture_openai(
+            url::Url::parse("https://chatgpt.com/backend-api/codex/responses").expect("openai url"),
+            ::http::Method::POST,
+            ::http::HeaderMap::new(),
+            bytes::Bytes::from_static(
+                br#"{"model":"gpt-6.2-sol","input":"hi","max_output_tokens":32,"stream":true,"service_tier":"ultrafast"}"#,
+            ),
+            fixture.upstream_id,
+            cc_lb_storage_api::CacheTtl::Ttl30m,
+            524_288,
+        )
+        .expect("capture openai snapshot");
+        fixture
+            .enqueuer(pusher.clone())
+            .enqueue_cache_keepalive(request)
+            .await
+            .expect("enqueue OpenaiOauth renewal");
+        let job = fixture.pending_keepalive_job(1).await;
+        let dispatch = fixture.dispatch_with_limit_engine(pusher, limit_engine.clone());
+        assert!(matches!(
+            dispatch
+                .dispatch_cache_keepalive(job)
+                .await
+                .expect("dispatch OpenaiOauth renewal"),
+            JobOutcome::Done
+        ));
+
+        let inline = stored_request_events(&fixture).await.remove(0);
+        assert_eq!(inline.funding, expected_funding);
+        assert_eq!(inline.cost_usd_micros, Some(expected_total));
+        assert_eq!(inline.cost_input_micros, Some(expected_in));
+        assert_eq!(inline.cost_output_micros, Some(expected_out));
+
+        let turn_cost: (Option<i64>,) = sqlx::query_as(
+            "SELECT CASE WHEN cost_known != 0 THEN cost_micros END FROM cache_keepalive_turns",
+        )
+        .fetch_one(fixture.storage.pool())
+        .await
+        .expect("read keepalive turn cost");
+        assert_eq!(turn_cost.0, Some(expected_total));
+
+        let key = KeyStore::new(fixture.storage.clone())
+            .get("principal", &key_id)
+            .await
+            .expect("load accounting key")
+            .expect("accounting key exists");
+        let view = fixture.dynamic_view().load();
+        let remaining = cap_micros - expected_total;
+        assert!(
+            matches!(
+                limit_engine.reserve(
+                    view.principal_view.as_ref(),
+                    &key,
+                    "principal",
+                    "gpt-6.2-sol",
+                    Some(0),
+                    0,
+                    Some(remaining + 1),
+                ),
+                Err(RejectReason::CostRateLimit)
+            ),
+            "expected remaining CostUsd headroom of {remaining}"
+        );
+        let _probe = limit_engine
+            .reserve(
+                view.principal_view.as_ref(),
+                &key,
+                "principal",
+                "gpt-6.2-sol",
+                Some(0),
+                0,
+                Some(remaining),
+            )
+            .expect("exact remaining CostUsd headroom should be admissible");
+
+        pricing.shutdown().await;
+        assembler.shutdown().await;
+
+        let priced = std::iter::from_fn(|| lifecycle_rx.try_recv().ok()).find_map(|event| {
+            if let LifecycleEvent::Priced { cost, .. } = event {
+                Some(cost)
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            priced.expect("Priced event emitted").total_micros,
+            Some(expected_total)
+        );
+
+        let finals = std::iter::from_fn(|| updates_rx.try_recv().ok())
+            .filter_map(|update| {
+                if let RequestEventUpdate::Final(final_) = update {
+                    Some(final_.event)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].funding, expected_funding);
+        assert_eq!(finals[0].cost_usd_micros, Some(expected_total));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and_metadata() {
+    use cc_lb_aead::{EncryptedOAuthTokens, GeminiOAuthProfile, OAuthTokenBundle};
+    use cc_lb_control::DynamicViewBuilder;
+    use cc_lb_control::api_keys::limit_engine::RejectReason;
+    use cc_lb_control::event_bus::RequestEventUpdate;
+    use cc_lb_pricing::{ThresholdBand, ThresholdRate};
+    use cc_lb_storage_api::{
+        UpstreamStore, UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+    };
+    use std::collections::{BTreeMap, HashMap, HashSet};
+
+    let _catalog_guard = install_custom_test_pricing(CatalogSnapshot {
+        payload_hash: String::new(),
+        fetched_at_ms: 0,
+        models: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                native: None,
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: BTreeMap::new(),
+            },
+        )]),
+        raw_json: Vec::new(),
+        cache_creation_per_million_usd: HashMap::new(),
+        cache_read_per_million_usd: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            UsdPerMillion::from_micros_usd(200_000),
+        )]),
+        cache_creation_per_million_usd_by_tier: HashMap::new(),
+        cache_read_per_million_usd_by_tier: HashMap::new(),
+        above_tokens_rates: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            BTreeMap::from([(
+                272_000,
+                ThresholdBand {
+                    default: ThresholdRate {
+                        input_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                        output_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                        cache_creation_per_million_usd: None,
+                        cache_read_per_million_usd: Some(UsdPerMillion::from_whole_usd(2)),
+                    },
+                    by_tier: BTreeMap::new(),
+                },
+            )]),
+        )]),
+        status: CatalogStatus::Ok,
+    })
+    .await;
+
+    // Claimed plan = plus, bound account = acct-plan-change.
+    const PLUS_JWT: &str = "header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1wbGFuLWNoYW5nZSIsImNoYXRncHRfcGxhbl90eXBlIjoicGx1cyJ9fQ.signature";
+    let meta_record = |upstream_id, plan: &str| UpstreamSubscriptionMetadataRecord {
+        upstream_id,
+        organization_uuid: None,
+        organization_role: None,
+        workspace_role: None,
+        observed_at_unix_millis: 1_700_000_000_000,
+        last_error: None,
+        raw_roles: None,
+        raw_bootstrap: Some(format!(
+            r#"{{"oauth_account":{{"account_id":"acct-plan-change","plan":"{plan}"}}}}"#
+        )),
+    };
+
+    // Uncached 300k + cached 50k = 350k gross (>272k) + output 100k:
+    // - Enterprise (exempt):     300k*$2/M  + 100k*$10/M + 50k*$0.2/M = 1_610_000 micros
+    // - Non-enterprise (>272k):  300k*$20/M + 100k*$20/M + 50k*$2/M   = 8_100_000 micros
+    let response_body = serde_json::json!({
+        "id": "resp_renewal_ent_plan",
+        "service_tier": "default",
+        "usage": {
+            "input_tokens": 350_000,
+            "output_tokens": 100_000,
+            "input_tokens_details": { "cached_tokens": 50_000 }
+        }
+    });
+    let large_input = "x".repeat(1_200_000);
+    let snapshot_body = bytes::Bytes::from(
+        serde_json::to_vec(&serde_json::json!({
+            "model": "gpt-6.2-sol",
+            "input": large_input,
+            "max_output_tokens": 32,
+            "stream": true
+        }))
+        .unwrap(),
+    );
+
+    for (
+        stale_view_enterprise,
+        committed_plan,
+        mid_http_plan,
+        mid_http_view_enterprise,
+        cap_micros,
+        expected_enterprise,
+        expected_cost,
+    ) in [
+        // Stale view says non-Enterprise, storage committed Enterprise, mid-HTTP flips both to plus:
+        // cap 2_500_000 only admits Enterprise reservation (~600k vs ~6M) and settles at 1_610_000.
+        (
+            false,
+            "enterprise",
+            "plus",
+            false,
+            2_500_000_i64,
+            true,
+            1_610_000_i64,
+        ),
+        // Stale view says Enterprise, storage committed team, mid-HTTP flips both to enterprise:
+        // must still apply 272k surcharge (8_100_000) bound at dispatch.
+        (
+            true,
+            "team",
+            "enterprise",
+            true,
+            10_000_000_i64,
+            false,
+            8_100_000_i64,
+        ),
+    ] {
+        let fixture = Fixture::new_with_upstream_kind(UpstreamKind::OpenaiOauth).await;
+        enable_openai_responses_keepalive(&fixture);
+
+        let bundle = OAuthTokenBundle {
+            access_token: PLUS_JWT.to_owned(),
+            refresh_token: "refresh-token".to_owned(),
+            expires_at_unix_secs: 2_000_000_000,
+            refresh_token_expires_at_unix_secs: None,
+            account_id: Some("acct-plan-change".to_owned()),
+            project_id: None,
+            oauth_profile: GeminiOAuthProfile::default(),
+            scopes: Vec::new(),
+            never_refresh: false,
+        };
+        let encrypted =
+            EncryptedOAuthTokens::encrypt(&fixture.aead, &bundle, fixture.upstream_id.as_bytes())
+                .expect("encrypt oauth tokens");
+        UpstreamStore::store_oauth_tokens(
+            fixture.storage.as_ref(),
+            fixture.upstream_id,
+            1,
+            encrypted,
+            false,
+        )
+        .await
+        .expect("store oauth tokens");
+        UpstreamSubscriptionMetadataStore::put_upstream_subscription_metadata(
+            fixture.storage.as_ref(),
+            &meta_record(fixture.upstream_id, committed_plan),
+        )
+        .await
+        .expect("store initial committed metadata");
+
+        let stale_ent = if stale_view_enterprise {
+            HashSet::from([fixture.upstream_id])
+        } else {
+            HashSet::new()
+        };
+        let stale_view = DynamicViewBuilder::from_view(&fixture.dynamic_view().load())
+            .openai_enterprise_upstreams(stale_ent)
+            .build();
+        fixture.dynamic_view().store(stale_view);
+
+        struct BeforeDispatchHookDispatcher<F: Fn() + Send + Sync> {
+            inner: Arc<dyn KeepaliveDispatcher>,
+            before_dispatch: F,
+        }
+        #[async_trait]
+        impl<F: Fn() + Send + Sync + 'static> KeepaliveDispatcher for BeforeDispatchHookDispatcher<F> {
+            async fn dispatch(
+                &self,
+                snapshot: &RequestSnapshot,
+                context: KeepaliveDispatchContext,
+            ) -> DispatchOutcome {
+                (self.before_dispatch)();
+                self.inner.dispatch(snapshot, context).await
+            }
+        }
+
+        // Mutate BOTH storage metadata and DynamicView in two windows:
+        // (1) between `reserve_cache_keepalive`/`authorize_cache_keepalive_dispatch` and `dispatch`,
+        // (2) while the renewal HTTP call is in flight.
+        let flip_plan = |storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
+                         view: Arc<DynamicViewHolder>,
+                         upstream_id: uuid::Uuid,
+                         plan: &str,
+                         view_enterprise: bool| {
+            let flipped_meta = meta_record(upstream_id, plan);
+            move || {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        UpstreamSubscriptionMetadataStore::put_upstream_subscription_metadata(
+                            storage.as_ref(),
+                            &flipped_meta,
+                        )
+                        .await
+                        .expect("metadata flip");
+                    });
+                });
+                let next_ent = if view_enterprise {
+                    HashSet::from([upstream_id])
+                } else {
+                    HashSet::new()
+                };
+                let current = view.load();
+                view.store(
+                    DynamicViewBuilder::from_view(&current)
+                        .openai_enterprise_upstreams(next_ent)
+                        .build(),
+                );
+            }
+        };
+        let pre_dispatch_flip = flip_plan(
+            fixture.storage.clone(),
+            fixture.dynamic_view(),
+            fixture.upstream_id,
+            mid_http_plan,
+            mid_http_view_enterprise,
+        );
+        let mid_http_flip = flip_plan(
+            fixture.storage.clone(),
+            fixture.dynamic_view(),
+            fixture.upstream_id,
+            mid_http_plan,
+            mid_http_view_enterprise,
+        );
+        fixture.http.return_responses_sse(response_body.clone());
+        fixture.http.run_on_next_dispatch(Arc::new(mid_http_flip));
+
+        let key_id = create_accounting_key(&fixture, LimitKind::CostUsd, cap_micros).await;
+        let bus = fixture.event_bus();
+        let pricing_rx = bus.attach_lifecycle_pricing(64);
+        let assembler_rx = bus.attach_lifecycle_assembler(64);
+        let mut lifecycle_rx = bus.subscribe_lifecycle();
+        let mut updates_rx = bus.subscribe();
+        let pricing = cc_lb_pricing::spawn_lifecycle_pricing_subscriber(
+            pricing_rx,
+            bus.clone() as Arc<dyn RequestEventBus>,
+        );
+        let assembler =
+            cc_lb_event_pipeline::lifecycle_event_assembler::spawn_request_event_assembler(
+                assembler_rx,
+                fixture.storage.clone(),
+                Some(bus.clone() as Arc<dyn RequestEventBus>),
+                Arc::new(cc_lb_observability::NoopMetricsHook),
+            );
+
+        let limit_engine = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(SystemClock),
+        );
+        let pusher: Arc<dyn CacheKeepaliveTaskPusher> = Arc::new(fixture.backend.backend.clone());
+        let mut request = fixture.enqueue_request();
+        request.accounting_key_id = Some(key_id.clone());
+        request.config_snapshot.snapshot_max_bytes = 2_000_000;
+        request.snapshot = RequestSnapshot::capture_openai(
+            url::Url::parse("https://chatgpt.com/backend-api/codex/responses").expect("openai url"),
+            ::http::Method::POST,
+            ::http::HeaderMap::new(),
+            snapshot_body.clone(),
+            fixture.upstream_id,
+            cc_lb_storage_api::CacheTtl::Ttl30m,
+            2_000_000,
+        )
+        .expect("capture openai snapshot");
+        fixture
+            .enqueuer(pusher.clone())
+            .enqueue_cache_keepalive(request)
+            .await
+            .expect("enqueue renewal");
+        let job = fixture.pending_keepalive_job(1).await;
+        let wrapped_dispatcher: Arc<dyn KeepaliveDispatcher> =
+            Arc::new(BeforeDispatchHookDispatcher {
+                inner: fixture.default_keepalive_dispatcher(),
+                before_dispatch: pre_dispatch_flip,
+            });
+        let dispatch = fixture.dispatch_with_limit_engine_and_keepalive_dispatcher(
+            pusher,
+            limit_engine.clone(),
+            wrapped_dispatcher,
+        );
+        assert!(matches!(
+            dispatch
+                .dispatch_cache_keepalive(job)
+                .await
+                .expect("dispatch renewal"),
+            JobOutcome::Done
+        ));
+
+        let inline = stored_request_events(&fixture).await.remove(0);
+        assert_eq!(inline.cost_usd_micros, Some(expected_cost));
+
+        let key = KeyStore::new(fixture.storage.clone())
+            .get("principal", &key_id)
+            .await
+            .expect("load accounting key")
+            .expect("accounting key exists");
+        let view = fixture.dynamic_view().load();
+        let remaining = cap_micros - expected_cost;
+        assert!(matches!(
+            limit_engine.reserve(
+                view.principal_view.as_ref(),
+                &key,
+                "principal",
+                "gpt-6.2-sol",
+                Some(0),
+                0,
+                Some(remaining + 1),
+            ),
+            Err(RejectReason::CostRateLimit)
+        ));
+        let _probe = limit_engine
+            .reserve(
+                view.principal_view.as_ref(),
+                &key,
+                "principal",
+                "gpt-6.2-sol",
+                Some(0),
+                0,
+                Some(remaining),
+            )
+            .expect("remaining headroom reflects dispatch-bound plan");
+
+        pricing.shutdown().await;
+        assembler.shutdown().await;
+
+        let route_ent = std::iter::from_fn(|| lifecycle_rx.try_recv().ok()).find_map(|event| {
+            if let LifecycleEvent::RouteCompleted {
+                result: Ok(info), ..
+            } = event
+            {
+                Some(info.openai_enterprise_plan)
+            } else {
+                None
+            }
+        });
+        assert_eq!(route_ent, Some(expected_enterprise));
+
+        let finals = std::iter::from_fn(|| updates_rx.try_recv().ok())
+            .filter_map(|update| {
+                if let RequestEventUpdate::Final(final_) = update {
+                    Some(final_.event)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].cost_usd_micros, Some(expected_cost));
+    }
 }

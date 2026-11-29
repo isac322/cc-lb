@@ -31,6 +31,7 @@ pub struct DynamicView {
     pub plan_info_by_upstream: HashMap<Uuid, PlanInfo>,
     pub generation: u64,
     upstream_records: Vec<UpstreamRecord>,
+    openai_enterprise_upstreams: HashSet<Uuid>,
     readiness_summary: OnceLock<UpstreamReadinessSummary>,
     has_retryable_plugin_failure: bool,
 }
@@ -44,6 +45,10 @@ pub struct UpstreamReadinessSummary {
 impl DynamicView {
     pub fn upstreams_snapshot(&self) -> &[UpstreamRecord] {
         &self.upstream_records
+    }
+
+    pub fn is_openai_enterprise_upstream(&self, upstream_id: Uuid) -> bool {
+        self.openai_enterprise_upstreams.contains(&upstream_id)
     }
 
     pub fn prompt_cache_observation_store_opt(
@@ -289,6 +294,7 @@ pub struct DynamicViewBuilder {
     prompt_cache_grace_margin_secs: Option<u64>,
     plan_info_by_upstream: HashMap<Uuid, PlanInfo>,
     upstream_records: Vec<UpstreamRecord>,
+    openai_enterprise_upstreams: HashSet<Uuid>,
     readiness_summary: Option<UpstreamReadinessSummary>,
     has_retryable_plugin_failure: bool,
 }
@@ -308,6 +314,7 @@ impl DynamicViewBuilder {
             prompt_cache_grace_margin_secs: None,
             plan_info_by_upstream: HashMap::new(),
             upstream_records: Vec::new(),
+            openai_enterprise_upstreams: HashSet::new(),
             readiness_summary: None,
             has_retryable_plugin_failure: false,
         }
@@ -329,6 +336,7 @@ impl DynamicViewBuilder {
             prompt_cache_grace_margin_secs: Some(view.prompt_cache_grace_margin_secs),
             plan_info_by_upstream: view.plan_info_by_upstream.clone(),
             upstream_records: view.upstreams_snapshot().to_vec(),
+            openai_enterprise_upstreams: view.openai_enterprise_upstreams.clone(),
             // Recompute on next read when a test/caller mutates snapshot/upstreams from a view.
             readiness_summary: None,
             has_retryable_plugin_failure: view.has_retryable_plugin_failure,
@@ -399,6 +407,11 @@ impl DynamicViewBuilder {
         self
     }
 
+    pub fn openai_enterprise_upstreams(mut self, upstreams: HashSet<Uuid>) -> Self {
+        self.openai_enterprise_upstreams = upstreams;
+        self
+    }
+
     pub fn readiness_summary(mut self, summary: UpstreamReadinessSummary) -> Self {
         self.readiness_summary = Some(summary);
         self
@@ -439,6 +452,7 @@ impl DynamicViewBuilder {
             plan_info_by_upstream: self.plan_info_by_upstream,
             generation: self.previous_generation.saturating_add(1),
             upstream_records: self.upstream_records,
+            openai_enterprise_upstreams: self.openai_enterprise_upstreams,
             readiness_summary,
             has_retryable_plugin_failure: self.has_retryable_plugin_failure,
         })

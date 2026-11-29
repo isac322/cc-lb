@@ -81,7 +81,16 @@ struct Partial {
     created_at: Option<Instant>,
     last_activity_at: Option<Instant>,
     model: Option<String>,
+    upstream_kind: Option<String>,
+    openai_enterprise_plan: bool,
     service_tier: Option<String>,
+    funding_attempt: u32,
+    funding: Option<cc_lb_request_log::RequestFunding>,
+    funding_response_id: Option<String>,
+    funding_ambiguous: bool,
+    funding_2xx_seen: bool,
+    funding_header_seen: bool,
+    provider_session_id: Option<String>,
     input_tokens: u64,
     output_tokens: u64,
     input_image_tokens: Option<u64>,
@@ -109,6 +118,19 @@ impl Partial {
 
     fn touch(&mut self, now: Instant) {
         self.last_activity_at = Some(now);
+    }
+
+    fn effective_funding(&self) -> Option<cc_lb_request_log::RequestFunding> {
+        if !self.funding_ambiguous
+            && self
+                .funding_response_id
+                .as_ref()
+                .is_none_or(|id| self.provider_session_id.as_ref() == Some(id))
+        {
+            self.funding
+        } else {
+            None
+        }
     }
 }
 
@@ -160,8 +182,42 @@ fn handle_event(
         return;
     }
 
-    if matches!(event, LifecycleEvent::RequestTerminated { .. }) {
-        if let Some(partial) = partials.remove(&event_id) {
+    if let LifecycleEvent::RequestTerminated {
+        funding_attempt,
+        funding_ambiguous,
+        funding,
+        funding_response_id,
+        upstream_kind,
+        openai_enterprise_plan,
+        ..
+    } = event
+    {
+        if let Some(mut partial) = partials.remove(&event_id) {
+            if let Some(upstream_kind) = upstream_kind {
+                partial.upstream_kind = Some(upstream_kind);
+                partial.openai_enterprise_plan = openai_enterprise_plan;
+            }
+            if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
+                if terminal_attempt >= partial.funding_attempt {
+                    partial.funding_attempt = terminal_attempt;
+                    partial.funding_ambiguous = funding_ambiguous;
+                    if funding_ambiguous {
+                        partial.funding = None;
+                        partial.funding_response_id = None;
+                    } else {
+                        partial.funding = funding;
+                        partial.funding_response_id = funding_response_id;
+                    }
+                    partial.funding_2xx_seen = false;
+                    partial.funding_header_seen = false;
+                }
+            } else {
+                partial.funding_ambiguous |= funding_ambiguous;
+                if !partial.funding_ambiguous && funding.is_some() {
+                    partial.funding = funding;
+                    partial.funding_response_id = funding_response_id;
+                }
+            }
             if let Some(breakdown) = compute_cost(&partial) {
                 bus.publish_lifecycle(LifecycleEvent::Priced {
                     event_id: event_id.clone(),
@@ -209,8 +265,74 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
         LifecycleEvent::RouteCompleted {
             result: Ok(info), ..
         } => {
+            partial.upstream_kind = info.upstream_kind;
+            partial.openai_enterprise_plan = info.openai_enterprise_plan;
             if let Some(model) = info.model {
                 partial.model = Some(model);
+            }
+        }
+        LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
+            partial.funding_attempt = attempt_num;
+            partial.funding = None;
+            partial.funding_response_id = None;
+            partial.funding_ambiguous = false;
+            partial.funding_2xx_seen = false;
+            partial.funding_header_seen = false;
+        }
+        LifecycleEvent::RequestFundingObserved {
+            funding,
+            response_id,
+            ambiguous,
+            attempt_num,
+            ..
+        } => {
+            if attempt_num == partial.funding_attempt {
+                partial.funding_ambiguous |= ambiguous;
+                partial.funding = funding;
+                partial.funding_response_id = response_id;
+            }
+        }
+        LifecycleEvent::UpstreamQuotaFrameObserved {
+            frame,
+            matched_response_id,
+            ..
+        } => {
+            if matched_response_id.is_none() {
+                partial.funding_ambiguous = true;
+            } else if let Ok(value) = sonic_rs::from_slice::<serde_json::Value>(&frame)
+                && let Some(funding) = cc_lb_request_log::codex_ws_frame_funding(&value)
+            {
+                partial.funding = funding;
+                partial.funding_response_id = matched_response_id;
+            }
+        }
+        LifecycleEvent::UpstreamResponseStarted {
+            status, headers, ..
+        } => {
+            if (200..300).contains(&status) {
+                let has_codex_headers = headers
+                    .provider_headers
+                    .keys()
+                    .any(|key| key.starts_with("x-codex-"));
+                let observed = if has_codex_headers {
+                    cc_lb_request_log::funding_from_header_snapshot(&headers)
+                } else {
+                    None
+                };
+                if partial.funding_2xx_seen {
+                    if partial.funding_header_seen != has_codex_headers
+                        || (has_codex_headers && partial.funding != observed)
+                    {
+                        partial.funding_ambiguous = true;
+                    }
+                } else {
+                    partial.funding_2xx_seen = true;
+                    partial.funding_header_seen = has_codex_headers;
+                    if has_codex_headers {
+                        partial.funding = observed;
+                        partial.funding_response_id = None;
+                    }
+                }
             }
         }
         LifecycleEvent::UsageObserved { usage, .. } => {
@@ -230,26 +352,33 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.pricing_slices = usage.pricing_slices;
             partial.usage_seen = true;
         }
-        LifecycleEvent::StreamCompleted {
-            result: Ok(success),
-            ..
-        } if success.usage_present => {
-            partial.input_tokens = success.usage.input_tokens;
-            partial.output_tokens = success.usage.output_tokens;
-            partial.input_image_tokens = success.usage.input_image_tokens;
-            partial.output_image_tokens = success.usage.output_image_tokens;
-            partial.cache_creation_input_tokens = success.usage.cache_creation_input_tokens;
-            partial.cache_creation_5m = success.usage.cache_creation_input_tokens_5m;
-            partial.cache_creation_1h = success.usage.cache_creation_input_tokens_1h;
-            partial.cache_read = success.usage.cache_read_input_tokens;
-            partial.cache_write = success.usage.cache_write_input_tokens;
-            partial.cache_write_30m = success.usage.cache_write_input_tokens_30m;
-            partial.cache_write_12h = success.usage.cache_write_input_tokens_12h;
-            partial.cache_write_evidence = success.usage.cache_write_evidence;
-            partial.service_tier = success.usage.service_tier;
-            partial.pricing_slices = success.usage.pricing_slices;
-            partial.usage_seen = true;
-        }
+        LifecycleEvent::StreamCompleted { result, .. } => match result {
+            Ok(success) => {
+                partial.provider_session_id = success.provider_session_id;
+                if success.usage_present {
+                    partial.input_tokens = success.usage.input_tokens;
+                    partial.output_tokens = success.usage.output_tokens;
+                    partial.input_image_tokens = success.usage.input_image_tokens;
+                    partial.output_image_tokens = success.usage.output_image_tokens;
+                    partial.cache_creation_input_tokens = success.usage.cache_creation_input_tokens;
+                    partial.cache_creation_5m = success.usage.cache_creation_input_tokens_5m;
+                    partial.cache_creation_1h = success.usage.cache_creation_input_tokens_1h;
+                    partial.cache_read = success.usage.cache_read_input_tokens;
+                    partial.cache_write = success.usage.cache_write_input_tokens;
+                    partial.cache_write_30m = success.usage.cache_write_input_tokens_30m;
+                    partial.cache_write_12h = success.usage.cache_write_input_tokens_12h;
+                    partial.cache_write_evidence = success.usage.cache_write_evidence;
+                    partial.service_tier = success.usage.service_tier;
+                    partial.pricing_slices = success.usage.pricing_slices;
+                    partial.usage_seen = true;
+                }
+            }
+            Err(error) => {
+                if let Some(value) = error.provider_session_id {
+                    partial.provider_session_id.get_or_insert(value);
+                }
+            }
+        },
         _ => {}
     }
 }
@@ -259,11 +388,19 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         return None;
     }
     let model = partial.model.as_deref()?;
+    let Some(upstream_kind) = partial.upstream_kind.as_deref() else {
+        return Some(crate::ComputedCostBreakdown::unknown().into());
+    };
+    let pricing_context = crate::PricingContext::from_upstream_kind_label(
+        Some(upstream_kind),
+        partial.effective_funding(),
+    )
+    .with_enterprise_plan(partial.openai_enterprise_plan);
     let breakdown = if partial.cache_write_evidence
         != Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
         && !partial.pricing_slices.is_empty()
     {
-        crate::compute_usage_slices_cost(model, &partial.pricing_slices)
+        crate::compute_usage_slices_cost(model, &partial.pricing_slices, pricing_context)
     } else {
         crate::compute_usage_fields_cost(
             model,
@@ -281,6 +418,7 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
             partial.cache_write_evidence,
             partial.service_tier.as_deref(),
             partial.usage_seen,
+            pricing_context,
         )
     };
     Some(breakdown.into())
@@ -342,12 +480,12 @@ mod tests {
     use tokio::sync::broadcast;
     use uuid::Uuid;
 
-    struct TestBus {
+    pub(super) struct TestBus {
         lifecycle_tx: broadcast::Sender<LifecycleEvent>,
     }
 
     impl TestBus {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let (lifecycle_tx, _) = broadcast::channel(16);
             Self { lifecycle_tx }
         }
@@ -587,6 +725,7 @@ mod tests {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    openai_enterprise_plan: false,
                 }),
                 routing_trace: None,
             })
@@ -622,7 +761,12 @@ mod tests {
                 io_timings: Default::default(),
                 upstream_body_ms: None,
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -672,7 +816,12 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -722,6 +871,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         })
@@ -762,7 +912,12 @@ mod tests {
             io_timings: Default::default(),
             upstream_body_ms: None,
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -882,7 +1037,19 @@ mod tests {
                             io_timings: Default::default(),
                             upstream_body_ms: None,
                             event_kind: None,
+                            funding_attempt: None,
                             funding_ambiguous: false,
+                            funding: None,
+                            funding_response_id: None,
+                            upstream_kind: Some(
+                                if model.starts_with("gpt") {
+                                    "openai_key"
+                                } else {
+                                    "gemini_key"
+                                }
+                                .to_owned(),
+                            ),
+                            openai_enterprise_plan: false,
                             upstream_ttfb_ms: None,
                             protocol: None,
                         },

@@ -62,7 +62,12 @@ fn request_terminated_preserves_nested_io_timings() {
         finalize_ms: None,
         internal_errors: Vec::new(),
         event_kind: None,
+        funding_attempt: None,
         funding_ambiguous: false,
+        funding: None,
+        funding_response_id: None,
+        upstream_kind: None,
+        openai_enterprise_plan: false,
         protocol: None,
     };
 
@@ -78,9 +83,70 @@ fn request_terminated_preserves_nested_io_timings() {
     assert_eq!(json["connect_ms"], 41);
     assert_eq!(json["connection_reused"], false);
     assert!(json.get("request_body_first_chunk_ms").is_none());
+    assert!(json.get("funding_attempt").is_none());
+    assert!(json.get("upstream_kind").is_none());
+    assert!(json.get("openai_enterprise_plan").is_none());
     let restored: LifecycleEvent =
         serde_json::from_value(json).expect("deserialize terminal setup timings");
     assert_eq!(restored, event);
+
+    let oauth_enterprise = LifecycleEvent::RequestTerminated {
+        event_id: sample_event_id(),
+        reason: TerminationReason::Success,
+        client_status: 200,
+        duration_ms: 1,
+        request_body_read_ms: None,
+        request_body_bytes: None,
+        proxy_setup_ms: None,
+        setup_timings: RequestSetupTimings::default(),
+        io_timings: RequestIoTimings::default(),
+        upstream_ttfb_ms: None,
+        upstream_body_ms: None,
+        dns_ms: None,
+        connect_ms: None,
+        connection_reused: None,
+        first_body_chunk_ms: None,
+        first_content_delta_ms: None,
+        finalize_ms: None,
+        internal_errors: Vec::new(),
+        event_kind: None,
+        funding_attempt: Some(2),
+        funding_ambiguous: false,
+        funding: None,
+        funding_response_id: None,
+        upstream_kind: Some("openai_oauth".to_owned()),
+        openai_enterprise_plan: true,
+        protocol: None,
+    };
+    let mut legacy_json =
+        serde_json::to_value(&oauth_enterprise).expect("serialize oauth terminal");
+    assert_eq!(legacy_json["funding_attempt"], 2);
+    assert_eq!(legacy_json["upstream_kind"], "openai_oauth");
+    assert_eq!(legacy_json["openai_enterprise_plan"], true);
+    let restored_oauth: LifecycleEvent =
+        serde_json::from_value(legacy_json.clone()).expect("deserialize oauth terminal");
+    assert_eq!(restored_oauth, oauth_enterprise);
+
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("funding_attempt");
+    legacy_json.as_object_mut().unwrap().remove("upstream_kind");
+    legacy_json
+        .as_object_mut()
+        .unwrap()
+        .remove("openai_enterprise_plan");
+    let restored_legacy: LifecycleEvent =
+        serde_json::from_value(legacy_json).expect("deserialize legacy terminal without route");
+    assert!(matches!(
+        restored_legacy,
+        LifecycleEvent::RequestTerminated {
+            funding_attempt: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
+            ..
+        }
+    ));
 }
 
 #[test]
@@ -209,7 +275,12 @@ fn kind_labels_cover_every_variant() {
             finalize_ms: None,
             internal_errors: Vec::new(),
             event_kind: None,
+            funding_attempt: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         }

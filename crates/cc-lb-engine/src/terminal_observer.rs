@@ -35,7 +35,7 @@
 
 use std::error::Error as StdError;
 use std::io;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -412,6 +412,8 @@ struct Inner {
     /// instead of reaching the bus.
     authn_reached: AtomicBool,
     funding_ambiguous: AtomicBool,
+    funding_recorded: AtomicBool,
+    funding_attempt: AtomicU32,
     started_unix_ms: u64,
     started: Instant,
     state: Mutex<TerminalState>,
@@ -462,6 +464,12 @@ struct TerminalState {
     first_body_chunk_ms: Option<u64>,
     finalize_ms: Option<u64>,
     request_started_emitted: bool,
+    funding: Option<cc_lb_request_log::RequestFunding>,
+    funding_response_id: Option<String>,
+    funding_2xx_seen: bool,
+    funding_header_seen: bool,
+    upstream_kind: Option<String>,
+    openai_enterprise_plan: bool,
     /// Lifecycle events emitted before the request reached authentication.
     /// Flushed to the bus in order by `mark_authn_reached`, or discarded if
     /// the request terminates first.
@@ -494,6 +502,8 @@ impl LifecycleContext {
                 finalized: AtomicBool::new(false),
                 authn_reached: AtomicBool::new(false),
                 funding_ambiguous: AtomicBool::new(false),
+                funding_recorded: AtomicBool::new(false),
+                funding_attempt: AtomicU32::new(1),
                 authentication_completed_emitted: AtomicBool::new(false),
                 limit_reservation: Mutex::new(None),
             }),
@@ -549,6 +559,92 @@ impl LifecycleContext {
 
     pub(crate) fn set_protocol(&self, protocol: cc_lb_request_log::RequestProtocol) {
         self.lock_state().protocol = Some(protocol);
+    }
+
+    pub(crate) fn set_retained_http_funding(
+        &self,
+        attempt_num: u32,
+        status: StatusCode,
+        headers: &cc_lb_request_log::HeaderSnapshot,
+    ) {
+        let target_attempt = attempt_num.max(1);
+        if target_attempt != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        let is_2xx = status.is_success();
+        let has_codex_headers = is_2xx
+            && headers
+                .provider_headers
+                .keys()
+                .any(|key| key.starts_with("x-codex-"));
+        let funding = if has_codex_headers {
+            cc_lb_request_log::funding_from_header_snapshot(headers)
+        } else {
+            None
+        };
+        let mut state = self.lock_state();
+        if target_attempt != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        self.inner.funding_ambiguous.store(false, Ordering::Release);
+        self.inner.funding_recorded.store(true, Ordering::Release);
+        state.funding = funding;
+        state.funding_response_id = None;
+        state.funding_2xx_seen = is_2xx;
+        state.funding_header_seen = has_codex_headers;
+    }
+
+    pub(crate) fn record_attempt_funding(
+        &self,
+        attempt_num: u32,
+        funding: Option<cc_lb_request_log::RequestFunding>,
+        response_id: Option<String>,
+    ) {
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock_state();
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        if funding.is_none() && state.funding.is_some() {
+            self.inner.funding_ambiguous.store(true, Ordering::Release);
+            state.funding = None;
+            state.funding_response_id = None;
+            self.inner.funding_recorded.store(true, Ordering::Release);
+        } else {
+            state.funding = funding;
+            state.funding_response_id = response_id;
+            if funding.is_some() {
+                self.inner.funding_recorded.store(true, Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn finalize_attempt_funding(
+        &self,
+        attempt_num: u32,
+        provider_session_id: Option<&str>,
+    ) {
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock_state();
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        if state.funding.is_some()
+            && let Some(expected_response_id) = state.funding_response_id.as_deref()
+        {
+            if provider_session_id == Some(expected_response_id) {
+                state.funding_response_id = None;
+            } else {
+                self.inner.funding_ambiguous.store(true, Ordering::Release);
+                state.funding = None;
+                state.funding_response_id = None;
+                self.inner.funding_recorded.store(true, Ordering::Release);
+            }
+        }
     }
 
     pub(crate) fn stream_requested(&self) -> bool {
@@ -1080,20 +1176,103 @@ impl Inner {
     /// Publish a lifecycle event on the bus, or buffer it until the request
     /// reaches authentication.
     fn emit_or_buffer(&self, event: LifecycleEvent) {
-        if matches!(
-            &event,
+        match &event {
+            LifecycleEvent::RouteCompleted {
+                result: Ok(info), ..
+            } => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                state.upstream_kind = info.upstream_kind.clone();
+                state.openai_enterprise_plan = info.openai_enterprise_plan;
+            }
+            LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
+                self.funding_attempt.store(*attempt_num, Ordering::Release);
+                self.funding_ambiguous.store(false, Ordering::Release);
+                if self.funding_recorded.swap(false, Ordering::AcqRel) {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .expect("terminal observer state mutex poisoned");
+                    state.funding = None;
+                    state.funding_response_id = None;
+                    state.funding_2xx_seen = false;
+                    state.funding_header_seen = false;
+                }
+            }
+            LifecycleEvent::UpstreamResponseStarted {
+                status, headers, ..
+            } if (200..300).contains(status) => {
+                let has_codex_headers = headers
+                    .provider_headers
+                    .keys()
+                    .any(|key| key.starts_with("x-codex-"));
+                let observed = if has_codex_headers {
+                    cc_lb_request_log::funding_from_header_snapshot(headers)
+                } else {
+                    None
+                };
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                self.funding_recorded.store(true, Ordering::Release);
+                if state.funding_2xx_seen {
+                    if state.funding_header_seen != has_codex_headers
+                        || (has_codex_headers && state.funding != observed)
+                    {
+                        self.funding_ambiguous.store(true, Ordering::Release);
+                    }
+                } else {
+                    state.funding_2xx_seen = true;
+                    state.funding_header_seen = has_codex_headers;
+                    if has_codex_headers {
+                        state.funding = observed;
+                        state.funding_response_id = None;
+                    }
+                }
+            }
             LifecycleEvent::RequestFundingObserved {
+                attempt_num,
                 ambiguous: true,
                 ..
+            } if *attempt_num == self.funding_attempt.load(Ordering::Acquire) => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                if *attempt_num == self.funding_attempt.load(Ordering::Acquire) {
+                    self.funding_ambiguous.store(true, Ordering::Release);
+                    state.funding = None;
+                    state.funding_response_id = None;
+                    self.funding_recorded.store(true, Ordering::Release);
+                }
             }
-        ) || matches!(
-            &event,
+            LifecycleEvent::RequestFundingObserved {
+                attempt_num,
+                funding,
+                response_id,
+                ambiguous: false,
+                ..
+            } if *attempt_num == self.funding_attempt.load(Ordering::Acquire) => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                if *attempt_num == self.funding_attempt.load(Ordering::Acquire) {
+                    state.funding = *funding;
+                    state.funding_response_id = response_id.clone();
+                    self.funding_recorded.store(true, Ordering::Release);
+                }
+            }
             LifecycleEvent::UpstreamQuotaFrameObserved {
                 matched_response_id: None,
                 ..
+            } => {
+                self.funding_ambiguous.store(true, Ordering::Release);
             }
-        ) {
-            self.funding_ambiguous.store(true, Ordering::Release);
+            _ => {}
         }
         if self.authn_reached.load(Ordering::Acquire) {
             self.bus.publish_lifecycle(event);
@@ -1154,6 +1333,14 @@ impl Inner {
             for event in pending {
                 self.bus.publish_lifecycle(event);
             }
+            let funding_attempt = Some(self.funding_attempt.load(Ordering::Acquire).max(1));
+            let funding_ambiguous = self.funding_ambiguous.load(Ordering::Acquire);
+            let funding = (!funding_ambiguous).then_some(state.funding).flatten();
+            let funding_response_id = if !funding_ambiguous && funding.is_some() {
+                state.funding_response_id.clone()
+            } else {
+                None
+            };
             self.bus
                 .publish_lifecycle(LifecycleEvent::RequestTerminated {
                     event_id: self.event_id.clone(),
@@ -1175,7 +1362,12 @@ impl Inner {
                     finalize_ms: state.finalize_ms,
                     internal_errors: state.internal_errors.clone(),
                     event_kind: state.event_kind,
-                    funding_ambiguous: self.funding_ambiguous.load(Ordering::Acquire),
+                    funding_attempt,
+                    funding_ambiguous,
+                    funding,
+                    funding_response_id,
+                    upstream_kind: state.upstream_kind.clone(),
+                    openai_enterprise_plan: state.openai_enterprise_plan,
                     protocol: state.protocol,
                 });
         }
@@ -2835,6 +3027,57 @@ mod tests {
         assert!(funding_ambiguous);
     }
 
+    #[tokio::test]
+    async fn upstream_attempt_resets_funding_ambiguous_and_ignores_stale_attempt_ambiguity() {
+        let bus = Arc::new(InMemoryBus::new());
+        let mut rx = subscribe(&bus);
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let observer = LifecycleContext::new(
+            "req_funding_retry_reset".to_owned(),
+            bus.clone() as Arc<dyn RequestEventBus>,
+            &clock,
+        );
+
+        observer.mark_authn_reached();
+        observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 1,
+            upstream_id: Uuid::new_v4(),
+        });
+        observer.emit_lifecycle(LifecycleEvent::RequestFundingObserved {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 1,
+            funding: None,
+            response_id: None,
+            ambiguous: true,
+        });
+        observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 2,
+            upstream_id: Uuid::new_v4(),
+        });
+        // Late ambiguous observation from superseded attempt 1 must not clobber attempt 2.
+        observer.emit_lifecycle(LifecycleEvent::RequestFundingObserved {
+            event_id: observer.event_id().to_owned(),
+            attempt_num: 1,
+            funding: None,
+            response_id: None,
+            ambiguous: true,
+        });
+        observer.finish();
+
+        let mut terminated = None;
+        while let Ok(event) = rx.try_recv() {
+            if let LifecycleEvent::RequestTerminated {
+                funding_ambiguous, ..
+            } = event
+            {
+                terminated = Some(funding_ambiguous);
+            }
+        }
+        assert_eq!(terminated, Some(false));
+    }
+
     fn direct_touch_fixture(
         principal_id: &str,
         key_id: &str,
@@ -2975,5 +3218,414 @@ mod tests {
         observer.clear_limit_reservation();
         observer.emit_request_activity();
         sweeper.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_snapshot_mirrors_latest_route_completed_pricing_context() {
+        let bus = Arc::new(InMemoryBus::new());
+        let mut rx = subscribe(&bus);
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let route_event =
+            |event_id: &str, kind: &str, enterprise: bool| LifecycleEvent::RouteCompleted {
+                event_id: event_id.to_owned(),
+                result: Ok(cc_lb_lifecycle::RouteInfo {
+                    cache_breakpoints: None,
+                    cache_prefix_hash: None,
+                    upstream_id: Uuid::new_v4(),
+                    upstream_name: kind.to_owned(),
+                    model: Some("gpt-6.2-sol".to_owned()),
+                    upstream_kind: Some(kind.to_owned()),
+                    route_ms: None,
+                    routing_trace: None,
+                    predicted_cache_read_tokens: None,
+                    matched_v3_cache_key: None,
+                    breakpoint_content_block_index: None,
+                    matched_content_block_index: None,
+                    lookback_distance: None,
+                    predicted_cache_creation_tokens_5m: None,
+                    predicted_cache_creation_tokens_1h: None,
+                    token_estimate_source: None,
+                    cache_value_micros: None,
+                    formula_winner_upstream_id: None,
+                    kept_upstream_id: None,
+                    quota_urgency_5h: None,
+                    quota_urgency_7d: None,
+                    quota_urgency_combined: None,
+                    quota_warning_multiplier: None,
+                    openai_enterprise_plan: enterprise,
+                }),
+                routing_trace: None,
+            };
+
+        // 1) Initial Enterprise OAuth route overwritten by non-Enterprise OAuth failover.
+        {
+            let observer = LifecycleContext::new(
+                "req_route_failover_ent".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_oauth", true));
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_oauth", false));
+            observer.finish();
+
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    upstream_kind,
+                    openai_enterprise_plan,
+                    ..
+                } = event
+                {
+                    observed = Some((upstream_kind, openai_enterprise_plan));
+                }
+            }
+            assert_eq!(observed, Some((Some("openai_oauth".to_owned()), false)));
+        }
+
+        // 2) Initial Enterprise OAuth route overwritten by API failover.
+        {
+            let observer = LifecycleContext::new(
+                "req_route_failover_api".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_oauth", true));
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_key", false));
+            observer.finish();
+
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    upstream_kind,
+                    openai_enterprise_plan,
+                    ..
+                } = event
+                {
+                    observed = Some((upstream_kind, openai_enterprise_plan));
+                }
+            }
+            assert_eq!(observed, Some((Some("openai_key".to_owned()), false)));
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_snapshot_preserves_http_funding_and_retry_and_fanout_ambiguity() {
+        use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+
+        #[derive(Clone, Copy)]
+        enum HeaderMode {
+            Credits,
+            Included,
+            None,
+        }
+
+        let make_response = |event_id: &str, status: u16, mode: HeaderMode| {
+            let mut headers = HeaderSnapshot::default();
+            if !matches!(mode, HeaderMode::None) {
+                headers.provider_headers.insert(
+                    "x-codex-primary-window-minutes".to_owned(),
+                    "300".to_owned(),
+                );
+                let primary_used = if matches!(mode, HeaderMode::Credits) {
+                    "100"
+                } else {
+                    "25"
+                };
+                headers.provider_headers.insert(
+                    "x-codex-primary-used-percent".to_owned(),
+                    primary_used.to_owned(),
+                );
+                headers.provider_headers.insert(
+                    "x-codex-secondary-window-minutes".to_owned(),
+                    "10080".to_owned(),
+                );
+                headers
+                    .provider_headers
+                    .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+                if matches!(mode, HeaderMode::Credits) {
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+                }
+            }
+            LifecycleEvent::UpstreamResponseStarted {
+                event_id: event_id.to_owned(),
+                status,
+                headers,
+                bulkhead_wait_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                shape_ms: None,
+                sign_ms: None,
+                upstream_ttfb_ms: None,
+                observed_at_unix_millis: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::Http),
+            }
+        };
+
+        let bus = Arc::new(InMemoryBus::new());
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let run = |tag: &str, steps: Vec<(u32, Vec<(u16, HeaderMode)>)>| {
+            let mut rx = subscribe(&bus);
+            let observer = LifecycleContext::new(
+                tag.to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            for (attempt_num, responses) in steps {
+                observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                    event_id: observer.event_id().to_owned(),
+                    attempt_num,
+                    upstream_id: Uuid::new_v4(),
+                });
+                for (status, mode) in responses {
+                    observer.emit_lifecycle(make_response(observer.event_id(), status, mode));
+                }
+            }
+            observer.finish();
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    funding,
+                    funding_response_id,
+                    funding_ambiguous,
+                    ..
+                } = event
+                {
+                    observed = Some((funding, funding_response_id, funding_ambiguous));
+                }
+            }
+            observed.expect("RequestTerminated emitted")
+        };
+
+        // 1) Single 200 OAuth Credits / Included responses preserve funding cleanly.
+        assert_eq!(
+            run("http-credits", vec![(1, vec![(200, HeaderMode::Credits)])]),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-included",
+                vec![(1, vec![(200, HeaderMode::Included)])]
+            ),
+            (Some(RequestFunding::IncludedEstimated), None, false)
+        );
+
+        // 2) Non-2xx response with Credits headers must not affect subsequent 200 Included.
+        assert_eq!(
+            run(
+                "http-non2xx-then-200",
+                vec![(
+                    1,
+                    vec![(429, HeaderMode::Credits), (200, HeaderMode::Included)]
+                )],
+            ),
+            (Some(RequestFunding::IncludedEstimated), None, false)
+        );
+
+        // 3) Retry resets previous attempt's 2xx funding and ambiguity state cleanly.
+        assert_eq!(
+            run(
+                "http-retry-credits-to-included",
+                vec![
+                    (1, vec![(200, HeaderMode::Credits)]),
+                    (2, vec![(200, HeaderMode::Included)]),
+                ],
+            ),
+            (Some(RequestFunding::IncludedEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-retry-headerless-to-credits",
+                vec![
+                    (1, vec![(200, HeaderMode::None)]),
+                    (2, vec![(200, HeaderMode::Credits)]),
+                ],
+            ),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-retry-ambiguous-to-credits",
+                vec![
+                    (1, vec![(200, HeaderMode::Credits), (200, HeaderMode::None)],),
+                    (2, vec![(200, HeaderMode::Credits)]),
+                ],
+            ),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+
+        // 4) Same-attempt fan-out mirrors subscriber/assembler ambiguity rules symmetrically.
+        assert_eq!(
+            run(
+                "http-fanout-matching-credits",
+                vec![(
+                    1,
+                    vec![(200, HeaderMode::Credits), (200, HeaderMode::Credits)]
+                )],
+            ),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-credits-included",
+                vec![(
+                    1,
+                    vec![(200, HeaderMode::Credits), (200, HeaderMode::Included)]
+                )],
+            ),
+            (None, None, true)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-credits-headerless",
+                vec![(1, vec![(200, HeaderMode::Credits), (200, HeaderMode::None)])],
+            ),
+            (None, None, true)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-headerless-credits",
+                vec![(1, vec![(200, HeaderMode::None), (200, HeaderMode::Credits)])],
+            ),
+            (None, None, true)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-both-headerless",
+                vec![(1, vec![(200, HeaderMode::None), (200, HeaderMode::None)])],
+            ),
+            (None, None, false)
+        );
+    }
+
+    #[tokio::test]
+    async fn terminal_snapshot_reports_funding_attempt_and_retained_http_funding_override() {
+        use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+
+        let mut credits_headers = HeaderSnapshot::default();
+        credits_headers.provider_headers.insert(
+            "x-codex-primary-window-minutes".to_owned(),
+            "300".to_owned(),
+        );
+        credits_headers
+            .provider_headers
+            .insert("x-codex-primary-used-percent".to_owned(), "100".to_owned());
+        credits_headers.provider_headers.insert(
+            "x-codex-secondary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        );
+        credits_headers
+            .provider_headers
+            .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+        credits_headers
+            .provider_headers
+            .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+        credits_headers
+            .provider_headers
+            .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+
+        let started_with = |event_id: &str, headers| LifecycleEvent::UpstreamResponseStarted {
+            event_id: event_id.to_owned(),
+            status: 200,
+            headers,
+            bulkhead_wait_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            shape_ms: None,
+            sign_ms: None,
+            upstream_ttfb_ms: None,
+            observed_at_unix_millis: None,
+            protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+        };
+
+        let bus = Arc::new(InMemoryBus::new());
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let read_terminated = |rx: &mut tokio::sync::broadcast::Receiver<LifecycleEvent>| {
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    funding_attempt,
+                    funding_ambiguous,
+                    funding,
+                    funding_response_id,
+                    ..
+                } = event
+                {
+                    observed = Some((
+                        funding_attempt,
+                        funding_ambiguous,
+                        funding,
+                        funding_response_id,
+                    ));
+                }
+            }
+            observed.expect("RequestTerminated emitted")
+        };
+
+        // 1) Retained Credits HTTP response clears prior same-attempt ambiguity and reports attempt 1.
+        {
+            let mut rx = subscribe(&bus);
+            let observer = LifecycleContext::new(
+                "req_retained_credits".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                event_id: observer.event_id().to_owned(),
+                attempt_num: 1,
+                upstream_id: Uuid::new_v4(),
+            });
+            observer.emit_lifecycle(started_with(observer.event_id(), HeaderSnapshot::default()));
+            observer.emit_lifecycle(started_with(observer.event_id(), credits_headers.clone()));
+            observer.set_retained_http_funding(1, StatusCode::OK, &credits_headers);
+            // Mismatched attempt number must be ignored without clobbering attempt 1 state.
+            observer.set_retained_http_funding(2, StatusCode::OK, &HeaderSnapshot::default());
+            observer.finish();
+
+            assert_eq!(
+                read_terminated(&mut rx),
+                (Some(1), false, Some(RequestFunding::CreditsEstimated), None)
+            );
+        }
+
+        // 2) Retained headerless HTTP response clears prior Credits ambiguity and reports None,
+        //    and UpstreamAttempt(2) advances terminal `funding_attempt` to Some(2).
+        {
+            let mut rx = subscribe(&bus);
+            let observer = LifecycleContext::new(
+                "req_retained_headerless_and_attempt2".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                event_id: observer.event_id().to_owned(),
+                attempt_num: 1,
+                upstream_id: Uuid::new_v4(),
+            });
+            observer.emit_lifecycle(started_with(observer.event_id(), credits_headers.clone()));
+            observer.emit_lifecycle(started_with(observer.event_id(), HeaderSnapshot::default()));
+            observer.set_retained_http_funding(1, StatusCode::OK, &HeaderSnapshot::default());
+            observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                event_id: observer.event_id().to_owned(),
+                attempt_num: 2,
+                upstream_id: Uuid::new_v4(),
+            });
+            // Mismatched attempt 1 override must be ignored once attempt 2 started.
+            observer.set_retained_http_funding(1, StatusCode::OK, &credits_headers);
+            observer.finish();
+
+            assert_eq!(read_terminated(&mut rx), (Some(2), false, None, None));
+        }
     }
 }

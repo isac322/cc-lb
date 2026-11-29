@@ -1529,6 +1529,52 @@ impl LimitCostEstimator for PolicyCatalogLimitCostEstimator {
             )
             .and_then(|cost| i64::try_from(cost).ok())
     }
+
+    fn estimate_max_with_local_cache_and_images_for_context(
+        &self,
+        model: &str,
+        input: cc_lb_pricing::LocalCacheInputEstimate,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_with_local_cache_and_images_for_context(
+                model,
+                input,
+                max_output,
+                use_image_rates,
+                service_tier,
+                pricing_context,
+            )
+            .and_then(|cost| i64::try_from(cost).ok())
+    }
+
+    fn estimate_max_with_cache_and_images_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        estimated_cache_tokens: u64,
+        can_cross_cache_cliff: bool,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_max_with_cache_and_images_for_context(
+                model,
+                max_input,
+                max_output,
+                estimated_cache_tokens,
+                can_cross_cache_cliff,
+                use_image_rates,
+                service_tier,
+                pricing_context,
+            )
+            .and_then(|cost| i64::try_from(cost).ok())
+    }
 }
 
 fn policy_limit_cost_estimator() -> Arc<dyn LimitCostEstimator> {
@@ -1751,6 +1797,178 @@ async fn failover_official_to_custom_admits_exact_selected_bundle_cost_boundary(
 #[tokio::test]
 async fn failover_official_to_custom_rejects_below_selected_bundle_cost_boundary() {
     assert_selected_bundle_failover_cost_boundary(20_043, StatusCode::TOO_MANY_REQUESTS).await;
+}
+
+fn openai_ultrafast_limit_estimator() -> Arc<dyn LimitCostEstimator> {
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    catalog.install_snapshot(cc_lb_pricing::CatalogSnapshot {
+        models: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            cc_lb_pricing::Pricing {
+                native: None,
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: std::collections::BTreeMap::from([(
+                    "ultrafast".to_owned(),
+                    cc_lb_pricing::TierRate {
+                        input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(6),
+                        output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(30),
+                    },
+                )]),
+            },
+        )]),
+        status: cc_lb_pricing::CatalogStatus::Ok,
+        ..cc_lb_pricing::CatalogSnapshot::empty_cost_disabled()
+    });
+    Arc::new(PolicyCatalogLimitCostEstimator { catalog })
+}
+
+fn openai_ultrafast_responses_request() -> Request<Bytes> {
+    Request::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::from_static(
+            br#"{"model":"gpt-6.2-sol","service_tier":"ultrafast","max_output_tokens":1000000,"input":"hi"}"#,
+        ))
+        .expect("OpenAI ultrafast Responses request builds")
+}
+
+#[tokio::test]
+async fn openai_oauth_and_api_key_use_different_admission_costs_and_rereserve_on_failover() {
+    let limits_for_cap = |cap_micros| {
+        vec![
+            Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros,
+            },
+            Limit {
+                kind: LimitKind::Requests,
+                window_secs: 60,
+                cap_micros: 1,
+            },
+            Limit {
+                kind: LimitKind::Concurrent,
+                window_secs: 0,
+                cap_micros: 1,
+            },
+        ]
+    };
+
+    let build_limited_fixture = |upstreams: Vec<TestUpstream>,
+                                 cap_micros: i64,
+                                 bus: Option<&TestLifecycleBus>,
+                                 limit_engine: Arc<LimitEngine>| {
+        Fixture::with_limits(upstreams, limits_for_cap(cap_micros)).with_lifecycle(|lifecycle| {
+            let configured = crate::common::with_static_limit_subject(
+                lifecycle,
+                limit_engine,
+                PRINCIPAL.to_owned(),
+                LIMIT_KEY.to_owned(),
+                StoredApiKeyRecord {
+                    key_hash_b64: LIMIT_KEY.to_owned(),
+                    status: KeyStatus::Active,
+                    ..StoredApiKeyRecord::default()
+                },
+            )
+            .with_limit_cost_estimator(openai_ultrafast_limit_estimator());
+            match bus {
+                Some(bus) => configured.with_event_bus(bus.bus_arc()),
+                None => configured,
+            }
+        })
+    };
+
+    // 1. Cap = 45M sits between API 3x (~30M) and Subscription 6x (~60M):
+    //    `openai_api_key` admits (200 OK), while `openai_oauth` rejects (429 rate_limit_error).
+    let api_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let api_only = build_limited_fixture(
+        vec![openai_api_key(70, "oa-api")],
+        45_000_000,
+        None,
+        api_engine,
+    );
+    let (status, _) = api_only
+        .send_request(openai_ultrafast_responses_request())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(api_only.hosts(), vec![host("oa-api")]);
+
+    let oauth_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let oauth_only = build_limited_fixture(
+        vec![openai_oauth(71, "oa-sub")],
+        45_000_000,
+        None,
+        oauth_engine,
+    );
+    let (status, body) = oauth_only
+        .send_request(openai_ultrafast_responses_request())
+        .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let err: serde_json::Value = serde_json::from_slice(&body).expect("limit error JSON");
+    assert_eq!(err["error"]["limit_kind"], "cost_usd");
+    assert!(oauth_only.hosts().is_empty());
+
+    // 2. Failover from `openai_oauth` (429) -> `openai_api_key` (200) must refund and
+    //    re-reserve because `pricing_context` changes from OpenaiSubscription to Api.
+    let test_bus = TestLifecycleBus::new();
+    let mut lifecycle_events = test_bus.bus.attach_lifecycle_writer(64);
+    let reconcile_rx = test_bus.bus.attach_lifecycle_limit_reconcile(64);
+    let concurrency = Arc::new(KeyConcurrencyManager::new());
+    let limit_engine = LimitEngine::new(concurrency.clone(), Arc::new(cc_lb_clock::SystemClock));
+    let reconcile = spawn_lifecycle_limit_reconcile_subscriber(reconcile_rx, limit_engine.clone());
+
+    let failover_fixture = build_limited_fixture(
+        vec![
+            openai_oauth(72, "oa-sub-429")
+                .replies(vec![Reply::Status(StatusCode::TOO_MANY_REQUESTS)]),
+            openai_api_key(73, "oa-api-ok"),
+        ],
+        65_000_000,
+        Some(&test_bus),
+        limit_engine.clone(),
+    );
+
+    let (status, _) = failover_fixture
+        .send_request(openai_ultrafast_responses_request())
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        failover_fixture.hosts(),
+        vec![host("oa-sub-429"), host("oa-api-ok")]
+    );
+
+    let mut reservation_ids = Vec::new();
+    while let Ok(event) = lifecycle_events.try_recv() {
+        if let LifecycleEvent::LimitDecision {
+            decision: LimitDecisionKind::Reserved { reservation_id, .. },
+            ..
+        } = event
+        {
+            reservation_ids.push(reservation_id);
+        }
+    }
+    assert_eq!(
+        reservation_ids.len(),
+        2,
+        "changing upstream kind across failover must emit a replacement reservation"
+    );
+    assert_ne!(reservation_ids[0], reservation_ids[1]);
+    reconcile.shutdown().await;
+    for id in reservation_ids {
+        assert!(!limit_engine.refund_by_id(&id));
+    }
+    assert_eq!(concurrency.current(LIMIT_KEY), 0);
 }
 
 const LIMIT_KEY: &str = "key-test";

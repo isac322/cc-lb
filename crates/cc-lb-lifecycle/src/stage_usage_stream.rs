@@ -30,6 +30,10 @@ pub struct UsagePricingSlice {
     pub cache_write_input_tokens_12h: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
+    /// Per-call Codex funding mode for OpenAI OAuth multi-call fan-out slices
+    /// when sequential or concurrent sub-calls straddle included vs credit quota.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub funding: Option<cc_lb_request_log::RequestFunding>,
 }
 
 /// Compact snapshot of the Anthropic usage counters observed so far.

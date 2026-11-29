@@ -6232,6 +6232,16 @@ async fn negative_generation_bounds_reject_before_provider_dispatch() {
             ) -> Option<AuthLimitSubject> {
                 Some(self.0.clone())
             }
+
+            async fn revalidate_limit_subject(
+                &self,
+                subject: &AuthLimitSubject,
+                _principal: &Principal,
+                _authn_success: &AuthnSuccess,
+            ) -> Option<AuthLimitSubject> {
+                (subject.principal_id == self.0.principal_id && subject.key_id == self.0.key_id)
+                    .then(|| self.0.clone())
+            }
         }
         let fixture = failure_key_fixture();
         let lifecycle = provenance_lifecycle(view, dispatcher.clone(), &bus).with_limit_engine(
@@ -9961,6 +9971,34 @@ fn fanout_usage_aggregation_is_order_independent_for_mixed_tiers() {
     assert_eq!(reversed.pricing_slices.len(), 2);
 }
 
+#[test]
+fn fanout_usage_aggregation_preserves_singleton_pricing_slice_and_funding() {
+    use super::types::aggregate_fanout_usage_counts;
+    use cc_lb_request_log::RequestFunding;
+
+    for funding in [Some(RequestFunding::IncludedEstimated), None] {
+        let single_call = UsageCounts {
+            present: true,
+            billable_present: true,
+            input_tokens: 150,
+            output_tokens: 30,
+            service_tier: Some("ultrafast".to_owned()),
+            funding,
+            ..UsageCounts::default()
+        };
+        let aggregated =
+            aggregate_fanout_usage_counts(&[single_call]).expect("singleton aggregation");
+        assert_eq!(aggregated.pricing_slices.len(), 1);
+        assert_eq!(aggregated.pricing_slices[0].input_tokens, 150);
+        assert_eq!(aggregated.pricing_slices[0].output_tokens, 30);
+        assert_eq!(
+            aggregated.pricing_slices[0].service_tier.as_deref(),
+            Some("ultrafast")
+        );
+        assert_eq!(aggregated.pricing_slices[0].funding, funding);
+    }
+}
+
 #[tokio::test]
 async fn openai_oauth_truncation_retry_inspection_error_retains_prior_attempt_sent_service_tier() {
     struct AttemptTierDialect {
@@ -10150,4 +10188,505 @@ fn responses_usage_value_to_counts_preserves_oauth_priority_over_first_event_nes
     assert_eq!(counts.service_tier.as_deref(), Some("priority"));
     assert_eq!(counts.input_tokens, 15);
     assert_eq!(counts.output_tokens, 6);
+}
+
+#[tokio::test]
+async fn http_admission_and_settlement_share_single_routed_enterprise_plan_across_midflight_view_swap()
+ {
+    use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+    use cc_lb_control::api_keys::limit_engine::LimitEngine;
+    use cc_lb_pricing::{
+        CatalogSnapshot, CatalogStatus, Pricing, ThresholdBand, ThresholdRate, UsdPerMillion,
+    };
+    use cc_lb_storage_api::principal::{Limit, LimitKind};
+    use std::collections::{BTreeMap, HashSet};
+
+    struct LocalCatalogEstimator(Arc<cc_lb_pricing::PriceCatalog>);
+    impl LimitCostEstimator for LocalCatalogEstimator {
+        fn estimate_max(
+            &self,
+            model: &str,
+            max_input: u64,
+            max_output: u64,
+            service_tier: Option<&str>,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max(model, max_input, max_output, service_tier)
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_local_cache(
+            &self,
+            model: &str,
+            input: cc_lb_pricing::LocalCacheInputEstimate,
+            max_output: u64,
+            service_tier: Option<&str>,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_local_cache(model, input, max_output, service_tier)
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_cache(
+            &self,
+            model: &str,
+            max_input: u64,
+            max_output: u64,
+            estimated_cache_tokens: u64,
+            can_cross_cache_cliff: bool,
+            service_tier: Option<&str>,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_cache(
+                    model,
+                    max_input,
+                    max_output,
+                    estimated_cache_tokens,
+                    can_cross_cache_cliff,
+                    service_tier,
+                )
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_local_cache_and_images_for_context(
+            &self,
+            model: &str,
+            input: cc_lb_pricing::LocalCacheInputEstimate,
+            max_output: u64,
+            use_image_rates: bool,
+            service_tier: Option<&str>,
+            pricing_context: cc_lb_pricing::PricingContext,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_local_cache_and_images_for_context(
+                    model,
+                    input,
+                    max_output,
+                    use_image_rates,
+                    service_tier,
+                    pricing_context,
+                )
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_cache_and_images_for_context(
+            &self,
+            model: &str,
+            max_input: u64,
+            max_output: u64,
+            estimated_cache_tokens: u64,
+            can_cross_cache_cliff: bool,
+            use_image_rates: bool,
+            service_tier: Option<&str>,
+            pricing_context: cc_lb_pricing::PricingContext,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_cache_and_images_for_context(
+                    model,
+                    max_input,
+                    max_output,
+                    estimated_cache_tokens,
+                    can_cross_cache_cliff,
+                    use_image_rates,
+                    service_tier,
+                    pricing_context,
+                )
+                .and_then(|c| i64::try_from(c).ok())
+        }
+    }
+
+    struct SwappingLimitSubjectProvider {
+        subject: AuthLimitSubject,
+        holder: Arc<DynamicViewHolder>,
+        next_enterprise_set: HashSet<Uuid>,
+    }
+    #[async_trait]
+    impl LimitSubjectProvider for SwappingLimitSubjectProvider {
+        async fn limit_subject(
+            &self,
+            _ctx: &RequestContext,
+            _principal: &Principal,
+            _authn_success: &AuthnSuccess,
+        ) -> Option<AuthLimitSubject> {
+            let current = self.holder.load();
+            self.holder.store(
+                DynamicViewBuilder::from_view(&current)
+                    .openai_enterprise_upstreams(self.next_enterprise_set.clone())
+                    .build(),
+            );
+            Some(self.subject.clone())
+        }
+
+        async fn revalidate_limit_subject(
+            &self,
+            subject: &AuthLimitSubject,
+            _principal: &Principal,
+            _authn_success: &AuthnSuccess,
+        ) -> Option<AuthLimitSubject> {
+            (subject.principal_id == self.subject.principal_id
+                && subject.key_id == self.subject.key_id)
+                .then(|| self.subject.clone())
+        }
+    }
+
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    catalog.install_snapshot(CatalogSnapshot {
+        models: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                native: None,
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: BTreeMap::new(),
+            },
+        )]),
+        above_tokens_rates: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            BTreeMap::from([(
+                272_000,
+                ThresholdBand {
+                    default: ThresholdRate {
+                        input_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                        output_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                        ..Default::default()
+                    },
+                    by_tier: BTreeMap::new(),
+                },
+            )]),
+        )]),
+        status: CatalogStatus::Ok,
+        ..CatalogSnapshot::empty_cost_disabled()
+    });
+
+    // At 500k output + 400k input (>272k):
+    // Enterprise exempt: 400k*$2/M + 500k*$10/M = 5_800_000 micros.
+    // Non-enterprise:    400k*$20/M + 500k*$20/M = 18_000_000 micros.
+    // A 10_000_000 micros CostUsd cap separates them cleanly.
+    let long_input = "x".repeat(1_600_000);
+    let req_body = serde_json::to_vec(&serde_json::json!({
+        "model": "gpt-6.2-sol",
+        "stream": true,
+        "store": false,
+        "max_output_tokens": 500_000,
+        "input": [{"role": "user", "content": long_input}]
+    }))
+    .unwrap();
+
+    for (initial_enterprise, swapped_enterprise, expect_status, expected_route_enterprise) in [
+        // Routing saw non-Enterprise (higher 18M > 10M cap) -> must reject even if view swaps to Enterprise.
+        (false, true, StatusCode::TOO_MANY_REQUESTS, false),
+        // Routing saw Enterprise (lower 5.8M < 10M cap) -> must admit & emit `openai_enterprise_plan = true`
+        // even if view swaps to non-Enterprise before `limit_subject` completes.
+        (true, false, StatusCode::OK, true),
+    ] {
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let mut rx = subscribe_lifecycle(&bus);
+        let mut upstream = upstream_record_with_kind(StorageRecordKind::OpenaiOauth);
+        upstream.base_url = Some(
+            url::Url::parse("https://chatgpt.com/backend-api/codex").expect("valid codex base URL"),
+        );
+        let up_id = upstream.id;
+        let initial_set = if initial_enterprise {
+            HashSet::from([up_id])
+        } else {
+            HashSet::new()
+        };
+        let swapped_set = if swapped_enterprise {
+            HashSet::from([up_id])
+        } else {
+            HashSet::new()
+        };
+        let limit = Limit {
+            kind: LimitKind::CostUsd,
+            window_secs: 60,
+            cap_micros: 10_000_000,
+        };
+        let pview = limited_failure_principal_view(limit);
+        let view = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(TestSignerFactory))
+            .principal_view(pview)
+            .upstream_records(vec![upstream])
+            .openai_enterprise_upstreams(initial_set)
+            .build();
+        let holder = Arc::new(DynamicViewHolder::new(view));
+        let ok_sse = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_swap\",\"object\":\"response\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_swap\",\"object\":\"response\",\"status\":\"completed\",\"store\":false,\"usage\":{\"input_tokens\":400000,\"output_tokens\":100000,\"total_tokens\":500000}}}\n\n",
+        );
+        let dispatcher = Arc::new(QueueDispatch::new(vec![Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(ok_sse))
+            .unwrap())]));
+        let limit_engine = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(cc_lb_clock::SystemClock),
+        );
+        let fixture = failure_key_fixture();
+        let lifecycle = Lifecycle::new_with_dynamic_view(
+            failure_authn(),
+            Arc::clone(&holder),
+            dispatcher.clone(),
+            LifecycleConfig::default(),
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+        .with_event_bus(bus.clone() as Arc<dyn RequestEventBus>)
+        .with_limit_engine(
+            limit_engine,
+            Arc::new(SwappingLimitSubjectProvider {
+                subject: AuthLimitSubject {
+                    principal_id: "principal-test".to_owned(),
+                    key_id: fixture.key_id.clone(),
+                    record: fixture.record.clone(),
+                },
+                holder: Arc::clone(&holder),
+                next_enterprise_set: swapped_set,
+            }),
+        )
+        .with_limit_cost_estimator(Arc::new(LocalCatalogEstimator(Arc::clone(&catalog))));
+
+        let mut request = failure_request(Bytes::from(req_body.clone()));
+        *request.uri_mut() = "/v1/responses".parse().expect("uri");
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        request
+            .extensions_mut()
+            .insert(crate::request_context::ProviderScope(
+                cc_lb_domain::Provider::Openai,
+            ));
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("authenticate");
+        let response = lifecycle.handle(request, &auth).await.expect("handled");
+        let (status, resp_body) = collect_response_body(response).await;
+        assert_eq!(
+            status,
+            expect_status,
+            "initial={initial_enterprise} swapped={swapped_enterprise} body={}",
+            String::from_utf8_lossy(&resp_body)
+        );
+        let events = drain_events(&mut rx);
+        let route_ent = events.iter().find_map(|event| match event {
+            cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                result: Ok(info), ..
+            } => Some(info.openai_enterprise_plan),
+            _ => None,
+        });
+        assert_eq!(route_ent, Some(expected_route_enterprise));
+    }
+}
+
+#[tokio::test]
+async fn openai_oauth_truncation_retry_binds_terminal_funding_to_retained_response() {
+    use cc_lb_request_log::RequestFunding;
+
+    struct NoopAffinityStore;
+    #[async_trait]
+    impl UpstreamAffinityStore for NoopAffinityStore {
+        async fn resolve_upstream_affinities(
+            &self,
+            _keys: &[UpstreamAffinityKey],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<Vec<UpstreamAffinityBinding>> {
+            Ok(Vec::new())
+        }
+
+        async fn read_upstream_owner_epoch(
+            &self,
+            _upstream_id: cc_lb_storage_api::UpstreamRecordId,
+            _expected_spec_revision: u64,
+        ) -> cc_lb_storage_api::StorageResult<Option<u64>> {
+            Ok(Some(0))
+        }
+
+        async fn bind_upstream_affinities(
+            &self,
+            _bindings: &[UpstreamAffinityBinding],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<()> {
+            Ok(())
+        }
+
+        async fn purge_expired_upstream_affinities(
+            &self,
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+            _batch_size: usize,
+        ) -> cc_lb_storage_api::StorageResult<u64> {
+            Ok(0)
+        }
+    }
+
+    let overflow_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_trunc_ovf\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.failed\ndata: {\"type\":\"response.failed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_trunc_ovf\",\"object\":\"response\",\"status\":\"failed\",\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"overflow\"},\"usage\":{\"input_tokens\":100,\"output_tokens\":20,\"total_tokens\":120},\"output\":[]}}\n\n",
+    );
+    let ok_sse = concat!(
+        "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_trunc_ok\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+        "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_trunc_ok\",\"object\":\"response\",\"status\":\"completed\",\"usage\":{\"input_tokens\":60,\"output_tokens\":15,\"total_tokens\":75},\"output\":[]}}\n\n",
+    );
+
+    #[derive(Clone, Copy)]
+    enum RetryKind {
+        Ok,
+        ReadError,
+    }
+
+    let build_sse_response = |with_credits: bool, kind: RetryKind| {
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream");
+        if with_credits {
+            builder = builder
+                .header("x-codex-primary-window-minutes", "300")
+                .header("x-codex-primary-used-percent", "100")
+                .header("x-codex-secondary-window-minutes", "10080")
+                .header("x-codex-secondary-used-percent", "50")
+                .header("x-codex-credits-has-credits", "true")
+                .header("x-codex-credits-balance", "5.00");
+        }
+        let body = match kind {
+            RetryKind::Ok => Body::from(ok_sse),
+            RetryKind::ReadError => Body::from_stream(async_stream::stream! {
+                yield Err::<Bytes, _>(std::io::Error::other("injected retry body read error"));
+            }),
+        };
+        builder.body(body).expect("response builds")
+    };
+    let build_overflow_response = |with_credits: bool| {
+        let mut builder = Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream");
+        if with_credits {
+            builder = builder
+                .header("x-codex-primary-window-minutes", "300")
+                .header("x-codex-primary-used-percent", "100")
+                .header("x-codex-secondary-window-minutes", "10080")
+                .header("x-codex-secondary-used-percent", "50")
+                .header("x-codex-credits-has-credits", "true")
+                .header("x-codex-credits-balance", "5.00");
+        }
+        builder
+            .body(Body::from(overflow_sse))
+            .expect("overflow response")
+    };
+
+    for (tag, initial_credits, retry_credits, retry_kind, expected_funding) in [
+        (
+            "headerless-overflow-to-credits-success",
+            false,
+            true,
+            RetryKind::Ok,
+            Some(RequestFunding::CreditsEstimated),
+        ),
+        (
+            "credits-overflow-retains-initial-on-headerless-retry-error",
+            true,
+            false,
+            RetryKind::ReadError,
+            Some(RequestFunding::CreditsEstimated),
+        ),
+        (
+            "headerless-overflow-retains-initial-on-credits-retry-error",
+            false,
+            true,
+            RetryKind::ReadError,
+            None,
+        ),
+        (
+            "credits-overflow-to-headerless-success",
+            true,
+            false,
+            RetryKind::Ok,
+            None,
+        ),
+    ] {
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let mut rx = subscribe_lifecycle(&bus);
+        let mut record = upstream_record_with_kind(StorageRecordKind::OpenaiOauth);
+        record.id = Uuid::new_v4();
+        let view = provenance_view(
+            failure_principal_view(
+                "principal-test",
+                (
+                    None,
+                    cc_lb_control::api_keys::principal_view::DialectCache::Explicit(
+                        cc_lb_control::api_keys::principal_view::ShapePluginCache {
+                            dialect: Arc::new(RawPassthroughDialect {
+                                base_url: Url::parse("https://chatgpt.com/backend-api/codex")
+                                    .expect("test URL parses"),
+                                openai_oauth: true,
+                            }),
+                        },
+                    ),
+                ),
+            ),
+            Arc::new(TestSignerFactory),
+            vec![record],
+        );
+        let dispatcher = Arc::new(QueueDispatch::new(vec![
+            Ok(build_overflow_response(initial_credits)),
+            Ok(build_sse_response(retry_credits, retry_kind)),
+        ]));
+        let lifecycle = provenance_lifecycle(view, dispatcher.clone(), &bus)
+            .with_upstream_affinity_store(Arc::new(NoopAffinityStore));
+
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri("/v1/responses")
+            .header("x-api-key", failure_key_fixture().plaintext.as_str())
+            .body(Bytes::from_static(
+                br#"{"model":"gpt-6.2-sol","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"first"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"second"}]}],"stream":true,"store":false,"truncation":"auto"}"#,
+            ))
+            .expect("request builds");
+        let auth = lifecycle
+            .authenticate(req.headers())
+            .await
+            .expect("request authenticates");
+        let response = lifecycle
+            .handle(req, &auth)
+            .await
+            .expect("lifecycle handles request");
+        let (status, body) = collect_response_body(response).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "{tag}: body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert_eq!(dispatcher.call_count(), 2, "{tag}");
+
+        let events = drain_events(&mut rx);
+        let terminal = events
+            .iter()
+            .find_map(|event| match event {
+                cc_lb_lifecycle::LifecycleEvent::RequestTerminated {
+                    funding_attempt,
+                    funding_ambiguous,
+                    funding,
+                    upstream_kind,
+                    ..
+                } => Some((
+                    *funding_attempt,
+                    *funding_ambiguous,
+                    *funding,
+                    upstream_kind.clone(),
+                )),
+                _ => None,
+            })
+            .expect("RequestTerminated emitted");
+        assert_eq!(
+            terminal,
+            (
+                Some(1),
+                false,
+                expected_funding,
+                Some("openai_oauth".to_owned()),
+            ),
+            "{tag}: events={events:?}"
+        );
+    }
 }

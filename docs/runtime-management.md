@@ -355,6 +355,35 @@ an applicable rate leaves actual request costs unknown. A published zero rate
 remains a known zero, and a request with no cached usage does not require a
 cached-read rate.
 
+Requests and cache keep-alive renewals routed to an `openai_oauth` upstream
+still read shared Standard (`1x`) and matching rates from the catalog, but
+apply subscription-specific rules where Codex billing differs from OpenAI API
+keys:
+
+- **Speed tiers (`IncludedEstimated` or unknown/ambiguous funding)**: Included
+  subscription usage — and any `openai_oauth` request, pre-dispatch
+  limit reservation, or renewal whose funding is absent, unmatched, or
+  ambiguous across responses — scales the catalog's Standard rate by
+  documented subscription multipliers (`2.5x` Fast on `gpt-6.1-sol`,
+  `gpt-6.1-terra`, `gpt-6-astra`, `gpt-6-sol`, and `gpt-6-luna`; `6x` Ultrafast
+  on `gpt-6.2-astra` and `gpt-6.2-sol`; `8x` Ultrafast on `gpt-6-astra` and
+  `gpt-6.1-sol`). Fast mode (`priority`/`fast`) on `gpt-6.2-astra` and
+  `gpt-6.2-sol` (`2x`) matches API pricing and reads directly from the catalog.
+- **Credits overage (`CreditsEstimated`)**: When a successful response's Codex
+  quota headers or matched `codex.rate_limits` WebSocket frame establish credit
+  overage, `openai_oauth` pricing uses the catalog's API tier rates directly.
+  In multi-choice OpenAI Chat (`n > 1`) fan-outs, each call slice uses its own
+  response funding evidence rather than inheriting request-level credits when
+  responses mix or omit quota headers.
+- **Long-context thresholds**: `above_*_tokens` threshold bands are skipped for
+  `gpt-6.1-sol` under `openai_oauth` and for `openai_oauth` upstreams whose
+  bound OAuth account identity verifies a ChatGPT Enterprise plan; API-key
+  traffic and non-Enterprise subscription accounts keep catalog threshold bands.
+- **Cache writes**: `openai_oauth` upstreams price reported cache-write tokens —
+  including aggregate-only `cache_write_tokens` totals when the provider omits
+  per-TTL splits — at `1x` the effective input rate rather than separate
+  `1.25x`/`2.5x` API surcharges.
+
 When a completed request's actual cost is unknown, managed-key limit accounting
 finalizes its original admitted estimate as CostUsd liability. Request and token
 usage still settle once, and concurrency is released. The request's actual-cost

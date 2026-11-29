@@ -44,7 +44,7 @@ pub(super) struct Fixture {
     pub(super) storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
     storage_dyn: Arc<dyn Storage>,
     pub(super) backend: crate::scheduler_factory::OpenedScheduler,
-    aead: Arc<AeadService>,
+    pub(super) aead: Arc<AeadService>,
     dynamic_view: Arc<DynamicViewHolder>,
     pub(super) http: Arc<RecordingHttp>,
     pub(super) signer_calls: Arc<Mutex<Vec<String>>>,
@@ -295,12 +295,8 @@ impl Fixture {
         )
     }
 
-    pub(super) fn dispatch_with_limit_engine(
-        &self,
-        pusher: Arc<dyn CacheKeepaliveTaskPusher>,
-        limit_engine: Arc<LimitEngine>,
-    ) -> SchedulerDispatch {
-        let keepalive_dispatcher = Arc::new(
+    pub(super) fn default_keepalive_dispatcher(&self) -> Arc<AnthropicKeepaliveDispatcher> {
+        Arc::new(
             AnthropicKeepaliveDispatcher::new(
                 self.dynamic_view.clone(),
                 self.storage_dyn.clone(),
@@ -308,7 +304,15 @@ impl Fixture {
                 Arc::new(SystemClock),
             )
             .with_timeout(Duration::from_secs(1)),
-        );
+        )
+    }
+
+    pub(super) fn dispatch_with_limit_engine(
+        &self,
+        pusher: Arc<dyn CacheKeepaliveTaskPusher>,
+        limit_engine: Arc<LimitEngine>,
+    ) -> SchedulerDispatch {
+        let keepalive_dispatcher = self.default_keepalive_dispatcher();
         self.dispatch_with_limit_engine_and_keepalive_dispatcher(
             pusher,
             limit_engine,
@@ -328,6 +332,24 @@ impl Fixture {
             limit_engine,
             keepalive_dispatcher,
             Config::default(),
+            cc_lb_pricing::global_catalog().clone(),
+        )
+    }
+
+    pub(super) fn dispatch_with_limit_engine_and_catalog(
+        &self,
+        pusher: Arc<dyn CacheKeepaliveTaskPusher>,
+        limit_engine: Arc<LimitEngine>,
+        price_catalog: Arc<cc_lb_pricing::PriceCatalog>,
+    ) -> SchedulerDispatch {
+        let keepalive_dispatcher = self.default_keepalive_dispatcher();
+        self.dispatch_with_storage(
+            self.storage_dyn.clone(),
+            pusher,
+            limit_engine,
+            keepalive_dispatcher,
+            Config::default(),
+            price_catalog,
         )
     }
 
@@ -355,6 +377,7 @@ impl Fixture {
             ),
             keepalive_dispatcher,
             Config::default(),
+            cc_lb_pricing::global_catalog().clone(),
         )
     }
 
@@ -365,6 +388,7 @@ impl Fixture {
         limit_engine: Arc<LimitEngine>,
         keepalive_dispatcher: Arc<dyn KeepaliveDispatcher>,
         config: Config,
+        price_catalog: Arc<cc_lb_pricing::PriceCatalog>,
     ) -> SchedulerDispatch {
         let stores = Arc::new(Stores {
             upstreams: storage.clone(),
@@ -399,7 +423,7 @@ impl Fixture {
             subscription_quota_cache: Arc::new(SubscriptionQuotaCache::new()),
             cancel: CancellationToken::new(),
             replica_id: None,
-            price_catalog: cc_lb_pricing::global_catalog().clone(),
+            price_catalog,
             key_store: Arc::new(cc_lb_control::api_keys::key_store::KeyStore::new(
                 self.storage.clone(),
             )),
@@ -428,6 +452,7 @@ impl Fixture {
             limit_engine,
             keepalive_dispatcher,
             config,
+            cc_lb_pricing::global_catalog().clone(),
         )
     }
 

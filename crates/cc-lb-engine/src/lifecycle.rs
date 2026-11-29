@@ -477,6 +477,11 @@ fn try_http_failover<'v, 'a>(
     true
 }
 
+pub(crate) struct ResizedWebSocketDeferredLimit {
+    pub(crate) cache_context: Option<PromptCacheObservationContext>,
+    pub(crate) openai_enterprise_plan: bool,
+}
+
 impl Lifecycle {
     pub fn new_with_dynamic_view(
         authn: Arc<BuiltinAuthn>,
@@ -964,6 +969,12 @@ impl Lifecycle {
         });
     }
 
+    pub(crate) fn is_openai_enterprise_upstream(&self, upstream_id: Uuid) -> bool {
+        self.dynamic_view
+            .load()
+            .is_openai_enterprise_upstream(upstream_id)
+    }
+
     /// Queue an already-received provider frame; this never reads a client body
     /// or dispatches upstream. Connection ownership is checked by the gateway.
     pub(crate) fn observe_websocket_quota_frame(
@@ -1287,7 +1298,8 @@ impl Lifecycle {
                 terminal,
                 None,
                 duration_to_ms(route_started.elapsed()),
-            );
+            )
+            .with_openai_enterprise_plan(view.is_openai_enterprise_upstream(selected_id));
             let model = effective_body
                 .get("model")
                 .and_then(Value::as_str)
@@ -1317,48 +1329,52 @@ impl Lifecycle {
                     routing_trace: route_info.routing_trace.clone(),
                 });
             }
-            let (reservation, deferred_limit_context) = if matches!(
+            let pricing_context =
+                cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None)
+                    .with_enterprise_plan(routed.openai_enterprise_plan);
+            let is_deferred_unestablished = matches!(
                 unknown_reasoning_plan,
                 WsUnknownReasoningPlan::DeferredUnestablished { .. }
-            ) {
+            );
+            let (reservation, limit_subject) = if is_deferred_unestablished {
                 let baseline_body = strip_openai_reasoning_encrypted_items(&body, None)
                     .map(Arc::new)
                     .unwrap_or_else(|| Arc::clone(&effective_body));
-                let reservation = self
-                    .reserve_websocket_limit_for_record(
-                        &view.principal_view,
-                        &ctx,
-                        &principal,
-                        record,
-                        auth.success(),
-                        &baseline_body,
-                        &routed.cache_bundle.cache_breakpoints,
-                        observer.as_ref(),
-                    )
-                    .await?;
-                (
-                    reservation,
-                    Some(DeferredWebSocketLimitContext {
-                        ctx,
-                        principal,
-                        cache_breakpoints: routed.cache_bundle.cache_breakpoints.clone(),
-                    }),
+                self.reserve_websocket_limit_for_record(
+                    &view.principal_view,
+                    &ctx,
+                    &principal,
+                    record,
+                    auth.success(),
+                    pricing_context,
+                    &baseline_body,
+                    &routed.cache_bundle.cache_breakpoints,
+                    observer.as_ref(),
                 )
+                .await?
             } else {
-                let reservation = self
-                    .reserve_websocket_limit_for_record(
-                        &view.principal_view,
-                        &ctx,
-                        &principal,
-                        record,
-                        auth.success(),
-                        &effective_body,
-                        &routed.cache_bundle.cache_breakpoints,
-                        observer.as_ref(),
-                    )
-                    .await?;
-                (reservation, None)
+                self.reserve_websocket_limit_for_record(
+                    &view.principal_view,
+                    &ctx,
+                    &principal,
+                    record,
+                    auth.success(),
+                    pricing_context,
+                    &effective_body,
+                    &routed.cache_bundle.cache_breakpoints,
+                    observer.as_ref(),
+                )
+                .await?
             };
+            let deferred_limit_context = Some(DeferredWebSocketLimitContext::new(
+                ctx,
+                principal,
+                routed.cache_bundle.cache_breakpoints.clone(),
+                selected_id,
+                limit_subject,
+                routed.openai_enterprise_plan,
+                is_deferred_unestablished,
+            ));
             let explicit_store = body.get("store").and_then(Value::as_bool);
             let mut candidates =
                 Vec::with_capacity(pipeline_result.candidates.len() + fallback_candidates.len());
@@ -1971,10 +1987,11 @@ impl Lifecycle {
         principal: &Principal,
         record: &UpstreamRecord,
         authn_success: &AuthnSuccess,
+        pricing_context: cc_lb_pricing::PricingContext,
         effective_body: &Arc<Value>,
         cache_breakpoints: &[CacheBreakpoint],
         observer: Option<&LifecycleContext>,
-    ) -> Result<Option<LimitReservation>, WebSocketError> {
+    ) -> Result<(Option<LimitReservation>, Option<AuthLimitSubject>), WebSocketError> {
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
@@ -1987,6 +2004,7 @@ impl Lifecycle {
                 principal,
                 record,
                 authn_success,
+                pricing_context,
                 || {
                     body_view.limit_request(
                         &ctx.canonical_model_id,
@@ -2027,7 +2045,8 @@ impl Lifecycle {
                 },
             });
         }
-        Ok(reservation)
+        let limit_subject = active_limit.map(|limit| limit.subject);
+        Ok((reservation, limit_subject))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2040,7 +2059,7 @@ impl Lifecycle {
         effective_body: &Arc<Value>,
         reservation_id: Option<&str>,
         observer: Option<&LifecycleContext>,
-    ) -> Result<Option<PromptCacheObservationContext>, WebSocketError> {
+    ) -> Result<ResizedWebSocketDeferredLimit, WebSocketError> {
         let view = self.dynamic_view.load();
         let record = view
             .upstreams_snapshot()
@@ -2053,6 +2072,11 @@ impl Lifecycle {
                     "selected upstream is unavailable",
                 )
             })?;
+        let openai_enterprise_plan = if upstream_id == deferred.route_upstream_id {
+            deferred.route_openai_enterprise_plan
+        } else {
+            view.is_openai_enterprise_upstream(upstream_id)
+        };
         let cache_context = prompt_cache_observation_context(
             &view,
             upstream_id,
@@ -2072,14 +2096,30 @@ impl Lifecycle {
             self.limit_subject_provider.as_ref(),
             reservation_id,
         ) else {
-            return Ok(cache_context);
+            return Ok(ResizedWebSocketDeferredLimit {
+                cache_context,
+                openai_enterprise_plan,
+            });
         };
-        let Some(subject) = subject_provider
-            .limit_subject(&deferred.ctx, &deferred.principal, auth.success())
-            .await
-        else {
-            return Ok(cache_context);
-        };
+        let subject = match deferred.limit_subject.as_ref() {
+            Some(bound) => {
+                subject_provider
+                    .revalidate_limit_subject(bound, &deferred.principal, auth.success())
+                    .await
+            }
+            None => {
+                subject_provider
+                    .limit_subject(&deferred.ctx, &deferred.principal, auth.success())
+                    .await
+            }
+        }
+        .ok_or_else(|| {
+            WebSocketError::new(
+                401,
+                "authentication_error",
+                "The limit subject for the queued response is no longer valid",
+            )
+        })?;
         let body_view = RequestBodyView {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
@@ -2090,8 +2130,15 @@ impl Lifecycle {
             &deferred.cache_breakpoints,
             true,
         );
-        let (max_input_estimate, _sent_service_tier, _fanout_multiplier, cost_estimate) =
-            self.compute_limit_reservation_inputs(&deferred.ctx, record, &limit_request);
+        let pricing_context = cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None)
+            .with_enterprise_plan(openai_enterprise_plan);
+        let (max_input_estimate, _sent_service_tier, _fanout_multiplier, cost_estimate) = self
+            .compute_limit_reservation_inputs(
+                &deferred.ctx,
+                record,
+                &limit_request,
+                pricing_context,
+            );
         match limit_engine.resize_reservation_estimates_by_id(
             &view.principal_view,
             &subject.record,
@@ -2102,7 +2149,10 @@ impl Lifecycle {
             max_input_estimate,
             cost_estimate,
         ) {
-            Ok(true) => Ok(cache_context),
+            Ok(true) => Ok(ResizedWebSocketDeferredLimit {
+                cache_context,
+                openai_enterprise_plan,
+            }),
             Ok(false) => Err(WebSocketError::new(
                 503,
                 "reservation_expired",
@@ -4956,7 +5006,8 @@ impl Lifecycle {
             selected_cache_matches.remove(&resolved_upstream_id),
             route_ms,
         )
-        .with_cache_bundle(cache_metadata.bundles.for_upstream(resolved_record).clone());
+        .with_cache_bundle(cache_metadata.bundles.for_upstream(resolved_record).clone())
+        .with_openai_enterprise_plan(view.is_openai_enterprise_upstream(resolved_upstream_id));
 
         emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
         let chat_fanout_n = (request_capability == ProviderCapability::OpenaiChatCompletions)
@@ -5104,6 +5155,9 @@ impl Lifecycle {
             } else {
                 Some(0)
             };
+            let pricing_context =
+                cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None)
+                    .with_enterprise_plan(routed.openai_enterprise_plan);
             let replacement_request = active_limit.as_ref().and_then(|limit| {
                 let capability =
                     classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
@@ -5132,7 +5186,8 @@ impl Lifecycle {
                 };
                 (request != limit.request
                     || multiplier != limit.fanout_multiplier
-                    || tier != limit.service_tier)
+                    || tier != limit.service_tier
+                    || pricing_context != limit.pricing_context)
                     .then_some(request)
             });
             if (!failover_entry && !is_hybrid_retry) || replacement_request.is_some() {
@@ -5151,6 +5206,7 @@ impl Lifecycle {
                         &principal,
                         routed.record,
                         success,
+                        pricing_context,
                         || {
                             replacement_request.unwrap_or_else(|| {
                                 body_view.limit_request(
@@ -5790,9 +5846,12 @@ impl Lifecycle {
             .await
             {
                 Ok(body) => {
-                    if let Some(usage) =
+                    if let Some(mut usage) =
                         resolve_fanout_call_usage(&body, openai_oauth_sent_service_tier.as_ref())
                     {
+                        usage.funding = crate::codex_quota_observation::funding_from_headers(
+                            &response_parts.headers,
+                        );
                         fanout_call_usages.push(usage);
                         precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
                     }
@@ -5878,7 +5937,11 @@ impl Lifecycle {
                         };
                     let body_failed = body_result.is_err();
                     let body = body_result.unwrap_or_default();
-                    if let Some(usage) = resolve_fanout_call_usage(&body, call_sent_tier.as_ref()) {
+                    if let Some(mut usage) =
+                        resolve_fanout_call_usage(&body, call_sent_tier.as_ref())
+                    {
+                        usage.funding =
+                            crate::codex_quota_observation::funding_from_headers(&headers);
                         fanout_call_usages.push(usage);
                         precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
                     }
@@ -6063,6 +6126,13 @@ impl Lifecycle {
                 retry_body = Some(next);
             }
             response = inspected;
+            if let Some(observer) = observer.as_ref() {
+                observer.set_retained_http_funding(
+                    attempt_num,
+                    response.status(),
+                    &header_snapshot_from(response.headers(), routed.record.kind),
+                );
+            }
         }
 
         let proxy_setup_ms = duration_to_ms(dispatch_started.saturating_duration_since(started));
@@ -6224,6 +6294,7 @@ impl Lifecycle {
         ctx: &RequestContext,
         upstream_record: &UpstreamRecord,
         limit_request: &LimitRequest,
+        pricing_context: cc_lb_pricing::PricingContext,
     ) -> (i64, Option<String>, i64, Option<i64>) {
         let capability = classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let fanout_multiplier = admission_fanout_multiplier(
@@ -6263,15 +6334,16 @@ impl Lifecycle {
         } else {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 if let Some(input) = local_cache_input {
-                    estimator.estimate_max_with_local_cache_and_images(
+                    estimator.estimate_max_with_local_cache_and_images_for_context(
                         &limit_request.model,
                         input,
                         limit_request.max_tokens.unwrap_or(0).max(0) as u64,
                         limit_request.use_image_rates,
                         sent_service_tier.as_deref(),
+                        pricing_context,
                     )
                 } else {
-                    estimator.estimate_max_with_cache_and_images(
+                    estimator.estimate_max_with_cache_and_images_for_context(
                         &limit_request.model,
                         max_input_estimate as u64,
                         limit_request.max_tokens.unwrap_or(0).max(0) as u64,
@@ -6279,6 +6351,7 @@ impl Lifecycle {
                         limit_request.can_cross_cache_cliff,
                         limit_request.use_image_rates,
                         sent_service_tier.as_deref(),
+                        pricing_context,
                     )
                 }
             })
@@ -6375,6 +6448,7 @@ impl Lifecycle {
             error.type = tracing::field::Empty,
         )
     )]
+    #[allow(clippy::too_many_arguments)]
     async fn reserve_limit(
         &self,
         view: &PrincipalView,
@@ -6382,6 +6456,7 @@ impl Lifecycle {
         principal: &Principal,
         upstream_record: &UpstreamRecord,
         authn_success: &AuthnSuccess,
+        pricing_context: cc_lb_pricing::PricingContext,
         make_limit_request: impl FnOnce() -> LimitRequest,
     ) -> Result<Option<ActiveLimit>, LimitRejectionErr> {
         let (Some(limit_engine), Some(subject_provider)) = (
@@ -6399,8 +6474,13 @@ impl Lifecycle {
             return Ok(None);
         };
         let limit_request = make_limit_request();
-        let (max_input_estimate, sent_service_tier, fanout_multiplier, cost_estimate) =
-            self.compute_limit_reservation_inputs(ctx, upstream_record, &limit_request);
+        let (max_input_estimate, sent_service_tier, fanout_multiplier, cost_estimate) = self
+            .compute_limit_reservation_inputs(
+                ctx,
+                upstream_record,
+                &limit_request,
+                pricing_context,
+            );
 
         match limit_engine
             .reserve_async(
@@ -6421,6 +6501,7 @@ impl Lifecycle {
                     request: limit_request,
                     fanout_multiplier,
                     service_tier: sent_service_tier,
+                    pricing_context,
                     reservation: Some(reservation),
                 }))
             }

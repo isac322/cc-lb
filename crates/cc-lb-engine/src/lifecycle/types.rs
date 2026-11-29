@@ -631,6 +631,19 @@ pub trait LimitSubjectProvider: Send + Sync {
         principal: &Principal,
         authn_success: &AuthnSuccess,
     ) -> Option<AuthLimitSubject>;
+
+    /// Revalidates an already-bound limit subject (e.g., on deferred WebSocket
+    /// reservation resize after `ctx.body_bytes` has been released).
+    ///
+    /// Implementations must refresh mutable key limits from `authn_success`
+    /// (or their backing store) rather than reusing admission-time limits on
+    /// `subject`, and return `None` if the subject is no longer valid.
+    async fn revalidate_limit_subject(
+        &self,
+        subject: &AuthLimitSubject,
+        principal: &Principal,
+        authn_success: &AuthnSuccess,
+    ) -> Option<AuthLimitSubject>;
 }
 
 pub trait LimitCostEstimator: Send + Sync {
@@ -698,6 +711,49 @@ pub trait LimitCostEstimator: Send + Sync {
             max_output,
             estimated_cache_tokens,
             can_cross_cache_cliff,
+            service_tier,
+        )
+    }
+
+    fn estimate_max_with_local_cache_and_images_for_context(
+        &self,
+        model: &str,
+        input: cc_lb_pricing::LocalCacheInputEstimate,
+        max_output: u64,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        let _ = pricing_context;
+        self.estimate_max_with_local_cache_and_images(
+            model,
+            input,
+            max_output,
+            use_image_rates,
+            service_tier,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn estimate_max_with_cache_and_images_for_context(
+        &self,
+        model: &str,
+        max_input: u64,
+        max_output: u64,
+        estimated_cache_tokens: u64,
+        can_cross_cache_cliff: bool,
+        use_image_rates: bool,
+        service_tier: Option<&str>,
+        pricing_context: cc_lb_pricing::PricingContext,
+    ) -> Option<i64> {
+        let _ = pricing_context;
+        self.estimate_max_with_cache_and_images(
+            model,
+            max_input,
+            max_output,
+            estimated_cache_tokens,
+            can_cross_cache_cliff,
+            use_image_rates,
             service_tier,
         )
     }
@@ -811,6 +867,26 @@ impl LimitSubjectProvider for BuiltinAuthn {
         _principal: &Principal,
         authn_success: &AuthnSuccess,
     ) -> Option<AuthLimitSubject> {
+        let mut record = authn_success.record.clone();
+        record.key_hash_b64 = authn_success.key_id.clone();
+        Some(AuthLimitSubject {
+            principal_id: authn_success.principal_id.clone(),
+            key_id: authn_success.key_id.clone(),
+            record,
+        })
+    }
+
+    async fn revalidate_limit_subject(
+        &self,
+        subject: &AuthLimitSubject,
+        _principal: &Principal,
+        authn_success: &AuthnSuccess,
+    ) -> Option<AuthLimitSubject> {
+        if subject.principal_id != authn_success.principal_id
+            || subject.key_id != authn_success.key_id
+        {
+            return None;
+        }
         let mut record = authn_success.record.clone();
         record.key_hash_b64 = authn_success.key_id.clone();
         Some(AuthLimitSubject {
@@ -1005,13 +1081,18 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         cache_write_input_tokens_30m: u.cache_write_input_tokens_30m,
         cache_write_input_tokens_12h: u.cache_write_input_tokens_12h,
         service_tier: u.service_tier.clone(),
+        funding: u.funding,
     }
 }
 
 pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<UsageCounts> {
     let first = calls.first()?;
     if calls.len() == 1 {
-        return Some(first.clone());
+        let mut single = first.clone();
+        if single.pricing_slices.is_empty() {
+            single.pricing_slices = vec![usage_counts_to_pricing_slice(&single)];
+        }
+        return Some(single);
     }
     let add_opt_u64 = |acc: &mut Option<u64>, add: Option<u64>| {
         if let Some(value) = add {

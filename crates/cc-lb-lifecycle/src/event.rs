@@ -298,9 +298,39 @@ pub enum LifecycleEvent {
         /// classify the request.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         event_kind: Option<cc_lb_request_log::RequestEventKind>,
+        /// Attempt number whose funding state (`funding_ambiguous`, `funding`,
+        /// `funding_response_id`) this terminal snapshot reports.
+        ///
+        /// `None` on legacy or synthetic terminal events without
+        /// producer-tracked attempt funding; `Some(n)` (`n >= 1`) on
+        /// producer-emitted terminal events. When `Some(n)` matches or
+        /// advances past a subscriber's last observed `UpstreamAttempt`, this
+        /// validated terminal funding state overrides earlier attempt-scoped
+        /// observations (including stale ambiguity from a retried attempt or
+        /// a discarded truncation response).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        funding_attempt: Option<u32>,
         /// Whether late or ambiguous quota evidence invalidated funding.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         funding_ambiguous: bool,
+        /// Final unambiguous attempt-scoped funding observed by the producer,
+        /// carried on termination so a full subscriber inbox cannot drop
+        /// funding evidence and diverge billing from the assembler.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        funding: Option<cc_lb_request_log::RequestFunding>,
+        /// Provider response ID matched to `funding` (for WebSocket turns),
+        /// verified against `provider_session_id` before applying `funding`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        funding_response_id: Option<String>,
+        /// Final routed upstream kind mirrored from the latest successful
+        /// `RouteCompleted`, so a full subscriber inbox cannot drop routing
+        /// context and misprice an OAuth or failover settlement.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        upstream_kind: Option<String>,
+        /// Final routed OpenAI Enterprise plan flag mirrored alongside
+        /// `upstream_kind` from the latest successful `RouteCompleted`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        openai_enterprise_plan: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<cc_lb_request_log::RequestProtocol>,
     },

@@ -6,58 +6,15 @@ use http::{HeaderMap, HeaderValue};
 use serde_json::Value;
 
 pub fn funding_from_headers(headers: &HeaderMap) -> Option<RequestFunding> {
-    let mut five_hour = None;
-    let mut seven_day = None;
-    for window in ["primary", "secondary"] {
-        let minutes = headers
-            .get(format!("x-codex-{window}-window-minutes"))?
-            .to_str()
-            .ok()?
-            .parse::<u64>()
-            .ok()?;
-        let used = headers
-            .get(format!("x-codex-{window}-used-percent"))?
-            .to_str()
-            .ok()?
-            .parse::<f64>()
-            .ok()?;
-        if !used.is_finite() || used < 0.0 {
-            return None;
-        }
-        match minutes {
-            300 => five_hour = Some(used),
-            10_080 => seven_day = Some(used),
-            _ => return None,
-        }
-    }
-    let (Some(five_hour), Some(seven_day)) = (five_hour, seven_day) else {
-        return None;
-    };
-    if five_hour < 100.0 && seven_day < 100.0 {
-        return Some(RequestFunding::IncludedEstimated);
-    }
-    let flag = |name| {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1")
-    };
-    (!flag("x-codex-credits-limit-reached")
-        && (flag("x-codex-credits-has-credits") || flag("x-codex-credits-unlimited")))
-    .then_some(RequestFunding::CreditsEstimated)
+    cc_lb_request_log::funding_from_codex_header_lookup(|name| {
+        headers.get(name).and_then(|value| value.to_str().ok())
+    })
 }
 
 /// Returns whether a `codex.rate_limits` frame belongs to the main `codex`
 /// meter family rather than an auxiliary limit family (`codex_bengalfox`, `premium`, etc.).
 pub fn is_main_codex_frame(value: &Value) -> bool {
-    ["metered_limit_name", "limit_name", "limit_id"]
-        .into_iter()
-        .all(|key| {
-            value
-                .get(key)
-                .and_then(Value::as_str)
-                .is_none_or(|family| family.eq_ignore_ascii_case("codex"))
-        })
+    cc_lb_request_log::is_main_codex_quota_frame(value)
 }
 
 /// Adapt the actual Codex event to the existing header parser. The caller has

@@ -17,7 +17,10 @@ pub use cache::{
     RequestCacheLookbackPrefix, RequestNativeCacheObservation,
 };
 pub use event_kind::{ParseRequestEventKindError, RequestEventKind};
-pub use funding::{ParseRequestFundingError, RequestFunding};
+pub use funding::{
+    ParseRequestFundingError, RequestFunding, codex_ws_frame_funding,
+    funding_from_codex_header_lookup, funding_from_header_snapshot, is_main_codex_quota_frame,
+};
 pub use header_snapshot::{CostBreakdown, HeaderSnapshot};
 pub use protocol::{ParseRequestProtocolError, RequestProtocol};
 pub use request_diagnostics::{

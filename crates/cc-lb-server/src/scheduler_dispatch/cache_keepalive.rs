@@ -1,3 +1,4 @@
+use cc_lb_aead::AeadService;
 use cc_lb_clock::unix_secs;
 use cc_lb_control::api_keys::limit_engine::Reservation;
 use cc_lb_control::api_keys::principal_view::PrincipalStatus;
@@ -8,9 +9,10 @@ use cc_lb_scheduler::error::Result as SchedulerResult;
 use cc_lb_scheduler::jobs::cache_keepalive::CacheKeepaliveJob;
 use cc_lb_scheduler::retry::JobOutcome;
 use cc_lb_scheduler::worker::AdaptiveJob;
+use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamRecord};
 use cc_lb_storage_api::{
     CacheKeepaliveHitRefreshRequest, CacheKeepaliveSessionRecord, CacheKeepaliveSessionStatus,
-    CacheKeepaliveSessionStore, CacheKeepaliveTerminalReason,
+    CacheKeepaliveSessionStore, CacheKeepaliveTerminalReason, UpstreamSubscriptionMetadataStore,
 };
 
 use super::SchedulerDispatch;
@@ -22,6 +24,35 @@ use crate::cache_keepalive_payload::{
 mod finalizer;
 #[path = "cache_keepalive/lifecycle.rs"]
 mod lifecycle;
+
+async fn resolve_openai_enterprise_upstream(
+    storage: &dyn UpstreamSubscriptionMetadataStore,
+    aead: &AeadService,
+    upstream: &UpstreamRecord,
+) -> bool {
+    if upstream.kind != UpstreamKind::OpenaiOauth {
+        return false;
+    }
+    let Some(tokens) = upstream
+        .oauth_credentials
+        .as_ref()
+        .and_then(|credentials| credentials.decrypt(aead, upstream.id.as_bytes()).ok())
+    else {
+        return false;
+    };
+    let raw_bootstrap = storage
+        .get_upstream_subscription_metadata(upstream.id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|record| record.raw_bootstrap);
+    let plan = cc_lb_oauth_protocol::openai_verified_plan(
+        tokens.account_id.as_deref(),
+        &tokens.access_token,
+        raw_bootstrap.as_deref(),
+    );
+    cc_lb_oauth_protocol::is_openai_enterprise_plan(plan.as_deref())
+}
 
 impl SchedulerDispatch {
     pub(super) async fn dispatch_cache_keepalive(
@@ -123,18 +154,19 @@ impl SchedulerDispatch {
             }
         };
 
-        let reservation = match self.reserve_cache_keepalive(&record, &snapshot).await {
-            Ok(reservation) => reservation,
-            Err(error) => {
-                self.mark_cache_keepalive_terminal(
-                    &job,
-                    CacheKeepaliveTerminalReason::DispatchError,
-                    Some(&error.to_string()),
-                )
-                .await?;
-                return Ok(JobOutcome::Done);
-            }
-        };
+        let (reservation, reserved_enterprise_plan) =
+            match self.reserve_cache_keepalive(&record, &snapshot).await {
+                Ok(reserved) => reserved,
+                Err(error) => {
+                    self.mark_cache_keepalive_terminal(
+                        &job,
+                        CacheKeepaliveTerminalReason::DispatchError,
+                        Some(&error.to_string()),
+                    )
+                    .await?;
+                    return Ok(JobOutcome::Done);
+                }
+            };
         let authorized = match CacheKeepaliveSessionStore::authorize_cache_keepalive_dispatch(
             self.storage.as_ref(),
             &job.session_key_hash,
@@ -179,7 +211,8 @@ impl SchedulerDispatch {
             .keepalive_dispatcher
             .dispatch(
                 &snapshot,
-                KeepaliveDispatchContext::new(reservation, source_ref_id, deadline),
+                KeepaliveDispatchContext::new(reservation, source_ref_id, deadline)
+                    .with_openai_enterprise_plan(reserved_enterprise_plan),
             )
             .await;
         let authorized_after_dispatch = self.cache_keepalive_still_authorized(&record);
@@ -305,13 +338,34 @@ impl SchedulerDispatch {
         }
     }
 
-    async fn reserve_cache_keepalive(
+    pub(super) async fn is_openai_enterprise_upstream(&self, upstream: &UpstreamRecord) -> bool {
+        resolve_openai_enterprise_upstream(self.storage.as_ref(), self.aead.as_ref(), upstream)
+            .await
+    }
+
+    pub(super) async fn reserve_cache_keepalive(
         &self,
         record: &CacheKeepaliveSessionRecord,
         snapshot: &RequestSnapshot,
-    ) -> SchedulerResult<Option<Reservation>> {
+    ) -> SchedulerResult<(Option<Reservation>, bool)> {
+        let model = snapshot.keepalive_model();
+        let max_tokens = if snapshot.surface() == Some("responses") {
+            16
+        } else {
+            0
+        };
+        let upstream = cc_lb_storage_api::UpstreamStore::get_by_id(
+            self.storage.as_ref(),
+            snapshot.upstream_id,
+        )
+        .await
+        .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?;
+        let openai_enterprise_plan = match upstream.as_ref() {
+            Some(upstream) => self.is_openai_enterprise_upstream(upstream).await,
+            None => false,
+        };
         let Some(accounting_key_id) = record.accounting_key_id.as_deref() else {
-            return Ok(None);
+            return Ok((None, openai_enterprise_plan));
         };
         let Some(key_record) = self
             .key_store
@@ -323,20 +377,23 @@ impl SchedulerDispatch {
                 "cache keepalive accounting key is unavailable".to_owned(),
             ));
         };
-        let model = snapshot.keepalive_model();
-        let max_tokens = if snapshot.surface() == Some("responses") {
-            16
-        } else {
-            0
+        let pricing_context = match upstream.as_ref() {
+            Some(upstream) => {
+                cc_lb_pricing::PricingContext::from_upstream_kind(upstream.kind, None)
+                    .with_enterprise_plan(openai_enterprise_plan)
+            }
+            None => cc_lb_pricing::PricingContext::Api,
         };
         let input_estimate = snapshot.cache_input_token_estimate();
+        let service_tier = snapshot.keepalive_service_tier();
         let cost_estimate_micros = self
             .price_catalog
-            .estimate_max(
+            .estimate_max_for_context(
                 model,
                 input_estimate,
                 u64::try_from(max_tokens).unwrap_or(0),
-                None,
+                service_tier.as_deref(),
+                pricing_context,
             )
             .map(|cost| i64::try_from(cost).unwrap_or(i64::MAX));
         let view = self.dynamic_view.load();
@@ -351,7 +408,7 @@ impl SchedulerDispatch {
                 cost_estimate_micros,
             )
             .await
-            .map(Some)
+            .map(|reservation| (Some(reservation), openai_enterprise_plan))
             .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(format!("{error:?}")))
     }
 

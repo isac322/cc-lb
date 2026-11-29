@@ -540,7 +540,8 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     let readiness_summary =
         crate::app::proxy_router::compute_upstream_readiness_summary(&upstreams, &snapshot, &aead);
 
-    let plan_info_by_upstream = load_plan_info_by_upstream(stores).await?;
+    let (plan_info_by_upstream, openai_enterprise_upstreams) =
+        load_plan_info_by_upstream(stores, &upstreams, &aead).await?;
     let now_unix_millis = i64::try_from(unix_millis(clock.now())).unwrap_or(i64::MAX);
     reconcile_upstream_plan_tiers(stores, now_unix_millis).await;
     let builder = DynamicViewBuilder::new(current_generation)
@@ -554,6 +555,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
             subscription_quota_routing_max_staleness_secs,
         )
         .plan_info_by_upstream(plan_info_by_upstream)
+        .openai_enterprise_upstreams(openai_enterprise_upstreams)
         .upstream_records(upstreams.clone())
         .prompt_cache_observation_store(stores.prompt_cache_observations.clone())
         .prompt_cache_grace_margin_secs(prompt_cache_grace_margin_secs)
@@ -562,7 +564,11 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     Ok(builder.build())
 }
 
-async fn load_plan_info_by_upstream(stores: &Stores) -> StorageResult<HashMap<Uuid, PlanInfo>> {
+async fn load_plan_info_by_upstream(
+    stores: &Stores,
+    upstreams: &[UpstreamRecord],
+    aead: &AeadService,
+) -> StorageResult<(HashMap<Uuid, PlanInfo>, HashSet<Uuid>)> {
     let ratio_by_tier = ratio_by_tier(stores.plan_tiers.list_current_plan_tier_ratios().await?);
     let overrides = stores
         .plan_tiers
@@ -572,6 +578,37 @@ async fn load_plan_info_by_upstream(stores: &Stores) -> StorageResult<HashMap<Uu
         .upstream_subscription_metadata
         .list_upstream_subscription_metadata()
         .await?;
+    let bootstrap_by_upstream = subscription_metadata
+        .iter()
+        .filter_map(|record| {
+            record
+                .raw_bootstrap
+                .as_deref()
+                .map(|raw| (record.upstream_id, raw))
+        })
+        .collect::<HashMap<_, _>>();
+    let mut openai_enterprise_upstreams = HashSet::new();
+    for record in upstreams
+        .iter()
+        .filter(|record| record.kind == UpstreamKind::OpenaiOauth)
+    {
+        let Some(tokens) = record
+            .oauth_credentials
+            .as_ref()
+            .and_then(|credentials| credentials.decrypt(aead, record.id.as_bytes()).ok())
+        else {
+            continue;
+        };
+        let raw_bootstrap = bootstrap_by_upstream.get(&record.id).copied();
+        let plan = cc_lb_oauth_protocol::openai_verified_plan(
+            tokens.account_id.as_deref(),
+            &tokens.access_token,
+            raw_bootstrap,
+        );
+        if cc_lb_oauth_protocol::is_openai_enterprise_plan(plan.as_deref()) {
+            openai_enterprise_upstreams.insert(record.id);
+        }
+    }
     let organization_metadata = stores
         .organization_metadata
         .list_organization_metadata()
@@ -629,7 +666,7 @@ async fn load_plan_info_by_upstream(stores: &Stores) -> StorageResult<HashMap<Uu
             },
         );
     }
-    Ok(plan_info)
+    Ok((plan_info, openai_enterprise_upstreams))
 }
 
 fn resolve_tier(
@@ -8626,5 +8663,173 @@ mod tests {
                 .is_some(),
             "epoch-interrupted filter probe must keep principal fail-closed"
         );
+    }
+
+    #[tokio::test]
+    async fn build_dynamic_view_marks_verified_enterprise_openai_oauth_upstreams() {
+        use base64::Engine as _;
+        use cc_lb_storage_api::{
+            UpstreamSubscriptionMetadataRecord, UpstreamSubscriptionMetadataStore,
+        };
+
+        let jwt_with_plan = |account_id: &str, plan: &str| {
+            let claims = serde_json::json!({
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": account_id,
+                    "chatgpt_plan_type": plan,
+                }
+            });
+            format!(
+                "header.{}.signature",
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(serde_json::to_vec(&claims).unwrap())
+            )
+        };
+        let tokens_for = |account_id: &str, plan: &str| cc_lb_aead::OAuthTokenBundle {
+            access_token: jwt_with_plan(account_id, plan),
+            refresh_token: "refresh-token".to_owned(),
+            expires_at_unix_secs: 1_900_000_000,
+            refresh_token_expires_at_unix_secs: None,
+            account_id: Some(account_id.to_owned()),
+            project_id: None,
+            oauth_profile: Default::default(),
+            scopes: vec!["openid".to_owned()],
+            never_refresh: false,
+        };
+
+        let (dir, storage) = storage_fixture(91).await;
+        let aead = AeadService::from_master_key([19; 32]);
+
+        let ent_bootstrap = oauth_record(
+            &storage,
+            &aead,
+            "ent-bootstrap",
+            UpstreamKind::OpenaiOauth,
+            tokens_for("acct-ent-boot", "plus"),
+            None,
+        )
+        .await;
+        storage
+            .put_upstream_subscription_metadata(&UpstreamSubscriptionMetadataRecord {
+                upstream_id: ent_bootstrap.id,
+                organization_uuid: None,
+                organization_role: None,
+                workspace_role: None,
+                observed_at_unix_millis: 1_700_000_000_000,
+                last_error: None,
+                raw_roles: None,
+                raw_bootstrap: Some(
+                    r#"{"oauth_account":{"account_id":"acct-ent-boot","plan":"enterprise"}}"#
+                        .to_owned(),
+                ),
+            })
+            .await
+            .expect("store bound enterprise bootstrap");
+
+        let ent_jwt_fallback = oauth_record(
+            &storage,
+            &aead,
+            "ent-jwt-fallback",
+            UpstreamKind::OpenaiOauth,
+            tokens_for("acct-ent-jwt", "enterprise"),
+            None,
+        )
+        .await;
+
+        let team_overrides_stale_jwt = oauth_record(
+            &storage,
+            &aead,
+            "team-overrides-jwt",
+            UpstreamKind::OpenaiOauth,
+            tokens_for("acct-team", "enterprise"),
+            None,
+        )
+        .await;
+        storage
+            .put_upstream_subscription_metadata(&UpstreamSubscriptionMetadataRecord {
+                upstream_id: team_overrides_stale_jwt.id,
+                organization_uuid: None,
+                organization_role: None,
+                workspace_role: None,
+                observed_at_unix_millis: 1_700_000_000_000,
+                last_error: None,
+                raw_roles: None,
+                raw_bootstrap: Some(
+                    r#"{"oauth_account":{"account_id":"acct-team","plan":"team"}}"#.to_owned(),
+                ),
+            })
+            .await
+            .expect("store bound team bootstrap");
+
+        let mismatched_bootstrap = oauth_record(
+            &storage,
+            &aead,
+            "mismatched-bootstrap",
+            UpstreamKind::OpenaiOauth,
+            tokens_for("acct-plus", "plus"),
+            None,
+        )
+        .await;
+        storage
+            .put_upstream_subscription_metadata(&UpstreamSubscriptionMetadataRecord {
+                upstream_id: mismatched_bootstrap.id,
+                organization_uuid: None,
+                organization_role: None,
+                workspace_role: None,
+                observed_at_unix_millis: 1_700_000_000_000,
+                last_error: None,
+                raw_roles: None,
+                raw_bootstrap: Some(
+                    r#"{"oauth_account":{"account_id":"acct-other","plan":"enterprise"}}"#
+                        .to_owned(),
+                ),
+            })
+            .await
+            .expect("store mismatched enterprise bootstrap");
+
+        let api_key_created = UpstreamStore::create(
+            &*storage,
+            UpstreamCreate {
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                id: Uuid::new_v4(),
+                name: "openai-api-key".to_owned(),
+                kind: UpstreamKind::OpenaiApiKey,
+                base_url: None,
+                api_key_ciphertext: None,
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                api_key_access: None,
+            },
+        )
+        .await
+        .expect("api key upstream created");
+        let ciphertext = aead
+            .encrypt(b"sk-openai-fixture", api_key_created.id.as_bytes())
+            .expect("encrypt api key");
+        let api_key = UpstreamStore::update(
+            &*storage,
+            api_key_created.id,
+            api_key_created.revision,
+            UpstreamUpdate {
+                api_key_ciphertext: Some(ciphertext),
+                ..UpstreamUpdate::default()
+            },
+        )
+        .await
+        .expect("api key secret stored");
+
+        let stores = stores(storage, Arc::new(FakePromptCacheObservationStore::new()));
+        let runtime = Arc::new(WasmtimeRuntime::with_defaults().expect("engine"));
+        let view = build_view(&stores, &runtime, dir.path()).await;
+
+        assert!(view.is_openai_enterprise_upstream(ent_bootstrap.id));
+        assert!(view.is_openai_enterprise_upstream(ent_jwt_fallback.id));
+        assert!(!view.is_openai_enterprise_upstream(team_overrides_stale_jwt.id));
+        assert!(!view.is_openai_enterprise_upstream(mismatched_bootstrap.id));
+        assert!(!view.is_openai_enterprise_upstream(api_key.id));
     }
 }

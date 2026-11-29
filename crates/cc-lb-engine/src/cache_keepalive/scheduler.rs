@@ -47,6 +47,7 @@ pub struct KeepaliveDispatchContext {
     reservation: Option<Reservation>,
     source_ref_id: String,
     dispatch_deadline_unix_secs: u64,
+    openai_enterprise_plan: bool,
 }
 
 impl KeepaliveDispatchContext {
@@ -59,7 +60,17 @@ impl KeepaliveDispatchContext {
             reservation,
             source_ref_id,
             dispatch_deadline_unix_secs,
+            openai_enterprise_plan: false,
         }
+    }
+
+    pub fn with_openai_enterprise_plan(mut self, openai_enterprise_plan: bool) -> Self {
+        self.openai_enterprise_plan = openai_enterprise_plan;
+        self
+    }
+
+    pub fn openai_enterprise_plan(&self) -> bool {
+        self.openai_enterprise_plan
     }
 
     pub fn source_ref_id(&self) -> &str {
@@ -91,6 +102,7 @@ pub enum DispatchOutcome {
 
 pub struct RenewalFinalization {
     pub usage: RenewalUsage,
+    pub openai_enterprise_plan: bool,
     pub status: u16,
     pub duration: Duration,
     pub request_start_ms: u64,
@@ -114,6 +126,7 @@ pub struct RenewalUsage {
     pub cache_write_evidence: cc_lb_request_log::RequestCacheEvidence,
     pub cache_read_evidence: cc_lb_request_log::RequestCacheEvidence,
     pub service_tier: Option<String>,
+    pub funding: Option<cc_lb_request_log::RequestFunding>,
     pub usage_present: bool,
     pub is_openai_responses: bool,
     pub provider_cost_unknown: bool,
@@ -137,6 +150,7 @@ impl Default for RenewalUsage {
             cache_write_evidence: cc_lb_request_log::RequestCacheEvidence::Unreported,
             cache_read_evidence: cc_lb_request_log::RequestCacheEvidence::Unreported,
             service_tier: None,
+            funding: None,
             usage_present: true,
             is_openai_responses: false,
             provider_cost_unknown: false,

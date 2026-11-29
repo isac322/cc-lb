@@ -21,7 +21,9 @@ use uuid::Uuid;
 use crate::authn_rail::Authenticated;
 use crate::completion_observer::{StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::record_stream_termination_metric;
-use crate::lifecycle::{Lifecycle, PromptCacheObservationContext, WebSocketTurnOwner};
+use crate::lifecycle::{
+    AuthLimitSubject, Lifecycle, PromptCacheObservationContext, WebSocketTurnOwner,
+};
 use crate::request_context::RequestContext;
 use cc_lb_domain::{CacheBreakpoint, Principal};
 
@@ -255,6 +257,50 @@ pub(crate) struct DeferredWebSocketLimitContext {
     pub(crate) ctx: RequestContext,
     pub(crate) principal: Principal,
     pub(crate) cache_breakpoints: Vec<CacheBreakpoint>,
+    /// Upstream whose pricing/compat rules the active reservation was last sized for.
+    pub(crate) reserved_upstream_id: Uuid,
+    /// Bound admission limit subject revalidated by identity during resize.
+    pub(crate) limit_subject: Option<AuthLimitSubject>,
+    /// Routed upstream whose Enterprise plan `RouteCompleted` already captured.
+    pub(crate) route_upstream_id: Uuid,
+    /// Enterprise plan captured alongside the active `RouteCompleted` event.
+    pub(crate) route_openai_enterprise_plan: bool,
+    /// True when the reservation used a baseline/changed body and must resize even
+    /// if the candidate upstream matches `reserved_upstream_id`.
+    pub(crate) body_resize_pending: bool,
+}
+
+impl DeferredWebSocketLimitContext {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        mut ctx: RequestContext,
+        principal: Principal,
+        cache_breakpoints: Vec<CacheBreakpoint>,
+        reserved_upstream_id: Uuid,
+        limit_subject: Option<AuthLimitSubject>,
+        route_openai_enterprise_plan: bool,
+        body_resize_pending: bool,
+    ) -> Self {
+        // Reservation resizing reads `effective_body: &Arc<Value>`, never
+        // `ctx.body_bytes`. Release the original ingress frame immediately so
+        // stripped-frame replacements cannot retain uncharged bytes past
+        // `byte_cap` accounting.
+        ctx.body_bytes = Bytes::new();
+        Self {
+            ctx,
+            principal,
+            cache_breakpoints,
+            reserved_upstream_id,
+            limit_subject,
+            route_upstream_id: reserved_upstream_id,
+            route_openai_enterprise_plan,
+            body_resize_pending,
+        }
+    }
+
+    pub(crate) fn needs_resize(&self, upstream_id: Uuid) -> bool {
+        self.body_resize_pending || self.reserved_upstream_id != upstream_id
+    }
 }
 
 pub(crate) enum WsUnknownReasoningPlan {
@@ -832,6 +878,8 @@ struct Turn {
     metrics: ResponsesStreamMetrics,
     echo_metadata: Option<Value>,
     funding_ambiguous: bool,
+    matched_funding: Option<cc_lb_request_log::RequestFunding>,
+    matched_funding_response_id: Option<String>,
     response_created: bool,
     provider_frame_forwarded: bool,
     unknown_reasoning_retry: Option<WsUnknownReasoningRetry>,
@@ -943,8 +991,10 @@ impl PreparedWsConnectJob {
         if let (Some(deferred_ctx), Some(reservation_id)) = (
             self.deferred_limit_context.as_ref(),
             self.reservation_id.as_deref(),
-        ) {
-            self.lifecycle
+        ) && deferred_ctx.needs_resize(self.candidate.upstream_id)
+        {
+            let _ = self
+                .lifecycle
                 .resize_websocket_deferred_limit(
                     &auth,
                     &self.ingress_headers,
@@ -1521,6 +1571,8 @@ impl ResponsesWebSocketGateway {
                 echo_metadata: None,
                 metrics,
                 funding_ambiguous: false,
+                matched_funding: None,
+                matched_funding_response_id: None,
                 response_created: false,
                 provider_frame_forwarded: false,
                 unknown_reasoning_retry,
@@ -1766,6 +1818,8 @@ impl ResponsesWebSocketGateway {
                 echo_metadata: None,
                 metrics,
                 funding_ambiguous: false,
+                matched_funding: None,
+                matched_funding_response_id: None,
                 response_created: false,
                 provider_frame_forwarded: false,
                 unknown_reasoning_retry: None,
@@ -2652,7 +2706,21 @@ impl ResponsesWebSocketGateway {
                 turn.prepared.route_info.upstream_id = upstream_id;
                 turn.prepared.route_info.upstream_name = upstream_name.to_owned();
                 turn.prepared.route_info.routing_trace = None;
-                turn.prepared.route_info.upstream_kind = None;
+                turn.prepared.route_info.upstream_kind = Some(
+                    if is_oauth {
+                        "openai_oauth"
+                    } else {
+                        "openai_api_key"
+                    }
+                    .to_owned(),
+                );
+                turn.prepared.route_info.openai_enterprise_plan = turn
+                    .prepared
+                    .deferred_limit_context
+                    .as_ref()
+                    .filter(|deferred| deferred.route_upstream_id == upstream_id)
+                    .map(|deferred| deferred.route_openai_enterprise_plan)
+                    .unwrap_or_else(|| self.lifecycle.is_openai_enterprise_upstream(upstream_id));
                 turn.prepared.route_info.route_ms = None;
                 turn.prepared.route_info.predicted_cache_read_tokens = None;
                 turn.prepared.route_info.matched_v3_cache_key = None;
@@ -2829,6 +2897,7 @@ impl ResponsesWebSocketGateway {
             .prepared
             .deferred_limit_context
             .as_ref()
+            .filter(|deferred_ctx| deferred_ctx.needs_resize(upstream_id))
             .map(|deferred_ctx| {
                 (
                     deferred_ctx.clone(),
@@ -2842,7 +2911,7 @@ impl ResponsesWebSocketGateway {
                 )
             })
         {
-            let cache_context = self
+            let resized = self
                 .lifecycle
                 .resize_websocket_deferred_limit(
                     &auth,
@@ -2862,7 +2931,15 @@ impl ResponsesWebSocketGateway {
                     "The admitted response is no longer available",
                 )
             })?;
-            turn.prepared.prompt_cache_observation_context = cache_context;
+            turn.prepared.prompt_cache_observation_context = resized.cache_context;
+            if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
+                deferred.reserved_upstream_id = upstream_id;
+                deferred.route_upstream_id = upstream_id;
+                deferred.route_openai_enterprise_plan = resized.openai_enterprise_plan;
+                if turn.deferred_unestablished.is_none() {
+                    deferred.body_resize_pending = false;
+                }
+            }
         }
         Ok(())
     }
@@ -2886,7 +2963,13 @@ impl ResponsesWebSocketGateway {
             Self::clear_suppressed_failover_error_on_turn(&mut self.used_bytes, turn);
             turn.attempted = true;
             turn.attempt_num = turn.attempt_num.saturating_add(1);
-            turn.prepared.deferred_limit_context = None;
+            turn.funding_ambiguous = false;
+            turn.matched_funding = None;
+            turn.matched_funding_response_id = None;
+            if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
+                deferred.reserved_upstream_id = upstream_id;
+                deferred.body_resize_pending = false;
+            }
             if let Some(deferred) = turn.deferred_unestablished.take()
                 && deferred.currently_stripped
             {
@@ -3039,10 +3122,12 @@ impl ResponsesWebSocketGateway {
             for (id, turn) in &mut self.turns {
                 if turn.connection_id == Some(connection) && (*id == turn_id || turn.sent) {
                     turn.funding_ambiguous = true;
+                    turn.matched_funding = None;
+                    turn.matched_funding_response_id = None;
                     if let Some(observer) = turn.prepared.observer.as_ref() {
                         observer.emit_lifecycle(LifecycleEvent::RequestFundingObserved {
                             event_id: observer.event_id().to_owned(),
-                            attempt_num: 1,
+                            attempt_num: turn.attempt_num.max(1),
                             funding: None,
                             response_id: turn.response_id.clone(),
                             ambiguous: true,
@@ -3644,35 +3729,76 @@ impl ResponsesWebSocketGateway {
                     if frame.len() <= self.byte_cap
                         && let Some(upstream_id) = self.connections.get(&connection_id).copied()
                     {
-                        let matched =
-                            quota_turn
-                                .and_then(|id| self.turns.get(&id))
-                                .filter(|turn| {
-                                    !turn.funding_ambiguous
-                                        && turn.response_created
-                                        && turn.connection_id == Some(connection_id)
-                                        && self
-                                            .turns
-                                            .values()
-                                            .filter(|other| {
-                                                other.sent
-                                                    && other.connection_id == Some(connection_id)
-                                            })
-                                            .take(2)
-                                            .count()
-                                            == 1
-                                });
-                        let evidence = matched.and_then(|turn| {
-                            Some((
-                                turn.prepared.observer.as_ref()?.event_id(),
-                                turn.response_id.as_deref()?,
-                            ))
-                        });
+                        let multi_active_on_connection = self
+                            .turns
+                            .values()
+                            .filter(|other| {
+                                other.sent && other.connection_id == Some(connection_id)
+                            })
+                            .take(2)
+                            .count()
+                            != 1;
+                        let matched_turn_id = (!multi_active_on_connection)
+                            .then(|| {
+                                quota_turn.filter(|id| {
+                                    self.turns.get(id).is_some_and(|turn| {
+                                        !turn.funding_ambiguous
+                                            && turn.response_created
+                                            && turn.connection_id == Some(connection_id)
+                                    })
+                                })
+                            })
+                            .flatten();
+                        let parsed_funding = if matched_turn_id.is_some() {
+                            sonic_rs::from_slice::<serde_json::Value>(frame)
+                                .ok()
+                                .and_then(|value| cc_lb_request_log::codex_ws_frame_funding(&value))
+                        } else {
+                            None
+                        };
+                        let (evidence_event_id, evidence_response_id) = if let Some(turn_id) =
+                            matched_turn_id
+                            && let Some(turn) = self.turns.get_mut(&turn_id)
+                            && let Some(response_id) = turn.response_id.clone()
+                        {
+                            if let Some(inner_funding) = parsed_funding {
+                                if inner_funding.is_none() && turn.matched_funding.is_some() {
+                                    turn.funding_ambiguous = true;
+                                    turn.matched_funding = None;
+                                    turn.matched_funding_response_id = None;
+                                } else {
+                                    turn.matched_funding = inner_funding;
+                                    turn.matched_funding_response_id = Some(response_id.clone());
+                                }
+                                if let Some(observer) = turn.prepared.observer.as_ref() {
+                                    observer.record_attempt_funding(
+                                        turn.attempt_num.max(1),
+                                        turn.matched_funding,
+                                        turn.matched_funding_response_id.clone(),
+                                    );
+                                }
+                            }
+                            (
+                                turn.prepared
+                                    .observer
+                                    .as_ref()
+                                    .map(|observer| observer.event_id().to_owned()),
+                                Some(response_id),
+                            )
+                        } else {
+                            (None, None)
+                        };
+                        let linked_event_id = evidence_event_id
+                            .as_deref()
+                            .filter(|_| evidence_response_id.is_some());
+                        let linked_response_id = evidence_response_id
+                            .as_deref()
+                            .filter(|_| linked_event_id.is_some());
                         self.lifecycle.observe_websocket_quota_frame(
                             upstream_id,
                             frame.clone(),
-                            evidence.map(|(event_id, _)| event_id),
-                            evidence.map(|(_, response_id)| response_id),
+                            linked_event_id,
+                            linked_response_id,
                         );
                     }
                     return Ok(WebSocketEventResult {
@@ -4878,6 +5004,10 @@ impl ResponsesWebSocketGateway {
                     UpstreamErrorCode::StreamError,
                 ),
             }
+            observer.finalize_attempt_funding(
+                turn.attempt_num.max(1),
+                latency.provider_session_id.as_deref(),
+            );
             observer.set_finalize_ms(duration_to_ms(finalize_started.elapsed()));
             observer.finish();
             if let Some(dispatch) = tracing::enabled!(
@@ -4902,8 +5032,22 @@ impl ResponsesWebSocketGateway {
             if let (Some(engine), Some(usage)) =
                 (turn.prepared.limit_engine.as_ref(), turn.usage.as_ref())
             {
+                let pricing_context = if turn.prepared.oauth_transport {
+                    let matched_funding = (!turn.funding_ambiguous
+                        && turn
+                            .matched_funding_response_id
+                            .as_deref()
+                            .is_some_and(|id| latency.provider_session_id.as_deref() == Some(id)))
+                    .then_some(turn.matched_funding)
+                    .flatten();
+                    let enterprise_plan = turn.prepared.route_info.openai_enterprise_plan;
+                    cc_lb_pricing::PricingContext::openai_subscription(matched_funding)
+                        .with_enterprise_plan(enterprise_plan)
+                } else {
+                    cc_lb_pricing::PricingContext::Api
+                };
                 let cost =
-                    cc_lb_pricing::virtual_cost_micros_full_with_context_and_provider_writes(
+                    cc_lb_pricing::virtual_cost_micros_full_with_context_and_provider_writes_for_context(
                         &turn.prepared.model,
                         usage.input_tokens,
                         usage.output_tokens,
@@ -4917,6 +5061,7 @@ impl ResponsesWebSocketGateway {
                         usage.cache_write_input_tokens_30m,
                         usage.cache_write_input_tokens_12h,
                         usage.service_tier.as_deref(),
+                        pricing_context,
                     )
                     .unwrap_or_else(cc_lb_pricing::ComputedCostBreakdown::unknown);
                 engine.reconcile(
@@ -5376,6 +5521,9 @@ impl ResponsesWebSocketGateway {
             .saturating_add(new_dynamic);
         turn.deferred_unestablished = None;
         turn.body = stripped_body;
+        if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
+            deferred.body_resize_pending = true;
+        }
         turn.frame = stripped_frame.clone();
         turn.plugin_request = None;
         turn.sent_service_tier = next_tier;
@@ -5387,6 +5535,9 @@ impl ResponsesWebSocketGateway {
         turn.upstream_id = None;
         turn.sent = false;
         turn.attempted = false;
+        turn.funding_ambiguous = false;
+        turn.matched_funding = None;
+        turn.matched_funding_response_id = None;
         turn.metrics.reset_for_retry();
         turn.admitted_session_upstream = None;
         turn.prepared.has_explicit_affinity = false;
@@ -5567,6 +5718,9 @@ impl ResponsesWebSocketGateway {
         turn.upstream_id = None;
         turn.sent = false;
         turn.attempted = false;
+        turn.funding_ambiguous = false;
+        turn.matched_funding = None;
+        turn.matched_funding_response_id = None;
         turn.plugin_request = None;
         let released = old_released.min(turn.charged_bytes);
         self.used_bytes = self
@@ -6599,6 +6753,8 @@ pub(crate) mod tests {
                 echo_metadata: None,
                 metrics: ResponsesStreamMetrics::new(),
                 funding_ambiguous: false,
+                matched_funding: None,
+                matched_funding_response_id: None,
                 response_created: false,
                 provider_frame_forwarded: false,
                 unknown_reasoning_retry: None,
@@ -7307,6 +7463,8 @@ pub(crate) mod tests {
                     echo_metadata: None,
                     metrics: ResponsesStreamMetrics::new(),
                     funding_ambiguous: false,
+                    matched_funding: None,
+                    matched_funding_response_id: None,
                     response_created: false,
                     provider_frame_forwarded: false,
                     unknown_reasoning_retry: None,
@@ -8328,6 +8486,8 @@ pub(crate) mod tests {
             echo_metadata: None,
             metrics: ResponsesStreamMetrics::new(),
             funding_ambiguous: false,
+            matched_funding: None,
+            matched_funding_response_id: None,
             response_created: false,
             provider_frame_forwarded: false,
             unknown_reasoning_retry: None,
@@ -8900,6 +9060,14 @@ pub(crate) mod tests {
         );
         assert!(gateway.session_upstream.is_none());
         assert!(!gateway.turns[&1].prepared.oauth_transport);
+        assert_eq!(
+            gateway.turns[&1]
+                .prepared
+                .route_info
+                .upstream_kind
+                .as_deref(),
+            Some("openai_api_key")
+        );
         assert!(
             gateway.turns[&1].prepared.store,
             "failing over to API-key candidate with omitted store must restore durable store=true"
@@ -8914,7 +9082,32 @@ pub(crate) mod tests {
         gateway.assign_connection(2, 10, api_key_id, "api-key-fallback");
         assert!(!gateway.session_oauth);
         assert!(!gateway.turns[&2].prepared.oauth_transport);
+        assert_eq!(
+            gateway.turns[&2]
+                .prepared
+                .route_info
+                .upstream_kind
+                .as_deref(),
+            Some("openai_api_key")
+        );
         assert!(gateway.turns[&2].prepared.store);
+
+        // Switching to an OAuth candidate must preserve `openai_oauth` on route_info.upstream_kind.
+        let mut turn2_oauth = make_synthetic_turn(&fixture, None, None, false, false, None, None);
+        turn2_oauth.prepared.route_info.upstream_id = api_key_id;
+        turn2_oauth.prepared.route_info.upstream_kind = Some("openai_api_key".to_owned());
+        turn2_oauth.candidate_oauth = HashMap::from([(oauth_id, true), (api_key_id, false)]);
+        gateway.turns.insert(20, turn2_oauth);
+        gateway.assign_connection(20, 20, oauth_id, "oauth-primary");
+        assert!(gateway.turns[&20].prepared.oauth_transport);
+        assert_eq!(
+            gateway.turns[&20]
+                .prepared
+                .route_info
+                .upstream_kind
+                .as_deref(),
+            Some("openai_oauth")
+        );
 
         // Explicit `store: false` must still be honored on API-key fallback.
         let mut turn3 = make_synthetic_turn(&fixture, None, None, false, true, Some(false), None);
@@ -11297,6 +11490,21 @@ pub(crate) mod tests {
         Uuid,
         Arc<std::sync::atomic::AtomicUsize>,
     ) {
+        setup_deferred_ws_fixture_with_estimator(limits, None).await
+    }
+
+    async fn setup_deferred_ws_fixture_with_estimator(
+        limits: Vec<Limit>,
+        limit_cost_estimator: Option<Arc<dyn crate::LimitCostEstimator>>,
+    ) -> (
+        Arc<Lifecycle>,
+        crate::Authenticated,
+        HeaderMap,
+        Uuid,
+        Uuid,
+        Uuid,
+        Arc<std::sync::atomic::AtomicUsize>,
+    ) {
         use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
         use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
         use cc_lb_control::api_keys::principal_view::{
@@ -11450,17 +11658,19 @@ pub(crate) mod tests {
             unknown_openai_reasoning: cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid,
             ..Default::default()
         };
-        let lifecycle = Arc::new(
-            Lifecycle::new_with_dynamic_view(
-                authn.clone(),
-                Arc::clone(&dynamic_view),
-                Arc::new(UnusedDispatcher),
-                config,
-                clock,
-            )
-            .with_upstream_affinity_store(affinity_store)
-            .with_limit_engine(engine, authn),
-        );
+        let mut builder = Lifecycle::new_with_dynamic_view(
+            authn.clone(),
+            Arc::clone(&dynamic_view),
+            Arc::new(UnusedDispatcher),
+            config,
+            clock,
+        )
+        .with_upstream_affinity_store(affinity_store)
+        .with_limit_engine(engine, authn);
+        if let Some(estimator) = limit_cost_estimator {
+            builder = builder.with_limit_cost_estimator(estimator);
+        }
+        let lifecycle = Arc::new(builder);
         (
             lifecycle,
             auth,
@@ -18332,5 +18542,1944 @@ pub(crate) mod tests {
                 )
                 .await;
         }
+    }
+
+    #[tokio::test]
+    async fn ws_failover_between_api_key_and_oauth_resizes_limit_reservation_for_pricing_context() {
+        use cc_lb_pricing::{CatalogSnapshot, CatalogStatus, Pricing, TierRate, UsdPerMillion};
+        use std::collections::BTreeMap;
+        use std::sync::atomic::Ordering;
+
+        struct LocalCatalogEstimator {
+            catalog: Arc<cc_lb_pricing::PriceCatalog>,
+        }
+        impl crate::LimitCostEstimator for LocalCatalogEstimator {
+            fn estimate_max(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.catalog
+                    .estimate_max(model, max_input, max_output, service_tier)
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_local_cache(
+                &self,
+                model: &str,
+                input: cc_lb_pricing::LocalCacheInputEstimate,
+                max_output: u64,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.catalog
+                    .estimate_max_with_local_cache(model, input, max_output, service_tier)
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_cache(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                estimated_cache_tokens: u64,
+                can_cross_cache_cliff: bool,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.catalog
+                    .estimate_max_with_cache(
+                        model,
+                        max_input,
+                        max_output,
+                        estimated_cache_tokens,
+                        can_cross_cache_cliff,
+                        service_tier,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_local_cache_and_images_for_context(
+                &self,
+                model: &str,
+                input: cc_lb_pricing::LocalCacheInputEstimate,
+                max_output: u64,
+                use_image_rates: bool,
+                service_tier: Option<&str>,
+                pricing_context: cc_lb_pricing::PricingContext,
+            ) -> Option<i64> {
+                self.catalog
+                    .estimate_max_with_local_cache_and_images_for_context(
+                        model,
+                        input,
+                        max_output,
+                        use_image_rates,
+                        service_tier,
+                        pricing_context,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_cache_and_images_for_context(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                estimated_cache_tokens: u64,
+                can_cross_cache_cliff: bool,
+                use_image_rates: bool,
+                service_tier: Option<&str>,
+                pricing_context: cc_lb_pricing::PricingContext,
+            ) -> Option<i64> {
+                self.catalog
+                    .estimate_max_with_cache_and_images_for_context(
+                        model,
+                        max_input,
+                        max_output,
+                        estimated_cache_tokens,
+                        can_cross_cache_cliff,
+                        use_image_rates,
+                        service_tier,
+                        pricing_context,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+        }
+
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        catalog.install_snapshot(CatalogSnapshot {
+            models: HashMap::from([(
+                "gpt-6.2-sol".to_owned(),
+                Pricing {
+                    native: None,
+                    model: "gpt-6.2-sol".to_owned(),
+                    input_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                    output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                    input_image_per_million_usd: None,
+                    output_image_per_million_usd: None,
+                    by_tier: BTreeMap::from([(
+                        "ultrafast".to_owned(),
+                        TierRate {
+                            input_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                            output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                        },
+                    )]),
+                },
+            )]),
+            status: CatalogStatus::Ok,
+            ..CatalogSnapshot::empty_cost_disabled()
+        });
+
+        // 45M sits between 3x API ultrafast (~30M) and 6x OAuth Included ultrafast (~60M).
+        let (lifecycle, auth, headers, api_key_id, oauth_a_id, _oauth_b_id, build_calls) =
+            setup_deferred_ws_fixture_with_estimator(
+                vec![Limit {
+                    kind: LimitKind::CostUsd,
+                    window_secs: 60,
+                    cap_micros: 45_000_000,
+                }],
+                Some(Arc::new(LocalCatalogEstimator { catalog })),
+            )
+            .await;
+
+        let frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-sol",
+                "service_tier": "ultrafast",
+                "store": false,
+                "max_output_tokens": 1_000_000,
+                "input": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        );
+
+        let mut gw = ResponsesWebSocketGateway::new(lifecycle, &auth, headers, 1_024 * 1_024, 16);
+        let dispatch = gw
+            .client_message(auth.clone(), frame)
+            .await
+            .expect("initial api_key turn fits under 45M cap")
+            .expect("dispatch returned");
+        assert_eq!(dispatch.candidates[0].upstream_id, api_key_id);
+        let deferred = gw.turns[&dispatch.turn_id]
+            .prepared
+            .deferred_limit_context
+            .as_ref()
+            .expect("failover-eligible WS turn retains limit resize context");
+        assert_eq!(deferred.reserved_upstream_id, api_key_id);
+        assert!(!deferred.body_resize_pending);
+        assert!(
+            deferred.ctx.body_bytes.is_empty(),
+            "deferred WS limit context must drop original ingress frame bytes"
+        );
+
+        // Pre-send fallback onto OAuth must resize from 3x API to 6x OAuth and reject (429).
+        let oauth_candidate = dispatch
+            .candidates
+            .iter()
+            .find(|c| c.upstream_id == oauth_a_id)
+            .expect("oauth fallback candidate present")
+            .clone();
+        let prep_job = gw
+            .begin_connection_prepare(&dispatch, &oauth_candidate)
+            .expect("prepare job builds");
+        let prep_err = prep_job
+            .run()
+            .await
+            .err()
+            .expect("pre-send fallback to 6x OAuth must resize and exceed 45M cap");
+        assert_eq!(prep_err.status, 429);
+        assert_eq!(prep_err.code, "limit_rejected");
+        assert_eq!(build_calls.load(Ordering::SeqCst), 0);
+
+        let pre_err = gw
+            .validate_candidate_for_send(dispatch.turn_id, oauth_a_id, None, false)
+            .await
+            .expect_err("validate_candidate_for_send on OAuth must exceed 45M cap");
+        assert_eq!(pre_err.status, 429);
+        assert_eq!(pre_err.code, "limit_rejected");
+
+        // Post-send live 429 failover after commit_send_attempt must ALSO keep and resize limits.
+        gw.assign_connection(dispatch.turn_id, 1, api_key_id, "api-key-primary");
+        gw.validate_send(dispatch.turn_id)
+            .await
+            .expect("primary api_key send validates cleanly");
+        let _ = gw.sent(dispatch.turn_id);
+        assert!(
+            gw.turns[&dispatch.turn_id]
+                .prepared
+                .deferred_limit_context
+                .is_some(),
+            "commit_send_attempt must retain limit resize context for live failover"
+        );
+
+        let rate_limited = Bytes::from(
+            serde_json::json!({
+                "type": "error",
+                "status": 429,
+                "error": {"code": "rate_limit_exceeded", "message": "rate limited"}
+            })
+            .to_string(),
+        );
+        let failover_res = gw
+            .provider_message_with_pool_and_opcode(
+                1,
+                &rate_limited,
+                false,
+                &WsRelayPoolSnapshot::default(),
+            )
+            .await
+            .expect("live 429 triggers unpinned failover");
+        assert_eq!(failover_res.dispatches.len(), 1);
+        assert_eq!(
+            failover_res.dispatches[0].candidates[0].upstream_id,
+            oauth_a_id
+        );
+
+        let live_err = gw
+            .validate_candidate_for_send(dispatch.turn_id, oauth_a_id, None, false)
+            .await
+            .expect_err("live failover from 3x API to 6x OAuth must resize and hit 45M cap");
+        assert_eq!(live_err.status, 429);
+        assert_eq!(live_err.code, "limit_rejected");
+
+        gw.fail_dispatch(
+            dispatch.turn_id,
+            &WebSocketError::new(429, "limit_rejected", "cleanup"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn custom_body_inspecting_limit_subject_provider_resizes_and_revalidates_deferred_ws_reservation()
+     {
+        use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
+        use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+        use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
+        use cc_lb_control::api_keys::limit_engine::LimitEngine;
+        use cc_lb_control::api_keys::principal_view::{
+            DialectCache, PrincipalView, RouterPipelineCache,
+        };
+        use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
+        use cc_lb_domain::TerminalStrategy;
+        use cc_lb_pricing::{CatalogSnapshot, CatalogStatus, Pricing, TierRate, UsdPerMillion};
+        use cc_lb_storage_api::principal::{Limit, LimitKind};
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+        use cc_lb_upstream::{
+            ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer,
+            SignerError, SignerFactory, SigningCapability, UpstreamError,
+        };
+        use std::collections::BTreeMap;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DummySignerFactory;
+        impl ApiKeyAwareSignerFactory for DummySignerFactory {
+            fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+                Arc::new(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl SignerFactory for DummySignerFactory {
+            async fn build(
+                &self,
+                _upstream: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn Signer>, SignerError> {
+                Ok(Arc::new(DummySigner))
+            }
+        }
+        struct DummySigner;
+        #[async_trait::async_trait]
+        impl Signer for DummySigner {
+            async fn sign(
+                &self,
+                shaped: ShapedRequest,
+                capability: &mut SigningCapability,
+            ) -> Result<SignedRequest, SignerError> {
+                Ok(SignedRequest::from_shaped(shaped, capability))
+            }
+            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+                RetryDecision::Fail
+            }
+        }
+        struct UnusedDispatcher;
+        #[async_trait::async_trait]
+        impl crate::UpstreamDispatch for UnusedDispatcher {
+            async fn dispatch(
+                &self,
+                _request: SignedRequest,
+            ) -> Result<http::Response<crate::Body>, crate::DispatchError> {
+                unreachable!("unused dispatcher")
+            }
+        }
+        struct LocalCatalogEstimator(Arc<cc_lb_pricing::PriceCatalog>);
+        impl crate::LimitCostEstimator for LocalCatalogEstimator {
+            fn estimate_max(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max(model, max_input, max_output, service_tier)
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_local_cache(
+                &self,
+                model: &str,
+                input: cc_lb_pricing::LocalCacheInputEstimate,
+                max_output: u64,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_local_cache(model, input, max_output, service_tier)
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_cache(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                estimated_cache_tokens: u64,
+                can_cross_cache_cliff: bool,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_cache(
+                        model,
+                        max_input,
+                        max_output,
+                        estimated_cache_tokens,
+                        can_cross_cache_cliff,
+                        service_tier,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_local_cache_and_images_for_context(
+                &self,
+                model: &str,
+                input: cc_lb_pricing::LocalCacheInputEstimate,
+                max_output: u64,
+                use_image_rates: bool,
+                service_tier: Option<&str>,
+                pricing_context: cc_lb_pricing::PricingContext,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_local_cache_and_images_for_context(
+                        model,
+                        input,
+                        max_output,
+                        use_image_rates,
+                        service_tier,
+                        pricing_context,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_cache_and_images_for_context(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                estimated_cache_tokens: u64,
+                can_cross_cache_cliff: bool,
+                use_image_rates: bool,
+                service_tier: Option<&str>,
+                pricing_context: cc_lb_pricing::PricingContext,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_cache_and_images_for_context(
+                        model,
+                        max_input,
+                        max_output,
+                        estimated_cache_tokens,
+                        can_cross_cache_cliff,
+                        use_image_rates,
+                        service_tier,
+                        pricing_context,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+        }
+        struct BodyInspectingSubjectProvider {
+            revalidate_ok: Arc<AtomicBool>,
+        }
+        #[async_trait::async_trait]
+        impl crate::lifecycle::LimitSubjectProvider for BodyInspectingSubjectProvider {
+            async fn limit_subject(
+                &self,
+                ctx: &RequestContext,
+                _principal: &Principal,
+                authn_success: &cc_lb_control::api_keys::builtin_authn::AuthnSuccess,
+            ) -> Option<AuthLimitSubject> {
+                // Only resolves when raw request bytes are still present (at initial admission).
+                (!ctx.body_bytes.is_empty()).then(|| {
+                    let mut record = authn_success.record.clone();
+                    record.key_hash_b64 = authn_success.key_id.clone();
+                    AuthLimitSubject {
+                        principal_id: authn_success.principal_id.clone(),
+                        key_id: authn_success.key_id.clone(),
+                        record,
+                    }
+                })
+            }
+            async fn revalidate_limit_subject(
+                &self,
+                subject: &AuthLimitSubject,
+                _principal: &Principal,
+                authn_success: &cc_lb_control::api_keys::builtin_authn::AuthnSuccess,
+            ) -> Option<AuthLimitSubject> {
+                if !self.revalidate_ok.load(Ordering::SeqCst)
+                    || subject.principal_id != authn_success.principal_id
+                    || subject.key_id != authn_success.key_id
+                {
+                    return None;
+                }
+                let mut record = authn_success.record.clone();
+                record.key_hash_b64 = authn_success.key_id.clone();
+                Some(AuthLimitSubject {
+                    principal_id: authn_success.principal_id.clone(),
+                    key_id: authn_success.key_id.clone(),
+                    record,
+                })
+            }
+        }
+
+        const NOW_SECS: u64 = 1_700_000_000;
+        // 45M sits between 3x API ultrafast (~30M) and 6x OAuth Included ultrafast (~60M);
+        // TotalTokens cap 5_000 accepts baseline body (~1_200) but rejects resized 10_000 output tokens.
+        let limits = vec![
+            Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 45_000_000,
+            },
+            Limit {
+                kind: LimitKind::TotalTokens,
+                window_secs: 60,
+                cap_micros: 5_000,
+            },
+        ];
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .expect("open in-memory db"),
+        );
+        storage.initialize().await.expect("migrate db");
+        let keys = Arc::new(KeyStore::new(storage));
+        let (key_record, secret) = keys
+            .create(
+                DIRECT_PRINCIPAL,
+                CreateParams {
+                    label: "body-inspecting-subject".to_owned(),
+                    description: None,
+                    expires_at_unix_secs: None,
+                    limit_overrides: limits.clone(),
+                },
+            )
+            .await
+            .expect("issue key");
+        let pipeline = Arc::new(RouterPipelineCache {
+            user_filters: Vec::new(),
+            terminal: TerminalStrategy::FirstPick,
+            instantiation_error: None,
+            provider_filters: None,
+        });
+        let mut chains = HashMap::new();
+        chains.insert(
+            DIRECT_PRINCIPAL.to_owned(),
+            (Some(pipeline), DialectCache::Inherit),
+        );
+        let pview = Arc::new(PrincipalView::for_tests(
+            DIRECT_PRINCIPAL,
+            true,
+            vec!["*".to_owned()],
+            limits,
+            chains,
+        ));
+        let authn = Arc::new(BuiltinAuthn::new(Arc::clone(&keys), clock.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            secret.expose().parse().expect("valid auth header"),
+        );
+        let auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("auth");
+
+        let revalidate_ok = Arc::new(AtomicBool::new(true));
+        let subject_provider = Arc::new(BodyInspectingSubjectProvider {
+            revalidate_ok: Arc::clone(&revalidate_ok),
+        });
+
+        let api_key_id = Uuid::from_u128(0x1111);
+        let oauth_id = Uuid::from_u128(0x2222);
+        let upstreams = vec![
+            UpstreamRecord {
+                id: api_key_id,
+                name: "api-key-primary".to_owned(),
+                kind: StorageRecordKind::OpenaiApiKey,
+                enabled: true,
+                ..Default::default()
+            },
+            UpstreamRecord {
+                id: oauth_id,
+                name: "oauth-a".to_owned(),
+                kind: StorageRecordKind::OpenaiOauth,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        catalog.install_snapshot(CatalogSnapshot {
+            models: HashMap::from([(
+                "gpt-6.2-sol".to_owned(),
+                Pricing {
+                    native: None,
+                    model: "gpt-6.2-sol".to_owned(),
+                    input_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                    output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                    input_image_per_million_usd: None,
+                    output_image_per_million_usd: None,
+                    by_tier: BTreeMap::from([(
+                        "ultrafast".to_owned(),
+                        TierRate {
+                            input_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                            output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                        },
+                    )]),
+                },
+            )]),
+            status: CatalogStatus::Ok,
+            ..CatalogSnapshot::empty_cost_disabled()
+        });
+
+        let dynamic = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(Arc::clone(&pview))
+            .upstream_records(upstreams)
+            .build();
+        let engine = LimitEngine::new(Arc::new(KeyConcurrencyManager::new()), clock.clone());
+        let lifecycle = Arc::new(
+            Lifecycle::new_with_dynamic_view(
+                Arc::clone(&authn),
+                Arc::new(DynamicViewHolder::new(dynamic)),
+                Arc::new(UnusedDispatcher),
+                crate::LifecycleConfig::default(),
+                clock,
+            )
+            .with_limit_engine(engine, subject_provider)
+            .with_limit_cost_estimator(Arc::new(LocalCatalogEstimator(catalog))),
+        );
+
+        // Failover resize (`api_key -> oauth` with empty `deferred.ctx.body_bytes`) must still
+        // revalidate the bound subject and reject at 429 instead of silently returning Ok.
+        let frame_failover = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-sol",
+                "service_tier": "ultrafast",
+                "store": false,
+                "max_output_tokens": 200,
+                "input": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        );
+        let mut gw2 = ResponsesWebSocketGateway::new(
+            lifecycle.clone(),
+            &auth,
+            headers.clone(),
+            1_024 * 1_024,
+            16,
+        );
+        let d2 = gw2
+            .client_message(auth.clone(), frame_failover)
+            .await
+            .expect("initial admission fits under 500 tokens")
+            .expect("dispatch");
+        assert!(
+            gw2.turns[&d2.turn_id]
+                .prepared
+                .deferred_limit_context
+                .as_ref()
+                .expect("deferred ctx")
+                .ctx
+                .body_bytes
+                .is_empty()
+        );
+        // 1) Mutate body to larger payload on same upstream (`body_resize_pending = true`):
+        //    must still enforce bound subject's 5_000-token cap -> 429 `limit_rejected`.
+        let bloated_body = Arc::new(serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-sol",
+            "service_tier": "ultrafast",
+            "store": false,
+            "max_output_tokens": 10_000,
+            "input": [{"role": "user", "content": "hi"}]
+        }));
+        let mut same_ctx = gw2.turns[&d2.turn_id]
+            .prepared
+            .deferred_limit_context
+            .clone()
+            .expect("deferred ctx");
+        same_ctx.body_resize_pending = true;
+        let same_res_id = gw2.turns[&d2.turn_id]
+            .prepared
+            .reservation
+            .as_ref()
+            .expect("reservation")
+            .id()
+            .to_owned();
+        let same_err = lifecycle
+            .resize_websocket_deferred_limit(
+                &auth,
+                &headers,
+                &same_ctx,
+                api_key_id,
+                &bloated_body,
+                Some(&same_res_id),
+                None,
+            )
+            .await
+            .err()
+            .expect("same-upstream resize must enforce bound subject limit even when ctx.body_bytes is empty");
+        assert_eq!(same_err.status, 429);
+        assert_eq!(same_err.code, "limit_rejected");
+
+        // 2) Revalidation failure (`revalidate_limit_subject -> None`) must fail closed (401),
+        //    never silently return Ok.
+        revalidate_ok.store(false, Ordering::SeqCst);
+        let small_body = Arc::new(serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-sol",
+            "service_tier": "ultrafast",
+            "store": false,
+            "max_output_tokens": 100,
+            "input": [{"role": "user", "content": "hi"}]
+        }));
+        let reval_err = lifecycle
+            .resize_websocket_deferred_limit(
+                &auth,
+                &headers,
+                &same_ctx,
+                oauth_id,
+                &small_body,
+                Some(&same_res_id),
+                None,
+            )
+            .await
+            .err()
+            .expect("failed revalidation must reject closed");
+        assert_eq!(reval_err.status, 401);
+        assert_eq!(reval_err.code, "authentication_error");
+        revalidate_ok.store(true, Ordering::SeqCst);
+
+        // 3) Failover to OAuth succeeds when under caps and resizes against bound subject.
+        let ok_resize = lifecycle
+            .resize_websocket_deferred_limit(
+                &auth,
+                &headers,
+                &same_ctx,
+                oauth_id,
+                &small_body,
+                Some(&same_res_id),
+                None,
+            )
+            .await
+            .expect("failover resize with valid revalidation succeeds");
+        assert!(!ok_resize.openai_enterprise_plan);
+
+        // 4) Tightening the key's DB `limit_overrides` between admission and deferred resize
+        //    must reject even though `same_ctx.limit_subject` still holds the admission-time record:
+        //    max_output_tokens=3_000 (~180_000+ micros on OAuth 6x, <=5_000 TotalTokens) fits under
+        //    admission-time 45M CostUsd, but must reject when key cap is tightened to 150_000 micros.
+        keys.patch(
+            DIRECT_PRINCIPAL,
+            &key_record.key_hash_b64,
+            cc_lb_storage_api::ApiKeyMutation {
+                label: None,
+                description: None,
+                expires_at_unix_secs: None,
+                limit_overrides: Some(vec![
+                    Limit {
+                        kind: LimitKind::CostUsd,
+                        window_secs: 60,
+                        cap_micros: 150_000,
+                    },
+                    Limit {
+                        kind: LimitKind::TotalTokens,
+                        window_secs: 60,
+                        cap_micros: 5_000,
+                    },
+                ]),
+            },
+        )
+        .await
+        .expect("tighten key cost cap");
+        let tightened_auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("re-auth after tightened cap");
+        let medium_cost_body = Arc::new(serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-sol",
+            "service_tier": "ultrafast",
+            "store": false,
+            "max_output_tokens": 3_000,
+            "input": [{"role": "user", "content": "hi"}]
+        }));
+        let tightened_err = lifecycle
+            .resize_websocket_deferred_limit(
+                &tightened_auth,
+                &headers,
+                &same_ctx,
+                oauth_id,
+                &medium_cost_body,
+                Some(&same_res_id),
+                None,
+            )
+            .await
+            .err()
+            .expect("revalidation must enforce freshly tightened CostUsd cap");
+        assert_eq!(tightened_err.status, 429);
+        assert_eq!(tightened_err.code, "limit_rejected");
+
+        // 5) Failover rejection on CostUsd cap when OAuth 6x crosses 9M cap:
+        //    max_output_tokens=180_000 at $30/M = 5.4M API vs $60/M = 10.8M OAuth.
+        keys.patch(
+            DIRECT_PRINCIPAL,
+            &key_record.key_hash_b64,
+            cc_lb_storage_api::ApiKeyMutation {
+                label: None,
+                description: None,
+                expires_at_unix_secs: None,
+                limit_overrides: Some(vec![
+                    Limit {
+                        kind: LimitKind::CostUsd,
+                        window_secs: 60,
+                        cap_micros: 9_000_000,
+                    },
+                    Limit {
+                        kind: LimitKind::TotalTokens,
+                        window_secs: 60,
+                        cap_micros: 500_000,
+                    },
+                ]),
+            },
+        )
+        .await
+        .expect("update key cap to 9M");
+        let cap9m_auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("re-auth after 9M cap");
+        let huge_cost_body = Arc::new(serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-sol",
+            "service_tier": "ultrafast",
+            "store": false,
+            "max_output_tokens": 180_000,
+            "input": [{"role": "user", "content": "hi"}]
+        }));
+        let failover_cost_err = lifecycle
+            .resize_websocket_deferred_limit(
+                &cap9m_auth,
+                &headers,
+                &same_ctx,
+                oauth_id,
+                &huge_cost_body,
+                Some(&same_res_id),
+                None,
+            )
+            .await
+            .err()
+            .expect("failover resize to OAuth 6x must reject when exceeding CostUsd cap");
+        assert_eq!(failover_cost_err.status, 429);
+        assert_eq!(failover_cost_err.code, "limit_rejected");
+
+        gw2.fail_dispatch(
+            d2.turn_id,
+            &WebSocketError::new(429, "limit_rejected", "cleanup"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ws_deferred_resize_and_assign_connection_keep_route_enterprise_plan_consistent() {
+        use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
+        use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+        use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
+        use cc_lb_control::api_keys::limit_engine::LimitEngine;
+        use cc_lb_control::api_keys::principal_view::{
+            DialectCache, PrincipalView, RouterPipelineCache,
+        };
+        use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
+        use cc_lb_control::event_bus::{InMemoryBus, RequestEventBus};
+        use cc_lb_domain::TerminalStrategy;
+        use cc_lb_pricing::{
+            CatalogSnapshot, CatalogStatus, Pricing, ThresholdBand, ThresholdRate, UsdPerMillion,
+        };
+        use cc_lb_storage_api::principal::{Limit, LimitKind};
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+        use cc_lb_upstream::{
+            ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer,
+            SignerError, SignerFactory, SigningCapability, UpstreamError,
+        };
+        use std::collections::BTreeMap;
+
+        struct DummySignerFactory;
+        impl ApiKeyAwareSignerFactory for DummySignerFactory {
+            fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+                Arc::new(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl SignerFactory for DummySignerFactory {
+            async fn build(
+                &self,
+                _upstream: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn Signer>, SignerError> {
+                Ok(Arc::new(DummySigner))
+            }
+        }
+        struct DummySigner;
+        #[async_trait::async_trait]
+        impl Signer for DummySigner {
+            async fn sign(
+                &self,
+                shaped: ShapedRequest,
+                capability: &mut SigningCapability,
+            ) -> Result<SignedRequest, SignerError> {
+                Ok(SignedRequest::from_shaped(shaped, capability))
+            }
+            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+                RetryDecision::Fail
+            }
+        }
+        struct UnusedDispatcher;
+        #[async_trait::async_trait]
+        impl crate::UpstreamDispatch for UnusedDispatcher {
+            async fn dispatch(
+                &self,
+                _request: SignedRequest,
+            ) -> Result<http::Response<crate::Body>, crate::DispatchError> {
+                unreachable!("unused dispatcher")
+            }
+        }
+        struct LocalCatalogEstimator(Arc<cc_lb_pricing::PriceCatalog>);
+        impl crate::LimitCostEstimator for LocalCatalogEstimator {
+            fn estimate_max(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max(model, max_input, max_output, service_tier)
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_local_cache(
+                &self,
+                model: &str,
+                input: cc_lb_pricing::LocalCacheInputEstimate,
+                max_output: u64,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_local_cache(model, input, max_output, service_tier)
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_cache(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                estimated_cache_tokens: u64,
+                can_cross_cache_cliff: bool,
+                service_tier: Option<&str>,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_cache(
+                        model,
+                        max_input,
+                        max_output,
+                        estimated_cache_tokens,
+                        can_cross_cache_cliff,
+                        service_tier,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_local_cache_and_images_for_context(
+                &self,
+                model: &str,
+                input: cc_lb_pricing::LocalCacheInputEstimate,
+                max_output: u64,
+                use_image_rates: bool,
+                service_tier: Option<&str>,
+                pricing_context: cc_lb_pricing::PricingContext,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_local_cache_and_images_for_context(
+                        model,
+                        input,
+                        max_output,
+                        use_image_rates,
+                        service_tier,
+                        pricing_context,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+            fn estimate_max_with_cache_and_images_for_context(
+                &self,
+                model: &str,
+                max_input: u64,
+                max_output: u64,
+                estimated_cache_tokens: u64,
+                can_cross_cache_cliff: bool,
+                use_image_rates: bool,
+                service_tier: Option<&str>,
+                pricing_context: cc_lb_pricing::PricingContext,
+            ) -> Option<i64> {
+                self.0
+                    .estimate_max_with_cache_and_images_for_context(
+                        model,
+                        max_input,
+                        max_output,
+                        estimated_cache_tokens,
+                        can_cross_cache_cliff,
+                        use_image_rates,
+                        service_tier,
+                        pricing_context,
+                    )
+                    .and_then(|c| i64::try_from(c).ok())
+            }
+        }
+
+        const NOW_SECS: u64 = 1_700_000_000;
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .expect("open db"),
+        );
+        storage.initialize().await.expect("migrate db");
+        let keys = Arc::new(KeyStore::new(storage));
+        let (_record, secret) = keys
+            .create(
+                DIRECT_PRINCIPAL,
+                CreateParams {
+                    label: "ws-enterprise-consistency".to_owned(),
+                    description: None,
+                    expires_at_unix_secs: None,
+                    limit_overrides: Vec::new(),
+                },
+            )
+            .await
+            .expect("issue key");
+        let pipeline = Arc::new(RouterPipelineCache {
+            user_filters: Vec::new(),
+            terminal: TerminalStrategy::FirstPick,
+            instantiation_error: None,
+            provider_filters: None,
+        });
+        let mut chains = HashMap::new();
+        chains.insert(
+            DIRECT_PRINCIPAL.to_owned(),
+            (Some(pipeline), DialectCache::Inherit),
+        );
+        // 500k output tokens at $10/M (exempt) = $5 = 5_000_000 micros; at $20/M (272k+) = 10_000_000 micros.
+        // Cap = 7_500_000 micros sits squarely between exempt and >272k surcharge.
+        let pview = Arc::new(PrincipalView::for_tests(
+            DIRECT_PRINCIPAL,
+            true,
+            vec!["*".to_owned()],
+            vec![Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 7_500_000,
+            }],
+            chains,
+        ));
+        let authn = Arc::new(BuiltinAuthn::new(keys, clock.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            secret.expose().parse().expect("valid auth header"),
+        );
+        let auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("auth");
+
+        let oauth_ent_id = Uuid::from_u128(0xE111);
+        let oauth_b_id = Uuid::from_u128(0xE222);
+        let upstreams = vec![
+            UpstreamRecord {
+                id: oauth_ent_id,
+                name: "oauth-a".to_owned(),
+                kind: StorageRecordKind::OpenaiOauth,
+                enabled: true,
+                ..Default::default()
+            },
+            UpstreamRecord {
+                id: oauth_b_id,
+                name: "oauth-b".to_owned(),
+                kind: StorageRecordKind::OpenaiOauth,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        catalog.install_snapshot(CatalogSnapshot {
+            models: HashMap::from([(
+                "gpt-6.2-sol".to_owned(),
+                Pricing {
+                    native: None,
+                    model: "gpt-6.2-sol".to_owned(),
+                    input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                    output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                    input_image_per_million_usd: None,
+                    output_image_per_million_usd: None,
+                    by_tier: BTreeMap::new(),
+                },
+            )]),
+            above_tokens_rates: HashMap::from([(
+                "gpt-6.2-sol".to_owned(),
+                BTreeMap::from([(
+                    272_000,
+                    ThresholdBand {
+                        default: ThresholdRate {
+                            input_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                            output_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                            ..Default::default()
+                        },
+                        by_tier: BTreeMap::new(),
+                    },
+                )]),
+            )]),
+            status: CatalogStatus::Ok,
+            ..CatalogSnapshot::empty_cost_disabled()
+        });
+
+        let dynamic = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(pview)
+            .upstream_records(upstreams)
+            .openai_enterprise_upstreams(HashSet::from([oauth_ent_id]))
+            .build();
+        let dynamic_view = Arc::new(DynamicViewHolder::new(dynamic));
+        let bus = Arc::new(InMemoryBus::new());
+        let mut lifecycle_rx = bus.subscribe_lifecycle();
+        let engine = LimitEngine::new(Arc::new(KeyConcurrencyManager::new()), clock.clone());
+        let lifecycle = Arc::new(
+            Lifecycle::new_with_dynamic_view(
+                authn.clone(),
+                Arc::clone(&dynamic_view),
+                Arc::new(UnusedDispatcher),
+                crate::LifecycleConfig::default(),
+                clock,
+            )
+            .with_event_bus(bus)
+            .with_limit_engine(engine, authn)
+            .with_limit_cost_estimator(Arc::new(LocalCatalogEstimator(catalog))),
+        );
+
+        let long_text = "x".repeat(1_600_000);
+        let frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-6.2-sol",
+                "store": false,
+                "max_output_tokens": 500_000,
+                "input": [{"role": "user", "content": long_text}]
+            }))
+            .unwrap(),
+        );
+        let mut gw = ResponsesWebSocketGateway::new(
+            lifecycle.clone(),
+            &auth,
+            headers.clone(),
+            4 * 1024 * 1024,
+            16,
+        );
+        let dispatch = gw
+            .client_message(auth.clone(), frame)
+            .await
+            .expect("Enterprise oauth-a stays exempt at admission (~5.8M < 7.5M cap)")
+            .expect("dispatch");
+        assert!(
+            gw.turns[&dispatch.turn_id]
+                .prepared
+                .route_info
+                .openai_enterprise_plan
+        );
+
+        // Flip dynamic view so BOTH oauth-a and oauth-b look non-Enterprise now!
+        let cur = dynamic_view.load();
+        dynamic_view.store(
+            DynamicViewBuilder::from_view(&cur)
+                .openai_enterprise_upstreams(HashSet::new())
+                .build(),
+        );
+
+        // Same-upstream resize (`body_resize_pending = true`) on `oauth_ent_id` MUST retain the
+        // already-emitted `RouteCompleted.openai_enterprise_plan = true` instead of flipping mid-flight.
+        let mut same_ctx = gw.turns[&dispatch.turn_id]
+            .prepared
+            .deferred_limit_context
+            .clone()
+            .expect("deferred ctx");
+        same_ctx.body_resize_pending = true;
+        let same_res_id = gw.turns[&dispatch.turn_id]
+            .prepared
+            .reservation
+            .as_ref()
+            .expect("res")
+            .id()
+            .to_owned();
+        let resized_same = lifecycle
+            .resize_websocket_deferred_limit(
+                &auth,
+                &headers,
+                &same_ctx,
+                oauth_ent_id,
+                &gw.turns[&dispatch.turn_id].body,
+                Some(&same_res_id),
+                None,
+            )
+            .await
+            .expect("same-upstream resize keeps captured Enterprise plan and fits under 7.5M cap");
+        assert!(resized_same.openai_enterprise_plan);
+
+        // Flip dynamic view AGAIN so `oauth_b_id` IS Enterprise, validate failover on `oauth_b_id`
+        // (under Enterprise exempt rate -> fits!), then flip view BACK to non-Enterprise BEFORE
+        // `assign_connection`: `RouteCompleted` emitted by `assign_connection` MUST carry `true`
+        // (matching the resize snapshot, not the post-resize view!).
+        dynamic_view.store(
+            DynamicViewBuilder::from_view(&dynamic_view.load())
+                .openai_enterprise_upstreams(HashSet::from([oauth_b_id]))
+                .build(),
+        );
+        gw.validate_candidate_for_send(dispatch.turn_id, oauth_b_id, None, false)
+            .await
+            .expect("failover to oauth-b sees Enterprise plan in resize snapshot");
+        dynamic_view.store(
+            DynamicViewBuilder::from_view(&dynamic_view.load())
+                .openai_enterprise_upstreams(HashSet::new())
+                .build(),
+        );
+        gw.assign_connection(dispatch.turn_id, 9, oauth_b_id, "oauth-b");
+        assert!(
+            gw.turns[&dispatch.turn_id]
+                .prepared
+                .route_info
+                .openai_enterprise_plan,
+            "assign_connection must reuse the Enterprise plan validated during deferred resize"
+        );
+
+        let routes = std::iter::from_fn(|| lifecycle_rx.try_recv().ok())
+            .filter_map(|event| match event {
+                LifecycleEvent::RouteCompleted {
+                    result: Ok(info), ..
+                } => Some((info.upstream_id, info.openai_enterprise_plan)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            routes,
+            vec![(oauth_ent_id, true), (oauth_b_id, true)],
+            "emitted RouteCompleted events must match resize-bound Enterprise plans"
+        );
+
+        gw.fail_dispatch(
+            dispatch.turn_id,
+            &WebSocketError::new(429, "limit_rejected", "cleanup"),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn ws_multiplexed_sent_collision_emits_turn_attempt_num_and_clears_ambiguity_on_retry() {
+        let fixture = DirectAccountingFixture::new().await;
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut pricing_rx = bus.attach_lifecycle_pricing(16);
+        let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let observer = LifecycleContext::new("ws-retry-collision".to_owned(), bus, &clock);
+        observer.mark_authn_reached();
+
+        let mut gateway = terminal_fixture_gateway(&fixture, None);
+        // Turn 1 is already active & sent on connection 1. Insert retried Turn 2 sharing connection 1.
+        let mut turn2 = Turn {
+            auth: fixture.auth.clone(),
+            prepared_signers: HashMap::new(),
+            initial_selected_upstream_id: Some(Uuid::nil()),
+            candidate_oauth: HashMap::new(),
+            prepared: PreparedWebSocketTurn {
+                oauth_compat: false,
+                oauth_transport: true,
+                explicit_store: Some(false),
+                candidates: Vec::new(),
+                observer: Some(observer),
+                completion_observer: Arc::new(crate::completion_observer::CompletionObserver::new()),
+                prompt_cache_observation_context: None,
+                reservation: None,
+                deferred_limit_context: None,
+                limit_engine: None,
+                principal_id: DIRECT_PRINCIPAL.to_owned(),
+                key_id: fixture.record.key_hash_b64.clone(),
+                model: "gpt-6.2-sol".to_owned(),
+                store: false,
+                span: Span::none(),
+                setup_timings: Default::default(),
+                route_info: serde_json::from_value(serde_json::json!({
+                    "upstream_id": Uuid::nil(), "upstream_name": "assigned", "model": "gpt-6.2-sol"
+                }))
+                .unwrap(),
+                request_id: "retry-turn".to_owned(),
+                unknown_reasoning_plan: WsUnknownReasoningPlan::None,
+                has_explicit_affinity: false,
+                owner_failover_fallback: None,
+                reconciled_body: None,
+            },
+            body: Arc::new(serde_json::json!({})),
+            frame: Bytes::new(),
+            lane: Some("lane-2".to_owned()),
+            connection_id: Some(1),
+            upstream_id: Some(Uuid::nil()),
+            pinned: None,
+            response_id: Some("resp_retry_2".to_owned()),
+            previous_response_id: None,
+            steer_parent: None,
+            steer_submissions: 0,
+            accepted_steers: HashSet::new(),
+            controls: VecDeque::new(),
+            sent: false,
+            attempted: false,
+            attempt_num: 1,
+            charged_bytes: 0,
+            usage: None,
+            usage_complete: false,
+            incomplete_reason: None,
+            plugin_request: None,
+            sent_service_tier: None,
+            echo_metadata: None,
+            metrics: ResponsesStreamMetrics::new(),
+            funding_ambiguous: true,
+            matched_funding: None,
+            matched_funding_response_id: None,
+            response_created: false,
+            provider_frame_forwarded: false,
+            unknown_reasoning_retry: None,
+            unknown_reasoning_retried: false,
+            pending_affinity_keys: Vec::new(),
+            deferred_unestablished: None,
+            has_any_oauth_candidate: false,
+            all_candidates_oauth: false,
+            admitted_session_upstream: None,
+            owner_failover_replacement: false,
+            owner_failover_requires_api_key: false,
+            owner_failover_fallback: None,
+            live_failover_candidates: Vec::new(),
+            suppressed_failover_error: None,
+        };
+        turn2.attempt_num = 1;
+        gateway.turns.insert(2, turn2);
+
+        gateway.commit_send_attempt(2);
+        assert_eq!(gateway.turns[&2].attempt_num, 2);
+        assert!(
+            !gateway.turns[&2].funding_ambiguous,
+            "new attempt commit must clear prior turn ambiguity"
+        );
+
+        let _ = gateway.sent(2);
+        assert!(gateway.turns[&2].funding_ambiguous);
+
+        let mut observed_attempts = Vec::new();
+        while let Ok(event) = pricing_rx.try_recv() {
+            if let LifecycleEvent::RequestFundingObserved {
+                attempt_num,
+                ambiguous,
+                ..
+            } = event
+            {
+                observed_attempts.push((attempt_num, ambiguous));
+            }
+        }
+        assert!(
+            observed_attempts.contains(&(2, true)),
+            "sent() must emit turn's actual attempt_num (2), got: {observed_attempts:?}"
+        );
+        assert!(!observed_attempts.iter().any(|(attempt, _)| *attempt == 1));
+    }
+
+    #[test]
+    fn deferred_ws_limit_context_drops_ingress_frame_bytes() {
+        let ingress = Bytes::from(vec![b'x'; 4096]);
+        let ctx = crate::RequestContext::builder().body_bytes(ingress).build();
+        assert_eq!(ctx.body_bytes.len(), 4096);
+        let deferred = DeferredWebSocketLimitContext::new(
+            ctx,
+            Principal {
+                id: "test-principal".to_owned(),
+                kind: cc_lb_domain::PrincipalKind::ApiKey,
+            },
+            Vec::new(),
+            Uuid::nil(),
+            None,
+            false,
+            false,
+        );
+        assert!(deferred.ctx.body_bytes.is_empty());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_terminal_carries_matched_codex_rate_limits_funding_and_clears_on_retry() {
+        use cc_lb_request_log::RequestFunding;
+
+        // Case 1: matched `codex.rate_limits` propagates onto `RequestTerminated`
+        // even when a subscriber never sees `UpstreamQuotaFrameObserved`.
+        let fixture = DirectAccountingFixture::new().await;
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut assembler_rx = bus.attach_lifecycle_assembler(16);
+        let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let observer = LifecycleContext::new("ws-terminal-credits".to_owned(), bus, &clock);
+        observer.mark_authn_reached();
+
+        let mut gateway = terminal_fixture_gateway(&fixture, Some(observer));
+        gateway.connections.insert(1, Uuid::nil());
+        gateway.connection_lanes.insert(1, None);
+        gateway.turns.get_mut(&1).unwrap().prepared.oauth_transport = true;
+        gateway.turns.get_mut(&1).unwrap().response_id = None;
+
+        let created = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"resp_ws_credits","status":"in_progress","store":false}}"#,
+        );
+        assert!(gateway.provider_message(1, &created).await.unwrap().forward);
+        // Connection-only `codex.rate_limits` without `response_id` must remain account-only.
+        let connection_only_frame = Bytes::from_static(
+            br#"{"type":"codex.rate_limits","limit_id":"codex","primary":{"window_minutes":300,"used_percent":100.0},"secondary":{"window_minutes":10080,"used_percent":50.0},"credits":{"has_credits":true,"unlimited":false,"balance":"5.00"}}"#,
+        );
+        assert!(
+            gateway
+                .provider_message(1, &connection_only_frame)
+                .await
+                .unwrap()
+                .forward
+        );
+        assert_eq!(gateway.turns[&1].matched_funding, None);
+        assert_eq!(gateway.turns[&1].matched_funding_response_id, None);
+        // Response-attributed `codex.rate_limits` binds to the active turn and propagates onto `RequestTerminated`.
+        let credits_frame = Bytes::from_static(
+            br#"{"type":"codex.rate_limits","response_id":"resp_ws_credits","limit_id":"codex","primary":{"window_minutes":300,"used_percent":100.0},"secondary":{"window_minutes":10080,"used_percent":50.0},"credits":{"has_credits":true,"unlimited":false,"balance":"5.00"}}"#,
+        );
+        assert!(
+            gateway
+                .provider_message(1, &credits_frame)
+                .await
+                .unwrap()
+                .forward
+        );
+        let completed = Bytes::from_static(
+            br#"{"type":"response.completed","response":{"id":"resp_ws_credits","status":"completed","service_tier":"ultrafast","usage":{"input_tokens":100,"output_tokens":100}}}"#,
+        );
+        assert!(
+            gateway
+                .provider_message(1, &completed)
+                .await
+                .unwrap()
+                .forward
+        );
+
+        let mut terminated = None;
+        while let Ok(event) = assembler_rx.try_recv() {
+            if let LifecycleEvent::RequestTerminated {
+                funding_ambiguous,
+                funding,
+                funding_response_id,
+                ..
+            } = event
+            {
+                terminated = Some((funding_ambiguous, funding, funding_response_id));
+            }
+        }
+        assert_eq!(
+            terminated,
+            Some((false, Some(RequestFunding::CreditsEstimated), None))
+        );
+
+        // Case 2: committing a retry attempt clears attempt-1 recorded funding.
+        let bus2 = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut assembler_rx2 = bus2.attach_lifecycle_assembler(16);
+        let observer2 = LifecycleContext::new("ws-terminal-retry-clear".to_owned(), bus2, &clock);
+        observer2.mark_authn_reached();
+        observer2.record_attempt_funding(
+            1,
+            Some(RequestFunding::CreditsEstimated),
+            Some("resp_attempt_1".to_owned()),
+        );
+        let mut gateway2 = terminal_fixture_gateway(&fixture, Some(observer2));
+        let turn = gateway2.turns.get_mut(&1).unwrap();
+        turn.attempted = false;
+        turn.attempt_num = 1;
+        turn.upstream_id = Some(Uuid::nil());
+        turn.matched_funding = Some(RequestFunding::CreditsEstimated);
+        turn.matched_funding_response_id = Some("resp_attempt_1".to_owned());
+        gateway2.commit_send_attempt(1);
+        assert_eq!(gateway2.turns[&1].attempt_num, 2);
+        assert_eq!(gateway2.turns[&1].matched_funding, None);
+        assert_eq!(gateway2.turns[&1].matched_funding_response_id, None);
+        gateway2.finish_turn(1, None);
+
+        let mut terminated2 = None;
+        while let Ok(event) = assembler_rx2.try_recv() {
+            if let LifecycleEvent::RequestTerminated {
+                funding_ambiguous,
+                funding,
+                funding_response_id,
+                ..
+            } = event
+            {
+                terminated2 = Some((funding_ambiguous, funding, funding_response_id));
+            }
+        }
+        assert_eq!(terminated2, Some((false, None, None)));
+
+        // Case 3: mismatched `funding_response_id` fails closed before `RequestTerminated`.
+        let bus3 = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut assembler_rx3 = bus3.attach_lifecycle_assembler(16);
+        let observer3 =
+            LifecycleContext::new("ws-terminal-response-id-mismatch".to_owned(), bus3, &clock);
+        observer3.mark_authn_reached();
+        observer3.record_attempt_funding(
+            1,
+            Some(RequestFunding::CreditsEstimated),
+            Some("resp_other".to_owned()),
+        );
+        let mut gateway3 = terminal_fixture_gateway(&fixture, Some(observer3));
+        gateway3.finish_turn(1, None);
+
+        let mut terminated3 = None;
+        while let Ok(event) = assembler_rx3.try_recv() {
+            if let LifecycleEvent::RequestTerminated {
+                funding_ambiguous,
+                funding,
+                funding_response_id,
+                ..
+            } = event
+            {
+                terminated3 = Some((funding_ambiguous, funding, funding_response_id));
+            }
+        }
+        assert_eq!(terminated3, Some((true, None, None)));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn observerless_ws_finish_prices_matched_codex_credits_at_api_tier_and_unmatched_at_included()
+     {
+        struct RestoreCatalog(Arc<cc_lb_pricing::CatalogSnapshot>);
+        impl Drop for RestoreCatalog {
+            fn drop(&mut self) {
+                cc_lb_pricing::global_catalog().install_snapshot(self.0.as_ref().clone());
+            }
+        }
+
+        let _guard = DIRECT_PRICING_LOCK.lock().await;
+        let _restore = RestoreCatalog(cc_lb_pricing::global_catalog().current());
+        cc_lb_pricing::global_catalog().install_snapshot(cc_lb_pricing::CatalogSnapshot {
+            payload_hash: String::new(),
+            fetched_at_ms: 1,
+            models: HashMap::from([(
+                "gpt-6.2-sol".to_owned(),
+                cc_lb_pricing::Pricing {
+                    native: None,
+                    model: "gpt-6.2-sol".to_owned(),
+                    input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(2),
+                    output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
+                    input_image_per_million_usd: None,
+                    output_image_per_million_usd: None,
+                    by_tier: std::collections::BTreeMap::from([(
+                        "ultrafast".to_owned(),
+                        cc_lb_pricing::TierRate {
+                            input_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(6),
+                            output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(
+                                30,
+                            ),
+                        },
+                    )]),
+                },
+            )]),
+            status: cc_lb_pricing::CatalogStatus::Ok,
+            ..cc_lb_pricing::CatalogSnapshot::empty_cost_disabled()
+        });
+
+        for (quota_frame, expected_cost) in [
+            // Matched `response_id` CreditsEstimated uses catalog 3x ultrafast: 100*$6/M + 100*$30/M = 3_600 micros.
+            (
+                Some(
+                    br#"{"type":"codex.rate_limits","response_id":"resp_embedded_oauth","limit_id":"codex","primary":{"window_minutes":300,"used_percent":100.0},"secondary":{"window_minutes":10080,"used_percent":50.0},"credits":{"has_credits":true,"unlimited":false,"balance":"5.00"}}"#
+                        .as_slice(),
+                ),
+                3_600_i64,
+            ),
+            // Connection-only `codex.rate_limits` without `response_id` stays unattributed -> 6x Included (7_200).
+            (
+                Some(
+                    br#"{"type":"codex.rate_limits","limit_id":"codex","primary":{"window_minutes":300,"used_percent":100.0},"secondary":{"window_minutes":10080,"used_percent":50.0},"credits":{"has_credits":true,"unlimited":false,"balance":"5.00"}}"#
+                        .as_slice(),
+                ),
+                7_200_i64,
+            ),
+            // No quota frame falls back to 6x OAuth Included: 100*$12/M + 100*$60/M = 7_200 micros.
+            (None, 7_200_i64),
+        ] {
+            let fixture = DirectAccountingFixture::new().await;
+            let reservation = fixture.reserve("gpt-6.2-sol");
+            let reservation_id = reservation.id().to_owned();
+            let mut gateway = ResponsesWebSocketGateway::new(
+                fixture.lifecycle.clone(),
+                &fixture.auth,
+                HeaderMap::new(),
+                16_384,
+                8,
+            );
+            gateway.connections.insert(1, Uuid::nil());
+            gateway.connection_lanes.insert(1, None);
+            gateway.turns.insert(
+                1,
+                Turn {
+                    auth: fixture.auth.clone(),
+                    prepared_signers: HashMap::new(),
+                    initial_selected_upstream_id: Some(Uuid::nil()),
+                    candidate_oauth: HashMap::new(),
+                    prepared: PreparedWebSocketTurn {
+                        oauth_compat: false,
+                        oauth_transport: true,
+                        explicit_store: Some(false),
+                        candidates: Vec::new(),
+                        observer: None,
+                        completion_observer: Arc::new(
+                            crate::completion_observer::CompletionObserver::new(),
+                        ),
+                        prompt_cache_observation_context: None,
+                        reservation: Some(reservation),
+                        deferred_limit_context: None,
+                        limit_engine: Some(fixture.engine.clone()),
+                        principal_id: DIRECT_PRINCIPAL.to_owned(),
+                        key_id: fixture.record.key_hash_b64.clone(),
+                        model: "gpt-6.2-sol".to_owned(),
+                        store: false,
+                        span: Span::none(),
+                        setup_timings: Default::default(),
+                        route_info: serde_json::from_value(serde_json::json!({
+                            "upstream_id": Uuid::nil(), "upstream_name": "embedded-oauth", "model": "gpt-6.2-sol"
+                        }))
+                        .unwrap(),
+                        request_id: "embedded-oauth-turn".to_owned(),
+                        unknown_reasoning_plan: WsUnknownReasoningPlan::None,
+                        has_explicit_affinity: false,
+                        owner_failover_fallback: None,
+                        reconciled_body: None,
+                    },
+                    body: Arc::new(serde_json::json!({})),
+                    frame: Bytes::new(),
+                    lane: None,
+                    connection_id: Some(1),
+                    upstream_id: Some(Uuid::nil()),
+                    pinned: None,
+                    response_id: None,
+                    previous_response_id: None,
+                    steer_parent: None,
+                    steer_submissions: 0,
+                    accepted_steers: HashSet::new(),
+                    controls: VecDeque::new(),
+                    sent: true,
+                    attempted: true,
+                    attempt_num: 1,
+                    charged_bytes: 0,
+                    usage: None,
+                    usage_complete: false,
+                    incomplete_reason: None,
+                    plugin_request: None,
+                    sent_service_tier: Some("ultrafast".to_owned()),
+                    echo_metadata: None,
+                    metrics: ResponsesStreamMetrics::new(),
+                    funding_ambiguous: false,
+                    matched_funding: None,
+                    matched_funding_response_id: None,
+                    response_created: false,
+                    provider_frame_forwarded: false,
+                    unknown_reasoning_retry: None,
+                    unknown_reasoning_retried: false,
+                    pending_affinity_keys: Vec::new(),
+                    deferred_unestablished: None,
+                    has_any_oauth_candidate: false,
+                    all_candidates_oauth: false,
+                    admitted_session_upstream: None,
+                    owner_failover_replacement: false,
+                    owner_failover_requires_api_key: false,
+                    owner_failover_fallback: None,
+                    live_failover_candidates: Vec::new(),
+                    suppressed_failover_error: None,
+                },
+            );
+            gateway.lanes.insert(
+                None,
+                Lane {
+                    active: Some(1),
+                    ..Default::default()
+                },
+            );
+
+            let created = Bytes::from_static(
+                br#"{"type":"response.created","response":{"id":"resp_embedded_oauth","status":"in_progress","store":false}}"#,
+            );
+            assert!(gateway.provider_message(1, &created).await.unwrap().forward);
+            if let Some(frame_bytes) = quota_frame {
+                let credits_frame = Bytes::from_static(frame_bytes);
+                assert!(
+                    gateway
+                        .provider_message(1, &credits_frame)
+                        .await
+                        .unwrap()
+                        .forward
+                );
+            }
+            let completed = Bytes::from_static(
+                br#"{"type":"response.completed","response":{"id":"resp_embedded_oauth","status":"completed","service_tier":"ultrafast","usage":{"input_tokens":100,"output_tokens":100}}}"#,
+            );
+            assert!(
+                gateway
+                    .provider_message(1, &completed)
+                    .await
+                    .unwrap()
+                    .forward
+            );
+            assert!(gateway.turns.is_empty());
+            drop(gateway);
+            fixture
+                .assert_settled(&reservation_id, "gpt-6.2-sol", expected_cost, 100, 100)
+                .await;
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn ws_multiplexed_ambiguity_cleared_on_oauth_failover_and_terminal_carries_attempt_credits()
+     {
+        use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
+        use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
+        use cc_lb_control::api_keys::principal_view::{
+            DialectCache, PrincipalView, RouterPipelineCache,
+        };
+        use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
+        use cc_lb_domain::TerminalStrategy;
+        use cc_lb_request_log::RequestFunding;
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+        use cc_lb_upstream::{
+            ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer,
+            SignerError, SignerFactory, SigningCapability, UpstreamError,
+        };
+
+        struct DummySignerFactory;
+        impl ApiKeyAwareSignerFactory for DummySignerFactory {
+            fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+                Arc::new(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl SignerFactory for DummySignerFactory {
+            async fn build(
+                &self,
+                _upstream: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn Signer>, SignerError> {
+                Ok(Arc::new(DummySigner))
+            }
+        }
+        struct DummySigner;
+        #[async_trait::async_trait]
+        impl Signer for DummySigner {
+            async fn sign(
+                &self,
+                shaped: ShapedRequest,
+                capability: &mut SigningCapability,
+            ) -> Result<SignedRequest, SignerError> {
+                Ok(SignedRequest::from_shaped(shaped, capability))
+            }
+            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+                RetryDecision::Fail
+            }
+        }
+        struct UnusedDispatcher;
+        #[async_trait::async_trait]
+        impl crate::UpstreamDispatch for UnusedDispatcher {
+            async fn dispatch(
+                &self,
+                _request: SignedRequest,
+            ) -> Result<http::Response<crate::Body>, crate::DispatchError> {
+                unreachable!("unused dispatcher in ws failover funding test")
+            }
+        }
+
+        const NOW_SECS: u64 = 1_700_000_000;
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .expect("open db"),
+        );
+        storage.initialize().await.expect("migrate db");
+        let keys = Arc::new(KeyStore::new(storage));
+        let (_record, secret) = keys
+            .create(
+                DIRECT_PRINCIPAL,
+                CreateParams {
+                    label: "ws-mux-failover-credits".to_owned(),
+                    description: None,
+                    expires_at_unix_secs: None,
+                    limit_overrides: Vec::new(),
+                },
+            )
+            .await
+            .expect("issue key");
+        let pipeline = Arc::new(RouterPipelineCache {
+            user_filters: Vec::new(),
+            terminal: TerminalStrategy::FirstPick,
+            instantiation_error: None,
+            provider_filters: None,
+        });
+        let mut chains = HashMap::new();
+        chains.insert(
+            DIRECT_PRINCIPAL.to_owned(),
+            (Some(pipeline), DialectCache::Inherit),
+        );
+        let pview = Arc::new(PrincipalView::for_tests(
+            DIRECT_PRINCIPAL,
+            true,
+            vec!["*".to_owned()],
+            Vec::new(),
+            chains,
+        ));
+        let authn = Arc::new(BuiltinAuthn::new(keys, clock.clone()));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            secret.expose().parse().expect("valid auth header"),
+        );
+        let auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("auth");
+
+        let api_key_id = Uuid::from_u128(0x1111);
+        let oauth_a_id = Uuid::from_u128(0x2222);
+        let upstreams = vec![
+            UpstreamRecord {
+                id: api_key_id,
+                name: "api-key-primary".to_owned(),
+                kind: StorageRecordKind::OpenaiApiKey,
+                enabled: true,
+                ..Default::default()
+            },
+            UpstreamRecord {
+                id: oauth_a_id,
+                name: "oauth-a".to_owned(),
+                kind: StorageRecordKind::OpenaiOauth,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let dynamic = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(pview)
+            .upstream_records(upstreams)
+            .build();
+        let dynamic_view = Arc::new(DynamicViewHolder::new(dynamic));
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let mut rx = bus.attach_lifecycle_pricing(64);
+        let lifecycle = Arc::new(
+            Lifecycle::new_with_dynamic_view(
+                authn,
+                dynamic_view,
+                Arc::new(UnusedDispatcher),
+                crate::LifecycleConfig::default(),
+                clock,
+            )
+            .with_event_bus(bus),
+        );
+
+        let mut gw = ResponsesWebSocketGateway::new(lifecycle, &auth, headers, 1_024 * 1_024, 16);
+        let lane_frame = |lane: &str| {
+            Bytes::from(
+                serde_json::to_vec(&serde_json::json!({
+                    "type": "response.create",
+                    "stream_id": lane,
+                    "model": "gpt-6.2-sol",
+                    "service_tier": "ultrafast",
+                    "store": false,
+                    "input": [{"role": "user", "content": lane}]
+                }))
+                .unwrap(),
+            )
+        };
+        let d1 = gw
+            .client_message(auth.clone(), lane_frame("lane-1"))
+            .await
+            .expect("admit lane-1")
+            .expect("dispatch lane-1");
+        gw.assign_connection(d1.turn_id, 1, api_key_id, "api-key-primary");
+        gw.validate_send(d1.turn_id).await.expect("validate lane-1");
+        let _ = gw.sent(d1.turn_id);
+
+        let d2 = gw
+            .client_message(auth.clone(), lane_frame("lane-2"))
+            .await
+            .expect("admit lane-2")
+            .expect("dispatch lane-2");
+        let turn2_event_id = gw.turns[&d2.turn_id]
+            .prepared
+            .observer
+            .as_ref()
+            .expect("observer attached")
+            .event_id()
+            .to_owned();
+        gw.assign_connection(d2.turn_id, 1, api_key_id, "api-key-primary");
+        gw.validate_send(d2.turn_id).await.expect("validate lane-2");
+        // Multiplexing on the shared API-key socket emits pre-response attempt-1 ambiguity.
+        let _ = gw.sent(d2.turn_id);
+        assert!(gw.turns[&d2.turn_id].funding_ambiguous);
+
+        // Pre-response 429 on lane-2 triggers live failover onto OAuth candidate.
+        let rate_limited = Bytes::from(
+            serde_json::json!({
+                "type": "error",
+                "status": 429,
+                "stream_id": "lane-2",
+                "error": {"code": "rate_limit_exceeded", "message": "rate limited"}
+            })
+            .to_string(),
+        );
+        let failover = gw
+            .provider_message_with_pool_and_opcode(
+                1,
+                &rate_limited,
+                false,
+                &WsRelayPoolSnapshot::default(),
+            )
+            .await
+            .expect("429 fails over");
+        assert_eq!(failover.dispatches.len(), 1);
+        assert_eq!(failover.dispatches[0].candidates[0].upstream_id, oauth_a_id);
+
+        gw.mark_failover_replacement_dialed(d2.turn_id);
+        gw.assign_connection(d2.turn_id, 2, oauth_a_id, "oauth-a");
+        gw.validate_send(d2.turn_id)
+            .await
+            .expect("validate failover send on oauth");
+        assert_eq!(gw.turns[&d2.turn_id].attempt_num, 2);
+        let _ = gw.sent(d2.turn_id);
+
+        for frame in [
+            Bytes::from_static(
+                br#"{"type":"response.created","stream_id":"lane-2","response":{"id":"resp_ws_failover_credits","status":"in_progress","store":false}}"#,
+            ),
+            Bytes::from_static(
+                br#"{"type":"codex.rate_limits","stream_id":"lane-2","response_id":"resp_ws_failover_credits","limit_id":"codex","primary":{"window_minutes":300,"used_percent":100.0},"secondary":{"window_minutes":10080,"used_percent":50.0},"credits":{"has_credits":true,"unlimited":false,"balance":"5.00"}}"#,
+            ),
+            Bytes::from_static(
+                br#"{"type":"response.completed","stream_id":"lane-2","response":{"id":"resp_ws_failover_credits","status":"completed","service_tier":"ultrafast","usage":{"input_tokens":100,"output_tokens":100}}}"#,
+            ),
+        ] {
+            assert!(
+                gw.provider_message_with_pool_and_opcode(
+                    2,
+                    &frame,
+                    false,
+                    &WsRelayPoolSnapshot::default(),
+                )
+                .await
+                .expect("oauth response frame")
+                .forward
+            );
+        }
+        gw.finish_turn(d1.turn_id, None);
+
+        let mut saw_attempt1_ambig = false;
+        let mut saw_attempt2 = false;
+        let mut terminal = None;
+        while let Ok(event) = rx.try_recv() {
+            if event.event_id() != &turn2_event_id {
+                continue;
+            }
+            match event {
+                LifecycleEvent::RequestFundingObserved {
+                    attempt_num: 1,
+                    ambiguous: true,
+                    ..
+                } => saw_attempt1_ambig = true,
+                LifecycleEvent::UpstreamAttempt { attempt_num: 2, .. } => saw_attempt2 = true,
+                LifecycleEvent::RequestTerminated {
+                    funding_attempt,
+                    funding_ambiguous,
+                    funding,
+                    funding_response_id,
+                    upstream_kind,
+                    ..
+                } => {
+                    terminal = Some((
+                        funding_attempt,
+                        funding_ambiguous,
+                        funding,
+                        funding_response_id,
+                        upstream_kind,
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_attempt1_ambig);
+        assert!(saw_attempt2);
+        assert_eq!(
+            terminal,
+            Some((
+                Some(2),
+                false,
+                Some(RequestFunding::CreditsEstimated),
+                None,
+                Some("openai_oauth".to_owned()),
+            ))
+        );
     }
 }

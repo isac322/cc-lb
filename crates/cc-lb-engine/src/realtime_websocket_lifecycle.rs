@@ -381,7 +381,8 @@ impl Lifecycle {
                     },
                     None,
                     duration_to_ms(started.elapsed()),
-                );
+                )
+                .with_openai_enterprise_plan(view.is_openai_enterprise_upstream(id));
                 let upstream = upstream_for_record(record).map_err(|message| {
                     WebSocketError::new(502, error_codes::ROUTE_NOT_CONFIGURED, message)
                 })?;
@@ -500,6 +501,9 @@ impl Lifecycle {
             let record = routed.record;
             let id = routed.route.upstream_id;
             let reserve_started = Instant::now();
+            let pricing_context =
+                cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None)
+                    .with_enterprise_plan(routed.openai_enterprise_plan);
             let mut limit = match self
                 .reserve_limit(
                     &view.principal_view,
@@ -507,6 +511,7 @@ impl Lifecycle {
                     &principal,
                     record,
                     auth.success(),
+                    pricing_context,
                     || {
                         let use_image_rates = realtime_use_image_rates(kind);
                         let capability = classify_provider_capability(
@@ -582,6 +587,8 @@ impl Lifecycle {
                     .or_insert(http::HeaderValue::from_static(value));
             }
             Ok(RealtimeWebSocketSession {
+                upstream_kind: record.kind,
+                openai_enterprise_plan: routed.openai_enterprise_plan,
                 candidate: WebSocketCandidate {
                     upstream_id: id,
                     upstream_name: record.name.clone(),

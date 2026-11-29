@@ -183,6 +183,9 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
             _ => RenewalMode::Json,
         };
 
+        let openai_enterprise_plan =
+            upstream.kind == UpstreamKind::OpenaiOauth && context.openai_enterprise_plan();
+
         let (signer, shaped, keepalive_body) = match self
             .keepalive_signing_input(snapshot, &upstream, context.source_ref_id(), mode)
             .await
@@ -243,6 +246,9 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                         ));
                     }
                 };
+                let openai_oauth_funding = (upstream.kind == UpstreamKind::OpenaiOauth)
+                    .then(|| crate::codex_quota_observation::funding_from_headers(&headers))
+                    .flatten();
                 let sent_service_tier = (upstream.kind == UpstreamKind::OpenaiOauth
                     && snapshot.surface.as_deref() == Some("responses"))
                 .then(|| {
@@ -264,6 +270,8 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                         openai_oauth_sent_service_tier: sent_service_tier
                             .as_ref()
                             .map(|tier| tier.as_deref()),
+                        openai_oauth_funding,
+                        openai_enterprise_plan,
                     },
                 );
                 if let DispatchOutcome::CacheHit { .. } = &outcome
@@ -643,6 +651,8 @@ struct RenewalSurface<'a> {
     surface: Option<&'a str>,
     mode: RenewalMode,
     openai_oauth_sent_service_tier: Option<Option<&'a str>>,
+    openai_oauth_funding: Option<cc_lb_request_log::RequestFunding>,
+    openai_enterprise_plan: bool,
 }
 
 fn classify_success_body_with_surface(
@@ -694,12 +704,14 @@ fn classify_success_body_with_surface(
                 cache_read_evidence: evidence(usage.cache_read_evidence),
                 thinking_tokens: usage.thinking_tokens,
                 service_tier: usage.service_tier,
+                funding: target.openai_oauth_funding,
                 usage_present,
                 is_openai_responses: true,
                 provider_cost_unknown: !usage_present
                     || usage.cache_write_evidence
                         == crate::usage_parser::CacheTokenEvidence::Invalid,
             },
+            openai_enterprise_plan: target.openai_enterprise_plan,
             status: StatusCode::OK.as_u16(),
             duration,
             request_start_ms,
@@ -733,6 +745,7 @@ fn classify_success_body_with_surface(
                     is_openai_responses: false,
                     ..RenewalUsage::default()
                 },
+                openai_enterprise_plan: false,
                 status: StatusCode::OK.as_u16(),
                 duration,
                 request_start_ms,
@@ -793,6 +806,8 @@ fn classify_success_body(
             surface: None,
             mode: RenewalMode::Json,
             openai_oauth_sent_service_tier: None,
+            openai_oauth_funding: None,
+            openai_enterprise_plan: false,
         },
     )
 }

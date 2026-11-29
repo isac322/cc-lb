@@ -2566,7 +2566,12 @@ mod tests {
                 finalize_ms: None,
                 internal_errors: Vec::new(),
                 event_kind: None,
+                funding_attempt: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
+                upstream_kind: Some("anthropic_key".to_owned()),
+                openai_enterprise_plan: false,
                 protocol: None,
             });
 

@@ -254,7 +254,12 @@ async fn local_final_and_cross_replica_tail_carry_the_same_relational_row() {
         io_timings: Default::default(),
         upstream_body_ms: None,
         event_kind: None,
+        funding_attempt: None,
         funding_ambiguous: false,
+        funding: None,
+        funding_response_id: None,
+        upstream_kind: None,
+        openai_enterprise_plan: false,
         upstream_ttfb_ms: None,
         protocol: None,
     })
