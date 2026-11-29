@@ -7,7 +7,15 @@ use serde_json::Value;
 
 pub fn funding_from_headers(headers: &HeaderMap) -> Option<RequestFunding> {
     cc_lb_request_log::funding_from_codex_header_lookup(|name| {
-        headers.get(name).and_then(|value| value.to_str().ok())
+        let mut merged: Option<&str> = None;
+        for value in headers.get_all(name) {
+            merged = Some(cc_lb_request_log::fold_codex_header_value(
+                name,
+                merged,
+                value.to_str().ok(),
+            ));
+        }
+        merged
     })
 }
 
@@ -246,5 +254,135 @@ mod tests {
         let overage_headers = websocket_headers(&overage_blocked).expect("overage headers");
         assert_eq!(overage_headers["x-codex-credits-limit-reached"], "true");
         assert_eq!(funding_from_headers(&overage_headers), None);
+    }
+
+    #[test]
+    fn pro_weekly_only_and_single_5h_exhaustion_estimate_credits() {
+        let mut pro_7d_only = json!({
+            "type": "codex.rate_limits",
+            "plan_type": "pro",
+            "rate_limits": {
+                "primary": {"used_percent": 40, "window_minutes": 10080, "reset_at": 1_900_500_000u64},
+                "secondary": null
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            None
+        );
+
+        pro_7d_only["rate_limits"]["primary"]["used_percent"] = json!(100);
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        pro_7d_only["credits"] = json!({"has_credits": false, "unlimited": true});
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        pro_7d_only["credits"] =
+            json!({"has_credits": true, "unlimited": false, "overage_limit_reached": true});
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&pro_7d_only).unwrap()),
+            None
+        );
+
+        let single_5h_exhausted = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 300, "reset_at": 1_900_000_000u64},
+                "secondary": null
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&single_5h_exhausted).unwrap()),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        let duplicate_7d = json!({
+            "type": "codex.rate_limits",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"used_percent": 10, "window_minutes": 10080}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&duplicate_7d).unwrap()),
+            None
+        );
+
+        let exhausted_with_bad_sibling = json!({
+            "type": "codex.rate_limits",
+            "limit_id": "codex",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"used_percent": 10, "window_minutes": 60}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&exhausted_with_bad_sibling).unwrap()),
+            None
+        );
+
+        let exhausted_with_empty_placeholder = json!({
+            "type": "codex.rate_limits",
+            "limit_id": "codex",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"used_percent": 0, "window_minutes": 0}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            cc_lb_request_log::codex_ws_frame_funding(&exhausted_with_empty_placeholder),
+            Some(None)
+        );
+
+        let mut http_empty_placeholder = HeaderMap::new();
+        http_empty_placeholder.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_static("0"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("0"),
+        );
+        http_empty_placeholder.insert(
+            "x-codex-credits-has-credits",
+            HeaderValue::from_static("true"),
+        );
+        assert_eq!(
+            funding_from_headers(&http_empty_placeholder),
+            Some(RequestFunding::CreditsEstimated)
+        );
+
+        let exhausted_with_reset_only_sibling = json!({
+            "type": "codex.rate_limits",
+            "limit_id": "codex",
+            "rate_limits": {
+                "primary": {"used_percent": 100, "window_minutes": 10080},
+                "secondary": {"reset_at": 1_900_000_000u64}
+            },
+            "credits": {"has_credits": true, "unlimited": false}
+        });
+        assert_eq!(
+            funding_from_headers(&websocket_headers(&exhausted_with_reset_only_sibling).unwrap()),
+            None
+        );
     }
 }

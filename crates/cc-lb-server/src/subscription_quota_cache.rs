@@ -564,4 +564,200 @@ mod tests {
         assert_eq!(result.source.as_deref(), Some("header"));
         assert_eq!(result.utilization, Some(0.2));
     }
+
+    #[test]
+    fn mixed_validity_codex_response_preserves_denial_over_cached_allowance() {
+        use http::{HeaderMap, HeaderValue};
+
+        for (label, response_pairs) in [
+            (
+                "limit-reached true with malformed unlimited",
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-credits-limit-reached", "true"),
+                    ("x-codex-credits-unlimited", "maybe"),
+                ],
+            ),
+            (
+                "equivalent repeated limit-reached spellings 1 and true",
+                vec![
+                    ("x-codex-primary-window-minutes", "10080"),
+                    ("x-codex-primary-used-percent", "100"),
+                    ("x-codex-credits-limit-reached", "1"),
+                    ("x-codex-credits-limit-reached", "true"),
+                ],
+            ),
+        ] {
+            let cache = SubscriptionQuotaCache::new();
+            let upstream_id = Uuid::from_u128(99);
+
+            let mut allowance_headers = HeaderMap::new();
+            allowance_headers.insert(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            allowance_headers.insert(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static("50"),
+            );
+            allowance_headers.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            for sample in cc_lb_quota::build_subscription_quota_samples(
+                &allowance_headers,
+                upstream_id,
+                1_000,
+            ) {
+                cache.upsert_observation(upstream_id, &sample);
+            }
+            let initial = cache.snapshot_for_upstream(upstream_id, 1_000, 60);
+            let initial_unified = initial
+                .iter()
+                .find(|s| s.window == "unified")
+                .expect("seeded unified snapshot");
+            assert_eq!(initial_unified.fallback_available, Some(true), "{label}");
+
+            let mut denial_headers = HeaderMap::new();
+            for (k, v) in response_pairs {
+                denial_headers.append(
+                    http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                    HeaderValue::from_static(v),
+                );
+            }
+            for sample in
+                cc_lb_quota::build_subscription_quota_samples(&denial_headers, upstream_id, 2_000)
+            {
+                cache.upsert_observation(upstream_id, &sample);
+            }
+
+            let snapshots = cache.snapshot_for_upstream(upstream_id, 2_000, 60);
+            let seven_day = snapshots
+                .iter()
+                .find(|s| s.window == "7d")
+                .expect("7d snapshot");
+            assert_eq!(seven_day.utilization, Some(1.0), "{label}");
+
+            let unified = snapshots
+                .iter()
+                .find(|s| s.window == "unified")
+                .expect("unified snapshot after denial");
+            assert_eq!(unified.fallback_available, Some(false), "{label}");
+            let credits = unified.credits.as_ref().expect("merged credits");
+            assert_eq!(credits.limit_reached, Some(true), "{label}");
+            assert_eq!(credits.unlimited, None, "{label}");
+            assert_eq!(credits.fallback_available(), Some(false), "{label}");
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn equivalent_numeric_codex_meter_snapshot_updates_cached_allowance() {
+        use cc_lb_lifecycle::LifecycleEvent;
+        use cc_lb_request_log::HeaderSnapshot;
+        use http::{HeaderMap, HeaderValue};
+        use std::collections::BTreeMap;
+        use tokio::sync::mpsc;
+
+        for (first, second) in [("100", "100.0"), ("100.0", "100")] {
+            let cache = Arc::new(SubscriptionQuotaCache::new());
+            let upstream_id = Uuid::from_u128(101);
+
+            let mut seed_headers = HeaderMap::new();
+            seed_headers.insert(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            seed_headers.insert(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static("50"),
+            );
+            seed_headers.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            for sample in
+                cc_lb_quota::build_subscription_quota_samples(&seed_headers, upstream_id, 1_000)
+            {
+                cache.upsert_observation(upstream_id, &sample);
+            }
+            let seeded = cache.snapshot_for_upstream(upstream_id, 1_000, 60);
+            let seeded_7d = seeded.iter().find(|s| s.window == "7d").expect("seeded 7d");
+            assert_eq!(seeded_7d.utilization, Some(0.5), "{first},{second}");
+            assert_eq!(
+                seeded_7d.status.as_deref(),
+                Some("allowed"),
+                "{first},{second}"
+            );
+
+            let mut folded_pct: Option<&str> = None;
+            for raw in [first, second] {
+                folded_pct = Some(cc_lb_request_log::fold_codex_header_value(
+                    "x-codex-primary-used-percent",
+                    folded_pct,
+                    Some(raw),
+                ));
+            }
+            let snapshot = HeaderSnapshot {
+                provider_headers: BTreeMap::from([
+                    (
+                        "x-codex-primary-window-minutes".to_owned(),
+                        "10080".to_owned(),
+                    ),
+                    (
+                        "x-codex-primary-used-percent".to_owned(),
+                        folded_pct.unwrap().to_owned(),
+                    ),
+                ]),
+                ..Default::default()
+            };
+
+            let (tx, rx) = mpsc::channel(8);
+            let subscriber_cache: Arc<dyn SubscriptionQuotaCacheLike> = cache.clone();
+            let handle = cc_lb_event_pipeline::spawn_lifecycle_subscription_quota_subscriber(
+                rx,
+                Some(subscriber_cache),
+                None,
+            );
+
+            let event_id = format!("equiv-{first}-{second}");
+            tx.send(LifecycleEvent::UpstreamAttempt {
+                event_id: event_id.clone(),
+                attempt_num: 1,
+                upstream_id,
+            })
+            .await
+            .unwrap();
+            tx.send(LifecycleEvent::UpstreamResponseStarted {
+                event_id,
+                status: 200,
+                headers: snapshot,
+                bulkhead_wait_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                shape_ms: None,
+                sign_ms: None,
+                upstream_ttfb_ms: None,
+                observed_at_unix_millis: Some(2_000),
+                protocol: None,
+            })
+            .await
+            .unwrap();
+            drop(tx);
+            handle.shutdown().await;
+
+            let updated = cache.snapshot_for_upstream(upstream_id, 2_000, 60);
+            let updated_7d = updated
+                .iter()
+                .find(|s| s.window == "7d")
+                .expect("updated 7d");
+            assert_eq!(updated_7d.utilization, Some(1.0), "{first},{second}");
+            assert_eq!(
+                updated_7d.status.as_deref(),
+                Some("rejected"),
+                "{first},{second}"
+            );
+        }
+    }
 }

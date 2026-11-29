@@ -276,18 +276,18 @@ pub fn parse_openai_codex_quota_headers(headers: &http::HeaderMap) -> Vec<Unifie
 }
 
 fn parse_codex_credits(headers: &http::HeaderMap) -> Option<SubscriptionQuotaCredits> {
-    let has_credits = headers
-        .get("x-codex-credits-has-credits")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_codex_bool);
-    let unlimited = headers
-        .get("x-codex-credits-unlimited")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_codex_bool);
-    let limit_reached = headers
-        .get("x-codex-credits-limit-reached")
-        .and_then(|value| value.to_str().ok())
-        .and_then(parse_codex_bool);
+    let has_credits_res = parse_codex_bool_header(headers, "x-codex-credits-has-credits");
+    let unlimited_res = parse_codex_bool_header(headers, "x-codex-credits-unlimited");
+    let limit_reached_res = parse_codex_bool_header(headers, "x-codex-credits-limit-reached");
+    let limit_reached_invalid = limit_reached_res.is_err();
+    let filter_availability = |res: Result<Option<bool>, ()>| match res {
+        Ok(Some(true)) if limit_reached_invalid => None,
+        Ok(value) => value,
+        Err(()) => None,
+    };
+    let has_credits = filter_availability(has_credits_res);
+    let unlimited = filter_availability(unlimited_res);
+    let limit_reached = limit_reached_res.ok().flatten();
     let balance = headers
         .get("x-codex-credits-balance")
         .and_then(|value| value.to_str().ok())
@@ -306,6 +306,22 @@ fn parse_codex_credits(headers: &http::HeaderMap) -> Option<SubscriptionQuotaCre
         approx_cloud_messages: None,
         ..Default::default()
     })
+}
+
+fn parse_codex_bool_header(headers: &http::HeaderMap, name: &str) -> Result<Option<bool>, ()> {
+    let mut parsed: Option<bool> = None;
+    for value in headers.get_all(name) {
+        let Some(flag) = value.to_str().ok().and_then(parse_codex_bool) else {
+            return Err(());
+        };
+        if let Some(prev) = parsed
+            && prev != flag
+        {
+            return Err(());
+        }
+        parsed = Some(flag);
+    }
+    Ok(parsed)
 }
 
 fn parse_codex_bool(value: &str) -> Option<bool> {

@@ -82,7 +82,6 @@ struct Partial {
     last_activity_at: Option<Instant>,
     model: Option<String>,
     upstream_kind: Option<String>,
-    openai_enterprise_plan: bool,
     service_tier: Option<String>,
     funding_attempt: u32,
     funding: Option<cc_lb_request_log::RequestFunding>,
@@ -188,14 +187,12 @@ fn handle_event(
         funding,
         funding_response_id,
         upstream_kind,
-        openai_enterprise_plan,
         ..
     } = event
     {
         if let Some(mut partial) = partials.remove(&event_id) {
             if let Some(upstream_kind) = upstream_kind {
                 partial.upstream_kind = Some(upstream_kind);
-                partial.openai_enterprise_plan = openai_enterprise_plan;
             }
             if let Some(terminal_attempt) = funding_attempt.filter(|&attempt| attempt > 0) {
                 if terminal_attempt >= partial.funding_attempt {
@@ -266,7 +263,6 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             result: Ok(info), ..
         } => {
             partial.upstream_kind = info.upstream_kind;
-            partial.openai_enterprise_plan = info.openai_enterprise_plan;
             if let Some(model) = info.model {
                 partial.model = Some(model);
             }
@@ -394,8 +390,7 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
     let pricing_context = crate::PricingContext::from_upstream_kind_label(
         Some(upstream_kind),
         partial.effective_funding(),
-    )
-    .with_enterprise_plan(partial.openai_enterprise_plan);
+    );
     let breakdown = if partial.cache_write_evidence
         != Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
         && !partial.pricing_slices.is_empty()
@@ -725,7 +720,6 @@ mod tests {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
-                    openai_enterprise_plan: false,
                 }),
                 routing_trace: None,
             })
@@ -766,7 +760,6 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -821,7 +814,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -871,7 +863,6 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
-                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         })
@@ -917,7 +908,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -1049,7 +1039,6 @@ mod tests {
                                 }
                                 .to_owned(),
                             ),
-                            openai_enterprise_plan: false,
                             upstream_ttfb_ms: None,
                             protocol: None,
                         },

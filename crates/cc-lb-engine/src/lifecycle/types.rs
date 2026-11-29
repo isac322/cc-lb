@@ -1290,10 +1290,30 @@ pub(super) fn header_snapshot_from(
     );
     for (name, value) in headers.iter() {
         let name_lc = name.as_str();
+        let is_codex = name_lc.starts_with("x-codex-");
+        if is_codex {
+            let next = value.to_str().ok();
+            match provider_headers.entry(name_lc.to_owned()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(
+                        cc_lb_request_log::fold_codex_header_value(name_lc, None, next).to_owned(),
+                    );
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let merged = cc_lb_request_log::fold_codex_header_value(
+                        name_lc,
+                        Some(slot.get().as_str()),
+                        next,
+                    )
+                    .to_owned();
+                    slot.insert(merged);
+                }
+            }
+            continue;
+        }
         let Ok(val) = value.to_str() else { continue };
         let is_anthropic = name_lc.starts_with("anthropic-ratelimit-")
             || cc_lb_domain::ANTHROPIC_IDENTITY_HEADERS.contains(&name_lc);
-        let is_codex = name_lc.starts_with("x-codex-");
         let is_openai_standard = is_openai && name_lc.starts_with("x-ratelimit-");
         let is_common = matches!(
             name_lc,
@@ -1302,7 +1322,7 @@ pub(super) fn header_snapshot_from(
         if is_anthropic || is_common {
             anthropic_headers.insert(name_lc.to_owned(), val.to_owned());
         }
-        if is_codex || is_openai_standard || (is_gemini && name_lc == "x-goog-request-id") {
+        if is_openai_standard || (is_gemini && name_lc == "x-goog-request-id") {
             provider_headers.insert(name_lc.to_owned(), val.to_owned());
         }
     }
@@ -1606,5 +1626,345 @@ mod lifecycle_model_identity_tests {
             Some("models/path-model"),
         );
         assert_eq!(metadata.canonical_model_id, "path-model");
+    }
+
+    #[test]
+    fn codex_header_adapters_fail_closed_on_non_utf8_and_repeated_headers() {
+        use cc_lb_request_log::{RequestFunding, funding_from_header_snapshot};
+        use http::{HeaderMap, HeaderValue};
+
+        let build_base = || {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            headers.insert(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static("100"),
+            );
+            headers.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            headers
+        };
+
+        let assert_both_adapters =
+            |headers: &HeaderMap, expected: Option<RequestFunding>, label: &str| {
+                let snapshot =
+                    super::header_snapshot_from(headers, super::StorageUpstreamKind::OpenaiOauth);
+                assert_eq!(
+                    funding_from_header_snapshot(&snapshot),
+                    expected,
+                    "snapshot adapter mismatch ({label})"
+                );
+                assert_eq!(
+                    crate::codex_quota_observation::funding_from_headers(headers),
+                    expected,
+                    "direct HeaderMap adapter mismatch ({label})"
+                );
+            };
+
+        // Sanity check valid single-window response produces CreditsEstimated on both adapters.
+        assert_both_adapters(
+            &build_base(),
+            Some(RequestFunding::CreditsEstimated),
+            "valid pro",
+        );
+
+        // Non-UTF-8 secondary-window-minutes alongside secondary used_percent=0 must NOT silently drop
+        // secondary-window-minutes and turn the slot into an empty-window placeholder.
+        let mut non_utf8_minutes = build_base();
+        non_utf8_minutes.insert(
+            "x-codex-secondary-window-minutes",
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        non_utf8_minutes.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("0"),
+        );
+        assert_both_adapters(&non_utf8_minutes, None, "non-utf8 window-minutes");
+
+        // Non-UTF-8 reset-at alongside secondary used_percent=0 must fail closed.
+        let mut non_utf8_reset = build_base();
+        non_utf8_reset.insert(
+            "x-codex-secondary-reset-at",
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        non_utf8_reset.insert(
+            "x-codex-secondary-used-percent",
+            HeaderValue::from_static("0"),
+        );
+        assert_both_adapters(&non_utf8_reset, None, "non-utf8 reset-at");
+
+        // Non-UTF-8 limit-reached must fail closed rather than evaluating `!false == true`.
+        let mut non_utf8_limit = build_base();
+        non_utf8_limit.insert(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_bytes(b"\xff").unwrap(),
+        );
+        assert_both_adapters(&non_utf8_limit, None, "non-utf8 limit-reached");
+
+        // Conflicting repeated secondary-window-minutes must fail closed regardless of header order.
+        for (first, second) in [("60", "0"), ("0", "60"), ("300", "10080")] {
+            let mut repeated = build_base();
+            repeated.append(
+                "x-codex-secondary-window-minutes",
+                HeaderValue::from_static(first),
+            );
+            repeated.append(
+                "x-codex-secondary-window-minutes",
+                HeaderValue::from_static(second),
+            );
+            repeated.insert(
+                "x-codex-secondary-used-percent",
+                HeaderValue::from_static("0"),
+            );
+            assert_both_adapters(
+                &repeated,
+                None,
+                &format!("repeated window-minutes {first},{second}"),
+            );
+        }
+
+        let reconstruct_snapshot_headers = |headers: &HeaderMap| -> HeaderMap {
+            let snapshot =
+                super::header_snapshot_from(headers, super::StorageUpstreamKind::OpenaiOauth);
+            let mut rebuilt = HeaderMap::new();
+            for (name, value) in &snapshot.provider_headers {
+                let Ok(header_name) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+                    continue;
+                };
+                let header_value = if value == cc_lb_request_log::INVALID_CODEX_HEADER_SENTINEL {
+                    HeaderValue::from_bytes(b"\xff").unwrap()
+                } else if let Ok(header_value) = HeaderValue::from_str(value) {
+                    header_value
+                } else {
+                    continue;
+                };
+                rebuilt.insert(header_name, header_value);
+            }
+            rebuilt
+        };
+
+        // Identical or equivalent repeated credits-limit-reached must preserve the explicit denial
+        // for quota routing while keeping single-window exhausted funding as None.
+        for (first, second) in [
+            ("true", "true"),
+            ("True", "true"),
+            ("1", "true"),
+            ("true", "1"),
+        ] {
+            let mut repeated_denial = build_base();
+            repeated_denial.append(
+                "x-codex-credits-limit-reached",
+                HeaderValue::from_static(first),
+            );
+            repeated_denial.append(
+                "x-codex-credits-limit-reached",
+                HeaderValue::from_static(second),
+            );
+            assert_both_adapters(
+                &repeated_denial,
+                None,
+                &format!("identical limit-reached {first},{second}"),
+            );
+            for (source, map) in [
+                ("raw", repeated_denial.clone()),
+                ("snapshot", reconstruct_snapshot_headers(&repeated_denial)),
+            ] {
+                let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+                let credits = observations
+                    .iter()
+                    .find(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::Unified)
+                    .unwrap_or_else(|| {
+                        panic!("expected Unified observation for {source} ({first},{second})")
+                    });
+                assert_eq!(
+                    credits.credits.as_ref().and_then(|c| c.limit_reached),
+                    Some(true),
+                    "source={source} ({first},{second})"
+                );
+                assert_eq!(
+                    credits.fallback_available,
+                    Some(false),
+                    "source={source} ({first},{second})"
+                );
+            }
+        }
+
+        // Mixed-validity credit flags (explicit denial alongside a malformed positive flag) must
+        // fail closed for funding while preserving the explicit denial for quota routing across
+        // both raw headers and reconstructed snapshots.
+        let mut mixed_validity = HeaderMap::new();
+        mixed_validity.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        mixed_validity.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        mixed_validity.insert(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_static("true"),
+        );
+        mixed_validity.insert(
+            "x-codex-credits-unlimited",
+            HeaderValue::from_static("maybe"),
+        );
+        assert_both_adapters(
+            &mixed_validity,
+            None,
+            "mixed-validity limit-reached+unlimited",
+        );
+        for (source, map) in [
+            ("raw", mixed_validity.clone()),
+            ("snapshot", reconstruct_snapshot_headers(&mixed_validity)),
+        ] {
+            let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+            let credits = observations
+                .iter()
+                .find(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::Unified)
+                .unwrap_or_else(|| panic!("expected Unified observation for {source} mixed"));
+            assert_eq!(
+                credits.credits.as_ref().and_then(|c| c.limit_reached),
+                Some(true),
+                "source={source}"
+            );
+            assert_eq!(credits.fallback_available, Some(false), "source={source}");
+        }
+
+        // Conflicting repeated or non-UTF-8 credits-limit-reached must fail closed on both funding
+        // adapters and suppress the Unified quota observation instead of reporting fallback_available=true.
+        for (label, bad_limit) in [
+            ("conflicting true,false", {
+                let mut h = build_base();
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("true"),
+                );
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("false"),
+                );
+                h
+            }),
+            ("conflicting false,true", {
+                let mut h = build_base();
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("false"),
+                );
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("true"),
+                );
+                h
+            }),
+            ("non-utf8", non_utf8_limit),
+        ] {
+            assert_both_adapters(&bad_limit, None, label);
+            for (source, map) in [
+                ("raw", bad_limit.clone()),
+                ("snapshot", reconstruct_snapshot_headers(&bad_limit)),
+            ] {
+                let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+                assert!(
+                    !observations.iter().any(
+                        |obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::Unified
+                    ),
+                    "unexpected Unified observation for {source} ({label}): {observations:?}"
+                );
+            }
+        }
+
+        // Numerically equivalent repeated meter values (e.g. `100` vs `100.0`, `010080` vs `10080`)
+        // must survive both funding adapters and raw/snapshot quota parsing in either order.
+        for (first, second) in [("100", "100.0"), ("100.0", "100")] {
+            let mut numeric_equiv = HeaderMap::new();
+            numeric_equiv.append(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("010080"),
+            );
+            numeric_equiv.append(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            numeric_equiv.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(first),
+            );
+            numeric_equiv.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(second),
+            );
+            numeric_equiv.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            assert_both_adapters(
+                &numeric_equiv,
+                Some(RequestFunding::CreditsEstimated),
+                &format!("numeric equiv {first},{second}"),
+            );
+            for (source, map) in [
+                ("raw", numeric_equiv.clone()),
+                ("snapshot", reconstruct_snapshot_headers(&numeric_equiv)),
+            ] {
+                let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+                let seven_day = observations
+                    .iter()
+                    .find(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::SevenDay)
+                    .unwrap_or_else(|| {
+                        panic!("expected SevenDay observation for {source} ({first},{second})")
+                    });
+                assert_eq!(
+                    seven_day.utilization,
+                    Some(1.0),
+                    "source={source} ({first},{second})"
+                );
+                assert_eq!(
+                    seven_day.status,
+                    Some(cc_lb_storage_api::SubscriptionQuotaStatus::Rejected),
+                    "source={source} ({first},{second})"
+                );
+            }
+        }
+
+        // Conflicting repeated percentages must still fail closed on funding and suppress 7d on snapshot.
+        for (first, second) in [("100", "50"), ("50", "100")] {
+            let mut conflicting_pct = HeaderMap::new();
+            conflicting_pct.insert(
+                "x-codex-primary-window-minutes",
+                HeaderValue::from_static("10080"),
+            );
+            conflicting_pct.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(first),
+            );
+            conflicting_pct.append(
+                "x-codex-primary-used-percent",
+                HeaderValue::from_static(second),
+            );
+            conflicting_pct.insert(
+                "x-codex-credits-has-credits",
+                HeaderValue::from_static("true"),
+            );
+            assert_both_adapters(
+                &conflicting_pct,
+                None,
+                &format!("conflicting pct {first},{second}"),
+            );
+            let rebuilt = reconstruct_snapshot_headers(&conflicting_pct);
+            let observations = cc_lb_quota::parse_openai_codex_quota_headers(&rebuilt);
+            assert!(
+                !observations
+                    .iter()
+                    .any(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::SevenDay),
+                "conflicting percentages should suppress 7d on snapshot ({first},{second}): {observations:?}"
+            );
+        }
     }
 }

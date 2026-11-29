@@ -320,11 +320,15 @@ per-field provenance without adding checkpoints. History records state known at
 commit; older delayed credit observations do not create backdated checkpoints or
 rewrite past states. Non-credit quota fields keep per-source change detection.
 
-Request events may carry nullable `funding` evidence. `included_estimated` and
-`credits_estimated` require a complete main-limit response matched to the
-request or turn. Connection-only WebSocket frames, incomplete meters, extra
-limit families, balance-only changes, and ambiguous turn ordering remain null.
-The field is an estimate of the response's quota state, not a billing receipt.
+Request events may carry nullable `funding` evidence. `included_estimated`
+requires both standard main-limit windows (`5h` and `7d`) to be present and
+below exhaustion matched to the request or turn, while `credits_estimated`
+triggers when all present main-limit windows are valid (including single-window
+plans such as 7d-only Pro), at least one present window is exhausted (`>= 100%`),
+and credit overage is permitted without a malformed or duplicate sibling slot.
+Connection-only WebSocket frames, partial or unexhausted single-window meters,
+extra limit families, balance-only changes, and ambiguous turn ordering remain
+null. The field is an estimate of the response's quota state, not a billing receipt.
 
 **Subscription display metadata.** OpenAI usage polls merge the plan and email
 from the usage response only after its account ID matches the current

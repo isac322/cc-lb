@@ -18,8 +18,9 @@ pub use cache::{
 };
 pub use event_kind::{ParseRequestEventKindError, RequestEventKind};
 pub use funding::{
-    ParseRequestFundingError, RequestFunding, codex_ws_frame_funding,
-    funding_from_codex_header_lookup, funding_from_header_snapshot, is_main_codex_quota_frame,
+    INVALID_CODEX_HEADER_SENTINEL, ParseRequestFundingError, RequestFunding,
+    codex_ws_frame_funding, fold_codex_header_value, funding_from_codex_header_lookup,
+    funding_from_header_snapshot, is_main_codex_quota_frame,
 };
 pub use header_snapshot::{CostBreakdown, HeaderSnapshot};
 pub use protocol::{ParseRequestProtocolError, RequestProtocol};

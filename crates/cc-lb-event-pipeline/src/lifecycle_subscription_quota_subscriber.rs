@@ -296,7 +296,11 @@ pub(crate) fn header_map_from_snapshot(snapshot: &HeaderSnapshot) -> HeaderMap {
         let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
             continue;
         };
-        let Ok(header_value) = HeaderValue::from_str(value) else {
+        let header_value = if value == cc_lb_request_log::INVALID_CODEX_HEADER_SENTINEL {
+            HeaderValue::from_bytes(b"\xff").expect("0xff is a valid opaque HeaderValue byte")
+        } else if let Ok(header_value) = HeaderValue::from_str(value) {
+            header_value
+        } else {
             continue;
         };
         map.insert(header_name, header_value);
@@ -498,5 +502,49 @@ mod tests {
 
         assert!(cache.records.lock().unwrap().is_empty());
         assert!(sink_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn snapshot_codex_credit_sentinel_suppresses_unified_quota_while_valid_denial_persists() {
+        let valid = HeaderSnapshot {
+            provider_headers: BTreeMap::from([
+                ("x-codex-credits-has-credits".to_owned(), "true".to_owned()),
+                (
+                    "x-codex-credits-limit-reached".to_owned(),
+                    "true".to_owned(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let valid_obs =
+            cc_lb_quota::parse_openai_codex_quota_headers(&header_map_from_snapshot(&valid));
+        let valid_unified = valid_obs
+            .iter()
+            .find(|obs| obs.window == SubscriptionQuotaWindow::Unified)
+            .expect("expected Unified observation for valid credit denial");
+        assert_eq!(
+            valid_unified.credits.as_ref().and_then(|c| c.limit_reached),
+            Some(true)
+        );
+        assert_eq!(valid_unified.fallback_available, Some(false));
+
+        let corrupted = HeaderSnapshot {
+            provider_headers: BTreeMap::from([
+                ("x-codex-credits-has-credits".to_owned(), "true".to_owned()),
+                (
+                    "x-codex-credits-limit-reached".to_owned(),
+                    cc_lb_request_log::INVALID_CODEX_HEADER_SENTINEL.to_owned(),
+                ),
+            ]),
+            ..Default::default()
+        };
+        let corrupted_obs =
+            cc_lb_quota::parse_openai_codex_quota_headers(&header_map_from_snapshot(&corrupted));
+        assert!(
+            !corrupted_obs
+                .iter()
+                .any(|obs| obs.window == SubscriptionQuotaWindow::Unified),
+            "corrupted sentinel must suppress Unified observation: {corrupted_obs:?}"
+        );
     }
 }

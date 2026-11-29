@@ -261,24 +261,18 @@ pub(crate) struct DeferredWebSocketLimitContext {
     pub(crate) reserved_upstream_id: Uuid,
     /// Bound admission limit subject revalidated by identity during resize.
     pub(crate) limit_subject: Option<AuthLimitSubject>,
-    /// Routed upstream whose Enterprise plan `RouteCompleted` already captured.
-    pub(crate) route_upstream_id: Uuid,
-    /// Enterprise plan captured alongside the active `RouteCompleted` event.
-    pub(crate) route_openai_enterprise_plan: bool,
     /// True when the reservation used a baseline/changed body and must resize even
     /// if the candidate upstream matches `reserved_upstream_id`.
     pub(crate) body_resize_pending: bool,
 }
 
 impl DeferredWebSocketLimitContext {
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         mut ctx: RequestContext,
         principal: Principal,
         cache_breakpoints: Vec<CacheBreakpoint>,
         reserved_upstream_id: Uuid,
         limit_subject: Option<AuthLimitSubject>,
-        route_openai_enterprise_plan: bool,
         body_resize_pending: bool,
     ) -> Self {
         // Reservation resizing reads `effective_body: &Arc<Value>`, never
@@ -292,8 +286,6 @@ impl DeferredWebSocketLimitContext {
             cache_breakpoints,
             reserved_upstream_id,
             limit_subject,
-            route_upstream_id: reserved_upstream_id,
-            route_openai_enterprise_plan,
             body_resize_pending,
         }
     }
@@ -2714,13 +2706,6 @@ impl ResponsesWebSocketGateway {
                     }
                     .to_owned(),
                 );
-                turn.prepared.route_info.openai_enterprise_plan = turn
-                    .prepared
-                    .deferred_limit_context
-                    .as_ref()
-                    .filter(|deferred| deferred.route_upstream_id == upstream_id)
-                    .map(|deferred| deferred.route_openai_enterprise_plan)
-                    .unwrap_or_else(|| self.lifecycle.is_openai_enterprise_upstream(upstream_id));
                 turn.prepared.route_info.route_ms = None;
                 turn.prepared.route_info.predicted_cache_read_tokens = None;
                 turn.prepared.route_info.matched_v3_cache_key = None;
@@ -2934,8 +2919,6 @@ impl ResponsesWebSocketGateway {
             turn.prepared.prompt_cache_observation_context = resized.cache_context;
             if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
                 deferred.reserved_upstream_id = upstream_id;
-                deferred.route_upstream_id = upstream_id;
-                deferred.route_openai_enterprise_plan = resized.openai_enterprise_plan;
                 if turn.deferred_unestablished.is_none() {
                     deferred.body_resize_pending = false;
                 }
@@ -5040,9 +5023,7 @@ impl ResponsesWebSocketGateway {
                             .is_some_and(|id| latency.provider_session_id.as_deref() == Some(id)))
                     .then_some(turn.matched_funding)
                     .flatten();
-                    let enterprise_plan = turn.prepared.route_info.openai_enterprise_plan;
                     cc_lb_pricing::PricingContext::openai_subscription(matched_funding)
-                        .with_enterprise_plan(enterprise_plan)
                 } else {
                     cc_lb_pricing::PricingContext::Api
                 };
@@ -19211,7 +19192,7 @@ pub(crate) mod tests {
         revalidate_ok.store(true, Ordering::SeqCst);
 
         // 3) Failover to OAuth succeeds when under caps and resizes against bound subject.
-        let ok_resize = lifecycle
+        let _ok_resize = lifecycle
             .resize_websocket_deferred_limit(
                 &auth,
                 &headers,
@@ -19223,7 +19204,6 @@ pub(crate) mod tests {
             )
             .await
             .expect("failover resize with valid revalidation succeeds");
-        assert!(!ok_resize.openai_enterprise_plan);
 
         // 4) Tightening the key's DB `limit_overrides` between admission and deferred resize
         //    must reject even though `same_ctx.limit_subject` still holds the admission-time record:
@@ -19339,7 +19319,8 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn ws_deferred_resize_and_assign_connection_keep_route_enterprise_plan_consistent() {
+    async fn ws_deferred_resize_and_assign_connection_exempt_openai_oauth_272k_while_api_key_applies_threshold()
+     {
         use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
         use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
         use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
@@ -19503,7 +19484,7 @@ pub(crate) mod tests {
             .create(
                 DIRECT_PRINCIPAL,
                 CreateParams {
-                    label: "ws-enterprise-consistency".to_owned(),
+                    label: "ws-oauth-272k-exemption".to_owned(),
                     description: None,
                     expires_at_unix_secs: None,
                     limit_overrides: Vec::new(),
@@ -19523,7 +19504,7 @@ pub(crate) mod tests {
             (Some(pipeline), DialectCache::Inherit),
         );
         // 500k output tokens at $10/M (exempt) = $5 = 5_000_000 micros; at $20/M (272k+) = 10_000_000 micros.
-        // Cap = 7_500_000 micros sits squarely between exempt and >272k surcharge.
+        // Cap = 7_500_000 micros sits squarely between OAuth exempt (~5.8M) and API key >272k surcharge (~18M).
         let pview = Arc::new(PrincipalView::for_tests(
             DIRECT_PRINCIPAL,
             true,
@@ -19545,11 +19526,12 @@ pub(crate) mod tests {
             .await
             .expect("auth");
 
-        let oauth_ent_id = Uuid::from_u128(0xE111);
+        let oauth_a_id = Uuid::from_u128(0xE111);
         let oauth_b_id = Uuid::from_u128(0xE222);
+        let api_key_id = Uuid::from_u128(0xE333);
         let upstreams = vec![
             UpstreamRecord {
-                id: oauth_ent_id,
+                id: oauth_a_id,
                 name: "oauth-a".to_owned(),
                 kind: StorageRecordKind::OpenaiOauth,
                 enabled: true,
@@ -19559,6 +19541,13 @@ pub(crate) mod tests {
                 id: oauth_b_id,
                 name: "oauth-b".to_owned(),
                 kind: StorageRecordKind::OpenaiOauth,
+                enabled: true,
+                ..Default::default()
+            },
+            UpstreamRecord {
+                id: api_key_id,
+                name: "api-key".to_owned(),
+                kind: StorageRecordKind::OpenaiApiKey,
                 enabled: true,
                 ..Default::default()
             },
@@ -19599,7 +19588,6 @@ pub(crate) mod tests {
             .signer_factory(Arc::new(DummySignerFactory))
             .principal_view(pview)
             .upstream_records(upstreams)
-            .openai_enterprise_upstreams(HashSet::from([oauth_ent_id]))
             .build();
         let dynamic_view = Arc::new(DynamicViewHolder::new(dynamic));
         let bus = Arc::new(InMemoryBus::new());
@@ -19639,25 +19627,18 @@ pub(crate) mod tests {
         let dispatch = gw
             .client_message(auth.clone(), frame)
             .await
-            .expect("Enterprise oauth-a stays exempt at admission (~5.8M < 7.5M cap)")
+            .expect("OpenaiOauth oauth-a stays exempt at admission (~5.8M < 7.5M cap)")
             .expect("dispatch");
-        assert!(
+        assert_eq!(
             gw.turns[&dispatch.turn_id]
                 .prepared
                 .route_info
-                .openai_enterprise_plan
+                .upstream_kind
+                .as_deref(),
+            Some("openai_oauth")
         );
 
-        // Flip dynamic view so BOTH oauth-a and oauth-b look non-Enterprise now!
-        let cur = dynamic_view.load();
-        dynamic_view.store(
-            DynamicViewBuilder::from_view(&cur)
-                .openai_enterprise_upstreams(HashSet::new())
-                .build(),
-        );
-
-        // Same-upstream resize (`body_resize_pending = true`) on `oauth_ent_id` MUST retain the
-        // already-emitted `RouteCompleted.openai_enterprise_plan = true` instead of flipping mid-flight.
+        // Same-upstream resize (`body_resize_pending = true`) on `oauth_a_id` stays exempt.
         let mut same_ctx = gw.turns[&dispatch.turn_id]
             .prepared
             .deferred_limit_context
@@ -19671,58 +19652,58 @@ pub(crate) mod tests {
             .expect("res")
             .id()
             .to_owned();
-        let resized_same = lifecycle
+        let _resized_same = lifecycle
             .resize_websocket_deferred_limit(
                 &auth,
                 &headers,
                 &same_ctx,
-                oauth_ent_id,
+                oauth_a_id,
                 &gw.turns[&dispatch.turn_id].body,
                 Some(&same_res_id),
                 None,
             )
             .await
-            .expect("same-upstream resize keeps captured Enterprise plan and fits under 7.5M cap");
-        assert!(resized_same.openai_enterprise_plan);
+            .expect("same-upstream OAuth resize stays exempt under 7.5M cap");
 
-        // Flip dynamic view AGAIN so `oauth_b_id` IS Enterprise, validate failover on `oauth_b_id`
-        // (under Enterprise exempt rate -> fits!), then flip view BACK to non-Enterprise BEFORE
-        // `assign_connection`: `RouteCompleted` emitted by `assign_connection` MUST carry `true`
-        // (matching the resize snapshot, not the post-resize view!).
-        dynamic_view.store(
-            DynamicViewBuilder::from_view(&dynamic_view.load())
-                .openai_enterprise_upstreams(HashSet::from([oauth_b_id]))
-                .build(),
-        );
+        // Failover to `api_key_id` MUST apply the >272K surcharge (~18M > 7.5M cap) and reject.
+        let api_err = gw
+            .validate_candidate_for_send(dispatch.turn_id, api_key_id, None, false)
+            .await
+            .expect_err(
+                "failover to OpenaiApiKey must apply >272K surcharge and reject under 7.5M cap",
+            );
+        assert_eq!(api_err.status, 429);
+        assert_eq!(api_err.code, "limit_rejected");
+
+        // Failover to `oauth_b_id` MUST remain exempt (~5.8M < 7.5M cap) and emit openai_oauth on assign.
         gw.validate_candidate_for_send(dispatch.turn_id, oauth_b_id, None, false)
             .await
-            .expect("failover to oauth-b sees Enterprise plan in resize snapshot");
-        dynamic_view.store(
-            DynamicViewBuilder::from_view(&dynamic_view.load())
-                .openai_enterprise_upstreams(HashSet::new())
-                .build(),
-        );
+            .expect("failover to OpenaiOauth oauth-b stays exempt under 7.5M cap");
         gw.assign_connection(dispatch.turn_id, 9, oauth_b_id, "oauth-b");
-        assert!(
+        assert_eq!(
             gw.turns[&dispatch.turn_id]
                 .prepared
                 .route_info
-                .openai_enterprise_plan,
-            "assign_connection must reuse the Enterprise plan validated during deferred resize"
+                .upstream_kind
+                .as_deref(),
+            Some("openai_oauth")
         );
 
         let routes = std::iter::from_fn(|| lifecycle_rx.try_recv().ok())
             .filter_map(|event| match event {
                 LifecycleEvent::RouteCompleted {
                     result: Ok(info), ..
-                } => Some((info.upstream_id, info.openai_enterprise_plan)),
+                } => Some((info.upstream_id, info.upstream_kind)),
                 _ => None,
             })
             .collect::<Vec<_>>();
         assert_eq!(
             routes,
-            vec![(oauth_ent_id, true), (oauth_b_id, true)],
-            "emitted RouteCompleted events must match resize-bound Enterprise plans"
+            vec![
+                (oauth_a_id, Some("openai_oauth".to_owned())),
+                (oauth_b_id, Some("openai_oauth".to_owned())),
+            ],
+            "emitted RouteCompleted events must reflect OAuth route and failover"
         );
 
         gw.fail_dispatch(
@@ -19861,7 +19842,6 @@ pub(crate) mod tests {
             Vec::new(),
             Uuid::nil(),
             None,
-            false,
             false,
         );
         assert!(deferred.ctx.body_bytes.is_empty());

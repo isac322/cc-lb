@@ -156,11 +156,8 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
     for slice in slices {
         let slice_context = match pricing_context {
             PricingContext::Api => PricingContext::Api,
-            PricingContext::OpenaiSubscription {
-                enterprise_plan, ..
-            } => PricingContext::OpenaiSubscription {
+            PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
-                enterprise_plan,
             },
         };
         let slice_cost = compute_usage_fields_cost_in_snapshot(
@@ -1181,8 +1178,7 @@ fn resolve_admission_rates_for_context<T>(
         tier.as_deref(),
         pricing_context,
     );
-    let skip_long_context =
-        subscription_rules::exempt_from_long_context_surcharge(&normalized, pricing_context);
+    let skip_long_context = subscription_rules::exempt_from_long_context_surcharge(pricing_context);
     let effective_tier = if speed_override.is_some() {
         None
     } else {

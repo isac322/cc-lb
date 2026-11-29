@@ -425,7 +425,6 @@ fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
-            openai_enterprise_plan: false,
         }),
         routing_trace: None,
     };
@@ -704,7 +703,6 @@ fn openai_oauth_routes_funding_failover_and_slices_price_with_subscription_rules
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         },
@@ -822,7 +820,6 @@ fn openai_oauth_fanout_slices_carry_per_slice_funding_across_included_credits_ro
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
-                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         },
@@ -963,7 +960,6 @@ fn openai_oauth_symmetric_headerless_and_credits_2xx_ambiguity_and_singleton_sli
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
-            openai_enterprise_plan: false,
         }),
         routing_trace: None,
     };
@@ -1170,7 +1166,6 @@ fn openai_oauth_terminal_funding_recovers_dropped_quota_frame_when_response_id_m
                         quota_urgency_7d: None,
                         quota_urgency_combined: None,
                         quota_warning_multiplier: None,
-                        openai_enterprise_plan: false,
                     }),
                     routing_trace: None,
                 },
@@ -1231,7 +1226,6 @@ fn openai_oauth_terminal_funding_recovers_dropped_quota_frame_when_response_id_m
                     funding: Some(RequestFunding::CreditsEstimated),
                     funding_response_id: Some("resp_ws_1".to_owned()),
                     upstream_kind: None,
-                    openai_enterprise_plan: false,
                     upstream_ttfb_ms: None,
                     protocol: None,
                 },
@@ -1318,7 +1312,6 @@ fn openai_oauth_terminal_funding_prices_credits_when_stream_completed_is_dropped
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
-                    openai_enterprise_plan: false,
                 }),
                 routing_trace: None,
             },
@@ -1384,7 +1377,6 @@ fn openai_oauth_terminal_funding_prices_credits_when_stream_completed_is_dropped
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: funding_response_id.map(str::to_owned),
                 upstream_kind: None,
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -1404,7 +1396,7 @@ fn openai_oauth_terminal_funding_prices_credits_when_stream_completed_is_dropped
 }
 
 #[test]
-fn openai_oauth_enterprise_route_skips_272k_threshold_band() {
+fn openai_oauth_route_skips_272k_threshold_band_while_api_key_applies_it() {
     use crate::catalog_parser::parse_litellm_json;
     use cc_lb_lifecycle::RouteInfo;
     use uuid::Uuid;
@@ -1436,10 +1428,10 @@ fn openai_oauth_enterprise_route_skips_272k_threshold_band() {
             &serde_json::to_vec(&catalog_json).unwrap(),
             &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
         )
-        .expect("parse openai enterprise catalog"),
+        .expect("parse openai long-context catalog"),
     );
 
-    let price_for = |enterprise_plan: bool| {
+    let price_for = |upstream_kind: &str| {
         let mut partial = Partial::new(std::time::Instant::now());
         merge(
             &mut partial,
@@ -1449,9 +1441,9 @@ fn openai_oauth_enterprise_route_skips_272k_threshold_band() {
                     cache_breakpoints: None,
                     cache_prefix_hash: None,
                     upstream_id: Uuid::nil(),
-                    upstream_name: "openai_oauth".to_owned(),
+                    upstream_name: upstream_kind.to_owned(),
                     model: Some("gpt-6.2-sol".to_owned()),
-                    upstream_kind: Some("openai_oauth".to_owned()),
+                    upstream_kind: Some(upstream_kind.to_owned()),
                     route_ms: None,
                     routing_trace: None,
                     predicted_cache_read_tokens: None,
@@ -1469,7 +1461,6 @@ fn openai_oauth_enterprise_route_skips_272k_threshold_band() {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
-                    openai_enterprise_plan: enterprise_plan,
                 }),
                 routing_trace: None,
             },
@@ -1489,8 +1480,8 @@ fn openai_oauth_enterprise_route_skips_272k_threshold_band() {
         compute_cost(&partial).unwrap().total_micros
     };
 
-    assert_eq!(price_for(true), Some(2_000_000));
-    assert_eq!(price_for(false), Some(3_500_000));
+    assert_eq!(price_for("openai_oauth"), Some(2_000_000));
+    assert_eq!(price_for("openai_api_key"), Some(3_500_000));
 }
 
 #[test]
@@ -1589,7 +1580,6 @@ fn openai_oauth_terminal_routed_context_recovers_dropped_route_and_rejects_unest
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: terminal_upstream_kind.map(str::to_owned),
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -1609,7 +1599,7 @@ fn openai_oauth_terminal_routed_context_recovers_dropped_route_and_rejects_unest
 }
 
 #[test]
-fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enterprise_plan() {
+fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover() {
     use crate::catalog_parser::parse_litellm_json;
     use cc_lb_lifecycle::{ParseInfo, RouteInfo, TerminationReason, UsageSnapshot, UsageSource};
     use uuid::Uuid;
@@ -1646,8 +1636,8 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
 
     let bus = super::tests::TestBus::new();
 
-    // Case 1: Attempt 1 delivered `openai_oauth` + `enterprise = true`; Attempt 2 failover
-    // `RouteCompleted` (`openai_oauth`, `enterprise = false`) dropped -> >272k surcharge applies.
+    // Case 1: Attempt 1 delivered `openai_oauth`; Attempt 2 failover `RouteCompleted` (`openai_key`)
+    // dropped on a >272k turn -> must apply >272k surcharge (3_500_000), NOT stale OAuth exemption (2_000_000).
     {
         let mut rx = bus.subscribe_lifecycle();
         let mut partials = HashMap::new();
@@ -1656,12 +1646,12 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
             &mut partials,
             16,
             LifecycleEvent::RouteCompleted {
-                event_id: "evt-ent-drop".to_owned(),
+                event_id: "evt-oauth-to-api-drop".to_owned(),
                 result: Ok(RouteInfo {
                     cache_breakpoints: None,
                     cache_prefix_hash: None,
                     upstream_id: Uuid::nil(),
-                    upstream_name: "ent".to_owned(),
+                    upstream_name: "oauth".to_owned(),
                     model: Some("gpt-6.2-sol".to_owned()),
                     upstream_kind: Some("openai_oauth".to_owned()),
                     route_ms: None,
@@ -1681,7 +1671,6 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
-                    openai_enterprise_plan: true,
                 }),
                 routing_trace: None,
             },
@@ -1691,7 +1680,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
             &mut partials,
             16,
             LifecycleEvent::UsageObserved {
-                event_id: "evt-ent-drop".to_owned(),
+                event_id: "evt-oauth-to-api-drop".to_owned(),
                 usage: UsageSnapshot {
                     input_tokens: 500_000,
                     output_tokens: 100_000,
@@ -1705,7 +1694,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
             &mut partials,
             16,
             LifecycleEvent::RequestTerminated {
-                event_id: "evt-ent-drop".to_owned(),
+                event_id: "evt-oauth-to-api-drop".to_owned(),
                 reason: TerminationReason::Success,
                 client_status: 200,
                 duration_ms: 1,
@@ -1727,8 +1716,7 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
-                upstream_kind: Some("openai_oauth".to_owned()),
-                openai_enterprise_plan: false,
+                upstream_kind: Some("openai_key".to_owned()),
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -1788,7 +1776,6 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
-                    openai_enterprise_plan: true,
                 }),
                 routing_trace: None,
             },
@@ -1836,7 +1823,6 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: Some("openai_key".to_owned()),
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -1949,7 +1935,6 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: None,
                 upstream_kind: Some("openai_oauth".to_owned()),
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
             },
@@ -2018,7 +2003,6 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
-                    openai_enterprise_plan: false,
                 }),
                 routing_trace: None,
             },
@@ -2085,7 +2069,6 @@ fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dr
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: Some("openai_oauth".to_owned()),
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::Http),
             },
@@ -2158,7 +2141,6 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
-            openai_enterprise_plan: false,
         }),
         routing_trace: None,
     };
@@ -2298,7 +2280,6 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                 funding: term_funding,
                 funding_response_id: term_resp_id.map(str::to_owned),
                 upstream_kind: Some("openai_oauth".to_owned()),
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
             },
@@ -2377,7 +2358,6 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: None,
                 upstream_kind: Some("openai_oauth".to_owned()),
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
             },
@@ -2453,7 +2433,6 @@ fn openai_oauth_terminal_attempt_overrides_prior_attempt_and_truncation_ambiguit
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: Some("openai_oauth".to_owned()),
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
             },

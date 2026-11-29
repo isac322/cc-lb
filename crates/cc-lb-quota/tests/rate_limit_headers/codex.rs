@@ -128,3 +128,124 @@ fn ignores_unrelated_codex_headers() {
         parse_openai_codex_quota_headers(&headers(&[("x-codex-plan-type", "plus",)])).is_empty()
     );
 }
+
+#[test]
+fn preserves_identical_repeated_denial_and_suppresses_conflicting_or_corrupt_credit_flags() {
+    use http::{HeaderMap, HeaderValue};
+
+    let base_headers = || {
+        let mut map = HeaderMap::new();
+        map.insert(
+            "x-codex-primary-window-minutes",
+            HeaderValue::from_static("10080"),
+        );
+        map.insert(
+            "x-codex-primary-used-percent",
+            HeaderValue::from_static("100"),
+        );
+        map.insert(
+            "x-codex-credits-has-credits",
+            HeaderValue::from_static("true"),
+        );
+        map
+    };
+
+    for (first, second) in [("true", "true"), ("True", "true"), ("1", "true")] {
+        let mut identical = base_headers();
+        identical.append(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_static(first),
+        );
+        identical.append(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_static(second),
+        );
+        let observations = parse_openai_codex_quota_headers(&identical);
+        assert!(
+            observations
+                .iter()
+                .any(|obs| obs.window == SubscriptionQuotaWindow::SevenDay)
+        );
+        let credits = observations
+            .iter()
+            .find(|obs| obs.window == SubscriptionQuotaWindow::Unified)
+            .expect("credit observation for identical repeated denial");
+        assert_eq!(credits.fallback_available, Some(false));
+        assert_eq!(
+            credits.credits.as_ref().and_then(|c| c.limit_reached),
+            Some(true)
+        );
+    }
+
+    let mut mixed_validity = HeaderMap::new();
+    mixed_validity.insert(
+        "x-codex-primary-window-minutes",
+        HeaderValue::from_static("10080"),
+    );
+    mixed_validity.insert(
+        "x-codex-primary-used-percent",
+        HeaderValue::from_static("100"),
+    );
+    mixed_validity.insert(
+        "x-codex-credits-limit-reached",
+        HeaderValue::from_static("true"),
+    );
+    mixed_validity.insert(
+        "x-codex-credits-unlimited",
+        HeaderValue::from_static("maybe"),
+    );
+    let mixed_obs = parse_openai_codex_quota_headers(&mixed_validity);
+    let mixed_credits = mixed_obs
+        .iter()
+        .find(|obs| obs.window == SubscriptionQuotaWindow::Unified)
+        .expect("mixed validity must preserve explicit credit denial");
+    assert_eq!(mixed_credits.fallback_available, Some(false));
+    assert_eq!(
+        mixed_credits.credits.as_ref().and_then(|c| c.limit_reached),
+        Some(true)
+    );
+    assert_eq!(
+        mixed_credits.credits.as_ref().and_then(|c| c.unlimited),
+        None
+    );
+
+    for (first, second) in [("true", "false"), ("false", "true")] {
+        let mut conflicting = base_headers();
+        conflicting.append(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_static(first),
+        );
+        conflicting.append(
+            "x-codex-credits-limit-reached",
+            HeaderValue::from_static(second),
+        );
+        let observations = parse_openai_codex_quota_headers(&conflicting);
+        assert!(
+            observations
+                .iter()
+                .any(|obs| obs.window == SubscriptionQuotaWindow::SevenDay)
+        );
+        assert!(
+            !observations
+                .iter()
+                .any(|obs| obs.window == SubscriptionQuotaWindow::Unified)
+        );
+    }
+
+    let mut non_utf8 = base_headers();
+    non_utf8.insert(
+        "x-codex-credits-limit-reached",
+        HeaderValue::from_bytes(b"\xff").unwrap(),
+    );
+    let observations = parse_openai_codex_quota_headers(&non_utf8);
+    assert!(
+        observations
+            .iter()
+            .any(|obs| obs.window == SubscriptionQuotaWindow::SevenDay)
+    );
+    assert!(
+        !observations
+            .iter()
+            .any(|obs| obs.window == SubscriptionQuotaWindow::Unified)
+    );
+}

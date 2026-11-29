@@ -36,7 +36,6 @@ impl SchedulerDispatch {
                 )
             })?;
         let model = keepalive_model(snapshot);
-        let openai_enterprise_plan = finalization.openai_enterprise_plan;
         let cost = if finalization.usage.provider_cost_unknown {
             ComputedCostBreakdown::unknown()
         } else {
@@ -47,8 +46,7 @@ impl SchedulerDispatch {
                 cc_lb_pricing::PricingContext::from_upstream_kind(
                     upstream.kind,
                     finalization.usage.funding,
-                )
-                .with_enterprise_plan(openai_enterprise_plan),
+                ),
             )
         };
         let actual_cost_micros = (cost.pricing_status == cc_lb_pricing::PricingStatus::Known)
@@ -150,7 +148,6 @@ impl SchedulerDispatch {
                 record,
                 thread_id,
                 upstream: &upstream,
-                openai_enterprise_plan,
                 model,
                 usage: &finalization.usage,
                 reservation_id,

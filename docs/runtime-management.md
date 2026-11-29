@@ -376,9 +376,9 @@ keys:
   response funding evidence rather than inheriting request-level credits when
   responses mix or omit quota headers.
 - **Long-context thresholds**: `above_*_tokens` threshold bands are skipped for
-  `gpt-6.1-sol` under `openai_oauth` and for `openai_oauth` upstreams whose
-  bound OAuth account identity verifies a ChatGPT Enterprise plan; API-key
-  traffic and non-Enterprise subscription accounts keep catalog threshold bands.
+  all `openai_oauth` subscriptions across all plans (both included usage and
+  credits overage, across all models); API-key traffic keeps catalog threshold
+  bands.
 - **Cache writes**: `openai_oauth` upstreams price reported cache-write tokens —
   including aggregate-only `cache_write_tokens` totals when the provider omits
   per-TTL splits — at `1x` the effective input rate rather than separate

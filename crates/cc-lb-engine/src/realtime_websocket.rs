@@ -523,7 +523,6 @@ pub struct RealtimeConnectionTimings {
 
 pub struct RealtimeWebSocketSession {
     pub(crate) upstream_kind: cc_lb_storage_api::upstream::UpstreamKind,
-    pub(crate) openai_enterprise_plan: bool,
     pub candidate: WebSocketCandidate,
     pub url: Url,
     pub headers: HeaderMap,
@@ -919,8 +918,7 @@ impl RealtimeWebSocketSession {
                 counts.cache_write_input_tokens_30m,
                 counts.cache_write_input_tokens_12h,
                 counts.service_tier.as_deref(),
-                cc_lb_pricing::PricingContext::from_upstream_kind(self.upstream_kind, None)
-                    .with_enterprise_plan(self.openai_enterprise_plan),
+                cc_lb_pricing::PricingContext::from_upstream_kind(self.upstream_kind, None),
             )
             .unwrap_or_else(cc_lb_pricing::ComputedCostBreakdown::unknown);
             engine.reconcile(
@@ -1437,7 +1435,6 @@ mod tests {
                 );
                 let session = super::RealtimeWebSocketSession {
                     upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
-                    openai_enterprise_plan: false,
                     candidate: crate::responses_websocket::WebSocketCandidate {
                         upstream_id: uuid::Uuid::nil(),
                         upstream_name: "embedded-realtime".to_owned(),
@@ -1983,7 +1980,6 @@ mod tests {
 
         let mut session = super::RealtimeWebSocketSession {
             upstream_kind: cc_lb_storage_api::upstream::UpstreamKind::OpenaiApiKey,
-            openai_enterprise_plan: false,
             candidate: crate::responses_websocket::WebSocketCandidate {
                 upstream_id: uuid::Uuid::nil(),
                 upstream_name: "realtime-ttfb".to_owned(),

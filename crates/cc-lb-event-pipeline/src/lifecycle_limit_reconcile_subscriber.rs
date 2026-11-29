@@ -821,7 +821,6 @@ mod tests {
                 funding: None,
                 funding_response_id: None,
                 upstream_kind: None,
-                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -898,7 +897,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -948,7 +946,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -988,7 +985,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -1056,7 +1052,6 @@ mod tests {
             funding: None,
             funding_response_id: None,
             upstream_kind: None,
-            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         }

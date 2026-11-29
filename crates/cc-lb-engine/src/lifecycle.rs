@@ -479,7 +479,6 @@ fn try_http_failover<'v, 'a>(
 
 pub(crate) struct ResizedWebSocketDeferredLimit {
     pub(crate) cache_context: Option<PromptCacheObservationContext>,
-    pub(crate) openai_enterprise_plan: bool,
 }
 
 impl Lifecycle {
@@ -969,12 +968,6 @@ impl Lifecycle {
         });
     }
 
-    pub(crate) fn is_openai_enterprise_upstream(&self, upstream_id: Uuid) -> bool {
-        self.dynamic_view
-            .load()
-            .is_openai_enterprise_upstream(upstream_id)
-    }
-
     /// Queue an already-received provider frame; this never reads a client body
     /// or dispatches upstream. Connection ownership is checked by the gateway.
     pub(crate) fn observe_websocket_quota_frame(
@@ -1298,8 +1291,7 @@ impl Lifecycle {
                 terminal,
                 None,
                 duration_to_ms(route_started.elapsed()),
-            )
-            .with_openai_enterprise_plan(view.is_openai_enterprise_upstream(selected_id));
+            );
             let model = effective_body
                 .get("model")
                 .and_then(Value::as_str)
@@ -1330,8 +1322,7 @@ impl Lifecycle {
                 });
             }
             let pricing_context =
-                cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None)
-                    .with_enterprise_plan(routed.openai_enterprise_plan);
+                cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None);
             let is_deferred_unestablished = matches!(
                 unknown_reasoning_plan,
                 WsUnknownReasoningPlan::DeferredUnestablished { .. }
@@ -1372,7 +1363,6 @@ impl Lifecycle {
                 routed.cache_bundle.cache_breakpoints.clone(),
                 selected_id,
                 limit_subject,
-                routed.openai_enterprise_plan,
                 is_deferred_unestablished,
             ));
             let explicit_store = body.get("store").and_then(Value::as_bool);
@@ -2072,11 +2062,6 @@ impl Lifecycle {
                     "selected upstream is unavailable",
                 )
             })?;
-        let openai_enterprise_plan = if upstream_id == deferred.route_upstream_id {
-            deferred.route_openai_enterprise_plan
-        } else {
-            view.is_openai_enterprise_upstream(upstream_id)
-        };
         let cache_context = prompt_cache_observation_context(
             &view,
             upstream_id,
@@ -2096,10 +2081,7 @@ impl Lifecycle {
             self.limit_subject_provider.as_ref(),
             reservation_id,
         ) else {
-            return Ok(ResizedWebSocketDeferredLimit {
-                cache_context,
-                openai_enterprise_plan,
-            });
+            return Ok(ResizedWebSocketDeferredLimit { cache_context });
         };
         let subject = match deferred.limit_subject.as_ref() {
             Some(bound) => {
@@ -2130,8 +2112,7 @@ impl Lifecycle {
             &deferred.cache_breakpoints,
             true,
         );
-        let pricing_context = cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None)
-            .with_enterprise_plan(openai_enterprise_plan);
+        let pricing_context = cc_lb_pricing::PricingContext::from_upstream_kind(record.kind, None);
         let (max_input_estimate, _sent_service_tier, _fanout_multiplier, cost_estimate) = self
             .compute_limit_reservation_inputs(
                 &deferred.ctx,
@@ -2149,10 +2130,7 @@ impl Lifecycle {
             max_input_estimate,
             cost_estimate,
         ) {
-            Ok(true) => Ok(ResizedWebSocketDeferredLimit {
-                cache_context,
-                openai_enterprise_plan,
-            }),
+            Ok(true) => Ok(ResizedWebSocketDeferredLimit { cache_context }),
             Ok(false) => Err(WebSocketError::new(
                 503,
                 "reservation_expired",
@@ -5006,8 +4984,7 @@ impl Lifecycle {
             selected_cache_matches.remove(&resolved_upstream_id),
             route_ms,
         )
-        .with_cache_bundle(cache_metadata.bundles.for_upstream(resolved_record).clone())
-        .with_openai_enterprise_plan(view.is_openai_enterprise_upstream(resolved_upstream_id));
+        .with_cache_bundle(cache_metadata.bundles.for_upstream(resolved_record).clone());
 
         emit_route_completed(observer.as_ref(), &routed, request_model.as_deref());
         let chat_fanout_n = (request_capability == ProviderCapability::OpenaiChatCompletions)
@@ -5156,8 +5133,7 @@ impl Lifecycle {
                 Some(0)
             };
             let pricing_context =
-                cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None)
-                    .with_enterprise_plan(routed.openai_enterprise_plan);
+                cc_lb_pricing::PricingContext::from_upstream_kind(routed.record.kind, None);
             let replacement_request = active_limit.as_ref().and_then(|limit| {
                 let capability =
                     classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);

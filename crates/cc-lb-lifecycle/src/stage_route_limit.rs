@@ -54,11 +54,6 @@ pub struct RouteInfo {
     pub quota_urgency_combined: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_warning_multiplier: Option<f64>,
-    /// Whether the selected `openai_oauth` upstream has verified ChatGPT
-    /// Enterprise plan evidence (exempts Codex traffic from the 272K context
-    /// threshold).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub openai_enterprise_plan: bool,
 }
 
 /// Reason routing failed.
