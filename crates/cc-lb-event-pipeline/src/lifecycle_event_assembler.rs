@@ -217,6 +217,7 @@ struct Partial {
     funding: Option<cc_lb_request_log::RequestFunding>,
     funding_response_id: Option<String>,
     funding_ambiguous: bool,
+    funding_2xx_seen: bool,
     funding_header_seen: bool,
     funding_attempt: u32,
     cache_breakpoints: Vec<RequestCacheBreakpoint>,
@@ -498,12 +499,12 @@ impl Partial {
     }
 
     fn pricing_context(&self) -> cc_lb_pricing::PricingContext {
+        let route = self.route.as_ref();
         cc_lb_pricing::PricingContext::from_upstream_kind_label(
-            self.route
-                .as_ref()
-                .and_then(|route| route.upstream_kind.as_deref()),
+            route.and_then(|route| route.upstream_kind.as_deref()),
             self.effective_funding(),
         )
+        .with_enterprise_plan(route.is_some_and(|route| route.openai_enterprise_plan))
     }
 
     // Display-only estimate for in-progress rows (authoritative `Priced` arrives
@@ -1233,6 +1234,8 @@ async fn handle_event(
         internal_errors,
         event_kind,
         funding_ambiguous,
+        funding,
+        funding_response_id,
         protocol,
         ..
     } = &event
@@ -1260,6 +1263,10 @@ async fn handle_event(
             partial.connection_reused = *connection_reused;
             partial.internal_errors = internal_errors.clone();
             partial.funding_ambiguous = *funding_ambiguous;
+            if !partial.funding_ambiguous && funding.is_some() {
+                partial.funding = *funding;
+                partial.funding_response_id = funding_response_id.clone();
+            }
             partial.io_timings = *io_timings;
             // Terminal-carried classification is the only metadata left when
             // `RequestStarted` was dropped on the writer channel.
@@ -1302,6 +1309,10 @@ async fn handle_event(
         partial.event_kind = partial.event_kind.or(*event_kind);
         partial.protocol = partial.protocol.or(*protocol);
         partial.funding_ambiguous |= *funding_ambiguous;
+        if !partial.funding_ambiguous && funding.is_some() {
+            partial.funding = *funding;
+            partial.funding_response_id = funding_response_id.clone();
+        }
         let expects_priced =
             partial.usage_seen && partial.model().is_some() && partial.cost.is_none();
         let termination = TerminationInfo {
@@ -1484,6 +1495,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.funding = None;
             partial.funding_response_id = None;
             partial.funding_ambiguous = false;
+            partial.funding_2xx_seen = false;
             partial.funding_header_seen = false;
             if attempt_num > 1 {
                 partial.upstream_response_status = None;
@@ -1552,17 +1564,24 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     .provider_headers
                     .keys()
                     .any(|key| key.starts_with("x-codex-"));
-                if has_codex_headers {
-                    let observed = cc_lb_request_log::funding_from_header_snapshot(&headers);
-                    if partial.funding_header_seen && partial.funding != observed {
+                let observed = if has_codex_headers {
+                    cc_lb_request_log::funding_from_header_snapshot(&headers)
+                } else {
+                    None
+                };
+                if partial.funding_2xx_seen {
+                    if partial.funding_header_seen != has_codex_headers
+                        || (has_codex_headers && partial.funding != observed)
+                    {
                         partial.funding_ambiguous = true;
-                    } else {
+                    }
+                } else {
+                    partial.funding_2xx_seen = true;
+                    partial.funding_header_seen = has_codex_headers;
+                    if has_codex_headers {
                         partial.funding = observed;
                         partial.funding_response_id = None;
                     }
-                    partial.funding_header_seen = true;
-                } else if partial.funding_header_seen {
-                    partial.funding_ambiguous = true;
                 }
             }
         }
@@ -2219,6 +2238,8 @@ mod tests {
         assert_eq!(partial.cost_options().total, Some(4242));
     }
 
+    static GLOBAL_CATALOG_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn cost_options_estimates_sliced_usage_using_pricing_slices() {
         use cc_lb_lifecycle::UsagePricingSlice;
@@ -2233,6 +2254,9 @@ mod tests {
         }
 
         const TEST_MODEL: &str = "test-sliced-estimate-model";
+        let _catalog_guard = GLOBAL_CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let prev = cc_lb_pricing::global_catalog().current();
         let _restore = RestoreCatalog(prev.clone());
         let mut snap = prev.as_ref().clone();
@@ -2303,6 +2327,9 @@ mod tests {
             }
         }
 
+        let _catalog_guard = GLOBAL_CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let prev = cc_lb_pricing::global_catalog().current();
         let _restore = RestoreCatalog(prev.clone());
         let mut snap = prev.as_ref().clone();
@@ -2351,6 +2378,7 @@ mod tests {
             quota_urgency_7d: None,
             quota_urgency_combined: None,
             quota_warning_multiplier: None,
+            openai_enterprise_plan: false,
         };
 
         let mut partial = Partial {
@@ -2460,6 +2488,304 @@ mod tests {
             Some(RequestFunding::CreditsEstimated)
         );
         assert!(!attempt_partial.funding_ambiguous);
+    }
+
+    #[test]
+    fn assembler_symmetric_headerless_and_credits_2xx_ambiguity_and_enterprise_long_context() {
+        use cc_lb_pricing::{
+            CatalogSnapshot, CatalogStatus, Pricing, ThresholdBand, ThresholdRate, TierRate,
+            UsdPerMillion,
+        };
+        use cc_lb_request_log::HeaderSnapshot;
+        use std::collections::BTreeMap;
+
+        struct RestoreCatalog(std::sync::Arc<CatalogSnapshot>);
+        impl Drop for RestoreCatalog {
+            fn drop(&mut self) {
+                cc_lb_pricing::global_catalog().install_snapshot(self.0.as_ref().clone());
+            }
+        }
+
+        let _catalog_guard = GLOBAL_CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = cc_lb_pricing::global_catalog().current();
+        let _restore = RestoreCatalog(prev.clone());
+        let mut snap = prev.as_ref().clone();
+        snap.status = CatalogStatus::Ok;
+        snap.models.insert(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                native: None,
+                by_tier: BTreeMap::from([(
+                    "ultrafast".to_owned(),
+                    TierRate {
+                        input_per_million_usd: UsdPerMillion::from_whole_usd(6),
+                        output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    },
+                )]),
+            },
+        );
+        snap.above_tokens_rates.insert(
+            "gpt-6.2-sol".to_owned(),
+            BTreeMap::from([(
+                272_000,
+                ThresholdBand {
+                    default: ThresholdRate {
+                        input_per_million_usd: Some(UsdPerMillion::from_whole_usd(4)),
+                        output_per_million_usd: Some(UsdPerMillion::from_whole_usd(15)),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )]),
+        );
+        cc_lb_pricing::global_catalog().install_snapshot(snap);
+
+        let route_with = |enterprise: bool| cc_lb_lifecycle::RouteInfo {
+            cache_breakpoints: None,
+            cache_prefix_hash: None,
+            upstream_id: uuid::Uuid::nil(),
+            upstream_name: "openai_oauth".to_owned(),
+            model: Some("gpt-6.2-sol".to_owned()),
+            upstream_kind: Some("openai_oauth".to_owned()),
+            route_ms: None,
+            routing_trace: None,
+            predicted_cache_read_tokens: None,
+            matched_v3_cache_key: None,
+            breakpoint_content_block_index: None,
+            matched_content_block_index: None,
+            lookback_distance: None,
+            predicted_cache_creation_tokens_5m: None,
+            predicted_cache_creation_tokens_1h: None,
+            token_estimate_source: None,
+            cache_value_micros: None,
+            formula_winner_upstream_id: None,
+            kept_upstream_id: None,
+            quota_urgency_5h: None,
+            quota_urgency_7d: None,
+            quota_urgency_combined: None,
+            quota_warning_multiplier: None,
+            openai_enterprise_plan: enterprise,
+        };
+        let started = |with_credits: Option<bool>| {
+            let mut headers = HeaderSnapshot::default();
+            if let Some(has_credits) = with_credits {
+                headers.provider_headers.insert(
+                    "x-codex-primary-window-minutes".to_owned(),
+                    "300".to_owned(),
+                );
+                headers
+                    .provider_headers
+                    .insert("x-codex-primary-used-percent".to_owned(), "100".to_owned());
+                headers.provider_headers.insert(
+                    "x-codex-secondary-window-minutes".to_owned(),
+                    "10080".to_owned(),
+                );
+                headers
+                    .provider_headers
+                    .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+                if has_credits {
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-balance".to_owned(), "2.0".to_owned());
+                }
+            }
+            LifecycleEvent::UpstreamResponseStarted {
+                event_id: eid("sym"),
+                status: 200,
+                headers,
+                observed_at_unix_millis: None,
+                bulkhead_wait_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                shape_ms: None,
+                sign_ms: None,
+                upstream_ttfb_ms: None,
+                protocol: None,
+            }
+        };
+
+        for order in [[None, Some(true)], [Some(true), None]] {
+            let mut partial = Partial {
+                usage: UsageSnapshot {
+                    input_tokens: 100_000,
+                    output_tokens: 100_000,
+                    service_tier: Some("ultrafast".to_owned()),
+                    ..Default::default()
+                },
+                usage_seen: true,
+                ..Default::default()
+            };
+            merge(
+                &mut partial,
+                LifecycleEvent::RouteCompleted {
+                    event_id: eid("sym"),
+                    result: Ok(route_with(false)),
+                    routing_trace: None,
+                },
+            );
+            merge(
+                &mut partial,
+                LifecycleEvent::UpstreamAttempt {
+                    event_id: eid("sym"),
+                    attempt_num: 1,
+                    upstream_id: uuid::Uuid::nil(),
+                },
+            );
+            merge(&mut partial, started(order[0]));
+            assert!(!partial.funding_ambiguous);
+            assert_eq!(
+                partial.cost_options().total,
+                Some(if order[0] == Some(true) {
+                    3_600_000
+                } else {
+                    7_200_000
+                })
+            );
+            merge(&mut partial, started(order[1]));
+            assert!(partial.funding_ambiguous);
+            assert_eq!(partial.effective_funding(), None);
+            assert_eq!(partial.cost_options().total, Some(7_200_000));
+        }
+
+        // Enterprise OAuth skips the 272k long-context band (500k*2 + 100k*10 = 2M vs 3.5M).
+        for (enterprise, expected) in [(true, 2_000_000), (false, 3_500_000)] {
+            let partial = Partial {
+                route: Some(route_with(enterprise)),
+                usage: UsageSnapshot {
+                    input_tokens: 500_000,
+                    output_tokens: 100_000,
+                    ..Default::default()
+                },
+                usage_seen: true,
+                ..Default::default()
+            };
+            assert_eq!(partial.cost_options().total, Some(expected));
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn assembler_terminal_funding_recovers_dropped_quota_frame_when_response_id_matches() {
+        use cc_lb_request_log::RequestFunding;
+
+        let (tx, rx) = mpsc::channel(16);
+        let store = Arc::new(CapturingStore::default());
+        let handle = spawn_request_event_assembler(rx, store.clone(), None, noop_metrics());
+
+        for (tag, session_id, funding_ambiguous) in [
+            ("match", "resp_ws_1", false),
+            ("mismatch", "resp_ws_other", false),
+            ("ambiguous", "resp_ws_1", true),
+        ] {
+            let id = eid(tag);
+            tx.send(LifecycleEvent::RequestStarted {
+                event_id: id.clone(),
+                request_id: format!("req-{tag}"),
+                ts_ms: 1_730_000_000_000,
+                stream: true,
+                source_kind: None,
+                source_ref_id: None,
+                event_kind: None,
+                protocol: None,
+            })
+            .await
+            .unwrap();
+            tx.send(LifecycleEvent::RouteCompleted {
+                event_id: id.clone(),
+                result: Ok(cc_lb_lifecycle::RouteInfo {
+                    cache_breakpoints: None,
+                    cache_prefix_hash: None,
+                    upstream_id: uuid::Uuid::nil(),
+                    upstream_name: "openai_oauth".to_owned(),
+                    model: Some("gpt-6.2-sol".to_owned()),
+                    upstream_kind: Some("openai_oauth".to_owned()),
+                    route_ms: None,
+                    routing_trace: None,
+                    predicted_cache_read_tokens: None,
+                    matched_v3_cache_key: None,
+                    breakpoint_content_block_index: None,
+                    matched_content_block_index: None,
+                    lookback_distance: None,
+                    predicted_cache_creation_tokens_5m: None,
+                    predicted_cache_creation_tokens_1h: None,
+                    token_estimate_source: None,
+                    cache_value_micros: None,
+                    formula_winner_upstream_id: None,
+                    kept_upstream_id: None,
+                    quota_urgency_5h: None,
+                    quota_urgency_7d: None,
+                    quota_urgency_combined: None,
+                    quota_warning_multiplier: None,
+                    openai_enterprise_plan: false,
+                }),
+                routing_trace: None,
+            })
+            .await
+            .unwrap();
+            tx.send(LifecycleEvent::StreamCompleted {
+                event_id: id.clone(),
+                result: Ok(StreamSuccess {
+                    provider_session_id: Some(session_id.to_owned()),
+                    ..StreamSuccess::default()
+                }),
+            })
+            .await
+            .unwrap();
+            tx.send(LifecycleEvent::RequestTerminated {
+                event_id: id,
+                reason: TerminationReason::Success,
+                client_status: 200,
+                duration_ms: 10,
+                request_body_read_ms: None,
+                request_body_bytes: None,
+                finalize_ms: None,
+                first_body_chunk_ms: None,
+                first_content_delta_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                internal_errors: Vec::new(),
+                proxy_setup_ms: None,
+                setup_timings: Default::default(),
+                io_timings: Default::default(),
+                upstream_body_ms: None,
+                event_kind: None,
+                funding_ambiguous,
+                funding: Some(RequestFunding::CreditsEstimated),
+                funding_response_id: Some("resp_ws_1".to_owned()),
+                upstream_ttfb_ms: None,
+                protocol: None,
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        handle.shutdown().await;
+
+        let rows = store.rows.lock().unwrap();
+        assert_eq!(rows.len(), 3);
+        let funding_for = |req_id: &str| {
+            rows.iter()
+                .find(|row| row.request_id == req_id)
+                .unwrap()
+                .funding
+        };
+        assert_eq!(
+            funding_for("req-match"),
+            Some(RequestFunding::CreditsEstimated)
+        );
+        assert_eq!(funding_for("req-mismatch"), None);
+        assert_eq!(funding_for("req-ambiguous"), None);
     }
 
     #[test]
@@ -2657,6 +2983,8 @@ mod tests {
                 upstream_body_ms: None,
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -2733,6 +3061,8 @@ mod tests {
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -2766,6 +3096,8 @@ mod tests {
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -2857,6 +3189,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -2929,6 +3263,8 @@ mod tests {
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -2991,6 +3327,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3044,6 +3382,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3097,6 +3437,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3139,6 +3481,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3184,6 +3528,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3233,6 +3579,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3287,6 +3635,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: Some(RequestEventKind::Messages),
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3348,6 +3698,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3413,6 +3765,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3463,6 +3817,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         }
@@ -3769,6 +4125,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3809,6 +4167,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3862,6 +4222,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3938,6 +4300,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3985,6 +4349,8 @@ mod tests {
             upstream_body_ms: Some(4),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -4231,6 +4597,8 @@ mod tests {
                 finalize_ms: None,
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -4542,6 +4910,8 @@ mod tests {
                 upstream_body_ms: None,
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -4615,6 +4985,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -4696,6 +5068,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         })
@@ -4839,6 +5212,8 @@ mod tests {
                 upstream_body_ms: None,
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -4950,6 +5325,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -5103,6 +5480,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         })
@@ -5200,6 +5578,8 @@ mod tests {
             upstream_body_ms: Some(12),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -5395,6 +5775,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -5490,6 +5872,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         });
@@ -5524,6 +5907,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         });
@@ -5902,6 +6287,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         }
@@ -6989,6 +7376,8 @@ mod tests {
                     upstream_body_ms: None,
                     event_kind: None,
                     funding_ambiguous: false,
+                    funding: None,
+                    funding_response_id: None,
                     upstream_ttfb_ms: None,
                     protocol,
                 },
@@ -7048,6 +7437,8 @@ mod tests {
                     upstream_body_ms: Some(50),
                     event_kind: None,
                     funding_ambiguous: false,
+                    funding: None,
+                    funding_response_id: None,
                     protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
                 },
             )
@@ -7134,6 +7525,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             protocol: None,
         });
         assert_eq!(bus.assembler_overflow_in_flight(), 5);

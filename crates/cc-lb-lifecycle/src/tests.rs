@@ -63,6 +63,8 @@ fn request_terminated_preserves_nested_io_timings() {
         internal_errors: Vec::new(),
         event_kind: None,
         funding_ambiguous: false,
+        funding: None,
+        funding_response_id: None,
         protocol: None,
     };
 
@@ -210,6 +212,8 @@ fn kind_labels_cover_every_variant() {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         }

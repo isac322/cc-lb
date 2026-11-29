@@ -3195,6 +3195,24 @@ fn install_test_pricing() {
             by_tier: std::collections::BTreeMap::new(),
         },
     );
+    models.insert(
+        "gpt-6.2-sol".to_owned(),
+        Pricing {
+            native: None,
+            model: "gpt-6.2-sol".to_owned(),
+            input_per_million_usd: UsdPerMillion::from_whole_usd(10),
+            output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+            input_image_per_million_usd: None,
+            output_image_per_million_usd: None,
+            by_tier: std::collections::BTreeMap::from([(
+                "ultrafast".to_owned(),
+                cc_lb_pricing::TierRate {
+                    input_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                },
+            )]),
+        },
+    );
     global_catalog().install_snapshot(CatalogSnapshot {
         payload_hash: String::new(),
         fetched_at_ms: 0,
@@ -6541,4 +6559,183 @@ async fn usage_prune_continuation_enqueue_failure_returns_retryable_error() {
         !err.is_fatal_retry_error(),
         "continuation enqueue failure must remain retryable: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn openai_oauth_renewal_credits_headers_price_at_api_tier_across_all_surfaces() {
+    use cc_lb_control::api_keys::limit_engine::RejectReason;
+    use cc_lb_control::event_bus::RequestEventUpdate;
+    use cc_lb_request_log::RequestFunding;
+
+    install_test_pricing();
+
+    let mut credits_headers = ::http::HeaderMap::new();
+    credits_headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+    credits_headers.insert("x-codex-primary-used-percent", "100".parse().unwrap());
+    credits_headers.insert("x-codex-secondary-window-minutes", "10080".parse().unwrap());
+    credits_headers.insert("x-codex-secondary-used-percent", "50".parse().unwrap());
+    credits_headers.insert("x-codex-credits-has-credits", "true".parse().unwrap());
+    credits_headers.insert("x-codex-credits-balance", "5.00".parse().unwrap());
+
+    let response_body = serde_json::json!({
+        "id": "resp_renewal_credits",
+        "service_tier": "ultrafast",
+        "usage": {
+            "input_tokens": 1000,
+            "output_tokens": 500,
+            "input_tokens_details": { "cached_tokens": 0 }
+        }
+    });
+
+    for (headers, expected_funding, expected_total, expected_in, expected_out) in [
+        (
+            credits_headers,
+            Some(RequestFunding::CreditsEstimated),
+            45_000_i64,
+            30_000_i64,
+            15_000_i64,
+        ),
+        (
+            ::http::HeaderMap::new(),
+            None,
+            90_000_i64,
+            60_000_i64,
+            30_000_i64,
+        ),
+    ] {
+        let fixture = Fixture::new_with_upstream_kind(UpstreamKind::OpenaiOauth).await;
+        enable_openai_responses_keepalive(&fixture);
+        fixture
+            .http
+            .return_responses_sse_with_headers(response_body.clone(), headers);
+
+        let cap_micros = 200_000_i64;
+        let key_id = create_accounting_key(&fixture, LimitKind::CostUsd, cap_micros).await;
+        let bus = fixture.event_bus();
+        let pricing_rx = bus.attach_lifecycle_pricing(64);
+        let assembler_rx = bus.attach_lifecycle_assembler(64);
+        let mut lifecycle_rx = bus.subscribe_lifecycle();
+        let mut updates_rx = bus.subscribe();
+        let pricing = cc_lb_pricing::spawn_lifecycle_pricing_subscriber(
+            pricing_rx,
+            bus.clone() as Arc<dyn RequestEventBus>,
+        );
+        let assembler =
+            cc_lb_event_pipeline::lifecycle_event_assembler::spawn_request_event_assembler(
+                assembler_rx,
+                fixture.storage.clone(),
+                Some(bus.clone() as Arc<dyn RequestEventBus>),
+                Arc::new(cc_lb_observability::NoopMetricsHook),
+            );
+
+        let limit_engine = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(SystemClock),
+        );
+        let pusher: Arc<dyn CacheKeepaliveTaskPusher> = Arc::new(fixture.backend.backend.clone());
+        let mut request = fixture.enqueue_request();
+        request.accounting_key_id = Some(key_id.clone());
+        request.snapshot = RequestSnapshot::capture_openai(
+            url::Url::parse("https://chatgpt.com/backend-api/codex/responses").expect("openai url"),
+            ::http::Method::POST,
+            ::http::HeaderMap::new(),
+            bytes::Bytes::from_static(
+                br#"{"model":"gpt-6.2-sol","input":"hi","max_output_tokens":32,"stream":true,"service_tier":"ultrafast"}"#,
+            ),
+            fixture.upstream_id,
+            cc_lb_storage_api::CacheTtl::Ttl30m,
+            524_288,
+        )
+        .expect("capture openai snapshot");
+        fixture
+            .enqueuer(pusher.clone())
+            .enqueue_cache_keepalive(request)
+            .await
+            .expect("enqueue OpenaiOauth renewal");
+        let job = fixture.pending_keepalive_job(1).await;
+        let dispatch = fixture.dispatch_with_limit_engine(pusher, limit_engine.clone());
+        assert!(matches!(
+            dispatch
+                .dispatch_cache_keepalive(job)
+                .await
+                .expect("dispatch OpenaiOauth renewal"),
+            JobOutcome::Done
+        ));
+
+        let inline = stored_request_events(&fixture).await.remove(0);
+        assert_eq!(inline.funding, expected_funding);
+        assert_eq!(inline.cost_usd_micros, Some(expected_total));
+        assert_eq!(inline.cost_input_micros, Some(expected_in));
+        assert_eq!(inline.cost_output_micros, Some(expected_out));
+
+        let turn_cost: (Option<i64>,) = sqlx::query_as(
+            "SELECT CASE WHEN cost_known != 0 THEN cost_micros END FROM cache_keepalive_turns",
+        )
+        .fetch_one(fixture.storage.pool())
+        .await
+        .expect("read keepalive turn cost");
+        assert_eq!(turn_cost.0, Some(expected_total));
+
+        let key = KeyStore::new(fixture.storage.clone())
+            .get("principal", &key_id)
+            .await
+            .expect("load accounting key")
+            .expect("accounting key exists");
+        let view = fixture.dynamic_view().load();
+        let remaining = cap_micros - expected_total;
+        assert!(
+            matches!(
+                limit_engine.reserve(
+                    view.principal_view.as_ref(),
+                    &key,
+                    "principal",
+                    "gpt-6.2-sol",
+                    Some(0),
+                    0,
+                    Some(remaining + 1),
+                ),
+                Err(RejectReason::CostRateLimit)
+            ),
+            "expected remaining CostUsd headroom of {remaining}"
+        );
+        let _probe = limit_engine
+            .reserve(
+                view.principal_view.as_ref(),
+                &key,
+                "principal",
+                "gpt-6.2-sol",
+                Some(0),
+                0,
+                Some(remaining),
+            )
+            .expect("exact remaining CostUsd headroom should be admissible");
+
+        pricing.shutdown().await;
+        assembler.shutdown().await;
+
+        let priced = std::iter::from_fn(|| lifecycle_rx.try_recv().ok()).find_map(|event| {
+            if let LifecycleEvent::Priced { cost, .. } = event {
+                Some(cost)
+            } else {
+                None
+            }
+        });
+        assert_eq!(
+            priced.expect("Priced event emitted").total_micros,
+            Some(expected_total)
+        );
+
+        let finals = std::iter::from_fn(|| updates_rx.try_recv().ok())
+            .filter_map(|update| {
+                if let RequestEventUpdate::Final(final_) = update {
+                    Some(final_.event)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(finals.len(), 1);
+        assert_eq!(finals[0].funding, expected_funding);
+        assert_eq!(finals[0].cost_usd_micros, Some(expected_total));
+    }
 }

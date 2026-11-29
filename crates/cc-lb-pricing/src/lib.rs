@@ -156,8 +156,11 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
     for slice in slices {
         let slice_context = match pricing_context {
             PricingContext::Api => PricingContext::Api,
-            PricingContext::OpenaiSubscription { funding } => PricingContext::OpenaiSubscription {
-                funding: slice.funding.or(funding),
+            PricingContext::OpenaiSubscription {
+                enterprise_plan, ..
+            } => PricingContext::OpenaiSubscription {
+                funding: slice.funding,
+                enterprise_plan,
             },
         };
         let slice_cost = compute_usage_fields_cost_in_snapshot(

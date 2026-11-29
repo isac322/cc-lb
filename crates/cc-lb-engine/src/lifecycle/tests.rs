@@ -9961,6 +9961,34 @@ fn fanout_usage_aggregation_is_order_independent_for_mixed_tiers() {
     assert_eq!(reversed.pricing_slices.len(), 2);
 }
 
+#[test]
+fn fanout_usage_aggregation_preserves_singleton_pricing_slice_and_funding() {
+    use super::types::aggregate_fanout_usage_counts;
+    use cc_lb_request_log::RequestFunding;
+
+    for funding in [Some(RequestFunding::IncludedEstimated), None] {
+        let single_call = UsageCounts {
+            present: true,
+            billable_present: true,
+            input_tokens: 150,
+            output_tokens: 30,
+            service_tier: Some("ultrafast".to_owned()),
+            funding,
+            ..UsageCounts::default()
+        };
+        let aggregated =
+            aggregate_fanout_usage_counts(&[single_call]).expect("singleton aggregation");
+        assert_eq!(aggregated.pricing_slices.len(), 1);
+        assert_eq!(aggregated.pricing_slices[0].input_tokens, 150);
+        assert_eq!(aggregated.pricing_slices[0].output_tokens, 30);
+        assert_eq!(
+            aggregated.pricing_slices[0].service_tier.as_deref(),
+            Some("ultrafast")
+        );
+        assert_eq!(aggregated.pricing_slices[0].funding, funding);
+    }
+}
+
 #[tokio::test]
 async fn openai_oauth_truncation_retry_inspection_error_retains_prior_attempt_sent_service_tier() {
     struct AttemptTierDialect {

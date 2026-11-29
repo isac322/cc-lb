@@ -82,11 +82,13 @@ struct Partial {
     last_activity_at: Option<Instant>,
     model: Option<String>,
     upstream_kind: Option<String>,
+    openai_enterprise_plan: bool,
     service_tier: Option<String>,
     funding_attempt: u32,
     funding: Option<cc_lb_request_log::RequestFunding>,
     funding_response_id: Option<String>,
     funding_ambiguous: bool,
+    funding_2xx_seen: bool,
     funding_header_seen: bool,
     provider_session_id: Option<String>,
     input_tokens: u64,
@@ -181,11 +183,18 @@ fn handle_event(
     }
 
     if let LifecycleEvent::RequestTerminated {
-        funding_ambiguous, ..
+        funding_ambiguous,
+        funding,
+        funding_response_id,
+        ..
     } = event
     {
         if let Some(mut partial) = partials.remove(&event_id) {
             partial.funding_ambiguous |= funding_ambiguous;
+            if !partial.funding_ambiguous && funding.is_some() {
+                partial.funding = funding;
+                partial.funding_response_id = funding_response_id;
+            }
             if let Some(breakdown) = compute_cost(&partial) {
                 bus.publish_lifecycle(LifecycleEvent::Priced {
                     event_id: event_id.clone(),
@@ -234,6 +243,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             result: Ok(info), ..
         } => {
             partial.upstream_kind = info.upstream_kind;
+            partial.openai_enterprise_plan = info.openai_enterprise_plan;
             if let Some(model) = info.model {
                 partial.model = Some(model);
             }
@@ -243,6 +253,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.funding = None;
             partial.funding_response_id = None;
             partial.funding_ambiguous = false;
+            partial.funding_2xx_seen = false;
             partial.funding_header_seen = false;
         }
         LifecycleEvent::RequestFundingObserved {
@@ -280,17 +291,24 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     .provider_headers
                     .keys()
                     .any(|key| key.starts_with("x-codex-"));
-                if has_codex_headers {
-                    let observed = cc_lb_request_log::funding_from_header_snapshot(&headers);
-                    if partial.funding_header_seen && partial.funding != observed {
+                let observed = if has_codex_headers {
+                    cc_lb_request_log::funding_from_header_snapshot(&headers)
+                } else {
+                    None
+                };
+                if partial.funding_2xx_seen {
+                    if partial.funding_header_seen != has_codex_headers
+                        || (has_codex_headers && partial.funding != observed)
+                    {
                         partial.funding_ambiguous = true;
-                    } else {
+                    }
+                } else {
+                    partial.funding_2xx_seen = true;
+                    partial.funding_header_seen = has_codex_headers;
+                    if has_codex_headers {
                         partial.funding = observed;
                         partial.funding_response_id = None;
                     }
-                    partial.funding_header_seen = true;
-                } else if partial.funding_header_seen {
-                    partial.funding_ambiguous = true;
                 }
             }
         }
@@ -350,7 +368,8 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
     let pricing_context = crate::PricingContext::from_upstream_kind_label(
         partial.upstream_kind.as_deref(),
         partial.effective_funding(),
-    );
+    )
+    .with_enterprise_plan(partial.openai_enterprise_plan);
     let breakdown = if partial.cache_write_evidence
         != Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
         && !partial.pricing_slices.is_empty()
@@ -680,6 +699,7 @@ mod tests {
                     quota_urgency_7d: None,
                     quota_urgency_combined: None,
                     quota_warning_multiplier: None,
+                    openai_enterprise_plan: false,
                 }),
                 routing_trace: None,
             })
@@ -716,6 +736,8 @@ mod tests {
                 upstream_body_ms: None,
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -766,6 +788,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -815,6 +839,7 @@ mod tests {
                 quota_urgency_7d: None,
                 quota_urgency_combined: None,
                 quota_warning_multiplier: None,
+                openai_enterprise_plan: false,
             }),
             routing_trace: None,
         })
@@ -856,6 +881,8 @@ mod tests {
             upstream_body_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -976,6 +1003,8 @@ mod tests {
                             upstream_body_ms: None,
                             event_kind: None,
                             funding_ambiguous: false,
+                            funding: None,
+                            funding_response_id: None,
                             upstream_ttfb_ms: None,
                             protocol: None,
                         },

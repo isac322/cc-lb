@@ -2567,6 +2567,8 @@ mod tests {
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 protocol: None,
             });
 

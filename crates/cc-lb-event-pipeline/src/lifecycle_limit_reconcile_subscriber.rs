@@ -817,6 +817,8 @@ mod tests {
                 finalize_ms: None,
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -889,6 +891,8 @@ mod tests {
             finalize_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -934,6 +938,8 @@ mod tests {
             finalize_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -969,6 +975,8 @@ mod tests {
             finalize_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -1032,6 +1040,8 @@ mod tests {
             finalize_ms: None,
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             upstream_ttfb_ms: None,
             protocol: None,
         }

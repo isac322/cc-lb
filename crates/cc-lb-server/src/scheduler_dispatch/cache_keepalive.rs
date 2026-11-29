@@ -305,6 +305,46 @@ impl SchedulerDispatch {
         }
     }
 
+    pub(super) async fn is_openai_enterprise_upstream(
+        &self,
+        upstream: &cc_lb_storage_api::upstream::UpstreamRecord,
+    ) -> bool {
+        if upstream.kind != cc_lb_storage_api::upstream::UpstreamKind::OpenaiOauth {
+            return false;
+        }
+        let view = self.dynamic_view.load();
+        if view.is_openai_enterprise_upstream(upstream.id) {
+            return true;
+        }
+        if view
+            .upstreams_snapshot()
+            .iter()
+            .any(|record| record.id == upstream.id)
+        {
+            return false;
+        }
+        let Some(tokens) = upstream
+            .oauth_credentials
+            .as_ref()
+            .and_then(|credentials| credentials.decrypt(&self.aead, upstream.id.as_bytes()).ok())
+        else {
+            return false;
+        };
+        let raw_bootstrap = self
+            .storage
+            .get_upstream_subscription_metadata(upstream.id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|record| record.raw_bootstrap);
+        let plan = cc_lb_oauth_protocol::openai_verified_plan(
+            tokens.account_id.as_deref(),
+            &tokens.access_token,
+            raw_bootstrap.as_deref(),
+        );
+        cc_lb_oauth_protocol::is_openai_enterprise_plan(plan.as_deref())
+    }
+
     pub(super) async fn reserve_cache_keepalive(
         &self,
         record: &CacheKeepaliveSessionRecord,
@@ -329,16 +369,20 @@ impl SchedulerDispatch {
         } else {
             0
         };
-        let upstream_kind = cc_lb_storage_api::UpstreamStore::get_by_id(
+        let upstream = cc_lb_storage_api::UpstreamStore::get_by_id(
             self.storage.as_ref(),
             snapshot.upstream_id,
         )
         .await
-        .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?
-        .map(|upstream| upstream.kind);
-        let pricing_context = upstream_kind.map_or(cc_lb_pricing::PricingContext::Api, |kind| {
-            cc_lb_pricing::PricingContext::from_upstream_kind(kind, None)
-        });
+        .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?;
+        let pricing_context = match upstream.as_ref() {
+            Some(upstream) => {
+                let enterprise_plan = self.is_openai_enterprise_upstream(upstream).await;
+                cc_lb_pricing::PricingContext::from_upstream_kind(upstream.kind, None)
+                    .with_enterprise_plan(enterprise_plan)
+            }
+            None => cc_lb_pricing::PricingContext::Api,
+        };
         let input_estimate = snapshot.cache_input_token_estimate();
         let service_tier = snapshot.keepalive_service_tier();
         let cost_estimate_micros = self

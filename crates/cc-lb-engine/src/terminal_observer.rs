@@ -412,6 +412,7 @@ struct Inner {
     /// instead of reaching the bus.
     authn_reached: AtomicBool,
     funding_ambiguous: AtomicBool,
+    funding_recorded: AtomicBool,
     funding_attempt: AtomicU32,
     started_unix_ms: u64,
     started: Instant,
@@ -463,6 +464,8 @@ struct TerminalState {
     first_body_chunk_ms: Option<u64>,
     finalize_ms: Option<u64>,
     request_started_emitted: bool,
+    funding: Option<cc_lb_request_log::RequestFunding>,
+    funding_response_id: Option<String>,
     /// Lifecycle events emitted before the request reached authentication.
     /// Flushed to the bus in order by `mark_authn_reached`, or discarded if
     /// the request terminates first.
@@ -495,6 +498,7 @@ impl LifecycleContext {
                 finalized: AtomicBool::new(false),
                 authn_reached: AtomicBool::new(false),
                 funding_ambiguous: AtomicBool::new(false),
+                funding_recorded: AtomicBool::new(false),
                 funding_attempt: AtomicU32::new(1),
                 authentication_completed_emitted: AtomicBool::new(false),
                 limit_reservation: Mutex::new(None),
@@ -551,6 +555,33 @@ impl LifecycleContext {
 
     pub(crate) fn set_protocol(&self, protocol: cc_lb_request_log::RequestProtocol) {
         self.lock_state().protocol = Some(protocol);
+    }
+
+    pub(crate) fn record_attempt_funding(
+        &self,
+        attempt_num: u32,
+        funding: Option<cc_lb_request_log::RequestFunding>,
+        response_id: Option<String>,
+    ) {
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock_state();
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        if funding.is_none() && state.funding.is_some() {
+            self.inner.funding_ambiguous.store(true, Ordering::Release);
+            state.funding = None;
+            state.funding_response_id = None;
+            self.inner.funding_recorded.store(false, Ordering::Release);
+        } else {
+            state.funding = funding;
+            state.funding_response_id = response_id;
+            self.inner
+                .funding_recorded
+                .store(funding.is_some(), Ordering::Release);
+        }
     }
 
     pub(crate) fn stream_requested(&self) -> bool {
@@ -1086,6 +1117,14 @@ impl Inner {
             LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
                 self.funding_attempt.store(*attempt_num, Ordering::Release);
                 self.funding_ambiguous.store(false, Ordering::Release);
+                if self.funding_recorded.swap(false, Ordering::AcqRel) {
+                    let mut state = self
+                        .state
+                        .lock()
+                        .expect("terminal observer state mutex poisoned");
+                    state.funding = None;
+                    state.funding_response_id = None;
+                }
             }
             LifecycleEvent::RequestFundingObserved {
                 attempt_num,
@@ -1093,6 +1132,21 @@ impl Inner {
                 ..
             } if *attempt_num == self.funding_attempt.load(Ordering::Acquire) => {
                 self.funding_ambiguous.store(true, Ordering::Release);
+            }
+            LifecycleEvent::RequestFundingObserved {
+                attempt_num,
+                funding: Some(funding),
+                response_id,
+                ambiguous: false,
+                ..
+            } if *attempt_num == self.funding_attempt.load(Ordering::Acquire) => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                state.funding = Some(*funding);
+                state.funding_response_id = response_id.clone();
+                self.funding_recorded.store(true, Ordering::Release);
             }
             LifecycleEvent::UpstreamQuotaFrameObserved {
                 matched_response_id: None,
@@ -1161,6 +1215,13 @@ impl Inner {
             for event in pending {
                 self.bus.publish_lifecycle(event);
             }
+            let funding_ambiguous = self.funding_ambiguous.load(Ordering::Acquire);
+            let funding = (!funding_ambiguous).then_some(state.funding).flatten();
+            let funding_response_id = if !funding_ambiguous && funding.is_some() {
+                state.funding_response_id.clone()
+            } else {
+                None
+            };
             self.bus
                 .publish_lifecycle(LifecycleEvent::RequestTerminated {
                     event_id: self.event_id.clone(),
@@ -1182,7 +1243,9 @@ impl Inner {
                     finalize_ms: state.finalize_ms,
                     internal_errors: state.internal_errors.clone(),
                     event_kind: state.event_kind,
-                    funding_ambiguous: self.funding_ambiguous.load(Ordering::Acquire),
+                    funding_ambiguous,
+                    funding,
+                    funding_response_id,
                     protocol: state.protocol,
                 });
         }

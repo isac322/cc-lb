@@ -12,6 +12,7 @@
 //! - <https://developers.openai.com/api/docs/pricing>
 //! - <https://developers.openai.com/api/docs/guides/fast-mode>
 //! - <https://developers.openai.com/api/docs/guides/ultrafast-mode>
+//! - <https://help.openai.com/en/articles/11481834-chatgpt-rate-card-business-enterpriseedu-credit-based-pricing>
 //!
 //! Documented differences for `openai_oauth`:
 //! 1. Included-usage speed multipliers (`funding` is `None` or `IncludedEstimated`):
@@ -26,6 +27,8 @@
 //!    - `CreditsEstimated` overage uses the network catalog API tier rates directly.
 //! 2. Long-context surcharge exemption (all subscription usage):
 //!    - `gpt-6.1-sol`: exempt from long-context (`above_*_tokens`) surcharges.
+//!    - Verified ChatGPT Enterprise plan sessions signed in with ChatGPT (`enterprise_plan`):
+//!      exempt from the 272K long-context threshold across Codex models.
 //! 3. Cache-write surcharge exemption (all subscription usage):
 //!    - Codex billing has no separate cache-write charge; any reported `cache_write_*`
 //!      tokens are priced at 1x effective `input_price` rather than 1.25x / 2.5x.
@@ -48,6 +51,10 @@ pub enum PricingContext {
         /// Unknown (`None`) assumes included-usage multipliers for speed tiers so
         /// cost attribution and admission reservations remain conservative.
         funding: Option<RequestFunding>,
+        /// Verified ChatGPT Enterprise plan evidence for the selected
+        /// `openai_oauth` upstream. OpenAI's Enterprise rate card removes the
+        /// 272K long-context threshold for Codex signed in with ChatGPT.
+        enterprise_plan: bool,
     },
 }
 
@@ -57,7 +64,10 @@ impl PricingContext {
     }
 
     pub const fn openai_subscription(funding: Option<RequestFunding>) -> Self {
-        Self::OpenaiSubscription { funding }
+        Self::OpenaiSubscription {
+            funding,
+            enterprise_plan: false,
+        }
     }
 
     pub fn from_upstream_kind(
@@ -65,17 +75,31 @@ impl PricingContext {
         funding: Option<RequestFunding>,
     ) -> Self {
         match kind {
-            cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
+            cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription {
+                funding,
+                enterprise_plan: false,
+            },
             _ => Self::Api,
         }
     }
 
     pub fn from_upstream_kind_label(label: Option<&str>, funding: Option<RequestFunding>) -> Self {
         match label {
-            Some(kind) if kind.eq_ignore_ascii_case("openai_oauth") => {
-                Self::OpenaiSubscription { funding }
-            }
+            Some(kind) if kind.eq_ignore_ascii_case("openai_oauth") => Self::OpenaiSubscription {
+                funding,
+                enterprise_plan: false,
+            },
             _ => Self::Api,
+        }
+    }
+
+    pub const fn with_enterprise_plan(self, enterprise_plan: bool) -> Self {
+        match self {
+            Self::Api => Self::Api,
+            Self::OpenaiSubscription { funding, .. } => Self::OpenaiSubscription {
+                funding,
+                enterprise_plan,
+            },
         }
     }
 
@@ -87,7 +111,8 @@ impl PricingContext {
         matches!(
             self,
             Self::OpenaiSubscription {
-                funding: None | Some(RequestFunding::IncludedEstimated)
+                funding: None | Some(RequestFunding::IncludedEstimated),
+                ..
             }
         )
     }
@@ -190,8 +215,16 @@ pub(crate) fn exempt_from_long_context_surcharge(
     normalized_model: &str,
     context: PricingContext,
 ) -> bool {
-    context.is_openai_subscription()
-        && find_model_override(normalized_model).is_some_and(|rule| rule.exempt_long_context)
+    match context {
+        PricingContext::Api => false,
+        PricingContext::OpenaiSubscription {
+            enterprise_plan, ..
+        } => {
+            enterprise_plan
+                || find_model_override(normalized_model)
+                    .is_some_and(|rule| rule.exempt_long_context)
+        }
+    }
 }
 
 /// Returns whether the billing context applies the separate API cache-write
@@ -280,6 +313,7 @@ mod tests {
             ),
             PricingContext::OpenaiSubscription {
                 funding: Some(RequestFunding::IncludedEstimated),
+                enterprise_plan: false,
             }
         );
         assert_eq!(
@@ -291,11 +325,26 @@ mod tests {
         );
         assert_eq!(
             PricingContext::from_upstream_kind_label(Some("OpenAI_OAuth"), None),
-            PricingContext::OpenaiSubscription { funding: None }
+            PricingContext::OpenaiSubscription {
+                funding: None,
+                enterprise_plan: false,
+            }
         );
         assert_eq!(
             PricingContext::from_upstream_kind_label(Some("openai_api_key"), None),
             PricingContext::Api
+        );
+        assert_eq!(
+            PricingContext::Api.with_enterprise_plan(true),
+            PricingContext::Api
+        );
+        assert_eq!(
+            PricingContext::openai_subscription(Some(RequestFunding::CreditsEstimated))
+                .with_enterprise_plan(true),
+            PricingContext::OpenaiSubscription {
+                funding: Some(RequestFunding::CreditsEstimated),
+                enterprise_plan: true,
+            }
         );
         assert!(PricingContext::openai_subscription(None).uses_included_usage_multipliers());
         assert!(

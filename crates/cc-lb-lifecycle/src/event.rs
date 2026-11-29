@@ -301,6 +301,15 @@ pub enum LifecycleEvent {
         /// Whether late or ambiguous quota evidence invalidated funding.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         funding_ambiguous: bool,
+        /// Final unambiguous attempt-scoped funding observed by the producer,
+        /// carried on termination so a full subscriber inbox cannot drop
+        /// funding evidence and diverge billing from the assembler.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        funding: Option<cc_lb_request_log::RequestFunding>,
+        /// Provider response ID matched to `funding` (for WebSocket turns),
+        /// verified against `provider_session_id` before applying `funding`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        funding_response_id: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         protocol: Option<cc_lb_request_log::RequestProtocol>,
     },

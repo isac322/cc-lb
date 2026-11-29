@@ -96,6 +96,7 @@ fn responses_renewal_uses_normalized_usage_and_preserves_native_write_presence()
                 surface: Some("responses"),
                 mode: RenewalMode::Json,
                 openai_oauth_sent_service_tier: None,
+                openai_oauth_funding: None,
             },
         );
         let (hit, finalization) = match outcome {
@@ -160,6 +161,7 @@ fn responses_renewal_absent_or_nonobject_usage_is_not_a_measured_zero() {
                 surface: Some("responses"),
                 mode: RenewalMode::Json,
                 openai_oauth_sent_service_tier: None,
+                openai_oauth_funding: None,
             },
         );
         let DispatchOutcome::CacheMiss { finalization } = outcome else {
@@ -180,6 +182,7 @@ fn responses_renewal_absent_or_nonobject_usage_is_not_a_measured_zero() {
                 surface: Some("responses"),
                 mode: RenewalMode::Json,
                 openai_oauth_sent_service_tier: None,
+                openai_oauth_funding: None,
             },
         ),
         DispatchOutcome::Error(message) if message == "invalid OpenAI Responses JSON"
@@ -211,6 +214,7 @@ fn responses_renewal_explicit_zero_usage_is_measured() {
             surface: Some("responses"),
             mode: RenewalMode::Json,
             openai_oauth_sent_service_tier: None,
+            openai_oauth_funding: None,
         },
     );
     let DispatchOutcome::CacheMiss { finalization } = outcome else {

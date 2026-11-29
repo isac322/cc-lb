@@ -13,6 +13,7 @@ const JSON_HIT: &[u8] = br#"{"usage":{"input_tokens":2048,"output_tokens":5,"inp
 struct WireDispatch {
     requests: Mutex<Vec<cc_lb_upstream::SignedRequest>>,
     status: StatusCode,
+    headers: HeaderMap,
     body: Bytes,
 }
 
@@ -30,6 +31,9 @@ impl UpstreamDispatch for WireDispatch {
             http::header::CONTENT_TYPE,
             http::HeaderValue::from_static("application/json"),
         );
+        for (name, value) in &self.headers {
+            response.headers_mut().insert(name.clone(), value.clone());
+        }
         Ok(response)
     }
 }
@@ -38,6 +42,17 @@ async fn dispatch_wire(
     kind: UpstreamKind,
     request: &[u8],
     status: StatusCode,
+    response: Bytes,
+    hydrate: bool,
+) -> (DispatchOutcome, Vec<cc_lb_upstream::SignedRequest>) {
+    dispatch_wire_with_headers(kind, request, status, HeaderMap::new(), response, hydrate).await
+}
+
+async fn dispatch_wire_with_headers(
+    kind: UpstreamKind,
+    request: &[u8],
+    status: StatusCode,
+    headers: HeaderMap,
     response: Bytes,
     hydrate: bool,
 ) -> (DispatchOutcome, Vec<cc_lb_upstream::SignedRequest>) {
@@ -66,6 +81,7 @@ async fn dispatch_wire(
     let http = Arc::new(WireDispatch {
         requests: Mutex::new(Vec::new()),
         status,
+        headers,
         body: response,
     });
     let dispatcher = AnthropicKeepaliveDispatcher::new(
@@ -560,4 +576,80 @@ async fn codex_oauth_renewal_preserves_sent_priority_tier_when_response_reports_
         panic!("captured zero-cache SSE must finalize a measured miss");
     };
     assert_eq!(finalization.usage.service_tier.as_deref(), Some("priority"));
+}
+
+#[tokio::test]
+async fn codex_oauth_renewal_extracts_codex_funding_headers_while_api_key_ignores_them() {
+    use cc_lb_request_log::RequestFunding;
+
+    let mut credits_headers = HeaderMap::new();
+    credits_headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+    credits_headers.insert("x-codex-primary-used-percent", "100".parse().unwrap());
+    credits_headers.insert("x-codex-secondary-window-minutes", "10080".parse().unwrap());
+    credits_headers.insert("x-codex-secondary-used-percent", "50".parse().unwrap());
+    credits_headers.insert("x-codex-credits-has-credits", "true".parse().unwrap());
+    credits_headers.insert("x-codex-credits-balance", "5.00".parse().unwrap());
+
+    let (oauth_credits_outcome, _) = dispatch_wire_with_headers(
+        UpstreamKind::OpenaiOauth,
+        RENEWAL,
+        StatusCode::OK,
+        credits_headers.clone(),
+        Bytes::from_static(SSE),
+        false,
+    )
+    .await;
+    let DispatchOutcome::CacheMiss {
+        finalization: oauth_credits_fin,
+    } = oauth_credits_outcome
+    else {
+        panic!("expected CacheMiss finalization");
+    };
+    assert_eq!(
+        oauth_credits_fin.usage.funding,
+        Some(RequestFunding::CreditsEstimated)
+    );
+
+    let (api_key_outcome, _) = dispatch_wire_with_headers(
+        UpstreamKind::OpenaiApiKey,
+        RENEWAL,
+        StatusCode::OK,
+        credits_headers,
+        Bytes::from_static(JSON_HIT),
+        false,
+    )
+    .await;
+    let DispatchOutcome::CacheHit {
+        finalization: api_key_fin,
+        ..
+    } = api_key_outcome
+    else {
+        panic!("expected CacheHit finalization");
+    };
+    assert_eq!(api_key_fin.usage.funding, None);
+
+    let mut included_headers = HeaderMap::new();
+    included_headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
+    included_headers.insert("x-codex-primary-used-percent", "40".parse().unwrap());
+    included_headers.insert("x-codex-secondary-window-minutes", "10080".parse().unwrap());
+    included_headers.insert("x-codex-secondary-used-percent", "20".parse().unwrap());
+    let (oauth_included_outcome, _) = dispatch_wire_with_headers(
+        UpstreamKind::OpenaiOauth,
+        RENEWAL,
+        StatusCode::OK,
+        included_headers,
+        Bytes::from_static(SSE),
+        false,
+    )
+    .await;
+    let DispatchOutcome::CacheMiss {
+        finalization: oauth_included_fin,
+    } = oauth_included_outcome
+    else {
+        panic!("expected CacheMiss finalization");
+    };
+    assert_eq!(
+        oauth_included_fin.usage.funding,
+        Some(RequestFunding::IncludedEstimated)
+    );
 }

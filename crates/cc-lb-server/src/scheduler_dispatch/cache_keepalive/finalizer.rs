@@ -36,6 +36,7 @@ impl SchedulerDispatch {
                 )
             })?;
         let model = keepalive_model(snapshot);
+        let openai_enterprise_plan = self.is_openai_enterprise_upstream(&upstream).await;
         let cost = if finalization.usage.provider_cost_unknown {
             ComputedCostBreakdown::unknown()
         } else {
@@ -43,7 +44,11 @@ impl SchedulerDispatch {
                 model,
                 &super::lifecycle::usage_snapshot(&finalization.usage),
                 finalization.usage.usage_present,
-                cc_lb_pricing::PricingContext::from_upstream_kind(upstream.kind, None),
+                cc_lb_pricing::PricingContext::from_upstream_kind(
+                    upstream.kind,
+                    finalization.usage.funding,
+                )
+                .with_enterprise_plan(openai_enterprise_plan),
             )
         };
         let actual_cost_micros = (cost.pricing_status == cc_lb_pricing::PricingStatus::Known)
@@ -145,6 +150,7 @@ impl SchedulerDispatch {
                 record,
                 thread_id,
                 upstream: &upstream,
+                openai_enterprise_plan,
                 model,
                 usage: &finalization.usage,
                 reservation_id,
@@ -229,6 +235,7 @@ fn renewal_request_event(input: RenewalRequestEventInput<'_>) -> RequestEvent {
         thinking_tokens: (input.usage.usage_present && input.usage.thinking_tokens > 0)
             .then_some(input.usage.thinking_tokens),
         service_tier: input.usage.service_tier.clone(),
+        funding: input.usage.funding,
         cost_usd_micros: known.then_some(input.cost.total_micros),
         cost_input_micros: known.then_some(input.cost.input_micros),
         cost_output_micros: known.then_some(input.cost.output_micros),

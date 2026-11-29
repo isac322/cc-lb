@@ -1055,7 +1055,11 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
 pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<UsageCounts> {
     let first = calls.first()?;
     if calls.len() == 1 {
-        return Some(first.clone());
+        let mut single = first.clone();
+        if single.pricing_slices.is_empty() {
+            single.pricing_slices = vec![usage_counts_to_pricing_slice(&single)];
+        }
+        return Some(single);
     }
     let add_opt_u64 = |acc: &mut Option<u64>, add: Option<u64>| {
         if let Some(value) = add {

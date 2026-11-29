@@ -499,6 +499,7 @@ async fn collect_plan_metadata_hash(stores: &Stores) -> StorageResult<u64> {
         push_opt_str(&mut bytes, entry.organization_uuid.as_deref());
         push_opt_str(&mut bytes, entry.organization_role.as_deref());
         push_opt_str(&mut bytes, entry.workspace_role.as_deref());
+        push_opt_str(&mut bytes, entry.raw_bootstrap.as_deref());
         bytes.extend_from_slice(&entry.observed_at_unix_millis.to_le_bytes());
     }
 

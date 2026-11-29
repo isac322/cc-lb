@@ -1146,6 +1146,8 @@ mod tests {
                 internal_errors: Vec::new(),
                 event_kind: None,
                 funding_ambiguous: false,
+                funding: None,
+                funding_response_id: None,
                 protocol: None,
             });
         }
@@ -1240,6 +1242,8 @@ mod tests {
                         internal_errors: Vec::new(),
                         event_kind: None,
                         funding_ambiguous: false,
+                        funding: None,
+                        funding_response_id: None,
                         protocol: None,
                     });
                 }
@@ -1441,6 +1445,8 @@ mod tests {
             internal_errors: Vec::new(),
             event_kind: None,
             funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
             protocol: None,
         });
         assert_eq!(bus.assembler_overflow_in_flight(), 2);

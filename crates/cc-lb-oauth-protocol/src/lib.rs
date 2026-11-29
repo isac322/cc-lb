@@ -168,6 +168,42 @@ pub fn oauth_account_from_bootstrap(
     (metadata.oauth_account, metadata.oauth_account_generation)
 }
 
+/// Returns verified OpenAI OAuth plan metadata bound to the active credential's
+/// `account_id`. Stored subscription metadata takes precedence when bound to
+/// that `account_id` (reflecting post-connect plan upgrades/downgrades); token
+/// JWT claims serve as fallback only when their `chatgpt_account_id` matches
+/// the same bound account.
+pub fn openai_verified_plan(
+    credential_account_id: Option<&str>,
+    access_token: &str,
+    raw_bootstrap: Option<&str>,
+) -> Option<String> {
+    fn nonempty(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|value| !value.is_empty())
+    }
+    let claims = openai_identity_from_token(access_token);
+    let bound_account_id =
+        nonempty(credential_account_id).or_else(|| nonempty(claims.account_id.as_deref()))?;
+    let (metadata_identity, _) = oauth_account_from_bootstrap(raw_bootstrap);
+    if nonempty(metadata_identity.account_id.as_deref()) == Some(bound_account_id)
+        && let Some(plan) = nonempty(metadata_identity.plan.as_deref())
+    {
+        return Some(plan.to_owned());
+    }
+    if nonempty(claims.account_id.as_deref()) == Some(bound_account_id)
+        && let Some(plan) = nonempty(claims.plan.as_deref())
+    {
+        return Some(plan.to_owned());
+    }
+    None
+}
+
+/// Returns whether a verified OpenAI plan identifier denotes ChatGPT Enterprise.
+pub fn is_openai_enterprise_plan(plan: Option<&str>) -> bool {
+    plan.map(str::trim)
+        .is_some_and(|plan| plan.eq_ignore_ascii_case("enterprise"))
+}
+
 /// Email-known credentials retain account/project binding across refreshes.
 /// Project-only imports require the generation captured before enrichment.
 pub fn gemini_identity_is_bound(
@@ -698,6 +734,63 @@ mod tests {
             r#"{"oauth_account":{"account_email":"member@example.test"}}"#,
         ));
         assert_eq!(generation, None);
+    }
+
+    #[test]
+    fn openai_verified_plan_requires_bound_account_and_prefers_bootstrap_over_stale_jwt() {
+        let enterprise_jwt = jwt_access_token(serde_json::json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-bound",
+                "chatgpt_plan_type": "enterprise"
+            }
+        }));
+        let plus_jwt = jwt_access_token(serde_json::json!({
+            "https://api.openai.com/auth": {
+                "chatgpt_account_id": "acct-bound",
+                "chatgpt_plan_type": "plus"
+            }
+        }));
+
+        // Bound Enterprise raw_bootstrap overrides non-enterprise JWT.
+        let bootstrap_enterprise =
+            r#"{"oauth_account":{"account_id":"acct-bound","plan":"enterprise"}}"#;
+        let plan = openai_verified_plan(Some("acct-bound"), &plus_jwt, Some(bootstrap_enterprise));
+        assert_eq!(plan.as_deref(), Some("enterprise"));
+        assert!(is_openai_enterprise_plan(plan.as_deref()));
+        assert!(is_openai_enterprise_plan(Some(" Enterprise ")));
+
+        // Bound "team" raw_bootstrap overrides stale "enterprise" JWT claim.
+        let bootstrap_team = r#"{"oauth_account":{"account_id":"acct-bound","plan":"team"}}"#;
+        let plan = openai_verified_plan(Some("acct-bound"), &enterprise_jwt, Some(bootstrap_team));
+        assert_eq!(plan.as_deref(), Some("team"));
+        assert!(!is_openai_enterprise_plan(plan.as_deref()));
+
+        // Mismatched raw_bootstrap account_id is ignored even if it claims enterprise.
+        let mismatched_bootstrap =
+            r#"{"oauth_account":{"account_id":"acct-other","plan":"enterprise"}}"#;
+        let plan = openai_verified_plan(Some("acct-bound"), &plus_jwt, Some(mismatched_bootstrap));
+        assert_eq!(plan.as_deref(), Some("plus"));
+        assert!(!is_openai_enterprise_plan(plan.as_deref()));
+
+        // Missing account_id in both credential and token rejects enterprise bootstrap.
+        let unbound_plan = openai_verified_plan(None, "opaque-token", Some(bootstrap_enterprise));
+        assert_eq!(unbound_plan, None);
+        assert!(!is_openai_enterprise_plan(unbound_plan.as_deref()));
+
+        // JWT fallback succeeds when bootstrap is absent/planless and account_id matches,
+        // and rejects JWT claims bound to a different account_id.
+        assert_eq!(
+            openai_verified_plan(Some("acct-bound"), &enterprise_jwt, None).as_deref(),
+            Some("enterprise")
+        );
+        assert_eq!(
+            openai_verified_plan(None, &enterprise_jwt, None).as_deref(),
+            Some("enterprise")
+        );
+        assert_eq!(
+            openai_verified_plan(Some("acct-different"), &enterprise_jwt, None),
+            None
+        );
     }
 
     fn jwt_access_token(claims: serde_json::Value) -> String {

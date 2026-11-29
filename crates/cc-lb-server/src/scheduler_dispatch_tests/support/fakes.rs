@@ -27,6 +27,7 @@ enum RecordingHttpResponse {
     Json(Value),
     Status(StatusCode, Value),
     ResponsesSse(Value),
+    ResponsesSseWithHeaders(Value, HeaderMap),
 }
 
 impl Default for RecordingHttpResponse {
@@ -82,6 +83,15 @@ impl RecordingHttp {
     pub(in crate::scheduler_dispatch::tests) fn return_responses_sse(&self, body: Value) {
         *self.response.lock().expect("response lock") = RecordingHttpResponse::ResponsesSse(body);
     }
+
+    pub(in crate::scheduler_dispatch::tests) fn return_responses_sse_with_headers(
+        &self,
+        body: Value,
+        headers: HeaderMap,
+    ) {
+        *self.response.lock().expect("response lock") =
+            RecordingHttpResponse::ResponsesSseWithHeaders(body, headers);
+    }
 }
 
 #[derive(Clone)]
@@ -125,6 +135,20 @@ impl UpstreamDispatch for RecordingHttp {
                     ::http::header::CONTENT_TYPE,
                     HeaderValue::from_static("text/event-stream"),
                 );
+                Ok(response)
+            }
+            RecordingHttpResponse::ResponsesSseWithHeaders(body, headers) => {
+                let event = json!({"type": "response.completed", "response": body});
+                let mut response = Response::new(Body::from(format!(
+                    "event: response.completed\ndata: {event}\n\n"
+                )));
+                response.headers_mut().insert(
+                    ::http::header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                for (name, value) in headers {
+                    response.headers_mut().insert(name.clone(), value.clone());
+                }
                 Ok(response)
             }
         }

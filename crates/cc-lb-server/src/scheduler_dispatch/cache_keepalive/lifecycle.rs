@@ -16,6 +16,7 @@ pub(super) struct RenewalLifecycleInput<'a> {
     pub(super) record: &'a CacheKeepaliveSessionRecord,
     pub(super) thread_id: Option<String>,
     pub(super) upstream: &'a UpstreamRecord,
+    pub(super) openai_enterprise_plan: bool,
     pub(super) model: &'a str,
     pub(super) usage: &'a RenewalUsage,
     pub(super) reservation_id: Option<String>,
@@ -80,7 +81,11 @@ pub(super) fn publish_renewal_lifecycle(
     });
     event_bus.publish_lifecycle(LifecycleEvent::RouteCompleted {
         event_id: input.event_id.to_owned(),
-        result: Ok(route_info(input.upstream, input.model)),
+        result: Ok(route_info(
+            input.upstream,
+            input.model,
+            input.openai_enterprise_plan,
+        )),
         routing_trace: None,
     });
     if let Some(reservation_id) = input.reservation_id {
@@ -112,6 +117,15 @@ pub(super) fn publish_renewal_lifecycle(
         observed_at_unix_millis: None,
         protocol: None,
     });
+    if input.usage.funding.is_some() {
+        event_bus.publish_lifecycle(LifecycleEvent::RequestFundingObserved {
+            event_id: input.event_id.to_owned(),
+            funding: input.usage.funding,
+            response_id: None,
+            ambiguous: false,
+            attempt_num: 1,
+        });
+    }
     if input.usage.usage_present {
         event_bus.publish_lifecycle(LifecycleEvent::UsageObserved {
             event_id: input.event_id.to_owned(),
@@ -163,6 +177,8 @@ pub(super) fn publish_renewal_lifecycle(
         io_timings: Default::default(),
         event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
         funding_ambiguous: false,
+        funding: input.usage.funding,
+        funding_response_id: None,
         upstream_ttfb_ms: None,
         protocol: None,
     });
@@ -217,7 +233,7 @@ pub(super) fn usage_snapshot(usage: &RenewalUsage) -> UsageSnapshot {
     }
 }
 
-fn route_info(upstream: &UpstreamRecord, model: &str) -> RouteInfo {
+fn route_info(upstream: &UpstreamRecord, model: &str, openai_enterprise_plan: bool) -> RouteInfo {
     RouteInfo {
         cache_breakpoints: None,
         cache_prefix_hash: None,
@@ -242,6 +258,7 @@ fn route_info(upstream: &UpstreamRecord, model: &str) -> RouteInfo {
         quota_urgency_7d: None,
         quota_urgency_combined: None,
         quota_warning_multiplier: None,
+        openai_enterprise_plan,
     }
 }
 

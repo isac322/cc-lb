@@ -261,15 +261,25 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         record_missing_price_field(&normalized, "cache_write_tokens");
         return None;
     }
+    let separate_write_surcharge = has_separate_cache_write_surcharge(pricing_context);
     let write_total = cache_write_input.unwrap_or_default();
     let write_detail_total = cache_write_30m_input
         .unwrap_or_default()
         .saturating_add(cache_write_12h_input.unwrap_or_default());
-    if write_total > 0
-        && (cache_write_30m_input.is_none()
-            || cache_write_12h_input.is_none()
-            || write_detail_total != write_total)
-    {
+    let write_details_invalid = if separate_write_surcharge {
+        (write_total > 0
+            && (cache_write_30m_input.is_none()
+                || cache_write_12h_input.is_none()
+                || write_detail_total != write_total))
+            || write_detail_total > write_total
+    } else {
+        match (cache_write_30m_input, cache_write_12h_input) {
+            (Some(_), Some(_)) => write_detail_total != write_total,
+            (Some(part), None) | (None, Some(part)) => part > write_total,
+            (None, None) => false,
+        }
+    };
+    if write_details_invalid {
         record_missing_price_field(&normalized, "cache_write_tokens_details");
         return None;
     }
@@ -358,8 +368,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
             0
         });
 
-    let (write_30m_price, write_12h_price) = if has_separate_cache_write_surcharge(pricing_context)
-    {
+    let (write_30m_price, write_12h_price) = if separate_write_surcharge {
         (
             UsdPerMillion::from_micros_usd(input_price.as_micros_usd().saturating_mul(5) / 4),
             UsdPerMillion::from_micros_usd(input_price.as_micros_usd().saturating_mul(5) / 2),
@@ -371,10 +380,16 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         cache_write_30m_input.map(|tokens| component_cost(tokens, write_30m_price));
     let write_12h_micros =
         cache_write_12h_input.map(|tokens| component_cost(tokens, write_12h_price));
-    let write_micros = cache_write_input.map(|_| {
-        write_30m_micros
-            .unwrap_or_default()
-            .saturating_add(write_12h_micros.unwrap_or_default())
+    let write_micros = cache_write_input.map(|tokens| {
+        if separate_write_surcharge
+            || (cache_write_30m_input.is_some() && cache_write_12h_input.is_some())
+        {
+            write_30m_micros
+                .unwrap_or_default()
+                .saturating_add(write_12h_micros.unwrap_or_default())
+        } else {
+            component_cost(tokens, input_price)
+        }
     });
     let to_i64 = |v: u128| -> i64 { v.try_into().unwrap_or(i64::MAX) };
     let input_i = to_i64(input_micros);
@@ -1981,6 +1996,312 @@ mod tests {
                 sub_credits,
             ),
             Some(12_388_608) // Credits short-context 2x priority: 1_048_576 * $8/M + 100_000 * $40/M
+        );
+    }
+
+    #[test]
+    fn oauth_cache_write_accepts_aggregate_and_partial_buckets_while_api_requires_complete_split() {
+        use cc_lb_request_log::RequestFunding;
+
+        let snap = parse_litellm_json(
+            &serde_json::to_vec(&openai_subscription_catalog_json(
+                0.000002, 0.000010, 0.0000002,
+            ))
+            .unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse local subscription catalog");
+
+        let sub_included =
+            PricingContext::openai_subscription(Some(RequestFunding::IncludedEstimated));
+        let sub_credits =
+            PricingContext::openai_subscription(Some(RequestFunding::CreditsEstimated));
+
+        // 1. OAuth aggregate-only cache_write_tokens (no 30m/12h split) bills at 1x effective input:
+        // gpt-6.2-sol ultrafast Included = 6x * $2/M = $12/M -> 1M tokens = $12 (12_000_000).
+        let agg = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap,
+            "gpt-6.2-sol",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(1_000_000),
+            None,
+            None,
+            Some("ultrafast"),
+            sub_included,
+        )
+        .expect("OAuth aggregate-only cache write must price at 1x effective input");
+        assert_eq!(agg.cache_write_30m_micros, None);
+        assert_eq!(agg.cache_write_12h_micros, None);
+        assert_eq!(agg.cache_write_micros, Some(12_000_000));
+        assert_eq!(agg.total_micros, 12_000_000);
+
+        // Credits ultrafast = 3x * $2/M = $6/M with single-bucket 30m split + unsplit remainder.
+        let single_30m = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap,
+            "gpt-6.2-sol",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(1_000_000),
+            Some(600_000),
+            None,
+            Some("ultrafast"),
+            sub_credits,
+        )
+        .expect("OAuth single 30m bucket must price aggregate total at 1x effective input");
+        assert_eq!(single_30m.cache_write_30m_micros, Some(3_600_000));
+        assert_eq!(single_30m.cache_write_12h_micros, None);
+        assert_eq!(single_30m.cache_write_micros, Some(6_000_000));
+        assert_eq!(single_30m.total_micros, 6_000_000);
+
+        // Single 12h bucket also bills total at 1x effective input.
+        let single_12h = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap,
+            "gpt-6.2-sol",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(1_000_000),
+            None,
+            Some(400_000),
+            Some("ultrafast"),
+            sub_credits,
+        )
+        .expect("OAuth single 12h bucket must price aggregate total at 1x effective input");
+        assert_eq!(single_12h.cache_write_30m_micros, None);
+        assert_eq!(single_12h.cache_write_12h_micros, Some(2_400_000));
+        assert_eq!(single_12h.cache_write_micros, Some(6_000_000));
+
+        // 2. Contradictory OAuth cache-write details still fail closed (None).
+        for (total, w30, w12) in [
+            (Some(500_000), Some(600_000), None),
+            (Some(500_000), None, Some(600_000)),
+            (Some(1_000_000), Some(600_000), Some(300_000)),
+            (None, Some(100), None),
+        ] {
+            assert_eq!(
+                virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                    &snap,
+                    "gpt-6.2-sol",
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    total,
+                    w30,
+                    w12,
+                    None,
+                    sub_included,
+                ),
+                None,
+                "contradictory details ({total:?}, {w30:?}, {w12:?}) must fail closed"
+            );
+        }
+
+        // 3. PricingContext::Api retains strict complete-split requirement.
+        assert_eq!(
+            virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                &snap,
+                "gpt-6.2-sol",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Some(1_000_000),
+                None,
+                None,
+                None,
+                PricingContext::Api,
+            ),
+            None
+        );
+        assert_eq!(
+            virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                &snap,
+                "gpt-6.2-sol",
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                Some(1_000_000),
+                Some(600_000),
+                None,
+                None,
+                PricingContext::Api,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn enterprise_plan_exempts_openai_oauth_from_272k_long_context_threshold() {
+        use cc_lb_request_log::RequestFunding;
+
+        let mut catalog_json = openai_subscription_catalog_json(0.000002, 0.000010, 0.0000002);
+        catalog_json["gpt-6.2-sol"]["input_cost_per_token_above_272k_tokens"] =
+            serde_json::json!(0.000004);
+        catalog_json["gpt-6.2-sol"]["output_cost_per_token_above_272k_tokens"] =
+            serde_json::json!(0.000015);
+        catalog_json["gpt-6.2-sol"]["cache_read_input_token_cost_above_272k_tokens"] =
+            serde_json::json!(0.0000004);
+
+        let snap = parse_litellm_json(
+            &serde_json::to_vec(&catalog_json).unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse local enterprise catalog");
+        let catalog = crate::PriceCatalog::new_empty();
+        catalog.install_snapshot(snap.clone());
+
+        let api = PricingContext::Api;
+        let api_enterprise_flag = PricingContext::Api.with_enterprise_plan(true);
+        let sub_unknown = PricingContext::openai_subscription(None);
+        let sub_included =
+            PricingContext::openai_subscription(Some(RequestFunding::IncludedEstimated));
+        let sub_credits =
+            PricingContext::openai_subscription(Some(RequestFunding::CreditsEstimated));
+        let ent_unknown = sub_unknown.with_enterprise_plan(true);
+        let ent_included = sub_included.with_enterprise_plan(true);
+        let ent_credits = sub_credits.with_enterprise_plan(true);
+
+        // 500k input + 100k output (> 272k):
+        // - long-context band: 0.5M * $4 + 0.1M * $15 = 3_500_000
+        // - short-context exempt: 0.5M * $2 + 0.1M * $10 = 2_000_000
+        for ctx in [
+            api,
+            api_enterprise_flag,
+            sub_unknown,
+            sub_included,
+            sub_credits,
+        ] {
+            let actual = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                &snap,
+                "gpt-6.2-sol",
+                500_000,
+                100_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                ctx,
+            )
+            .expect("non-exempt context should price");
+            assert_eq!(actual.total_micros, 3_500_000, "context={ctx:?}");
+            assert_eq!(
+                catalog.estimate_max_with_cache_and_images_for_context(
+                    "gpt-6.2-sol",
+                    500_000,
+                    100_000,
+                    0,
+                    false,
+                    false,
+                    None,
+                    ctx,
+                ),
+                Some(3_500_000),
+                "admission non-exempt context={ctx:?}"
+            );
+        }
+
+        for ctx in [ent_unknown, ent_included, ent_credits] {
+            let actual = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                &snap,
+                "gpt-6.2-sol",
+                500_000,
+                100_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+                ctx,
+            )
+            .expect("enterprise OAuth context should price");
+            assert_eq!(actual.total_micros, 2_000_000, "context={ctx:?}");
+            assert_eq!(
+                catalog.estimate_max_with_cache_and_images_for_context(
+                    "gpt-6.2-sol",
+                    500_000,
+                    100_000,
+                    0,
+                    false,
+                    false,
+                    None,
+                    ctx,
+                ),
+                Some(2_000_000),
+                "admission enterprise context={ctx:?}"
+            );
+            // With opaque cache cliff enabled and max_input=100k, skipping threshold bands
+            // applies short-context $2/M to the 1 MiB cliff instead of above-272k $4/M:
+            // 1_048_576 * $2/M + 100_000 * $10/M = 3_097_152 vs 5_694_304.
+            assert_eq!(
+                catalog.estimate_max_with_cache_and_images_for_context(
+                    "gpt-6.2-sol",
+                    100_000,
+                    100_000,
+                    0,
+                    true,
+                    false,
+                    None,
+                    ctx,
+                ),
+                Some(3_097_152),
+                "opaque cliff enterprise context={ctx:?}"
+            );
+        }
+        assert_eq!(
+            catalog.estimate_max_with_cache_and_images_for_context(
+                "gpt-6.2-sol",
+                100_000,
+                100_000,
+                0,
+                true,
+                false,
+                None,
+                sub_credits,
+            ),
+            Some(5_694_304)
         );
     }
 }
