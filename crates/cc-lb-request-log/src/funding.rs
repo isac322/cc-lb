@@ -29,24 +29,26 @@ struct ParsedWindowSlots {
     seven_day: Option<f64>,
 }
 
-/// Marker stored when an upstream response repeats an `x-codex-*` header or
-/// sends non-UTF-8 bytes so funding parsers fail closed instead of picking the
-/// first or last value.
+/// Marker stored when an upstream response repeats a conflicting `x-codex-*`
+/// header or sends non-UTF-8 bytes so funding parsers fail closed instead of
+/// picking the first or last value.
 ///
 /// Uses `"\u{FFFD}"` because `http::HeaderValue::to_str()` only yields visible
-/// ASCII (no collision with valid headers), while `http::HeaderValue::from_str()`
-/// rejects it so `header_map_from_snapshot` skips corrupted or conflicting
-/// headers rather than persisting sentinel text into quota string fields.
+/// ASCII (no collision with valid headers), and fails `HeaderValue::to_str()`
+/// when reconstructed into an `http::HeaderMap` (so both funding and quota
+/// parsers detect corruption instead of dropping the header silently).
 pub const INVALID_CODEX_HEADER_SENTINEL: &str = "\u{FFFD}";
 
 /// Folds repeated `x-codex-*` header values into a single scalar value,
+/// preserving identical (trimmed, ASCII case-insensitive) duplicates and
 /// returning [`INVALID_CODEX_HEADER_SENTINEL`] when any occurrence is non-UTF-8
-/// (`None`) or when a header appears more than once.
+/// (`None`) or repeated occurrences disagree.
 pub fn fold_codex_header_value<'a>(current: Option<&'a str>, next: Option<&'a str>) -> &'a str {
     match (current, next) {
         (_, None) => INVALID_CODEX_HEADER_SENTINEL,
         (Some(INVALID_CODEX_HEADER_SENTINEL), _) => INVALID_CODEX_HEADER_SENTINEL,
         (None, Some(val)) => val,
+        (Some(prev), Some(val)) if prev.trim().eq_ignore_ascii_case(val.trim()) => prev,
         (Some(_), Some(_)) => INVALID_CODEX_HEADER_SENTINEL,
     }
 }

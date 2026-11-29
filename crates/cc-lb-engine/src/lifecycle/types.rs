@@ -1702,7 +1702,7 @@ mod lifecycle_model_identity_tests {
         assert_both_adapters(&non_utf8_limit, None, "non-utf8 limit-reached");
 
         // Conflicting repeated secondary-window-minutes must fail closed regardless of header order.
-        for (first, second) in [("60", "0"), ("0", "60"), ("300", "300")] {
+        for (first, second) in [("60", "0"), ("0", "60"), ("300", "10080")] {
             let mut repeated = build_base();
             repeated.append(
                 "x-codex-secondary-window-minutes",
@@ -1723,22 +1723,109 @@ mod lifecycle_model_identity_tests {
             );
         }
 
-        // Conflicting repeated credits-limit-reached must fail closed in both orders.
-        for (first, second) in [("true", "false"), ("false", "true")] {
-            let mut repeated_flag = build_base();
-            repeated_flag.append(
+        let reconstruct_snapshot_headers = |headers: &HeaderMap| -> HeaderMap {
+            let snapshot =
+                super::header_snapshot_from(headers, super::StorageUpstreamKind::OpenaiOauth);
+            let mut rebuilt = HeaderMap::new();
+            for (name, value) in &snapshot.provider_headers {
+                let Ok(header_name) = http::header::HeaderName::from_bytes(name.as_bytes()) else {
+                    continue;
+                };
+                let header_value = if value == cc_lb_request_log::INVALID_CODEX_HEADER_SENTINEL {
+                    HeaderValue::from_bytes(b"\xff").unwrap()
+                } else if let Ok(header_value) = HeaderValue::from_str(value) {
+                    header_value
+                } else {
+                    continue;
+                };
+                rebuilt.insert(header_name, header_value);
+            }
+            rebuilt
+        };
+
+        // Identical repeated credits-limit-reached must preserve the explicit denial for quota routing
+        // while keeping single-window exhausted funding as None.
+        for (first, second) in [("true", "true"), ("True", "true")] {
+            let mut repeated_denial = build_base();
+            repeated_denial.append(
                 "x-codex-credits-limit-reached",
                 HeaderValue::from_static(first),
             );
-            repeated_flag.append(
+            repeated_denial.append(
                 "x-codex-credits-limit-reached",
                 HeaderValue::from_static(second),
             );
             assert_both_adapters(
-                &repeated_flag,
+                &repeated_denial,
                 None,
-                &format!("repeated limit-reached {first},{second}"),
+                &format!("identical limit-reached {first},{second}"),
             );
+            for (source, map) in [
+                ("raw", repeated_denial.clone()),
+                ("snapshot", reconstruct_snapshot_headers(&repeated_denial)),
+            ] {
+                let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+                let credits = observations
+                    .iter()
+                    .find(|obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::Unified)
+                    .unwrap_or_else(|| {
+                        panic!("expected Unified observation for {source} ({first},{second})")
+                    });
+                assert_eq!(
+                    credits.credits.as_ref().and_then(|c| c.limit_reached),
+                    Some(true),
+                    "source={source} ({first},{second})"
+                );
+                assert_eq!(
+                    credits.fallback_available,
+                    Some(false),
+                    "source={source} ({first},{second})"
+                );
+            }
+        }
+
+        // Conflicting repeated or non-UTF-8 credits-limit-reached must fail closed on both funding
+        // adapters and suppress the Unified quota observation instead of reporting fallback_available=true.
+        for (label, bad_limit) in [
+            ("conflicting true,false", {
+                let mut h = build_base();
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("true"),
+                );
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("false"),
+                );
+                h
+            }),
+            ("conflicting false,true", {
+                let mut h = build_base();
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("false"),
+                );
+                h.append(
+                    "x-codex-credits-limit-reached",
+                    HeaderValue::from_static("true"),
+                );
+                h
+            }),
+            ("non-utf8", non_utf8_limit),
+        ] {
+            assert_both_adapters(&bad_limit, None, label);
+            for (source, map) in [
+                ("raw", bad_limit.clone()),
+                ("snapshot", reconstruct_snapshot_headers(&bad_limit)),
+            ] {
+                let observations = cc_lb_quota::parse_openai_codex_quota_headers(&map);
+                assert!(
+                    !observations.iter().any(
+                        |obs| obs.window == cc_lb_storage_api::SubscriptionQuotaWindow::Unified
+                    ),
+                    "unexpected Unified observation for {source} ({label}): {observations:?}"
+                );
+            }
         }
     }
 }
