@@ -466,6 +466,8 @@ struct TerminalState {
     request_started_emitted: bool,
     funding: Option<cc_lb_request_log::RequestFunding>,
     funding_response_id: Option<String>,
+    funding_2xx_seen: bool,
+    funding_header_seen: bool,
     upstream_kind: Option<String>,
     openai_enterprise_plan: bool,
     /// Lifecycle events emitted before the request reached authentication.
@@ -576,13 +578,13 @@ impl LifecycleContext {
             self.inner.funding_ambiguous.store(true, Ordering::Release);
             state.funding = None;
             state.funding_response_id = None;
-            self.inner.funding_recorded.store(false, Ordering::Release);
+            self.inner.funding_recorded.store(true, Ordering::Release);
         } else {
             state.funding = funding;
             state.funding_response_id = response_id;
-            self.inner
-                .funding_recorded
-                .store(funding.is_some(), Ordering::Release);
+            if funding.is_some() {
+                self.inner.funding_recorded.store(true, Ordering::Release);
+            }
         }
     }
 
@@ -1162,6 +1164,40 @@ impl Inner {
                         .expect("terminal observer state mutex poisoned");
                     state.funding = None;
                     state.funding_response_id = None;
+                    state.funding_2xx_seen = false;
+                    state.funding_header_seen = false;
+                }
+            }
+            LifecycleEvent::UpstreamResponseStarted {
+                status, headers, ..
+            } if (200..300).contains(status) => {
+                let has_codex_headers = headers
+                    .provider_headers
+                    .keys()
+                    .any(|key| key.starts_with("x-codex-"));
+                let observed = if has_codex_headers {
+                    cc_lb_request_log::funding_from_header_snapshot(headers)
+                } else {
+                    None
+                };
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                self.funding_recorded.store(true, Ordering::Release);
+                if state.funding_2xx_seen {
+                    if state.funding_header_seen != has_codex_headers
+                        || (has_codex_headers && state.funding != observed)
+                    {
+                        self.funding_ambiguous.store(true, Ordering::Release);
+                    }
+                } else {
+                    state.funding_2xx_seen = true;
+                    state.funding_header_seen = has_codex_headers;
+                    if has_codex_headers {
+                        state.funding = observed;
+                        state.funding_response_id = None;
+                    }
                 }
             }
             LifecycleEvent::RequestFundingObserved {
@@ -3226,5 +3262,201 @@ mod tests {
             }
             assert_eq!(observed, Some((Some("openai_key".to_owned()), false)));
         }
+    }
+
+    #[tokio::test]
+    async fn terminal_snapshot_preserves_http_funding_and_retry_and_fanout_ambiguity() {
+        use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+
+        #[derive(Clone, Copy)]
+        enum HeaderMode {
+            Credits,
+            Included,
+            None,
+        }
+
+        let make_response = |event_id: &str, status: u16, mode: HeaderMode| {
+            let mut headers = HeaderSnapshot::default();
+            if !matches!(mode, HeaderMode::None) {
+                headers.provider_headers.insert(
+                    "x-codex-primary-window-minutes".to_owned(),
+                    "300".to_owned(),
+                );
+                let primary_used = if matches!(mode, HeaderMode::Credits) {
+                    "100"
+                } else {
+                    "25"
+                };
+                headers.provider_headers.insert(
+                    "x-codex-primary-used-percent".to_owned(),
+                    primary_used.to_owned(),
+                );
+                headers.provider_headers.insert(
+                    "x-codex-secondary-window-minutes".to_owned(),
+                    "10080".to_owned(),
+                );
+                headers
+                    .provider_headers
+                    .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+                if matches!(mode, HeaderMode::Credits) {
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+                    headers
+                        .provider_headers
+                        .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+                }
+            }
+            LifecycleEvent::UpstreamResponseStarted {
+                event_id: event_id.to_owned(),
+                status,
+                headers,
+                bulkhead_wait_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                shape_ms: None,
+                sign_ms: None,
+                upstream_ttfb_ms: None,
+                observed_at_unix_millis: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::Http),
+            }
+        };
+
+        let bus = Arc::new(InMemoryBus::new());
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let run = |tag: &str, steps: Vec<(u32, Vec<(u16, HeaderMode)>)>| {
+            let mut rx = subscribe(&bus);
+            let observer = LifecycleContext::new(
+                tag.to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            for (attempt_num, responses) in steps {
+                observer.emit_lifecycle(LifecycleEvent::UpstreamAttempt {
+                    event_id: observer.event_id().to_owned(),
+                    attempt_num,
+                    upstream_id: Uuid::new_v4(),
+                });
+                for (status, mode) in responses {
+                    observer.emit_lifecycle(make_response(observer.event_id(), status, mode));
+                }
+            }
+            observer.finish();
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    funding,
+                    funding_response_id,
+                    funding_ambiguous,
+                    ..
+                } = event
+                {
+                    observed = Some((funding, funding_response_id, funding_ambiguous));
+                }
+            }
+            observed.expect("RequestTerminated emitted")
+        };
+
+        // 1) Single 200 OAuth Credits / Included responses preserve funding cleanly.
+        assert_eq!(
+            run("http-credits", vec![(1, vec![(200, HeaderMode::Credits)])]),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-included",
+                vec![(1, vec![(200, HeaderMode::Included)])]
+            ),
+            (Some(RequestFunding::IncludedEstimated), None, false)
+        );
+
+        // 2) Non-2xx response with Credits headers must not affect subsequent 200 Included.
+        assert_eq!(
+            run(
+                "http-non2xx-then-200",
+                vec![(
+                    1,
+                    vec![(429, HeaderMode::Credits), (200, HeaderMode::Included)]
+                )],
+            ),
+            (Some(RequestFunding::IncludedEstimated), None, false)
+        );
+
+        // 3) Retry resets previous attempt's 2xx funding and ambiguity state cleanly.
+        assert_eq!(
+            run(
+                "http-retry-credits-to-included",
+                vec![
+                    (1, vec![(200, HeaderMode::Credits)]),
+                    (2, vec![(200, HeaderMode::Included)]),
+                ],
+            ),
+            (Some(RequestFunding::IncludedEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-retry-headerless-to-credits",
+                vec![
+                    (1, vec![(200, HeaderMode::None)]),
+                    (2, vec![(200, HeaderMode::Credits)]),
+                ],
+            ),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-retry-ambiguous-to-credits",
+                vec![
+                    (1, vec![(200, HeaderMode::Credits), (200, HeaderMode::None)],),
+                    (2, vec![(200, HeaderMode::Credits)]),
+                ],
+            ),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+
+        // 4) Same-attempt fan-out mirrors subscriber/assembler ambiguity rules symmetrically.
+        assert_eq!(
+            run(
+                "http-fanout-matching-credits",
+                vec![(
+                    1,
+                    vec![(200, HeaderMode::Credits), (200, HeaderMode::Credits)]
+                )],
+            ),
+            (Some(RequestFunding::CreditsEstimated), None, false)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-credits-included",
+                vec![(
+                    1,
+                    vec![(200, HeaderMode::Credits), (200, HeaderMode::Included)]
+                )],
+            ),
+            (None, None, true)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-credits-headerless",
+                vec![(1, vec![(200, HeaderMode::Credits), (200, HeaderMode::None)])],
+            ),
+            (None, None, true)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-headerless-credits",
+                vec![(1, vec![(200, HeaderMode::None), (200, HeaderMode::Credits)])],
+            ),
+            (None, None, true)
+        );
+        assert_eq!(
+            run(
+                "http-fanout-both-headerless",
+                vec![(1, vec![(200, HeaderMode::None), (200, HeaderMode::None)])],
+            ),
+            (None, None, false)
+        );
     }
 }

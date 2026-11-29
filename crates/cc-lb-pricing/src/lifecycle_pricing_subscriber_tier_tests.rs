@@ -1841,3 +1841,250 @@ fn openai_oauth_terminal_routed_context_overrides_stale_prior_failover_and_enter
         assert_eq!(cost.total_micros, Some(3_600_000));
     }
 }
+
+#[test]
+fn openai_oauth_http_terminal_funding_prices_credits_when_response_started_is_dropped() {
+    use crate::catalog_parser::parse_litellm_json;
+    use cc_lb_lifecycle::{ParseInfo, RouteInfo, TerminationReason, UsageSnapshot, UsageSource};
+    use cc_lb_request_log::{HeaderSnapshot, RequestFunding};
+    use uuid::Uuid;
+
+    struct RestoreCatalog(std::sync::Arc<crate::CatalogSnapshot>);
+    impl Drop for RestoreCatalog {
+        fn drop(&mut self) {
+            crate::global_catalog().install_snapshot(self.0.as_ref().clone());
+        }
+    }
+
+    let _guard = crate::GLOBAL_TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _restore = RestoreCatalog(crate::global_catalog().current());
+    let catalog_json = serde_json::json!({
+        "gpt-6.2-sol": {
+            "litellm_provider": "openai",
+            "input_cost_per_token": 0.000002,
+            "output_cost_per_token": 0.000010,
+            "input_cost_per_token_ultrafast": 0.000006,
+            "output_cost_per_token_ultrafast": 0.000030
+        }
+    });
+    crate::global_catalog().install_snapshot(
+        parse_litellm_json(
+            &serde_json::to_vec(&catalog_json).unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse openai catalog"),
+    );
+
+    let bus = super::tests::TestBus::new();
+
+    // 1) `UpstreamResponseStarted` (and `RouteCompleted`) dropped from full pricing inbox ->
+    //    `RequestTerminated` carries `(openai_oauth, CreditsEstimated, funding_response_id: None)`
+    //    and settles Ultrafast at 3x promotional Credits rate (36M), NOT 6x Included (72M).
+    {
+        let mut rx = bus.subscribe_lifecycle();
+        let mut partials = HashMap::new();
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::ParseCompleted {
+                event_id: "evt-http-drop-credits".to_owned(),
+                result: Ok(ParseInfo {
+                    path: "/v1/responses".to_owned(),
+                    method: "POST".to_owned(),
+                    model: Some("gpt-6.2-sol".to_owned()),
+                    stream: true,
+                    ..Default::default()
+                }),
+            },
+        );
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::UsageObserved {
+                event_id: "evt-http-drop-credits".to_owned(),
+                usage: UsageSnapshot {
+                    input_tokens: 1_000_000,
+                    output_tokens: 1_000_000,
+                    service_tier: Some("ultrafast".to_owned()),
+                    ..UsageSnapshot::default()
+                },
+                source: UsageSource::Final,
+            },
+        );
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::RequestTerminated {
+                event_id: "evt-http-drop-credits".to_owned(),
+                reason: TerminationReason::Success,
+                client_status: 200,
+                duration_ms: 1,
+                first_body_chunk_ms: None,
+                first_content_delta_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                internal_errors: Vec::new(),
+                proxy_setup_ms: None,
+                request_body_read_ms: None,
+                request_body_bytes: None,
+                finalize_ms: None,
+                setup_timings: Default::default(),
+                io_timings: Default::default(),
+                upstream_body_ms: None,
+                event_kind: None,
+                funding_ambiguous: false,
+                funding: Some(RequestFunding::CreditsEstimated),
+                funding_response_id: None,
+                upstream_kind: Some("openai_oauth".to_owned()),
+                openai_enterprise_plan: false,
+                upstream_ttfb_ms: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::HttpSse),
+            },
+        );
+        let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
+            panic!("expected Priced event");
+        };
+        assert_eq!(cost.total_micros, Some(36_000_000));
+    }
+
+    // 2) If `RequestTerminated` marks `funding_ambiguous: true` (e.g. mixed fan-out where second
+    //    `UpstreamResponseStarted` was dropped), it must fall back to 6x Included (72M) even if
+    //    an earlier Credits `UpstreamResponseStarted` arrived.
+    {
+        let mut rx = bus.subscribe_lifecycle();
+        let mut partials = HashMap::new();
+        let mut credits_headers = HeaderSnapshot::default();
+        credits_headers.provider_headers.insert(
+            "x-codex-primary-window-minutes".to_owned(),
+            "300".to_owned(),
+        );
+        credits_headers
+            .provider_headers
+            .insert("x-codex-primary-used-percent".to_owned(), "100".to_owned());
+        credits_headers.provider_headers.insert(
+            "x-codex-secondary-window-minutes".to_owned(),
+            "10080".to_owned(),
+        );
+        credits_headers
+            .provider_headers
+            .insert("x-codex-secondary-used-percent".to_owned(), "50".to_owned());
+        credits_headers
+            .provider_headers
+            .insert("x-codex-credits-has-credits".to_owned(), "true".to_owned());
+        credits_headers
+            .provider_headers
+            .insert("x-codex-credits-balance".to_owned(), "5.00".to_owned());
+
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::RouteCompleted {
+                event_id: "evt-http-drop-ambig".to_owned(),
+                result: Ok(RouteInfo {
+                    cache_breakpoints: None,
+                    cache_prefix_hash: None,
+                    upstream_id: Uuid::nil(),
+                    upstream_name: "oauth".to_owned(),
+                    model: Some("gpt-6.2-sol".to_owned()),
+                    upstream_kind: Some("openai_oauth".to_owned()),
+                    route_ms: None,
+                    routing_trace: None,
+                    predicted_cache_read_tokens: None,
+                    matched_v3_cache_key: None,
+                    breakpoint_content_block_index: None,
+                    matched_content_block_index: None,
+                    lookback_distance: None,
+                    predicted_cache_creation_tokens_5m: None,
+                    predicted_cache_creation_tokens_1h: None,
+                    token_estimate_source: None,
+                    cache_value_micros: None,
+                    formula_winner_upstream_id: None,
+                    kept_upstream_id: None,
+                    quota_urgency_5h: None,
+                    quota_urgency_7d: None,
+                    quota_urgency_combined: None,
+                    quota_warning_multiplier: None,
+                    openai_enterprise_plan: false,
+                }),
+                routing_trace: None,
+            },
+        );
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::UpstreamResponseStarted {
+                event_id: "evt-http-drop-ambig".to_owned(),
+                status: 200,
+                headers: credits_headers,
+                bulkhead_wait_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                shape_ms: None,
+                sign_ms: None,
+                upstream_ttfb_ms: None,
+                observed_at_unix_millis: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::Http),
+            },
+        );
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::UsageObserved {
+                event_id: "evt-http-drop-ambig".to_owned(),
+                usage: UsageSnapshot {
+                    input_tokens: 1_000_000,
+                    output_tokens: 1_000_000,
+                    service_tier: Some("ultrafast".to_owned()),
+                    ..UsageSnapshot::default()
+                },
+                source: UsageSource::Final,
+            },
+        );
+        handle_event(
+            &bus,
+            &mut partials,
+            16,
+            LifecycleEvent::RequestTerminated {
+                event_id: "evt-http-drop-ambig".to_owned(),
+                reason: TerminationReason::Success,
+                client_status: 200,
+                duration_ms: 1,
+                first_body_chunk_ms: None,
+                first_content_delta_ms: None,
+                dns_ms: None,
+                connect_ms: None,
+                connection_reused: None,
+                internal_errors: Vec::new(),
+                proxy_setup_ms: None,
+                request_body_read_ms: None,
+                request_body_bytes: None,
+                finalize_ms: None,
+                setup_timings: Default::default(),
+                io_timings: Default::default(),
+                upstream_body_ms: None,
+                event_kind: None,
+                funding_ambiguous: true,
+                funding: None,
+                funding_response_id: None,
+                upstream_kind: Some("openai_oauth".to_owned()),
+                openai_enterprise_plan: false,
+                upstream_ttfb_ms: None,
+                protocol: Some(cc_lb_request_log::RequestProtocol::Http),
+            },
+        );
+        let LifecycleEvent::Priced { cost, .. } = rx.try_recv().expect("Priced emitted") else {
+            panic!("expected Priced event");
+        };
+        assert_eq!(cost.total_micros, Some(72_000_000));
+    }
+}
