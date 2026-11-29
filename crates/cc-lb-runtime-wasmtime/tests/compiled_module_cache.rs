@@ -5,9 +5,11 @@
 //! keyed per-principal-slot only. The SAME wasm bytes, shared by many
 //! principals (or re-registered after a warmup-slot `retain_slots`
 //! eviction), were fed to cranelift again on every principal/slot. The
-//! process-wide cache in `crate::compiled_cache` keys by wasm bytes +
-//! validation-policy version + engine/config identity, so identical
-//! content compiles once and every slot reuses the same `Arc<InstancePre>`.
+//! per-runtime cache in `crate::compiled_cache` keys by wasm bytes +
+//! validation-policy version + engine/config identity within a single
+//! `WasmtimeRuntime` (`Engine`), so identical content compiles once per
+//! runtime and every slot on that runtime reuses the same `Arc<InstancePre>`
+//! without sharing `Engine`-bound artifacts across separate runtimes.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -66,7 +68,7 @@ fn identical_bytes_share_compiled_artifact_across_principal_slots() {
 }
 
 #[test]
-fn identical_bytes_share_compiled_artifact_across_separate_runtimes() {
+fn identical_bytes_do_not_share_compiled_artifact_across_separate_runtimes() {
     let Some(wasm) = cache_aware_wasm() else {
         return;
     };
@@ -92,10 +94,9 @@ fn identical_bytes_share_compiled_artifact_across_separate_runtimes() {
     let cell_b = slot_b.current.load_full();
 
     assert!(
-        Arc::ptr_eq(&cell_a.instance_pre, &cell_b.instance_pre),
-        "the compiled-module cache is process-wide: two independent \
-         WasmtimeRuntime/Engine instances with compatible config must reuse \
-         one compiled artifact",
+        !Arc::ptr_eq(&cell_a.instance_pre, &cell_b.instance_pre),
+        "the compiled-module cache is per-WasmtimeRuntime (Engine-scoped): \
+         separate runtimes must never share Engine-bound InstancePre artifacts",
     );
 }
 

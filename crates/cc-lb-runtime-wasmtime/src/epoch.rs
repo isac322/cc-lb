@@ -2,8 +2,8 @@
 //!
 //! A single daemon thread advances epochs for every live hot engine every
 //! [`EPOCH_TICK_INTERVAL_MS`] ms. Engines are held weakly so destroyed
-//! runtimes stop ticking cleanly while engines kept alive solely by
-//! `PROCESS_WIDE_COMPILED_MODULE_CACHE` continue to preempt infinite loops.
+//! runtimes stop ticking cleanly while engines kept alive by retained
+//! `PluginCell` / `InstancePre` handles continue to preempt infinite loops.
 
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;

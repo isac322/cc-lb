@@ -1,6 +1,6 @@
 //! Wasm module admission pipeline.
 //!
-//!   `wasm bytes -> inspect_wasm (imports/exports/schema fingerprints) -> CompiledModuleCache::get_or_compile (Engine::precompile_module -> Module::deserialize -> InstancePre) -> probe`
+//!   `wasm bytes -> inspect_wasm (imports/exports/schema fingerprints) -> [CompiledModuleCache::get_or_compile] (Engine::precompile_module -> Module::deserialize -> InstancePre) -> probe`
 //!
 //! Inspection happens against the raw `.wasm` because
 //! `Module::custom_sections` does not round-trip through
@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use wasmtime::{Engine, Linker, Module};
 
+use crate::compiled_cache::CompiledModuleCache;
 use crate::engine::HostState;
 use crate::engine::HotEngineConfig;
 use crate::error::WasmtimeRuntimeError;
@@ -112,6 +113,7 @@ pub fn admit_wasm(
         wasm_bytes,
         config,
         crate::epoch::DEFAULT_EPOCH_DEADLINE_TICKS,
+        None,
     )
 }
 
@@ -122,6 +124,7 @@ pub(crate) fn admit_wasm_with_deadline(
     wasm_bytes: &[u8],
     config: &HotEngineConfig,
     epoch_deadline_ticks: u64,
+    compiled_cache: Option<&CompiledModuleCache>,
 ) -> Result<(Arc<wasmtime::InstancePre<HostState>>, ModuleInspection), WasmtimeRuntimeError> {
     let inspection = inspect_wasm(kind, wasm_bytes)?;
     admit_inspected_wasm(
@@ -131,6 +134,7 @@ pub(crate) fn admit_wasm_with_deadline(
         config,
         inspection,
         epoch_deadline_ticks,
+        compiled_cache,
     )
 }
 
@@ -147,6 +151,7 @@ pub fn admit_wasm_agnostic(
         wasm_bytes,
         config,
         crate::epoch::DEFAULT_EPOCH_DEADLINE_TICKS,
+        None,
     )
 }
 
@@ -156,6 +161,7 @@ pub(crate) fn admit_wasm_agnostic_with_deadline(
     wasm_bytes: &[u8],
     config: &HotEngineConfig,
     epoch_deadline_ticks: u64,
+    compiled_cache: Option<&CompiledModuleCache>,
 ) -> Result<(Arc<wasmtime::InstancePre<HostState>>, ModuleInspection), WasmtimeRuntimeError> {
     let inspection = inspect_wasm_agnostic(wasm_bytes)?;
     admit_inspected_wasm(
@@ -165,6 +171,7 @@ pub(crate) fn admit_wasm_agnostic_with_deadline(
         config,
         inspection,
         epoch_deadline_ticks,
+        compiled_cache,
     )
 }
 
@@ -175,12 +182,17 @@ fn admit_inspected_wasm(
     config: &HotEngineConfig,
     inspection: ModuleInspection,
     epoch_deadline_ticks: u64,
+    compiled_cache: Option<&CompiledModuleCache>,
 ) -> Result<(Arc<wasmtime::InstancePre<HostState>>, ModuleInspection), WasmtimeRuntimeError> {
-    let content_hash = compute_content_hash(engine, config, wasm_bytes);
-    let compiled_modules = crate::compiled_cache::process_wide_compiled_module_cache();
-    let instance_pre = compiled_modules.get_or_compile(content_hash, || {
-        compile_instance_pre(engine, linker, wasm_bytes)
-    })?;
+    let instance_pre = match compiled_cache {
+        Some(cache) => {
+            let content_hash = compute_content_hash(engine, config, wasm_bytes);
+            cache.get_or_compile(content_hash, || {
+                compile_instance_pre(engine, linker, wasm_bytes)
+            })?
+        }
+        None => compile_instance_pre(engine, linker, wasm_bytes)?.0,
+    };
     for (name, metadata) in &inspection.metadata.hooks {
         let (hook, provider) = HookKind::parse_entrypoint(name).ok_or_else(|| {
             WasmtimeRuntimeError::ModuleRejected {
