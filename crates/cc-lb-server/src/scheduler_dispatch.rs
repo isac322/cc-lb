@@ -13,6 +13,7 @@ mod watchdog;
 
 use std::sync::Arc;
 
+pub(crate) use cache_keepalive::StorageKeepaliveOpenaiPlanResolver;
 use cc_lb_aead::AeadService;
 use cc_lb_clock::ClockHandle;
 use cc_lb_config::{AnthropicOAuthConfig, Config};

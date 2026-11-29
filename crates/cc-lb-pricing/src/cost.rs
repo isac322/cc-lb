@@ -376,19 +376,36 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     } else {
         (input_price, input_price)
     };
-    let write_30m_micros =
+    let mut write_30m_micros =
         cache_write_30m_input.map(|tokens| component_cost(tokens, write_30m_price));
-    let write_12h_micros =
+    let mut write_12h_micros =
         cache_write_12h_input.map(|tokens| component_cost(tokens, write_12h_price));
     let write_micros = cache_write_input.map(|tokens| {
-        if separate_write_surcharge
-            || (cache_write_30m_input.is_some() && cache_write_12h_input.is_some())
-        {
+        if separate_write_surcharge {
             write_30m_micros
                 .unwrap_or_default()
                 .saturating_add(write_12h_micros.unwrap_or_default())
         } else {
-            component_cost(tokens, input_price)
+            let total_write = component_cost(tokens, input_price);
+            if let (Some(tokens_30m), Some(tokens_12h), Some(m30), Some(m12)) = (
+                cache_write_30m_input,
+                cache_write_12h_input,
+                write_30m_micros.as_mut(),
+                write_12h_micros.as_mut(),
+            ) {
+                let remainder = total_write.saturating_sub(m30.saturating_add(*m12));
+                if remainder > 0 {
+                    let price_micros = u128::from(input_price.as_micros_usd());
+                    let rem_30m = (u128::from(tokens_30m) * price_micros) % 1_000_000;
+                    let rem_12h = (u128::from(tokens_12h) * price_micros) % 1_000_000;
+                    if tokens_30m > 0 && (tokens_12h == 0 || rem_30m >= rem_12h) {
+                        *m30 = m30.saturating_add(remainder);
+                    } else {
+                        *m12 = m12.saturating_add(remainder);
+                    }
+                }
+            }
+            total_write
         }
     });
     let to_i64 = |v: u128| -> i64 { v.try_into().unwrap_or(i64::MAX) };
@@ -2303,5 +2320,296 @@ mod tests {
             ),
             Some(5_694_304)
         );
+    }
+
+    #[test]
+    fn fast_and_priority_aliases_fall_back_per_component_in_short_and_threshold_bands() {
+        let catalog_json = serde_json::json!({
+            "gpt-mixed-alias": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002,
+                "cache_read_input_token_cost": 0.0000001,
+                "input_cost_per_token_priority": 0.000003,
+                "output_cost_per_token_fast": 0.000006,
+                "input_cost_per_token_above_272k_tokens": 0.000004,
+                "output_cost_per_token_above_272k_tokens": 0.000008,
+                "input_cost_per_token_priority_above_272k_tokens": 0.000010,
+                "output_cost_per_token_fast_above_272k_tokens": 0.000020,
+                "cache_read_input_token_cost_fast_above_272k_tokens": 0.000005
+            }
+        });
+        let snap = parse_litellm_json(
+            &serde_json::to_vec(&catalog_json).unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse mixed alias catalog");
+        let catalog = crate::PriceCatalog::new_empty();
+        catalog.install_snapshot(snap.clone());
+
+        let short_fast = snap.models["gpt-mixed-alias"]
+            .by_tier
+            .get("fast")
+            .expect("fast tier entry");
+        let short_priority = snap.models["gpt-mixed-alias"]
+            .by_tier
+            .get("priority")
+            .expect("priority tier entry");
+        assert_eq!(short_fast.input_per_million_usd.as_micros_usd(), 3_000_000);
+        assert_eq!(short_fast.output_per_million_usd.as_micros_usd(), 6_000_000);
+        assert_eq!(
+            short_priority.input_per_million_usd.as_micros_usd(),
+            3_000_000
+        );
+        assert_eq!(
+            short_priority.output_per_million_usd.as_micros_usd(),
+            6_000_000
+        );
+
+        let bands = &snap.above_tokens_rates["gpt-mixed-alias"];
+        assert!(crate::tier_resolver::threshold_bands_affect_input_or_cache(
+            bands,
+            Some("priority")
+        ));
+        assert!(crate::tier_resolver::threshold_bands_affect_input_or_cache(
+            bands,
+            Some("fast")
+        ));
+
+        for tier in ["priority", "fast"] {
+            let short = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                &snap,
+                "gpt-mixed-alias",
+                100_000,
+                100_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                Some(tier),
+                PricingContext::Api,
+            )
+            .expect("short-context prices");
+            // 100k*$3/M + 100k*$6/M = 900_000 micros.
+            assert_eq!(short.total_micros, 900_000, "tier={tier}");
+
+            let long = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+                &snap,
+                "gpt-mixed-alias",
+                200_000,
+                100_000,
+                0,
+                0,
+                0,
+                0,
+                0,
+                100_000,
+                None,
+                None,
+                None,
+                Some(tier),
+                PricingContext::Api,
+            )
+            .expect("long-context prices");
+            // 200k*$10/M + 100k*$20/M + 100k*$5/M = 4_500_000 micros.
+            assert_eq!(long.input_micros, 2_000_000, "tier={tier}");
+            assert_eq!(long.output_micros, 2_000_000, "tier={tier}");
+            assert_eq!(long.cache_read_micros, 500_000, "tier={tier}");
+            assert_eq!(long.total_micros, 4_500_000, "tier={tier}");
+
+            let est = catalog.estimate_max_with_cache_and_images_for_context(
+                "gpt-mixed-alias",
+                300_000,
+                100_000,
+                0,
+                false,
+                false,
+                Some(tier),
+                PricingContext::Api,
+            );
+            // 300k*$10/M + 100k*$20/M = 5_000_000 micros.
+            assert_eq!(est, Some(5_000_000), "est tier={tier}");
+        }
+
+        // Exact key takes precedence over alias per component while still falling back per missing
+        // field, and threshold_bands_affect_input_or_cache handles priority=output / fast=input.
+        let precedence_json = serde_json::json!({
+            "gpt-exact-precedence": {
+                "litellm_provider": "openai",
+                "input_cost_per_token": 0.000001,
+                "output_cost_per_token": 0.000002,
+                "input_cost_per_token_priority": 0.000005,
+                "input_cost_per_token_fast": 0.000003,
+                "output_cost_per_token_fast": 0.000007,
+                "output_cost_per_token_priority_above_272k_tokens": 0.000015,
+                "input_cost_per_token_fast_above_272k_tokens": 0.000011
+            }
+        });
+        let prec_snap = parse_litellm_json(
+            &serde_json::to_vec(&precedence_json).unwrap(),
+            &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+        )
+        .expect("parse precedence catalog");
+        let prec_bands = &prec_snap.above_tokens_rates["gpt-exact-precedence"];
+        assert!(crate::tier_resolver::threshold_bands_affect_input_or_cache(
+            prec_bands,
+            Some("priority")
+        ));
+        assert_eq!(
+            prec_snap.models["gpt-exact-precedence"].by_tier["priority"]
+                .input_per_million_usd
+                .as_micros_usd(),
+            5_000_000
+        );
+        assert_eq!(
+            prec_snap.models["gpt-exact-precedence"].by_tier["priority"]
+                .output_per_million_usd
+                .as_micros_usd(),
+            7_000_000
+        );
+        assert_eq!(
+            prec_snap.models["gpt-exact-precedence"].by_tier["fast"]
+                .input_per_million_usd
+                .as_micros_usd(),
+            3_000_000
+        );
+        assert_eq!(
+            prec_snap.models["gpt-exact-precedence"].by_tier["fast"]
+                .output_per_million_usd
+                .as_micros_usd(),
+            7_000_000
+        );
+    }
+
+    #[test]
+    fn oauth_cache_write_rounds_consistently_and_reconciles_split_remainder() {
+        let snap_150 = CatalogSnapshot {
+            models: HashMap::from([(
+                "gpt-write-round".to_owned(),
+                Pricing {
+                    model: "gpt-write-round".to_owned(),
+                    input_per_million_usd: UsdPerMillion::from_micros_usd(1_500_000),
+                    output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                    input_image_per_million_usd: None,
+                    output_image_per_million_usd: None,
+                    by_tier: BTreeMap::new(),
+                    native: None,
+                },
+            )]),
+            status: CatalogStatus::Ok,
+            ..CatalogSnapshot::empty_cost_disabled()
+        };
+        let oauth_ctx = PricingContext::openai_subscription(None);
+
+        let agg = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap_150,
+            "gpt-write-round",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(2),
+            None,
+            None,
+            None,
+            oauth_ctx,
+        )
+        .expect("aggregate write");
+        assert_eq!(agg.cache_write_micros, Some(3));
+        assert_eq!(agg.total_micros, 3);
+
+        let equal_split = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap_150,
+            "gpt-write-round",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(2),
+            Some(1),
+            Some(1),
+            None,
+            oauth_ctx,
+        )
+        .expect("equal split write");
+        assert_eq!(equal_split.cache_write_micros, Some(3));
+        assert_eq!(equal_split.cache_write_30m_micros, Some(2));
+        assert_eq!(equal_split.cache_write_12h_micros, Some(1));
+        assert_eq!(equal_split.total_micros, 3);
+
+        let zero_bucket = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap_150,
+            "gpt-write-round",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(2),
+            Some(0),
+            Some(2),
+            None,
+            oauth_ctx,
+        )
+        .expect("zero 30m bucket write");
+        assert_eq!(zero_bucket.cache_write_micros, Some(3));
+        assert_eq!(zero_bucket.cache_write_30m_micros, Some(0));
+        assert_eq!(zero_bucket.cache_write_12h_micros, Some(3));
+        assert_eq!(zero_bucket.total_micros, 3);
+
+        let snap_130 = CatalogSnapshot {
+            models: HashMap::from([(
+                "gpt-write-round-130".to_owned(),
+                Pricing {
+                    model: "gpt-write-round-130".to_owned(),
+                    input_per_million_usd: UsdPerMillion::from_micros_usd(1_300_000),
+                    output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                    input_image_per_million_usd: None,
+                    output_image_per_million_usd: None,
+                    by_tier: BTreeMap::new(),
+                    native: None,
+                },
+            )]),
+            status: CatalogStatus::Ok,
+            ..CatalogSnapshot::empty_cost_disabled()
+        };
+        let asym = virtual_cost_micros_full_with_context_and_provider_writes_in_snapshot(
+            &snap_130,
+            "gpt-write-round-130",
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            Some(4),
+            Some(1),
+            Some(3),
+            None,
+            oauth_ctx,
+        )
+        .expect("asymmetric remainder goes to 12h");
+        assert_eq!(asym.cache_write_micros, Some(5));
+        assert_eq!(asym.cache_write_30m_micros, Some(1));
+        assert_eq!(asym.cache_write_12h_micros, Some(4));
+        assert_eq!(asym.total_micros, 5);
     }
 }

@@ -43,10 +43,19 @@ pub trait KeepaliveDispatcher: Send + Sync + 'static {
     ) -> DispatchOutcome;
 }
 
+#[async_trait]
+pub trait KeepaliveOpenaiPlanResolver: Send + Sync {
+    async fn is_openai_enterprise_upstream(
+        &self,
+        upstream: &cc_lb_storage_api::upstream::UpstreamRecord,
+    ) -> bool;
+}
+
 pub struct KeepaliveDispatchContext {
     reservation: Option<Reservation>,
     source_ref_id: String,
     dispatch_deadline_unix_secs: u64,
+    openai_enterprise_plan: bool,
 }
 
 impl KeepaliveDispatchContext {
@@ -59,7 +68,17 @@ impl KeepaliveDispatchContext {
             reservation,
             source_ref_id,
             dispatch_deadline_unix_secs,
+            openai_enterprise_plan: false,
         }
+    }
+
+    pub fn with_openai_enterprise_plan(mut self, openai_enterprise_plan: bool) -> Self {
+        self.openai_enterprise_plan = openai_enterprise_plan;
+        self
+    }
+
+    pub fn openai_enterprise_plan(&self) -> bool {
+        self.openai_enterprise_plan
     }
 
     pub fn source_ref_id(&self) -> &str {
@@ -91,6 +110,7 @@ pub enum DispatchOutcome {
 
 pub struct RenewalFinalization {
     pub usage: RenewalUsage,
+    pub openai_enterprise_plan: bool,
     pub status: u16,
     pub duration: Duration,
     pub request_start_ms: u64,

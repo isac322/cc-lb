@@ -44,7 +44,7 @@ pub(super) struct Fixture {
     pub(super) storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
     storage_dyn: Arc<dyn Storage>,
     pub(super) backend: crate::scheduler_factory::OpenedScheduler,
-    aead: Arc<AeadService>,
+    pub(super) aead: Arc<AeadService>,
     dynamic_view: Arc<DynamicViewHolder>,
     pub(super) http: Arc<RecordingHttp>,
     pub(super) signer_calls: Arc<Mutex<Vec<String>>>,
@@ -282,6 +282,12 @@ impl Fixture {
                 self.http.clone(),
                 Arc::new(SystemClock),
             )
+            .with_openai_plan_resolver(Arc::new(
+                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
+                    self.storage_dyn.clone(),
+                    self.aead.clone(),
+                ),
+            ))
             .with_timeout(Duration::from_secs(1)),
         );
         self.dispatch_with_config_limit_engine_and_keepalive_dispatcher(
@@ -307,6 +313,12 @@ impl Fixture {
                 self.http.clone(),
                 Arc::new(SystemClock),
             )
+            .with_openai_plan_resolver(Arc::new(
+                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
+                    self.storage_dyn.clone(),
+                    self.aead.clone(),
+                ),
+            ))
             .with_timeout(Duration::from_secs(1)),
         );
         self.dispatch_with_limit_engine_and_keepalive_dispatcher(
@@ -345,6 +357,12 @@ impl Fixture {
                 self.http.clone(),
                 Arc::new(SystemClock),
             )
+            .with_openai_plan_resolver(Arc::new(
+                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
+                    self.storage_dyn.clone(),
+                    self.aead.clone(),
+                ),
+            ))
             .with_timeout(Duration::from_secs(1)),
         );
         self.dispatch_with_storage(
@@ -370,6 +388,12 @@ impl Fixture {
                 self.http.clone(),
                 Arc::new(SystemClock),
             )
+            .with_openai_plan_resolver(Arc::new(
+                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
+                    storage_dyn.clone(),
+                    self.aead.clone(),
+                ),
+            ))
             .with_timeout(Duration::from_secs(1)),
         );
         self.dispatch_with_storage(

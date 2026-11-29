@@ -40,8 +40,8 @@ use crate::usage_parser::{cache_creation_split, observe_non_stream_json_value};
 
 use super::request_snapshot::{RenewalMode, RequestSnapshot};
 use super::scheduler::{
-    DispatchOutcome, KeepaliveDispatchContext, KeepaliveDispatcher, RenewalFinalization,
-    RenewalUsage,
+    DispatchOutcome, KeepaliveDispatchContext, KeepaliveDispatcher, KeepaliveOpenaiPlanResolver,
+    RenewalFinalization, RenewalUsage,
 };
 
 const ALLOWLISTED_PROVIDER_ERROR_CODES: &[&str] = &[
@@ -81,6 +81,7 @@ pub struct AnthropicKeepaliveDispatcher {
     http_client: Arc<dyn UpstreamDispatch>,
     clock: ClockHandle,
     timeout: Duration,
+    openai_plan_resolver: Option<Arc<dyn KeepaliveOpenaiPlanResolver>>,
 }
 
 impl AnthropicKeepaliveDispatcher {
@@ -96,11 +97,20 @@ impl AnthropicKeepaliveDispatcher {
             http_client,
             clock,
             timeout: Duration::from_secs(30),
+            openai_plan_resolver: None,
         }
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    pub fn with_openai_plan_resolver(
+        mut self,
+        resolver: Arc<dyn KeepaliveOpenaiPlanResolver>,
+    ) -> Self {
+        self.openai_plan_resolver = Some(resolver);
         self
     }
 
@@ -181,6 +191,17 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
         let mode = match upstream.kind {
             UpstreamKind::OpenaiOauth => RenewalMode::Sse,
             _ => RenewalMode::Json,
+        };
+
+        let fallback_enterprise_plan = context.openai_enterprise_plan();
+        let openai_enterprise_plan = if upstream.kind == UpstreamKind::OpenaiOauth {
+            if let Some(resolver) = self.openai_plan_resolver.as_ref() {
+                resolver.is_openai_enterprise_upstream(&upstream).await
+            } else {
+                fallback_enterprise_plan
+            }
+        } else {
+            false
         };
 
         let (signer, shaped, keepalive_body) = match self
@@ -268,6 +289,7 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                             .as_ref()
                             .map(|tier| tier.as_deref()),
                         openai_oauth_funding,
+                        openai_enterprise_plan,
                     },
                 );
                 if let DispatchOutcome::CacheHit { .. } = &outcome
@@ -648,6 +670,7 @@ struct RenewalSurface<'a> {
     mode: RenewalMode,
     openai_oauth_sent_service_tier: Option<Option<&'a str>>,
     openai_oauth_funding: Option<cc_lb_request_log::RequestFunding>,
+    openai_enterprise_plan: bool,
 }
 
 fn classify_success_body_with_surface(
@@ -706,6 +729,7 @@ fn classify_success_body_with_surface(
                     || usage.cache_write_evidence
                         == crate::usage_parser::CacheTokenEvidence::Invalid,
             },
+            openai_enterprise_plan: target.openai_enterprise_plan,
             status: StatusCode::OK.as_u16(),
             duration,
             request_start_ms,
@@ -739,6 +763,7 @@ fn classify_success_body_with_surface(
                     is_openai_responses: false,
                     ..RenewalUsage::default()
                 },
+                openai_enterprise_plan: false,
                 status: StatusCode::OK.as_u16(),
                 duration,
                 request_start_ms,
@@ -800,6 +825,7 @@ fn classify_success_body(
             mode: RenewalMode::Json,
             openai_oauth_sent_service_tier: None,
             openai_oauth_funding: None,
+            openai_enterprise_plan: false,
         },
     )
 }

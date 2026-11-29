@@ -36,7 +36,7 @@ impl SchedulerDispatch {
                 )
             })?;
         let model = keepalive_model(snapshot);
-        let openai_enterprise_plan = self.is_openai_enterprise_upstream(&upstream).await;
+        let openai_enterprise_plan = finalization.openai_enterprise_plan;
         let cost = if finalization.usage.provider_cost_unknown {
             ComputedCostBreakdown::unknown()
         } else {

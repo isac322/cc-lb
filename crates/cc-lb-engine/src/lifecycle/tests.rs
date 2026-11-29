@@ -10179,3 +10179,279 @@ fn responses_usage_value_to_counts_preserves_oauth_priority_over_first_event_nes
     assert_eq!(counts.input_tokens, 15);
     assert_eq!(counts.output_tokens, 6);
 }
+
+#[tokio::test]
+async fn http_admission_and_settlement_share_single_routed_enterprise_plan_across_midflight_view_swap()
+ {
+    use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+    use cc_lb_control::api_keys::limit_engine::LimitEngine;
+    use cc_lb_pricing::{
+        CatalogSnapshot, CatalogStatus, Pricing, ThresholdBand, ThresholdRate, UsdPerMillion,
+    };
+    use cc_lb_storage_api::principal::{Limit, LimitKind};
+    use std::collections::{BTreeMap, HashSet};
+
+    struct LocalCatalogEstimator(Arc<cc_lb_pricing::PriceCatalog>);
+    impl LimitCostEstimator for LocalCatalogEstimator {
+        fn estimate_max(
+            &self,
+            model: &str,
+            max_input: u64,
+            max_output: u64,
+            service_tier: Option<&str>,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max(model, max_input, max_output, service_tier)
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_local_cache(
+            &self,
+            model: &str,
+            input: cc_lb_pricing::LocalCacheInputEstimate,
+            max_output: u64,
+            service_tier: Option<&str>,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_local_cache(model, input, max_output, service_tier)
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_cache(
+            &self,
+            model: &str,
+            max_input: u64,
+            max_output: u64,
+            estimated_cache_tokens: u64,
+            can_cross_cache_cliff: bool,
+            service_tier: Option<&str>,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_cache(
+                    model,
+                    max_input,
+                    max_output,
+                    estimated_cache_tokens,
+                    can_cross_cache_cliff,
+                    service_tier,
+                )
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_local_cache_and_images_for_context(
+            &self,
+            model: &str,
+            input: cc_lb_pricing::LocalCacheInputEstimate,
+            max_output: u64,
+            use_image_rates: bool,
+            service_tier: Option<&str>,
+            pricing_context: cc_lb_pricing::PricingContext,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_local_cache_and_images_for_context(
+                    model,
+                    input,
+                    max_output,
+                    use_image_rates,
+                    service_tier,
+                    pricing_context,
+                )
+                .and_then(|c| i64::try_from(c).ok())
+        }
+        fn estimate_max_with_cache_and_images_for_context(
+            &self,
+            model: &str,
+            max_input: u64,
+            max_output: u64,
+            estimated_cache_tokens: u64,
+            can_cross_cache_cliff: bool,
+            use_image_rates: bool,
+            service_tier: Option<&str>,
+            pricing_context: cc_lb_pricing::PricingContext,
+        ) -> Option<i64> {
+            self.0
+                .estimate_max_with_cache_and_images_for_context(
+                    model,
+                    max_input,
+                    max_output,
+                    estimated_cache_tokens,
+                    can_cross_cache_cliff,
+                    use_image_rates,
+                    service_tier,
+                    pricing_context,
+                )
+                .and_then(|c| i64::try_from(c).ok())
+        }
+    }
+
+    struct SwappingLimitSubjectProvider {
+        subject: AuthLimitSubject,
+        holder: Arc<DynamicViewHolder>,
+        next_enterprise_set: HashSet<Uuid>,
+    }
+    #[async_trait]
+    impl LimitSubjectProvider for SwappingLimitSubjectProvider {
+        async fn limit_subject(
+            &self,
+            _ctx: &RequestContext,
+            _principal: &Principal,
+            _authn_success: &AuthnSuccess,
+        ) -> Option<AuthLimitSubject> {
+            let current = self.holder.load();
+            self.holder.store(
+                DynamicViewBuilder::from_view(&current)
+                    .openai_enterprise_upstreams(self.next_enterprise_set.clone())
+                    .build(),
+            );
+            Some(self.subject.clone())
+        }
+    }
+
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    catalog.install_snapshot(CatalogSnapshot {
+        models: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                native: None,
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: BTreeMap::new(),
+            },
+        )]),
+        above_tokens_rates: HashMap::from([(
+            "gpt-6.2-sol".to_owned(),
+            BTreeMap::from([(
+                272_000,
+                ThresholdBand {
+                    default: ThresholdRate {
+                        input_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                        output_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                        ..Default::default()
+                    },
+                    by_tier: BTreeMap::new(),
+                },
+            )]),
+        )]),
+        status: CatalogStatus::Ok,
+        ..CatalogSnapshot::empty_cost_disabled()
+    });
+
+    // At 500k output + 400k input (>272k):
+    // Enterprise exempt: 400k*$2/M + 500k*$10/M = 5_800_000 micros.
+    // Non-enterprise:    400k*$20/M + 500k*$20/M = 18_000_000 micros.
+    // A 10_000_000 micros CostUsd cap separates them cleanly.
+    let long_input = "x".repeat(1_600_000);
+    let req_body = serde_json::to_vec(&serde_json::json!({
+        "model": "gpt-6.2-sol",
+        "stream": true,
+        "store": false,
+        "max_output_tokens": 500_000,
+        "input": [{"role": "user", "content": long_input}]
+    }))
+    .unwrap();
+
+    for (initial_enterprise, swapped_enterprise, expect_status, expected_route_enterprise) in [
+        // Routing saw non-Enterprise (higher 18M > 10M cap) -> must reject even if view swaps to Enterprise.
+        (false, true, StatusCode::TOO_MANY_REQUESTS, false),
+        // Routing saw Enterprise (lower 5.8M < 10M cap) -> must admit & emit `openai_enterprise_plan = true`
+        // even if view swaps to non-Enterprise before `limit_subject` completes.
+        (true, false, StatusCode::OK, true),
+    ] {
+        let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+        let mut rx = subscribe_lifecycle(&bus);
+        let mut upstream = upstream_record_with_kind(StorageRecordKind::OpenaiOauth);
+        upstream.base_url = Some(
+            url::Url::parse("https://chatgpt.com/backend-api/codex").expect("valid codex base URL"),
+        );
+        let up_id = upstream.id;
+        let initial_set = if initial_enterprise {
+            HashSet::from([up_id])
+        } else {
+            HashSet::new()
+        };
+        let swapped_set = if swapped_enterprise {
+            HashSet::from([up_id])
+        } else {
+            HashSet::new()
+        };
+        let limit = Limit {
+            kind: LimitKind::CostUsd,
+            window_secs: 60,
+            cap_micros: 10_000_000,
+        };
+        let pview = limited_failure_principal_view(limit);
+        let view = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(TestSignerFactory))
+            .principal_view(pview)
+            .upstream_records(vec![upstream])
+            .openai_enterprise_upstreams(initial_set)
+            .build();
+        let holder = Arc::new(DynamicViewHolder::new(view));
+        let ok_sse = concat!(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_swap\",\"object\":\"response\",\"status\":\"in_progress\",\"store\":false}}\n\n",
+            "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":1,\"response\":{\"id\":\"resp_swap\",\"object\":\"response\",\"status\":\"completed\",\"store\":false,\"usage\":{\"input_tokens\":400000,\"output_tokens\":100000,\"total_tokens\":500000}}}\n\n",
+        );
+        let dispatcher = Arc::new(QueueDispatch::new(vec![Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, "text/event-stream")
+            .body(Body::from(ok_sse))
+            .unwrap())]));
+        let limit_engine = LimitEngine::new(
+            Arc::new(KeyConcurrencyManager::new()),
+            Arc::new(cc_lb_clock::SystemClock),
+        );
+        let fixture = failure_key_fixture();
+        let lifecycle = Lifecycle::new_with_dynamic_view(
+            failure_authn(),
+            Arc::clone(&holder),
+            dispatcher.clone(),
+            LifecycleConfig::default(),
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+        .with_event_bus(bus.clone() as Arc<dyn RequestEventBus>)
+        .with_limit_engine(
+            limit_engine,
+            Arc::new(SwappingLimitSubjectProvider {
+                subject: AuthLimitSubject {
+                    principal_id: "principal-test".to_owned(),
+                    key_id: fixture.key_id.clone(),
+                    record: fixture.record.clone(),
+                },
+                holder: Arc::clone(&holder),
+                next_enterprise_set: swapped_set,
+            }),
+        )
+        .with_limit_cost_estimator(Arc::new(LocalCatalogEstimator(Arc::clone(&catalog))));
+
+        let mut request = failure_request(Bytes::from(req_body.clone()));
+        *request.uri_mut() = "/v1/responses".parse().expect("uri");
+        request
+            .headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        request
+            .extensions_mut()
+            .insert(crate::request_context::ProviderScope(
+                cc_lb_domain::Provider::Openai,
+            ));
+        let auth = lifecycle
+            .authenticate(request.headers())
+            .await
+            .expect("authenticate");
+        let response = lifecycle.handle(request, &auth).await.expect("handled");
+        let (status, resp_body) = collect_response_body(response).await;
+        assert_eq!(
+            status,
+            expect_status,
+            "initial={initial_enterprise} swapped={swapped_enterprise} body={}",
+            String::from_utf8_lossy(&resp_body)
+        );
+        let events = drain_events(&mut rx);
+        let route_ent = events.iter().find_map(|event| match event {
+            cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                result: Ok(info), ..
+            } => Some(info.openai_enterprise_plan),
+            _ => None,
+        });
+        assert_eq!(route_ent, Some(expected_route_enterprise));
+    }
+}

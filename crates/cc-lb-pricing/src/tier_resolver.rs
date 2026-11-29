@@ -3,13 +3,29 @@ use std::collections::BTreeMap;
 use crate::{NativePricingRate, NativePricingStatus, ProviderNativePricing};
 use crate::{Pricing, ThresholdBand, TierRate, UsdPerMillion};
 
+pub(crate) fn tier_alias(tier: &str) -> Option<&'static str> {
+    match tier {
+        "fast" => Some("priority"),
+        "priority" => Some("fast"),
+        _ => None,
+    }
+}
+
 fn lookup_by_tier<'a, V>(map: &'a BTreeMap<String, V>, tier: Option<&str>) -> Option<&'a V> {
     let name = tier?;
-    map.get(name).or_else(|| match name {
-        "fast" => map.get("priority"),
-        "priority" => map.get("fast"),
-        _ => None,
-    })
+    map.get(name)
+        .or_else(|| tier_alias(name).and_then(|alias| map.get(alias)))
+}
+
+fn lookup_by_tier_component<'a, V, T>(
+    map: &'a BTreeMap<String, V>,
+    tier: Option<&str>,
+    extract: impl Fn(&'a V) -> Option<T>,
+) -> Option<T> {
+    let name = tier?;
+    map.get(name)
+        .and_then(&extract)
+        .or_else(|| tier_alias(name).and_then(|alias| map.get(alias).and_then(&extract)))
 }
 
 pub(crate) fn resolve_native_cached_read_rate(
@@ -30,15 +46,14 @@ pub(crate) fn resolve_native_cached_read_rate(
         if gross_input_tokens <= *threshold {
             break;
         }
-        let tier_rate = lookup_by_tier(&band.by_tier, tier);
-        if let Some(price) = tier_rate
-            .and_then(|threshold| threshold.cache_read_per_million_usd)
-            .or_else(|| {
-                band.default
-                    .cache_read_per_million_usd
-                    .map(|price| fallback_price(price, tier))
-            })
-        {
+        if let Some(price) = lookup_by_tier_component(&band.by_tier, tier, |threshold| {
+            threshold.cache_read_per_million_usd
+        })
+        .or_else(|| {
+            band.default
+                .cache_read_per_million_usd
+                .map(|price| fallback_price(price, tier))
+        }) {
             rate = NativePricingRate::known(price);
         }
     }
@@ -93,17 +108,16 @@ pub(crate) fn apply_single_threshold_band(
     cache_creation_price: &mut Option<&mut Option<UsdPerMillion>>,
     cache_read_price: &mut Option<&mut Option<UsdPerMillion>>,
 ) {
-    let tier_rate = lookup_by_tier(&band.by_tier, tier);
     if let Some(price) = resolve_threshold_component(
         band.default.input_per_million_usd,
-        tier_rate.and_then(|rate| rate.input_per_million_usd),
+        lookup_by_tier_component(&band.by_tier, tier, |rate| rate.input_per_million_usd),
         tier,
     ) {
         *input_price = price;
     }
     if let Some(price) = resolve_threshold_component(
         band.default.output_per_million_usd,
-        tier_rate.and_then(|rate| rate.output_per_million_usd),
+        lookup_by_tier_component(&band.by_tier, tier, |rate| rate.output_per_million_usd),
         tier,
     ) {
         *output_price = price;
@@ -111,7 +125,9 @@ pub(crate) fn apply_single_threshold_band(
     if let Some(target) = cache_creation_price.as_deref_mut()
         && let Some(price) = resolve_threshold_component(
             band.default.cache_creation_per_million_usd,
-            tier_rate.and_then(|rate| rate.cache_creation_per_million_usd),
+            lookup_by_tier_component(&band.by_tier, tier, |rate| {
+                rate.cache_creation_per_million_usd
+            }),
             tier,
         )
     {
@@ -120,7 +136,7 @@ pub(crate) fn apply_single_threshold_band(
     if let Some(target) = cache_read_price.as_deref_mut()
         && let Some(price) = resolve_threshold_component(
             band.default.cache_read_per_million_usd,
-            tier_rate.and_then(|rate| rate.cache_read_per_million_usd),
+            lookup_by_tier_component(&band.by_tier, tier, |rate| rate.cache_read_per_million_usd),
             tier,
         )
     {
@@ -173,6 +189,13 @@ pub(crate) fn threshold_bands_affect_input_or_cache(
                 || rate.cache_read_per_million_usd.is_some()
         };
         rate_affects_input_or_cache(&band.default)
-            || lookup_by_tier(&band.by_tier, tier).is_some_and(rate_affects_input_or_cache)
+            || tier.is_some_and(|name| {
+                band.by_tier
+                    .get(name)
+                    .is_some_and(rate_affects_input_or_cache)
+                    || tier_alias(name)
+                        .and_then(|alias| band.by_tier.get(alias))
+                        .is_some_and(rate_affects_input_or_cache)
+            })
     })
 }

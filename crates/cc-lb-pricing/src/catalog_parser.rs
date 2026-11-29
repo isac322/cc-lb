@@ -13,6 +13,14 @@ use crate::{
 
 type RawTierCosts<'a> = BTreeMap<String, (&'a str, f64)>;
 
+fn lookup_discovered_tier<'a, 'b>(
+    map: &'a RawTierCosts<'b>,
+    tier: &str,
+) -> Option<&'a (&'b str, f64)> {
+    map.get(tier)
+        .or_else(|| crate::tier_resolver::tier_alias(tier).and_then(|alias| map.get(alias)))
+}
+
 pub(crate) fn parse_litellm_json(
     bytes: &[u8],
     clock: &dyn Clock,
@@ -126,12 +134,12 @@ pub(crate) fn parse_litellm_json(
         for tier in tier_names {
             let tier_input = convert_discovered_cost(
                 &model,
-                input_by_tier.get(&tier),
+                lookup_discovered_tier(&input_by_tier, &tier),
                 fallback_for_discovered_tier(&tier, input_per_million_usd),
             )?;
             let tier_output = convert_discovered_cost(
                 &model,
-                output_by_tier.get(&tier),
+                lookup_discovered_tier(&output_by_tier, &tier),
                 fallback_for_discovered_tier(&tier, output_per_million_usd),
             )?;
             by_tier.insert(

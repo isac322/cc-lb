@@ -584,6 +584,32 @@ impl LifecycleContext {
         }
     }
 
+    pub(crate) fn finalize_attempt_funding(
+        &self,
+        attempt_num: u32,
+        provider_session_id: Option<&str>,
+    ) {
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        let mut state = self.lock_state();
+        if attempt_num != self.inner.funding_attempt.load(Ordering::Acquire) {
+            return;
+        }
+        if state.funding.is_some()
+            && let Some(expected_response_id) = state.funding_response_id.as_deref()
+        {
+            if provider_session_id == Some(expected_response_id) {
+                state.funding_response_id = None;
+            } else {
+                self.inner.funding_ambiguous.store(true, Ordering::Release);
+                state.funding = None;
+                state.funding_response_id = None;
+                self.inner.funding_recorded.store(false, Ordering::Release);
+            }
+        }
+    }
+
     pub(crate) fn stream_requested(&self) -> bool {
         self.lock_state().stream
     }

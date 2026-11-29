@@ -631,6 +631,17 @@ pub trait LimitSubjectProvider: Send + Sync {
         principal: &Principal,
         authn_success: &AuthnSuccess,
     ) -> Option<AuthLimitSubject>;
+
+    /// Revalidates an already-bound limit subject (e.g., on deferred WebSocket
+    /// reservation resize after `ctx.body_bytes` has been released).
+    async fn revalidate_limit_subject(
+        &self,
+        subject: &AuthLimitSubject,
+        _principal: &Principal,
+        _authn_success: &AuthnSuccess,
+    ) -> Option<AuthLimitSubject> {
+        Some(subject.clone())
+    }
 }
 
 pub trait LimitCostEstimator: Send + Sync {
@@ -854,6 +865,26 @@ impl LimitSubjectProvider for BuiltinAuthn {
         _principal: &Principal,
         authn_success: &AuthnSuccess,
     ) -> Option<AuthLimitSubject> {
+        let mut record = authn_success.record.clone();
+        record.key_hash_b64 = authn_success.key_id.clone();
+        Some(AuthLimitSubject {
+            principal_id: authn_success.principal_id.clone(),
+            key_id: authn_success.key_id.clone(),
+            record,
+        })
+    }
+
+    async fn revalidate_limit_subject(
+        &self,
+        subject: &AuthLimitSubject,
+        _principal: &Principal,
+        authn_success: &AuthnSuccess,
+    ) -> Option<AuthLimitSubject> {
+        if subject.principal_id != authn_success.principal_id
+            || subject.key_id != authn_success.key_id
+        {
+            return None;
+        }
         let mut record = authn_success.record.clone();
         record.key_hash_b64 = authn_success.key_id.clone();
         Some(AuthLimitSubject {
