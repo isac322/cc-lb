@@ -2099,7 +2099,7 @@ async fn renewal_reconcile_false_errors_before_forget_and_lifecycle_publish() {
 #[tokio::test]
 async fn observe_only_renewal_writes_priced_durable_row_and_projection_without_limit_decision() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 10);
     let bus = fixture.event_bus();
@@ -2157,7 +2157,7 @@ async fn observe_only_renewal_writes_priced_durable_row_and_projection_without_l
 #[tokio::test]
 async fn repeated_null_key_renewals_remain_observe_only() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 10);
     let bus = fixture.event_bus();
@@ -2301,7 +2301,7 @@ async fn real_request_reseeds_observe_only_session_without_double_reserve() {
 #[tokio::test]
 async fn renewal_inline_price_matches_pricing_subscriber_priced_event() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 0);
     let bus = fixture.event_bus();
@@ -2409,6 +2409,8 @@ fn enable_openai_responses_keepalive(fixture: &Fixture) {
 async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
     use cc_lb_request_log::RequestEventUpdate;
 
+    let _catalog_guard = install_test_pricing().await;
+
     for (present, response_body, writes, expected_cost, expected_input) in [
         (
             true,
@@ -2509,7 +2511,6 @@ async fn openai_renewal_inline_lifecycle_live_and_diagnostics_usage_agree() {
             0,
         ),
     ] {
-        install_test_pricing();
         let fixture =
             Fixture::new_with_upstream_kind(cc_lb_storage_api::upstream::UpstreamKind::OpenaiOauth)
                 .await;
@@ -2798,7 +2799,7 @@ async fn saturated_lifecycle_bus_still_persists_and_reconciles_once() {
 #[tokio::test]
 async fn renewal_response_persists_one_attributed_event_and_projection_set() {
     // Given
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     fixture.http.return_cache_hit_usage(10, 40, 10);
     let key_store = KeyStore::new(fixture.storage.clone());
@@ -2941,7 +2942,7 @@ async fn assert_input_headroom(
 }
 
 async fn assert_mid_cycle_accounting(clear: bool, result: MidCycleResult) {
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     let fixture = Fixture::new().await;
     match result {
         MidCycleResult::Hit | MidCycleResult::SyntheticUnsupported => {
@@ -3183,7 +3184,34 @@ async fn stored_request_events(fixture: &Fixture) -> Vec<cc_lb_storage_api::Requ
         .collect()
 }
 
-fn install_test_pricing() {
+#[must_use]
+struct GlobalCatalogTestGuard {
+    prev: CatalogSnapshot,
+    _guard: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Drop for GlobalCatalogTestGuard {
+    fn drop(&mut self) {
+        global_catalog().install_snapshot(self.prev.clone());
+    }
+}
+
+fn global_catalog_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    &LOCK
+}
+
+async fn install_custom_test_pricing(snapshot: CatalogSnapshot) -> GlobalCatalogTestGuard {
+    let guard = global_catalog_test_lock().lock().await;
+    let prev = (*global_catalog().current()).clone();
+    global_catalog().install_snapshot(snapshot);
+    GlobalCatalogTestGuard {
+        prev,
+        _guard: guard,
+    }
+}
+
+async fn install_test_pricing() -> GlobalCatalogTestGuard {
     let mut models = std::collections::HashMap::new();
     models.insert(
         "claude-test".to_owned(),
@@ -3215,7 +3243,7 @@ fn install_test_pricing() {
             )]),
         },
     );
-    global_catalog().install_snapshot(CatalogSnapshot {
+    install_custom_test_pricing(CatalogSnapshot {
         payload_hash: String::new(),
         fetched_at_ms: 0,
         models,
@@ -3226,7 +3254,8 @@ fn install_test_pricing() {
         cache_read_per_million_usd_by_tier: std::collections::HashMap::new(),
         above_tokens_rates: std::collections::HashMap::new(),
         status: CatalogStatus::Ok,
-    });
+    })
+    .await
 }
 
 fn saturate_lifecycle_bus(fixture: &Fixture) -> Vec<tokio::sync::mpsc::Receiver<LifecycleEvent>> {
@@ -5457,7 +5486,7 @@ async fn partial_keepalive_preservation_stops_but_keeps_paid_usage() {
 }
 
 async fn assert_partial_keepalive_preservation(fixture: &Fixture, storage: Arc<dyn Storage>) {
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
     fixture.http.requests.lock().expect("requests").clear();
     fixture.http.return_status(
         StatusCode::OK,
@@ -6569,7 +6598,7 @@ async fn openai_oauth_renewal_credits_headers_price_at_api_tier_across_all_surfa
     use cc_lb_control::event_bus::RequestEventUpdate;
     use cc_lb_request_log::RequestFunding;
 
-    install_test_pricing();
+    let _catalog_guard = install_test_pricing().await;
 
     let mut credits_headers = ::http::HeaderMap::new();
     credits_headers.insert("x-codex-primary-window-minutes", "300".parse().unwrap());
@@ -6754,15 +6783,7 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
     };
     use std::collections::{BTreeMap, HashMap, HashSet};
 
-    struct RestoreCatalog(Arc<CatalogSnapshot>);
-    impl Drop for RestoreCatalog {
-        fn drop(&mut self) {
-            global_catalog().install_snapshot(self.0.as_ref().clone());
-        }
-    }
-
-    let _restore = RestoreCatalog(global_catalog().current());
-    global_catalog().install_snapshot(CatalogSnapshot {
+    let _catalog_guard = install_custom_test_pricing(CatalogSnapshot {
         payload_hash: String::new(),
         fetched_at_ms: 0,
         models: HashMap::from([(
@@ -6801,7 +6822,8 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
             )]),
         )]),
         status: CatalogStatus::Ok,
-    });
+    })
+    .await;
 
     // Claimed plan = plus, bound account = acct-plan-change.
     const PLUS_JWT: &str = "header.eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1wbGFuLWNoYW5nZSIsImNoYXRncHRfcGxhbl90eXBlIjoicGx1cyJ9fQ.signature";
@@ -6916,35 +6938,71 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
             .build();
         fixture.dynamic_view().store(stale_view);
 
-        // Mutate BOTH storage metadata and DynamicView while the renewal HTTP call is in flight.
-        let hook_storage = fixture.storage.clone();
-        let hook_view = fixture.dynamic_view();
-        let hook_upstream = fixture.upstream_id;
-        let flipped_meta = meta_record(hook_upstream, mid_http_plan);
-        fixture.http.return_responses_sse(response_body.clone());
-        fixture.http.run_on_next_dispatch(Arc::new(move || {
-            tokio::task::block_in_place(|| {
-                tokio::runtime::Handle::current().block_on(async {
-                    UpstreamSubscriptionMetadataStore::put_upstream_subscription_metadata(
-                        hook_storage.as_ref(),
-                        &flipped_meta,
-                    )
-                    .await
-                    .expect("mid-http metadata flip");
+        struct BeforeDispatchHookDispatcher<F: Fn() + Send + Sync> {
+            inner: Arc<dyn KeepaliveDispatcher>,
+            before_dispatch: F,
+        }
+        #[async_trait]
+        impl<F: Fn() + Send + Sync + 'static> KeepaliveDispatcher for BeforeDispatchHookDispatcher<F> {
+            async fn dispatch(
+                &self,
+                snapshot: &RequestSnapshot,
+                context: KeepaliveDispatchContext,
+            ) -> DispatchOutcome {
+                (self.before_dispatch)();
+                self.inner.dispatch(snapshot, context).await
+            }
+        }
+
+        // Mutate BOTH storage metadata and DynamicView in two windows:
+        // (1) between `reserve_cache_keepalive`/`authorize_cache_keepalive_dispatch` and `dispatch`,
+        // (2) while the renewal HTTP call is in flight.
+        let flip_plan = |storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
+                         view: Arc<DynamicViewHolder>,
+                         upstream_id: uuid::Uuid,
+                         plan: &str,
+                         view_enterprise: bool| {
+            let flipped_meta = meta_record(upstream_id, plan);
+            move || {
+                tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(async {
+                        UpstreamSubscriptionMetadataStore::put_upstream_subscription_metadata(
+                            storage.as_ref(),
+                            &flipped_meta,
+                        )
+                        .await
+                        .expect("metadata flip");
+                    });
                 });
-            });
-            let next_ent = if mid_http_view_enterprise {
-                HashSet::from([hook_upstream])
-            } else {
-                HashSet::new()
-            };
-            let current = hook_view.load();
-            hook_view.store(
-                DynamicViewBuilder::from_view(&current)
-                    .openai_enterprise_upstreams(next_ent)
-                    .build(),
-            );
-        }));
+                let next_ent = if view_enterprise {
+                    HashSet::from([upstream_id])
+                } else {
+                    HashSet::new()
+                };
+                let current = view.load();
+                view.store(
+                    DynamicViewBuilder::from_view(&current)
+                        .openai_enterprise_upstreams(next_ent)
+                        .build(),
+                );
+            }
+        };
+        let pre_dispatch_flip = flip_plan(
+            fixture.storage.clone(),
+            fixture.dynamic_view(),
+            fixture.upstream_id,
+            mid_http_plan,
+            mid_http_view_enterprise,
+        );
+        let mid_http_flip = flip_plan(
+            fixture.storage.clone(),
+            fixture.dynamic_view(),
+            fixture.upstream_id,
+            mid_http_plan,
+            mid_http_view_enterprise,
+        );
+        fixture.http.return_responses_sse(response_body.clone());
+        fixture.http.run_on_next_dispatch(Arc::new(mid_http_flip));
 
         let key_id = create_accounting_key(&fixture, LimitKind::CostUsd, cap_micros).await;
         let bus = fixture.event_bus();
@@ -6988,7 +7046,16 @@ async fn openai_oauth_renewal_binds_enterprise_plan_from_dispatch_credential_and
             .await
             .expect("enqueue renewal");
         let job = fixture.pending_keepalive_job(1).await;
-        let dispatch = fixture.dispatch_with_limit_engine(pusher, limit_engine.clone());
+        let wrapped_dispatcher: Arc<dyn KeepaliveDispatcher> =
+            Arc::new(BeforeDispatchHookDispatcher {
+                inner: fixture.default_keepalive_dispatcher(),
+                before_dispatch: pre_dispatch_flip,
+            });
+        let dispatch = fixture.dispatch_with_limit_engine_and_keepalive_dispatcher(
+            pusher,
+            limit_engine.clone(),
+            wrapped_dispatcher,
+        );
         assert!(matches!(
             dispatch
                 .dispatch_cache_keepalive(job)

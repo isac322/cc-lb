@@ -18937,7 +18937,6 @@ pub(crate) mod tests {
             }
         }
         struct BodyInspectingSubjectProvider {
-            subject: AuthLimitSubject,
             revalidate_ok: Arc<AtomicBool>,
         }
         #[async_trait::async_trait]
@@ -18946,24 +18945,56 @@ pub(crate) mod tests {
                 &self,
                 ctx: &RequestContext,
                 _principal: &Principal,
-                _authn_success: &cc_lb_control::api_keys::builtin_authn::AuthnSuccess,
+                authn_success: &cc_lb_control::api_keys::builtin_authn::AuthnSuccess,
             ) -> Option<AuthLimitSubject> {
                 // Only resolves when raw request bytes are still present (at initial admission).
-                (!ctx.body_bytes.is_empty()).then(|| self.subject.clone())
+                (!ctx.body_bytes.is_empty()).then(|| {
+                    let mut record = authn_success.record.clone();
+                    record.key_hash_b64 = authn_success.key_id.clone();
+                    AuthLimitSubject {
+                        principal_id: authn_success.principal_id.clone(),
+                        key_id: authn_success.key_id.clone(),
+                        record,
+                    }
+                })
             }
             async fn revalidate_limit_subject(
                 &self,
                 subject: &AuthLimitSubject,
                 _principal: &Principal,
-                _authn_success: &cc_lb_control::api_keys::builtin_authn::AuthnSuccess,
+                authn_success: &cc_lb_control::api_keys::builtin_authn::AuthnSuccess,
             ) -> Option<AuthLimitSubject> {
-                self.revalidate_ok
-                    .load(Ordering::SeqCst)
-                    .then(|| subject.clone())
+                if !self.revalidate_ok.load(Ordering::SeqCst)
+                    || subject.principal_id != authn_success.principal_id
+                    || subject.key_id != authn_success.key_id
+                {
+                    return None;
+                }
+                let mut record = authn_success.record.clone();
+                record.key_hash_b64 = authn_success.key_id.clone();
+                Some(AuthLimitSubject {
+                    principal_id: authn_success.principal_id.clone(),
+                    key_id: authn_success.key_id.clone(),
+                    record,
+                })
             }
         }
 
         const NOW_SECS: u64 = 1_700_000_000;
+        // 45M sits between 3x API ultrafast (~30M) and 6x OAuth Included ultrafast (~60M);
+        // TotalTokens cap 5_000 accepts baseline body (~1_200) but rejects resized 10_000 output tokens.
+        let limits = vec![
+            Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 45_000_000,
+            },
+            Limit {
+                kind: LimitKind::TotalTokens,
+                window_secs: 60,
+                cap_micros: 5_000,
+            },
+        ];
         let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS));
         let storage = Arc::new(
             cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
@@ -18979,7 +19010,7 @@ pub(crate) mod tests {
                     label: "body-inspecting-subject".to_owned(),
                     description: None,
                     expires_at_unix_secs: None,
-                    limit_overrides: Vec::new(),
+                    limit_overrides: limits.clone(),
                 },
             )
             .await
@@ -18995,28 +19026,14 @@ pub(crate) mod tests {
             DIRECT_PRINCIPAL.to_owned(),
             (Some(pipeline), DialectCache::Inherit),
         );
-        // 45M sits between 3x API ultrafast (~30M) and 6x OAuth Included ultrafast (~60M);
-        // TotalTokens cap 5_000 accepts baseline body (~1_200) but rejects resized 10_000 output tokens.
-        let limits = vec![
-            Limit {
-                kind: LimitKind::CostUsd,
-                window_secs: 60,
-                cap_micros: 45_000_000,
-            },
-            Limit {
-                kind: LimitKind::TotalTokens,
-                window_secs: 60,
-                cap_micros: 5_000,
-            },
-        ];
         let pview = Arc::new(PrincipalView::for_tests(
             DIRECT_PRINCIPAL,
             true,
             vec!["*".to_owned()],
-            limits.clone(),
+            limits,
             chains,
         ));
-        let authn = Arc::new(BuiltinAuthn::new(keys, clock.clone()));
+        let authn = Arc::new(BuiltinAuthn::new(Arc::clone(&keys), clock.clone()));
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-api-key",
@@ -19026,16 +19043,8 @@ pub(crate) mod tests {
             .await
             .expect("auth");
 
-        let mut custom_record = key_record;
-        custom_record.limit_overrides = limits;
-        let bound_subject = AuthLimitSubject {
-            principal_id: DIRECT_PRINCIPAL.to_owned(),
-            key_id: custom_record.key_hash_b64.clone(),
-            record: custom_record,
-        };
         let revalidate_ok = Arc::new(AtomicBool::new(true));
         let subject_provider = Arc::new(BodyInspectingSubjectProvider {
-            subject: bound_subject,
             revalidate_ok: Arc::clone(&revalidate_ok),
         });
 
@@ -19083,13 +19092,13 @@ pub(crate) mod tests {
 
         let dynamic = DynamicViewBuilder::new(0)
             .signer_factory(Arc::new(DummySignerFactory))
-            .principal_view(pview)
+            .principal_view(Arc::clone(&pview))
             .upstream_records(upstreams)
             .build();
         let engine = LimitEngine::new(Arc::new(KeyConcurrencyManager::new()), clock.clone());
         let lifecycle = Arc::new(
             Lifecycle::new_with_dynamic_view(
-                authn,
+                Arc::clone(&authn),
                 Arc::new(DynamicViewHolder::new(dynamic)),
                 Arc::new(UnusedDispatcher),
                 crate::LifecycleConfig::default(),
@@ -19216,19 +19225,88 @@ pub(crate) mod tests {
             .expect("failover resize with valid revalidation succeeds");
         assert!(!ok_resize.openai_enterprise_plan);
 
-        // 4) Failover rejection on CostUsd cap when OAuth 6x crosses cap:
-        //    max_output_tokens=200 at $300k/M => $30/M*200 = 6000 micros API vs 12000 micros OAuth;
-        //    set subject CostUsd cap = 9000 micros.
-        same_ctx
-            .limit_subject
-            .as_mut()
-            .unwrap()
-            .record
-            .limit_overrides = vec![Limit {
-            kind: LimitKind::CostUsd,
-            window_secs: 60,
-            cap_micros: 9_000_000,
-        }];
+        // 4) Tightening the key's DB `limit_overrides` between admission and deferred resize
+        //    must reject even though `same_ctx.limit_subject` still holds the admission-time record:
+        //    max_output_tokens=3_000 (~180_000+ micros on OAuth 6x, <=5_000 TotalTokens) fits under
+        //    admission-time 45M CostUsd, but must reject when key cap is tightened to 150_000 micros.
+        keys.patch(
+            DIRECT_PRINCIPAL,
+            &key_record.key_hash_b64,
+            cc_lb_storage_api::ApiKeyMutation {
+                label: None,
+                description: None,
+                expires_at_unix_secs: None,
+                limit_overrides: Some(vec![
+                    Limit {
+                        kind: LimitKind::CostUsd,
+                        window_secs: 60,
+                        cap_micros: 150_000,
+                    },
+                    Limit {
+                        kind: LimitKind::TotalTokens,
+                        window_secs: 60,
+                        cap_micros: 5_000,
+                    },
+                ]),
+            },
+        )
+        .await
+        .expect("tighten key cost cap");
+        let tightened_auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("re-auth after tightened cap");
+        let medium_cost_body = Arc::new(serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-sol",
+            "service_tier": "ultrafast",
+            "store": false,
+            "max_output_tokens": 3_000,
+            "input": [{"role": "user", "content": "hi"}]
+        }));
+        let tightened_err = lifecycle
+            .resize_websocket_deferred_limit(
+                &tightened_auth,
+                &headers,
+                &same_ctx,
+                oauth_id,
+                &medium_cost_body,
+                Some(&same_res_id),
+                None,
+            )
+            .await
+            .err()
+            .expect("revalidation must enforce freshly tightened CostUsd cap");
+        assert_eq!(tightened_err.status, 429);
+        assert_eq!(tightened_err.code, "limit_rejected");
+
+        // 5) Failover rejection on CostUsd cap when OAuth 6x crosses 9M cap:
+        //    max_output_tokens=180_000 at $30/M = 5.4M API vs $60/M = 10.8M OAuth.
+        keys.patch(
+            DIRECT_PRINCIPAL,
+            &key_record.key_hash_b64,
+            cc_lb_storage_api::ApiKeyMutation {
+                label: None,
+                description: None,
+                expires_at_unix_secs: None,
+                limit_overrides: Some(vec![
+                    Limit {
+                        kind: LimitKind::CostUsd,
+                        window_secs: 60,
+                        cap_micros: 9_000_000,
+                    },
+                    Limit {
+                        kind: LimitKind::TotalTokens,
+                        window_secs: 60,
+                        cap_micros: 500_000,
+                    },
+                ]),
+            },
+        )
+        .await
+        .expect("update key cap to 9M");
+        let cap9m_auth = crate::authenticate_first(&authn, &headers, &pview)
+            .await
+            .expect("re-auth after 9M cap");
         let huge_cost_body = Arc::new(serde_json::json!({
             "type": "response.create",
             "model": "gpt-6.2-sol",
@@ -19237,20 +19315,9 @@ pub(crate) mod tests {
             "max_output_tokens": 180_000,
             "input": [{"role": "user", "content": "hi"}]
         }));
-        same_ctx
-            .limit_subject
-            .as_mut()
-            .unwrap()
-            .record
-            .limit_overrides
-            .push(Limit {
-                kind: LimitKind::TotalTokens,
-                window_secs: 60,
-                cap_micros: 500_000,
-            });
         let failover_cost_err = lifecycle
             .resize_websocket_deferred_limit(
-                &auth,
+                &cap9m_auth,
                 &headers,
                 &same_ctx,
                 oauth_id,

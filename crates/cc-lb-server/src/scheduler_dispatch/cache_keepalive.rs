@@ -1,13 +1,9 @@
-use std::sync::Arc;
-
-use async_trait::async_trait;
 use cc_lb_aead::AeadService;
 use cc_lb_clock::unix_secs;
 use cc_lb_control::api_keys::limit_engine::Reservation;
 use cc_lb_control::api_keys::principal_view::PrincipalStatus;
 use cc_lb_engine::cache_keepalive::{
-    DispatchOutcome, KeepaliveDispatchContext, KeepaliveOpenaiPlanResolver, RequestSnapshot,
-    record_dispatch_skipped,
+    DispatchOutcome, KeepaliveDispatchContext, RequestSnapshot, record_dispatch_skipped,
 };
 use cc_lb_scheduler::error::Result as SchedulerResult;
 use cc_lb_scheduler::jobs::cache_keepalive::CacheKeepaliveJob;
@@ -28,28 +24,6 @@ use crate::cache_keepalive_payload::{
 mod finalizer;
 #[path = "cache_keepalive/lifecycle.rs"]
 mod lifecycle;
-
-pub(crate) struct StorageKeepaliveOpenaiPlanResolver {
-    storage: Arc<dyn UpstreamSubscriptionMetadataStore>,
-    aead: Arc<AeadService>,
-}
-
-impl StorageKeepaliveOpenaiPlanResolver {
-    pub(crate) fn new(
-        storage: Arc<dyn UpstreamSubscriptionMetadataStore>,
-        aead: Arc<AeadService>,
-    ) -> Self {
-        Self { storage, aead }
-    }
-}
-
-#[async_trait]
-impl KeepaliveOpenaiPlanResolver for StorageKeepaliveOpenaiPlanResolver {
-    async fn is_openai_enterprise_upstream(&self, upstream: &UpstreamRecord) -> bool {
-        resolve_openai_enterprise_upstream(self.storage.as_ref(), self.aead.as_ref(), upstream)
-            .await
-    }
-}
 
 async fn resolve_openai_enterprise_upstream(
     storage: &dyn UpstreamSubscriptionMetadataStore,

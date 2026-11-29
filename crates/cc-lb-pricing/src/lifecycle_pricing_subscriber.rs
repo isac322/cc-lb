@@ -186,10 +186,16 @@ fn handle_event(
         funding_ambiguous,
         funding,
         funding_response_id,
+        upstream_kind,
+        openai_enterprise_plan,
         ..
     } = event
     {
         if let Some(mut partial) = partials.remove(&event_id) {
+            if let Some(upstream_kind) = upstream_kind {
+                partial.upstream_kind = Some(upstream_kind);
+                partial.openai_enterprise_plan = openai_enterprise_plan;
+            }
             partial.funding_ambiguous |= funding_ambiguous;
             if !partial.funding_ambiguous && funding.is_some() {
                 partial.funding = funding;
@@ -365,8 +371,11 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         return None;
     }
     let model = partial.model.as_deref()?;
+    let Some(upstream_kind) = partial.upstream_kind.as_deref() else {
+        return Some(crate::ComputedCostBreakdown::unknown().into());
+    };
     let pricing_context = crate::PricingContext::from_upstream_kind_label(
-        partial.upstream_kind.as_deref(),
+        Some(upstream_kind),
         partial.effective_funding(),
     )
     .with_enterprise_plan(partial.openai_enterprise_plan);
@@ -738,6 +747,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -790,6 +801,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -883,6 +896,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -1005,6 +1020,15 @@ mod tests {
                             funding_ambiguous: false,
                             funding: None,
                             funding_response_id: None,
+                            upstream_kind: Some(
+                                if model.starts_with("gpt") {
+                                    "openai_key"
+                                } else {
+                                    "gemini_key"
+                                }
+                                .to_owned(),
+                            ),
+                            openai_enterprise_plan: false,
                             upstream_ttfb_ms: None,
                             protocol: None,
                         },

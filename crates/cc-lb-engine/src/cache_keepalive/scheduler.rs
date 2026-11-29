@@ -43,14 +43,6 @@ pub trait KeepaliveDispatcher: Send + Sync + 'static {
     ) -> DispatchOutcome;
 }
 
-#[async_trait]
-pub trait KeepaliveOpenaiPlanResolver: Send + Sync {
-    async fn is_openai_enterprise_upstream(
-        &self,
-        upstream: &cc_lb_storage_api::upstream::UpstreamRecord,
-    ) -> bool;
-}
-
 pub struct KeepaliveDispatchContext {
     reservation: Option<Reservation>,
     source_ref_id: String,

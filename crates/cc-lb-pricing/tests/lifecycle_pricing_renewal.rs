@@ -85,6 +85,8 @@ async fn renewal_is_priced_only_after_terminal() {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })

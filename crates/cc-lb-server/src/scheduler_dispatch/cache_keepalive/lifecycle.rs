@@ -179,6 +179,8 @@ pub(super) fn publish_renewal_lifecycle(
         funding_ambiguous: false,
         funding: input.usage.funding,
         funding_response_id: None,
+        upstream_kind: Some(upstream_kind_label(input.upstream.kind).to_owned()),
+        openai_enterprise_plan: input.openai_enterprise_plan,
         upstream_ttfb_ms: None,
         protocol: None,
     });

@@ -34,7 +34,7 @@ pub(crate) use metrics::record_cancelled;
 pub use metrics::{CancelReason, record_cancel_error, record_dispatch_skipped};
 pub use request_snapshot::{PersistedRequestSnapshot, RequestSnapshot, SnapshotError};
 pub use scheduler::{
-    DispatchOutcome, KeepaliveDispatchContext, KeepaliveDispatcher, KeepaliveOpenaiPlanResolver,
-    RenewalFinalization, RenewalUsage, ScheduleParams,
+    DispatchOutcome, KeepaliveDispatchContext, KeepaliveDispatcher, RenewalFinalization,
+    RenewalUsage, ScheduleParams,
 };
 pub use session_key::SessionKey;

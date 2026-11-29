@@ -6232,6 +6232,16 @@ async fn negative_generation_bounds_reject_before_provider_dispatch() {
             ) -> Option<AuthLimitSubject> {
                 Some(self.0.clone())
             }
+
+            async fn revalidate_limit_subject(
+                &self,
+                subject: &AuthLimitSubject,
+                _principal: &Principal,
+                _authn_success: &AuthnSuccess,
+            ) -> Option<AuthLimitSubject> {
+                (subject.principal_id == self.0.principal_id && subject.key_id == self.0.key_id)
+                    .then(|| self.0.clone())
+            }
         }
         let fixture = failure_key_fixture();
         let lifecycle = provenance_lifecycle(view, dispatcher.clone(), &bus).with_limit_engine(
@@ -10301,6 +10311,17 @@ async fn http_admission_and_settlement_share_single_routed_enterprise_plan_acros
                     .build(),
             );
             Some(self.subject.clone())
+        }
+
+        async fn revalidate_limit_subject(
+            &self,
+            subject: &AuthLimitSubject,
+            _principal: &Principal,
+            _authn_success: &AuthnSuccess,
+        ) -> Option<AuthLimitSubject> {
+            (subject.principal_id == self.subject.principal_id
+                && subject.key_id == self.subject.key_id)
+                .then(|| self.subject.clone())
         }
     }
 

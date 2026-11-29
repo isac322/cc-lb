@@ -282,12 +282,6 @@ impl Fixture {
                 self.http.clone(),
                 Arc::new(SystemClock),
             )
-            .with_openai_plan_resolver(Arc::new(
-                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
-                    self.storage_dyn.clone(),
-                    self.aead.clone(),
-                ),
-            ))
             .with_timeout(Duration::from_secs(1)),
         );
         self.dispatch_with_config_limit_engine_and_keepalive_dispatcher(
@@ -301,26 +295,24 @@ impl Fixture {
         )
     }
 
-    pub(super) fn dispatch_with_limit_engine(
-        &self,
-        pusher: Arc<dyn CacheKeepaliveTaskPusher>,
-        limit_engine: Arc<LimitEngine>,
-    ) -> SchedulerDispatch {
-        let keepalive_dispatcher = Arc::new(
+    pub(super) fn default_keepalive_dispatcher(&self) -> Arc<AnthropicKeepaliveDispatcher> {
+        Arc::new(
             AnthropicKeepaliveDispatcher::new(
                 self.dynamic_view.clone(),
                 self.storage_dyn.clone(),
                 self.http.clone(),
                 Arc::new(SystemClock),
             )
-            .with_openai_plan_resolver(Arc::new(
-                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
-                    self.storage_dyn.clone(),
-                    self.aead.clone(),
-                ),
-            ))
             .with_timeout(Duration::from_secs(1)),
-        );
+        )
+    }
+
+    pub(super) fn dispatch_with_limit_engine(
+        &self,
+        pusher: Arc<dyn CacheKeepaliveTaskPusher>,
+        limit_engine: Arc<LimitEngine>,
+    ) -> SchedulerDispatch {
+        let keepalive_dispatcher = self.default_keepalive_dispatcher();
         self.dispatch_with_limit_engine_and_keepalive_dispatcher(
             pusher,
             limit_engine,
@@ -350,21 +342,7 @@ impl Fixture {
         limit_engine: Arc<LimitEngine>,
         price_catalog: Arc<cc_lb_pricing::PriceCatalog>,
     ) -> SchedulerDispatch {
-        let keepalive_dispatcher = Arc::new(
-            AnthropicKeepaliveDispatcher::new(
-                self.dynamic_view.clone(),
-                self.storage_dyn.clone(),
-                self.http.clone(),
-                Arc::new(SystemClock),
-            )
-            .with_openai_plan_resolver(Arc::new(
-                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
-                    self.storage_dyn.clone(),
-                    self.aead.clone(),
-                ),
-            ))
-            .with_timeout(Duration::from_secs(1)),
-        );
+        let keepalive_dispatcher = self.default_keepalive_dispatcher();
         self.dispatch_with_storage(
             self.storage_dyn.clone(),
             pusher,
@@ -388,12 +366,6 @@ impl Fixture {
                 self.http.clone(),
                 Arc::new(SystemClock),
             )
-            .with_openai_plan_resolver(Arc::new(
-                crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
-                    storage_dyn.clone(),
-                    self.aead.clone(),
-                ),
-            ))
             .with_timeout(Duration::from_secs(1)),
         );
         self.dispatch_with_storage(

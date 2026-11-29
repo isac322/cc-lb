@@ -634,14 +634,16 @@ pub trait LimitSubjectProvider: Send + Sync {
 
     /// Revalidates an already-bound limit subject (e.g., on deferred WebSocket
     /// reservation resize after `ctx.body_bytes` has been released).
+    ///
+    /// Implementations must refresh mutable key limits from `authn_success`
+    /// (or their backing store) rather than reusing admission-time limits on
+    /// `subject`, and return `None` if the subject is no longer valid.
     async fn revalidate_limit_subject(
         &self,
         subject: &AuthLimitSubject,
-        _principal: &Principal,
-        _authn_success: &AuthnSuccess,
-    ) -> Option<AuthLimitSubject> {
-        Some(subject.clone())
-    }
+        principal: &Principal,
+        authn_success: &AuthnSuccess,
+    ) -> Option<AuthLimitSubject>;
 }
 
 pub trait LimitCostEstimator: Send + Sync {

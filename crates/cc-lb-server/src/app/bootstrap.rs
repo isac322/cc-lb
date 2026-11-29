@@ -1192,12 +1192,6 @@ pub(super) async fn build_runtime_with_storage_core(
             Arc::clone(&dispatcher),
             clock.clone(),
         )
-        .with_openai_plan_resolver(Arc::new(
-            crate::scheduler_dispatch::StorageKeepaliveOpenaiPlanResolver::new(
-                Arc::clone(&stores.upstream_subscription_metadata),
-                Arc::clone(&aead),
-            ),
-        ))
         .with_timeout(Duration::from_secs(
             config.scheduler.keepalive_dispatch_timeout_secs,
         )),
@@ -2575,6 +2569,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: Some("anthropic_key".to_owned()),
+                openai_enterprise_plan: false,
                 protocol: None,
             });
 

@@ -202,6 +202,8 @@ struct Partial {
     parse: Option<ParseInfo>,
     auth: Option<AuthInfo>,
     route: Option<RouteInfo>,
+    terminal_upstream_kind: Option<String>,
+    terminal_openai_enterprise_plan: bool,
     upstream_response_status: Option<u16>,
     usage: UsageSnapshot,
     usage_seen: bool,
@@ -499,6 +501,13 @@ impl Partial {
     }
 
     fn pricing_context(&self) -> cc_lb_pricing::PricingContext {
+        if let Some(upstream_kind) = self.terminal_upstream_kind.as_deref() {
+            return cc_lb_pricing::PricingContext::from_upstream_kind_label(
+                Some(upstream_kind),
+                self.effective_funding(),
+            )
+            .with_enterprise_plan(self.terminal_openai_enterprise_plan);
+        }
         let route = self.route.as_ref();
         cc_lb_pricing::PricingContext::from_upstream_kind_label(
             route.and_then(|route| route.upstream_kind.as_deref()),
@@ -1236,6 +1245,8 @@ async fn handle_event(
         funding_ambiguous,
         funding,
         funding_response_id,
+        upstream_kind,
+        openai_enterprise_plan,
         protocol,
         ..
     } = &event
@@ -1266,6 +1277,10 @@ async fn handle_event(
             if !partial.funding_ambiguous && funding.is_some() {
                 partial.funding = *funding;
                 partial.funding_response_id = funding_response_id.clone();
+            }
+            if let Some(upstream_kind) = upstream_kind {
+                partial.terminal_upstream_kind = Some(upstream_kind.clone());
+                partial.terminal_openai_enterprise_plan = *openai_enterprise_plan;
             }
             partial.io_timings = *io_timings;
             // Terminal-carried classification is the only metadata left when
@@ -1312,6 +1327,10 @@ async fn handle_event(
         if !partial.funding_ambiguous && funding.is_some() {
             partial.funding = *funding;
             partial.funding_response_id = funding_response_id.clone();
+        }
+        if let Some(upstream_kind) = upstream_kind {
+            partial.terminal_upstream_kind = Some(upstream_kind.clone());
+            partial.terminal_openai_enterprise_plan = *openai_enterprise_plan;
         }
         let expects_priced =
             partial.usage_seen && partial.model().is_some() && partial.cost.is_none();
@@ -2674,6 +2693,265 @@ mod tests {
         }
     }
 
+    #[test]
+    fn assembler_uses_terminal_routed_context_when_initial_or_failover_route_is_dropped() {
+        use cc_lb_pricing::{
+            CatalogSnapshot, CatalogStatus, Pricing, ThresholdBand, ThresholdRate, TierRate,
+            UsdPerMillion,
+        };
+        use std::collections::BTreeMap;
+
+        struct RestoreCatalog(std::sync::Arc<CatalogSnapshot>);
+        impl Drop for RestoreCatalog {
+            fn drop(&mut self) {
+                cc_lb_pricing::global_catalog().install_snapshot(self.0.as_ref().clone());
+            }
+        }
+
+        let _catalog_guard = GLOBAL_CATALOG_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let prev = cc_lb_pricing::global_catalog().current();
+        let _restore = RestoreCatalog(prev.clone());
+        let mut snap = prev.as_ref().clone();
+        snap.status = CatalogStatus::Ok;
+        snap.models.insert(
+            "gpt-6.2-sol".to_owned(),
+            Pricing {
+                model: "gpt-6.2-sol".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(2),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(10),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                native: None,
+                by_tier: BTreeMap::from([(
+                    "ultrafast".to_owned(),
+                    TierRate {
+                        input_per_million_usd: UsdPerMillion::from_whole_usd(6),
+                        output_per_million_usd: UsdPerMillion::from_whole_usd(30),
+                    },
+                )]),
+            },
+        );
+        snap.above_tokens_rates.insert(
+            "gpt-6.2-sol".to_owned(),
+            BTreeMap::from([(
+                272_000,
+                ThresholdBand {
+                    default: ThresholdRate {
+                        input_per_million_usd: Some(UsdPerMillion::from_whole_usd(4)),
+                        output_per_million_usd: Some(UsdPerMillion::from_whole_usd(15)),
+                        ..Default::default()
+                    },
+                    by_tier: BTreeMap::new(),
+                },
+            )]),
+        );
+        cc_lb_pricing::global_catalog().install_snapshot(snap);
+
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let store = CapturingStore::default();
+                let metrics = noop_metrics();
+                let mut writer = RowWriter::default();
+                let mut partials = HashMap::new();
+
+                // 1) Initial `RouteCompleted` dropped, `Priced` absent -> uses terminal `openai_oauth` (6x Included).
+                let id_init = eid("dropped-initial-route");
+                handle_event(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                    DEFAULT_ASSEMBLER_MAP_CAP,
+                    LifecycleEvent::ParseCompleted {
+                        event_id: id_init.clone(),
+                        result: Ok(ParseInfo {
+                            path: "/v1/responses".to_owned(),
+                            method: "POST".to_owned(),
+                            model: Some("gpt-6.2-sol".to_owned()),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await;
+                handle_event(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                    DEFAULT_ASSEMBLER_MAP_CAP,
+                    LifecycleEvent::UsageObserved {
+                        event_id: id_init.clone(),
+                        usage: UsageSnapshot {
+                            input_tokens: 100_000,
+                            output_tokens: 100_000,
+                            service_tier: Some("ultrafast".to_owned()),
+                            ..Default::default()
+                        },
+                        source: UsageSource::Final,
+                    },
+                )
+                .await;
+                handle_event(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                    DEFAULT_ASSEMBLER_MAP_CAP,
+                    LifecycleEvent::RequestTerminated {
+                        event_id: id_init,
+                        reason: TerminationReason::Success,
+                        client_status: 200,
+                        duration_ms: 5,
+                        request_body_read_ms: None,
+                        request_body_bytes: None,
+                        finalize_ms: None,
+                        first_body_chunk_ms: None,
+                        first_content_delta_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        internal_errors: Vec::new(),
+                        proxy_setup_ms: None,
+                        setup_timings: Default::default(),
+                        io_timings: Default::default(),
+                        upstream_body_ms: None,
+                        event_kind: None,
+                        funding_ambiguous: false,
+                        funding: None,
+                        funding_response_id: None,
+                        upstream_kind: Some("openai_oauth".to_owned()),
+                        openai_enterprise_plan: false,
+                        upstream_ttfb_ms: None,
+                        protocol: None,
+                    },
+                )
+                .await;
+
+                // 2) Enterprise Attempt 1 `RouteCompleted` delivered, Attempt 2 non-Enterprise `RouteCompleted`
+                //    dropped -> terminal `(openai_oauth, false)` overrides Enterprise=true and charges >272k band.
+                let id_failover = eid("dropped-failover-route");
+                handle_event(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                    DEFAULT_ASSEMBLER_MAP_CAP,
+                    LifecycleEvent::RouteCompleted {
+                        event_id: id_failover.clone(),
+                        result: Ok(cc_lb_lifecycle::RouteInfo {
+                            cache_breakpoints: None,
+                            cache_prefix_hash: None,
+                            upstream_id: uuid::Uuid::nil(),
+                            upstream_name: "ent".to_owned(),
+                            model: Some("gpt-6.2-sol".to_owned()),
+                            upstream_kind: Some("openai_oauth".to_owned()),
+                            route_ms: None,
+                            routing_trace: None,
+                            predicted_cache_read_tokens: None,
+                            matched_v3_cache_key: None,
+                            breakpoint_content_block_index: None,
+                            matched_content_block_index: None,
+                            lookback_distance: None,
+                            predicted_cache_creation_tokens_5m: None,
+                            predicted_cache_creation_tokens_1h: None,
+                            token_estimate_source: None,
+                            cache_value_micros: None,
+                            formula_winner_upstream_id: None,
+                            kept_upstream_id: None,
+                            quota_urgency_5h: None,
+                            quota_urgency_7d: None,
+                            quota_urgency_combined: None,
+                            quota_warning_multiplier: None,
+                            openai_enterprise_plan: true,
+                        }),
+                        routing_trace: None,
+                    },
+                )
+                .await;
+                handle_event(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                    DEFAULT_ASSEMBLER_MAP_CAP,
+                    LifecycleEvent::UsageObserved {
+                        event_id: id_failover.clone(),
+                        usage: UsageSnapshot {
+                            input_tokens: 500_000,
+                            output_tokens: 100_000,
+                            ..Default::default()
+                        },
+                        source: UsageSource::Final,
+                    },
+                )
+                .await;
+                handle_event(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                    DEFAULT_ASSEMBLER_MAP_CAP,
+                    LifecycleEvent::RequestTerminated {
+                        event_id: id_failover,
+                        reason: TerminationReason::Success,
+                        client_status: 200,
+                        duration_ms: 5,
+                        request_body_read_ms: None,
+                        request_body_bytes: None,
+                        finalize_ms: None,
+                        first_body_chunk_ms: None,
+                        first_content_delta_ms: None,
+                        dns_ms: None,
+                        connect_ms: None,
+                        connection_reused: None,
+                        internal_errors: Vec::new(),
+                        proxy_setup_ms: None,
+                        setup_timings: Default::default(),
+                        io_timings: Default::default(),
+                        upstream_body_ms: None,
+                        event_kind: None,
+                        funding_ambiguous: false,
+                        funding: None,
+                        funding_response_id: None,
+                        upstream_kind: Some("openai_oauth".to_owned()),
+                        openai_enterprise_plan: false,
+                        upstream_ttfb_ms: None,
+                        protocol: None,
+                    },
+                )
+                .await;
+
+                force_flush_terminations(
+                    &store,
+                    None,
+                    metrics.as_ref(),
+                    &mut writer,
+                    &mut partials,
+                )
+                .await;
+
+                let rows = store.rows.lock().expect("rows lock");
+                let cost_for = |event_id: &str| {
+                    rows.iter()
+                        .find(|row| row.event_id.as_deref() == Some(event_id))
+                        .and_then(|row| row.cost_usd_micros)
+                };
+                assert_eq!(cost_for(&eid("dropped-initial-route")), Some(7_200_000));
+                assert_eq!(cost_for(&eid("dropped-failover-route")), Some(3_500_000));
+            });
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn assembler_terminal_funding_recovers_dropped_quota_frame_when_response_id_matches() {
         use cc_lb_request_log::RequestFunding;
@@ -2763,6 +3041,8 @@ mod tests {
                 funding_ambiguous,
                 funding: Some(RequestFunding::CreditsEstimated),
                 funding_response_id: Some("resp_ws_1".to_owned()),
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -2985,6 +3265,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -3063,6 +3345,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -3098,6 +3382,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -3191,6 +3477,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3265,6 +3553,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -3329,6 +3619,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3384,6 +3676,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3439,6 +3733,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3483,6 +3779,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3530,6 +3828,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3581,6 +3881,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3637,6 +3939,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3700,6 +4004,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3767,6 +4073,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -3819,6 +4127,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         }
@@ -4127,6 +4437,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -4169,6 +4481,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -4224,6 +4538,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -4302,6 +4618,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -4351,6 +4669,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -4599,6 +4919,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -4912,6 +5234,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             },
@@ -4987,6 +5311,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -5214,6 +5540,8 @@ mod tests {
                 funding_ambiguous: false,
                 funding: None,
                 funding_response_id: None,
+                upstream_kind: None,
+                openai_enterprise_plan: false,
                 upstream_ttfb_ms: None,
                 protocol: None,
             })
@@ -5327,6 +5655,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -5580,6 +5910,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -5777,6 +6109,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         })
@@ -5909,6 +6243,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         });
@@ -6289,6 +6625,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             upstream_ttfb_ms: None,
             protocol: None,
         }
@@ -7378,6 +7716,8 @@ mod tests {
                     funding_ambiguous: false,
                     funding: None,
                     funding_response_id: None,
+                    upstream_kind: None,
+                    openai_enterprise_plan: false,
                     upstream_ttfb_ms: None,
                     protocol,
                 },
@@ -7439,6 +7779,8 @@ mod tests {
                     funding_ambiguous: false,
                     funding: None,
                     funding_response_id: None,
+                    upstream_kind: None,
+                    openai_enterprise_plan: false,
                     protocol: Some(cc_lb_request_log::RequestProtocol::Websocket),
                 },
             )
@@ -7527,6 +7869,8 @@ mod tests {
             funding_ambiguous: false,
             funding: None,
             funding_response_id: None,
+            upstream_kind: None,
+            openai_enterprise_plan: false,
             protocol: None,
         });
         assert_eq!(bus.assembler_overflow_in_flight(), 5);

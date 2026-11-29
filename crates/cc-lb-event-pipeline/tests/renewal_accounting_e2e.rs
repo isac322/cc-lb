@@ -258,6 +258,8 @@ async fn renewal_row_yields_one_diagnostics_line_with_the_finalizer_seq() {
         funding_ambiguous: false,
         funding: None,
         funding_response_id: None,
+        upstream_kind: None,
+        openai_enterprise_plan: false,
         upstream_ttfb_ms: None,
         protocol: None,
     })

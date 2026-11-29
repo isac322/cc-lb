@@ -466,6 +466,8 @@ struct TerminalState {
     request_started_emitted: bool,
     funding: Option<cc_lb_request_log::RequestFunding>,
     funding_response_id: Option<String>,
+    upstream_kind: Option<String>,
+    openai_enterprise_plan: bool,
     /// Lifecycle events emitted before the request reached authentication.
     /// Flushed to the bus in order by `mark_authn_reached`, or discarded if
     /// the request terminates first.
@@ -1140,6 +1142,16 @@ impl Inner {
     /// reaches authentication.
     fn emit_or_buffer(&self, event: LifecycleEvent) {
         match &event {
+            LifecycleEvent::RouteCompleted {
+                result: Ok(info), ..
+            } => {
+                let mut state = self
+                    .state
+                    .lock()
+                    .expect("terminal observer state mutex poisoned");
+                state.upstream_kind = info.upstream_kind.clone();
+                state.openai_enterprise_plan = info.openai_enterprise_plan;
+            }
             LifecycleEvent::UpstreamAttempt { attempt_num, .. } => {
                 self.funding_attempt.store(*attempt_num, Ordering::Release);
                 self.funding_ambiguous.store(false, Ordering::Release);
@@ -1272,6 +1284,8 @@ impl Inner {
                     funding_ambiguous,
                     funding,
                     funding_response_id,
+                    upstream_kind: state.upstream_kind.clone(),
+                    openai_enterprise_plan: state.openai_enterprise_plan,
                     protocol: state.protocol,
                 });
         }
@@ -3122,5 +3136,95 @@ mod tests {
         observer.clear_limit_reservation();
         observer.emit_request_activity();
         sweeper.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn terminal_snapshot_mirrors_latest_route_completed_pricing_context() {
+        let bus = Arc::new(InMemoryBus::new());
+        let mut rx = subscribe(&bus);
+        let clock: ClockHandle = Arc::new(SystemClock);
+        let route_event =
+            |event_id: &str, kind: &str, enterprise: bool| LifecycleEvent::RouteCompleted {
+                event_id: event_id.to_owned(),
+                result: Ok(cc_lb_lifecycle::RouteInfo {
+                    cache_breakpoints: None,
+                    cache_prefix_hash: None,
+                    upstream_id: Uuid::new_v4(),
+                    upstream_name: kind.to_owned(),
+                    model: Some("gpt-6.2-sol".to_owned()),
+                    upstream_kind: Some(kind.to_owned()),
+                    route_ms: None,
+                    routing_trace: None,
+                    predicted_cache_read_tokens: None,
+                    matched_v3_cache_key: None,
+                    breakpoint_content_block_index: None,
+                    matched_content_block_index: None,
+                    lookback_distance: None,
+                    predicted_cache_creation_tokens_5m: None,
+                    predicted_cache_creation_tokens_1h: None,
+                    token_estimate_source: None,
+                    cache_value_micros: None,
+                    formula_winner_upstream_id: None,
+                    kept_upstream_id: None,
+                    quota_urgency_5h: None,
+                    quota_urgency_7d: None,
+                    quota_urgency_combined: None,
+                    quota_warning_multiplier: None,
+                    openai_enterprise_plan: enterprise,
+                }),
+                routing_trace: None,
+            };
+
+        // 1) Initial Enterprise OAuth route overwritten by non-Enterprise OAuth failover.
+        {
+            let observer = LifecycleContext::new(
+                "req_route_failover_ent".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_oauth", true));
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_oauth", false));
+            observer.finish();
+
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    upstream_kind,
+                    openai_enterprise_plan,
+                    ..
+                } = event
+                {
+                    observed = Some((upstream_kind, openai_enterprise_plan));
+                }
+            }
+            assert_eq!(observed, Some((Some("openai_oauth".to_owned()), false)));
+        }
+
+        // 2) Initial Enterprise OAuth route overwritten by API failover.
+        {
+            let observer = LifecycleContext::new(
+                "req_route_failover_api".to_owned(),
+                bus.clone() as Arc<dyn RequestEventBus>,
+                &clock,
+            );
+            observer.mark_authn_reached();
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_oauth", true));
+            observer.emit_lifecycle(route_event(observer.event_id(), "openai_key", false));
+            observer.finish();
+
+            let mut observed = None;
+            while let Ok(event) = rx.try_recv() {
+                if let LifecycleEvent::RequestTerminated {
+                    upstream_kind,
+                    openai_enterprise_plan,
+                    ..
+                } = event
+                {
+                    observed = Some((upstream_kind, openai_enterprise_plan));
+                }
+            }
+            assert_eq!(observed, Some((Some("openai_key".to_owned()), false)));
+        }
     }
 }

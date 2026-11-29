@@ -75,6 +75,16 @@ fn with_static_limit_subject(
         ) -> Option<cc_lb_engine::AuthLimitSubject> {
             Some(self.0.clone())
         }
+
+        async fn revalidate_limit_subject(
+            &self,
+            subject: &cc_lb_engine::AuthLimitSubject,
+            _principal: &cc_lb_domain::Principal,
+            _authn_success: &cc_lb_control::api_keys::builtin_authn::AuthnSuccess,
+        ) -> Option<cc_lb_engine::AuthLimitSubject> {
+            (subject.principal_id == self.0.principal_id && subject.key_id == self.0.key_id)
+                .then(|| self.0.clone())
+        }
     }
     lifecycle.with_limit_engine(
         limit_engine,
