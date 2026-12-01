@@ -2,7 +2,7 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -402,6 +402,9 @@ pub struct FederationService {
     serving_view_loader: Option<ServingViewLoader>,
     reconcile_inflight: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     outcome_audit_semaphore: Arc<Semaphore>,
+    outcome_audits_closed: AtomicBool,
+    #[cfg(test)]
+    outcome_audits_dropped_shutting_down: AtomicU64,
     #[cfg(test)]
     audit_hook: Option<AuditHook>,
 }
@@ -428,6 +431,9 @@ impl FederationService {
             serving_view_loader: None,
             reconcile_inflight: Mutex::new(None),
             outcome_audit_semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_OUTCOME_AUDITS)),
+            outcome_audits_closed: AtomicBool::new(false),
+            #[cfg(test)]
+            outcome_audits_dropped_shutting_down: AtomicU64::new(0),
             #[cfg(test)]
             audit_hook: None,
         }
@@ -1340,19 +1346,43 @@ impl FederationService {
         }
     }
 
+    fn record_outcome_audit_dropped(&self, request_id: &str, reason: &'static str) {
+        metrics::counter!(
+            "cclb_federation_exchange_outcome_audit_dropped_total",
+            "reason" => reason,
+        )
+        .increment(1);
+        #[cfg(test)]
+        if reason == "shutting_down" {
+            self.outcome_audits_dropped_shutting_down
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        tracing::warn!(
+            request_id,
+            reason,
+            "dropping federation token exchange outcome audit"
+        );
+    }
+
     fn enqueue_exchange_audit(&self, entry: AuditEntry) {
+        if self.outcome_audits_closed.load(Ordering::SeqCst) {
+            self.record_outcome_audit_dropped(&entry.request_id, "shutting_down");
+            return;
+        }
         let Ok(permit) = Arc::clone(&self.outcome_audit_semaphore).try_acquire_owned() else {
-            metrics::counter!(
-                "cclb_federation_exchange_outcome_audit_dropped_total",
-                "reason" => "queue_full",
-            )
-            .increment(1);
-            tracing::warn!(
-                request_id = %entry.request_id,
-                "dropping federation token exchange outcome audit because inflight limit was reached"
-            );
+            let reason = if self.outcome_audits_closed.load(Ordering::SeqCst) {
+                "shutting_down"
+            } else {
+                "queue_full"
+            };
+            self.record_outcome_audit_dropped(&entry.request_id, reason);
             return;
         };
+        if self.outcome_audits_closed.load(Ordering::SeqCst) {
+            drop(permit);
+            self.record_outcome_audit_dropped(&entry.request_id, "shutting_down");
+            return;
+        }
         let storage = Arc::clone(&self.storage);
         #[cfg(test)]
         let audit_hook = self.audit_hook.clone();
@@ -1395,6 +1425,9 @@ impl FederationService {
     }
 
     pub async fn drain_outcome_audits(&self, timeout: Duration) -> bool {
+        // Permanently close outcome admission before acquiring permits so late
+        // post-timeout exchanges cannot slip in after drain completes or times out.
+        self.outcome_audits_closed.store(true, Ordering::SeqCst);
         let count = u32::try_from(MAX_INFLIGHT_OUTCOME_AUDITS).unwrap_or(u32::MAX);
         match tokio::time::timeout(timeout, self.outcome_audit_semaphore.acquire_many(count)).await
         {
@@ -2303,6 +2336,54 @@ mod tests {
                     && a.admin_action.as_deref() == Some("federation_token_exchange")
             }),
             "drain_outcome_audits must flush correlated outcome audit before returning"
+        );
+
+        // Case C: Once drain_outcome_audits has started/returned, outcome admission stays closed so
+        // late exchanges cannot spawn untracked outcome tasks, and drops are counted cleanly.
+        let late_assertion = sign_test_oidc_jwt(
+            "idp-k1",
+            "https://idp.example.com",
+            "cc-lb",
+            "carol",
+            1_700_000_900,
+            &pkcs8,
+        );
+        let late_resp = svc_b
+            .exchange_jwt_bearer(JWT_BEARER_GRANT_TYPE, &late_assertion, None, None, None)
+            .await
+            .expect("late exchange after drain still returns token cleanly");
+        assert!(late_resp.expires_in > 0);
+        assert_eq!(
+            svc_b
+                .outcome_audits_dropped_shutting_down
+                .load(Ordering::Relaxed),
+            1,
+            "late exchange after drain must report outcome audit drop with reason=shutting_down"
+        );
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let audits_c = storage
+            .query_recent_audit(
+                cc_lb_storage_api::AuditQueryScope::All,
+                0,
+                u64::MAX,
+                30,
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(
+            audits_c.iter().any(|a| {
+                a.admin_action.as_deref() == Some("federation_token_exchange_prepared")
+                    && a.actor_subject.as_deref() == Some("carol")
+            }),
+            "prepared audit must still be recorded synchronously for late exchange"
+        );
+        assert!(
+            !audits_c.iter().any(|a| {
+                a.admin_action.as_deref() == Some("federation_token_exchange")
+                    && a.actor_subject.as_deref() == Some("carol")
+            }),
+            "outcome audit admission must remain closed after drain_outcome_audits"
         );
     }
 }
