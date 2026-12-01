@@ -126,7 +126,6 @@ where
                 &loaded.profile_name,
                 &loaded.profile,
             );
-            let lock_dir = cache::session_lock_dir(&cache_dir, &loaded.profile)?;
             let mut secrets = if opts.device_code {
                 login_device_code(&agent, oidc, loaded.profile.allow_insecure_http, stderr)?
             } else {
@@ -139,7 +138,7 @@ where
                 )?
             };
             secrets.session_generation = Some(generate_session_generation()?);
-            cache::with_profile_lock(&lock_dir, &lock_key, || {
+            cache::with_session_lock(&cache_dir, &loaded.profile, &lock_key, || {
                 let store =
                     OidcSecretStore::new(&oidc_scope, loaded.profile.keyring_backend, &cache_dir);
                 store.save_oidc_secrets(&secrets)?;
@@ -256,18 +255,24 @@ where
             );
             let lock_key =
                 cache::session_lock_key(&loaded.config_path, &loaded.profile_name, &loaded.profile);
-            let lock_dir = cache::session_lock_dir(&cache_dir, &loaded.profile)?;
-            let removed_cache = cache::with_profile_lock(&lock_dir, &lock_key, || {
-                let removed = cache::clear_cached_token(&cache_dir, &key)?;
-                if let AssertionSource::Oidc(oidc) = &loaded.profile.assertion_source {
-                    let scope =
-                        cache::oidc_session_scope(&loaded.config_path, &loaded.profile_name, oidc);
-                    let store =
-                        OidcSecretStore::new(&scope, loaded.profile.keyring_backend, &cache_dir);
-                    store.clear_oidc_secrets()?;
-                }
-                Ok(removed)
-            })?;
+            let removed_cache =
+                cache::with_session_lock(&cache_dir, &loaded.profile, &lock_key, || {
+                    let removed = cache::clear_cached_token(&cache_dir, &key)?;
+                    if let AssertionSource::Oidc(oidc) = &loaded.profile.assertion_source {
+                        let scope = cache::oidc_session_scope(
+                            &loaded.config_path,
+                            &loaded.profile_name,
+                            oidc,
+                        );
+                        let store = OidcSecretStore::new(
+                            &scope,
+                            loaded.profile.keyring_backend,
+                            &cache_dir,
+                        );
+                        store.clear_oidc_secrets()?;
+                    }
+                    Ok(removed)
+                })?;
             writeln!(
                 stderr,
                 "Logged out profile '{}' (cache cleared: {removed_cache})",
@@ -288,8 +293,7 @@ pub fn acquire_proxy_token(
 ) -> Result<cache::CachedTokenRecord> {
     let key = cache::profile_cache_key(config_path, profile_name, profile);
     let lock_key = cache::session_lock_key(config_path, profile_name, profile);
-    let lock_dir = cache::session_lock_dir(cache_dir, profile)?;
-    cache::with_profile_lock(&lock_dir, &lock_key, || {
+    cache::with_session_lock(cache_dir, profile, &lock_key, || {
         let now = unix_now_secs()?;
         let cached_opt = if force_refresh {
             None

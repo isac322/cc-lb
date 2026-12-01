@@ -73,55 +73,190 @@ pub fn resolve_cache_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub fn resolve_native_session_lock_dir() -> Result<PathBuf> {
-    #[cfg(unix)]
-    {
-        if let Ok(home) = std::env::var("HOME")
-            && !home.is_empty()
-        {
-            return Ok(PathBuf::from(home).join(".cache").join("cc-lb-auth-locks"));
+#[cfg(unix)]
+fn os_user_home_dir(uid: u32) -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::mem::MaybeUninit;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    // SAFETY: `sysconf(_SC_GETPW_R_SIZE_MAX)` reads a process-wide POSIX constant with no side effects.
+    #[allow(unsafe_code)]
+    let raw_hint = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
+    let init_size = usize::try_from(raw_hint)
+        .ok()
+        .map_or(4096, |n| n.clamp(1024, 65_536));
+
+    let mut buf = vec![0u8; init_size];
+    loop {
+        let mut pwd = MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `pwd`, `buf`, and `result` point to valid initialized/writable memory
+        // for the full duration of `getpwuid_r`, and `buf.len()` matches `buf` capacity.
+        #[allow(unsafe_code)]
+        let rc = unsafe {
+            libc::getpwuid_r(
+                uid as libc::uid_t,
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
         }
-        if let Ok(cache_home) = std::env::var("XDG_CACHE_HOME")
-            && !cache_home.is_empty()
-        {
-            return Ok(PathBuf::from(cache_home).join("cc-lb-auth-locks"));
+        if rc != 0 || result.is_null() {
+            return None;
         }
-        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-            && !runtime_dir.is_empty()
-        {
-            return Ok(PathBuf::from(runtime_dir).join("cc-lb-auth-locks"));
+        // SAFETY: `getpwuid_r` returned 0 with non-null `result` pointing into `pwd`,
+        // whose string fields point into `buf` (still alive in this scope).
+        #[allow(unsafe_code)]
+        let dir_bytes = unsafe {
+            let pw_dir = (*result).pw_dir;
+            if pw_dir.is_null() {
+                return None;
+            }
+            CStr::from_ptr(pw_dir).to_bytes()
+        };
+        if dir_bytes.is_empty() {
+            return None;
         }
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(dir_bytes));
+        return path.is_absolute().then_some(path);
     }
-    #[cfg(not(unix))]
-    {
-        if let Ok(local_app) = std::env::var("LOCALAPPDATA")
-            && !local_app.is_empty()
-        {
-            return Ok(PathBuf::from(local_app).join("cc-lb-auth").join("locks"));
-        }
-        if let Ok(profile_dir) = std::env::var("USERPROFILE")
-            && !profile_dir.is_empty()
-        {
-            return Ok(PathBuf::from(profile_dir)
-                .join(".cache")
-                .join("cc-lb-auth-locks"));
-        }
-    }
-    Err(AuthCliError::Config(
-        "could not resolve invariant user lock directory for native keyring session".to_owned(),
-    ))
 }
 
-pub fn session_lock_dir(cache_dir: &Path, profile: &ProfileConfig) -> Result<PathBuf> {
-    let dir = match (&profile.assertion_source, profile.keyring_backend) {
+#[cfg(unix)]
+pub fn resolve_native_session_lock_dir() -> Result<PathBuf> {
+    let uid = crate::config::unsafe_free_geteuid();
+    if let Some(home) = os_user_home_dir(uid) {
+        return Ok(home.join(".cache").join("cc-lb-auth-locks"));
+    }
+    Ok(PathBuf::from(format!("/tmp/cc-lb-auth-locks-{uid}")))
+}
+
+fn uses_native_session_lock(profile: &ProfileConfig) -> bool {
+    matches!(
+        (&profile.assertion_source, profile.keyring_backend),
         (
             AssertionSource::Oidc(_),
-            KeyringBackend::Auto | KeyringBackend::Native | KeyringBackend::SecurityCli,
-        ) => resolve_native_session_lock_dir()?,
-        _ => cache_dir.to_path_buf(),
-    };
-    ensure_secure_dir(&dir)?;
-    Ok(dir)
+            KeyringBackend::Auto | KeyringBackend::Native | KeyringBackend::SecurityCli
+        )
+    )
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_lock {
+    use std::ffi::c_void;
+
+    use crate::{AuthCliError, Result};
+
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+    const WAIT_ABANDONED: u32 = 0x0000_0080;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
+        fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    struct NamedMutexGuard {
+        handle: *mut c_void,
+        held: bool,
+    }
+
+    impl Drop for NamedMutexGuard {
+        fn drop(&mut self) {
+            if self.held {
+                // SAFETY: `self.handle` is a valid mutex handle owned by this thread (`held == true`).
+                unsafe {
+                    let _ = ReleaseMutex(self.handle);
+                }
+            }
+            // SAFETY: `self.handle` is a valid non-null kernel handle opened by `CreateMutexW`.
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub fn with_named_session_lock<T, F>(key: &str, f: F) -> Result<T>
+    where
+        F: FnOnce() -> Result<T>,
+    {
+        let mut wide_name: Vec<u16> = format!("Local\\cc-lb-auth-session-{key}")
+            .encode_utf16()
+            .collect();
+        wide_name.push(0);
+
+        // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 string and null security attributes use default DACL for current logon session.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) };
+        if handle.is_null() {
+            return Err(AuthCliError::Io(format!(
+                "create session mutex for {key}: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let mut guard = NamedMutexGuard {
+            handle,
+            held: false,
+        };
+
+        // SAFETY: `guard.handle` is a valid waitable mutex handle.
+        let wait = unsafe { WaitForSingleObject(guard.handle, INFINITE) };
+        match wait {
+            WAIT_OBJECT_0 | WAIT_ABANDONED => {
+                guard.held = true;
+            }
+            other => {
+                return Err(AuthCliError::Io(format!(
+                    "wait session mutex for {key} failed ({other:#x}): {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+        }
+
+        let res = f();
+        drop(guard);
+        res
+    }
+}
+
+pub fn with_session_lock<T, F>(
+    cache_dir: &Path,
+    profile: &ProfileConfig,
+    key: &str,
+    f: F,
+) -> Result<T>
+where
+    F: FnOnce() -> Result<T>,
+{
+    if !uses_native_session_lock(profile) {
+        return with_profile_lock(cache_dir, key, f);
+    }
+
+    #[cfg(unix)]
+    {
+        let lock_dir = resolve_native_session_lock_dir()?;
+        with_profile_lock(&lock_dir, key, f)
+    }
+    #[cfg(windows)]
+    {
+        windows_lock::with_named_session_lock(key, f)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        with_profile_lock(cache_dir, key, f)
+    }
 }
 
 pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
@@ -528,7 +663,10 @@ mod tests {
     }
 
     #[test]
-    fn session_lock_dir_ignores_cache_dir_override_for_native_oidc() {
+    fn with_session_lock_uses_os_identity_and_ignores_cache_dir_for_native_oidc() {
+        use std::sync::{Arc, Mutex, mpsc};
+        use std::time::Duration;
+
         let custom_dir_a = tempfile::tempdir().unwrap();
         let custom_dir_b = tempfile::tempdir().unwrap();
         let oidc = OidcProfileConfig {
@@ -554,18 +692,92 @@ mod tests {
             keyring_backend: KeyringBackend::Auto,
             assertion_source: AssertionSource::Oidc(oidc.clone()),
         };
-        let lock_a = session_lock_dir(custom_dir_a.path(), &native_prof).unwrap();
-        let lock_b = session_lock_dir(custom_dir_b.path(), &native_prof).unwrap();
-        assert_eq!(lock_a, lock_b);
-        assert_ne!(lock_a, custom_dir_a.path());
-        assert_ne!(lock_b, custom_dir_b.path());
 
+        #[cfg(unix)]
+        {
+            let uid = crate::config::unsafe_free_geteuid();
+            let expected_dir = match os_user_home_dir(uid) {
+                Some(home) => home.join(".cache").join("cc-lb-auth-locks"),
+                None => PathBuf::from(format!("/tmp/cc-lb-auth-locks-{uid}")),
+            };
+            assert_eq!(resolve_native_session_lock_dir().unwrap(), expected_dir);
+        }
+
+        // Verify two threads calling `with_session_lock` with completely different `cache_dir`s
+        // synchronize on the same OS-level native session lock rather than per-cache-dir files.
+        let test_key = format!("test-native-lock-{}", std::process::id());
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+
+        let dir_a = custom_dir_a.path().to_path_buf();
+        let prof_a = native_prof.clone();
+        let key_a = test_key.clone();
+        let order_a = Arc::clone(&order);
+        let t1 = std::thread::spawn(move || {
+            with_session_lock(&dir_a, &prof_a, &key_a, || {
+                order_a.lock().unwrap().push("first-enter");
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                order_a.lock().unwrap().push("first-exit");
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        entered_rx.recv().unwrap();
+
+        let dir_b = custom_dir_b.path().to_path_buf();
+        let prof_b = native_prof.clone();
+        let key_b = test_key.clone();
+        let order_b = Arc::clone(&order);
+        let (second_tx, second_rx) = mpsc::channel();
+        let t2 = std::thread::spawn(move || {
+            with_session_lock(&dir_b, &prof_b, &key_b, || {
+                order_b.lock().unwrap().push("second-enter");
+                second_tx.send(()).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        });
+
+        assert!(
+            second_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "second thread with distinct cache_dir must block on shared native session lock"
+        );
+        release_tx.send(()).unwrap();
+        t1.join().unwrap();
+        t2.join().unwrap();
+        assert_eq!(
+            *order.lock().unwrap(),
+            vec!["first-enter", "first-exit", "second-enter"]
+        );
+
+        #[cfg(unix)]
+        {
+            let native_lock = resolve_native_session_lock_dir()
+                .unwrap()
+                .join(format!("{test_key}.lock"));
+            let _ = std::fs::remove_file(&native_lock);
+        }
+        assert!(
+            !custom_dir_a
+                .path()
+                .join(format!("{test_key}.lock"))
+                .exists()
+        );
+        assert!(
+            !custom_dir_b
+                .path()
+                .join(format!("{test_key}.lock"))
+                .exists()
+        );
+
+        // Non-native File0600 profile still uses its configured `cache_dir`.
         let mut file_prof = native_prof;
         file_prof.keyring_backend = KeyringBackend::File0600;
         let file_cache_dir = custom_dir_a.path().join("file_cache");
-        assert_eq!(
-            session_lock_dir(&file_cache_dir, &file_prof).unwrap(),
-            file_cache_dir
-        );
+        with_session_lock(&file_cache_dir, &file_prof, "file-lock-key", || Ok(())).unwrap();
+        assert!(file_cache_dir.join("file-lock-key.lock").exists());
     }
 }

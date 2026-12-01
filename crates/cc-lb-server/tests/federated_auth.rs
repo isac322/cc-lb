@@ -1056,19 +1056,28 @@ async fn federated_qa_protocol_abuse_scrubbing_sse_and_audit() {
         .await
         .unwrap();
 
-    let audit_rows = sqlx::query(
-        "SELECT admin_action, api_key_id, principal_id, payload
-         FROM audit_log_v1
-         WHERE admin_action LIKE 'federation_%'",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert!(
-        audit_rows
+    let audit_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let audit_rows = loop {
+        let rows = sqlx::query(
+            "SELECT admin_action, api_key_id, principal_id, payload
+             FROM audit_log_v1
+             WHERE admin_action LIKE 'federation_%'",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        if rows
             .iter()
             .any(|r| r.get::<String, _>("admin_action") == "federation_token_exchange")
-    );
+        {
+            break rows;
+        }
+        assert!(
+            tokio::time::Instant::now() < audit_deadline,
+            "expected federation_token_exchange audit row within 5s"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
     for row in &audit_rows {
         assert!(row.get::<Option<String>, _>("api_key_id").is_none());
         let payload = row.get::<Option<String>, _>("payload").unwrap_or_default();
@@ -1818,40 +1827,8 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
         req
     };
 
-    let mut burst = tokio::task::JoinSet::new();
-    for _ in 0..20 {
-        let router = app.router.clone();
-        let req = make_req(peer_a);
-        burst.spawn(async move { router.oneshot(req).await.unwrap().status() });
-    }
-    while let Some(res) = burst.join_next().await {
-        assert_eq!(
-            res.unwrap(),
-            400,
-            "peer_a burst requests should fail validation before rate limit"
-        );
-    }
-    let blocked_a = app.router.clone().oneshot(make_req(peer_a)).await.unwrap();
-    assert_eq!(blocked_a.status(), 429, "peer_a 21st request must hit 429");
-    assert!(blocked_a.headers().contains_key("retry-after"));
-
-    // Rate limit must be enforced BEFORE buffering/parsing oversized bodies (>32 KiB).
-    let oversized_body = vec![b'a'; 64 * 1024];
-    let mut oversized_req = Request::builder()
-        .method("POST")
-        .uri("/v1/oauth/token")
-        .header("content-type", "application/json")
-        .body(Body::from(oversized_body))
-        .unwrap();
-    oversized_req.extensions_mut().insert(ConnectInfo(peer_a));
-    let oversized_resp = app.router.clone().oneshot(oversized_req).await.unwrap();
-    assert_eq!(
-        oversized_resp.status(),
-        429,
-        "rate-limited caller sending >32KiB body must get 429 before body buffering"
-    );
-
-    // Distinct peer_b rejects repeated recognized form parameters with 400 invalid_request.
+    // Check early duplicate-form rejection auditing before peer_a exhausts the global
+    // rejection-audit burst bucket (`REJECT_AUDIT_BURST = 10`).
     let mut dup_form_req = Request::builder()
         .method("POST")
         .uri("/v1/oauth/token")
@@ -1892,6 +1869,39 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
                     == Some("invalid_request")
         }),
         "early form parse rejection must be audited"
+    );
+
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let router = app.router.clone();
+        let req = make_req(peer_a);
+        burst.spawn(async move { router.oneshot(req).await.unwrap().status() });
+    }
+    while let Some(res) = burst.join_next().await {
+        assert_eq!(
+            res.unwrap(),
+            400,
+            "peer_a burst requests should fail validation before rate limit"
+        );
+    }
+    let blocked_a = app.router.clone().oneshot(make_req(peer_a)).await.unwrap();
+    assert_eq!(blocked_a.status(), 429, "peer_a 21st request must hit 429");
+    assert!(blocked_a.headers().contains_key("retry-after"));
+
+    // Rate limit must be enforced BEFORE buffering/parsing oversized bodies (>32 KiB).
+    let oversized_body = vec![b'a'; 64 * 1024];
+    let mut oversized_req = Request::builder()
+        .method("POST")
+        .uri("/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(Body::from(oversized_body))
+        .unwrap();
+    oversized_req.extensions_mut().insert(ConnectInfo(peer_a));
+    let oversized_resp = app.router.clone().oneshot(oversized_req).await.unwrap();
+    assert_eq!(
+        oversized_resp.status(),
+        429,
+        "rate-limited caller sending >32KiB body must get 429 before body buffering"
     );
 
     // Distinct peer_b must have its own independent rate-limit bucket (not 429).

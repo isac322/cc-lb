@@ -48,11 +48,17 @@ const MAX_CONCURRENT_REJECT_AUDITS: usize = 4;
 const REJECT_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVING_VIEW_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_JWKS_CACHE_ENTRIES: usize = 256;
+const MAX_INFLIGHT_OUTCOME_AUDITS: usize = 64;
+const OUTCOME_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub type ReconcileCallback =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 pub type ServingViewLoader = Arc<dyn Fn() -> Arc<PrincipalView> + Send + Sync>;
+
+#[cfg(test)]
+pub(crate) type AuditHook =
+    Arc<dyn Fn(&str) -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct FederationServiceConfig {
@@ -395,6 +401,9 @@ pub struct FederationService {
     reconcile_trigger: Option<ReconcileCallback>,
     serving_view_loader: Option<ServingViewLoader>,
     reconcile_inflight: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    outcome_audit_semaphore: Arc<Semaphore>,
+    #[cfg(test)]
+    audit_hook: Option<AuditHook>,
 }
 
 impl FederationService {
@@ -418,6 +427,9 @@ impl FederationService {
             reconcile_trigger,
             serving_view_loader: None,
             reconcile_inflight: Mutex::new(None),
+            outcome_audit_semaphore: Arc::new(Semaphore::new(MAX_INFLIGHT_OUTCOME_AUDITS)),
+            #[cfg(test)]
+            audit_hook: None,
         }
     }
 
@@ -429,6 +441,12 @@ impl FederationService {
     #[cfg(test)]
     pub(crate) fn with_reject_delay(mut self, reject_delay: Duration) -> Self {
         self.rejection_guard.reject_delay = reject_delay;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_audit_hook(mut self, hook: AuditHook) -> Self {
+        self.audit_hook = Some(hook);
         self
     }
 
@@ -797,7 +815,7 @@ impl FederationService {
         }
         let expires_in = exp - response_now;
 
-        self.append_exchange_audit(
+        let outcome_entry = Self::build_exchange_audit_entry(
             &exchange_request_id,
             "federation_token_exchange",
             response_now,
@@ -816,8 +834,8 @@ impl FederationService {
                 "expires_in": expires_in,
                 "outcome": "issued",
             }),
-        )
-        .await;
+        );
+        self.enqueue_exchange_audit(outcome_entry);
         metrics::counter!("cclb_federation_exchange_total", "outcome" => "issued").increment(1);
 
         Ok(TokenExchangeResponse {
@@ -1256,8 +1274,7 @@ impl FederationService {
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn append_exchange_audit(
-        &self,
+    fn build_exchange_audit_entry(
         request_id: &str,
         admin_action: &str,
         ts: u64,
@@ -1267,8 +1284,8 @@ impl FederationService {
         email: Option<&str>,
         status: StatusCode,
         payload: Value,
-    ) {
-        let entry = AuditEntry {
+    ) -> AuditEntry {
+        AuditEntry {
             ts,
             request_id: request_id.to_owned(),
             principal_id: principal_id.to_owned(),
@@ -1287,10 +1304,79 @@ impl FederationService {
             actor_email: email.map(str::to_owned),
             payload: Some(payload),
             ..Default::default()
-        };
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn append_exchange_audit(
+        &self,
+        request_id: &str,
+        admin_action: &str,
+        ts: u64,
+        principal_id: &str,
+        authority: &str,
+        subject: &str,
+        email: Option<&str>,
+        status: StatusCode,
+        payload: Value,
+    ) {
+        let entry = Self::build_exchange_audit_entry(
+            request_id,
+            admin_action,
+            ts,
+            principal_id,
+            authority,
+            subject,
+            email,
+            status,
+            payload,
+        );
+        #[cfg(test)]
+        if let Some(hook) = self.audit_hook.as_ref() {
+            hook(admin_action).await;
+        }
         if let Err(err) = self.storage.append_audit(&entry).await {
             tracing::warn!(%err, "failed to record federation token exchange audit event");
         }
+    }
+
+    fn enqueue_exchange_audit(&self, entry: AuditEntry) {
+        let Ok(permit) = Arc::clone(&self.outcome_audit_semaphore).try_acquire_owned() else {
+            tracing::warn!(
+                request_id = %entry.request_id,
+                "dropping federation token exchange outcome audit because inflight limit was reached"
+            );
+            return;
+        };
+        let storage = Arc::clone(&self.storage);
+        #[cfg(test)]
+        let audit_hook = self.audit_hook.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            #[cfg(test)]
+            if let Some(hook) = audit_hook {
+                let action = entry.admin_action.as_deref().unwrap_or("");
+                hook(action).await;
+            }
+            match tokio::time::timeout(OUTCOME_AUDIT_WRITE_TIMEOUT, storage.append_audit(&entry))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        %err,
+                        request_id = %entry.request_id,
+                        "failed to record federation token exchange outcome audit event"
+                    );
+                }
+                Err(_) => {
+                    tracing::warn!(
+                        request_id = %entry.request_id,
+                        "timed out recording federation token exchange outcome audit event"
+                    );
+                }
+            }
+        });
     }
 }
 
@@ -1978,5 +2064,197 @@ mod tests {
         guard.record_suppressed(3);
         guard.restore_unflushed_suppressed(3, 1);
         assert_eq!(guard.suppressed_audit_count.load(Ordering::Relaxed), 7);
+    }
+
+    #[tokio::test]
+    async fn exchange_expiry_rechecked_after_prepared_audit_and_outcome_audit_is_nonblocking() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_sqlite_for_fed_tests(&dir).await;
+        let aead = Arc::new(AeadService::from_master_key([0x26; 32]));
+        let (pkcs8, jwks) = p256_key_and_jwks("idp-k1");
+        let issuer = storage
+            .create_federation_issuer(
+                cc_lb_storage_api::FederationIssuerCreate {
+                    id: Some("iss-1".to_owned()),
+                    name: "iss-1".to_owned(),
+                    issuer_url: "https://idp.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some(jwks),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        storage
+            .create_federation_rule(
+                cc_lb_storage_api::FederationRuleCreate {
+                    id: Some("rule-1".to_owned()),
+                    issuer_id: issuer.id.clone(),
+                    name: "jit".to_owned(),
+                    match_claims: FederationMatchClaims::default(),
+                    mapping_mode: FederationMappingMode::JitHuman,
+                    target_principal_id: None,
+                    jit_template: Some(cc_lb_storage_api::FederationJitTemplate::default()),
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        // Case A: Clock advances across the prepared audit write -> post-await check rejects instead of returning 200.
+        let clock_a = Arc::new(cc_lb_clock::TestClock::new_at_secs(1_700_000_000));
+        let hook_a: AuditHook = Arc::new({
+            let clock = clock_a.clone();
+            move |action| {
+                let clock = clock.clone();
+                let is_prepared = action == "federation_token_exchange_prepared";
+                Box::pin(async move {
+                    if is_prepared {
+                        clock.advance_secs(35);
+                    }
+                })
+            }
+        });
+        let svc_a = FederationService::new(
+            Arc::clone(&storage),
+            Arc::clone(&aead),
+            clock_a.clone(),
+            FederationServiceConfig::default(),
+            None,
+        )
+        .with_reject_delay(Duration::ZERO)
+        .with_audit_hook(hook_a);
+
+        let short_assertion = sign_test_oidc_jwt(
+            "idp-k1",
+            "https://idp.example.com",
+            "cc-lb",
+            "alice",
+            1_700_000_030,
+            &pkcs8,
+        );
+        let err = svc_a
+            .exchange_jwt_bearer(JWT_BEARER_GRANT_TYPE, &short_assertion, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(err.oauth_error_code(), "invalid_grant");
+
+        let audits_a = storage
+            .query_recent_audit(
+                cc_lb_storage_api::AuditQueryScope::All,
+                0,
+                u64::MAX,
+                20,
+                true,
+            )
+            .await
+            .unwrap();
+        let prep_id_a = audits_a
+            .iter()
+            .find(|a| a.admin_action.as_deref() == Some("federation_token_exchange_prepared"))
+            .expect("prepared audit must be recorded")
+            .request_id
+            .clone();
+        assert!(
+            audits_a.iter().any(|a| {
+                a.request_id == prep_id_a
+                    && a.admin_action.as_deref() == Some("federation_token_exchange_denied")
+            }),
+            "post-prepared expiry denial must share request_id with prepared audit"
+        );
+        assert!(
+            !audits_a
+                .iter()
+                .any(|a| a.admin_action.as_deref() == Some("federation_token_exchange")),
+            "expired exchange must not record issued outcome audit"
+        );
+
+        // Case B: Blocking the background outcome audit must NOT block returning the token,
+        // and once unblocked the correlated outcome audit is persisted with matching request_id.
+        let clock_b = Arc::new(cc_lb_clock::TestClock::new_at_secs(1_700_000_000));
+        let outcome_started = Arc::new(tokio::sync::Notify::new());
+        let outcome_release = Arc::new(tokio::sync::Notify::new());
+        let hook_b: AuditHook = Arc::new({
+            let clock = clock_b.clone();
+            let started = Arc::clone(&outcome_started);
+            let release = Arc::clone(&outcome_release);
+            move |action| {
+                let clock = clock.clone();
+                let started = Arc::clone(&started);
+                let release = Arc::clone(&release);
+                let is_outcome = action == "federation_token_exchange";
+                Box::pin(async move {
+                    if is_outcome {
+                        started.notify_one();
+                        release.notified().await;
+                        clock.advance_secs(500);
+                    }
+                })
+            }
+        });
+        let svc_b = FederationService::new(
+            Arc::clone(&storage),
+            aead,
+            clock_b.clone(),
+            FederationServiceConfig::default(),
+            None,
+        )
+        .with_reject_delay(Duration::ZERO)
+        .with_audit_hook(hook_b);
+
+        let valid_assertion = sign_test_oidc_jwt(
+            "idp-k1",
+            "https://idp.example.com",
+            "cc-lb",
+            "bob",
+            1_700_000_400,
+            &pkcs8,
+        );
+        let resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            svc_b.exchange_jwt_bearer(JWT_BEARER_GRANT_TYPE, &valid_assertion, None, None, None),
+        )
+        .await
+        .expect("token return must not await background outcome audit")
+        .expect("valid assertion must issue token");
+        assert_eq!(resp.expires_in, 400);
+
+        outcome_started.notified().await;
+        outcome_release.notify_one();
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let audits_b = storage
+                .query_recent_audit(
+                    cc_lb_storage_api::AuditQueryScope::All,
+                    0,
+                    u64::MAX,
+                    20,
+                    true,
+                )
+                .await
+                .unwrap();
+            if let Some(prep_b) = audits_b.iter().find(|a| {
+                a.admin_action.as_deref() == Some("federation_token_exchange_prepared")
+                    && a.actor_subject.as_deref() == Some("bob")
+            }) && audits_b.iter().any(|a| {
+                a.request_id == prep_b.request_id
+                    && a.admin_action.as_deref() == Some("federation_token_exchange")
+            }) {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for background outcome audit to persist"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
