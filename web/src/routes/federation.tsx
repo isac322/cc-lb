@@ -14,6 +14,7 @@ import {
   Badge,
   Button,
   ConfirmDialog,
+  cx,
   EmptyState,
   Field,
   INPUT_CLASS,
@@ -66,6 +67,16 @@ import {
 export const Route = createFileRoute('/federation')({
   component: FederationPage,
 });
+
+// Single-DOM mobile card reflow below 48rem (`@3xl`) so status badges,
+// metadata, and row actions stay visible without horizontal scrolling.
+const FED_TABLE_WRAPPER_CLASS = '@container glass rounded-md overflow-x-auto';
+const FED_TABLE_CLASS = '@max-3xl:block';
+const FED_THEAD_CLASS = '@max-3xl:hidden';
+const FED_TBODY_CLASS = '@max-3xl:block';
+const FED_CARD_ROW_CLASS =
+  '@max-3xl:flex @max-3xl:h-auto @max-3xl:flex-wrap @max-3xl:items-start @max-3xl:gap-x-3 @max-3xl:gap-y-2 @max-3xl:p-4';
+const FED_CELL_RESET_CLASS = '@max-3xl:p-0!';
 
 interface DialogErrorState {
   message: string;
@@ -888,9 +899,9 @@ export function FederationPage() {
             }
           />
         ) : (
-          <div className="glass rounded-md overflow-x-auto">
-            <Table>
-              <TableHead>
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
                 <TableRow>
                   <TableHeadCell>Name</TableHeadCell>
                   <TableHeadCell>Issuer URL</TableHeadCell>
@@ -899,23 +910,38 @@ export function FederationPage() {
                   <TableHeadCell className="text-right">Actions</TableHeadCell>
                 </TableRow>
               </TableHead>
-              <tbody>
+              <tbody className={FED_TBODY_CLASS}>
                 {issuers.map((issuer) => (
-                  <TableRow key={issuer.id}>
-                    <TableCell>
+                  <TableRow key={issuer.id} className={FED_CARD_ROW_CLASS}>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                      )}
+                    >
                       <div className="font-medium text-text">{issuer.name}</div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-caption text-text-muted">
-                        <span className="font-mono">{issuer.id}</span>
+                        <span className="font-mono break-all">{issuer.id}</span>
                         <span>rev {issuer.revision}</span>
                         {issuer.seeded_by_config ? (
                           <Badge tone="neutral">config</Badge>
                         ) : null}
                       </div>
                     </TableCell>
-                    <TableCell className="font-mono text-body-sm text-text-muted">
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-body-sm text-text-muted @max-3xl:order-3 @max-3xl:basis-full @max-3xl:break-all',
+                      )}
+                    >
                       {issuer.issuer_url}
                     </TableCell>
-                    <TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-4 @max-3xl:basis-full',
+                      )}
+                    >
                       <div className="flex flex-wrap gap-1">
                         {issuer.audiences.map((aud) => (
                           <Badge key={aud} tone="neutral">
@@ -924,14 +950,24 @@ export function FederationPage() {
                         ))}
                       </div>
                     </TableCell>
-                    <TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-2 @max-3xl:shrink-0',
+                      )}
+                    >
                       <StatusBadge
                         tone={issuer.enabled ? 'ok' : 'neutral'}
                         label={issuer.enabled ? 'Enabled' : 'Disabled'}
                       />
                     </TableCell>
-                    <TableCell className="text-right">
-                      <div className="inline-flex items-center justify-end gap-1.5">
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'text-right @max-3xl:order-5 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                      )}
+                    >
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
                         <Button
                           size="sm"
                           variant="secondary"
@@ -1032,9 +1068,9 @@ export function FederationPage() {
             }
           />
         ) : (
-          <div className="glass rounded-md overflow-x-auto">
-            <Table>
-              <TableHead>
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
                 <TableRow>
                   <TableHeadCell>Rule</TableHeadCell>
                   <TableHeadCell>Issuer</TableHeadCell>
@@ -1045,27 +1081,43 @@ export function FederationPage() {
                   <TableHeadCell className="text-right">Actions</TableHeadCell>
                 </TableRow>
               </TableHead>
-              <tbody>
+              <tbody className={FED_TBODY_CLASS}>
                 {rules.map((rule) => {
                   const targetName = rule.target_principal_id
                     ? (principalNameMap.get(rule.target_principal_id) ??
                       rule.target_principal_id)
                     : null;
                   return (
-                    <TableRow key={rule.id}>
-                      <TableCell>
+                    <TableRow key={rule.id} className={FED_CARD_ROW_CLASS}>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                        )}
+                      >
                         <div className="font-medium text-text">{rule.name}</div>
-                        <div className="mt-0.5 text-caption text-text-muted font-mono">
+                        <div className="mt-0.5 break-all text-caption text-text-muted font-mono">
                           {rule.id} · rev {rule.revision}
                         </div>
                       </TableCell>
-                      <TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-3 @max-3xl:basis-full @max-3xl:text-body-sm @max-3xl:text-text-muted',
+                        )}
+                      >
+                        <span className="hidden @max-3xl:inline">Issuer: </span>
                         {issuerNameById.get(rule.issuer_id) ?? rule.issuer_id}
                       </TableCell>
-                      <TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-4 @max-3xl:min-w-0',
+                        )}
+                      >
                         <Badge tone="neutral">{rule.mapping_mode}</Badge>
                         {targetName ? (
-                          <div className="mt-0.5 text-caption text-text-muted">
+                          <div className="mt-0.5 text-caption text-text-muted break-all">
                             → {targetName}
                           </div>
                         ) : rule.jit_template?.name_prefix ? (
@@ -1074,20 +1126,43 @@ export function FederationPage() {
                           </div>
                         ) : null}
                       </TableCell>
-                      <TableCell className="font-mono text-caption text-text-muted">
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          'font-mono text-caption text-text-muted @max-3xl:order-6 @max-3xl:basis-full @max-3xl:break-words',
+                        )}
+                      >
                         {summarizeRuleClaims(rule)}
                       </TableCell>
-                      <TableCell className="font-mono text-body-sm">
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          'font-mono text-body-sm @max-3xl:order-5 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
+                        )}
+                      >
+                        <span className="hidden font-sans @max-3xl:inline">
+                          TTL{' '}
+                        </span>
                         {rule.token_ttl_secs}s
                       </TableCell>
-                      <TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-2 @max-3xl:shrink-0',
+                        )}
+                      >
                         <StatusBadge
                           tone={rule.enabled ? 'ok' : 'neutral'}
                           label={rule.enabled ? 'Enabled' : 'Disabled'}
                         />
                       </TableCell>
-                      <TableCell className="text-right">
-                        <div className="inline-flex items-center justify-end gap-1.5">
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          'text-right @max-3xl:order-7 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                        )}
+                      >
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
                           <Button
                             size="sm"
                             variant="secondary"
@@ -1152,9 +1227,9 @@ export function FederationPage() {
             description="Identities appear automatically after a user or workload exchanges an OIDC token via a JIT rule."
           />
         ) : (
-          <div className="glass rounded-md overflow-x-auto">
-            <Table>
-              <TableHead>
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
                 <TableRow>
                   <TableHeadCell>Subject</TableHeadCell>
                   <TableHeadCell>Authority</TableHeadCell>
@@ -1163,39 +1238,64 @@ export function FederationPage() {
                   <TableHeadCell className="text-right">Actions</TableHeadCell>
                 </TableRow>
               </TableHead>
-              <tbody>
+              <tbody className={FED_TBODY_CLASS}>
                 {identities.map((identity) => (
-                  <TableRow key={identity.id}>
-                    <TableCell>
-                      <div className="font-mono text-body-sm text-text">
+                  <TableRow key={identity.id} className={FED_CARD_ROW_CLASS}>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                      )}
+                    >
+                      <div className="font-mono text-body-sm text-text break-all">
                         {identity.subject}
                       </div>
                       {identity.email_snapshot ? (
-                        <div className="text-caption text-text-muted">
+                        <div className="text-caption text-text-muted break-all">
                           {identity.email_snapshot}
                         </div>
                       ) : null}
                     </TableCell>
-                    <TableCell className="font-mono text-caption text-text-muted">
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-caption text-text-muted @max-3xl:order-3 @max-3xl:basis-full @max-3xl:break-all',
+                      )}
+                    >
                       {identity.authority}
                     </TableCell>
-                    <TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:flex-1',
+                      )}
+                    >
                       <Link
                         to="/principals"
                         search={{ selectedId: identity.principal_id }}
-                        className="text-accent hover:underline font-medium"
+                        className="text-accent hover:underline font-medium break-all"
                       >
                         {principalNameMap.get(identity.principal_id) ??
                           identity.principal_id}
                       </Link>
                     </TableCell>
-                    <TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
+                      )}
+                    >
                       <RelativeTime
                         ts={identity.last_seen_unix_secs * 1000}
                         compact
                       />
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'text-right @max-3xl:order-5 @max-3xl:shrink-0',
+                      )}
+                    >
                       <Button
                         size="sm"
                         variant="danger"
@@ -1275,9 +1375,9 @@ export function FederationPage() {
             }
           />
         ) : (
-          <div className="glass rounded-md overflow-x-auto">
-            <Table>
-              <TableHead>
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
                 <TableRow>
                   <TableHeadCell>KID</TableHeadCell>
                   <TableHeadCell>Algorithm</TableHeadCell>
@@ -1287,43 +1387,84 @@ export function FederationPage() {
                   <TableHeadCell className="text-right">Actions</TableHeadCell>
                 </TableRow>
               </TableHead>
-              <tbody>
+              <tbody className={FED_TBODY_CLASS}>
                 {signingKeys.map((key) => (
-                  <TableRow key={key.kid}>
-                    <TableCell className="font-mono text-body-sm text-text">
+                  <TableRow key={key.kid} className={FED_CARD_ROW_CLASS}>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-body-sm text-text @max-3xl:order-1 @max-3xl:min-w-[11rem] @max-3xl:flex-1 @max-3xl:break-all',
+                      )}
+                    >
                       {key.kid}
                     </TableCell>
-                    <TableCell className="font-mono text-caption text-text-muted">
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-caption text-text-muted @max-3xl:order-3',
+                      )}
+                    >
                       {key.algorithm}
                     </TableCell>
-                    <TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-2 @max-3xl:shrink-0',
+                      )}
+                    >
                       <StatusBadge
                         tone={signingKeyTone(key.status)}
                         label={key.status}
                       />
                     </TableCell>
-                    <TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-4 @max-3xl:text-caption @max-3xl:text-text-muted',
+                      )}
+                    >
+                      <span className="hidden @max-3xl:inline">Created </span>
                       <RelativeTime
                         ts={key.created_at_unix_secs * 1000}
                         compact
                       />
                     </TableCell>
-                    <TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-5 @max-3xl:text-caption @max-3xl:text-text-muted',
+                      )}
+                    >
                       {key.retired_at_unix_secs ? (
-                        <RelativeTime
-                          ts={key.retired_at_unix_secs * 1000}
-                          compact
-                        />
+                        <>
+                          <span className="hidden @max-3xl:inline">
+                            Retired{' '}
+                          </span>
+                          <RelativeTime
+                            ts={key.retired_at_unix_secs * 1000}
+                            compact
+                          />
+                        </>
                       ) : key.rotated_at_unix_secs ? (
-                        <RelativeTime
-                          ts={key.rotated_at_unix_secs * 1000}
-                          compact
-                        />
+                        <>
+                          <span className="hidden @max-3xl:inline">
+                            Rotated{' '}
+                          </span>
+                          <RelativeTime
+                            ts={key.rotated_at_unix_secs * 1000}
+                            compact
+                          />
+                        </>
                       ) : (
                         <EmptyValue />
                       )}
                     </TableCell>
-                    <TableCell className="text-right">
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'text-right @max-3xl:order-6 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                      )}
+                    >
                       <Button
                         size="sm"
                         variant="danger"

@@ -3100,9 +3100,9 @@ function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
           description="OIDC logins or WIF exchanges mapped to this principal appear here."
         />
       ) : (
-        <div className="overflow-x-auto">
-          <Table>
-            <TableHead>
+        <div className="@container glass rounded-md overflow-x-auto">
+          <Table className="@max-2xl:block">
+            <TableHead className="@max-2xl:hidden">
               <TableRow>
                 <TableHeadCell>Subject</TableHeadCell>
                 <TableHeadCell>Authority</TableHeadCell>
@@ -3110,29 +3110,33 @@ function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
                 <TableHeadCell className="text-right">Actions</TableHeadCell>
               </TableRow>
             </TableHead>
-            <tbody>
+            <tbody className="@max-2xl:block">
               {identities.map((identity) => (
-                <TableRow key={identity.id}>
-                  <TableCell>
-                    <div className="font-mono text-body-sm text-text">
+                <TableRow
+                  key={identity.id}
+                  className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
+                >
+                  <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
+                    <div className="font-mono text-body-sm text-text break-all">
                       {identity.subject}
                     </div>
                     {identity.email_snapshot ? (
-                      <div className="text-caption text-text-muted">
+                      <div className="text-caption text-text-muted break-all">
                         {identity.email_snapshot}
                       </div>
                     ) : null}
                   </TableCell>
-                  <TableCell className="font-mono text-caption text-text-muted">
+                  <TableCell className="@max-2xl:p-0! font-mono text-caption text-text-muted @max-2xl:order-3 @max-2xl:basis-full @max-2xl:break-all">
                     {identity.authority}
                   </TableCell>
-                  <TableCell>
+                  <TableCell className="@max-2xl:p-0! @max-2xl:order-4 @max-2xl:basis-full @max-2xl:text-caption @max-2xl:text-text-muted">
+                    <span className="hidden @max-2xl:inline">Last seen </span>
                     <RelativeTime
                       ts={identity.last_seen_unix_secs * 1000}
                       compact
                     />
                   </TableCell>
-                  <TableCell className="text-right">
+                  <TableCell className="@max-2xl:p-0! text-right @max-2xl:order-2 @max-2xl:shrink-0">
                     <Button
                       size="sm"
                       variant="danger"
