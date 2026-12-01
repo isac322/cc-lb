@@ -1580,5 +1580,49 @@ name_prefix = "eng"
         assert_eq!(loaded.federation.token_issuer, "cc-lb-prod");
         assert_eq!(loaded.federation.issuers.len(), 1);
         assert_eq!(loaded.federation.rules.len(), 1);
+
+        // Reject cross-issuer name/id alias collision.
+        let alias_collision = load_config(
+            r#"
+[federation]
+[[federation.issuers]]
+id = "alpha"
+name = "beta"
+issuer_url = "https://alpha.example.com"
+audiences = ["cc-lb"]
+
+[[federation.issuers]]
+id = "beta"
+name = "gamma"
+issuer_url = "https://beta.example.com"
+audiences = ["cc-lb"]
+"#,
+        );
+        assert!(alias_collision.is_err());
+
+        // Reject non-URL-safe custom issuer/rule IDs.
+        for bad_id in [
+            "foo/bar",
+            "foo?x=1",
+            "foo#frag",
+            "foo%20bar",
+            "foo bar",
+            "..",
+        ] {
+            let cfg = format!(
+                r#"
+[federation]
+[[federation.issuers]]
+id = "{bad_id}"
+name = "bad"
+issuer_url = "https://bad.example.com"
+audiences = ["cc-lb"]
+"#
+            );
+            assert!(
+                load_config(&cfg).is_err(),
+                "expected bad_id '{bad_id}' to fail validation"
+            );
+        }
     }
 }

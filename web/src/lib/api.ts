@@ -2042,16 +2042,20 @@ export function updateFederationIssuer(
   revision: number,
   body: UpdateFederationIssuerInput,
 ): Promise<FederationIssuer> {
-  return patchJson(`/admin/v1/federation/issuers/${id}`, body, {
-    ifMatch: revision,
-  });
+  return patchJson(
+    `/admin/v1/federation/issuers/${encodeURIComponent(id)}`,
+    body,
+    {
+      ifMatch: revision,
+    },
+  );
 }
 
 export function deleteFederationIssuer(
   id: string,
   revision: number,
 ): Promise<unknown> {
-  return deleteJson(`/admin/v1/federation/issuers/${id}`, {
+  return deleteJson(`/admin/v1/federation/issuers/${encodeURIComponent(id)}`, {
     ifMatch: revision,
   });
 }
@@ -2080,16 +2084,20 @@ export function updateFederationRule(
   revision: number,
   body: UpdateFederationRuleInput,
 ): Promise<FederationRule> {
-  return patchJson(`/admin/v1/federation/rules/${id}`, body, {
-    ifMatch: revision,
-  });
+  return patchJson(
+    `/admin/v1/federation/rules/${encodeURIComponent(id)}`,
+    body,
+    {
+      ifMatch: revision,
+    },
+  );
 }
 
 export function deleteFederationRule(
   id: string,
   revision: number,
 ): Promise<unknown> {
-  return deleteJson(`/admin/v1/federation/rules/${id}`, {
+  return deleteJson(`/admin/v1/federation/rules/${encodeURIComponent(id)}`, {
     ifMatch: revision,
   });
 }
@@ -2110,7 +2118,9 @@ export function listFederationIdentities(
 }
 
 export function deleteFederationIdentity(id: string): Promise<unknown> {
-  return deleteJson(`/admin/v1/federation/identities/${id}`);
+  return deleteJson(
+    `/admin/v1/federation/identities/${encodeURIComponent(id)}`,
+  );
 }
 
 export function listFederationSigningKeys(options?: {
@@ -2128,5 +2138,8 @@ export function rotateFederationSigningKey(): Promise<{
 export function retireFederationSigningKey(kid: string): Promise<{
   signing_key: FederationSigningKey;
 }> {
-  return postJson(`/admin/v1/federation/signing-keys/${kid}/retire`, {});
+  return postJson(
+    `/admin/v1/federation/signing-keys/${encodeURIComponent(kid)}/retire`,
+    {},
+  );
 }

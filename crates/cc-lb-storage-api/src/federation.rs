@@ -218,6 +218,29 @@ pub struct FederationSigningKeyCreate {
     pub private_key_ciphertext: String,
 }
 
+pub fn validate_federation_id(field: &str, id: &str) -> StorageResult<()> {
+    validate_identifier(field, id)?;
+    if id.len() > 128 {
+        return Err(StorageError::InvalidInput {
+            field: field.to_owned(),
+            reason: "identifier cannot exceed 128 characters".to_owned(),
+        });
+    }
+    if id == "."
+        || id == ".."
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(StorageError::InvalidInput {
+            field: field.to_owned(),
+            reason: "identifier may contain only ASCII letters, digits, '.', '_', or '-'"
+                .to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_federation_ttl(ttl_secs: u64) -> StorageResult<()> {
     if !(1..=MAX_FEDERATED_TOKEN_TTL_SECS).contains(&ttl_secs) {
         return Err(StorageError::InvalidInput {

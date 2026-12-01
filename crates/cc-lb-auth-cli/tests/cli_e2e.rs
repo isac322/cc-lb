@@ -777,7 +777,11 @@ assertion_file = "{}"
     // 5. Corrupt JSON cache file auto-heals on next valid request
     *mode.lock().unwrap() = "ok".to_owned();
     let loaded = cc_lb_auth_cli::config::LoadedConfig::load(Some(&cfg_path), None).unwrap();
-    let key = cc_lb_auth_cli::cache::profile_cache_key(&loaded.profile_name, &loaded.profile);
+    let key = cc_lb_auth_cli::cache::profile_cache_key(
+        &loaded.config_path,
+        &loaded.profile_name,
+        &loaded.profile,
+    );
     let cache_path = cc_lb_auth_cli::cache::cache_file_path(&cache_dir, &key);
     write_private_file(&cache_path, "{corrupt-json!!!");
     let healed_out = Command::new(bin_path())
@@ -826,4 +830,213 @@ fn read_auth_url_from_stderr(reader: &mut dyn BufRead) -> String {
             return trimmed.to_owned();
         }
     }
+}
+
+#[test]
+fn oidc_sessions_isolate_by_config_issuer_and_invalidate_cache_on_relogin() {
+    let dir = TempDir::new().expect("tempdir");
+    let cache_dir = dir.path().join("cache");
+    let mode = Arc::new(Mutex::new("acct-a".to_owned()));
+    let oidc_refresh_hits = Arc::new(AtomicUsize::new(0));
+    let url_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+
+    let id_token_a = fake_jwt_with_exp(4_102_444_800, "idp-user-a");
+    let id_token_b = fake_jwt_with_exp(4_102_444_800, "idp-user-b");
+    let proxy_tok_a = fake_jwt_with_exp(4_102_444_800, "proxy-a");
+    let proxy_tok_b = fake_jwt_with_exp(4_102_444_800, "proxy-b");
+
+    let srv = MockHttpServer::start({
+        let url_holder = Arc::clone(&url_holder);
+        let mode = Arc::clone(&mode);
+        let oidc_refresh_hits = Arc::clone(&oidc_refresh_hits);
+        let id_token_a = id_token_a.clone();
+        let id_token_b = id_token_b.clone();
+        let proxy_tok_a = proxy_tok_a.clone();
+        let proxy_tok_b = proxy_tok_b.clone();
+        Box::new(move |method, path, body| {
+            let base = url_holder.lock().unwrap().clone();
+            match (method, path) {
+                ("GET", "/.well-known/openid-configuration") => (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "issuer": base,
+                        "token_endpoint": format!("{base}/oidc/token"),
+                        "device_authorization_endpoint": format!("{base}/device"),
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/device") => (
+                    200,
+                    vec![],
+                    serde_json::json!({
+                        "device_code": "dc-1",
+                        "user_code": "USER-1",
+                        "verification_uri": format!("{base}/verify"),
+                        "expires_in": 120,
+                        "interval": 1,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                ("POST", "/oidc/token") => {
+                    if body.contains("grant_type=refresh_token") {
+                        oidc_refresh_hits.fetch_add(1, Ordering::AcqRel);
+                        // Refresh omits id_token and returns rotated refresh_token + opaque access_token.
+                        return (
+                            200,
+                            vec![],
+                            serde_json::json!({
+                                "refresh_token": "rotated-rt-2",
+                                "access_token": "opaque-at",
+                            })
+                            .to_string()
+                            .into_bytes(),
+                        );
+                    }
+                    let id_tok = if *mode.lock().unwrap() == "acct-a" {
+                        id_token_a.clone()
+                    } else {
+                        id_token_b.clone()
+                    };
+                    (
+                        200,
+                        vec![],
+                        serde_json::json!({
+                            "refresh_token": "rt-initial",
+                            "id_token": id_tok,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                }
+                ("POST", "/v1/oauth/token") => {
+                    let v: serde_json::Value = serde_json::from_str(body).unwrap();
+                    let assertion = v["assertion"].as_str().unwrap();
+                    let out = if assertion == id_token_b {
+                        proxy_tok_b.clone()
+                    } else {
+                        proxy_tok_a.clone()
+                    };
+                    (
+                        200,
+                        vec![],
+                        serde_json::json!({
+                            "access_token": out,
+                            "token_type": "Bearer",
+                            "expires_in": 900,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    )
+                }
+                _ => (404, vec![], vec![]),
+            }
+        })
+    });
+    *url_holder.lock().unwrap() = srv.base_url();
+
+    let cfg_a = dir.path().join("cfg_a.toml");
+    let cfg_b = dir.path().join("cfg_b.toml");
+    for (cfg, cid) in [(&cfg_a, "client-a"), (&cfg_b, "client-b")] {
+        write_private_file(
+            cfg,
+            &format!(
+                r#"
+default_profile = "work"
+[profiles.work]
+proxy_url = "{url}"
+allow_insecure_http = true
+keyring_backend = "file-0600"
+[profiles.work.oidc]
+issuer_url = "{url}"
+client_id = "{cid}"
+"#,
+                url = srv.base_url()
+            ),
+        );
+    }
+
+    // 1. Login on cfg_a as acct-a, then fetch `token` -> should reuse unexpired id_token (0 refresh hits).
+    let login_a = Command::new(bin_path())
+        .env("CC_LB_AUTH_DEVICE_POLL_MS", "10")
+        .args([
+            "login",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--device-code",
+        ])
+        .output()
+        .unwrap();
+    assert!(login_a.status.success());
+
+    let tok_a = Command::new(bin_path())
+        .args([
+            "token",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(tok_a.status.success());
+    assert_eq!(String::from_utf8(tok_a.stdout).unwrap(), proxy_tok_a);
+    assert_eq!(
+        oidc_refresh_hits.load(Ordering::Acquire),
+        0,
+        "valid cached id_token must be reused without hitting OIDC refresh endpoint"
+    );
+
+    // 2. Same profile name ("work") in cfg_b (different config_path + client_id) has NO OIDC session.
+    let status_b = Command::new(bin_path())
+        .args([
+            "status",
+            "--config",
+            cfg_b.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    let status_b_json: serde_json::Value = serde_json::from_slice(&status_b.stdout).unwrap();
+    assert_eq!(status_b_json["oidc_session_present"], false);
+    assert_eq!(status_b_json["cached_token_present"], false);
+
+    // 3. Re-login on cfg_a as acct-b invalidates cached proxy token, so `token` returns proxy_tok_b.
+    *mode.lock().unwrap() = "acct-b".to_owned();
+    let login_a2 = Command::new(bin_path())
+        .env("CC_LB_AUTH_DEVICE_POLL_MS", "10")
+        .args([
+            "login",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+            "--device-code",
+        ])
+        .output()
+        .unwrap();
+    assert!(login_a2.status.success());
+
+    let tok_a2 = Command::new(bin_path())
+        .args([
+            "token",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(tok_a2.status.success());
+    assert_eq!(
+        String::from_utf8(tok_a2.stdout).unwrap(),
+        proxy_tok_b,
+        "re-login must invalidate previous account's cached proxy token"
+    );
 }

@@ -276,7 +276,7 @@ pub fn login_pkce(
 
     let code = match parse_loopback_callback(&request_line, &state) {
         Ok(c) => {
-            let body = "<html><body><h1>Authenticated</h1><p>You may close this tab and return to your terminal.</p></body></html>";
+            let body = "<html><body><h1>Callback received</h1><p>Return to your terminal to verify login status. You may close this tab.</p></body></html>";
             let _ = write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -314,7 +314,23 @@ pub fn login_pkce(
             &bytes,
         )));
     }
-    parse_oidc_token_secrets(&bytes)
+    parse_oidc_token_secrets(&bytes, oidc.use_access_token_assertion)
+}
+
+pub(crate) fn compute_initial_device_interval(interval: Option<u64>) -> u64 {
+    interval.unwrap_or(5).max(1)
+}
+
+pub(crate) fn advance_device_interval_slow_down(current: u64) -> u64 {
+    current.saturating_add(5)
+}
+
+pub(crate) fn next_poll_fits_deadline(
+    now_secs: u64,
+    poll_interval_secs: u64,
+    deadline: u64,
+) -> bool {
+    now_secs.saturating_add(poll_interval_secs) <= deadline
 }
 
 pub fn login_device_code(
@@ -362,7 +378,7 @@ pub fn login_device_code(
 
     let start = unix_now_secs()?;
     let deadline = start.saturating_add(device.expires_in.unwrap_or(600).min(1800));
-    let mut poll_interval = device.interval.unwrap_or(5).clamp(1, 30);
+    let mut poll_interval = compute_initial_device_interval(device.interval);
     // Allow faster test execution when explicitly overridden in local tests.
     if let Ok(ms_raw) = std::env::var("CC_LB_AUTH_DEVICE_POLL_MS")
         && let Ok(ms) = ms_raw.parse::<u64>()
@@ -380,7 +396,7 @@ pub fn login_device_code(
     }
 
     loop {
-        if unix_now_secs()? > deadline {
+        if !next_poll_fits_deadline(unix_now_secs()?, poll_interval, deadline) {
             return Err(AuthCliError::Http("OIDC device code expired".to_owned()));
         }
         std::thread::sleep(Duration::from_secs(poll_interval));
@@ -391,7 +407,7 @@ pub fn login_device_code(
         ];
         let (st, body) = post_form_bytes(agent, &meta.token_endpoint, &token_form)?;
         if st == 200 {
-            return parse_oidc_token_secrets(&body);
+            return parse_oidc_token_secrets(&body, oidc.use_access_token_assertion);
         }
         let err_body: DeviceTokenErrorBody =
             serde_json::from_slice(&body).unwrap_or(DeviceTokenErrorBody {
@@ -401,7 +417,7 @@ pub fn login_device_code(
         match err_body.error.as_deref() {
             Some("authorization_pending") => continue,
             Some("slow_down") => {
-                poll_interval = poll_interval.saturating_add(5).min(60);
+                poll_interval = advance_device_interval_slow_down(poll_interval);
                 continue;
             }
             Some(code) => {
@@ -439,7 +455,7 @@ fn poll_device_loop(
         ];
         let (st, body) = post_form_bytes(agent, token_endpoint, &token_form)?;
         if st == 200 {
-            return parse_oidc_token_secrets(&body);
+            return parse_oidc_token_secrets(&body, oidc.use_access_token_assertion);
         }
         let err_body: DeviceTokenErrorBody =
             serde_json::from_slice(&body).unwrap_or(DeviceTokenErrorBody {
@@ -463,11 +479,20 @@ pub fn refresh_oidc_assertion(
     agent: &Agent,
     oidc: &OidcProfileConfig,
     allow_insecure_http: bool,
+    refresh_leeway_secs: u64,
     store: &OidcSecretStore,
 ) -> Result<SecretString> {
     let secrets = store.load_oidc_secrets()?.ok_or_else(|| {
         AuthCliError::Config("no OIDC session stored; run `cc-lb-auth login` first".to_owned())
     })?;
+    let now = unix_now_secs()?;
+    if let Some(existing_id_token) = secrets.id_token.as_deref()
+        && let Some(exp) = extract_jwt_exp_unix_secs(existing_id_token)
+        && now.saturating_add(refresh_leeway_secs) < exp
+    {
+        return Ok(SecretString::from(existing_id_token.to_owned()));
+    }
+
     if let Some(refresh_token) = secrets.refresh_token.as_deref() {
         let meta = resolve_oidc_metadata(agent, oidc, allow_insecure_http)?;
         let form = [
@@ -483,16 +508,26 @@ pub fn refresh_oidc_assertion(
                 &bytes,
             )));
         }
-        let refreshed = parse_oidc_token_secrets(&bytes)?;
+        let refreshed = parse_oidc_token_secrets(&bytes, oidc.use_access_token_assertion)?;
         let updated = StoredOidcSecrets {
             refresh_token: refreshed
                 .refresh_token
                 .or_else(|| secrets.refresh_token.clone()),
-            id_token: refreshed.id_token.clone(),
+            id_token: refreshed
+                .id_token
+                .clone()
+                .or_else(|| secrets.id_token.clone()),
         };
+        // Persist rotated refresh_token even when the provider omits a fresh id_token.
         store.save_oidc_secrets(&updated)?;
         if let Some(id_tok) = refreshed.id_token {
             return Ok(SecretString::from(id_tok));
+        }
+        if let Some(existing_id_tok) = secrets.id_token
+            && extract_jwt_exp_unix_secs(&existing_id_tok)
+                .is_none_or(|exp| unix_now_secs().is_ok_and(|now| now < exp))
+        {
+            return Ok(SecretString::from(existing_id_tok));
         }
         return Err(AuthCliError::Protocol(
             "OIDC refresh response omitted id_token".to_owned(),
@@ -508,18 +543,25 @@ pub fn refresh_oidc_assertion(
     ))
 }
 
-fn parse_oidc_token_secrets(bytes: &[u8]) -> Result<StoredOidcSecrets> {
+fn parse_oidc_token_secrets(
+    bytes: &[u8],
+    use_access_token_assertion: bool,
+) -> Result<StoredOidcSecrets> {
     let parsed: OidcTokenResponse = serde_json::from_slice(bytes)
         .map_err(|_| AuthCliError::Protocol("invalid OIDC token JSON response".to_owned()))?;
-    let id_or_access = parsed.id_token.or(parsed.access_token);
-    if parsed.refresh_token.is_none() && id_or_access.is_none() {
+    let assertion = if use_access_token_assertion {
+        parsed.id_token.or(parsed.access_token)
+    } else {
+        parsed.id_token
+    };
+    if parsed.refresh_token.is_none() && assertion.is_none() {
         return Err(AuthCliError::Protocol(
-            "OIDC token response contained neither refresh_token nor id_token".to_owned(),
+            "OIDC token response contained neither refresh_token nor usable id_token".to_owned(),
         ));
     }
     Ok(StoredOidcSecrets {
         refresh_token: parsed.refresh_token,
-        id_token: id_or_access,
+        id_token: assertion,
     })
 }
 
@@ -529,7 +571,36 @@ fn try_open_browser(url: &str) {
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
     #[cfg(target_os = "windows")]
-    let _ = std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .spawn();
+    if url.starts_with("https://") || url.starts_with("http://") {
+        let _ = std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .spawn();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_flow_interval_honors_minimum_and_unbounded_slow_down() {
+        assert_eq!(compute_initial_device_interval(None), 5);
+        assert_eq!(compute_initial_device_interval(Some(0)), 1);
+        assert_eq!(compute_initial_device_interval(Some(45)), 45);
+        assert_eq!(advance_device_interval_slow_down(60), 65);
+        assert_eq!(advance_device_interval_slow_down(65), 70);
+        assert!(next_poll_fits_deadline(100, 15, 115));
+        assert!(!next_poll_fits_deadline(101, 15, 115));
+    }
+
+    #[test]
+    fn parse_oidc_secrets_does_not_treat_opaque_access_token_as_id_token_unless_opted_in() {
+        let json = br#"{"refresh_token":"rt-1","access_token":"opaque-at"}"#;
+        let default_mode = parse_oidc_token_secrets(json, false).unwrap();
+        assert_eq!(default_mode.refresh_token.as_deref(), Some("rt-1"));
+        assert_eq!(default_mode.id_token, None);
+
+        let opt_in = parse_oidc_token_secrets(json, true).unwrap();
+        assert_eq!(opt_in.id_token.as_deref(), Some("opaque-at"));
+    }
 }

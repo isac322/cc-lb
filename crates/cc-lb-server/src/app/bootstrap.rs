@@ -711,10 +711,10 @@ pub(super) async fn build_runtime_with_storage_core(
         prompt_cache_observations: storage_for_dynamic.clone(),
         anthropic_compatibility_kv: storage_for_dynamic.clone(),
         audit: Some(storage_for_dynamic.clone()),
-        federation: Some(
+        federation: config.federation.enabled.then(|| {
             crate::dynamic_view_builder::FederationStores::new(storage_for_dynamic.clone())
-                .with_token_issuer(config.federation.token_issuer.clone()),
-        ),
+                .with_token_issuer(config.federation.token_issuer.clone())
+        }),
     });
     if let Some(startup_preflight) = startup_preflight {
         let report = preflight::run_preflight(&stores, &data_dir, &config, aead.as_ref()).await?;
@@ -1525,21 +1525,28 @@ pub(super) async fn build_runtime_with_storage_core(
             let _ = reconciler.reconcile_once().await;
         })
     });
+    let dynamic_view_for_authn = Arc::clone(&dynamic_view);
+    let serving_view_loader: cc_lb_control::api_keys::builtin_authn::PrincipalViewLoadCallback =
+        Arc::new(move || Arc::clone(&dynamic_view_for_authn.load().principal_view));
     builtin_authn.set_principal_miss_fallback(
         storage.clone() as Arc<dyn cc_lb_storage_api::PrincipalStore>,
         Arc::clone(&reconcile_callback),
+        Arc::clone(&serving_view_loader),
     );
-    let federation_service = Arc::new(crate::federation::FederationService::new(
-        storage.clone(),
-        aead.clone(),
-        clock.clone(),
-        crate::federation::FederationServiceConfig {
-            enabled: config.federation.enabled,
-            token_issuer: config.federation.token_issuer.clone(),
-            allow_loopback_jwks_http: config.federation.allow_loopback_jwks_http,
-        },
-        Some(reconcile_callback),
-    ));
+    let federation_service = Arc::new(
+        crate::federation::FederationService::new(
+            storage.clone(),
+            aead.clone(),
+            clock.clone(),
+            crate::federation::FederationServiceConfig {
+                enabled: config.federation.enabled,
+                token_issuer: config.federation.token_issuer.clone(),
+                allow_loopback_jwks_http: config.federation.allow_loopback_jwks_http,
+            },
+            Some(reconcile_callback),
+        )
+        .with_serving_view_loader(serving_view_loader),
+    );
     let state = ProxyState {
         lifecycle: lifecycle.clone(),
         body_caps,

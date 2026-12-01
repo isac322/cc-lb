@@ -394,12 +394,7 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
     for (idx, issuer) in fed.issuers.iter().enumerate() {
         let prefix = format!("federation.issuers[{idx}]");
         if let Some(id) = issuer.id.as_deref() {
-            if id.trim().is_empty() || id.contains('\0') {
-                return Err(ValidationError::new(
-                    format!("{prefix}.id"),
-                    "issuer id must not be empty",
-                ));
-            }
+            validate_federation_record_id(&format!("{prefix}.id"), id)?;
             if !issuer_ids.insert(id.to_owned()) {
                 return Err(ValidationError::new(
                     format!("{prefix}.id"),
@@ -450,8 +445,23 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
         }
     }
 
+    for (idx, issuer) in fed.issuers.iter().enumerate() {
+        if issuer_ids.contains(&issuer.name) && issuer.id.as_deref() != Some(issuer.name.as_str()) {
+            return Err(ValidationError::new(
+                format!("federation.issuers[{idx}].name"),
+                format!(
+                    "issuer name '{}' collides with another issuer's id",
+                    issuer.name
+                ),
+            ));
+        }
+    }
+
     for (idx, rule) in fed.rules.iter().enumerate() {
         let prefix = format!("federation.rules[{idx}]");
+        if let Some(id) = rule.id.as_deref() {
+            validate_federation_record_id(&format!("{prefix}.id"), id)?;
+        }
         if rule.issuer_id.trim().is_empty() {
             return Err(ValidationError::new(
                 format!("{prefix}.issuer_id"),
@@ -544,6 +554,24 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+fn validate_federation_record_id(field: &str, id: &str) -> Result<(), ValidationError> {
+    if id.is_empty()
+        || id.len() > 128
+        || id == "."
+        || id == ".."
+        || id.starts_with("system.")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ValidationError::new(
+            field.to_owned(),
+            "federation id must be 1..=128 ASCII [A-Za-z0-9._-] characters and not '.', '..', or 'system.*'",
+        ));
     }
     Ok(())
 }

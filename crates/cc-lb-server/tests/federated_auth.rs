@@ -1811,17 +1811,56 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
         req
     };
 
-    for i in 0..20 {
-        let resp = app.router.clone().oneshot(make_req(peer_a)).await.unwrap();
+    let mut burst = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let router = app.router.clone();
+        let req = make_req(peer_a);
+        burst.spawn(async move { router.oneshot(req).await.unwrap().status() });
+    }
+    while let Some(res) = burst.join_next().await {
         assert_eq!(
-            resp.status(),
+            res.unwrap(),
             400,
-            "peer_a burst request {i} should fail validation before rate limit"
+            "peer_a burst requests should fail validation before rate limit"
         );
     }
     let blocked_a = app.router.clone().oneshot(make_req(peer_a)).await.unwrap();
     assert_eq!(blocked_a.status(), 429, "peer_a 21st request must hit 429");
     assert!(blocked_a.headers().contains_key("retry-after"));
+
+    // Rate limit must be enforced BEFORE buffering/parsing oversized bodies (>32 KiB).
+    let oversized_body = vec![b'a'; 64 * 1024];
+    let mut oversized_req = Request::builder()
+        .method("POST")
+        .uri("/v1/oauth/token")
+        .header("content-type", "application/json")
+        .body(Body::from(oversized_body))
+        .unwrap();
+    oversized_req.extensions_mut().insert(ConnectInfo(peer_a));
+    let oversized_resp = app.router.clone().oneshot(oversized_req).await.unwrap();
+    assert_eq!(
+        oversized_resp.status(),
+        429,
+        "rate-limited caller sending >32KiB body must get 429 before body buffering"
+    );
+
+    // Distinct peer_b rejects repeated recognized form parameters with 400 invalid_request.
+    let mut dup_form_req = Request::builder()
+        .method("POST")
+        .uri("/v1/oauth/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from(
+            "grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=a.b.c&assertion=x.y.z",
+        ))
+        .unwrap();
+    dup_form_req.extensions_mut().insert(ConnectInfo(peer_b));
+    let dup_form_resp = app.router.clone().oneshot(dup_form_req).await.unwrap();
+    assert_eq!(dup_form_resp.status(), 400);
+    let dup_bytes = axum::body::to_bytes(dup_form_resp.into_body(), 4096)
+        .await
+        .unwrap();
+    let dup_json: Value = serde_json::from_slice(&dup_bytes).unwrap();
+    assert_eq!(dup_json["error"], "invalid_request");
 
     // Distinct peer_b must have its own independent rate-limit bucket (not 429).
     let resp_b = app.router.clone().oneshot(make_req(peer_b)).await.unwrap();
@@ -1845,17 +1884,23 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
         }
     });
     let client = reqwest::Client::new();
-    for i in 0..20 {
-        let r = client
-            .post(format!("http://{addr}/v1/oauth/token"))
-            .json(&json!({
-                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
-                "assertion": "not-a-jwt"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 400, "loopback tcp burst {i} before 429");
+    let mut tcp_burst = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let c = client.clone();
+        tcp_burst.spawn(async move {
+            c.post(format!("http://{addr}/v1/oauth/token"))
+                .json(&json!({
+                    "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                    "assertion": "not-a-jwt"
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status()
+        });
+    }
+    while let Some(res) = tcp_burst.join_next().await {
+        assert_eq!(res.unwrap(), 400, "loopback tcp burst before 429");
     }
     let r21 = client
         .post(format!("http://{addr}/v1/oauth/token"))
@@ -1867,5 +1912,126 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
         .await
         .unwrap();
     assert_eq!(r21.status(), 429);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn federation_disabled_flag_disables_existing_proxy_tokens_and_exchange() {
+    use std::sync::Arc;
+
+    use cc_lb_aead::AeadService;
+    use cc_lb_config::{AdminAuthProviderConfig, Config, StorageConfig};
+    use cc_lb_oidc::{FEDERATED_AUTH_KIND, FederatedAccessClaims, FederatedSigningKeyPair};
+    use cc_lb_runtime_sync::federation_bootstrap::encrypt_signing_key_pkcs8;
+    use cc_lb_server::app::build_app_with_storage;
+    use cc_lb_server::federation::JWT_BEARER_GRANT_TYPE;
+    use cc_lb_storage_api::{FederationSigningKeyCreate, FederationStore as _};
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("fed_disabled.sqlite");
+    let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+    let storage = cc_lb_storage_sqlite::open_sqlite(
+        &format!("sqlite://{}", sqlite_path.display()),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    use cc_lb_storage_api::MetaStore as _;
+    storage.initialize().await.unwrap();
+
+    let now = now_unix_secs();
+    let principal = PrincipalStore::create(
+        &storage,
+        PrincipalCreate {
+            name: "disabled-fed-user".to_owned(),
+            kind: PrincipalKind::Human,
+            allowed_models: vec![],
+            allowed_upstreams: vec![],
+            default_limits: vec![],
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+
+    let aead = Arc::new(AeadService::from_master_key([0u8; 32]));
+    let kp = FederatedSigningKeyPair::generate("disabled-kid".to_owned()).unwrap();
+    let ct = encrypt_signing_key_pkcs8(&aead, kp.kid(), kp.pkcs8_bytes()).unwrap();
+    storage
+        .get_or_init_active_signing_key(
+            FederationSigningKeyCreate {
+                kid: kp.kid().to_owned(),
+                algorithm: "EdDSA".to_owned(),
+                public_key_b64: kp.public_key_b64().to_owned(),
+                private_key_ciphertext: ct,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let jwt = kp
+        .sign(&FederatedAccessClaims {
+            iss: "cc-lb".to_owned(),
+            sub: principal.id.to_string(),
+            jti: "jti-disabled-test".to_owned(),
+            iat: now,
+            exp: now + 600,
+            auth_kind: FEDERATED_AUTH_KIND.to_owned(),
+            rule_id: "fdrl-disabled".to_owned(),
+            authority: "https://idp.example.test".to_owned(),
+            ext_sub: "alice".to_owned(),
+        })
+        .unwrap();
+
+    let mut cfg = Config::default();
+    cfg.federation.enabled = false;
+    cfg.listener.proxy_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.listener.admin_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.storage = StorageConfig::Sqlite { path: sqlite_path };
+    cfg.admin.auth.providers = vec![AdminAuthProviderConfig::StaticToken {
+        id: "test".to_owned(),
+        token_env: common::TEST_NONEMPTY_ENV.to_owned(),
+    }];
+
+    let storage_arc: Arc<dyn cc_lb_storage_api::Storage> = Arc::new(storage.clone());
+    let managed_arc: Arc<dyn cc_lb_storage_api::ManagedKeyStore> = Arc::new(storage);
+    let app = build_app_with_storage(cfg, None, managed_arc, storage_arc, aead, clock)
+        .await
+        .expect("build app with federation.enabled = false");
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn({
+        let router = app.router.clone();
+        async move { axum::serve(listener, router).await }
+    });
+
+    let client = reqwest::Client::new();
+    let ex_resp = exchange_token(
+        &client,
+        &format!("http://{addr}/v1/oauth/token"),
+        JWT_BEARER_GRANT_TYPE,
+        "a.b.c",
+    )
+    .await;
+    assert_eq!(ex_resp.status(), 403);
+
+    // Pre-existing valid Ed25519 at+jwt in storage must NOT authenticate when federation.enabled = false.
+    let proxy_resp = client
+        .post(format!("http://{addr}/v1/messages"))
+        .bearer_auth(&jwt)
+        .json(&json!({
+            "model": "claude-3-5-sonnet-20241022",
+            "max_tokens": 16,
+            "messages": [{ "role": "user", "content": "hi" }]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(proxy_resp.status(), 401);
     srv.abort();
 }

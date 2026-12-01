@@ -6157,7 +6157,7 @@ impl Lifecycle {
                         metadata.request_json = body_view.value().cloned();
                     }
                     context.with_renewal(
-                        success.managed_api_key_id().map(str::to_owned),
+                        Some(success.key_id.clone()),
                         metadata,
                         resolved_upstream_id,
                         shaped_body,

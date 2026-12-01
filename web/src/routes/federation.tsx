@@ -66,18 +66,43 @@ export const Route = createFileRoute('/federation')({
   component: FederationPage,
 });
 
-function formatMutationError(error: unknown, fallback: string): string {
+interface DialogErrorState {
+  message: string;
+  isStaleRevision: boolean;
+}
+
+function classifyDialogError(
+  error: unknown,
+  fallback: string,
+): DialogErrorState {
   if (error instanceof ApiError) {
+    const detail = apiErrorDetail(error);
     if (error.status === 409) {
-      const detail = apiErrorDetail(error);
-      return detail
-        ? `Revision conflict (409): ${detail}. Refresh and retry.`
-        : 'Revision conflict (409): this record changed elsewhere. Refresh and retry.';
+      const isStaleRevision = !detail || /revision|stale/i.test(detail);
+      return {
+        isStaleRevision,
+        message: isStaleRevision
+          ? detail
+            ? `Revision conflict (409): ${detail}. Reload the latest revision to review changes before retrying.`
+            : 'Revision conflict (409): this record changed elsewhere. Reload the latest revision before retrying.'
+          : detail
+            ? `Conflict (409): ${detail}.`
+            : 'Conflict (409): operation conflicts with existing dependencies or constraints.',
+      };
     }
-    return apiErrorDetail(error) ?? error.message ?? fallback;
+    return {
+      isStaleRevision: false,
+      message: detail ?? error.message ?? fallback,
+    };
   }
-  if (error instanceof Error && error.message) return error.message;
-  return fallback;
+  if (error instanceof Error && error.message) {
+    return { isStaleRevision: false, message: error.message };
+  }
+  return { isStaleRevision: false, message: fallback };
+}
+
+function formatMutationError(error: unknown, fallback: string): string {
+  return classifyDialogError(error, fallback).message;
 }
 
 function splitCsv(raw: string): string[] {
@@ -164,14 +189,23 @@ export function FederationPage() {
 
   const [conflictBanner, setConflictBanner] = useState<string | null>(null);
   const [issuerModal, setIssuerModal] = useState<IssuerFormState | null>(null);
-  const [issuerFormError, setIssuerFormError] = useState<string | null>(null);
+  const [issuerFormError, setIssuerFormError] =
+    useState<DialogErrorState | null>(null);
+  const [issuerReviewNote, setIssuerReviewNote] = useState<string | null>(null);
   const [pendingDeleteIssuer, setPendingDeleteIssuer] =
     useState<FederationIssuer | null>(null);
+  const [deleteIssuerError, setDeleteIssuerError] =
+    useState<DialogErrorState | null>(null);
 
   const [ruleModal, setRuleModal] = useState<RuleFormState | null>(null);
-  const [ruleFormError, setRuleFormError] = useState<string | null>(null);
+  const [ruleFormError, setRuleFormError] = useState<DialogErrorState | null>(
+    null,
+  );
+  const [ruleReviewNote, setRuleReviewNote] = useState<string | null>(null);
   const [pendingDeleteRule, setPendingDeleteRule] =
     useState<FederationRule | null>(null);
+  const [deleteRuleError, setDeleteRuleError] =
+    useState<DialogErrorState | null>(null);
 
   const [pendingUnlink, setPendingUnlink] =
     useState<FederationExternalIdentity | null>(null);
@@ -205,6 +239,7 @@ export function FederationPage() {
 
   const openCreateIssuer = () => {
     setIssuerFormError(null);
+    setIssuerReviewNote(null);
     setIssuerModal({
       mode: 'create',
       name: '',
@@ -218,6 +253,7 @@ export function FederationPage() {
 
   const openEditIssuer = (issuer: FederationIssuer) => {
     setIssuerFormError(null);
+    setIssuerReviewNote(null);
     setIssuerModal({
       mode: 'edit',
       issuer,
@@ -230,9 +266,39 @@ export function FederationPage() {
     });
   };
 
+  const reloadLatestIssuerInModal = async () => {
+    if (!issuerModal?.issuer) return;
+    const targetId = issuerModal.issuer.id;
+    const result = await issuersQuery.refetch();
+    const latest = (result.data?.issuers ?? []).find((i) => i.id === targetId);
+    if (!latest) {
+      setIssuerFormError({
+        isStaleRevision: false,
+        message: 'This issuer was deleted elsewhere and no longer exists.',
+      });
+      setIssuerReviewNote(null);
+      return;
+    }
+    setIssuerFormError(null);
+    setIssuerModal({
+      mode: 'edit',
+      issuer: latest,
+      name: latest.name,
+      issuerUrl: latest.issuer_url,
+      audiencesText: latest.audiences.join(', '),
+      jwksUri: latest.jwks_uri ?? '',
+      inlineJwks: latest.inline_jwks ?? '',
+      enabled: latest.enabled,
+    });
+    setIssuerReviewNote(
+      `Loaded latest revision ${latest.revision}. Review the fields above before saving.`,
+    );
+  };
+
   const submitIssuerModal = async () => {
     if (!issuerModal) return;
     setIssuerFormError(null);
+    setIssuerReviewNote(null);
     const name = issuerModal.name.trim();
     const issuerUrl = issuerModal.issuerUrl.trim();
     const audiences = splitCsv(issuerModal.audiencesText);
@@ -240,9 +306,10 @@ export function FederationPage() {
     const inlineJwks = issuerModal.inlineJwks.trim();
 
     if (!name || !issuerUrl || audiences.length === 0) {
-      setIssuerFormError(
-        'Name, Issuer URL, and at least one audience are required.',
-      );
+      setIssuerFormError({
+        isStaleRevision: false,
+        message: 'Name, Issuer URL, and at least one audience are required.',
+      });
       return;
     }
 
@@ -275,16 +342,35 @@ export function FederationPage() {
       setConflictBanner(null);
       setIssuerModal(null);
     } catch (error) {
-      const msg = formatMutationError(error, 'Failed to save issuer.');
-      setIssuerFormError(msg);
-      if (error instanceof ApiError && error.status === 409) {
-        setConflictBanner(msg);
+      const classified = classifyDialogError(error, 'Failed to save issuer.');
+      setIssuerFormError(classified);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
       }
     }
   };
 
+  const reloadLatestDeleteIssuer = async () => {
+    if (!pendingDeleteIssuer) return;
+    const targetId = pendingDeleteIssuer.id;
+    const result = await issuersQuery.refetch();
+    const latest = (result.data?.issuers ?? []).find((i) => i.id === targetId);
+    if (!latest) {
+      setDeleteIssuerError(null);
+      setPendingDeleteIssuer(null);
+      toast.info('Issuer was already deleted.');
+      return;
+    }
+    setPendingDeleteIssuer(latest);
+    setDeleteIssuerError({
+      isStaleRevision: false,
+      message: `Loaded latest revision ${latest.revision} for "${latest.name}". Confirm again to delete it.`,
+    });
+  };
+
   const confirmDeleteIssuer = async () => {
     if (!pendingDeleteIssuer) return;
+    setDeleteIssuerError(null);
     try {
       await deleteIssuer.mutateAsync({
         id: pendingDeleteIssuer.id,
@@ -294,16 +380,18 @@ export function FederationPage() {
       setConflictBanner(null);
       setPendingDeleteIssuer(null);
     } catch (error) {
-      const msg = formatMutationError(error, 'Failed to delete issuer.');
-      toast.error(msg);
-      if (error instanceof ApiError && error.status === 409) {
-        setConflictBanner(msg);
+      const classified = classifyDialogError(error, 'Failed to delete issuer.');
+      setDeleteIssuerError(classified);
+      toast.error(classified.message);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
       }
     }
   };
 
   const openCreateRule = () => {
     setRuleFormError(null);
+    setRuleReviewNote(null);
     setRuleModal({
       mode: 'create',
       issuerId: issuerFilter || issuers[0]?.id || '',
@@ -325,6 +413,7 @@ export function FederationPage() {
 
   const openEditRule = (rule: FederationRule) => {
     setRuleFormError(null);
+    setRuleReviewNote(null);
     setRuleModal({
       mode: 'edit',
       rule,
@@ -347,26 +436,78 @@ export function FederationPage() {
     });
   };
 
+  const reloadLatestRuleInModal = async () => {
+    if (!ruleModal?.rule) return;
+    const targetId = ruleModal.rule.id;
+    const [, rulesResult] = await Promise.all([
+      issuersQuery.refetch(),
+      rulesQuery.refetch(),
+    ]);
+    const latest = (rulesResult.data?.rules ?? []).find(
+      (r) => r.id === targetId,
+    );
+    if (!latest) {
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'This rule was deleted elsewhere and no longer exists.',
+      });
+      setRuleReviewNote(null);
+      return;
+    }
+    setRuleFormError(null);
+    setRuleModal({
+      mode: 'edit',
+      rule: latest,
+      issuerId: latest.issuer_id,
+      name: latest.name,
+      mappingMode: latest.mapping_mode,
+      targetPrincipalId: latest.target_principal_id ?? principals[0]?.id ?? '',
+      jitNamePrefix: latest.jit_template?.name_prefix ?? '',
+      jitAllowedModelsText: (latest.jit_template?.allowed_models ?? []).join(
+        ', ',
+      ),
+      subExact: latest.match_claims.sub_exact ?? '',
+      subPrefix: latest.match_claims.sub_prefix ?? '',
+      email: latest.match_claims.email ?? '',
+      emailDomain: latest.match_claims.email_domain ?? '',
+      groupsAnyText: (latest.match_claims.groups_any ?? []).join(', '),
+      allowUnverifiedEmail: Boolean(latest.match_claims.allow_unverified_email),
+      tokenTtlSecs: String(latest.token_ttl_secs),
+      enabled: latest.enabled,
+    });
+    setRuleReviewNote(
+      `Loaded latest revision ${latest.revision}. Review the fields above before saving.`,
+    );
+  };
+
   const submitRuleModal = async () => {
     if (!ruleModal) return;
     setRuleFormError(null);
+    setRuleReviewNote(null);
     const name = ruleModal.name.trim();
     const ttl = Number(ruleModal.tokenTtlSecs.trim());
     if (!ruleModal.issuerId || !name) {
-      setRuleFormError('Issuer and rule name are required.');
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Issuer and rule name are required.',
+      });
       return;
     }
     if (!Number.isInteger(ttl) || ttl < 1 || ttl > 3600) {
-      setRuleFormError('Token TTL must be between 1 and 3600 seconds.');
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Token TTL must be between 1 and 3600 seconds.',
+      });
       return;
     }
     if (
       ruleModal.mappingMode === 'explicit_principal' &&
       !ruleModal.targetPrincipalId
     ) {
-      setRuleFormError(
-        'Select a target principal for explicit_principal rules.',
-      );
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Select a target principal for explicit_principal rules.',
+      });
       return;
     }
 
@@ -435,16 +576,35 @@ export function FederationPage() {
       setConflictBanner(null);
       setRuleModal(null);
     } catch (error) {
-      const msg = formatMutationError(error, 'Failed to save rule.');
-      setRuleFormError(msg);
-      if (error instanceof ApiError && error.status === 409) {
-        setConflictBanner(msg);
+      const classified = classifyDialogError(error, 'Failed to save rule.');
+      setRuleFormError(classified);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
       }
     }
   };
 
+  const reloadLatestDeleteRule = async () => {
+    if (!pendingDeleteRule) return;
+    const targetId = pendingDeleteRule.id;
+    const result = await rulesQuery.refetch();
+    const latest = (result.data?.rules ?? []).find((r) => r.id === targetId);
+    if (!latest) {
+      setDeleteRuleError(null);
+      setPendingDeleteRule(null);
+      toast.info('Rule was already deleted.');
+      return;
+    }
+    setPendingDeleteRule(latest);
+    setDeleteRuleError({
+      isStaleRevision: false,
+      message: `Loaded latest revision ${latest.revision} for "${latest.name}". Confirm again to delete it.`,
+    });
+  };
+
   const confirmDeleteRule = async () => {
     if (!pendingDeleteRule) return;
+    setDeleteRuleError(null);
     try {
       await deleteRule.mutateAsync({
         id: pendingDeleteRule.id,
@@ -454,10 +614,11 @@ export function FederationPage() {
       setConflictBanner(null);
       setPendingDeleteRule(null);
     } catch (error) {
-      const msg = formatMutationError(error, 'Failed to delete rule.');
-      toast.error(msg);
-      if (error instanceof ApiError && error.status === 409) {
-        setConflictBanner(msg);
+      const classified = classifyDialogError(error, 'Failed to delete rule.');
+      setDeleteRuleError(classified);
+      toast.error(classified.message);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
       }
     }
   };
@@ -496,6 +657,9 @@ export function FederationPage() {
 
   const issuerPending = createIssuer.isPending || updateIssuer.isPending;
   const rulePending = createRule.isPending || updateRule.isPending;
+  const dialogOpen = Boolean(
+    issuerModal || pendingDeleteIssuer || ruleModal || pendingDeleteRule,
+  );
 
   return (
     <PageContainer>
@@ -504,7 +668,7 @@ export function FederationPage() {
         description="Configure OIDC Workload Identity Federation issuers, claim-to-principal mapping rules, linked external identities, and short-lived Ed25519 signing keys."
       />
 
-      {conflictBanner ? (
+      {conflictBanner && !dialogOpen ? (
         <Notice
           variant="banner"
           tone="danger"
@@ -549,6 +713,25 @@ export function FederationPage() {
             <SkeletonRow />
             <SkeletonRow />
           </div>
+        ) : issuersQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load OIDC issuers"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void issuersQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              issuersQuery.error,
+              'Could not load configured OIDC issuers.',
+            )}
+          </Notice>
         ) : issuers.length === 0 ? (
           <EmptyState
             icon={<ShieldCheck />}
@@ -621,7 +804,10 @@ export function FederationPage() {
                           size="sm"
                           variant="danger"
                           iconLeft={<Trash2 />}
-                          onClick={() => setPendingDeleteIssuer(issuer)}
+                          onClick={() => {
+                            setDeleteIssuerError(null);
+                            setPendingDeleteIssuer(issuer);
+                          }}
                         >
                           Delete
                         </Button>
@@ -665,6 +851,25 @@ export function FederationPage() {
             <SkeletonRow />
             <SkeletonRow />
           </div>
+        ) : rulesQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load mapping rules"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void rulesQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              rulesQuery.error,
+              'Could not load federation mapping rules.',
+            )}
+          </Notice>
         ) : rules.length === 0 ? (
           <EmptyState
             icon={<ShieldCheck />}
@@ -755,7 +960,10 @@ export function FederationPage() {
                             size="sm"
                             variant="danger"
                             iconLeft={<Trash2 />}
-                            onClick={() => setPendingDeleteRule(rule)}
+                            onClick={() => {
+                              setDeleteRuleError(null);
+                              setPendingDeleteRule(rule);
+                            }}
                           >
                             Delete
                           </Button>
@@ -778,6 +986,25 @@ export function FederationPage() {
           <div className="glass rounded-md overflow-hidden">
             <SkeletonRow />
           </div>
+        ) : identitiesQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load external identities"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void identitiesQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              identitiesQuery.error,
+              'Could not load linked external identities.',
+            )}
+          </Notice>
         ) : identities.length === 0 ? (
           <EmptyState
             icon={<Unlink />}
@@ -853,6 +1080,7 @@ export function FederationPage() {
           <Button
             variant="secondary"
             iconLeft={<KeyRound />}
+            disabled={signingKeysQuery.isLoading || signingKeysQuery.isError}
             onClick={() => setRotateConfirmOpen(true)}
           >
             Rotate signing key
@@ -872,6 +1100,25 @@ export function FederationPage() {
           <div className="glass rounded-md overflow-hidden">
             <SkeletonRow />
           </div>
+        ) : signingKeysQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load signing keys"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void signingKeysQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              signingKeysQuery.error,
+              'Could not load federated signing keys.',
+            )}
+          </Notice>
         ) : signingKeys.length === 0 ? (
           <EmptyState
             icon={<KeyRound />}
@@ -987,8 +1234,31 @@ export function FederationPage() {
         {issuerModal ? (
           <div className="space-y-4">
             {issuerFormError ? (
-              <Notice tone="danger" title="Unable to save issuer">
-                {issuerFormError}
+              <Notice
+                tone="danger"
+                title={
+                  issuerFormError.isStaleRevision
+                    ? 'Revision conflict'
+                    : 'Unable to save issuer'
+                }
+                action={
+                  issuerFormError.isStaleRevision && issuerModal.issuer ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void reloadLatestIssuerInModal()}
+                    >
+                      Reload latest
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {issuerFormError.message}
+              </Notice>
+            ) : null}
+            {issuerReviewNote ? (
+              <Notice tone="info" title="Latest revision loaded">
+                {issuerReviewNote}
               </Notice>
             ) : null}
             <Field label="Display name">
@@ -1086,7 +1356,10 @@ export function FederationPage() {
       <ConfirmDialog
         open={Boolean(pendingDeleteIssuer)}
         onOpenChange={(open) => {
-          if (!open && !deleteIssuer.isPending) setPendingDeleteIssuer(null);
+          if (!open && !deleteIssuer.isPending) {
+            setDeleteIssuerError(null);
+            setPendingDeleteIssuer(null);
+          }
         }}
         title="Delete OIDC issuer"
         description={
@@ -1099,7 +1372,31 @@ export function FederationPage() {
         pending={deleteIssuer.isPending}
         closeOnConfirm={false}
         onConfirm={() => void confirmDeleteIssuer()}
-      />
+      >
+        {deleteIssuerError ? (
+          <Notice
+            tone="danger"
+            title={
+              deleteIssuerError.isStaleRevision
+                ? 'Revision conflict'
+                : 'Cannot delete issuer'
+            }
+            action={
+              deleteIssuerError.isStaleRevision ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void reloadLatestDeleteIssuer()}
+                >
+                  Reload latest
+                </Button>
+              ) : undefined
+            }
+          >
+            {deleteIssuerError.message}
+          </Notice>
+        ) : null}
+      </ConfirmDialog>
 
       <Modal
         open={Boolean(ruleModal)}
@@ -1134,8 +1431,31 @@ export function FederationPage() {
         {ruleModal ? (
           <div className="space-y-4">
             {ruleFormError ? (
-              <Notice tone="danger" title="Unable to save rule">
-                {ruleFormError}
+              <Notice
+                tone="danger"
+                title={
+                  ruleFormError.isStaleRevision
+                    ? 'Revision conflict'
+                    : 'Unable to save rule'
+                }
+                action={
+                  ruleFormError.isStaleRevision && ruleModal.rule ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void reloadLatestRuleInModal()}
+                    >
+                      Reload latest
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {ruleFormError.message}
+              </Notice>
+            ) : null}
+            {ruleReviewNote ? (
+              <Notice tone="info" title="Latest revision loaded">
+                {ruleReviewNote}
               </Notice>
             ) : null}
             {ruleModal.mode === 'create' ? (
@@ -1343,7 +1663,10 @@ export function FederationPage() {
       <ConfirmDialog
         open={Boolean(pendingDeleteRule)}
         onOpenChange={(open) => {
-          if (!open && !deleteRule.isPending) setPendingDeleteRule(null);
+          if (!open && !deleteRule.isPending) {
+            setDeleteRuleError(null);
+            setPendingDeleteRule(null);
+          }
         }}
         title="Delete mapping rule"
         description={
@@ -1356,7 +1679,31 @@ export function FederationPage() {
         pending={deleteRule.isPending}
         closeOnConfirm={false}
         onConfirm={() => void confirmDeleteRule()}
-      />
+      >
+        {deleteRuleError ? (
+          <Notice
+            tone="danger"
+            title={
+              deleteRuleError.isStaleRevision
+                ? 'Revision conflict'
+                : 'Cannot delete rule'
+            }
+            action={
+              deleteRuleError.isStaleRevision ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void reloadLatestDeleteRule()}
+                >
+                  Reload latest
+                </Button>
+              ) : undefined
+            }
+          >
+            {deleteRuleError.message}
+          </Notice>
+        ) : null}
+      </ConfirmDialog>
 
       <ConfirmDialog
         open={Boolean(pendingUnlink)}

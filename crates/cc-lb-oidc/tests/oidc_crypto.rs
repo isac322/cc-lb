@@ -420,9 +420,34 @@ fn ed25519_federated_token_signs_verifies_rotates_and_rejects_tampering() {
     let mut only_k2 = HashMap::new();
     only_k2.insert("kid-2".to_owned(), Arc::new(k2.verifying_key()));
     verifier.replace_keys(only_k2);
+    assert!(!verifier.has_kid("kid-1"));
+    assert!(verifier.has_kid("kid-2"));
     assert_eq!(
         verifier.verify_at(&t1, now + 10).unwrap_err(),
         FederatedTokenError::UnknownKid
     );
     assert!(verifier.verify_at(&t2, now + 10).is_ok());
+}
+
+#[test]
+fn jose_crit_headers_are_rejected_in_compact_jwt() {
+    use cc_lb_oidc::{CompactJwt, JwsError, MAX_COMPACT_JWT_BYTES};
+    for header in [
+        r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":["exp"]}"#,
+        r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":["x-custom"]}"#,
+        r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":[]}"#,
+        r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":"invalid"}"#,
+    ] {
+        let h = URL_SAFE_NO_PAD.encode(header.as_bytes());
+        let c = URL_SAFE_NO_PAD.encode(b"{}");
+        let s = URL_SAFE_NO_PAD.encode([1_u8; 64]);
+        let tok = format!("{h}.{c}.{s}");
+        let err = CompactJwt::parse(&tok, MAX_COMPACT_JWT_BYTES)
+            .err()
+            .expect("crit header must be rejected");
+        assert!(matches!(
+            err,
+            JwsError::UnsupportedCriticalHeader | JwsError::MalformedToken
+        ));
+    }
 }

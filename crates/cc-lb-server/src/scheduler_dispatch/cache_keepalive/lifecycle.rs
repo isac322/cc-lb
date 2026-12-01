@@ -73,7 +73,12 @@ pub(super) fn publish_renewal_lifecycle(
         event_id: input.event_id.to_owned(),
         result: Ok(AuthInfo {
             principal_id: input.record.principal_id.clone(),
-            key_id: input.record.accounting_key_id.clone(),
+            key_id: input
+                .record
+                .accounting_key_id
+                .as_deref()
+                .filter(|id| !cc_lb_control::api_keys::builtin_authn::is_federated_subject_id(id))
+                .map(str::to_owned),
             principal_kind: None,
             auth_ms: None,
         }),

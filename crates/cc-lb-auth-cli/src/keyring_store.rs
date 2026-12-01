@@ -34,29 +34,27 @@ pub struct StoredOidcSecrets {
 }
 
 pub struct OidcSecretStore {
-    profile_name: String,
+    scope: String,
     backend: KeyringBackend,
     cache_dir: PathBuf,
 }
 
 impl OidcSecretStore {
-    pub fn new(profile_name: &str, backend: KeyringBackend, cache_dir: &Path) -> Self {
+    pub fn new(scope: &str, backend: KeyringBackend, cache_dir: &Path) -> Self {
         Self {
-            profile_name: profile_name.to_owned(),
+            scope: scope.to_owned(),
             backend,
             cache_dir: cache_dir.to_path_buf(),
         }
     }
 
     fn account_name(&self) -> String {
-        format!("profile:{}", self.profile_name)
+        format!("oidc:{}", self.scope)
     }
 
     fn file_backup_path(&self) -> PathBuf {
-        self.cache_dir.join(format!(
-            "oidc-{}.secret.json",
-            sanitize_name(&self.profile_name)
-        ))
+        self.cache_dir
+            .join(format!("oidc-{}.secret.json", self.scope))
     }
 
     pub fn save_oidc_secrets(&self, secrets: &StoredOidcSecrets) -> Result<()> {
@@ -306,18 +304,6 @@ impl OidcSecretStore {
             "keyring_backend = \"security-cli\" is only supported on macOS".to_owned(),
         ))
     }
-}
-
-fn sanitize_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
 }
 
 fn build_native_store() -> Result<std::sync::Arc<keyring_core::CredentialStore>> {

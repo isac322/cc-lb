@@ -5,7 +5,7 @@ use cc_lb_storage_api::{
     FederationRuleRecord, FederationRuleUpdate, FederationSigningKeyCreate,
     FederationSigningKeyRecord, FederationStore, JitIdentityOutcome, PrincipalCreate,
     PrincipalExternalIdentityRecord, PrincipalKind, PrincipalRecord, SigningKeyStatus,
-    StorageError, StorageResult, validate_federation_issuer_fields,
+    StorageError, StorageResult, validate_federation_id, validate_federation_issuer_fields,
     validate_federation_rule_fields, validate_identifier, validate_limits,
 };
 use sha2::{Digest, Sha256};
@@ -854,7 +854,7 @@ fn disambiguate_principal_name(base: &str, id: Uuid) -> String {
 fn resolve_record_id(provided: Option<&str>, field: &str) -> StorageResult<String> {
     match provided {
         Some(raw) => {
-            validate_identifier(field, raw)?;
+            validate_federation_id(field, raw)?;
             Ok(raw.to_owned())
         }
         None => Ok(Uuid::new_v4().to_string()),

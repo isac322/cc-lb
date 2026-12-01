@@ -2153,6 +2153,100 @@ async fn observe_only_renewal_writes_priced_durable_row_and_projection_without_l
 }
 
 #[tokio::test]
+async fn federated_keepalive_enforces_principal_limits_and_preserves_null_key_id() {
+    let _catalog_guard = install_test_pricing().await;
+    let fixture = Fixture::new().await;
+    fixture.http.return_cache_hit_usage(10, 40, 10);
+
+    // Give "principal" a Requests default limit of 1 request/60s -> 1st renewal allowed, 2nd rejected.
+    let current = fixture.dynamic_view().load();
+    let updated_principal = cc_lb_storage_api::principal::PrincipalRecord {
+        openai_oauth_compat: None,
+        id: uuid::Uuid::from_u128(1),
+        name: "principal".to_owned(),
+        kind: cc_lb_storage_api::principal::PrincipalKind::Human,
+        allowed_models: vec!["*".to_owned()],
+        allowed_upstreams: Vec::new(),
+        default_limits: vec![Limit {
+            kind: LimitKind::Requests,
+            window_secs: 60,
+            cap_micros: 1,
+        }],
+        enabled: true,
+        deleted_at_unix_secs: None,
+        revision: 1,
+        created_at_unix_secs: 0,
+        updated_at_unix_secs: 0,
+        router_terminal_strategy: Default::default(),
+        cache_keepalive: Some(cc_lb_storage_api::CacheKeepaliveConfig {
+            enabled: true,
+            refresh_lead_time_5m_secs: 30,
+            refresh_lead_time_1h_secs: 300,
+            max_refreshes_per_session: 3,
+            max_total_duration_secs: 600,
+            snapshot_max_bytes: 524_288,
+            min_cache_tokens: 10_000,
+            classifier: cc_lb_storage_api::ClassifierConfig::default(),
+        }),
+    };
+    let view = cc_lb_control::DynamicViewBuilder::from_view(&current)
+        .principal_view(Arc::new(
+            cc_lb_control::api_keys::principal_view::PrincipalView::from_db(
+                &[updated_principal],
+                std::collections::HashMap::new(),
+            ),
+        ))
+        .build();
+    fixture.dynamic_view().store(view);
+
+    let limit_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(SystemClock),
+    );
+    let pusher: Arc<dyn CacheKeepaliveTaskPusher> = Arc::new(fixture.backend.backend.clone());
+    let mut request = fixture.enqueue_request();
+    request.accounting_key_id = Some("fed:principal".to_owned());
+    fixture
+        .enqueuer(Arc::clone(&pusher))
+        .enqueue_cache_keepalive(request)
+        .await
+        .expect("enqueue federated keepalive");
+
+    let dispatch = fixture.dispatch_with_limit_engine(Arc::clone(&pusher), limit_engine.clone());
+
+    // First renewal succeeds against the 1-request cap, keeping request_events_v1.key_id NULL.
+    let first = dispatch
+        .dispatch_cache_keepalive(fixture.pending_keepalive_job(1).await)
+        .await
+        .expect("dispatch first federated renewal");
+    assert!(matches!(first, JobOutcome::Done));
+    let events = stored_request_events(&fixture).await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].key_id, None);
+    assert_eq!(events[0].cost_usd_micros, Some(140));
+    let projection_key_id: Option<String> = sqlx::query_scalar(
+        "SELECT accounting_key_id FROM cache_keepalive_turns WHERE source_ref_id = ?",
+    )
+    .bind("keepalive-v2:session-hash:00000000-0000-0000-0000-000000000000:1")
+    .fetch_one(fixture.storage.pool())
+    .await
+    .expect("load federated turn projection key");
+    assert_eq!(projection_key_id, None);
+
+    // Second renewal (2 > 1 cap) is blocked by the principal's Requests limit and terminalizes.
+    let second = dispatch
+        .dispatch_cache_keepalive(fixture.pending_keepalive_job(2).await)
+        .await
+        .expect("dispatch second federated renewal");
+    assert!(matches!(second, JobOutcome::Done));
+    assert_eq!(
+        request_event_count(&fixture).await,
+        1,
+        "second federated renewal must not execute once principal Requests limit is exhausted"
+    );
+}
+
+#[tokio::test]
 async fn repeated_null_key_renewals_remain_observe_only() {
     // Given
     let _catalog_guard = install_test_pricing().await;

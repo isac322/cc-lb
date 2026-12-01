@@ -614,20 +614,40 @@ fn parse_token_exchange_payload(
             .map_err(|_| "invalid JSON token exchange body");
     }
 
-    let mut payload = TokenExchangeRequestPayload::default();
+    let mut grant_type: Option<String> = None;
+    let mut assertion: Option<String> = None;
+    let mut issuer: Option<String> = None;
+    let mut federation_rule_id: Option<String> = None;
+    let mut organization_id: Option<String> = None;
+    let mut service_account_id: Option<String> = None;
+    let mut workspace_id: Option<String> = None;
+
     for (k, v) in url::form_urlencoded::parse(body_bytes) {
-        match k.as_ref() {
-            "grant_type" => payload.grant_type = v.into_owned(),
-            "assertion" => payload.assertion = v.into_owned(),
-            "issuer" => payload.issuer = Some(v.into_owned()),
-            "federation_rule_id" => payload.federation_rule_id = Some(v.into_owned()),
-            "organization_id" => payload.organization_id = Some(v.into_owned()),
-            "service_account_id" => payload.service_account_id = Some(v.into_owned()),
-            "workspace_id" => payload.workspace_id = Some(v.into_owned()),
-            _ => {}
+        let slot = match k.as_ref() {
+            "grant_type" => &mut grant_type,
+            "assertion" => &mut assertion,
+            "issuer" => &mut issuer,
+            "federation_rule_id" => &mut federation_rule_id,
+            "organization_id" => &mut organization_id,
+            "service_account_id" => &mut service_account_id,
+            "workspace_id" => &mut workspace_id,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err("duplicate token exchange form parameter");
         }
+        *slot = Some(v.into_owned());
     }
-    Ok(payload)
+
+    Ok(TokenExchangeRequestPayload {
+        grant_type: grant_type.unwrap_or_default(),
+        assertion: assertion.unwrap_or_default(),
+        issuer,
+        federation_rule_id,
+        organization_id,
+        service_account_id,
+        workspace_id,
+    })
 }
 
 pub(super) async fn oauth_token_exchange_handler(
@@ -654,6 +674,17 @@ pub(super) async fn oauth_token_exchange_handler(
             }),
         );
     };
+
+    if let Err(err) = federation.admit_exchange(peer_ip).await {
+        return finalize_token_exchange_response(
+            err.status_code(),
+            err.retry_after_secs(),
+            serde_json::json!({
+                "error": err.oauth_error_code(),
+                "error_description": err.error_description(),
+            }),
+        );
+    }
 
     let body_bytes = match Limited::new(
         request.into_body(),
@@ -700,12 +731,11 @@ pub(super) async fn oauth_token_exchange_handler(
     };
 
     match federation
-        .exchange_jwt_bearer(
+        .exchange_jwt_bearer_admitted(
             &payload.grant_type,
             &payload.assertion,
             payload.issuer.as_deref(),
             payload.federation_rule_id.as_deref(),
-            peer_ip,
         )
         .await
     {

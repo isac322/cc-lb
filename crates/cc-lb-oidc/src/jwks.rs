@@ -12,6 +12,7 @@ use url::{Host, Url};
 use crate::jws::{JwsKey, MAX_JWKS_BODY_BYTES, parse_jwks_bytes};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
+const DEFAULT_MAX_STALE_KEY_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 const UNKNOWN_KID_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const MAX_TRACKED_UNKNOWN_KIDS: usize = 256;
 const MISS_REFETCH_BURST: u32 = 3;
@@ -238,6 +239,7 @@ pub struct JwksCache {
     miss_refetch_bucket: StdMutex<MissRefetchBucket>,
     failure_backoff: StdMutex<FailureBackoffState>,
     ttl: Duration,
+    max_stale_age: Duration,
     refresh_lock: Mutex<()>,
 }
 
@@ -282,6 +284,7 @@ impl JwksCache {
                     reqwest::Client::builder()
                         .timeout(REQUEST_TIMEOUT)
                         .redirect(reqwest::redirect::Policy::none())
+                        .no_proxy()
                         .dns_resolver(Arc::new(SsrfGuardedResolver { policy }))
                         .build()
                         .expect("valid JWKS HTTP client configuration"),
@@ -305,8 +308,14 @@ impl JwksCache {
                 max_failure_backoff,
             )),
             ttl,
+            max_stale_age: DEFAULT_MAX_STALE_KEY_AGE.max(ttl),
             refresh_lock: Mutex::new(()),
         }
+    }
+
+    pub fn with_max_stale_age(mut self, max_stale_age: Duration) -> Self {
+        self.max_stale_age = max_stale_age;
+        self
     }
 
     pub async fn get(&self, kid: &str) -> Result<Arc<JwsKey>, JwksError> {
@@ -346,7 +355,9 @@ impl JwksCache {
 
         let cached_key = self.cached_key(kid);
         if self.refresh_failure_backoff_active(locked_now) {
-            return cached_key.ok_or(JwksError::RefreshThrottled);
+            return cached_key
+                .filter(|_| self.cache_within_stale_limit(locked_now))
+                .ok_or(JwksError::RefreshThrottled);
         }
 
         if cached_key.is_none()
@@ -362,7 +373,9 @@ impl JwksCache {
             Ok(()) => self.clear_refresh_failure(),
             Err(error) => {
                 self.mark_refresh_failure(completed_now);
-                return cached_key.ok_or(error);
+                return cached_key
+                    .filter(|_| self.cache_within_stale_limit(completed_now))
+                    .ok_or(error);
             }
         }
 
@@ -390,6 +403,15 @@ impl JwksCache {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .is_some_and(|fetched_at| now.saturating_duration_since(fetched_at) < self.ttl)
+    }
+
+    fn cache_within_stale_limit(&self, now: Instant) -> bool {
+        self.fetched_at
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .is_some_and(|fetched_at| {
+                now.saturating_duration_since(fetched_at) < self.max_stale_age
+            })
     }
 
     fn is_unknown_kid_cached(&self, kid: &str, now: Instant) -> bool {
@@ -877,5 +899,85 @@ mod tests {
             .await
             .expect("inline key");
         assert_eq!(key.kid, "inline-key");
+    }
+
+    #[tokio::test]
+    async fn authoritative_empty_jwks_withdraws_previous_keys() {
+        let (base, hits) = spawn_jwks_server(|hit, _| {
+            if hit == 1 {
+                (200, Vec::new(), valid_jwks_json(&["k1"]))
+            } else {
+                (200, Vec::new(), r#"{"keys":[]}"#.to_owned())
+            }
+        })
+        .await;
+        let cache = JwksCache::with_timings(
+            JwksSource::JwksUrl(format!("{base}/certs")),
+            JwksFetchPolicy::https_or_loopback_http(),
+            Duration::from_secs(30),
+            Duration::from_secs(300),
+            3,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        );
+        let t0 = Instant::now();
+        assert!(cache.get_at("k1", t0).await.is_ok());
+
+        // Once TTL expires and the IdP publishes an empty key set, k1 must no longer verify.
+        let t1 = t0 + Duration::from_secs(31);
+        assert!(matches!(
+            cache.get_at("k1", t1).await,
+            Err(JwksError::UnknownKid)
+        ));
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn stale_key_is_rejected_once_max_stale_age_expires() {
+        let (base, hits) = spawn_jwks_server(|hit, _| {
+            if hit == 1 {
+                (200, Vec::new(), valid_jwks_json(&["k1"]))
+            } else {
+                (503, Vec::new(), "unavailable".to_owned())
+            }
+        })
+        .await;
+        let cache = JwksCache::with_timings(
+            JwksSource::JwksUrl(format!("{base}/certs")),
+            JwksFetchPolicy::https_or_loopback_http(),
+            Duration::from_secs(10),
+            Duration::from_secs(300),
+            3,
+            Duration::from_secs(10),
+            Duration::from_secs(2),
+            Duration::from_secs(30),
+        )
+        .with_max_stale_age(Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(cache.get_at("k1", t0).await.is_ok());
+
+        // Within max_stale_age (60s), refresh failure serves stale key.
+        assert!(
+            cache
+                .get_at("k1", t0 + Duration::from_secs(20))
+                .await
+                .is_ok()
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+        // Past max_stale_age (60s), refresh failure or backoff must not serve stale key.
+        assert!(
+            cache
+                .get_at("k1", t0 + Duration::from_secs(61))
+                .await
+                .is_err()
+        );
+        assert!(
+            cache
+                .get_at("k1", t0 + Duration::from_secs(62))
+                .await
+                .is_err()
+        );
     }
 }

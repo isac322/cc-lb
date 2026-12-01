@@ -2,12 +2,14 @@ use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cc_lb_aead::AeadService;
 use cc_lb_clock::{ClockHandle, unix_secs};
+use cc_lb_control::api_keys::principal_view::{PrincipalStatus, PrincipalView};
 use cc_lb_oidc::{
     FEDERATED_AUTH_KIND, FederatedAccessClaims, FederatedSigningKeyPair, FederatedTokenError,
     JwksCache, JwksFetchPolicy, JwksSource, MAX_COMPACT_JWT_BYTES, OidcVerificationConfig,
@@ -24,6 +26,7 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit};
 use url::Url;
 use uuid::Uuid;
 
@@ -37,8 +40,18 @@ const RATE_LIMIT_REFILL_PER_SEC: f64 = 1.0;
 const MAX_TRACKED_RATE_LIMIT_IPS: usize = 4_096;
 const STALE_BUCKET_TTL: Duration = Duration::from_secs(120);
 
+const MAX_CONCURRENT_REJECT_SLEEPS: usize = 64;
+const DEFAULT_REJECT_DELAY: Duration = Duration::from_millis(50);
+const REJECT_AUDIT_BURST: u32 = 10;
+const REJECT_AUDIT_REFILL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_CONCURRENT_REJECT_AUDITS: usize = 4;
+const REJECT_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const SERVING_VIEW_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
+
 pub type ReconcileCallback =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+pub type ServingViewLoader = Arc<dyn Fn() -> Arc<PrincipalView> + Send + Sync>;
 
 #[derive(Clone, Debug)]
 pub struct FederationServiceConfig {
@@ -215,15 +228,144 @@ impl ExchangeRateLimiter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct JwksCacheKey {
+    issuer_id: String,
+    revision: u64,
+    created_at_unix_secs: u64,
+    issuer_url: String,
+    jwks_uri: Option<String>,
+    inline_jwks: Option<String>,
+    allow_loopback_http: bool,
+}
+
+struct RejectAuditBucket {
+    tokens: u32,
+    burst: u32,
+    refill_interval: Duration,
+    last_refill: Option<Instant>,
+}
+
+impl RejectAuditBucket {
+    fn new(burst: u32, refill_interval: Duration) -> Self {
+        Self {
+            tokens: burst,
+            burst,
+            refill_interval,
+            last_refill: None,
+        }
+    }
+
+    fn try_consume(&mut self, now: Instant) -> bool {
+        let last = *self.last_refill.get_or_insert(now);
+        if self.refill_interval.is_zero() {
+            return true;
+        }
+        let elapsed = now.saturating_duration_since(last).as_nanos();
+        let interval = self.refill_interval.as_nanos();
+        let refills = u32::try_from(elapsed / interval).unwrap_or(u32::MAX);
+        if refills > 0 {
+            self.tokens = self.tokens.saturating_add(refills).min(self.burst);
+            let advance = u128::from(refills).saturating_mul(interval);
+            self.last_refill =
+                Some(last + Duration::from_nanos(u64::try_from(advance).unwrap_or(u64::MAX)));
+        }
+        if self.tokens == 0 {
+            return false;
+        }
+        self.tokens -= 1;
+        true
+    }
+}
+
+struct ExchangeRejectionGuard {
+    sleep_semaphore: Arc<Semaphore>,
+    audit_semaphore: Semaphore,
+    audit_bucket: Mutex<RejectAuditBucket>,
+    suppressed_audit_count: AtomicU64,
+    reject_delay: Duration,
+}
+
+impl ExchangeRejectionGuard {
+    fn new(reject_delay: Duration) -> Self {
+        Self {
+            sleep_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_REJECT_SLEEPS)),
+            audit_semaphore: Semaphore::new(MAX_CONCURRENT_REJECT_AUDITS),
+            audit_bucket: Mutex::new(RejectAuditBucket::new(
+                REJECT_AUDIT_BURST,
+                REJECT_AUDIT_REFILL_INTERVAL,
+            )),
+            suppressed_audit_count: AtomicU64::new(0),
+            reject_delay,
+        }
+    }
+
+    fn try_acquire_sleep(&self) -> Option<OwnedSemaphorePermit> {
+        Arc::clone(&self.sleep_semaphore).try_acquire_owned().ok()
+    }
+
+    fn try_begin_audit(&self, now: Instant) -> Option<ClaimedExchangeRejectAudit<'_>> {
+        let permit = self.audit_semaphore.try_acquire().ok()?;
+        let allowed = self.audit_bucket.lock().try_consume(now);
+        if !allowed {
+            return None;
+        }
+        let suppressed = self.suppressed_audit_count.swap(0, Ordering::AcqRel);
+        Some(ClaimedExchangeRejectAudit {
+            guard: self,
+            _permit: permit,
+            suppressed,
+            settled: false,
+        })
+    }
+
+    fn record_suppressed(&self, count: u64) {
+        if count > 0 {
+            self.suppressed_audit_count
+                .fetch_add(count, Ordering::Relaxed);
+            metrics::counter!("cclb_federation_exchange_audit_suppressed_total").increment(count);
+        }
+    }
+}
+
+struct ClaimedExchangeRejectAudit<'a> {
+    guard: &'a ExchangeRejectionGuard,
+    _permit: SemaphorePermit<'a>,
+    suppressed: u64,
+    settled: bool,
+}
+
+impl ClaimedExchangeRejectAudit<'_> {
+    fn suppressed(&self) -> u64 {
+        self.suppressed
+    }
+
+    fn settle(mut self) {
+        self.settled = true;
+    }
+}
+
+impl Drop for ClaimedExchangeRejectAudit<'_> {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.guard
+                .record_suppressed(self.suppressed.saturating_add(1));
+        }
+    }
+}
+
 pub struct FederationService {
     storage: Arc<dyn Storage>,
     aead: Arc<AeadService>,
     clock: ClockHandle,
     config: RwLock<FederationServiceConfig>,
-    jwks_caches: DashMap<(String, u64), Arc<JwksCache>>,
+    jwks_caches: DashMap<JwksCacheKey, Arc<JwksCache>>,
     active_signing_key: RwLock<Option<Arc<FederatedSigningKeyPair>>>,
     rate_limiter: ExchangeRateLimiter,
+    rejection_guard: ExchangeRejectionGuard,
     reconcile_trigger: Option<ReconcileCallback>,
+    serving_view_loader: Option<ServingViewLoader>,
+    reconcile_gate: tokio::sync::Mutex<()>,
 }
 
 impl FederationService {
@@ -242,8 +384,22 @@ impl FederationService {
             jwks_caches: DashMap::new(),
             active_signing_key: RwLock::new(None),
             rate_limiter: ExchangeRateLimiter::default(),
+            rejection_guard: ExchangeRejectionGuard::new(DEFAULT_REJECT_DELAY),
             reconcile_trigger,
+            serving_view_loader: None,
+            reconcile_gate: tokio::sync::Mutex::new(()),
         }
+    }
+
+    pub fn with_serving_view_loader(mut self, loader: ServingViewLoader) -> Self {
+        self.serving_view_loader = Some(loader);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_reject_delay(mut self, reject_delay: Duration) -> Self {
+        self.rejection_guard.reject_delay = reject_delay;
+        self
     }
 
     pub fn update_config(&self, config: FederationServiceConfig) {
@@ -254,6 +410,29 @@ impl FederationService {
         *guard = config;
     }
 
+    pub async fn admit_exchange(&self, peer_ip: Option<IpAddr>) -> Result<(), TokenExchangeError> {
+        let config = self.config.read().clone();
+        if !config.enabled {
+            return Err(self
+                .record_failure_and_audit(TokenExchangeError::Disabled, None, None, None, None)
+                .await);
+        }
+
+        if let Err(retry_after_secs) = self.rate_limiter.check_and_consume(peer_ip) {
+            return Err(self
+                .record_failure_and_audit(
+                    TokenExchangeError::RateLimited { retry_after_secs },
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await);
+        }
+
+        Ok(())
+    }
+
     pub async fn exchange_jwt_bearer(
         &self,
         grant_type: &str,
@@ -262,43 +441,69 @@ impl FederationService {
         rule_id_hint: Option<&str>,
         peer_ip: Option<IpAddr>,
     ) -> Result<TokenExchangeResponse, TokenExchangeError> {
+        self.admit_exchange(peer_ip).await?;
+        self.exchange_jwt_bearer_admitted(grant_type, assertion, issuer_hint, rule_id_hint)
+            .await
+    }
+
+    pub async fn exchange_jwt_bearer_admitted(
+        &self,
+        grant_type: &str,
+        assertion: &str,
+        issuer_hint: Option<&str>,
+        rule_id_hint: Option<&str>,
+    ) -> Result<TokenExchangeResponse, TokenExchangeError> {
         let config = self.config.read().clone();
         if !config.enabled {
-            return Err(self.record_failure(TokenExchangeError::Disabled, None, None));
-        }
-
-        if let Err(retry_after_secs) = self.rate_limiter.check_and_consume(peer_ip) {
-            return Err(self.record_failure(
-                TokenExchangeError::RateLimited { retry_after_secs },
-                None,
-                None,
-            ));
+            return Err(self
+                .record_failure_and_audit(TokenExchangeError::Disabled, None, None, None, None)
+                .await);
         }
 
         if grant_type != JWT_BEARER_GRANT_TYPE {
-            return Err(self.record_failure(TokenExchangeError::UnsupportedGrantType, None, None));
+            return Err(self
+                .record_failure_and_audit(
+                    TokenExchangeError::UnsupportedGrantType,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await);
         }
 
         if assertion.trim().is_empty() || assertion.len() > MAX_COMPACT_JWT_BYTES {
-            return Err(self.record_failure(
-                TokenExchangeError::InvalidRequest("invalid assertion size or format"),
-                None,
-                None,
-            ));
+            return Err(self
+                .record_failure_and_audit(
+                    TokenExchangeError::InvalidRequest("invalid assertion size or format"),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .await);
         }
 
         let unverified_iss = match peek_unverified_issuer(assertion) {
             Ok(iss) => iss,
-            Err(err) => return Err(self.record_failure(err, None, None)),
+            Err(err) => {
+                return Err(self
+                    .record_failure_and_audit(err, None, None, None, None)
+                    .await);
+            }
         };
         if let Some(hint) = issuer_hint
             && hint != unverified_iss
         {
-            return Err(self.record_failure(
-                TokenExchangeError::InvalidGrant("issuer hint does not match assertion iss"),
-                Some(&unverified_iss),
-                None,
-            ));
+            return Err(self
+                .record_failure_and_audit(
+                    TokenExchangeError::InvalidGrant("issuer hint does not match assertion iss"),
+                    Some(&unverified_iss),
+                    None,
+                    None,
+                    None,
+                )
+                .await);
         }
 
         let issuer = match self
@@ -308,19 +513,29 @@ impl FederationService {
         {
             Ok(Some(issuer)) if issuer.enabled => issuer,
             Ok(_) => {
-                return Err(self.record_failure(
-                    TokenExchangeError::InvalidGrant("invalid OIDC assertion"),
-                    Some(&unverified_iss),
-                    None,
-                ));
+                return Err(self
+                    .record_failure_and_audit(
+                        TokenExchangeError::InvalidGrant("invalid OIDC assertion"),
+                        Some(&unverified_iss),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await);
             }
             Err(err) => {
                 tracing::warn!(%err, "failed to load federation issuer");
-                return Err(self.record_failure(
-                    TokenExchangeError::TemporarilyUnavailable("federation storage unavailable"),
-                    Some(&unverified_iss),
-                    None,
-                ));
+                return Err(self
+                    .record_failure_and_audit(
+                        TokenExchangeError::TemporarilyUnavailable(
+                            "federation storage unavailable",
+                        ),
+                        Some(&unverified_iss),
+                        None,
+                        None,
+                        None,
+                    )
+                    .await);
             }
         };
 
@@ -330,25 +545,33 @@ impl FederationService {
             OidcVerificationConfig::new(issuer.issuer_url.clone(), issuer.audiences.clone()),
             cache,
         );
-        let now_secs = unix_secs(self.clock.now());
+        let clock = Arc::clone(&self.clock);
         let claims = match verifier
-            .verify_with_clock(assertion, || Some(now_secs))
+            .verify_with_clock(assertion, || Some(unix_secs(clock.now())))
             .await
         {
             Ok(claims) => claims,
             Err(OidcVerificationError::InvalidToken) => {
-                return Err(self.record_failure(
-                    TokenExchangeError::InvalidGrant("invalid OIDC assertion"),
-                    Some(&issuer.issuer_url),
-                    Some(&issuer.id),
-                ));
+                return Err(self
+                    .record_failure_and_audit(
+                        TokenExchangeError::InvalidGrant("invalid OIDC assertion"),
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        None,
+                        None,
+                    )
+                    .await);
             }
             Err(OidcVerificationError::JwksUnavailable) => {
-                return Err(self.record_failure(
-                    TokenExchangeError::TemporarilyUnavailable("issuer JWKS unavailable"),
-                    Some(&issuer.issuer_url),
-                    Some(&issuer.id),
-                ));
+                return Err(self
+                    .record_failure_and_audit(
+                        TokenExchangeError::TemporarilyUnavailable("issuer JWKS unavailable"),
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        None,
+                        None,
+                    )
+                    .await);
             }
         };
 
@@ -356,85 +579,119 @@ impl FederationService {
             Ok(rules) => rules,
             Err(err) => {
                 tracing::warn!(%err, issuer_id = %issuer.id, "failed to list federation rules");
-                return Err(self.record_failure(
-                    TokenExchangeError::TemporarilyUnavailable("federation storage unavailable"),
-                    Some(&issuer.issuer_url),
-                    Some(&issuer.id),
-                ));
+                return Err(self
+                    .record_failure_and_audit(
+                        TokenExchangeError::TemporarilyUnavailable(
+                            "federation storage unavailable",
+                        ),
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        Some(&claims.sub),
+                        claims.email.as_deref(),
+                    )
+                    .await);
             }
         };
 
         let Some(matched_rule) = select_matching_rule_with_hint(&rules, &claims, rule_id_hint)
         else {
-            self.append_exchange_audit(
-                now_secs,
-                "",
-                &issuer.issuer_url,
-                &claims.sub,
-                claims.email.as_deref(),
-                StatusCode::FORBIDDEN,
-                json!({
-                    "issuer_id": issuer.id,
-                    "outcome": "no_matching_rule",
-                }),
-            )
-            .await;
-            return Err(self.record_failure(
-                TokenExchangeError::AccessDenied("no federation rule matched assertion claims"),
-                Some(&issuer.issuer_url),
-                Some(&issuer.id),
-            ));
+            return Err(self
+                .record_failure_and_audit(
+                    TokenExchangeError::AccessDenied("no federation rule matched assertion claims"),
+                    Some(&issuer.issuer_url),
+                    Some(&issuer.id),
+                    Some(&claims.sub),
+                    claims.email.as_deref(),
+                )
+                .await);
         };
 
+        let resolve_now = unix_secs(self.clock.now());
         let (principal, created_new_principal) = match self
-            .resolve_principal(&issuer.issuer_url, matched_rule, &claims, now_secs)
+            .resolve_principal(&issuer.issuer_url, matched_rule, &claims, resolve_now)
             .await
         {
             Ok(resolved) => resolved,
             Err(err) => {
-                self.append_exchange_audit(
-                    now_secs,
-                    "",
-                    &issuer.issuer_url,
-                    &claims.sub,
-                    claims.email.as_deref(),
-                    err.status_code(),
-                    json!({
-                        "issuer_id": issuer.id,
-                        "rule_id": matched_rule.id,
-                        "outcome": err.outcome_label(),
-                    }),
-                )
-                .await;
-                return Err(self.record_failure(err, Some(&issuer.issuer_url), Some(&issuer.id)));
+                return Err(self
+                    .record_failure_and_audit_with_rule(
+                        err,
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        Some(&matched_rule.id),
+                        Some(&claims.sub),
+                        claims.email.as_deref(),
+                    )
+                    .await);
             }
         };
 
-        let (signing_key, created_new_key) = match self.ensure_active_signing_key(now_secs).await {
+        let (signing_key, created_new_key) = match self.ensure_active_signing_key(resolve_now).await
+        {
             Ok(key) => key,
             Err(err) => {
-                return Err(self.record_failure(err, Some(&issuer.issuer_url), Some(&issuer.id)));
+                return Err(self
+                    .record_failure_and_audit_with_rule(
+                        err,
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        Some(&matched_rule.id),
+                        Some(&claims.sub),
+                        claims.email.as_deref(),
+                    )
+                    .await);
             }
         };
 
-        if (created_new_principal || created_new_key)
+        let principal_id_str = principal.id.to_string();
+        if self.serving_view_loader.is_some() {
+            if let Err(err) = self
+                .ensure_serving_view_ready(&principal_id_str, signing_key.kid())
+                .await
+            {
+                return Err(self
+                    .record_failure_and_audit_with_rule(
+                        err,
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        Some(&matched_rule.id),
+                        Some(&claims.sub),
+                        claims.email.as_deref(),
+                    )
+                    .await);
+            }
+        } else if (created_new_principal || created_new_key)
             && let Some(trigger) = self.reconcile_trigger.as_ref()
         {
             trigger().await;
         }
 
-        let idp_remaining_secs = claims.exp.saturating_sub(now_secs).max(1);
+        let sign_now = unix_secs(self.clock.now());
+        if claims.exp <= sign_now {
+            return Err(self
+                .record_failure_and_audit_with_rule(
+                    TokenExchangeError::InvalidGrant("OIDC assertion expired"),
+                    Some(&issuer.issuer_url),
+                    Some(&issuer.id),
+                    Some(&matched_rule.id),
+                    Some(&claims.sub),
+                    claims.email.as_deref(),
+                )
+                .await);
+        }
+        let idp_remaining_secs = claims.exp - sign_now;
         let ttl_secs = matched_rule
             .token_ttl_secs
             .min(idp_remaining_secs)
             .clamp(1, MAX_FEDERATED_TOKEN_TTL_SECS);
         let jti = Uuid::now_v7().to_string();
+        let exp = sign_now.saturating_add(ttl_secs);
         let access_claims = FederatedAccessClaims {
             iss: config.token_issuer,
-            sub: principal.id.to_string(),
+            sub: principal_id_str.clone(),
             jti: jti.clone(),
-            iat: now_secs,
-            exp: now_secs.saturating_add(ttl_secs),
+            iat: sign_now,
+            exp,
             auth_kind: FEDERATED_AUTH_KIND.to_owned(),
             rule_id: matched_rule.id.clone(),
             authority: issuer.issuer_url.clone(),
@@ -443,17 +700,36 @@ impl FederationService {
         let access_token = match signing_key.sign(&access_claims) {
             Ok(token) => token,
             Err(FederatedTokenError::SigningFailed | _) => {
-                return Err(self.record_failure(
-                    TokenExchangeError::TemporarilyUnavailable("token signing failed"),
-                    Some(&issuer.issuer_url),
-                    Some(&issuer.id),
-                ));
+                return Err(self
+                    .record_failure_and_audit_with_rule(
+                        TokenExchangeError::TemporarilyUnavailable("token signing failed"),
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        Some(&matched_rule.id),
+                        Some(&claims.sub),
+                        claims.email.as_deref(),
+                    )
+                    .await);
             }
         };
 
-        let principal_id_str = principal.id.to_string();
+        let response_now = unix_secs(self.clock.now());
+        if exp <= response_now {
+            return Err(self
+                .record_failure_and_audit_with_rule(
+                    TokenExchangeError::InvalidGrant("OIDC assertion expired"),
+                    Some(&issuer.issuer_url),
+                    Some(&issuer.id),
+                    Some(&matched_rule.id),
+                    Some(&claims.sub),
+                    claims.email.as_deref(),
+                )
+                .await);
+        }
+        let expires_in = exp - response_now;
+
         self.append_exchange_audit(
-            now_secs,
+            response_now,
             &principal_id_str,
             &issuer.issuer_url,
             &claims.sub,
@@ -466,7 +742,7 @@ impl FederationService {
                 "jit_created": created_new_principal,
                 "kid": signing_key.kid(),
                 "jti": jti,
-                "expires_in": ttl_secs,
+                "expires_in": expires_in,
                 "outcome": "issued",
             }),
         )
@@ -476,27 +752,163 @@ impl FederationService {
         Ok(TokenExchangeResponse {
             access_token,
             token_type: "Bearer",
-            expires_in: ttl_secs,
+            expires_in,
         })
     }
 
-    fn record_failure(
+    async fn ensure_serving_view_ready(
+        &self,
+        principal_id: &str,
+        kid: &str,
+    ) -> Result<(), TokenExchangeError> {
+        let Some(loader) = self.serving_view_loader.as_ref() else {
+            return Ok(());
+        };
+        match inspect_serving_view(&loader(), principal_id, kid) {
+            ServingViewState::Ready => return Ok(()),
+            ServingViewState::PrincipalDisabled => {
+                return Err(TokenExchangeError::AccessDenied(
+                    "federated principal is disabled",
+                ));
+            }
+            ServingViewState::NotReady => {}
+        }
+
+        let _gate = self.reconcile_gate.lock().await;
+        // Re-check after acquiring the single-flight lock so concurrent callers
+        // coalesce onto the prior refresh without triggering duplicate reconciles.
+        match inspect_serving_view(&loader(), principal_id, kid) {
+            ServingViewState::Ready => return Ok(()),
+            ServingViewState::PrincipalDisabled => {
+                return Err(TokenExchangeError::AccessDenied(
+                    "federated principal is disabled",
+                ));
+            }
+            ServingViewState::NotReady => {}
+        }
+
+        if let Some(trigger) = self.reconcile_trigger.as_ref() {
+            let _ = tokio::time::timeout(SERVING_VIEW_RECONCILE_TIMEOUT, trigger()).await;
+        }
+
+        match inspect_serving_view(&loader(), principal_id, kid) {
+            ServingViewState::Ready => Ok(()),
+            ServingViewState::PrincipalDisabled => Err(TokenExchangeError::AccessDenied(
+                "federated principal is disabled",
+            )),
+            ServingViewState::NotReady => Err(TokenExchangeError::TemporarilyUnavailable(
+                "federation state not yet active in serving view",
+            )),
+        }
+    }
+
+    async fn record_failure_and_audit(
         &self,
         err: TokenExchangeError,
         issuer_url: Option<&str>,
         issuer_id: Option<&str>,
+        ext_sub: Option<&str>,
+        email: Option<&str>,
     ) -> TokenExchangeError {
+        self.record_failure_and_audit_with_rule(err, issuer_url, issuer_id, None, ext_sub, email)
+            .await
+    }
+
+    async fn record_failure_and_audit_with_rule(
+        &self,
+        err: TokenExchangeError,
+        issuer_url: Option<&str>,
+        issuer_id: Option<&str>,
+        rule_id: Option<&str>,
+        ext_sub: Option<&str>,
+        email: Option<&str>,
+    ) -> TokenExchangeError {
+        let outcome = err.outcome_label();
         metrics::counter!(
             "cclb_federation_exchange_total",
-            "outcome" => err.outcome_label(),
+            "outcome" => outcome,
         )
         .increment(1);
         tracing::debug!(
-            outcome = err.outcome_label(),
+            outcome,
             issuer_url = issuer_url.unwrap_or(""),
             issuer_id = issuer_id.unwrap_or(""),
             "federation token exchange rejected"
         );
+
+        let should_delay = matches!(
+            err,
+            TokenExchangeError::Disabled
+                | TokenExchangeError::UnsupportedGrantType
+                | TokenExchangeError::InvalidRequest(_)
+                | TokenExchangeError::InvalidGrant(_)
+                | TokenExchangeError::AccessDenied(_)
+        );
+        if should_delay
+            && !self.rejection_guard.reject_delay.is_zero()
+            && let Some(_sleep_permit) = self.rejection_guard.try_acquire_sleep()
+        {
+            tokio::time::sleep(self.rejection_guard.reject_delay).await;
+        }
+
+        if let Some(claimed) = self.rejection_guard.try_begin_audit(Instant::now()) {
+            let suppressed = claimed.suppressed();
+            let mut payload = json!({
+                "outcome": outcome,
+            });
+            if let Some(issuer_id) = issuer_id {
+                payload["issuer_id"] = Value::String(issuer_id.to_owned());
+            }
+            if let Some(rule_id) = rule_id {
+                payload["rule_id"] = Value::String(rule_id.to_owned());
+            }
+            if suppressed > 0 {
+                payload["suppressed_count"] = Value::from(suppressed);
+            }
+            let ts = unix_secs(self.clock.now());
+            let entry = AuditEntry {
+                ts,
+                request_id: Uuid::now_v7().to_string(),
+                principal_id: String::new(),
+                route: "/v1/oauth/token".to_owned(),
+                upstream: "federation".to_owned(),
+                status: err.status_code().as_u16(),
+                input_tokens: Some(0),
+                output_tokens: Some(0),
+                duration_ms: 0,
+                api_key_id: None,
+                admin_action: Some("federation_token_exchange_denied".to_owned()),
+                actor: email
+                    .or(ext_sub)
+                    .map(str::to_owned)
+                    .or_else(|| issuer_url.map(str::to_owned)),
+                actor_authority: issuer_url.map(str::to_owned),
+                actor_subject: ext_sub.map(str::to_owned),
+                actor_kind: Some("federated_oidc".to_owned()),
+                actor_email: email.map(str::to_owned),
+                payload: Some(payload),
+                ..Default::default()
+            };
+            match tokio::time::timeout(
+                REJECT_AUDIT_WRITE_TIMEOUT,
+                self.storage.append_audit(&entry),
+            )
+            .await
+            {
+                Ok(Ok(())) => claimed.settle(),
+                Ok(Err(audit_err)) => {
+                    tracing::warn!(%audit_err, "failed to record federation denial audit");
+                    drop(claimed);
+                }
+                Err(_) => {
+                    tracing::warn!("timed out writing federation denial audit");
+                    drop(claimed);
+                }
+            }
+        } else {
+            self.rejection_guard.record_suppressed(1);
+        }
+
         err
     }
 
@@ -505,38 +917,46 @@ impl FederationService {
         issuer: &cc_lb_storage_api::FederationIssuerRecord,
         allow_loopback_http: bool,
     ) -> Arc<JwksCache> {
-        let key = (issuer.id.clone(), issuer.revision);
-        if let Some(existing) = self.jwks_caches.get(&key) {
-            return Arc::clone(existing.value());
-        }
-
-        let source = if let Some(inline) = issuer
-            .inline_jwks
-            .as_deref()
-            .filter(|raw| !raw.trim().is_empty())
-        {
-            JwksSource::Inline(inline.to_owned())
-        } else if let Some(jwks_uri) = issuer
-            .jwks_uri
-            .as_deref()
-            .filter(|raw| !raw.trim().is_empty())
-        {
-            JwksSource::JwksUrl(jwks_uri.to_owned())
-        } else {
-            JwksSource::OidcDiscovery {
-                issuer_url: issuer.issuer_url.clone(),
-            }
+        let key = JwksCacheKey {
+            issuer_id: issuer.id.clone(),
+            revision: issuer.revision,
+            created_at_unix_secs: issuer.created_at_unix_secs,
+            issuer_url: issuer.issuer_url.clone(),
+            jwks_uri: issuer.jwks_uri.clone(),
+            inline_jwks: issuer.inline_jwks.clone(),
+            allow_loopback_http,
         };
+        let cache = {
+            let entry = self.jwks_caches.entry(key.clone()).or_insert_with(|| {
+                let source = if let Some(inline) = issuer
+                    .inline_jwks
+                    .as_deref()
+                    .filter(|raw| !raw.trim().is_empty())
+                {
+                    JwksSource::Inline(inline.to_owned())
+                } else if let Some(jwks_uri) = issuer
+                    .jwks_uri
+                    .as_deref()
+                    .filter(|raw| !raw.trim().is_empty())
+                {
+                    JwksSource::JwksUrl(jwks_uri.to_owned())
+                } else {
+                    JwksSource::OidcDiscovery {
+                        issuer_url: issuer.issuer_url.clone(),
+                    }
+                };
 
-        let policy = if allow_loopback_http && is_loopback_jwks_source(&source) {
-            JwksFetchPolicy::https_or_loopback_http()
-        } else {
-            JwksFetchPolicy::strict()
+                let policy = if allow_loopback_http && is_loopback_jwks_source(&source) {
+                    JwksFetchPolicy::https_or_loopback_http()
+                } else {
+                    JwksFetchPolicy::strict()
+                };
+                Arc::new(JwksCache::with_source_and_policy(source, policy))
+            });
+            Arc::clone(entry.value())
         };
-        let cache = Arc::new(JwksCache::with_source_and_policy(source, policy));
         self.jwks_caches
-            .retain(|(id, rev), _| !(id == &issuer.id && *rev != issuer.revision));
-        self.jwks_caches.insert(key, Arc::clone(&cache));
+            .retain(|existing, _| existing.issuer_id != issuer.id || existing == &key);
         cache
     }
 
@@ -848,6 +1268,29 @@ pub fn matches_rule(claims: &VerifiedOidcClaims, m: &FederationMatchClaims) -> b
     true
 }
 
+enum ServingViewState {
+    Ready,
+    PrincipalDisabled,
+    NotReady,
+}
+
+fn inspect_serving_view(view: &PrincipalView, principal_id: &str, kid: &str) -> ServingViewState {
+    match view.principal_status(principal_id) {
+        PrincipalStatus::Disabled => ServingViewState::PrincipalDisabled,
+        PrincipalStatus::Missing => ServingViewState::NotReady,
+        PrincipalStatus::Active => {
+            if view
+                .federation_verifier()
+                .is_some_and(|verifier| verifier.has_kid(kid))
+            {
+                ServingViewState::Ready
+            } else {
+                ServingViewState::NotReady
+            }
+        }
+    }
+}
+
 fn is_loopback_jwks_source(source: &JwksSource) -> bool {
     let raw = match source {
         JwksSource::JwksUrl(u) => u.as_str(),
@@ -969,5 +1412,319 @@ mod tests {
         assert!(peek_unverified_issuer("not-a-jwt").is_err());
         let no_iss = format!("e30.{}.sig", URL_SAFE_NO_PAD.encode(br#"{"sub":"1"}"#));
         assert!(peek_unverified_issuer(&no_iss).is_err());
+    }
+
+    async fn open_sqlite_for_fed_tests(dir: &tempfile::TempDir) -> Arc<dyn Storage> {
+        use cc_lb_storage_api::MetaStore;
+        let path = dir.path().join("fed.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", path.display());
+        let storage = cc_lb_storage_sqlite::open_sqlite(&url, Arc::new(cc_lb_clock::SystemClock))
+            .await
+            .unwrap();
+        storage.initialize().await.unwrap();
+        Arc::new(storage)
+    }
+
+    fn sign_test_oidc_jwt(
+        kid: &str,
+        iss: &str,
+        aud: &str,
+        sub: &str,
+        exp: u64,
+        pkcs8: &[u8],
+    ) -> String {
+        use ring::rand::SystemRandom;
+        use ring::signature::EcdsaKeyPair;
+        let rng = SystemRandom::new();
+        let kp = EcdsaKeyPair::from_pkcs8(
+            &ring::signature::ECDSA_P256_SHA256_FIXED_SIGNING,
+            pkcs8,
+            &rng,
+        )
+        .unwrap();
+        let h = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({"alg": "ES256", "kid": kid, "typ": "JWT"})).unwrap(),
+        );
+        let c = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&json!({
+                "iss": iss,
+                "aud": aud,
+                "sub": sub,
+                "email": "alice@example.com",
+                "email_verified": true,
+                "exp": exp,
+            }))
+            .unwrap(),
+        );
+        let msg = format!("{h}.{c}");
+        let sig = kp.sign(&rng, msg.as_bytes()).unwrap();
+        format!("{msg}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()))
+    }
+
+    fn p256_key_and_jwks(kid: &str) -> (Vec<u8>, String) {
+        use ring::rand::SystemRandom;
+        use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair as _};
+        let rng = SystemRandom::new();
+        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).unwrap();
+        let kp = EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref(), &rng)
+            .unwrap();
+        let pub_bytes = kp.public_key().as_ref();
+        let x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+        let y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+        let jwks = json!({
+            "keys": [{
+                "kid": kid,
+                "kty": "EC",
+                "crv": "P-256",
+                "alg": "ES256",
+                "use": "sig",
+                "x": x,
+                "y": y,
+            }]
+        })
+        .to_string();
+        (pkcs8.as_ref().to_vec(), jwks)
+    }
+
+    #[tokio::test]
+    async fn jwks_cache_separates_recreated_issuers_and_shares_concurrent_first_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_sqlite_for_fed_tests(&dir).await;
+        let aead = Arc::new(AeadService::from_master_key([0x11; 32]));
+        let clock: ClockHandle = Arc::new(cc_lb_clock::TestClock::new_at_secs(1_700_000_000));
+        let svc = Arc::new(
+            FederationService::new(
+                storage,
+                aead,
+                clock,
+                FederationServiceConfig::default(),
+                None,
+            )
+            .with_reject_delay(Duration::ZERO),
+        );
+
+        let (_k1, jwks1) = p256_key_and_jwks("k1");
+        let (_k2, jwks2) = p256_key_and_jwks("k2");
+        let mut issuer = cc_lb_storage_api::FederationIssuerRecord {
+            id: "recreated-id".to_owned(),
+            name: "test".to_owned(),
+            issuer_url: "https://idp.example.com".to_owned(),
+            jwks_uri: None,
+            inline_jwks: Some(jwks1),
+            audiences: vec!["cc-lb".to_owned()],
+            enabled: true,
+            seeded_by_config: false,
+            revision: 0,
+            created_at_unix_secs: 1_700_000_000,
+            updated_at_unix_secs: 1_700_000_000,
+        };
+
+        let c1a = svc.jwks_cache_for_issuer(&issuer, false);
+        let c1b = svc.jwks_cache_for_issuer(&issuer, false);
+        assert!(Arc::ptr_eq(&c1a, &c1b));
+        assert!(c1a.get("k1").await.is_ok());
+
+        // Delete & recreate with same explicit ID at rev 0 but new inline_jwks/created_at.
+        issuer.inline_jwks = Some(jwks2);
+        issuer.created_at_unix_secs = 1_700_000_100;
+        let c2 = svc.jwks_cache_for_issuer(&issuer, false);
+        assert!(!Arc::ptr_eq(&c1a, &c2));
+        assert!(c2.get("k2").await.is_ok());
+        assert!(c2.get("k1").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn serving_view_check_coalesces_reconcile_and_live_clock_rejects_expired_assertion() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_sqlite_for_fed_tests(&dir).await;
+        let aead = Arc::new(AeadService::from_master_key([0x22; 32]));
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(1_700_000_000));
+        let clock_handle: ClockHandle = clock.clone();
+
+        let (pkcs8, jwks) = p256_key_and_jwks("idp-k1");
+        let issuer = storage
+            .create_federation_issuer(
+                cc_lb_storage_api::FederationIssuerCreate {
+                    id: Some("iss-1".to_owned()),
+                    name: "iss-1".to_owned(),
+                    issuer_url: "https://idp.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some(jwks),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        storage
+            .create_federation_rule(
+                cc_lb_storage_api::FederationRuleCreate {
+                    id: Some("rule-1".to_owned()),
+                    issuer_id: issuer.id.clone(),
+                    name: "jit".to_owned(),
+                    match_claims: FederationMatchClaims::default(),
+                    mapping_mode: FederationMappingMode::JitHuman,
+                    target_principal_id: None,
+                    jit_template: Some(cc_lb_storage_api::FederationJitTemplate::default()),
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        let view_slot: Arc<Mutex<Arc<PrincipalView>>> =
+            Arc::new(Mutex::new(Arc::new(PrincipalView::for_tests(
+                "unrelated",
+                true,
+                Vec::new(),
+                Vec::new(),
+                std::collections::HashMap::new(),
+            ))));
+        let reconcile_calls = Arc::new(AtomicU64::new(0));
+        let publish_on_reconcile = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let storage_for_reconcile = Arc::clone(&storage);
+        let aead_for_reconcile = Arc::clone(&aead);
+        let view_for_reconcile = Arc::clone(&view_slot);
+        let calls_for_reconcile = Arc::clone(&reconcile_calls);
+        let publish_flag = Arc::clone(&publish_on_reconcile);
+        let trigger: ReconcileCallback = Arc::new(move || {
+            let storage = Arc::clone(&storage_for_reconcile);
+            let aead = Arc::clone(&aead_for_reconcile);
+            let view_slot = Arc::clone(&view_for_reconcile);
+            let calls = Arc::clone(&calls_for_reconcile);
+            let publish = publish_flag.load(Ordering::Acquire);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                if publish {
+                    let principals = PrincipalStore::list(&*storage, 0, 100, false)
+                        .await
+                        .unwrap();
+                    let db_keys = storage.list_federation_signing_keys().await.unwrap();
+                    let mut vkeys = std::collections::HashMap::new();
+                    for k in db_keys {
+                        let pair =
+                            decrypt_signing_key_pkcs8(&aead, &k.kid, &k.private_key_ciphertext)
+                                .unwrap();
+                        vkeys.insert(k.kid.clone(), Arc::new(pair.verifying_key()));
+                    }
+                    let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys(
+                        "cc-lb", vkeys,
+                    ));
+                    let view =
+                        PrincipalView::from_db(&principals, std::collections::HashMap::new())
+                            .with_federation_verifier(verifier);
+                    *view_slot.lock() = Arc::new(view);
+                }
+            })
+        });
+
+        let svc = FederationService::new(
+            Arc::clone(&storage),
+            aead,
+            clock_handle,
+            FederationServiceConfig::default(),
+            Some(trigger),
+        )
+        .with_reject_delay(Duration::ZERO)
+        .with_serving_view_loader({
+            let view_slot = Arc::clone(&view_slot);
+            Arc::new(move || Arc::clone(&view_slot.lock()))
+        });
+
+        // Assertion expires at 1_700_000_030.
+        let assertion = sign_test_oidc_jwt(
+            "idp-k1",
+            "https://idp.example.com",
+            "cc-lb",
+            "alice",
+            1_700_000_030,
+            &pkcs8,
+        );
+
+        // 1. Reconcile does not populate serving view -> 503 Unavailable instead of minting an unaccepted 200.
+        let err = svc
+            .exchange_jwt_bearer(JWT_BEARER_GRANT_TYPE, &assertion, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(reconcile_calls.load(Ordering::Acquire), 1);
+
+        // 2. Now reconcile publishes serving view; advance clock by 80s (> leeway 60s, past exp 1_700_000_030)
+        //    -> rejected as InvalidGrant.
+        publish_on_reconcile.store(true, Ordering::Release);
+        clock.advance_secs(100);
+        let expired_err = svc
+            .exchange_jwt_bearer(JWT_BEARER_GRANT_TYPE, &assertion, None, None, None)
+            .await
+            .unwrap_err();
+        assert_eq!(expired_err.status_code(), StatusCode::BAD_REQUEST);
+        assert_eq!(expired_err.oauth_error_code(), "invalid_grant");
+
+        // 3. Valid assertion with created_new_key == false (key already created in DB by attempt 1)
+        //    still heals local serving view via reconcile and returns 200 with exact remaining lifetime.
+        let fresh_assertion = sign_test_oidc_jwt(
+            "idp-k1",
+            "https://idp.example.com",
+            "cc-lb",
+            "alice",
+            1_700_000_400,
+            &pkcs8,
+        );
+        let resp = svc
+            .exchange_jwt_bearer(JWT_BEARER_GRANT_TYPE, &fresh_assertion, None, None, None)
+            .await
+            .expect("healed serving view must issue token");
+        assert_eq!(resp.expires_in, 300);
+
+        // 4. Subsequent rejection burst rolls up suppressed audit counts after bucket refill.
+        for _ in 0..15 {
+            let _ = svc
+                .record_failure_and_audit(
+                    TokenExchangeError::InvalidGrant("burst test"),
+                    Some("https://idp.example.com"),
+                    Some("iss-1"),
+                    Some("alice"),
+                    None,
+                )
+                .await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let _ = svc
+            .record_failure_and_audit(
+                TokenExchangeError::InvalidGrant("after refill"),
+                Some("https://idp.example.com"),
+                Some("iss-1"),
+                Some("alice"),
+                None,
+            )
+            .await;
+        let audits = storage
+            .query_recent_audit(
+                cc_lb_storage_api::AuditQueryScope::All,
+                0,
+                u64::MAX,
+                100,
+                true,
+            )
+            .await
+            .unwrap();
+        let rollup_found = audits.iter().any(|a| {
+            a.admin_action.as_deref() == Some("federation_token_exchange_denied")
+                && a.payload
+                    .as_ref()
+                    .and_then(|p| p.get("suppressed_count"))
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|n| n > 0)
+        });
+        assert!(
+            rollup_found,
+            "expected suppressed_count in denial audit rollup"
+        );
     }
 }

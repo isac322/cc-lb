@@ -149,6 +149,28 @@ where
 
         ensure!(storage.delete_federation_issuer(&issuer.id, 1).await?);
         ensure!(storage.list_federation_issuers().await?.is_empty());
+
+        for bad_id in ["a/b", "a?b", "a#b", "a%20b", "a b", ".."] {
+            let bad_issuer = storage
+                .create_federation_issuer(
+                    FederationIssuerCreate {
+                        id: Some(bad_id.to_owned()),
+                        name: "bad-id".to_owned(),
+                        issuer_url: "https://bad-id.example.test".to_owned(),
+                        jwks_uri: None,
+                        inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                        audiences: vec!["cc-lb".to_owned()],
+                        enabled: true,
+                        seeded_by_config: false,
+                    },
+                    BASE_TS,
+                )
+                .await;
+            ensure!(
+                matches!(bad_issuer, Err(StorageError::InvalidInput { .. })),
+                "expected InvalidInput for non-URL-safe issuer id {bad_id:?}, got {bad_issuer:?}"
+            );
+        }
         Ok(())
     })
     .await

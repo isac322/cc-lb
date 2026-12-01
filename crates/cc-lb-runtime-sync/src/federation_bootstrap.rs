@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -42,12 +42,28 @@ pub fn decrypt_signing_key_pkcs8_bytes(
     Ok(Zeroizing::new(pkcs8))
 }
 
+fn record_issuer_alias(
+    issuer_aliases: &mut HashMap<String, String>,
+    ambiguous_aliases: &mut HashSet<String>,
+    alias: String,
+    target_id: String,
+) {
+    if let Some(existing) = issuer_aliases.get(&alias) {
+        if existing != &target_id {
+            ambiguous_aliases.insert(alias);
+        }
+        return;
+    }
+    issuer_aliases.insert(alias, target_id);
+}
+
 pub async fn bootstrap_federation_config(
     storage: &dyn Storage,
     cfg: &FederationConfig,
     now_unix_secs: u64,
 ) -> Result<(), String> {
     let mut issuer_aliases: HashMap<String, String> = HashMap::new();
+    let mut ambiguous_aliases: HashSet<String> = HashSet::new();
 
     for issuer in &cfg.issuers {
         let existing_by_id = match issuer.id.as_deref() {
@@ -58,8 +74,18 @@ pub async fn bootstrap_federation_config(
             None => None,
         };
         if let Some(existing) = existing_by_id {
-            issuer_aliases.insert(existing.id.clone(), existing.id.clone());
-            issuer_aliases.insert(issuer.name.clone(), existing.id);
+            record_issuer_alias(
+                &mut issuer_aliases,
+                &mut ambiguous_aliases,
+                existing.id.clone(),
+                existing.id.clone(),
+            );
+            record_issuer_alias(
+                &mut issuer_aliases,
+                &mut ambiguous_aliases,
+                issuer.name.clone(),
+                existing.id,
+            );
             continue;
         }
         if let Some(existing) = storage
@@ -68,9 +94,19 @@ pub async fn bootstrap_federation_config(
             .map_err(|e| format!("lookup federation issuer by url {}: {e}", issuer.issuer_url))?
         {
             if let Some(id) = issuer.id.as_ref() {
-                issuer_aliases.insert(id.clone(), existing.id.clone());
+                record_issuer_alias(
+                    &mut issuer_aliases,
+                    &mut ambiguous_aliases,
+                    id.clone(),
+                    existing.id.clone(),
+                );
             }
-            issuer_aliases.insert(issuer.name.clone(), existing.id);
+            record_issuer_alias(
+                &mut issuer_aliases,
+                &mut ambiguous_aliases,
+                issuer.name.clone(),
+                existing.id,
+            );
             continue;
         }
 
@@ -90,9 +126,19 @@ pub async fn bootstrap_federation_config(
         {
             Ok(created) => {
                 if let Some(id) = issuer.id.as_ref() {
-                    issuer_aliases.insert(id.clone(), created.id.clone());
+                    record_issuer_alias(
+                        &mut issuer_aliases,
+                        &mut ambiguous_aliases,
+                        id.clone(),
+                        created.id.clone(),
+                    );
                 }
-                issuer_aliases.insert(issuer.name.clone(), created.id);
+                record_issuer_alias(
+                    &mut issuer_aliases,
+                    &mut ambiguous_aliases,
+                    issuer.name.clone(),
+                    created.id,
+                );
             }
             Err(StorageError::Conflict { .. }) => {
                 if let Some(existing) = storage
@@ -101,9 +147,19 @@ pub async fn bootstrap_federation_config(
                     .map_err(|e| format!("reload conflicted federation issuer: {e}"))?
                 {
                     if let Some(id) = issuer.id.as_ref() {
-                        issuer_aliases.insert(id.clone(), existing.id.clone());
+                        record_issuer_alias(
+                            &mut issuer_aliases,
+                            &mut ambiguous_aliases,
+                            id.clone(),
+                            existing.id.clone(),
+                        );
                     }
-                    issuer_aliases.insert(issuer.name.clone(), existing.id);
+                    record_issuer_alias(
+                        &mut issuer_aliases,
+                        &mut ambiguous_aliases,
+                        issuer.name.clone(),
+                        existing.id,
+                    );
                 }
             }
             Err(err) => {
@@ -115,23 +171,42 @@ pub async fn bootstrap_federation_config(
         }
     }
 
+    if !cfg.rules.is_empty() {
+        let persisted_issuers = storage
+            .list_federation_issuers()
+            .await
+            .map_err(|e| format!("list federation issuers: {e}"))?;
+        let persisted_ids: HashSet<String> = persisted_issuers.into_iter().map(|i| i.id).collect();
+        for persisted_id in &persisted_ids {
+            record_issuer_alias(
+                &mut issuer_aliases,
+                &mut ambiguous_aliases,
+                persisted_id.clone(),
+                persisted_id.clone(),
+            );
+        }
+    }
+
+    let mut resolved_rule_issuers = Vec::with_capacity(cfg.rules.len());
     for rule in &cfg.rules {
+        if ambiguous_aliases.contains(&rule.issuer_id) {
+            return Err(format!(
+                "bootstrap federation rule '{}': issuer reference '{}' is ambiguous across multiple issuers",
+                rule.name, rule.issuer_id
+            ));
+        }
         let resolved_issuer_id = if let Some(mapped) = issuer_aliases.get(&rule.issuer_id) {
             mapped.clone()
-        } else if storage
-            .get_federation_issuer(&rule.issuer_id)
-            .await
-            .map_err(|e| format!("lookup rule issuer '{}': {e}", rule.issuer_id))?
-            .is_some()
-        {
-            rule.issuer_id.clone()
         } else {
             return Err(format!(
                 "bootstrap federation rule '{}': issuer '{}' not found",
                 rule.name, rule.issuer_id
             ));
         };
+        resolved_rule_issuers.push(resolved_issuer_id);
+    }
 
+    for (rule, resolved_issuer_id) in cfg.rules.iter().zip(resolved_rule_issuers) {
         if let Some(id) = rule.id.as_deref()
             && storage
                 .get_federation_rule(id)
@@ -260,4 +335,147 @@ fn convert_limit(cfg: &FederationLimitConfig) -> Result<Limit, String> {
         window_secs: cfg.window_secs,
         cap_micros: cfg.cap_micros,
     })
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+    use super::*;
+    use cc_lb_clock::SystemClock;
+    use cc_lb_config::{
+        FederationConfig, FederationIssuerBootstrapConfig, FederationJitTemplateConfig,
+        FederationMappingModeConfig, FederationMatchClaimsConfig, FederationRuleBootstrapConfig,
+    };
+    use cc_lb_storage_api::{FederationStore, MetaStore};
+    use std::sync::Arc;
+
+    async fn open_test_sqlite(dir: &tempfile::TempDir) -> cc_lb_storage_sqlite::SqliteStorage {
+        let db_path = dir.path().join("db.sqlite");
+        let url = format!("sqlite://{}?mode=rwc", db_path.display());
+        let storage = cc_lb_storage_sqlite::open_sqlite(&url, Arc::new(SystemClock))
+            .await
+            .unwrap();
+        storage.initialize().await.unwrap();
+        storage
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_ambiguous_issuer_name_and_persisted_id_aliases() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_test_sqlite(&dir).await;
+
+        // Pre-existing persisted issuer with id = "shared-alias".
+        storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("shared-alias".to_owned()),
+                    name: "preexisting".to_owned(),
+                    issuer_url: "https://existing.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        // Configured issuer has a different id ("other-id") but name == "shared-alias",
+        // and the rule references "shared-alias". Bootstrap must fail closed before seeding rules.
+        let cfg = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: vec![FederationIssuerBootstrapConfig {
+                id: Some("other-id".to_owned()),
+                name: "shared-alias".to_owned(),
+                issuer_url: "https://other.example.com".to_owned(),
+                jwks_uri: None,
+                inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                audiences: vec!["cc-lb".to_owned()],
+                enabled: true,
+            }],
+            rules: vec![FederationRuleBootstrapConfig {
+                id: Some("rule-1".to_owned()),
+                issuer_id: "shared-alias".to_owned(),
+                name: "ambiguous-rule".to_owned(),
+                match_claims: FederationMatchClaimsConfig::default(),
+                mapping_mode: FederationMappingModeConfig::JitHuman,
+                target_principal_id: None,
+                target_principal_name: None,
+                jit_template: Some(FederationJitTemplateConfig::default()),
+                token_ttl_secs: 900,
+                enabled: true,
+            }],
+        };
+
+        let err = bootstrap_federation_config(&storage, &cfg, 1_700_000_010)
+            .await
+            .unwrap_err();
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+        assert!(
+            storage
+                .list_federation_rules(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_cross_issuer_name_and_id_collision_in_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_test_sqlite(&dir).await;
+
+        let cfg = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: vec![
+                FederationIssuerBootstrapConfig {
+                    id: Some("issuer-a".to_owned()),
+                    name: "shared-name".to_owned(),
+                    issuer_url: "https://a.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                },
+                FederationIssuerBootstrapConfig {
+                    id: Some("shared-name".to_owned()),
+                    name: "issuer-b".to_owned(),
+                    issuer_url: "https://b.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                },
+            ],
+            rules: vec![FederationRuleBootstrapConfig {
+                id: Some("rule-1".to_owned()),
+                issuer_id: "shared-name".to_owned(),
+                name: "ambiguous-rule".to_owned(),
+                match_claims: FederationMatchClaimsConfig::default(),
+                mapping_mode: FederationMappingModeConfig::JitHuman,
+                target_principal_id: None,
+                target_principal_name: None,
+                jit_template: Some(FederationJitTemplateConfig::default()),
+                token_ttl_secs: 900,
+                enabled: true,
+            }],
+        };
+
+        let err = bootstrap_federation_config(&storage, &cfg, 1_700_000_010)
+            .await
+            .unwrap_err();
+        assert!(err.contains("ambiguous"), "unexpected error: {err}");
+        assert!(
+            storage
+                .list_federation_rules(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
 }

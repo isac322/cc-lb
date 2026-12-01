@@ -17,6 +17,7 @@ const DEFAULT_REFRESH_LEEWAY_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct LoadedConfig {
+    pub config_path: PathBuf,
     pub profile_name: String,
     pub profile: ProfileConfig,
 }
@@ -62,6 +63,7 @@ pub struct OidcProfileConfig {
     pub authorization_endpoint: Option<String>,
     pub token_endpoint: Option<String>,
     pub device_authorization_endpoint: Option<String>,
+    pub use_access_token_assertion: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,12 +103,15 @@ struct RawOidcConfig {
     authorization_endpoint: Option<String>,
     token_endpoint: Option<String>,
     device_authorization_endpoint: Option<String>,
+    #[serde(default)]
+    use_access_token_assertion: bool,
 }
 
 impl LoadedConfig {
     pub fn load(config_override: Option<&Path>, profile_override: Option<&str>) -> Result<Self> {
         let path = resolve_config_path(config_override)?;
         let raw_text = read_regular_file_checked(&path, MAX_CONFIG_BYTES, true)?;
+        let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
         let parsed: RawConfigFile = toml::from_str(&raw_text).map_err(|e| {
             AuthCliError::Config(format!("invalid TOML in {}: {e}", path.display()))
         })?;
@@ -141,6 +146,7 @@ impl LoadedConfig {
 
         let profile = validate_profile(&chosen_name, raw_profile)?;
         Ok(Self {
+            config_path: canonical_path,
             profile_name: chosen_name,
             profile,
         })
@@ -390,6 +396,7 @@ fn validate_profile(name: &str, raw: &RawProfileConfig) -> Result<ProfileConfig>
             authorization_endpoint,
             token_endpoint: oidc_token_endpoint,
             device_authorization_endpoint,
+            use_access_token_assertion: oidc.use_access_token_assertion,
         })
     } else {
         unreachable!("source_count == 1 verified");

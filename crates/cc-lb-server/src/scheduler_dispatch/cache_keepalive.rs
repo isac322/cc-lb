@@ -1,4 +1,7 @@
 use cc_lb_clock::unix_secs;
+use cc_lb_control::api_keys::builtin_authn::{
+    is_federated_subject_id, synthetic_federated_key_record,
+};
 use cc_lb_control::api_keys::limit_engine::Reservation;
 use cc_lb_control::api_keys::principal_view::PrincipalStatus;
 use cc_lb_engine::cache_keepalive::{
@@ -325,15 +328,25 @@ impl SchedulerDispatch {
         )
         .await
         .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?;
-        let Some(key_record) = self
-            .key_store
-            .get(&record.principal_id, accounting_key_id)
-            .await
-            .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?
-        else {
-            return Err(cc_lb_scheduler::error::SchedulerError::Job(
-                "cache keepalive accounting key is unavailable".to_owned(),
-            ));
+        let key_record = if is_federated_subject_id(accounting_key_id) {
+            synthetic_federated_key_record(
+                accounting_key_id,
+                "federated:keepalive".to_owned(),
+                0,
+                None,
+            )
+        } else {
+            let Some(key_record) = self
+                .key_store
+                .get(&record.principal_id, accounting_key_id)
+                .await
+                .map_err(|error| cc_lb_scheduler::error::SchedulerError::Job(error.to_string()))?
+            else {
+                return Err(cc_lb_scheduler::error::SchedulerError::Job(
+                    "cache keepalive accounting key is unavailable".to_owned(),
+                ));
+            };
+            key_record
         };
         let pricing_context = match upstream.as_ref() {
             Some(upstream) => {

@@ -25,7 +25,9 @@ Expose a token exchange endpoint on the proxy listener implementing RFC 7523 (`g
 - **Routes**: Mount both `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` (matching provider-scoped `ANTHROPIC_BASE_URL=.../anthropic` setups), register explicit templates in `proxy_route_template` to bound OTel/Prometheus label cardinality, and reject non-`POST` methods with `405` so requests never fall through to `/v1/{*path}`.
 - **Request**: Accepts both `application/json` and `application/x-www-form-urlencoded` payloads containing `grant_type`, `assertion`, and optional `federation_rule_id`, `organization_id`, `service_account_id`, and `workspace_id`.
 - **Response**: Standard OAuth 2.0 JSON (`access_token`, `token_type: "Bearer"`, `expires_in`) with `Cache-Control: no-store` and `Pragma: no-cache`. `expires_in` is clamped to `min(rule.token_ttl_secs, idp_exp - now, 3600)`.
-- **Public endpoint exception (`AGENTS.md`)**: `POST /v1/oauth/token` (and its `/anthropic` alias) adds a new unauthenticated route on the proxy listener (approved for implementation). It enforces a strict request body cap (32 KiB max), an assertion cap (16 KiB max), per-IP rate limiting, bounded rejection delay and audit-flood rollup (mirroring Admin auth's bounded rejection guard), and complete isolation from `lifecycle_handler` and upstream credentials.
+- **Public endpoint exception (`AGENTS.md`)**: `POST /v1/oauth/token` (and its `/anthropic` alias) adds a new unauthenticated route on the proxy listener (approved for implementation). It enforces a strict request body cap (32 KiB max), an assertion cap (16 KiB max), per-IP token-bucket rate limiting (applied before body buffering/parsing), complete isolation from `lifecycle_handler` and upstream credentials, and `ExchangeRejectionGuard` defenses:
+  - Auth/grant denials (`disabled`, `unsupported_grant_type`, `invalid_request`, `invalid_grant`, `access_denied`) apply a concurrency-bounded 50 ms rejection delay (up to 64 concurrent delays).
+  - All exchange rejections (`disabled`, `rate_limited`, `unsupported_grant_type`, `invalid_request`, `invalid_grant`, `access_denied`, `temporarily_unavailable`) pass through a bounded audit token bucket (burst 10, 100 ms refill interval, max 4 concurrent 2 s audit writes) that records `federation_token_exchange_denied` entries in `audit_log_v1`; excess denials increment `cclb_federation_exchange_audit_suppressed_total` and are rolled up as `"suppressed_count"` on the next recorded denial audit entry.
 
 ### 2. Shared OIDC / JWKS Verification Engine
 
@@ -75,6 +77,8 @@ Ship client-side token acquisition in a separate lightweight workspace crate (`c
   - Execute `assertion_command` directly via `argv` (`execve`) without `/bin/sh -c`, and refuse group/world-writable config files.
   - Subcommands: `token` (for `apiKeyHelper` and oh-my-pi `!command`), `login` (OIDC Discovery + PKCE on `127.0.0.1:0` or Device Flow), `status`, and `logout`.
   - Enforce dynamic-link checks (`ldd` / `otool -L`), `cargo deny check`, and `cargo audit --deny warnings` in CI.
+- **Installation & current distribution scope**:
+  - Because `crates/cc-lb-auth-cli` has `publish = false` and prebuilt release packaging is tracked outside this change, the currently supported installation path from a pinned repository checkout is `cargo install --path crates/cc-lb-auth-cli --locked` (or `cargo build -p cc-lb-auth-cli --release --locked`). Prebuilt binary archive distribution in the release workflow remains a follow-up item before tagging a public release.
 
 ## Consequences
 
@@ -82,4 +86,4 @@ Ship client-side token acquisition in a separate lightweight workspace crate (`c
 - **Trade-offs**:
   - An active short-lived JWT remains valid until `exp` unless its principal is disabled or its signing key is retired; per-token revocation (`jti` denylist) is deferred until required.
   - Adding `POST /v1/oauth/token` (and `/anthropic/v1/oauth/token`) expands the public proxy surface and requires strict rate/size/audit defenses.
-  - Distribution pipelines must build and ship `cc-lb-auth` alongside `cc-lb-server` and `cc-lb-proxy`.
+  - Operators currently install `cc-lb-auth` from source (`cargo install --path crates/cc-lb-auth-cli --locked`) until the release workflow is extended to package `cc-lb-auth` binaries alongside `cc-lb-server` and `cc-lb-proxy`.

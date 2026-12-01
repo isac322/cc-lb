@@ -15,13 +15,48 @@ use crate::api_keys::{
 };
 use cc_lb_clock::{ClockHandle, unix_secs};
 
+pub const FEDERATED_SUBJECT_PREFIX: &str = "fed:";
+
+pub fn is_federated_subject_id(key_id: &str) -> bool {
+    key_id.starts_with(FEDERATED_SUBJECT_PREFIX)
+}
+
+pub fn federated_subject_id(principal_id: &str) -> String {
+    format!("{FEDERATED_SUBJECT_PREFIX}{principal_id}")
+}
+
+pub fn synthetic_federated_key_record(
+    subject_id: &str,
+    label: String,
+    issued_at_unix_secs: u64,
+    expires_at_unix_secs: Option<u64>,
+) -> StoredApiKeyRecord {
+    StoredApiKeyRecord {
+        label,
+        issued_at_unix_secs,
+        revoked_at_unix_secs: None,
+        key_hash_b64: subject_id.to_owned(),
+        verify_hash: [0u8; 32],
+        secret_salt: [0u8; 16],
+        limit_overrides: Vec::new(),
+        status: KeyStatus::Active,
+        expires_at_unix_secs,
+        last_4: "jwt".to_owned(),
+        description: None,
+        index_hash: [0u8; 32],
+    }
+}
+
 pub type PrincipalMissRebindCallback =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
+
+pub type PrincipalViewLoadCallback = Arc<dyn Fn() -> Arc<PrincipalView> + Send + Sync>;
 
 #[derive(Clone)]
 struct PrincipalMissFallback {
     store: Arc<dyn PrincipalStore>,
     on_miss: PrincipalMissRebindCallback,
+    load_view: PrincipalViewLoadCallback,
 }
 
 #[derive(Clone)]
@@ -114,10 +149,13 @@ impl BuiltinAuthn {
         &self,
         store: Arc<dyn PrincipalStore>,
         on_miss: PrincipalMissRebindCallback,
+        load_view: PrincipalViewLoadCallback,
     ) {
-        let _ = self
-            .principal_miss_fallback
-            .set(PrincipalMissFallback { store, on_miss });
+        let _ = self.principal_miss_fallback.set(PrincipalMissFallback {
+            store,
+            on_miss,
+            load_view,
+        });
     }
 
     pub async fn authenticate(
@@ -189,21 +227,36 @@ impl BuiltinAuthn {
                 if let Some(fallback) = self.principal_miss_fallback.get() {
                     let parsed_id = uuid::Uuid::parse_str(&principal_id)
                         .map_err(|_| BuiltinAuthError::PrincipalMissing)?;
-                    let lookup = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        fallback.store.get_by_id(parsed_id),
-                    )
-                    .await;
-                    match lookup {
-                        Ok(Ok(Some(rec))) => {
-                            if !rec.enabled || rec.deleted_at_unix_secs.is_some() {
-                                return Err(BuiltinAuthError::PrincipalDisabled);
+                    let recovered = tokio::time::timeout(Duration::from_secs(2), async {
+                        match fallback.store.get_by_id(parsed_id).await {
+                            Ok(Some(rec)) => {
+                                if !rec.enabled || rec.deleted_at_unix_secs.is_some() {
+                                    return Err(BuiltinAuthError::PrincipalDisabled);
+                                }
+                                (fallback.on_miss)().await;
+                                Ok(())
                             }
-                            (fallback.on_miss)().await;
-                            rec.kind
+                            Ok(None) => Err(BuiltinAuthError::PrincipalMissing),
+                            Err(_) => Err(BuiltinAuthError::Unavailable),
                         }
-                        Ok(Ok(None)) => return Err(BuiltinAuthError::PrincipalMissing),
-                        Ok(Err(_)) | Err(_) => return Err(BuiltinAuthError::Unavailable),
+                    })
+                    .await;
+                    match recovered {
+                        Ok(Ok(())) => {
+                            let refreshed_view = (fallback.load_view)();
+                            match verify_principal_active(&refreshed_view, &principal_id) {
+                                Ok(kind) => kind,
+                                Err(BuiltinAuthError::PrincipalDisabled) => {
+                                    return Err(BuiltinAuthError::PrincipalDisabled);
+                                }
+                                Err(BuiltinAuthError::PrincipalMissing) => {
+                                    return Err(BuiltinAuthError::Unavailable);
+                                }
+                                Err(other) => return Err(other),
+                            }
+                        }
+                        Ok(Err(err)) => return Err(err),
+                        Err(_) => return Err(BuiltinAuthError::Unavailable),
                     }
                 } else {
                     return Err(BuiltinAuthError::PrincipalMissing);
@@ -212,21 +265,13 @@ impl BuiltinAuthn {
             Err(other) => return Err(other),
         };
 
-        let synthetic_key_id = format!("fed:{principal_id}");
-        let record = StoredApiKeyRecord {
-            label: format!("federated:{}", verified.claims.rule_id),
-            issued_at_unix_secs: verified.claims.iat,
-            revoked_at_unix_secs: None,
-            key_hash_b64: synthetic_key_id.clone(),
-            verify_hash: [0u8; 32],
-            secret_salt: [0u8; 16],
-            limit_overrides: Vec::new(),
-            status: KeyStatus::Active,
-            expires_at_unix_secs: Some(verified.claims.exp),
-            last_4: "jwt".to_owned(),
-            description: None,
-            index_hash: [0u8; 32],
-        };
+        let synthetic_key_id = federated_subject_id(&principal_id);
+        let record = synthetic_federated_key_record(
+            &synthetic_key_id,
+            format!("federated:{}", verified.claims.rule_id),
+            verified.claims.iat,
+            Some(verified.claims.exp),
+        );
 
         Ok(AuthnSuccess {
             principal_id,
@@ -1010,5 +1055,204 @@ mod tests {
             .expect("identical dual JWT headers should succeed");
         assert_eq!(same_ok.principal_id, "principal-1");
         assert_eq!(same_ok.key_id, "fed:principal-1");
+    }
+
+    struct StubPrincipalStore {
+        record: Option<cc_lb_storage_api::PrincipalRecord>,
+    }
+
+    #[async_trait]
+    impl PrincipalStore for StubPrincipalStore {
+        async fn create(
+            &self,
+            _input: cc_lb_storage_api::PrincipalCreate,
+            _now_unix_secs: u64,
+        ) -> StorageResult<cc_lb_storage_api::PrincipalRecord> {
+            Err(unused_store_method("create"))
+        }
+
+        async fn get_by_id(
+            &self,
+            _id: uuid::Uuid,
+        ) -> StorageResult<Option<cc_lb_storage_api::PrincipalRecord>> {
+            Ok(self.record.clone())
+        }
+
+        async fn get_by_name(
+            &self,
+            _name: &str,
+        ) -> StorageResult<Option<cc_lb_storage_api::PrincipalRecord>> {
+            Err(unused_store_method("get_by_name"))
+        }
+
+        async fn list(
+            &self,
+            _offset: usize,
+            _limit: usize,
+            _include_deleted: bool,
+        ) -> StorageResult<Vec<cc_lb_storage_api::PrincipalRecord>> {
+            Err(unused_store_method("list"))
+        }
+
+        async fn count(&self, _include_deleted: bool) -> StorageResult<usize> {
+            Err(unused_store_method("count"))
+        }
+
+        async fn update(
+            &self,
+            _id: uuid::Uuid,
+            _expected_revision: u64,
+            _update: cc_lb_storage_api::PrincipalUpdate,
+            _now_unix_secs: u64,
+        ) -> StorageResult<Option<cc_lb_storage_api::PrincipalRecord>> {
+            Err(unused_store_method("update"))
+        }
+
+        async fn set_enabled(
+            &self,
+            _id: uuid::Uuid,
+            _expected_revision: u64,
+            _enabled: bool,
+            _now_unix_secs: u64,
+        ) -> StorageResult<Option<cc_lb_storage_api::PrincipalRecord>> {
+            Err(unused_store_method("set_enabled"))
+        }
+
+        async fn soft_delete(
+            &self,
+            _id: uuid::Uuid,
+            _expected_revision: u64,
+            _now_unix_secs: u64,
+        ) -> StorageResult<Option<cc_lb_storage_api::PrincipalRecord>> {
+            Err(unused_store_method("soft_delete"))
+        }
+    }
+
+    #[tokio::test]
+    async fn principal_miss_fallback_checks_refreshed_serving_view_and_bounds_reconcile() {
+        use cc_lb_clock::Clock as _;
+        let now = unix_secs(cc_lb_clock::SystemClock.now());
+        let target_uuid = uuid::Uuid::new_v4();
+        let target_id = target_uuid.to_string();
+        let key_pair = cc_lb_oidc::FederatedSigningKeyPair::generate("kid-1".to_owned()).unwrap();
+        let token = key_pair.sign(&federated_claims(&target_id, now)).unwrap();
+        let mut keys = HashMap::new();
+        keys.insert("kid-1".to_owned(), Arc::new(key_pair.verifying_key()));
+        let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys("cc-lb", keys));
+
+        let initial_view = PrincipalView::for_tests(
+            "unrelated-principal",
+            true,
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        )
+        .with_federation_verifier(Arc::clone(&verifier));
+
+        let db_record = cc_lb_storage_api::PrincipalRecord {
+            id: target_uuid,
+            name: target_id.clone(),
+            kind: PrincipalKind::Human,
+            allowed_models: Vec::new(),
+            allowed_upstreams: Vec::new(),
+            default_limits: Vec::new(),
+            enabled: true,
+            revision: 0,
+            created_at_unix_secs: now,
+            updated_at_unix_secs: now,
+            deleted_at_unix_secs: None,
+            router_terminal_strategy: Default::default(),
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        };
+
+        // 1. Reconcile completes but serving view still lacks the principal -> 503 Unavailable.
+        let (authn_missing, _) = api_key_authn(LookupAction::Unavailable);
+        let stale_view = Arc::new(initial_view);
+        authn_missing.set_principal_miss_fallback(
+            Arc::new(StubPrincipalStore {
+                record: Some(db_record.clone()),
+            }),
+            Arc::new(|| Box::pin(async {})),
+            {
+                let stale_view = Arc::clone(&stale_view);
+                Arc::new(move || Arc::clone(&stale_view))
+            },
+        );
+        let err = authn_error(
+            authn_missing
+                .authenticate(&headers(&token), &stale_view)
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::Unavailable);
+        assert_eq!(err.http_status(), 503);
+
+        // 2. Reconcile publishes principal into refreshed view -> Ok.
+        let (authn_ok, _) = api_key_authn(LookupAction::Unavailable);
+        let refreshed_view = Arc::new(
+            PrincipalView::for_tests(&target_id, true, Vec::new(), Vec::new(), HashMap::new())
+                .with_federation_verifier(verifier),
+        );
+        let view_slot = Arc::new(std::sync::Mutex::new(Arc::clone(&stale_view)));
+        authn_ok.set_principal_miss_fallback(
+            Arc::new(StubPrincipalStore {
+                record: Some(db_record.clone()),
+            }),
+            {
+                let view_slot = Arc::clone(&view_slot);
+                let refreshed_view = Arc::clone(&refreshed_view);
+                Arc::new(move || {
+                    let view_slot = Arc::clone(&view_slot);
+                    let refreshed_view = Arc::clone(&refreshed_view);
+                    Box::pin(async move {
+                        *view_slot.lock().unwrap() = refreshed_view;
+                    })
+                })
+            },
+            {
+                let view_slot = Arc::clone(&view_slot);
+                Arc::new(move || Arc::clone(&view_slot.lock().unwrap()))
+            },
+        );
+        let success = authn_ok
+            .authenticate(&headers(&token), &stale_view)
+            .await
+            .expect("refreshed serving view authenticates");
+        assert_eq!(success.principal_id, target_id);
+
+        // 3. Reconcile exceeding 2s budget is bounded and returns 503 Unavailable.
+        tokio::time::pause();
+        let (authn_timeout, _) = api_key_authn(LookupAction::Unavailable);
+        authn_timeout.set_principal_miss_fallback(
+            Arc::new(StubPrincipalStore {
+                record: Some(db_record),
+            }),
+            Arc::new(|| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                })
+            }),
+            Arc::new(move || Arc::clone(&stale_view)),
+        );
+        let stale_check = Arc::new(PrincipalView::for_tests(
+            "unrelated",
+            true,
+            Vec::new(),
+            Vec::new(),
+            HashMap::new(),
+        ));
+        let stale_with_verifier =
+            PrincipalView::for_tests("unrelated", true, Vec::new(), Vec::new(), HashMap::new())
+                .with_federation_verifier(Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys(
+                    "cc-lb",
+                    HashMap::from([("kid-1".to_owned(), Arc::new(key_pair.verifying_key()))]),
+                )));
+        drop(stale_check);
+        let err = authn_error(
+            authn_timeout
+                .authenticate(&headers(&token), &stale_with_verifier)
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::Unavailable);
     }
 }

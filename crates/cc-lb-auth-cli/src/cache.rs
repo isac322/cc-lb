@@ -9,7 +9,9 @@ use ring::rand::{SecureRandom as _, SystemRandom};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
-use crate::config::{AssertionSource, ProfileConfig, open_no_follow, verify_owner_and_mode};
+use crate::config::{
+    AssertionSource, OidcProfileConfig, ProfileConfig, open_no_follow, verify_owner_and_mode,
+};
 use crate::{AuthCliError, Result};
 
 const MAX_CACHE_FILE_BYTES: usize = 64 * 1024;
@@ -91,20 +93,53 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn profile_cache_key(profile_name: &str, profile: &ProfileConfig) -> String {
+pub fn oidc_session_scope(
+    config_path: &Path,
+    profile_name: &str,
+    oidc: &OidcProfileConfig,
+) -> String {
+    let material = format!(
+        "oidc-v2\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        config_path.to_string_lossy(),
+        profile_name,
+        oidc.issuer_url,
+        oidc.client_id,
+    );
+    sha256_hex_16(material.as_bytes())
+}
+
+pub fn profile_cache_key(
+    config_path: &Path,
+    profile_name: &str,
+    profile: &ProfileConfig,
+) -> String {
     let source_tag = match &profile.assertion_source {
         AssertionSource::Command(cmd) => format!("cmd:{}", cmd.join("\u{0}")),
         AssertionSource::File(p) => format!("file:{}", p.display()),
         AssertionSource::Oidc(o) => format!("oidc:{}:{}", o.issuer_url, o.client_id),
     };
     let material = format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
+        config_path.to_string_lossy(),
         profile_name,
         profile.token_endpoint,
         profile.federation_rule_id.as_deref().unwrap_or(""),
         source_tag
     );
-    let sum = digest(&SHA256, material.as_bytes());
+    sha256_hex_16(material.as_bytes())
+}
+
+pub fn session_lock_key(config_path: &Path, profile_name: &str, profile: &ProfileConfig) -> String {
+    match &profile.assertion_source {
+        AssertionSource::Oidc(oidc) => oidc_session_scope(config_path, profile_name, oidc),
+        AssertionSource::Command(_) | AssertionSource::File(_) => {
+            profile_cache_key(config_path, profile_name, profile)
+        }
+    }
+}
+
+fn sha256_hex_16(bytes: &[u8]) -> String {
+    let sum = digest(&SHA256, bytes);
     let mut hex = String::with_capacity(32);
     for byte in &sum.as_ref()[..16] {
         use std::fmt::Write as _;

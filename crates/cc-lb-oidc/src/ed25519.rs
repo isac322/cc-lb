@@ -55,7 +55,9 @@ impl From<JwsError> for FederatedTokenError {
     fn from(value: JwsError) -> Self {
         match value {
             JwsError::TokenTooLarge | JwsError::MalformedToken => Self::Malformed,
-            JwsError::UnsupportedAlgorithm | JwsError::InvalidKid => Self::UnsupportedHeader,
+            JwsError::UnsupportedAlgorithm
+            | JwsError::InvalidKid
+            | JwsError::UnsupportedCriticalHeader => Self::UnsupportedHeader,
             JwsError::SignatureMismatch | JwsError::KeyAlgorithmMismatch => Self::SignatureMismatch,
         }
     }
@@ -210,6 +212,10 @@ impl FederatedTokenVerifier {
 
     pub fn replace_keys(&self, keys: HashMap<String, Arc<FederatedVerifyingKey>>) {
         self.keys.store(Arc::new(keys));
+    }
+
+    pub fn has_kid(&self, kid: &str) -> bool {
+        self.keys.load().contains_key(kid)
     }
 
     pub fn verify(&self, token: &str) -> Result<VerifiedFederatedToken, FederatedTokenError> {

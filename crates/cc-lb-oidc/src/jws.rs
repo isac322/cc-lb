@@ -59,6 +59,8 @@ pub enum JwsError {
     SignatureMismatch,
     #[error("JWK does not match JWS algorithm")]
     KeyAlgorithmMismatch,
+    #[error("unsupported critical JWT header")]
+    UnsupportedCriticalHeader,
 }
 
 #[derive(Deserialize)]
@@ -69,6 +71,8 @@ pub struct JwtHeader {
     pub key_id: String,
     #[serde(rename = "typ", default)]
     pub typ: Option<String>,
+    #[serde(rename = "crit", default)]
+    pub crit: Option<Vec<String>>,
 }
 
 pub struct CompactJwt<'a> {
@@ -103,6 +107,9 @@ impl<'a> CompactJwt<'a> {
             .map_err(|_| JwsError::MalformedToken)?;
         let header: JwtHeader =
             sonic_rs::from_slice(&header_bytes).map_err(|_| JwsError::MalformedToken)?;
+        if header.crit.is_some() {
+            return Err(JwsError::UnsupportedCriticalHeader);
+        }
         let alg = JwsAlgorithm::parse(&header.algorithm)?;
         if header.key_id.is_empty() || header.key_id.len() > MAX_KID_LEN {
             return Err(JwsError::InvalidKid);
@@ -340,9 +347,6 @@ pub fn parse_jwks_bytes(body: &[u8]) -> Result<HashMap<String, Arc<JwsKey>>, Inv
         if let Some(parsed) = JwsKey::from_jwk(&jwk) {
             keys.insert(parsed.kid.clone(), Arc::new(parsed));
         }
-    }
-    if keys.is_empty() {
-        return Err(InvalidJwksError);
     }
     Ok(keys)
 }

@@ -156,7 +156,8 @@ impl OidcVerifier {
                 | JwsError::UnsupportedAlgorithm
                 | JwsError::InvalidKid
                 | JwsError::MalformedToken
-                | JwsError::TokenTooLarge => OidcVerificationError::InvalidToken,
+                | JwsError::TokenTooLarge
+                | JwsError::UnsupportedCriticalHeader => OidcVerificationError::InvalidToken,
             })?;
 
         // Re-check time window after JWKS resolution to prevent TOCTOU expiry.

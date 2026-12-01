@@ -360,3 +360,114 @@ test('editing an existing rule preserves exact_claims, allowed_upstreams, and de
     }),
   });
 });
+
+test('reloads latest revision inside open edit modal and distinguishes dependency 409 conflicts', async () => {
+  const initialIssuer = {
+    id: 'fdis_1',
+    name: 'Google',
+    issuer_url: 'https://accounts.google.com',
+    audiences: ['cc-lb'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  };
+  const refreshedIssuer = {
+    ...initialIssuer,
+    name: 'Google Updated',
+    revision: 2,
+  };
+  const refetchIssuers = vi
+    .fn()
+    .mockResolvedValue({ data: { issuers: [refreshedIssuer] } });
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [initialIssuer] },
+    isLoading: false,
+    isError: false,
+    refetch: refetchIssuers,
+  } as never);
+
+  const updateIssuerMutateAsync = vi
+    .fn()
+    .mockRejectedValueOnce(
+      new ApiError(
+        409,
+        'conflict',
+        {
+          message: 'federation issuer revision conflict; current revision is 2',
+        },
+        'Conflict',
+      ),
+    )
+    .mockResolvedValueOnce(refreshedIssuer);
+  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
+    mutateAsync: updateIssuerMutateAsync,
+    isPending: false,
+  } as never);
+
+  const deleteIssuerMutateAsync = vi
+    .fn()
+    .mockRejectedValueOnce(
+      new ApiError(
+        409,
+        'conflict',
+        { message: 'FOREIGN KEY constraint failed' },
+        'Conflict',
+      ),
+    );
+  vi.mocked(queries.useDeleteFederationIssuer).mockReturnValue({
+    mutateAsync: deleteIssuerMutateAsync,
+    isPending: false,
+  } as never);
+
+  renderPage();
+
+  // 1. Trigger stale revision 409 inside edit modal -> Reload latest -> retry uses rev 2
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: 'Reload latest' })).toBeDefined();
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
+  await waitFor(() => {
+    expect(screen.getByText('Latest revision loaded')).toBeDefined();
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
+  await waitFor(() => {
+    expect(updateIssuerMutateAsync).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: 'fdis_1', revision: 2 }),
+    );
+  });
+
+  // 2. Trigger dependency 409 inside delete dialog -> shows "Cannot delete issuer", not "Revision conflict"
+  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Delete issuer' }));
+  await waitFor(() => {
+    expect(screen.getByText('Cannot delete issuer')).toBeDefined();
+    expect(screen.queryByText('Revision conflict')).toBeNull();
+  });
+});
+
+test('distinguishes signing-key load failure from empty key list and disables rotate', () => {
+  const refetchKeys = vi.fn();
+  vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isError: true,
+    error: new Error('network down'),
+    refetch: refetchKeys,
+  } as never);
+
+  renderPage();
+
+  expect(screen.getByText('Failed to load signing keys')).toBeDefined();
+  expect(screen.queryByText('Mint signing key')).toBeNull();
+  const rotateBtn = screen.getByRole('button', {
+    name: 'Rotate signing key',
+  }) as HTMLButtonElement;
+  expect(rotateBtn.disabled).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(refetchKeys).toHaveBeenCalledTimes(1);
+});
