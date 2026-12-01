@@ -181,6 +181,15 @@ pub struct FederatedTokenVerifier {
     keys: Arc<ArcSwap<HashMap<String, Arc<FederatedVerifyingKey>>>>,
 }
 
+impl std::fmt::Debug for FederatedTokenVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FederatedTokenVerifier")
+            .field("expected_issuer", &self.expected_issuer)
+            .field("key_count", &self.keys.load().len())
+            .finish()
+    }
+}
+
 impl FederatedTokenVerifier {
     pub fn new(expected_issuer: impl Into<String>) -> Self {
         Self {

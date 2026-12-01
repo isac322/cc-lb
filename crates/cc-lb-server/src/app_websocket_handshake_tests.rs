@@ -678,6 +678,7 @@ async fn subscription_websocket_state(
         )
         .expect("default DNS resolver builds"),
         upstream_connect_timeout: Duration::from_secs(30),
+        federation_service: None,
     }
 }
 

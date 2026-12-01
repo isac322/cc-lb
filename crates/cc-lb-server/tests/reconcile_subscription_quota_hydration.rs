@@ -254,6 +254,7 @@ async fn peer_with_kind(
         prompt_cache_observations: storage.clone(),
         anthropic_compatibility_kv: storage.clone(),
         audit: None,
+        federation: None,
     });
     let runtime = Arc::new(WasmtimeRuntime::with_defaults().expect("wasmtime"));
     let aead = Arc::new(AeadService::from_master_key(AEAD_KEY));

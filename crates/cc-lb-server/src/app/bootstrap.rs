@@ -691,6 +691,9 @@ pub(super) async fn build_runtime_with_storage_core(
         prompt_cache_observations: storage_for_dynamic.clone(),
         anthropic_compatibility_kv: storage_for_dynamic.clone(),
         audit: Some(storage_for_dynamic.clone()),
+        federation: Some(crate::dynamic_view_builder::FederationStores::new(
+            storage_for_dynamic.clone(),
+        )),
     });
     if let Some(startup_preflight) = startup_preflight {
         let report = preflight::run_preflight(&stores, &data_dir, &config, aead.as_ref()).await?;
@@ -1473,7 +1476,7 @@ pub(super) async fn build_runtime_with_storage_core(
     };
     *scheduler_tasks_slot.lock().await = scheduler_tasks;
     let reconcile_cancel = CancellationToken::new();
-    spawn_reconciler(ReconcilerParams {
+    let reconciler = spawn_reconciler(ReconcilerParams {
         stores: stores.clone(),
         holder: dynamic_view.clone(),
         runtime: runtime.clone(),
@@ -1492,6 +1495,19 @@ pub(super) async fn build_runtime_with_storage_core(
         antigravity_config: config.oauth.antigravity.clone(),
         plugin_scope,
     });
+    let trigger_reconcile = Arc::clone(&reconciler);
+    let federation_service = Arc::new(crate::federation::FederationService::new(
+        storage.clone(),
+        aead.clone(),
+        clock.clone(),
+        crate::federation::FederationServiceConfig::default(),
+        Some(Arc::new(move || {
+            let reconciler = Arc::clone(&trigger_reconcile);
+            Box::pin(async move {
+                let _ = reconciler.reconcile_once().await;
+            })
+        })),
+    ));
     let state = ProxyState {
         lifecycle: lifecycle.clone(),
         body_caps,
@@ -1508,6 +1524,7 @@ pub(super) async fn build_runtime_with_storage_core(
         websocket_bulkhead_config,
         dns_resolver,
         upstream_connect_timeout,
+        federation_service: Some(federation_service),
     };
 
     let router = match role {
@@ -1671,7 +1688,7 @@ pub(super) struct ReconcilerParams {
     pub(super) plugin_scope: DynamicViewPluginScope,
 }
 
-pub(super) fn spawn_reconciler(params: ReconcilerParams) {
+pub(super) fn spawn_reconciler(params: ReconcilerParams) -> Arc<Reconciler> {
     let reconciler = Arc::new(
         Reconciler::new(
             params.stores,
@@ -1691,7 +1708,8 @@ pub(super) fn spawn_reconciler(params: ReconcilerParams) {
         )
         .with_plugin_scope(params.plugin_scope),
     );
-    tokio::spawn(reconciler.run());
+    tokio::spawn(Arc::clone(&reconciler).run());
+    reconciler
 }
 
 pub(super) fn lifecycle_config_from_config(
@@ -1762,6 +1780,7 @@ pub(super) struct ProxyState {
     pub(super) websocket_bulkhead_config: BulkheadRuntimeConfig,
     pub(super) dns_resolver: MetricDnsResolver,
     pub(super) upstream_connect_timeout: Duration,
+    pub(super) federation_service: Option<Arc<crate::federation::FederationService>>,
 }
 
 pub(super) async fn spawn_price_catalog_local_installer(

@@ -36,13 +36,13 @@ use crate::wasm_host::{WasmtimeFilterPlugin, WasmtimeUpstreamDialect};
 use cc_lb_signer_vertex::{VertexCredentialSource, VertexSigner};
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
-    AnthropicCompatibilityKvStore, AuditStore, MetadataTierMappingOverrideRecord,
+    AnthropicCompatibilityKvStore, AuditStore, FederationStore, MetadataTierMappingOverrideRecord,
     OrganizationMetadataStore, PlanTierRatioRecord, PlanTierStore, PluginChainEntry,
     PluginRegistryStore, PluginSlotKind, PrincipalRecord, PrincipalStore,
-    PromptCacheObservationStore, StorageError, StorageResult, TierResolutionSource,
-    UpstreamPlanTierRecord, UpstreamRateLimitStateStore, UpstreamRecord, UpstreamStatusUpdate,
-    UpstreamStore, UpstreamSubscriptionMetadataStore, UpstreamSubscriptionQuotaStore,
-    WasmRegistryEntry,
+    PromptCacheObservationStore, SigningKeyStatus, StorageError, StorageResult,
+    TierResolutionSource, UpstreamPlanTierRecord, UpstreamRateLimitStateStore, UpstreamRecord,
+    UpstreamStatusUpdate, UpstreamStore, UpstreamSubscriptionMetadataStore,
+    UpstreamSubscriptionQuotaStore, WasmRegistryEntry,
 };
 use cc_lb_upstream::{
     RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError, SignerFactory,
@@ -117,6 +117,26 @@ impl VertexState {
     }
 }
 
+#[derive(Clone)]
+pub struct FederationStores {
+    pub store: Arc<dyn FederationStore>,
+    pub token_issuer: String,
+}
+
+impl FederationStores {
+    pub fn new(store: Arc<dyn FederationStore>) -> Self {
+        Self {
+            store,
+            token_issuer: crate::federation::DEFAULT_FEDERATED_TOKEN_ISSUER.to_owned(),
+        }
+    }
+
+    pub fn with_token_issuer(mut self, token_issuer: impl Into<String>) -> Self {
+        self.token_issuer = token_issuer.into();
+        self
+    }
+}
+
 pub struct Stores {
     pub upstreams: Arc<dyn UpstreamStore>,
     pub vertex_state: Arc<VertexState>,
@@ -130,6 +150,7 @@ pub struct Stores {
     pub prompt_cache_observations: Arc<dyn PromptCacheObservationStore>,
     pub anthropic_compatibility_kv: Arc<dyn AnthropicCompatibilityKvStore>,
     pub audit: Option<Arc<dyn AuditStore>>,
+    pub federation: Option<FederationStores>,
 }
 
 #[derive(Debug, Error)]
@@ -509,7 +530,40 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     if plugin_scope == DynamicViewPluginScope::All {
         sweep_stale_wasm_disk_cache(data_dir, &active_shas);
     }
-    let principal_view = Arc::new(PrincipalView::from_db(&principals, principal_chains));
+    let mut principal_view = PrincipalView::from_db(&principals, principal_chains);
+    if let Some(federation) = &stores.federation {
+        let keys = federation.store.list_federation_signing_keys().await?;
+        let mut verifying_keys = HashMap::new();
+        for record in keys {
+            if !matches!(
+                record.status,
+                SigningKeyStatus::Active | SigningKeyStatus::VerifyOnly
+            ) {
+                continue;
+            }
+            match cc_lb_oidc::FederatedVerifyingKey::from_b64(
+                record.kid.clone(),
+                &record.public_key_b64,
+            ) {
+                Ok(key) => {
+                    verifying_keys.insert(record.kid, Arc::new(key));
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        kid = %record.kid,
+                        ?error,
+                        "skipping invalid federation verifying key in storage"
+                    );
+                }
+            }
+        }
+        let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys(
+            federation.token_issuer.clone(),
+            verifying_keys,
+        ));
+        principal_view = principal_view.with_federation_verifier(verifier);
+    }
+    let principal_view = Arc::new(principal_view);
     let now = unix_secs(clock.now());
     let statuses = apply_upstreams(stores, &upstreams, &aead, now).await?;
     let vertex_sources = Arc::new(build_vertex_sources(
@@ -4527,7 +4581,8 @@ mod tests {
             plan_tiers: storage.clone(),
             prompt_cache_observations,
             anthropic_compatibility_kv: storage.clone(),
-            audit: Some(storage),
+            audit: Some(storage.clone()),
+            federation: Some(FederationStores::new(storage)),
         }
     }
 

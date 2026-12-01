@@ -6031,6 +6031,7 @@ mod tests {
             prompt_cache_observations: fixture.storage.clone(),
             anthropic_compatibility_kv: fixture.storage.clone(),
             audit: Some(fixture.storage.clone()),
+            federation: None,
         });
         let refresher = super::LazyRefresher::new_with_claim_guard_for_tests(
             LazyRefresherDeps {
@@ -8222,6 +8223,7 @@ mod tests {
                 prompt_cache_observations: storage.clone(),
                 anthropic_compatibility_kv: storage.clone(),
                 audit: Some(storage.clone()),
+                federation: None,
             });
             let aead = Arc::new(AeadService::from_master_key([42; 32]));
             let oauth_cfg = Arc::new(AnthropicOAuthConfig {

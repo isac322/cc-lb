@@ -558,6 +558,109 @@ pub(super) async fn oauth_usage_handler(
     response
 }
 
+pub(super) async fn oauth_token_exchange_handler(
+    State(state): State<ProxyState>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+
+    let Some(federation) = state.federation_service.as_ref() else {
+        return finalize_token_exchange_response(
+            StatusCode::FORBIDDEN,
+            None,
+            serde_json::json!({
+                "error": "access_denied",
+                "error_description": "federated authentication is disabled",
+            }),
+        );
+    };
+
+    let body_bytes = match Limited::new(
+        request.into_body(),
+        crate::federation::MAX_TOKEN_EXCHANGE_BODY_BYTES,
+    )
+    .collect()
+    .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            if err.downcast_ref::<LengthLimitError>().is_some() {
+                return finalize_token_exchange_response(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    None,
+                    serde_json::json!({
+                        "error": "invalid_request",
+                        "error_description": "token exchange body exceeds 32 KiB limit",
+                    }),
+                );
+            }
+            return finalize_token_exchange_response(
+                StatusCode::BAD_REQUEST,
+                None,
+                serde_json::json!({
+                    "error": "invalid_request",
+                    "error_description": "failed to read token exchange body",
+                }),
+            );
+        }
+    };
+
+    let mut grant_type = String::new();
+    let mut assertion = String::new();
+    let mut issuer: Option<String> = None;
+    for (k, v) in url::form_urlencoded::parse(&body_bytes) {
+        match k.as_ref() {
+            "grant_type" => grant_type = v.into_owned(),
+            "assertion" => assertion = v.into_owned(),
+            "issuer" => issuer = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+
+    match federation
+        .exchange_jwt_bearer(&grant_type, &assertion, issuer.as_deref(), peer_ip)
+        .await
+    {
+        Ok(token) => finalize_token_exchange_response(StatusCode::OK, None, token),
+        Err(err) => finalize_token_exchange_response(
+            err.status_code(),
+            err.retry_after_secs(),
+            serde_json::json!({
+                "error": err.oauth_error_code(),
+                "error_description": err.error_description(),
+            }),
+        ),
+    }
+}
+
+fn finalize_token_exchange_response(
+    status: StatusCode,
+    retry_after_secs: Option<u64>,
+    payload: impl Serialize,
+) -> Response<Body> {
+    let mut response = json_response(status, payload);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        HeaderValue::from_static("no-cache"),
+    );
+    if let Some(secs) = retry_after_secs
+        && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+    {
+        response.headers_mut().insert(RETRY_AFTER, val);
+    }
+    response
+        .extensions_mut()
+        .insert(TerminalClassification::local(status));
+    response
+}
+
 pub(super) fn json_response(status: StatusCode, value: impl Serialize) -> Response<Body> {
     match serde_json::to_vec(&value) {
         Ok(bytes) => Response::builder()

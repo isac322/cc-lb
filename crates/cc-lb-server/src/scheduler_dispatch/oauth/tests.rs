@@ -1083,6 +1083,7 @@ impl DispatchFixture {
             prompt_cache_observations: storage.clone(),
             anthropic_compatibility_kv: storage.clone(),
             audit: Some(storage_dyn.clone()),
+            federation: None,
         });
         let lazy_refresher = Arc::new(LazyRefresher::new_with_claim_guard(
             LazyRefresherDeps {
@@ -1115,6 +1116,7 @@ impl DispatchFixture {
             prompt_cache_observations: storage.clone(),
             anthropic_compatibility_kv: storage.clone(),
             audit: Some(storage_dyn.clone()),
+            federation: None,
         });
         let dynamic_view = Arc::new(DynamicViewHolder::new(
             DynamicViewBuilder::new(0)

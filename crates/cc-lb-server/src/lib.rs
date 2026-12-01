@@ -14,6 +14,7 @@ pub(crate) mod cache_keepalive_payload;
 pub mod chaos;
 pub mod cli;
 pub mod dynamic_view_builder;
+pub mod federation;
 pub mod notify_listener;
 mod plugin_manifest;
 pub mod preflight;

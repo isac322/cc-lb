@@ -374,6 +374,7 @@ async fn warmup_preflight_derives_secs_and_millis_from_same_post_hydration_clock
             prompt_cache_observations: storage_dyn.clone(),
             anthropic_compatibility_kv: storage_dyn.clone(),
             audit: Some(storage_dyn),
+            federation: None,
         })
     }
 

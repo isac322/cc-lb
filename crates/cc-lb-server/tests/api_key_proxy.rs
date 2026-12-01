@@ -223,6 +223,7 @@ impl ProxyHarness {
             prompt_cache_observations: self.storage.clone(),
             anthropic_compatibility_kv: self.storage.clone(),
             audit: Some(self.storage.clone()),
+            federation: None,
         };
         let runtime = Arc::new(WasmtimeRuntime::with_defaults().expect("wasm runtime"));
         let view = build_dynamic_view(

@@ -95,6 +95,7 @@ pub type PrincipalRoutingArtifacts = (Option<Arc<RouterPipelineCache>>, DialectC
 pub struct PrincipalView {
     specs: HashMap<String, PrincipalSpecCached>,
     name_aliases: HashMap<String, String>,
+    federation_verifier: Option<Arc<cc_lb_oidc::FederatedTokenVerifier>>,
 }
 
 pub struct PrincipalSpecCached {
@@ -210,7 +211,20 @@ impl PrincipalView {
         Self {
             specs,
             name_aliases,
+            federation_verifier: None,
         }
+    }
+
+    pub fn with_federation_verifier(
+        mut self,
+        verifier: Arc<cc_lb_oidc::FederatedTokenVerifier>,
+    ) -> Self {
+        self.federation_verifier = Some(verifier);
+        self
+    }
+
+    pub fn federation_verifier(&self) -> Option<&cc_lb_oidc::FederatedTokenVerifier> {
+        self.federation_verifier.as_deref()
     }
 
     pub fn get(&self, principal_id: &str) -> Option<&PrincipalSpecCached> {

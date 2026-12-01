@@ -43,6 +43,7 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
             Some("/v1beta/models/{model}:countTokens")
         }
         "/api/oauth/usage" => Some("/api/oauth/usage"),
+        "/v1/oauth/token" => Some("/v1/oauth/token"),
         _ if path.starts_with("/api/") => Some("/api/{*path}"),
         _ if path.starts_with("/v1beta/") => Some("/v1beta/{*path}"),
         _ if path.starts_with("/v1/") => Some("/v1/{*path}"),
@@ -321,7 +322,9 @@ fn scoped_proxy_routes(
         .route("/v1/{*path}", any(lifecycle_handler))
         .route("/v1beta/{*path}", any(lifecycle_handler));
     if include_oauth_usage {
-        routes = routes.route("/api/oauth/usage", get(oauth_usage_handler));
+        routes = routes
+            .route("/api/oauth/usage", get(oauth_usage_handler))
+            .route("/v1/oauth/token", post(oauth_token_exchange_handler));
     }
     wrap_scoped_proxy_routes(
         routes.with_state(state.clone()),

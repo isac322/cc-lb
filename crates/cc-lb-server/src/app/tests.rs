@@ -1601,6 +1601,7 @@ async fn pre_authn_timeout_emits_no_lifecycle_events() {
         )
         .expect("default DNS resolver builds"),
         upstream_connect_timeout: Duration::from_secs(30),
+        federation_service: None,
     };
     // Pause after real-clock setup so sqlite worker threads do not race
     // the deterministic middleware deadline.
@@ -2152,6 +2153,7 @@ async fn websocket_test_state_with_affinity_store(
         )
         .expect("default DNS resolver builds"),
         upstream_connect_timeout: Duration::from_secs(30),
+        federation_service: None,
     }
 }
 

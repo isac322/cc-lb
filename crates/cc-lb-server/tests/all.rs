@@ -47,6 +47,8 @@ mod dispatch_uses_resolved_upstream_base_url;
 mod dynamic_view_rebind;
 #[path = "dynamic_view_rebuild_serialization.rs"]
 mod dynamic_view_rebuild_serialization;
+#[path = "federated_auth.rs"]
+mod federated_auth;
 #[path = "load_bad_cert.rs"]
 mod load_bad_cert;
 #[path = "load_certs_ok.rs"]

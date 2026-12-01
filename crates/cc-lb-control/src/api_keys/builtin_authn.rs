@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use cc_lb_oidc::FederatedTokenError;
 use cc_lb_storage_api::{KeyStatus, StorageError, StoredApiKeyRecord};
 
 use crate::api_keys::{
@@ -15,6 +16,16 @@ pub struct BuiltinAuthn {
     clock: ClockHandle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FederatedAuthContext {
+    pub kid: String,
+    pub jti: String,
+    pub rule_id: String,
+    pub authority: String,
+    pub ext_sub: String,
+    pub exp: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct AuthnSuccess {
     pub principal_id: String,
@@ -22,6 +33,7 @@ pub struct AuthnSuccess {
     pub record: StoredApiKeyRecord,
     pub last_4: String,
     pub api_key: Option<String>,
+    pub federation: Option<FederatedAuthContext>,
 }
 
 #[derive(thiserror::Error, Debug, Clone, PartialEq, Eq)]
@@ -73,6 +85,10 @@ impl BuiltinAuthn {
         view: &PrincipalView,
     ) -> Result<AuthnSuccess, BuiltinAuthError> {
         let input = extract_credential(headers)?;
+        if is_compact_jwt_candidate(input) {
+            return self.authenticate_federated(input, view);
+        }
+
         let (parsed_key_id, secret_bytes) =
             secret::parse(input).map_err(|_| BuiltinAuthError::InvalidFormat)?;
         let index_hash = secret::compute_index_hash(&secret_bytes);
@@ -100,11 +116,7 @@ impl BuiltinAuthn {
             }
         }
 
-        view.get(&principal_id)
-            .ok_or(BuiltinAuthError::PrincipalMissing)?;
-        if view.principal_status(&principal_id) != PrincipalStatus::Active {
-            return Err(BuiltinAuthError::PrincipalDisabled);
-        }
+        verify_principal_active(view, &principal_id)?;
 
         let last_4 = record.last_4.clone();
         Ok(AuthnSuccess {
@@ -113,7 +125,89 @@ impl BuiltinAuthn {
             record,
             last_4,
             api_key: Some(input.to_owned()),
+            federation: None,
         })
+    }
+
+    fn authenticate_federated(
+        &self,
+        token: &str,
+        view: &PrincipalView,
+    ) -> Result<AuthnSuccess, BuiltinAuthError> {
+        let verifier = view
+            .federation_verifier()
+            .ok_or(BuiltinAuthError::InvalidFormat)?;
+        let now = unix_secs(self.clock.now());
+        let verified = verifier
+            .verify_at(token, now)
+            .map_err(map_federated_error)?;
+        let principal_id = verified.claims.sub;
+        verify_principal_active(view, &principal_id)?;
+
+        let synthetic_key_id = format!("fed:{principal_id}");
+        let record = StoredApiKeyRecord {
+            label: format!("federated:{}", verified.claims.rule_id),
+            issued_at_unix_secs: verified.claims.iat,
+            revoked_at_unix_secs: None,
+            key_hash_b64: synthetic_key_id.clone(),
+            verify_hash: [0u8; 32],
+            secret_salt: [0u8; 16],
+            limit_overrides: Vec::new(),
+            status: KeyStatus::Active,
+            expires_at_unix_secs: Some(verified.claims.exp),
+            last_4: "jwt".to_owned(),
+            description: None,
+            index_hash: [0u8; 32],
+        };
+
+        Ok(AuthnSuccess {
+            principal_id,
+            key_id: synthetic_key_id,
+            record,
+            last_4: "jwt".to_owned(),
+            api_key: None,
+            federation: Some(FederatedAuthContext {
+                kid: verified.kid,
+                jti: verified.claims.jti,
+                rule_id: verified.claims.rule_id,
+                authority: verified.claims.authority,
+                ext_sub: verified.claims.ext_sub,
+                exp: verified.claims.exp,
+            }),
+        })
+    }
+}
+
+fn verify_principal_active(
+    view: &PrincipalView,
+    principal_id: &str,
+) -> Result<(), BuiltinAuthError> {
+    view.get(principal_id)
+        .ok_or(BuiltinAuthError::PrincipalMissing)?;
+    if view.principal_status(principal_id) != PrincipalStatus::Active {
+        return Err(BuiltinAuthError::PrincipalDisabled);
+    }
+    Ok(())
+}
+
+fn is_compact_jwt_candidate(input: &str) -> bool {
+    !input.starts_with("cclb_")
+        && !input.starts_with("sk-")
+        && input.as_bytes().iter().filter(|b| **b == b'.').count() == 2
+}
+
+fn map_federated_error(error: FederatedTokenError) -> BuiltinAuthError {
+    match error {
+        FederatedTokenError::Expired => BuiltinAuthError::Expired,
+        FederatedTokenError::Malformed | FederatedTokenError::UnsupportedHeader => {
+            BuiltinAuthError::InvalidFormat
+        }
+        FederatedTokenError::UnknownKid
+        | FederatedTokenError::SignatureMismatch
+        | FederatedTokenError::NotYetValid
+        | FederatedTokenError::IssuerMismatch
+        | FederatedTokenError::InvalidClaims
+        | FederatedTokenError::SigningFailed => BuiltinAuthError::SignatureMismatch,
     }
 }
 
@@ -549,5 +643,146 @@ mod tests {
         StorageError::Fatal {
             message: format!("{method} is not used by builtin authn tests"),
         }
+    }
+
+    fn federated_claims(sub: &str, now: u64) -> cc_lb_oidc::FederatedAccessClaims {
+        cc_lb_oidc::FederatedAccessClaims {
+            iss: "cc-lb".to_owned(),
+            sub: sub.to_owned(),
+            jti: "jti-1".to_owned(),
+            iat: now.saturating_sub(10),
+            exp: now + 600,
+            auth_kind: cc_lb_oidc::FEDERATED_AUTH_KIND.to_owned(),
+            rule_id: "rule-1".to_owned(),
+            authority: "https://accounts.google.com".to_owned(),
+            ext_sub: "google-sub-123".to_owned(),
+        }
+    }
+
+    fn principal_view_with_federation(
+        enabled: bool,
+        verifier: Arc<cc_lb_oidc::FederatedTokenVerifier>,
+    ) -> PrincipalView {
+        principal_view(enabled).with_federation_verifier(verifier)
+    }
+
+    #[tokio::test]
+    async fn authenticates_valid_federated_jwt_across_headers() {
+        use cc_lb_clock::Clock as _;
+        let now = unix_secs(cc_lb_clock::SystemClock.now());
+        let key_pair = cc_lb_oidc::FederatedSigningKeyPair::generate("kid-1".to_owned()).unwrap();
+        let token = key_pair
+            .sign(&federated_claims("principal-1", now))
+            .unwrap();
+        let mut keys = HashMap::new();
+        keys.insert("kid-1".to_owned(), Arc::new(key_pair.verifying_key()));
+        let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys("cc-lb", keys));
+        let view = principal_view_with_federation(true, verifier);
+        let (authn, store) = api_key_authn(LookupAction::Unavailable);
+
+        for hdrs in [
+            headers(&token),
+            authorization_headers(&format!("Bearer {token}")),
+            headers_with_x_goog_api_key(&token),
+        ] {
+            let success = authn
+                .authenticate(&hdrs, &view)
+                .await
+                .expect("federated JWT authenticates without touching KeyStore");
+            assert_eq!(success.principal_id, "principal-1");
+            assert_eq!(success.key_id, "fed:principal-1");
+            assert_eq!(success.last_4, "jwt");
+            assert_eq!(success.api_key, None);
+            assert_eq!(
+                success.federation.as_ref().map(|f| f.jti.as_str()),
+                Some("jti-1")
+            );
+        }
+        assert!(store.seen_index_hash.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn federated_jwt_rejections() {
+        use cc_lb_clock::Clock as _;
+        let now = unix_secs(cc_lb_clock::SystemClock.now());
+        let key_pair = cc_lb_oidc::FederatedSigningKeyPair::generate("kid-1".to_owned()).unwrap();
+        let mut keys = HashMap::new();
+        keys.insert("kid-1".to_owned(), Arc::new(key_pair.verifying_key()));
+        let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys("cc-lb", keys));
+        let (authn, _) = api_key_authn(LookupAction::Unavailable);
+
+        // Disabled principal -> 403
+        let valid_token = key_pair
+            .sign(&federated_claims("principal-1", now))
+            .unwrap();
+        let err = authn_error(
+            authn
+                .authenticate(
+                    &headers(&valid_token),
+                    &principal_view_with_federation(false, Arc::clone(&verifier)),
+                )
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::PrincipalDisabled);
+        assert_eq!(err.http_status(), 403);
+
+        // Deleted/missing principal -> 401
+        let missing_token = key_pair
+            .sign(&federated_claims("missing-principal", now))
+            .unwrap();
+        let err = authn_error(
+            authn
+                .authenticate(
+                    &headers(&missing_token),
+                    &principal_view_with_federation(true, Arc::clone(&verifier)),
+                )
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::PrincipalMissing);
+        assert_eq!(err.http_status(), 401);
+
+        // Expired token -> 401 Expired
+        let mut exp_claims = federated_claims("principal-1", now);
+        exp_claims.exp = now.saturating_sub(1);
+        let expired_token = key_pair.sign(&exp_claims).unwrap();
+        let err = authn_error(
+            authn
+                .authenticate(
+                    &headers(&expired_token),
+                    &principal_view_with_federation(true, Arc::clone(&verifier)),
+                )
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::Expired);
+
+        // Retired/unknown kid -> 401
+        let other_pair =
+            cc_lb_oidc::FederatedSigningKeyPair::generate("kid-retired".to_owned()).unwrap();
+        let retired_token = other_pair
+            .sign(&federated_claims("principal-1", now))
+            .unwrap();
+        let err = authn_error(
+            authn
+                .authenticate(
+                    &headers(&retired_token),
+                    &principal_view_with_federation(true, Arc::clone(&verifier)),
+                )
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::SignatureMismatch);
+
+        // Wrong issuer -> 401
+        let mut wrong_iss = federated_claims("principal-1", now);
+        wrong_iss.iss = "other-issuer".to_owned();
+        let wrong_iss_token = key_pair.sign(&wrong_iss).unwrap();
+        let err = authn_error(
+            authn
+                .authenticate(
+                    &headers(&wrong_iss_token),
+                    &principal_view_with_federation(true, Arc::clone(&verifier)),
+                )
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::SignatureMismatch);
     }
 }

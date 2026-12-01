@@ -626,6 +626,7 @@ dependencies = [
  "cc-lb-control",
  "cc-lb-domain",
  "cc-lb-oauth-protocol",
+ "cc-lb-oidc",
  "cc-lb-plugin-wire",
  "cc-lb-pricing",
  "cc-lb-providers",
@@ -776,6 +777,7 @@ dependencies = [
  "cc-lb-clock",
  "cc-lb-domain",
  "cc-lb-lifecycle",
+ "cc-lb-oidc",
  "cc-lb-quota",
  "cc-lb-request-log",
  "cc-lb-routing",
@@ -1008,6 +1010,26 @@ dependencies = [
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "cc-lb-oidc"
+version = "2.2.1"
+dependencies = [
+ "arc-swap",
+ "base64 0.23.1",
+ "cc-lb-workspace-hack",
+ "reqwest",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sonic-rs",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "wiremock",
+ "zeroize",
 ]
 
 [[package]]
@@ -1412,6 +1434,7 @@ dependencies = [
  "cc-lb-lifecycle",
  "cc-lb-oauth-protocol",
  "cc-lb-observability",
+ "cc-lb-oidc",
  "cc-lb-plugin-wire",
  "cc-lb-pricing",
  "cc-lb-providers",
@@ -1433,6 +1456,7 @@ dependencies = [
  "cc-lb-workspace-hack",
  "chrono",
  "clap",
+ "dashmap",
  "fake-anthropic",
  "flate2",
  "futures-util",
@@ -1450,6 +1474,7 @@ dependencies = [
  "parking_lot 0.13.0",
  "rand 0.10.3",
  "reqwest",
+ "ring",
  "rkyv",
  "rustls",
  "rustls-pemfile",
@@ -5517,6 +5542,7 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
+ "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",
