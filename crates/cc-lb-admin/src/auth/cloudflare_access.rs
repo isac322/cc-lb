@@ -34,13 +34,19 @@ impl CloudflareAccessProvider {
             header: HeaderName::from_bytes(header.as_bytes()).map_err(|_| ())?,
             issuer,
             audiences,
-            jwks: JwksCache::with_policy(jwks_url, JwksFetchPolicy::https_or_loopback_http()),
+            jwks: JwksCache::with_policy(
+                jwks_url,
+                JwksFetchPolicy::https_or_loopback_http().with_allow_env_proxy(true),
+            ),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn with_jwks_url(mut self, jwks_url: String) -> Self {
-        self.jwks = JwksCache::with_policy(jwks_url, JwksFetchPolicy::https_or_loopback_http());
+        self.jwks = JwksCache::with_policy(
+            jwks_url,
+            JwksFetchPolicy::https_or_loopback_http().with_allow_env_proxy(true),
+        );
         self
     }
 

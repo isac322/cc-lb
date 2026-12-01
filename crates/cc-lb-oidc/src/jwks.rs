@@ -25,6 +25,7 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 pub struct JwksFetchPolicy {
     pub allow_loopback_http: bool,
     pub allow_private_ips: bool,
+    pub allow_env_proxy: bool,
 }
 
 impl JwksFetchPolicy {
@@ -32,6 +33,7 @@ impl JwksFetchPolicy {
         Self {
             allow_loopback_http: false,
             allow_private_ips: false,
+            allow_env_proxy: false,
         }
     }
 
@@ -39,7 +41,14 @@ impl JwksFetchPolicy {
         Self {
             allow_loopback_http: true,
             allow_private_ips: false,
+            allow_env_proxy: false,
         }
+    }
+
+    #[must_use]
+    pub const fn with_allow_env_proxy(mut self, allow: bool) -> Self {
+        self.allow_env_proxy = allow;
+        self
     }
 }
 
@@ -280,12 +289,15 @@ impl JwksCache {
             JwksSource::Inline(_) => None,
             JwksSource::JwksUrl(_) | JwksSource::OidcDiscovery { .. } => {
                 let _ = rustls::crypto::ring::default_provider().install_default();
+                let mut builder = reqwest::Client::builder()
+                    .timeout(REQUEST_TIMEOUT)
+                    .redirect(reqwest::redirect::Policy::none())
+                    .dns_resolver(Arc::new(SsrfGuardedResolver { policy }));
+                if !policy.allow_env_proxy {
+                    builder = builder.no_proxy();
+                }
                 Some(
-                    reqwest::Client::builder()
-                        .timeout(REQUEST_TIMEOUT)
-                        .redirect(reqwest::redirect::Policy::none())
-                        .no_proxy()
-                        .dns_resolver(Arc::new(SsrfGuardedResolver { policy }))
+                    builder
                         .build()
                         .expect("valid JWKS HTTP client configuration"),
                 )
@@ -978,6 +990,17 @@ mod tests {
                 .get_at("k1", t0 + Duration::from_secs(62))
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn policy_allow_env_proxy_defaults_false_and_can_opt_in() {
+        assert!(!JwksFetchPolicy::strict().allow_env_proxy);
+        assert!(!JwksFetchPolicy::https_or_loopback_http().allow_env_proxy);
+        assert!(
+            JwksFetchPolicy::https_or_loopback_http()
+                .with_allow_env_proxy(true)
+                .allow_env_proxy
         );
     }
 }

@@ -16,7 +16,8 @@ use crate::config::{AssertionSource, LoadedConfig, ProfileConfig};
 use crate::http::{build_agent, exchange_proxy_token};
 use crate::keyring_store::OidcSecretStore;
 use crate::oidc::{
-    build_token_cache_record, login_device_code, login_pkce, refresh_oidc_assertion,
+    build_token_cache_record, generate_session_generation, login_device_code, login_pkce,
+    refresh_oidc_assertion_with_loaded,
 };
 
 #[derive(Debug)]
@@ -125,7 +126,8 @@ where
                 &loaded.profile_name,
                 &loaded.profile,
             );
-            let secrets = if opts.device_code {
+            let lock_dir = cache::session_lock_dir(&cache_dir, &loaded.profile)?;
+            let mut secrets = if opts.device_code {
                 login_device_code(&agent, oidc, loaded.profile.allow_insecure_http, stderr)?
             } else {
                 login_pkce(
@@ -136,7 +138,8 @@ where
                     stderr,
                 )?
             };
-            cache::with_profile_lock(&cache_dir, &lock_key, || {
+            secrets.session_generation = Some(generate_session_generation()?);
+            cache::with_profile_lock(&lock_dir, &lock_key, || {
                 let store =
                     OidcSecretStore::new(&oidc_scope, loaded.profile.keyring_backend, &cache_dir);
                 store.save_oidc_secrets(&secrets)?;
@@ -162,15 +165,21 @@ where
             let cached = cache::read_cached_token_unlocked(&cache_dir, &key)?;
             let now = unix_now_secs()?;
 
-            let has_refresh_token = match &loaded.profile.assertion_source {
+            let (has_refresh_token, current_session_gen, is_oidc) = match &loaded
+                .profile
+                .assertion_source
+            {
                 AssertionSource::Oidc(oidc) => {
                     let scope =
                         cache::oidc_session_scope(&loaded.config_path, &loaded.profile_name, oidc);
                     let store =
                         OidcSecretStore::new(&scope, loaded.profile.keyring_backend, &cache_dir);
-                    store.has_stored_secrets()?
+                    let secrets = store.load_oidc_secrets()?;
+                    let present = secrets.is_some();
+                    let session_gen = secrets.and_then(|s| s.session_generation);
+                    (present, session_gen, true)
                 }
-                AssertionSource::Command(_) | AssertionSource::File(_) => false,
+                AssertionSource::Command(_) | AssertionSource::File(_) => (false, None, false),
             };
 
             let valid_remaining_secs = cached
@@ -178,7 +187,12 @@ where
                 .map(|c| c.expires_at_unix_secs.saturating_sub(now))
                 .unwrap_or(0);
             let is_cached_valid = cached.as_ref().is_some_and(|c| {
-                now.saturating_add(loaded.profile.refresh_leeway_secs) < c.expires_at_unix_secs
+                let session_matches = !is_oidc
+                    || (current_session_gen.is_some()
+                        && c.oidc_session_generation == current_session_gen);
+                session_matches
+                    && now.saturating_add(loaded.profile.refresh_leeway_secs)
+                        < c.expires_at_unix_secs
             });
 
             if opts.json {
@@ -211,7 +225,7 @@ where
                     if is_cached_valid {
                         format!("valid ({valid_remaining_secs}s remaining)")
                     } else if cached.is_some() {
-                        "expired / within leeway".to_owned()
+                        "expired / invalidated".to_owned()
                     } else {
                         "none".to_owned()
                     }
@@ -242,7 +256,8 @@ where
             );
             let lock_key =
                 cache::session_lock_key(&loaded.config_path, &loaded.profile_name, &loaded.profile);
-            let removed_cache = cache::with_profile_lock(&cache_dir, &lock_key, || {
+            let lock_dir = cache::session_lock_dir(&cache_dir, &loaded.profile)?;
+            let removed_cache = cache::with_profile_lock(&lock_dir, &lock_key, || {
                 let removed = cache::clear_cached_token(&cache_dir, &key)?;
                 if let AssertionSource::Oidc(oidc) = &loaded.profile.assertion_source {
                     let scope =
@@ -273,40 +288,64 @@ pub fn acquire_proxy_token(
 ) -> Result<cache::CachedTokenRecord> {
     let key = cache::profile_cache_key(config_path, profile_name, profile);
     let lock_key = cache::session_lock_key(config_path, profile_name, profile);
-    cache::with_profile_lock(cache_dir, &lock_key, || {
+    let lock_dir = cache::session_lock_dir(cache_dir, profile)?;
+    cache::with_profile_lock(&lock_dir, &lock_key, || {
         let now = unix_now_secs()?;
-        if !force_refresh
-            && let Some(cached) = cache::read_cached_token_unlocked(cache_dir, &key)?
-            && now.saturating_add(profile.refresh_leeway_secs) < cached.expires_at_unix_secs
-        {
-            return Ok(cached);
-        }
+        let cached_opt = if force_refresh {
+            None
+        } else {
+            cache::read_cached_token_unlocked(cache_dir, &key)?
+        };
 
         let agent = build_agent();
-        let assertion = match &profile.assertion_source {
+        let (assertion, oidc_session_generation) = match &profile.assertion_source {
             AssertionSource::Command(argv) => {
+                if let Some(cached) = cached_opt
+                    && now.saturating_add(profile.refresh_leeway_secs) < cached.expires_at_unix_secs
+                {
+                    return Ok(cached);
+                }
                 // Deliberately never touch keyring for external assertion commands.
-                config::run_assertion_command(argv)?
+                (config::run_assertion_command(argv)?, None)
             }
             AssertionSource::File(path) => {
+                if let Some(cached) = cached_opt
+                    && now.saturating_add(profile.refresh_leeway_secs) < cached.expires_at_unix_secs
+                {
+                    return Ok(cached);
+                }
                 // Deliberately never touch keyring for assertion files.
-                config::read_assertion_file(path)?
+                (config::read_assertion_file(path)?, None)
             }
             AssertionSource::Oidc(oidc) => {
                 let scope = cache::oidc_session_scope(config_path, profile_name, oidc);
                 let store = OidcSecretStore::new(&scope, profile.keyring_backend, cache_dir);
-                refresh_oidc_assertion(
+                let secrets = store.load_oidc_secrets()?;
+                let current_gen = secrets.as_ref().and_then(|s| s.session_generation.clone());
+                if let Some(cached) = cached_opt {
+                    if current_gen.is_some()
+                        && cached.oidc_session_generation == current_gen
+                        && now.saturating_add(profile.refresh_leeway_secs)
+                            < cached.expires_at_unix_secs
+                    {
+                        return Ok(cached);
+                    }
+                    let _ = cache::clear_cached_token(cache_dir, &key);
+                }
+                refresh_oidc_assertion_with_loaded(
                     &agent,
                     oidc,
                     profile.allow_insecure_http,
                     profile.refresh_leeway_secs,
                     &store,
+                    secrets,
                 )?
             }
         };
 
         let exchange = exchange_proxy_token(&agent, &assertion, profile)?;
-        let fresh = build_token_cache_record(exchange, unix_now_secs()?, profile);
+        let fresh =
+            build_token_cache_record(exchange, unix_now_secs()?, profile, oidc_session_generation);
         cache::write_cached_token_unlocked(cache_dir, &key, &fresh)?;
         Ok(fresh)
     })

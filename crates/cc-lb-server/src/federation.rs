@@ -82,6 +82,7 @@ pub enum TokenExchangeError {
     Disabled,
     RateLimited { retry_after_secs: u64 },
     UnsupportedGrantType,
+    PayloadTooLarge(&'static str),
     InvalidRequest(&'static str),
     InvalidGrant(&'static str),
     AccessDenied(&'static str),
@@ -93,6 +94,7 @@ impl TokenExchangeError {
         match self {
             Self::Disabled | Self::AccessDenied(_) => StatusCode::FORBIDDEN,
             Self::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
+            Self::PayloadTooLarge(_) => StatusCode::PAYLOAD_TOO_LARGE,
             Self::UnsupportedGrantType | Self::InvalidRequest(_) | Self::InvalidGrant(_) => {
                 StatusCode::BAD_REQUEST
             }
@@ -105,7 +107,7 @@ impl TokenExchangeError {
             Self::Disabled | Self::AccessDenied(_) => "access_denied",
             Self::RateLimited { .. } | Self::TemporarilyUnavailable(_) => "temporarily_unavailable",
             Self::UnsupportedGrantType => "unsupported_grant_type",
-            Self::InvalidRequest(_) => "invalid_request",
+            Self::PayloadTooLarge(_) | Self::InvalidRequest(_) => "invalid_request",
             Self::InvalidGrant(_) => "invalid_grant",
         }
     }
@@ -117,7 +119,10 @@ impl TokenExchangeError {
             Self::UnsupportedGrantType => {
                 "grant_type must be urn:ietf:params:oauth:grant-type:jwt-bearer"
             }
-            Self::InvalidRequest(msg) | Self::InvalidGrant(msg) | Self::AccessDenied(msg) => msg,
+            Self::PayloadTooLarge(msg)
+            | Self::InvalidRequest(msg)
+            | Self::InvalidGrant(msg)
+            | Self::AccessDenied(msg) => msg,
             Self::TemporarilyUnavailable(msg) => msg,
         }
     }
@@ -135,6 +140,7 @@ impl TokenExchangeError {
             Self::Disabled => "disabled",
             Self::RateLimited { .. } => "rate_limited",
             Self::UnsupportedGrantType => "unsupported_grant_type",
+            Self::PayloadTooLarge(_) => "payload_too_large",
             Self::InvalidRequest(_) => "invalid_request",
             Self::InvalidGrant(_) => "invalid_grant",
             Self::AccessDenied(_) => "access_denied",
@@ -239,6 +245,26 @@ struct JwksCacheKey {
     allow_loopback_http: bool,
 }
 
+impl JwksCacheKey {
+    fn generation(&self) -> (u64, u64) {
+        (self.created_at_unix_secs, self.revision)
+    }
+}
+
+struct ReconcileFlightGuard<'a> {
+    slot: &'a Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
+    tx: Option<tokio::sync::watch::Sender<bool>>,
+}
+
+impl Drop for ReconcileFlightGuard<'_> {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(true);
+        }
+    }
+}
+
 struct RejectAuditBucket {
     tokens: u32,
     burst: u32,
@@ -320,10 +346,18 @@ impl ExchangeRejectionGuard {
     }
 
     fn record_suppressed(&self, count: u64) {
-        if count > 0 {
+        self.restore_unflushed_suppressed(0, count);
+    }
+
+    fn restore_unflushed_suppressed(&self, prior_suppressed: u64, newly_failed: u64) {
+        let total_restore = prior_suppressed.saturating_add(newly_failed);
+        if total_restore > 0 {
             self.suppressed_audit_count
-                .fetch_add(count, Ordering::Relaxed);
-            metrics::counter!("cclb_federation_exchange_audit_suppressed_total").increment(count);
+                .fetch_add(total_restore, Ordering::Relaxed);
+        }
+        if newly_failed > 0 {
+            metrics::counter!("cclb_federation_exchange_audit_suppressed_total")
+                .increment(newly_failed);
         }
     }
 }
@@ -348,8 +382,7 @@ impl ClaimedExchangeRejectAudit<'_> {
 impl Drop for ClaimedExchangeRejectAudit<'_> {
     fn drop(&mut self) {
         if !self.settled {
-            self.guard
-                .record_suppressed(self.suppressed.saturating_add(1));
+            self.guard.restore_unflushed_suppressed(self.suppressed, 1);
         }
     }
 }
@@ -365,7 +398,7 @@ pub struct FederationService {
     rejection_guard: ExchangeRejectionGuard,
     reconcile_trigger: Option<ReconcileCallback>,
     serving_view_loader: Option<ServingViewLoader>,
-    reconcile_gate: tokio::sync::Mutex<()>,
+    reconcile_inflight: Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
 }
 
 impl FederationService {
@@ -387,7 +420,7 @@ impl FederationService {
             rejection_guard: ExchangeRejectionGuard::new(DEFAULT_REJECT_DELAY),
             reconcile_trigger,
             serving_view_loader: None,
-            reconcile_gate: tokio::sync::Mutex::new(()),
+            reconcile_inflight: Mutex::new(None),
         }
     }
 
@@ -713,6 +746,41 @@ impl FederationService {
             }
         };
 
+        let audit_now = unix_secs(self.clock.now());
+        if exp <= audit_now {
+            return Err(self
+                .record_failure_and_audit_with_rule(
+                    TokenExchangeError::InvalidGrant("OIDC assertion expired"),
+                    Some(&issuer.issuer_url),
+                    Some(&issuer.id),
+                    Some(&matched_rule.id),
+                    Some(&claims.sub),
+                    claims.email.as_deref(),
+                )
+                .await);
+        }
+        let audit_expires_in = exp - audit_now;
+
+        self.append_exchange_audit(
+            audit_now,
+            &principal_id_str,
+            &issuer.issuer_url,
+            &claims.sub,
+            claims.email.as_deref(),
+            StatusCode::OK,
+            json!({
+                "issuer_id": issuer.id,
+                "rule_id": matched_rule.id,
+                "mapping_mode": matched_rule.mapping_mode,
+                "jit_created": created_new_principal,
+                "kid": signing_key.kid(),
+                "jti": jti,
+                "expires_in": audit_expires_in,
+                "outcome": "issued",
+            }),
+        )
+        .await;
+
         let response_now = unix_secs(self.clock.now());
         if exp <= response_now {
             return Err(self
@@ -727,26 +795,6 @@ impl FederationService {
                 .await);
         }
         let expires_in = exp - response_now;
-
-        self.append_exchange_audit(
-            response_now,
-            &principal_id_str,
-            &issuer.issuer_url,
-            &claims.sub,
-            claims.email.as_deref(),
-            StatusCode::OK,
-            json!({
-                "issuer_id": issuer.id,
-                "rule_id": matched_rule.id,
-                "mapping_mode": matched_rule.mapping_mode,
-                "jit_created": created_new_principal,
-                "kid": signing_key.kid(),
-                "jti": jti,
-                "expires_in": expires_in,
-                "outcome": "issued",
-            }),
-        )
-        .await;
         metrics::counter!("cclb_federation_exchange_total", "outcome" => "issued").increment(1);
 
         Ok(TokenExchangeResponse {
@@ -774,21 +822,48 @@ impl FederationService {
             ServingViewState::NotReady => {}
         }
 
-        let _gate = self.reconcile_gate.lock().await;
-        // Re-check after acquiring the single-flight lock so concurrent callers
-        // coalesce onto the prior refresh without triggering duplicate reconciles.
-        match inspect_serving_view(&loader(), principal_id, kid) {
-            ServingViewState::Ready => return Ok(()),
-            ServingViewState::PrincipalDisabled => {
-                return Err(TokenExchangeError::AccessDenied(
-                    "federated principal is disabled",
-                ));
-            }
-            ServingViewState::NotReady => {}
+        let deadline = tokio::time::Instant::now() + SERVING_VIEW_RECONCILE_TIMEOUT;
+        enum Role<'a> {
+            Leader(ReconcileFlightGuard<'a>),
+            Waiter(tokio::sync::watch::Receiver<bool>),
         }
 
-        if let Some(trigger) = self.reconcile_trigger.as_ref() {
-            let _ = tokio::time::timeout(SERVING_VIEW_RECONCILE_TIMEOUT, trigger()).await;
+        let role = {
+            let mut slot = self.reconcile_inflight.lock();
+            match inspect_serving_view(&loader(), principal_id, kid) {
+                ServingViewState::Ready => return Ok(()),
+                ServingViewState::PrincipalDisabled => {
+                    return Err(TokenExchangeError::AccessDenied(
+                        "federated principal is disabled",
+                    ));
+                }
+                ServingViewState::NotReady => {}
+            }
+            if let Some(existing_rx) = slot.as_ref() {
+                Role::Waiter(existing_rx.clone())
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                *slot = Some(rx);
+                Role::Leader(ReconcileFlightGuard {
+                    slot: &self.reconcile_inflight,
+                    tx: Some(tx),
+                })
+            }
+        };
+
+        match role {
+            Role::Leader(flight_guard) => {
+                if let Some(trigger) = self.reconcile_trigger.as_ref() {
+                    let _ = tokio::time::timeout_at(deadline, trigger()).await;
+                }
+                drop(flight_guard);
+            }
+            Role::Waiter(mut rx) => {
+                let _ = tokio::time::timeout_at(deadline, async move {
+                    let _ = rx.wait_for(|&done| done).await;
+                })
+                .await;
+            }
         }
 
         match inspect_serving_view(&loader(), principal_id, kid) {
@@ -800,6 +875,11 @@ impl FederationService {
                 "federation state not yet active in serving view",
             )),
         }
+    }
+
+    pub async fn record_rejected_request(&self, err: TokenExchangeError) -> TokenExchangeError {
+        self.record_failure_and_audit(err, None, None, None, None)
+            .await
     }
 
     async fn record_failure_and_audit(
@@ -840,6 +920,7 @@ impl FederationService {
             err,
             TokenExchangeError::Disabled
                 | TokenExchangeError::UnsupportedGrantType
+                | TokenExchangeError::PayloadTooLarge(_)
                 | TokenExchangeError::InvalidRequest(_)
                 | TokenExchangeError::InvalidGrant(_)
                 | TokenExchangeError::AccessDenied(_)
@@ -955,8 +1036,12 @@ impl FederationService {
             });
             Arc::clone(entry.value())
         };
-        self.jwks_caches
-            .retain(|existing, _| existing.issuer_id != issuer.id || existing == &key);
+        let current_gen = key.generation();
+        self.jwks_caches.retain(|existing, _| {
+            existing.issuer_id != issuer.id
+                || existing == &key
+                || existing.generation() > current_gen
+        });
         cache
     }
 
@@ -1726,5 +1811,105 @@ mod tests {
             rollup_found,
             "expected suppressed_count in denial audit rollup"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_issuer_lookup_does_not_evict_newer_jwks_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_sqlite_for_fed_tests(&dir).await;
+        let aead = Arc::new(AeadService::from_master_key([0x24; 32]));
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let svc = FederationService::new(
+            storage,
+            aead,
+            clock,
+            FederationServiceConfig::default(),
+            None,
+        );
+
+        let (_, jwks_old) = p256_key_and_jwks("k-old");
+        let (_, jwks_new) = p256_key_and_jwks("k-new");
+        let old_issuer = cc_lb_storage_api::FederationIssuerRecord {
+            id: "iss-gen".to_owned(),
+            name: "gen".to_owned(),
+            issuer_url: "https://gen.example.com".to_owned(),
+            jwks_uri: None,
+            inline_jwks: Some(jwks_old),
+            audiences: vec!["cc-lb".to_owned()],
+            enabled: true,
+            seeded_by_config: false,
+            revision: 0,
+            created_at_unix_secs: 1_700_000_000,
+            updated_at_unix_secs: 1_700_000_000,
+        };
+        let mut new_issuer = old_issuer.clone();
+        new_issuer.revision = 1;
+        new_issuer.inline_jwks = Some(jwks_new);
+
+        let newer_first = svc.jwks_cache_for_issuer(&new_issuer, false);
+        let _older_call = svc.jwks_cache_for_issuer(&old_issuer, false);
+        let newer_again = svc.jwks_cache_for_issuer(&new_issuer, false);
+        assert!(
+            Arc::ptr_eq(&newer_first, &newer_again),
+            "older issuer call must not evict newer revision's JWKS cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_serving_view_waiters_coalesce_without_retry_cascade() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_sqlite_for_fed_tests(&dir).await;
+        let aead = Arc::new(AeadService::from_master_key([0x25; 32]));
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let reconcile_calls = Arc::new(AtomicU64::new(0));
+        let calls_ref = Arc::clone(&reconcile_calls);
+        let trigger: ReconcileCallback = Arc::new(move || {
+            let calls = Arc::clone(&calls_ref);
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::AcqRel);
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            })
+        });
+        let svc = Arc::new(
+            FederationService::new(
+                storage,
+                aead,
+                clock,
+                FederationServiceConfig::default(),
+                Some(trigger),
+            )
+            .with_serving_view_loader(Arc::new(|| {
+                Arc::new(PrincipalView::for_tests(
+                    "unrelated",
+                    true,
+                    Vec::new(),
+                    Vec::new(),
+                    std::collections::HashMap::new(),
+                ))
+            })),
+        );
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..6 {
+            let s = Arc::clone(&svc);
+            tasks.spawn(async move { s.ensure_serving_view_ready("missing-p", "missing-k").await });
+        }
+        while let Some(res) = tasks.join_next().await {
+            let err = res.unwrap().unwrap_err();
+            assert_eq!(err.status_code(), StatusCode::SERVICE_UNAVAILABLE);
+        }
+        assert_eq!(
+            reconcile_calls.load(Ordering::Acquire),
+            1,
+            "failed in-flight reconcile must not chain retries for coalesced waiters"
+        );
+    }
+
+    #[test]
+    fn restore_unflushed_suppressed_preserves_total_count() {
+        let guard = ExchangeRejectionGuard::new(Duration::ZERO);
+        guard.record_suppressed(3);
+        guard.restore_unflushed_suppressed(3, 1);
+        assert_eq!(guard.suppressed_audit_count.load(Ordering::Relaxed), 7);
     }
 }

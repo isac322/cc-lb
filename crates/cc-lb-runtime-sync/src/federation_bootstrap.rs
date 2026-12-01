@@ -73,41 +73,36 @@ pub async fn bootstrap_federation_config(
                 .map_err(|e| format!("lookup federation issuer {id}: {e}"))?,
             None => None,
         };
-        if let Some(existing) = existing_by_id {
-            record_issuer_alias(
-                &mut issuer_aliases,
-                &mut ambiguous_aliases,
-                existing.id.clone(),
-                existing.id.clone(),
-            );
-            record_issuer_alias(
-                &mut issuer_aliases,
-                &mut ambiguous_aliases,
-                issuer.name.clone(),
-                existing.id,
-            );
-            continue;
-        }
-        if let Some(existing) = storage
+        let existing_by_url = storage
             .get_federation_issuer_by_url(&issuer.issuer_url)
             .await
-            .map_err(|e| format!("lookup federation issuer by url {}: {e}", issuer.issuer_url))?
-        {
-            if let Some(id) = issuer.id.as_ref() {
+            .map_err(|e| format!("lookup federation issuer by url {}: {e}", issuer.issuer_url))?;
+
+        match (existing_by_id, existing_by_url) {
+            (Some(by_id), Some(by_url)) if by_id.id != by_url.id => {
+                return Err(format!(
+                    "federation issuer '{}' conflicts with persisted issuers: id '{}' matches '{}' while issuer_url '{}' matches '{}'",
+                    issuer.name, by_id.id, by_id.issuer_url, issuer.issuer_url, by_url.id
+                ));
+            }
+            (Some(existing), _) | (None, Some(existing)) => {
+                if let Some(id) = issuer.id.as_ref() {
+                    record_issuer_alias(
+                        &mut issuer_aliases,
+                        &mut ambiguous_aliases,
+                        id.clone(),
+                        existing.id.clone(),
+                    );
+                }
                 record_issuer_alias(
                     &mut issuer_aliases,
                     &mut ambiguous_aliases,
-                    id.clone(),
-                    existing.id.clone(),
+                    issuer.name.clone(),
+                    existing.id,
                 );
+                continue;
             }
-            record_issuer_alias(
-                &mut issuer_aliases,
-                &mut ambiguous_aliases,
-                issuer.name.clone(),
-                existing.id,
-            );
-            continue;
+            (None, None) => {}
         }
 
         let create = FederationIssuerCreate {
@@ -141,25 +136,41 @@ pub async fn bootstrap_federation_config(
                 );
             }
             Err(StorageError::Conflict { .. }) => {
-                if let Some(existing) = storage
+                let existing_by_id = match issuer.id.as_deref() {
+                    Some(id) => storage
+                        .get_federation_issuer(id)
+                        .await
+                        .map_err(|e| format!("reload conflicted federation issuer {id}: {e}"))?,
+                    None => None,
+                };
+                let existing_by_url = storage
                     .get_federation_issuer_by_url(&issuer.issuer_url)
                     .await
-                    .map_err(|e| format!("reload conflicted federation issuer: {e}"))?
-                {
-                    if let Some(id) = issuer.id.as_ref() {
+                    .map_err(|e| format!("reload conflicted federation issuer: {e}"))?;
+                match (existing_by_id, existing_by_url) {
+                    (Some(by_id), Some(by_url)) if by_id.id != by_url.id => {
+                        return Err(format!(
+                            "federation issuer '{}' conflicts with persisted issuers: id '{}' matches '{}' while issuer_url '{}' matches '{}'",
+                            issuer.name, by_id.id, by_id.issuer_url, issuer.issuer_url, by_url.id
+                        ));
+                    }
+                    (Some(existing), _) | (None, Some(existing)) => {
+                        if let Some(id) = issuer.id.as_ref() {
+                            record_issuer_alias(
+                                &mut issuer_aliases,
+                                &mut ambiguous_aliases,
+                                id.clone(),
+                                existing.id.clone(),
+                            );
+                        }
                         record_issuer_alias(
                             &mut issuer_aliases,
                             &mut ambiguous_aliases,
-                            id.clone(),
-                            existing.id.clone(),
+                            issuer.name.clone(),
+                            existing.id,
                         );
                     }
-                    record_issuer_alias(
-                        &mut issuer_aliases,
-                        &mut ambiguous_aliases,
-                        issuer.name.clone(),
-                        existing.id,
-                    );
+                    (None, None) => {}
                 }
             }
             Err(err) => {
@@ -470,6 +481,87 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("ambiguous"), "unexpected error: {err}");
+        assert!(
+            storage
+                .list_federation_rules(None)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_conflicting_persisted_issuer_id_and_url_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_test_sqlite(&dir).await;
+
+        storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("issuer-id-owner".to_owned()),
+                    name: "Issuer One".to_owned(),
+                    issuer_url: "https://one.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("issuer-url-owner".to_owned()),
+                    name: "Issuer Two".to_owned(),
+                    issuer_url: "https://two.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        let cfg = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: vec![FederationIssuerBootstrapConfig {
+                id: Some("issuer-id-owner".to_owned()),
+                name: "Issuer Conflict".to_owned(),
+                issuer_url: "https://two.example.com".to_owned(),
+                jwks_uri: None,
+                inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                audiences: vec!["cc-lb".to_owned()],
+                enabled: true,
+            }],
+            rules: vec![FederationRuleBootstrapConfig {
+                id: Some("rule-conflict".to_owned()),
+                issuer_id: "issuer-id-owner".to_owned(),
+                name: "conflict-rule".to_owned(),
+                match_claims: FederationMatchClaimsConfig::default(),
+                mapping_mode: FederationMappingModeConfig::JitHuman,
+                target_principal_id: None,
+                target_principal_name: None,
+                jit_template: Some(FederationJitTemplateConfig::default()),
+                token_ttl_secs: 900,
+                enabled: true,
+            }],
+        };
+
+        let err = bootstrap_federation_config(&storage, &cfg, 1_700_000_010)
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("conflicts with persisted issuers"),
+            "unexpected error: {err}"
+        );
         assert!(
             storage
                 .list_federation_rules(None)

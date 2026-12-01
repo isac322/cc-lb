@@ -59,6 +59,7 @@ pub fn build_token_cache_record(
     exchange: ProxyTokenExchange,
     now_secs: u64,
     profile: &ProfileConfig,
+    oidc_session_generation: Option<String>,
 ) -> CachedTokenRecord {
     use secrecy::ExposeSecret;
     let jwt_exp = extract_jwt_exp_unix_secs(exchange.access_token.expose_secret());
@@ -69,7 +70,21 @@ pub fn build_token_cache_record(
         expires_at_unix_secs,
         issued_at_unix_secs: now_secs,
         token_endpoint: profile.token_endpoint.clone(),
+        oidc_session_generation,
     }
+}
+
+pub fn generate_session_generation() -> Result<String> {
+    let mut bytes = [0u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| AuthCliError::Io("CSPRNG failure generating session generation".to_owned()))?;
+    let mut hex = String::with_capacity(32);
+    for b in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{b:02x}");
+    }
+    Ok(hex)
 }
 
 pub fn resolve_oidc_metadata(
@@ -330,7 +345,7 @@ pub(crate) fn next_poll_fits_deadline(
     poll_interval_secs: u64,
     deadline: u64,
 ) -> bool {
-    now_secs.saturating_add(poll_interval_secs) <= deadline
+    now_secs.saturating_add(poll_interval_secs) < deadline
 }
 
 pub fn login_device_code(
@@ -376,38 +391,51 @@ pub fn login_device_code(
     )
     .map_err(|e| AuthCliError::Io(format!("write device prompt: {e}")))?;
 
-    let start = unix_now_secs()?;
-    let deadline = start.saturating_add(device.expires_in.unwrap_or(600).min(1800));
-    let mut poll_interval = compute_initial_device_interval(device.interval);
-    // Allow faster test execution when explicitly overridden in local tests.
-    if let Ok(ms_raw) = std::env::var("CC_LB_AUTH_DEVICE_POLL_MS")
-        && let Ok(ms) = ms_raw.parse::<u64>()
-        && ms > 0
-        && ms <= 5_000
-    {
-        return poll_device_loop(
-            agent,
-            &meta.token_endpoint,
-            oidc,
-            &device.device_code,
-            Duration::from_millis(ms),
-            deadline,
-        );
-    }
+    poll_device_token_with_clock(
+        unix_now_secs,
+        std::thread::sleep,
+        || {
+            let token_form = [
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+                ("device_code", device.device_code.as_str()),
+                ("client_id", oidc.client_id.as_str()),
+            ];
+            post_form_bytes(agent, &meta.token_endpoint, &token_form)
+        },
+        device.interval,
+        device.expires_in,
+        oidc.use_access_token_assertion,
+    )
+}
+
+fn poll_device_token_with_clock<N, S, P>(
+    mut now_fn: N,
+    mut sleep_fn: S,
+    mut post_poll: P,
+    initial_interval: Option<u64>,
+    expires_in: Option<u64>,
+    use_access_token_assertion: bool,
+) -> Result<StoredOidcSecrets>
+where
+    N: FnMut() -> Result<u64>,
+    S: FnMut(Duration),
+    P: FnMut() -> Result<(u16, Vec<u8>)>,
+{
+    let start = now_fn()?;
+    let deadline = start.saturating_add(expires_in.unwrap_or(600).min(1800));
+    let mut poll_interval = compute_initial_device_interval(initial_interval);
 
     loop {
-        if !next_poll_fits_deadline(unix_now_secs()?, poll_interval, deadline) {
+        if !next_poll_fits_deadline(now_fn()?, poll_interval, deadline) {
             return Err(AuthCliError::Http("OIDC device code expired".to_owned()));
         }
-        std::thread::sleep(Duration::from_secs(poll_interval));
-        let token_form = [
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", device.device_code.as_str()),
-            ("client_id", oidc.client_id.as_str()),
-        ];
-        let (st, body) = post_form_bytes(agent, &meta.token_endpoint, &token_form)?;
+        sleep_fn(Duration::from_secs(poll_interval));
+        if now_fn()? >= deadline {
+            return Err(AuthCliError::Http("OIDC device code expired".to_owned()));
+        }
+        let (st, body) = post_poll()?;
         if st == 200 {
-            return parse_oidc_token_secrets(&body, oidc.use_access_token_assertion);
+            return parse_oidc_token_secrets(&body, use_access_token_assertion);
         }
         let err_body: DeviceTokenErrorBody =
             serde_json::from_slice(&body).unwrap_or(DeviceTokenErrorBody {
@@ -435,46 +463,6 @@ pub fn login_device_code(
     }
 }
 
-fn poll_device_loop(
-    agent: &Agent,
-    token_endpoint: &str,
-    oidc: &OidcProfileConfig,
-    device_code: &str,
-    interval: Duration,
-    deadline: u64,
-) -> Result<StoredOidcSecrets> {
-    loop {
-        if unix_now_secs()? > deadline {
-            return Err(AuthCliError::Http("OIDC device code expired".to_owned()));
-        }
-        std::thread::sleep(interval);
-        let token_form = [
-            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
-            ("device_code", device_code),
-            ("client_id", oidc.client_id.as_str()),
-        ];
-        let (st, body) = post_form_bytes(agent, token_endpoint, &token_form)?;
-        if st == 200 {
-            return parse_oidc_token_secrets(&body, oidc.use_access_token_assertion);
-        }
-        let err_body: DeviceTokenErrorBody =
-            serde_json::from_slice(&body).unwrap_or(DeviceTokenErrorBody {
-                error: None,
-                error_description: None,
-            });
-        match err_body.error.as_deref() {
-            Some("authorization_pending") | Some("slow_down") => continue,
-            _ => {
-                return Err(AuthCliError::Http(format_oauth_error(
-                    "device token polling",
-                    st,
-                    &body,
-                )));
-            }
-        }
-    }
-}
-
 pub fn refresh_oidc_assertion(
     agent: &Agent,
     oidc: &OidcProfileConfig,
@@ -482,7 +470,27 @@ pub fn refresh_oidc_assertion(
     refresh_leeway_secs: u64,
     store: &OidcSecretStore,
 ) -> Result<SecretString> {
-    let secrets = store.load_oidc_secrets()?.ok_or_else(|| {
+    let loaded = store.load_oidc_secrets()?;
+    let (tok, _) = refresh_oidc_assertion_with_loaded(
+        agent,
+        oidc,
+        allow_insecure_http,
+        refresh_leeway_secs,
+        store,
+        loaded,
+    )?;
+    Ok(tok)
+}
+
+pub fn refresh_oidc_assertion_with_loaded(
+    agent: &Agent,
+    oidc: &OidcProfileConfig,
+    allow_insecure_http: bool,
+    refresh_leeway_secs: u64,
+    store: &OidcSecretStore,
+    loaded: Option<StoredOidcSecrets>,
+) -> Result<(SecretString, Option<String>)> {
+    let secrets = loaded.ok_or_else(|| {
         AuthCliError::Config("no OIDC session stored; run `cc-lb-auth login` first".to_owned())
     })?;
     let now = unix_now_secs()?;
@@ -490,7 +498,10 @@ pub fn refresh_oidc_assertion(
         && let Some(exp) = extract_jwt_exp_unix_secs(existing_id_token)
         && now.saturating_add(refresh_leeway_secs) < exp
     {
-        return Ok(SecretString::from(existing_id_token.to_owned()));
+        return Ok((
+            SecretString::from(existing_id_token.to_owned()),
+            secrets.session_generation,
+        ));
     }
 
     if let Some(refresh_token) = secrets.refresh_token.as_deref() {
@@ -508,7 +519,8 @@ pub fn refresh_oidc_assertion(
                 &bytes,
             )));
         }
-        let refreshed = parse_oidc_token_secrets(&bytes, oidc.use_access_token_assertion)?;
+        let refreshed = parse_oidc_refresh_response(&bytes, oidc.use_access_token_assertion)?;
+        let session_generation = secrets.session_generation.clone();
         let updated = StoredOidcSecrets {
             refresh_token: refreshed
                 .refresh_token
@@ -517,25 +529,20 @@ pub fn refresh_oidc_assertion(
                 .id_token
                 .clone()
                 .or_else(|| secrets.id_token.clone()),
+            session_generation: session_generation.clone(),
         };
-        // Persist rotated refresh_token even when the provider omits a fresh id_token.
+        // Persist rotated refresh_token before checking whether an assertion is usable.
         store.save_oidc_secrets(&updated)?;
-        if let Some(id_tok) = refreshed.id_token {
-            return Ok(SecretString::from(id_tok));
-        }
-        if let Some(existing_id_tok) = secrets.id_token
-            && extract_jwt_exp_unix_secs(&existing_id_tok)
-                .is_none_or(|exp| unix_now_secs().is_ok_and(|now| now < exp))
-        {
-            return Ok(SecretString::from(existing_id_tok));
-        }
-        return Err(AuthCliError::Protocol(
-            "OIDC refresh response omitted id_token".to_owned(),
-        ));
+        return select_usable_refreshed_assertion(
+            refreshed.id_token,
+            secrets.id_token,
+            session_generation,
+            now_fn_secs(),
+        );
     }
 
     if let Some(id_token) = secrets.id_token {
-        return Ok(SecretString::from(id_token));
+        return Ok((SecretString::from(id_token), secrets.session_generation));
     }
     Err(AuthCliError::Config(
         "stored OIDC session has neither refresh_token nor id_token; re-run `cc-lb-auth login`"
@@ -543,7 +550,11 @@ pub fn refresh_oidc_assertion(
     ))
 }
 
-fn parse_oidc_token_secrets(
+fn now_fn_secs() -> u64 {
+    unix_now_secs().unwrap_or(u64::MAX)
+}
+
+fn parse_oidc_refresh_response(
     bytes: &[u8],
     use_access_token_assertion: bool,
 ) -> Result<StoredOidcSecrets> {
@@ -554,15 +565,43 @@ fn parse_oidc_token_secrets(
     } else {
         parsed.id_token
     };
-    if parsed.refresh_token.is_none() && assertion.is_none() {
+    Ok(StoredOidcSecrets {
+        refresh_token: parsed.refresh_token,
+        id_token: assertion,
+        session_generation: None,
+    })
+}
+
+fn select_usable_refreshed_assertion(
+    refreshed_assertion: Option<String>,
+    cached_id_token: Option<String>,
+    session_generation: Option<String>,
+    now: u64,
+) -> Result<(SecretString, Option<String>)> {
+    if let Some(id_tok) = refreshed_assertion {
+        return Ok((SecretString::from(id_tok), session_generation));
+    }
+    if let Some(existing_id_tok) = cached_id_token
+        && extract_jwt_exp_unix_secs(&existing_id_tok).is_none_or(|exp| now < exp)
+    {
+        return Ok((SecretString::from(existing_id_tok), session_generation));
+    }
+    Err(AuthCliError::Protocol(
+        "OIDC refresh response omitted id_token".to_owned(),
+    ))
+}
+
+fn parse_oidc_token_secrets(
+    bytes: &[u8],
+    use_access_token_assertion: bool,
+) -> Result<StoredOidcSecrets> {
+    let parsed = parse_oidc_refresh_response(bytes, use_access_token_assertion)?;
+    if parsed.refresh_token.is_none() && parsed.id_token.is_none() {
         return Err(AuthCliError::Protocol(
             "OIDC token response contained neither refresh_token nor usable id_token".to_owned(),
         ));
     }
-    Ok(StoredOidcSecrets {
-        refresh_token: parsed.refresh_token,
-        id_token: assertion,
-    })
+    Ok(parsed)
 }
 
 fn try_open_browser(url: &str) {
@@ -589,8 +628,74 @@ mod tests {
         assert_eq!(compute_initial_device_interval(Some(45)), 45);
         assert_eq!(advance_device_interval_slow_down(60), 65);
         assert_eq!(advance_device_interval_slow_down(65), 70);
-        assert!(next_poll_fits_deadline(100, 15, 115));
+        assert!(next_poll_fits_deadline(100, 14, 115));
+        assert!(!next_poll_fits_deadline(100, 15, 115));
         assert!(!next_poll_fits_deadline(101, 15, 115));
+    }
+
+    #[test]
+    fn poll_device_token_with_clock_enforces_deadline_before_sleep_and_request() {
+        // 1. Pre-sleep boundary: start=100, expires_in=10 (deadline=110), interval=10 -> 100+10 < 110 is false, 0 HTTP polls.
+        let mut sleeps = Vec::new();
+        let mut http_calls = 0usize;
+        let err = poll_device_token_with_clock(
+            || Ok(100),
+            |d| sleeps.push(d.as_secs()),
+            || {
+                http_calls += 1;
+                Ok((200, br#"{"id_token":"tok"}"#.to_vec()))
+            },
+            Some(10),
+            Some(10),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("expired"));
+        assert!(sleeps.is_empty());
+        assert_eq!(http_calls, 0);
+
+        // 2. Waking at/past deadline skips HTTP request even if pre-sleep check passed.
+        let mut ticks = [100_u64, 100, 110].into_iter();
+        let mut woken_http_calls = 0usize;
+        let wake_err = poll_device_token_with_clock(
+            || Ok(ticks.next().unwrap_or(110)),
+            |_| {},
+            || {
+                woken_http_calls += 1;
+                Ok((200, br#"{"id_token":"tok"}"#.to_vec()))
+            },
+            Some(5),
+            Some(10),
+            false,
+        )
+        .unwrap_err();
+        assert!(wake_err.to_string().contains("expired"));
+        assert_eq!(woken_http_calls, 0);
+
+        // 3. Unbounded slow_down adds +5s repeatedly before succeeding.
+        let now = std::cell::Cell::new(1_000_u64);
+        let mut delays = Vec::new();
+        let mut attempt = 0usize;
+        let res = poll_device_token_with_clock(
+            || Ok(now.get()),
+            |d| {
+                delays.push(d.as_secs());
+                now.set(now.get().saturating_add(d.as_secs()));
+            },
+            || {
+                attempt += 1;
+                match attempt {
+                    1 | 2 => Ok((400, br#"{"error":"slow_down"}"#.to_vec())),
+                    _ => Ok((200, br#"{"refresh_token":"rt","id_token":"idt"}"#.to_vec())),
+                }
+            },
+            Some(60),
+            Some(600),
+            false,
+        )
+        .unwrap();
+        assert_eq!(delays, vec![60, 65, 70]);
+        assert_eq!(res.id_token.as_deref(), Some("idt"));
     }
 
     #[test]
@@ -602,5 +707,35 @@ mod tests {
 
         let opt_in = parse_oidc_token_secrets(json, true).unwrap();
         assert_eq!(opt_in.id_token.as_deref(), Some("opaque-at"));
+    }
+
+    #[test]
+    fn refresh_merges_omitted_id_token_response_with_valid_cached_id_token() {
+        // Provider rotates refresh_token and omits id_token in response (e.g., inside leeway).
+        let json = br#"{"refresh_token":"rt-rotated","access_token":"opaque-at"}"#;
+        let parsed = parse_oidc_refresh_response(json, false).unwrap();
+        assert_eq!(parsed.refresh_token.as_deref(), Some("rt-rotated"));
+        assert_eq!(parsed.id_token, None);
+
+        // Merge with an unexpired cached id_token (exp=2000, now=1500) succeeds.
+        use base64::Engine as _;
+        let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"{}");
+        let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"exp":2000}"#);
+        let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"sig");
+        let cached_jwt = format!("{hdr}.{pay}.{sig}");
+        let (tok, _) = select_usable_refreshed_assertion(
+            parsed.id_token,
+            Some(cached_jwt.clone()),
+            Some("gen-1".to_owned()),
+            1500,
+        )
+        .unwrap();
+        use secrecy::ExposeSecret as _;
+        assert_eq!(tok.expose_secret(), cached_jwt);
+
+        // Expired cached id_token (exp=2000, now=2000) is rejected.
+        let expired_err =
+            select_usable_refreshed_assertion(None, Some(cached_jwt), None, 2000).unwrap_err();
+        assert!(expired_err.to_string().contains("omitted id_token"));
     }
 }

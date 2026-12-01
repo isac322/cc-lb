@@ -436,6 +436,7 @@ fn jose_crit_headers_are_rejected_in_compact_jwt() {
         r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":["exp"]}"#,
         r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":["x-custom"]}"#,
         r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":[]}"#,
+        r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":null}"#,
         r#"{"alg":"EdDSA","kid":"k1","typ":"at+jwt","crit":"invalid"}"#,
     ] {
         let h = URL_SAFE_NO_PAD.encode(header.as_bytes());
@@ -445,9 +446,6 @@ fn jose_crit_headers_are_rejected_in_compact_jwt() {
         let err = CompactJwt::parse(&tok, MAX_COMPACT_JWT_BYTES)
             .err()
             .expect("crit header must be rejected");
-        assert!(matches!(
-            err,
-            JwsError::UnsupportedCriticalHeader | JwsError::MalformedToken
-        ));
+        assert_eq!(err, JwsError::UnsupportedCriticalHeader);
     }
 }

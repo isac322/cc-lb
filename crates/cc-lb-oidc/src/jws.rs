@@ -71,8 +71,21 @@ pub struct JwtHeader {
     pub key_id: String,
     #[serde(rename = "typ", default)]
     pub typ: Option<String>,
-    #[serde(rename = "crit", default)]
-    pub crit: Option<Vec<String>>,
+    /// Tracks whether a JSON `crit` header key was present (including explicit `null`).
+    #[serde(
+        rename = "crit",
+        default,
+        deserialize_with = "deserialize_present_field"
+    )]
+    pub crit: Option<Option<sonic_rs::Value>>,
+}
+
+fn deserialize_present_field<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
 }
 
 pub struct CompactJwt<'a> {

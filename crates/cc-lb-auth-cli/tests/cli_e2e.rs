@@ -630,7 +630,6 @@ client_id = "cc-lb-cli-test"
     );
 
     let out = Command::new(bin_path())
-        .env("CC_LB_AUTH_DEVICE_POLL_MS", "20")
         .args([
             "login",
             "--config",
@@ -960,7 +959,6 @@ client_id = "{cid}"
 
     // 1. Login on cfg_a as acct-a, then fetch `token` -> should reuse unexpired id_token (0 refresh hits).
     let login_a = Command::new(bin_path())
-        .env("CC_LB_AUTH_DEVICE_POLL_MS", "10")
         .args([
             "login",
             "--config",
@@ -1010,7 +1008,6 @@ client_id = "{cid}"
     // 3. Re-login on cfg_a as acct-b invalidates cached proxy token, so `token` returns proxy_tok_b.
     *mode.lock().unwrap() = "acct-b".to_owned();
     let login_a2 = Command::new(bin_path())
-        .env("CC_LB_AUTH_DEVICE_POLL_MS", "10")
         .args([
             "login",
             "--config",
@@ -1038,5 +1035,31 @@ client_id = "{cid}"
         String::from_utf8(tok_a2.stdout).unwrap(),
         proxy_tok_b,
         "re-login must invalidate previous account's cached proxy token"
+    );
+
+    // 4. Deleting the OIDC secret (simulating logout from another --cache-dir sharing a native
+    //    keyring) must prevent stale cached proxy_tok_b from still being served.
+    for entry in std::fs::read_dir(&cache_dir).unwrap() {
+        let p = entry.unwrap().path();
+        if p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("oidc-") && n.ends_with(".secret.json"))
+        {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    let tok_after_remote_logout = Command::new(bin_path())
+        .args([
+            "token",
+            "--config",
+            cfg_a.to_str().unwrap(),
+            "--cache-dir",
+            cache_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !tok_after_remote_logout.status.success(),
+        "stale cached proxy token must be invalidated once OIDC session is cleared"
     );
 }

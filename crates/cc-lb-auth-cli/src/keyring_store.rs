@@ -31,6 +31,8 @@ pub enum KeyringBackend {
 pub struct StoredOidcSecrets {
     pub refresh_token: Option<String>,
     pub id_token: Option<String>,
+    #[serde(default)]
+    pub session_generation: Option<String>,
 }
 
 pub struct OidcSecretStore {
@@ -418,12 +420,13 @@ impl OidcSecretStore {
 fn canonical_linux_keyring() -> Result<linux_keyutils::KeyRing> {
     use linux_keyutils::{KeyRing, KeyRingIdentifier};
 
-    // Always resolve the UID's shared persistent (or user) keyring rather than the
-    // per-session keyring so logins and logouts across terminal sessions see the same credential.
-    KeyRing::get_persistent(KeyRingIdentifier::Session)
-        .or_else(|_| KeyRing::get_persistent(KeyRingIdentifier::User))
-        .or_else(|_| KeyRing::from_special_id(KeyRingIdentifier::User, false))
-        .map_err(|e| AuthCliError::Keyring(format!("init Linux persistent/user keyring: {e}")))
+    // Always resolve the UID's shared persistent keyring linked into the active session so
+    // logins and logouts across terminal sessions share one canonical credential with read possession.
+    KeyRing::get_persistent(KeyRingIdentifier::Session).map_err(|e| {
+        AuthCliError::Keyring(format!(
+            "Linux persistent kernel keyring unavailable ({e}); set keyring_backend = \"file-0600\" to store OIDC secrets in a 0600 file"
+        ))
+    })
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

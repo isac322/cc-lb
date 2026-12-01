@@ -695,22 +695,22 @@ pub(super) async fn oauth_token_exchange_handler(
     {
         Ok(collected) => collected.to_bytes(),
         Err(err) => {
-            if err.downcast_ref::<LengthLimitError>().is_some() {
-                return finalize_token_exchange_response(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    None,
-                    serde_json::json!({
-                        "error": "invalid_request",
-                        "error_description": "token exchange body exceeds 32 KiB limit",
-                    }),
-                );
-            }
+            let rej = if err.downcast_ref::<LengthLimitError>().is_some() {
+                crate::federation::TokenExchangeError::PayloadTooLarge(
+                    "token exchange body exceeds 32 KiB limit",
+                )
+            } else {
+                crate::federation::TokenExchangeError::InvalidRequest(
+                    "failed to read token exchange body",
+                )
+            };
+            let err = federation.record_rejected_request(rej).await;
             return finalize_token_exchange_response(
-                StatusCode::BAD_REQUEST,
-                None,
+                err.status_code(),
+                err.retry_after_secs(),
                 serde_json::json!({
-                    "error": "invalid_request",
-                    "error_description": "failed to read token exchange body",
+                    "error": err.oauth_error_code(),
+                    "error_description": err.error_description(),
                 }),
             );
         }
@@ -719,12 +719,15 @@ pub(super) async fn oauth_token_exchange_handler(
     let payload = match parse_token_exchange_payload(content_type.as_deref(), &body_bytes) {
         Ok(payload) => payload,
         Err(msg) => {
+            let err = federation
+                .record_rejected_request(crate::federation::TokenExchangeError::InvalidRequest(msg))
+                .await;
             return finalize_token_exchange_response(
-                StatusCode::BAD_REQUEST,
-                None,
+                err.status_code(),
+                err.retry_after_secs(),
                 serde_json::json!({
-                    "error": "invalid_request",
-                    "error_description": msg,
+                    "error": err.oauth_error_code(),
+                    "error_description": err.error_description(),
                 }),
             );
         }

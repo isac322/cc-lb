@@ -6,8 +6,9 @@ import {
   ShieldCheck,
   Trash2,
   Unlink,
+  X,
 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import {
   Badge,
@@ -162,7 +163,9 @@ interface RuleFormState {
   subPrefix: string;
   email: string;
   emailDomain: string;
-  groupsAnyText: string;
+  groupsAny: string[];
+  groupDraft: string;
+  groupsAnyDirty: boolean;
   allowUnverifiedEmail: boolean;
   tokenTtlSecs: string;
   enabled: boolean;
@@ -207,6 +210,28 @@ export function FederationPage() {
   const [deleteRuleError, setDeleteRuleError] =
     useState<DialogErrorState | null>(null);
 
+  const issuerModalSessionRef = useRef(0);
+  const deleteIssuerSessionRef = useRef(0);
+  const ruleModalSessionRef = useRef(0);
+  const deleteRuleSessionRef = useRef(0);
+
+  const setIssuerModalSession = (next: IssuerFormState | null) => {
+    issuerModalSessionRef.current += 1;
+    setIssuerModal(next);
+  };
+  const setDeleteIssuerSession = (next: FederationIssuer | null) => {
+    deleteIssuerSessionRef.current += 1;
+    setPendingDeleteIssuer(next);
+  };
+  const setRuleModalSession = (next: RuleFormState | null) => {
+    ruleModalSessionRef.current += 1;
+    setRuleModal(next);
+  };
+  const setDeleteRuleSession = (next: FederationRule | null) => {
+    deleteRuleSessionRef.current += 1;
+    setPendingDeleteRule(next);
+  };
+
   const [pendingUnlink, setPendingUnlink] =
     useState<FederationExternalIdentity | null>(null);
   const [rotateConfirmOpen, setRotateConfirmOpen] = useState(false);
@@ -240,7 +265,7 @@ export function FederationPage() {
   const openCreateIssuer = () => {
     setIssuerFormError(null);
     setIssuerReviewNote(null);
-    setIssuerModal({
+    setIssuerModalSession({
       mode: 'create',
       name: '',
       issuerUrl: '',
@@ -254,7 +279,7 @@ export function FederationPage() {
   const openEditIssuer = (issuer: FederationIssuer) => {
     setIssuerFormError(null);
     setIssuerReviewNote(null);
-    setIssuerModal({
+    setIssuerModalSession({
       mode: 'edit',
       issuer,
       name: issuer.name,
@@ -268,9 +293,30 @@ export function FederationPage() {
 
   const reloadLatestIssuerInModal = async () => {
     if (!issuerModal?.issuer) return;
+    const session = issuerModalSessionRef.current;
     const targetId = issuerModal.issuer.id;
-    const result = await issuersQuery.refetch();
-    const latest = (result.data?.issuers ?? []).find((i) => i.id === targetId);
+    let result: Awaited<ReturnType<typeof issuersQuery.refetch>>;
+    try {
+      result = await issuersQuery.refetch();
+    } catch {
+      if (issuerModalSessionRef.current !== session) return;
+      setIssuerFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before saving.',
+      });
+      setIssuerReviewNote(null);
+      return;
+    }
+    if (issuerModalSessionRef.current !== session) return;
+    if (result.isError || !result.data) {
+      setIssuerFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before saving.',
+      });
+      setIssuerReviewNote(null);
+      return;
+    }
+    const latest = result.data.issuers.find((i) => i.id === targetId);
     if (!latest) {
       setIssuerFormError({
         isStaleRevision: false,
@@ -340,7 +386,7 @@ export function FederationPage() {
         toast.success(`Updated issuer ${name}`);
       }
       setConflictBanner(null);
-      setIssuerModal(null);
+      setIssuerModalSession(null);
     } catch (error) {
       const classified = classifyDialogError(error, 'Failed to save issuer.');
       setIssuerFormError(classified);
@@ -352,12 +398,31 @@ export function FederationPage() {
 
   const reloadLatestDeleteIssuer = async () => {
     if (!pendingDeleteIssuer) return;
+    const session = deleteIssuerSessionRef.current;
     const targetId = pendingDeleteIssuer.id;
-    const result = await issuersQuery.refetch();
-    const latest = (result.data?.issuers ?? []).find((i) => i.id === targetId);
+    let result: Awaited<ReturnType<typeof issuersQuery.refetch>>;
+    try {
+      result = await issuersQuery.refetch();
+    } catch {
+      if (deleteIssuerSessionRef.current !== session) return;
+      setDeleteIssuerError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before deleting.',
+      });
+      return;
+    }
+    if (deleteIssuerSessionRef.current !== session) return;
+    if (result.isError || !result.data) {
+      setDeleteIssuerError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before deleting.',
+      });
+      return;
+    }
+    const latest = result.data.issuers.find((i) => i.id === targetId);
     if (!latest) {
       setDeleteIssuerError(null);
-      setPendingDeleteIssuer(null);
+      setDeleteIssuerSession(null);
       toast.info('Issuer was already deleted.');
       return;
     }
@@ -378,7 +443,7 @@ export function FederationPage() {
       });
       toast.success(`Deleted issuer ${pendingDeleteIssuer.name}`);
       setConflictBanner(null);
-      setPendingDeleteIssuer(null);
+      setDeleteIssuerSession(null);
     } catch (error) {
       const classified = classifyDialogError(error, 'Failed to delete issuer.');
       setDeleteIssuerError(classified);
@@ -392,7 +457,7 @@ export function FederationPage() {
   const openCreateRule = () => {
     setRuleFormError(null);
     setRuleReviewNote(null);
-    setRuleModal({
+    setRuleModalSession({
       mode: 'create',
       issuerId: issuerFilter || issuers[0]?.id || '',
       name: '',
@@ -404,7 +469,9 @@ export function FederationPage() {
       subPrefix: '',
       email: '',
       emailDomain: '',
-      groupsAnyText: '',
+      groupsAny: [],
+      groupDraft: '',
+      groupsAnyDirty: false,
       allowUnverifiedEmail: false,
       tokenTtlSecs: '900',
       enabled: true,
@@ -414,7 +481,7 @@ export function FederationPage() {
   const openEditRule = (rule: FederationRule) => {
     setRuleFormError(null);
     setRuleReviewNote(null);
-    setRuleModal({
+    setRuleModalSession({
       mode: 'edit',
       rule,
       issuerId: rule.issuer_id,
@@ -429,7 +496,9 @@ export function FederationPage() {
       subPrefix: rule.match_claims.sub_prefix ?? '',
       email: rule.match_claims.email ?? '',
       emailDomain: rule.match_claims.email_domain ?? '',
-      groupsAnyText: (rule.match_claims.groups_any ?? []).join(', '),
+      groupsAny: rule.match_claims.groups_any ?? [],
+      groupDraft: '',
+      groupsAnyDirty: false,
       allowUnverifiedEmail: Boolean(rule.match_claims.allow_unverified_email),
       tokenTtlSecs: String(rule.token_ttl_secs),
       enabled: rule.enabled,
@@ -438,14 +507,34 @@ export function FederationPage() {
 
   const reloadLatestRuleInModal = async () => {
     if (!ruleModal?.rule) return;
+    const session = ruleModalSessionRef.current;
     const targetId = ruleModal.rule.id;
-    const [, rulesResult] = await Promise.all([
-      issuersQuery.refetch(),
-      rulesQuery.refetch(),
-    ]);
-    const latest = (rulesResult.data?.rules ?? []).find(
-      (r) => r.id === targetId,
-    );
+    let issuersResult: Awaited<ReturnType<typeof issuersQuery.refetch>>;
+    let rulesResult: Awaited<ReturnType<typeof rulesQuery.refetch>>;
+    try {
+      [issuersResult, rulesResult] = await Promise.all([
+        issuersQuery.refetch(),
+        rulesQuery.refetch(),
+      ]);
+    } catch {
+      if (ruleModalSessionRef.current !== session) return;
+      setRuleFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before saving.',
+      });
+      setRuleReviewNote(null);
+      return;
+    }
+    if (ruleModalSessionRef.current !== session) return;
+    if (issuersResult.isError || rulesResult.isError || !rulesResult.data) {
+      setRuleFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before saving.',
+      });
+      setRuleReviewNote(null);
+      return;
+    }
+    const latest = rulesResult.data.rules.find((r) => r.id === targetId);
     if (!latest) {
       setRuleFormError({
         isStaleRevision: false,
@@ -470,7 +559,9 @@ export function FederationPage() {
       subPrefix: latest.match_claims.sub_prefix ?? '',
       email: latest.match_claims.email ?? '',
       emailDomain: latest.match_claims.email_domain ?? '',
-      groupsAnyText: (latest.match_claims.groups_any ?? []).join(', '),
+      groupsAny: latest.match_claims.groups_any ?? [],
+      groupDraft: '',
+      groupsAnyDirty: false,
       allowUnverifiedEmail: Boolean(latest.match_claims.allow_unverified_email),
       tokenTtlSecs: String(latest.token_ttl_secs),
       enabled: latest.enabled,
@@ -478,6 +569,30 @@ export function FederationPage() {
     setRuleReviewNote(
       `Loaded latest revision ${latest.revision}. Review the fields above before saving.`,
     );
+  };
+
+  const addRuleGroupDraft = () => {
+    if (!ruleModal) return;
+    const candidate = ruleModal.groupDraft.trim();
+    if (!candidate) return;
+    const nextGroups = ruleModal.groupsAny.includes(candidate)
+      ? ruleModal.groupsAny
+      : [...ruleModal.groupsAny, candidate];
+    setRuleModal({
+      ...ruleModal,
+      groupsAny: nextGroups,
+      groupDraft: '',
+      groupsAnyDirty: true,
+    });
+  };
+
+  const removeRuleGroup = (index: number) => {
+    if (!ruleModal) return;
+    setRuleModal({
+      ...ruleModal,
+      groupsAny: ruleModal.groupsAny.filter((_, idx) => idx !== index),
+      groupsAnyDirty: true,
+    });
   };
 
   const submitRuleModal = async () => {
@@ -511,12 +626,21 @@ export function FederationPage() {
       return;
     }
 
+    const pendingDraft = ruleModal.groupDraft.trim();
+    const resolvedGroupsAny =
+      pendingDraft && !ruleModal.groupsAny.includes(pendingDraft)
+        ? [...ruleModal.groupsAny, pendingDraft]
+        : ruleModal.groupsAny;
+    const groupsChanged = ruleModal.groupsAnyDirty || pendingDraft.length > 0;
+
     const matchClaims: FederationMatchClaims = {
       sub_exact: ruleModal.subExact.trim() || null,
       sub_prefix: ruleModal.subPrefix.trim() || null,
       email: ruleModal.email.trim() || null,
       email_domain: ruleModal.emailDomain.trim() || null,
-      groups_any: splitCsv(ruleModal.groupsAnyText),
+      ...(ruleModal.mode === 'create' || groupsChanged
+        ? { groups_any: resolvedGroupsAny }
+        : {}),
       allow_unverified_email: ruleModal.allowUnverifiedEmail,
     };
 
@@ -571,7 +695,7 @@ export function FederationPage() {
         toast.success(`Updated rule ${name}`);
       }
       setConflictBanner(null);
-      setRuleModal(null);
+      setRuleModalSession(null);
     } catch (error) {
       const classified = classifyDialogError(error, 'Failed to save rule.');
       setRuleFormError(classified);
@@ -583,12 +707,31 @@ export function FederationPage() {
 
   const reloadLatestDeleteRule = async () => {
     if (!pendingDeleteRule) return;
+    const session = deleteRuleSessionRef.current;
     const targetId = pendingDeleteRule.id;
-    const result = await rulesQuery.refetch();
-    const latest = (result.data?.rules ?? []).find((r) => r.id === targetId);
+    let result: Awaited<ReturnType<typeof rulesQuery.refetch>>;
+    try {
+      result = await rulesQuery.refetch();
+    } catch {
+      if (deleteRuleSessionRef.current !== session) return;
+      setDeleteRuleError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before deleting.',
+      });
+      return;
+    }
+    if (deleteRuleSessionRef.current !== session) return;
+    if (result.isError || !result.data) {
+      setDeleteRuleError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before deleting.',
+      });
+      return;
+    }
+    const latest = result.data.rules.find((r) => r.id === targetId);
     if (!latest) {
       setDeleteRuleError(null);
-      setPendingDeleteRule(null);
+      setDeleteRuleSession(null);
       toast.info('Rule was already deleted.');
       return;
     }
@@ -609,7 +752,7 @@ export function FederationPage() {
       });
       toast.success(`Deleted rule ${pendingDeleteRule.name}`);
       setConflictBanner(null);
-      setPendingDeleteRule(null);
+      setDeleteRuleSession(null);
     } catch (error) {
       const classified = classifyDialogError(error, 'Failed to delete rule.');
       setDeleteRuleError(classified);
@@ -803,7 +946,7 @@ export function FederationPage() {
                           iconLeft={<Trash2 />}
                           onClick={() => {
                             setDeleteIssuerError(null);
-                            setPendingDeleteIssuer(issuer);
+                            setDeleteIssuerSession(issuer);
                           }}
                         >
                           Delete
@@ -959,7 +1102,7 @@ export function FederationPage() {
                             iconLeft={<Trash2 />}
                             onClick={() => {
                               setDeleteRuleError(null);
-                              setPendingDeleteRule(rule);
+                              setDeleteRuleSession(rule);
                             }}
                           >
                             Delete
@@ -1201,7 +1344,7 @@ export function FederationPage() {
       <Modal
         open={Boolean(issuerModal)}
         onOpenChange={(open) => {
-          if (!open && !issuerPending) setIssuerModal(null);
+          if (!open && !issuerPending) setIssuerModalSession(null);
         }}
         title={
           issuerModal?.mode === 'edit' ? 'Edit OIDC issuer' : 'Add OIDC issuer'
@@ -1214,7 +1357,7 @@ export function FederationPage() {
             <Button
               variant="secondary"
               disabled={issuerPending}
-              onClick={() => setIssuerModal(null)}
+              onClick={() => setIssuerModalSession(null)}
             >
               Cancel
             </Button>
@@ -1355,7 +1498,7 @@ export function FederationPage() {
         onOpenChange={(open) => {
           if (!open && !deleteIssuer.isPending) {
             setDeleteIssuerError(null);
-            setPendingDeleteIssuer(null);
+            setDeleteIssuerSession(null);
           }
         }}
         title="Delete OIDC issuer"
@@ -1398,7 +1541,7 @@ export function FederationPage() {
       <Modal
         open={Boolean(ruleModal)}
         onOpenChange={(open) => {
-          if (!open && !rulePending) setRuleModal(null);
+          if (!open && !rulePending) setRuleModalSession(null);
         }}
         title={
           ruleModal?.mode === 'edit' ? 'Edit mapping rule' : 'Add mapping rule'
@@ -1411,7 +1554,7 @@ export function FederationPage() {
             <Button
               variant="secondary"
               disabled={rulePending}
-              onClick={() => setRuleModal(null)}
+              onClick={() => setRuleModalSession(null)}
             >
               Cancel
             </Button>
@@ -1602,19 +1745,60 @@ export function FederationPage() {
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field label="groups any (comma-separated)">
-                <input
-                  id="fed-rule-groups"
-                  className={INPUT_CLASS}
-                  placeholder="engineering, ml"
-                  value={ruleModal.groupsAnyText}
-                  onChange={(e) =>
-                    setRuleModal({
-                      ...ruleModal,
-                      groupsAnyText: e.target.value,
-                    })
-                  }
-                />
+              <Field
+                label="groups any"
+                hint="Each entry is preserved literally (including commas in directory DNs)."
+              >
+                <div className="space-y-2">
+                  {ruleModal.groupsAny.length > 0 ? (
+                    <div className="flex flex-wrap gap-1.5">
+                      {ruleModal.groupsAny.map((group, idx) => (
+                        <span
+                          key={`${group}-${idx}`}
+                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
+                        >
+                          <span className="font-mono break-all">{group}</span>
+                          <button
+                            type="button"
+                            aria-label={`Remove group ${group}`}
+                            onClick={() => removeRuleGroup(idx)}
+                            className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                  <div className="flex gap-2">
+                    <input
+                      id="fed-rule-groups"
+                      className={INPUT_CLASS}
+                      placeholder="CN=Engineering,OU=Groups,DC=example,DC=com"
+                      value={ruleModal.groupDraft}
+                      onChange={(e) =>
+                        setRuleModal({
+                          ...ruleModal,
+                          groupDraft: e.target.value,
+                        })
+                      }
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addRuleGroupDraft();
+                        }
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={addRuleGroupDraft}
+                      disabled={!ruleModal.groupDraft.trim()}
+                    >
+                      Add group
+                    </Button>
+                  </div>
+                </div>
               </Field>
               <Field
                 label="Token TTL (seconds)"
@@ -1662,7 +1846,7 @@ export function FederationPage() {
         onOpenChange={(open) => {
           if (!open && !deleteRule.isPending) {
             setDeleteRuleError(null);
-            setPendingDeleteRule(null);
+            setDeleteRuleSession(null);
           }
         }}
         title="Delete mapping rule"

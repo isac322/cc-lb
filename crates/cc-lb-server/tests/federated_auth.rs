@@ -1792,9 +1792,16 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
     let storage_arc: Arc<dyn cc_lb_storage_api::Storage> = Arc::new(storage.clone());
     let managed_arc: Arc<dyn cc_lb_storage_api::ManagedKeyStore> = Arc::new(storage);
     let aead = Arc::new(AeadService::from_master_key([0u8; 32]));
-    let app = build_app_with_storage(cfg, None, managed_arc, storage_arc, aead, clock)
-        .await
-        .expect("build app for per-ip rate limit test");
+    let app = build_app_with_storage(
+        cfg,
+        None,
+        managed_arc,
+        Arc::clone(&storage_arc),
+        aead,
+        clock,
+    )
+    .await
+    .expect("build app for per-ip rate limit test");
 
     let peer_a = SocketAddr::from(([198, 51, 100, 1], 40001));
     let peer_b = SocketAddr::from(([198, 51, 100, 2], 40002));
@@ -1861,6 +1868,31 @@ async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
         .unwrap();
     let dup_json: Value = serde_json::from_slice(&dup_bytes).unwrap();
     assert_eq!(dup_json["error"], "invalid_request");
+
+    // Early invalid_request (form duplicate) must be recorded in federation denial audit logs.
+    let denial_audits = storage_arc
+        .query_recent_audit(
+            cc_lb_storage_api::AuditQueryScope::All,
+            0,
+            u64::MAX,
+            50,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(
+        denial_audits.iter().any(|entry| {
+            entry.admin_action.as_deref() == Some("federation_token_exchange_denied")
+                && entry.status == 400
+                && entry
+                    .payload
+                    .as_ref()
+                    .and_then(|p| p.get("outcome"))
+                    .and_then(|v| v.as_str())
+                    == Some("invalid_request")
+        }),
+        "early form parse rejection must be audited"
+    );
 
     // Distinct peer_b must have its own independent rate-limit bucket (not 429).
     let resp_b = app.router.clone().oneshot(make_req(peer_b)).await.unwrap();

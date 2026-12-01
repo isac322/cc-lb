@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::{
     AssertionSource, OidcProfileConfig, ProfileConfig, open_no_follow, verify_owner_and_mode,
 };
+use crate::keyring_store::KeyringBackend;
 use crate::{AuthCliError, Result};
 
 const MAX_CACHE_FILE_BYTES: usize = 64 * 1024;
@@ -22,6 +23,7 @@ pub struct CachedTokenRecord {
     pub expires_at_unix_secs: u64,
     pub issued_at_unix_secs: u64,
     pub token_endpoint: String,
+    pub oidc_session_generation: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -30,34 +32,58 @@ struct StoredCachePayload {
     expires_at_unix_secs: u64,
     issued_at_unix_secs: u64,
     token_endpoint: String,
+    #[serde(default)]
+    oidc_session_generation: Option<String>,
+}
+
+pub fn resolve_default_cache_dir() -> Result<PathBuf> {
+    if let Ok(env_dir) = std::env::var("CC_LB_AUTH_CACHE_DIR")
+        && !env_dir.is_empty()
+    {
+        return Ok(PathBuf::from(env_dir));
+    }
+    if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
+        && !runtime_dir.is_empty()
+    {
+        return Ok(PathBuf::from(runtime_dir).join("cc-lb-auth"));
+    }
+    if let Ok(cache_home) = std::env::var("XDG_CACHE_HOME")
+        && !cache_home.is_empty()
+    {
+        return Ok(PathBuf::from(cache_home).join("cc-lb-auth"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.is_empty()
+    {
+        return Ok(PathBuf::from(home).join(".cache").join("cc-lb-auth"));
+    }
+    Err(AuthCliError::Config(
+        "could not resolve cache directory; pass --cache-dir or set CC_LB_AUTH_CACHE_DIR"
+            .to_owned(),
+    ))
 }
 
 pub fn resolve_cache_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
-    let dir = if let Some(explicit) = override_dir {
-        explicit.to_path_buf()
-    } else if let Ok(env_dir) = std::env::var("CC_LB_AUTH_CACHE_DIR")
-        && !env_dir.is_empty()
-    {
-        PathBuf::from(env_dir)
-    } else if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
-        && !runtime_dir.is_empty()
-    {
-        PathBuf::from(runtime_dir).join("cc-lb-auth")
-    } else if let Ok(cache_home) = std::env::var("XDG_CACHE_HOME")
-        && !cache_home.is_empty()
-    {
-        PathBuf::from(cache_home).join("cc-lb-auth")
-    } else if let Ok(home) = std::env::var("HOME")
-        && !home.is_empty()
-    {
-        PathBuf::from(home).join(".cache").join("cc-lb-auth")
-    } else {
-        return Err(AuthCliError::Config(
-            "could not resolve cache directory; pass --cache-dir or set CC_LB_AUTH_CACHE_DIR"
-                .to_owned(),
-        ));
+    let dir = match override_dir {
+        Some(explicit) => explicit.to_path_buf(),
+        None => resolve_default_cache_dir()?,
     };
 
+    ensure_secure_dir(&dir)?;
+    Ok(dir)
+}
+
+pub fn session_lock_dir(cache_dir: &Path, profile: &ProfileConfig) -> Result<PathBuf> {
+    let dir = match (&profile.assertion_source, profile.keyring_backend) {
+        (
+            AssertionSource::Oidc(_),
+            KeyringBackend::Auto | KeyringBackend::Native | KeyringBackend::SecurityCli,
+        ) => match resolve_default_cache_dir() {
+            Ok(shared) => shared,
+            Err(_) => cache_dir.to_path_buf(),
+        },
+        _ => cache_dir.to_path_buf(),
+    };
     ensure_secure_dir(&dir)?;
     Ok(dir)
 }
@@ -93,19 +119,24 @@ pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+fn append_len_prefixed(buf: &mut Vec<u8>, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(bytes);
+}
+
 pub fn oidc_session_scope(
     config_path: &Path,
     profile_name: &str,
     oidc: &OidcProfileConfig,
 ) -> String {
-    let material = format!(
-        "oidc-v2\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
-        config_path.to_string_lossy(),
-        profile_name,
-        oidc.issuer_url,
-        oidc.client_id,
-    );
-    sha256_hex_16(material.as_bytes())
+    let mut material = Vec::with_capacity(128);
+    material.extend_from_slice(b"oidc-v2");
+    append_len_prefixed(&mut material, config_path.as_os_str().as_encoded_bytes());
+    append_len_prefixed(&mut material, profile_name.as_bytes());
+    append_len_prefixed(&mut material, oidc.issuer_url.as_bytes());
+    append_len_prefixed(&mut material, oidc.client_id.as_bytes());
+    sha256_hex_16(&material)
 }
 
 pub fn profile_cache_key(
@@ -113,20 +144,39 @@ pub fn profile_cache_key(
     profile_name: &str,
     profile: &ProfileConfig,
 ) -> String {
-    let source_tag = match &profile.assertion_source {
-        AssertionSource::Command(cmd) => format!("cmd:{}", cmd.join("\u{0}")),
-        AssertionSource::File(p) => format!("file:{}", p.display()),
-        AssertionSource::Oidc(o) => format!("oidc:{}:{}", o.issuer_url, o.client_id),
-    };
-    let material = format!(
-        "{}\u{0}{}\u{0}{}\u{0}{}\u{0}{}",
-        config_path.to_string_lossy(),
-        profile_name,
-        profile.token_endpoint,
-        profile.federation_rule_id.as_deref().unwrap_or(""),
-        source_tag
+    let mut material = Vec::with_capacity(192);
+    material.extend_from_slice(b"cache-v2");
+    append_len_prefixed(&mut material, config_path.as_os_str().as_encoded_bytes());
+    append_len_prefixed(&mut material, profile_name.as_bytes());
+    append_len_prefixed(&mut material, profile.token_endpoint.as_bytes());
+    append_len_prefixed(
+        &mut material,
+        profile
+            .federation_rule_id
+            .as_deref()
+            .unwrap_or("")
+            .as_bytes(),
     );
-    sha256_hex_16(material.as_bytes())
+    match &profile.assertion_source {
+        AssertionSource::Command(cmd) => {
+            material.extend_from_slice(b"cmd");
+            let count = u64::try_from(cmd.len()).unwrap_or(u64::MAX);
+            material.extend_from_slice(&count.to_le_bytes());
+            for arg in cmd {
+                append_len_prefixed(&mut material, arg.as_bytes());
+            }
+        }
+        AssertionSource::File(p) => {
+            material.extend_from_slice(b"file");
+            append_len_prefixed(&mut material, p.as_os_str().as_encoded_bytes());
+        }
+        AssertionSource::Oidc(o) => {
+            material.extend_from_slice(b"oidc");
+            append_len_prefixed(&mut material, o.issuer_url.as_bytes());
+            append_len_prefixed(&mut material, o.client_id.as_bytes());
+        }
+    }
+    sha256_hex_16(&material)
 }
 
 pub fn session_lock_key(config_path: &Path, profile_name: &str, profile: &ProfileConfig) -> String {
@@ -237,6 +287,7 @@ pub fn read_cached_token_unlocked(
         expires_at_unix_secs: parsed.expires_at_unix_secs,
         issued_at_unix_secs: parsed.issued_at_unix_secs,
         token_endpoint: parsed.token_endpoint,
+        oidc_session_generation: parsed.oidc_session_generation,
     }))
 }
 
@@ -261,6 +312,7 @@ pub fn write_cached_token_unlocked(
         expires_at_unix_secs: record.expires_at_unix_secs,
         issued_at_unix_secs: record.issued_at_unix_secs,
         token_endpoint: record.token_endpoint.clone(),
+        oidc_session_generation: record.oidc_session_generation.clone(),
     };
     let encoded = serde_json::to_vec(&payload)
         .map_err(|e| AuthCliError::Io(format!("serialize cache payload: {e}")))?;
@@ -349,4 +401,35 @@ pub fn extract_jwt_exp_unix_secs(jwt: &str) -> Option<u64> {
     }
     let claims: Claims = serde_json::from_slice(&raw).ok()?;
     claims.exp
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn oidc_session_scope_hashes_non_utf8_paths_losslessly() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let oidc = OidcProfileConfig {
+            issuer_url: "https://issuer.example.com".to_owned(),
+            client_id: "cid".to_owned(),
+            scopes: vec!["openid".to_owned()],
+            audience: None,
+            authorization_endpoint: None,
+            token_endpoint: None,
+            device_authorization_endpoint: None,
+            redirect_port: 0,
+            use_access_token_assertion: false,
+        };
+        let path_a = PathBuf::from(OsString::from_vec(b"/tmp/\x80/config.toml".to_vec()));
+        let path_b = PathBuf::from(OsString::from_vec(b"/tmp/\x81/config.toml".to_vec()));
+        assert_ne!(
+            oidc_session_scope(&path_a, "dev", &oidc),
+            oidc_session_scope(&path_b, "dev", &oidc),
+            "distinct non-UTF-8 paths must produce distinct session scopes"
+        );
+    }
 }

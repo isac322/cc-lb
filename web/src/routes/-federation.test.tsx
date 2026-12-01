@@ -441,6 +441,191 @@ test('reloads latest revision inside open edit modal and distinguishes dependenc
   });
 });
 
+test('keeps Reload latest available on refetch error and ignores stale reload after dialog dismissal', async () => {
+  const initialIssuer = {
+    id: 'fdis_1',
+    name: 'Google',
+    issuer_url: 'https://accounts.google.com',
+    audiences: ['cc-lb'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  };
+  let resolveSecondRefetch!: (value: {
+    isError: boolean;
+    data: { issuers: (typeof initialIssuer)[] };
+  }) => void;
+  const secondRefetchPromise = new Promise<{
+    isError: boolean;
+    data: { issuers: (typeof initialIssuer)[] };
+  }>((resolve) => {
+    resolveSecondRefetch = resolve;
+  });
+
+  const refetchIssuers = vi
+    .fn()
+    .mockResolvedValueOnce({
+      isError: true,
+      data: { issuers: [initialIssuer] },
+    })
+    .mockReturnValueOnce(secondRefetchPromise);
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [initialIssuer] },
+    isLoading: false,
+    isError: false,
+    refetch: refetchIssuers,
+  } as never);
+
+  const updateIssuerMutateAsync = vi.fn().mockRejectedValueOnce(
+    new ApiError(
+      409,
+      'conflict',
+      {
+        message: 'federation issuer revision conflict; current revision is 2',
+      },
+      'Conflict',
+    ),
+  );
+  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
+    mutateAsync: updateIssuerMutateAsync,
+    isPending: false,
+  } as never);
+
+  renderPage();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
+  await waitFor(() => {
+    expect(screen.getByRole('button', { name: 'Reload latest' })).toBeDefined();
+  });
+
+  // 1. Failed refetch even with stale cached data keeps "Reload latest" and does NOT report success.
+  fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
+  await waitFor(() => {
+    expect(screen.getByText(/Failed to load the latest issuer/)).toBeDefined();
+  });
+  expect(screen.queryByText('Latest revision loaded')).toBeNull();
+  expect(screen.getByRole('button', { name: 'Reload latest' })).toBeDefined();
+
+  // 2. Dismissing dialog while refetch is in-flight prevents stale async completion from reopening or restoring modal.
+  fireEvent.click(screen.getByRole('button', { name: 'Reload latest' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+  await waitFor(() => {
+    expect(screen.queryByRole('button', { name: 'Save issuer' })).toBeNull();
+  });
+  resolveSecondRefetch({
+    isError: false,
+    data: { issuers: [{ ...initialIssuer, revision: 2 }] },
+  });
+  await Promise.resolve();
+  expect(screen.queryByRole('button', { name: 'Save issuer' })).toBeNull();
+  expect(screen.queryByText('Latest revision loaded')).toBeNull();
+});
+
+test('omits untouched group matchers on rule rename and preserves commas when adding discrete groups', async () => {
+  const dnGroup = 'CN=Engineering,OU=Groups,DC=example,DC=com';
+  const extraGroup = 'CN=Platform,OU=Teams,DC=example,DC=com';
+  const updateRuleMutateAsync = vi.fn().mockResolvedValue({
+    id: 'rule_dn',
+    revision: 2,
+  });
+  vi.mocked(queries.useUpdateFederationRule).mockReturnValue({
+    mutate: vi.fn(),
+    mutateAsync: updateRuleMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Okta',
+          issuer_url: 'https://okta.example.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'rule_dn',
+          issuer_id: 'fdis_1',
+          name: 'Original DN Rule',
+          match_claims: {
+            email_domain: 'example.com',
+            groups_any: [dnGroup],
+            allow_unverified_email: false,
+          },
+          mapping_mode: 'jit_human',
+          jit_template: {
+            name_prefix: 'eng',
+            allowed_models: [],
+            allowed_upstreams: [],
+            default_limits: [],
+          },
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  // 1. Rename rule without touching groups_any -> groups_any omitted from PATCH body.
+  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+  fireEvent.click(editButtons[1] as HTMLElement);
+  fireEvent.change(screen.getByDisplayValue('Original DN Rule'), {
+    target: { value: 'Renamed DN Rule' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
+  const firstCall = updateRuleMutateAsync.mock.calls[0]?.[0];
+  expect(firstCall?.body?.name).toBe('Renamed DN Rule');
+  expect(firstCall?.body?.match_claims?.groups_any).toBeUndefined();
+
+  // 2. Add a group containing commas via the discrete group input -> stored as a single intact element.
+  fireEvent.click(
+    screen.getAllByRole('button', { name: 'Edit' })[1] as HTMLElement,
+  );
+  fireEvent.change(
+    screen.getByPlaceholderText('CN=Engineering,OU=Groups,DC=example,DC=com'),
+    {
+      target: { value: extraGroup },
+    },
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Add group' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(2));
+  const secondCall = updateRuleMutateAsync.mock.calls[1]?.[0];
+  expect(secondCall?.body?.match_claims?.groups_any).toEqual([
+    dnGroup,
+    extraGroup,
+  ]);
+});
+
 test('distinguishes signing-key load failure from empty key list and disables rotate', () => {
   const refetchKeys = vi.fn();
   vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
