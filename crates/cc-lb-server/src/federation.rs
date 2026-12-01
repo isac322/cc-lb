@@ -259,6 +259,7 @@ impl FederationService {
         grant_type: &str,
         assertion: &str,
         issuer_hint: Option<&str>,
+        rule_id_hint: Option<&str>,
         peer_ip: Option<IpAddr>,
     ) -> Result<TokenExchangeResponse, TokenExchangeError> {
         let config = self.config.read().clone();
@@ -363,7 +364,8 @@ impl FederationService {
             }
         };
 
-        let Some(matched_rule) = select_matching_rule(&rules, &claims) else {
+        let Some(matched_rule) = select_matching_rule_with_hint(&rules, &claims, rule_id_hint)
+        else {
             self.append_exchange_audit(
                 now_secs,
                 "",
@@ -421,8 +423,10 @@ impl FederationService {
             trigger().await;
         }
 
+        let idp_remaining_secs = claims.exp.saturating_sub(now_secs).max(1);
         let ttl_secs = matched_rule
             .token_ttl_secs
+            .min(idp_remaining_secs)
             .clamp(1, MAX_FEDERATED_TOKEN_TTL_SECS);
         let jti = Uuid::now_v7().to_string();
         let access_claims = FederatedAccessClaims {
@@ -716,11 +720,7 @@ impl FederationService {
             input_tokens: Some(0),
             output_tokens: Some(0),
             duration_ms: 0,
-            api_key_id: if principal_id.is_empty() {
-                None
-            } else {
-                Some(format!("fed:{principal_id}"))
-            },
+            api_key_id: None,
             admin_action: Some("federation_token_exchange".to_owned()),
             actor: Some(email.unwrap_or(subject).to_owned()),
             actor_authority: Some(authority.to_owned()),
@@ -774,9 +774,18 @@ pub fn select_matching_rule<'a>(
     rules: &'a [FederationRuleRecord],
     claims: &VerifiedOidcClaims,
 ) -> Option<&'a FederationRuleRecord> {
+    select_matching_rule_with_hint(rules, claims, None)
+}
+
+pub fn select_matching_rule_with_hint<'a>(
+    rules: &'a [FederationRuleRecord],
+    claims: &VerifiedOidcClaims,
+    rule_id_hint: Option<&str>,
+) -> Option<&'a FederationRuleRecord> {
     rules
         .iter()
         .filter(|rule| rule.enabled)
+        .filter(|rule| rule_id_hint.is_none_or(|hint| rule.id == hint))
         .find(|rule| matches_rule(claims, &rule.match_claims))
 }
 

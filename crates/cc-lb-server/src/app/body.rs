@@ -534,6 +534,22 @@ pub(super) async fn oauth_usage_handler(
         state.lifecycle.record_local_auth_succeeded(&auth, ctx);
     }
 
+    if let Some(fed) = auth.success().federation.as_ref()
+        && fed.principal_kind != cc_lb_storage_api::PrincipalKind::Human
+    {
+        let mut response = json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "forbidden",
+                "message": "federated machine principals are not permitted on /api/oauth/usage"
+            }),
+        );
+        response
+            .extensions_mut()
+            .insert(TerminalClassification::local(StatusCode::FORBIDDEN));
+        return response;
+    }
+
     let mut response = match cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
         state.storage.as_ref(),
         &state.dynamic_view,
@@ -558,6 +574,62 @@ pub(super) async fn oauth_usage_handler(
     response
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+struct TokenExchangeRequestPayload {
+    #[serde(default)]
+    grant_type: String,
+    #[serde(default)]
+    assertion: String,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    federation_rule_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    organization_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    service_account_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    workspace_id: Option<String>,
+}
+
+fn parse_token_exchange_payload(
+    content_type: Option<&str>,
+    body_bytes: &[u8],
+) -> Result<TokenExchangeRequestPayload, &'static str> {
+    let trimmed_start = body_bytes
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    let is_json = content_type.is_some_and(|ct| {
+        ct.split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    }) || (content_type.is_none() && trimmed_start == Some(b'{'));
+
+    if is_json {
+        return serde_json::from_slice::<TokenExchangeRequestPayload>(body_bytes)
+            .map_err(|_| "invalid JSON token exchange body");
+    }
+
+    let mut payload = TokenExchangeRequestPayload::default();
+    for (k, v) in url::form_urlencoded::parse(body_bytes) {
+        match k.as_ref() {
+            "grant_type" => payload.grant_type = v.into_owned(),
+            "assertion" => payload.assertion = v.into_owned(),
+            "issuer" => payload.issuer = Some(v.into_owned()),
+            "federation_rule_id" => payload.federation_rule_id = Some(v.into_owned()),
+            "organization_id" => payload.organization_id = Some(v.into_owned()),
+            "service_account_id" => payload.service_account_id = Some(v.into_owned()),
+            "workspace_id" => payload.workspace_id = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    Ok(payload)
+}
+
 pub(super) async fn oauth_token_exchange_handler(
     State(state): State<ProxyState>,
     request: Request<Body>,
@@ -566,6 +638,11 @@ pub(super) async fn oauth_token_exchange_handler(
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|ci| ci.0.ip());
+    let content_type = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
 
     let Some(federation) = state.federation_service.as_ref() else {
         return finalize_token_exchange_response(
@@ -608,20 +685,28 @@ pub(super) async fn oauth_token_exchange_handler(
         }
     };
 
-    let mut grant_type = String::new();
-    let mut assertion = String::new();
-    let mut issuer: Option<String> = None;
-    for (k, v) in url::form_urlencoded::parse(&body_bytes) {
-        match k.as_ref() {
-            "grant_type" => grant_type = v.into_owned(),
-            "assertion" => assertion = v.into_owned(),
-            "issuer" => issuer = Some(v.into_owned()),
-            _ => {}
+    let payload = match parse_token_exchange_payload(content_type.as_deref(), &body_bytes) {
+        Ok(payload) => payload,
+        Err(msg) => {
+            return finalize_token_exchange_response(
+                StatusCode::BAD_REQUEST,
+                None,
+                serde_json::json!({
+                    "error": "invalid_request",
+                    "error_description": msg,
+                }),
+            );
         }
-    }
+    };
 
     match federation
-        .exchange_jwt_bearer(&grant_type, &assertion, issuer.as_deref(), peer_ip)
+        .exchange_jwt_bearer(
+            &payload.grant_type,
+            &payload.assertion,
+            payload.issuer.as_deref(),
+            payload.federation_rule_id.as_deref(),
+            peer_ip,
+        )
         .await
     {
         Ok(token) => finalize_token_exchange_response(StatusCode::OK, None, token),

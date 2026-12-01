@@ -931,7 +931,7 @@ impl Lifecycle {
             .map(|cached| db_principal_kind_as_str(cached.principal_kind()).to_owned());
         cc_lb_lifecycle::AuthInfo {
             principal_id: auth.principal_id().to_owned(),
-            key_id: Some(auth.key_id().to_owned()),
+            key_id: auth.managed_api_key_id().map(str::to_owned),
             principal_kind,
             auth_ms: Some(auth.auth_ms()),
         }
@@ -3817,7 +3817,7 @@ impl Lifecycle {
                 event_id: o.event_id().to_owned(),
                 result: Ok(cc_lb_lifecycle::AuthInfo {
                     principal_id: principal_id.clone(),
-                    key_id: Some(success.key_id.clone()),
+                    key_id: success.managed_api_key_id().map(str::to_owned),
                     principal_kind: Some(db_principal_kind_as_str(db_principal_kind).to_owned()),
                     auth_ms: Some(auth_ms),
                 }),
@@ -6157,7 +6157,7 @@ impl Lifecycle {
                         metadata.request_json = body_view.value().cloned();
                     }
                     context.with_renewal(
-                        success.key_id.clone(),
+                        success.managed_api_key_id().map(str::to_owned),
                         metadata,
                         resolved_upstream_id,
                         shaped_body,

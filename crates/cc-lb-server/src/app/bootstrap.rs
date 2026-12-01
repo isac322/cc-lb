@@ -1509,6 +1509,18 @@ pub(super) async fn build_runtime_with_storage_core(
         plugin_scope,
     });
     let trigger_reconcile = Arc::clone(&reconciler);
+    let reconcile_callback: Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    > = Arc::new(move || {
+        let reconciler = Arc::clone(&trigger_reconcile);
+        Box::pin(async move {
+            let _ = reconciler.reconcile_once().await;
+        })
+    });
+    builtin_authn.set_principal_miss_fallback(
+        storage.clone() as Arc<dyn cc_lb_storage_api::PrincipalStore>,
+        Arc::clone(&reconcile_callback),
+    );
     let federation_service = Arc::new(crate::federation::FederationService::new(
         storage.clone(),
         aead.clone(),
@@ -1518,12 +1530,7 @@ pub(super) async fn build_runtime_with_storage_core(
             token_issuer: config.federation.token_issuer.clone(),
             allow_loopback_jwks_http: config.federation.allow_loopback_jwks_http,
         },
-        Some(Arc::new(move || {
-            let reconciler = Arc::clone(&trigger_reconcile);
-            Box::pin(async move {
-                let _ = reconciler.reconcile_once().await;
-            })
-        })),
+        Some(reconcile_callback),
     ));
     let state = ProxyState {
         lifecycle: lifecycle.clone(),

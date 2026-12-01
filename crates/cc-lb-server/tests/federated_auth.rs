@@ -214,7 +214,7 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
         "aud": "https://cc-lb.local",
         "sub": "repo:org/app:ref:main",
         "env": "ci",
-        "exp": now + 300,
+        "exp": now + 1200,
         "iat": now,
     }));
     let resp = exchange_token(
@@ -574,4 +574,1180 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
         .await
         .unwrap();
     assert_eq!(after_retire.status(), 401);
+}
+
+#[tokio::test]
+async fn federated_qa_protocol_abuse_scrubbing_sse_and_audit() {
+    use sqlx::{Row as _, sqlite::SqlitePoolOptions};
+    use std::time::Duration;
+
+    let recorder = fake_anthropic::RequestRecorder::new();
+    let server = common::spawn_inprocess_server_with_fake_config(
+        "",
+        fake_anthropic::AppConfig {
+            recorder: recorder.clone(),
+            ..fake_anthropic::AppConfig::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+
+    // QA-01: Token routes reject non-POST with 405 and unauthenticated /v1/messages rejects 401 before upstream.
+    for path in ["/v1/oauth/token", "/anthropic/v1/oauth/token"] {
+        let resp = client
+            .get(format!("http://{}{path}", server.proxy_addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 405, "{path} GET must return 405");
+    }
+    let unauth = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), 401);
+    assert_eq!(recorder.count("/v1/messages"), 0);
+
+    // Setup IdP, one Machine principal and one Human principal.
+    let idp = MockOidcIdp::new("idp-qa-key", "https://qa-idp.example.test");
+    let issuer = server
+        .storage
+        .create_federation_issuer(
+            FederationIssuerCreate {
+                id: Some("qa-idp".to_owned()),
+                name: "qa-idp".to_owned(),
+                issuer_url: idp.issuer.clone(),
+                jwks_uri: None,
+                inline_jwks: Some(idp.inline_jwks_json()),
+                audiences: vec!["https://cc-lb.local".to_owned()],
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let machine_p = PrincipalStore::create(
+        &*server.storage,
+        PrincipalCreate {
+            name: "qa-machine".to_owned(),
+            kind: PrincipalKind::Machine,
+            allowed_models: vec!["claude-3-5-sonnet-20241022".to_owned()],
+            allowed_upstreams: vec![],
+            default_limits: vec![],
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    let human_p = PrincipalStore::create(
+        &*server.storage,
+        PrincipalCreate {
+            name: "qa-human".to_owned(),
+            kind: PrincipalKind::Human,
+            allowed_models: vec!["claude-3-5-sonnet-20241022".to_owned()],
+            allowed_upstreams: vec![],
+            default_limits: vec![],
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+
+    server
+        .storage
+        .create_federation_rule(
+            FederationRuleCreate {
+                id: Some("qa-rule-machine".to_owned()),
+                issuer_id: issuer.id.clone(),
+                name: "01-machine".to_owned(),
+                match_claims: FederationMatchClaims {
+                    sub_exact: Some("svc:runner".to_owned()),
+                    ..Default::default()
+                },
+                mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                target_principal_id: Some(machine_p.id),
+                jit_template: None,
+                token_ttl_secs: 900,
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    server
+        .storage
+        .create_federation_rule(
+            FederationRuleCreate {
+                id: Some("qa-rule-human".to_owned()),
+                issuer_id: issuer.id.clone(),
+                name: "02-human".to_owned(),
+                match_claims: FederationMatchClaims {
+                    email: Some("dev@example.com".to_owned()),
+                    ..Default::default()
+                },
+                mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                target_principal_id: Some(human_p.id),
+                jit_template: None,
+                token_ttl_secs: 900,
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    // QA-02: JSON payload with WIF metadata fields + tight IdP exp clamping + headers.
+    let machine_assertion = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": "https://cc-lb.local",
+        "sub": "svc:runner",
+        "exp": now + 120,
+        "iat": now,
+    }));
+    let json_exchange = client
+        .post(format!("http://{}/v1/oauth/token", server.proxy_addr))
+        .json(&json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": machine_assertion,
+            "federation_rule_id": "qa-rule-machine",
+            "organization_id": "org_test",
+            "service_account_id": "sa_test",
+            "workspace_id": "ws_test"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(json_exchange.status(), 200);
+    assert_eq!(
+        json_exchange
+            .headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    assert_eq!(
+        json_exchange
+            .headers()
+            .get("pragma")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+    let machine_json: Value = json_exchange.json().await.unwrap();
+    let expires_in = machine_json["expires_in"].as_u64().unwrap();
+    assert!(
+        expires_in <= 125 && expires_in >= 110,
+        "expected expires_in clamped to IdP exp (~120s), got {expires_in}"
+    );
+    let machine_jwt = machine_json["access_token"].as_str().unwrap().to_owned();
+
+    // >16 KiB assertion inside a <32 KiB JSON body -> 400
+    let big_assertion = "x".repeat(17 * 1024);
+    let big_resp = client
+        .post(format!("http://{}/v1/oauth/token", server.proxy_addr))
+        .json(&json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": big_assertion,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big_resp.status(), 400);
+
+    // Exchange human JWT via form-urlencoded.
+    let human_assertion = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": "https://cc-lb.local",
+        "sub": "human-dev",
+        "email": "dev@example.com",
+        "email_verified": true,
+        "exp": now + 600,
+    }));
+    let human_resp = exchange_token(
+        &client,
+        &format!("http://{}/anthropic/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &human_assertion,
+    )
+    .await;
+    assert_eq!(human_resp.status(), 200);
+    let human_jwt = human_resp.json::<Value>().await.unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // QA-07: GET /api/oauth/usage allows Human federated token (200) and rejects Machine federated token (403).
+    let usage_human = client
+        .get(format!("http://{}/api/oauth/usage", server.proxy_addr))
+        .bearer_auth(&human_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(usage_human.status(), 200);
+    let usage_machine = client
+        .get(format!("http://{}/api/oauth/usage", server.proxy_addr))
+        .bearer_auth(&machine_jwt)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(usage_machine.status(), 403);
+
+    // QA-06: Cross-surface confusion rejects 401.
+    assert_eq!(
+        client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .bearer_auth(&human_assertion)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .get(format!("http://{}/admin/v1/principals", server.admin_addr))
+            .bearer_auth(&human_jwt)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .bearer_auth(server.admin_token)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // QA-08: Static key coexistence + conflicting vs identical dual headers + upstream scrubbing.
+    assert_eq!(
+        client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .header("x-api-key", &server.managed_key.plaintext)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let conflicting_dual = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("x-api-key", &human_jwt)
+        .bearer_auth(&server.managed_key.plaintext)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(conflicting_dual.status(), 200);
+    assert_eq!(conflicting_dual.status(), 401);
+
+    let identical_dual = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("x-api-key", &human_jwt)
+        .bearer_auth(&human_jwt)
+        .header("cf-access-jwt-assertion", &human_assertion)
+        .header(
+            "cookie",
+            "theme=dark; CF_Authorization=secret.cf.token; CF_AppSession=sess123",
+        )
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(identical_dual.status(), 200);
+
+    // Inspect recorded upstream requests: zero downstream tokens or ingress headers leaked!
+    let captured = recorder.snapshot();
+    assert!(!captured.is_empty());
+    for req in &captured {
+        if req.path.starts_with("/v1/messages") {
+            assert!(req.header("cf-access-jwt-assertion").is_none());
+            if let Some(cookie) = req.header("cookie") {
+                assert!(!cookie.contains("CF_Authorization"));
+                assert!(!cookie.contains("CF_AppSession"));
+            }
+            if let Some(auth_h) = req.header("authorization") {
+                assert!(!auth_h.contains(&human_jwt));
+                assert!(!auth_h.contains(&machine_jwt));
+            }
+            if let Some(xkey_h) = req.header("x-api-key") {
+                assert_ne!(xkey_h, human_jwt);
+                assert_ne!(xkey_h, machine_jwt);
+            }
+        }
+    }
+
+    // QA-09: Federated SSE streaming succeeds cleanly.
+    let sse_resp = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .bearer_auth(&human_jwt)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(r#"{"model":"claude-3-5-sonnet-20241022","max_tokens":16,"stream":true,"messages":[{"role":"user","content":"hi"}]}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sse_resp.status(), 200);
+    let sse_ct = sse_resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(
+        sse_ct.contains("text/event-stream"),
+        "content-type: {sse_ct}"
+    );
+    let sse_body = sse_resp.text().await.unwrap();
+    assert!(sse_body.contains("message_start"));
+    assert!(sse_body.contains("message_stop"));
+
+    // QA-06 via REAL Admin HTTP API: rotate -> both tokens valid -> retire old -> old 401, new 200.
+    let initial_kid = server.storage.list_federation_signing_keys().await.unwrap()[0]
+        .kid
+        .clone();
+    let rotate_res = client
+        .post(format!(
+            "http://{}/admin/v1/federation/signing-keys/rotate",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(rotate_res.status(), 200);
+    let new_kid = rotate_res.json::<Value>().await.unwrap()["signing_key"]["kid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_ne!(initial_kid, new_kid);
+
+    let rotated_human_jwt = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &human_assertion,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    for tok in [&human_jwt, &rotated_human_jwt] {
+        assert_eq!(
+            client
+                .post(format!("http://{}/v1/messages", server.proxy_addr))
+                .bearer_auth(tok)
+                .header("anthropic-version", "2023-06-01")
+                .header("content-type", "application/json")
+                .body(MESSAGE_BODY)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    let retire_res = client
+        .post(format!(
+            "http://{}/admin/v1/federation/signing-keys/{initial_kid}/retire",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retire_res.status(), 200);
+    assert_eq!(
+        client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .bearer_auth(&human_jwt)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .bearer_auth(&rotated_human_jwt)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // QA-07: Narrow allowed_models via Admin API -> unexpired rotated_human_jwt immediately returns 403.
+    let narrow_models = client
+        .put(format!(
+            "http://{}/admin/v1/principals/{}/allowed_models",
+            server.admin_addr, human_p.id
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "models": ["claude-haiku-3-5"],
+            "expected_revision": 0
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(narrow_models.status(), 200);
+    assert_eq!(
+        client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .bearer_auth(&rotated_human_jwt)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        403
+    );
+
+    // QA-11: Synchronous audit_log_v1 + async request_events_v1 verification + secret redaction.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(5))
+        .connect(&format!("sqlite://{}", server.sqlite_path.display()))
+        .await
+        .unwrap();
+
+    let audit_rows = sqlx::query(
+        "SELECT admin_action, api_key_id, principal_id, payload
+         FROM audit_log_v1
+         WHERE admin_action LIKE 'federation_%'",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert!(
+        audit_rows
+            .iter()
+            .any(|r| r.get::<String, _>("admin_action") == "federation_token_exchange")
+    );
+    for row in &audit_rows {
+        assert!(row.get::<Option<String>, _>("api_key_id").is_none());
+        let payload = row.get::<Option<String>, _>("payload").unwrap_or_default();
+        assert!(!payload.contains(&human_assertion));
+        assert!(!payload.contains(&machine_assertion));
+        assert!(!payload.contains(&human_jwt));
+        assert!(!payload.contains(&rotated_human_jwt));
+        assert!(!payload.contains("PRIVATE KEY"));
+    }
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let count_row = sqlx::query(
+            "SELECT COUNT(*) AS cnt FROM request_events_v1 WHERE principal_id = ? AND key_id IS NULL",
+        )
+        .bind(human_p.id.to_string())
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if count_row.get::<i64, _>("cnt") >= 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for federated request_events_v1 rows with key_id IS NULL"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn federated_websocket_handshake_and_revocation() {
+    use futures_util::{SinkExt, StreamExt};
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+
+    let fake_ws = crate::openai_oauth_public_media::spawn().await;
+    let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
+        "",
+        Vec::new(),
+        fake_anthropic::AppConfig::default(),
+        1 << 20,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+
+    // Create OpenAI OAuth upstream targeting mock WS backend.
+    let create_upstream = client
+        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "ws-oauth",
+            "kind": "openai_oauth",
+            "base_url": fake_ws.base,
+            "oauth_tokens": {
+                "access_token": "test-access",
+                "refresh_token": "",
+                "expires_at_unix_secs": 4102444800u64,
+                "account_id": "acct-test",
+                "scopes": [],
+                "never_refresh": true
+            },
+            "skip_preflight": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_upstream.status(), 201);
+    let upstream_id = create_upstream.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let upstream_uuid = uuid::Uuid::parse_str(&upstream_id).unwrap();
+
+    let idp = MockOidcIdp::new("idp-ws", "https://ws-idp.example.test");
+    let issuer = server
+        .storage
+        .create_federation_issuer(
+            FederationIssuerCreate {
+                id: Some("ws-idp".to_owned()),
+                name: "ws-idp".to_owned(),
+                issuer_url: idp.issuer.clone(),
+                jwks_uri: None,
+                inline_jwks: Some(idp.inline_jwks_json()),
+                audiences: vec!["https://cc-lb.local".to_owned()],
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let ws_principal = PrincipalStore::create(
+        &*server.storage,
+        PrincipalCreate {
+            name: "ws-user".to_owned(),
+            kind: PrincipalKind::Human,
+            allowed_models: vec![],
+            allowed_upstreams: vec![upstream_uuid],
+            default_limits: vec![],
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    server
+        .storage
+        .create_federation_rule(
+            FederationRuleCreate {
+                id: Some("ws-rule".to_owned()),
+                issuer_id: issuer.id.clone(),
+                name: "ws-rule".to_owned(),
+                match_claims: FederationMatchClaims {
+                    sub_exact: Some("ws-sub".to_owned()),
+                    ..Default::default()
+                },
+                mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                target_principal_id: Some(ws_principal.id),
+                jit_template: None,
+                token_ttl_secs: 900,
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let assertion = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": "https://cc-lb.local",
+        "sub": "ws-sub",
+        "exp": now + 600,
+    }));
+    let jwt = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &assertion,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Connect WebSocket with federated at+jwt.
+    let mut ws_req = format!(
+        "ws://{}/openai/backend-api/codex/responses",
+        server.proxy_addr
+    )
+    .into_client_request()
+    .unwrap();
+    ws_req
+        .headers_mut()
+        .insert("authorization", format!("Bearer {jwt}").parse().unwrap());
+    let (mut socket, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(ws_req),
+    )
+    .await
+    .expect("ws connect timeout")
+    .unwrap();
+    socket
+        .send(Message::Text(
+            r#"{"type":"response.create","model":"gpt-test","stream_id":"fed-ws-1","input":"hi"}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let frame1 = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("frame1 timeout")
+        .unwrap()
+        .unwrap();
+    let frame2 = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("frame2 timeout")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame1, Message::Text(_)));
+    assert!(matches!(frame2, Message::Text(_)));
+
+    // Disable principal -> next turn on existing WS rejects & new WS handshake rejects 403!
+    let disable_resp = client
+        .post(format!(
+            "http://{}/admin/v1/principals/{}/disable",
+            server.admin_addr, ws_principal.id
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", "0")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(disable_resp.status(), 200);
+
+    socket
+        .send(Message::Text(
+            r#"{"type":"response.create","model":"gpt-test","stream_id":"fed-ws-2","input":"after-disable"}"#
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let err_frame = tokio::time::timeout(Duration::from_secs(10), socket.next())
+        .await
+        .expect("err_frame timeout")
+        .unwrap()
+        .unwrap();
+    let err_text = match err_frame {
+        Message::Text(t) => t.to_string(),
+        other => panic!("expected error text frame after disable, got {other:?}"),
+    };
+    assert!(
+        err_text.contains("403") || err_text.contains("disabled") || err_text.contains("error"),
+        "unexpected post-disable WS frame: {err_text}"
+    );
+
+    let mut blocked_req = format!(
+        "ws://{}/openai/backend-api/codex/responses",
+        server.proxy_addr
+    )
+    .into_client_request()
+    .unwrap();
+    blocked_req
+        .headers_mut()
+        .insert("authorization", format!("Bearer {jwt}").parse().unwrap());
+    let blocked_err = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio_tungstenite::connect_async(blocked_req),
+    )
+    .await
+    .expect("blocked ws connect timeout")
+    .expect_err("disabled principal WS handshake must fail");
+    let err_str = blocked_err.to_string();
+    assert!(
+        err_str.contains("403"),
+        "expected 403 handshake rejection, got: {err_str}"
+    );
+}
+
+#[tokio::test]
+async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("bootstrap_idempotency.sqlite");
+    let storage = cc_lb_storage_sqlite::open_sqlite(
+        &format!("sqlite://{}", sqlite_path.display()),
+        std::sync::Arc::new(cc_lb_clock::SystemClock),
+    )
+    .await
+    .unwrap();
+    use cc_lb_storage_api::MetaStore as _;
+    storage.initialize().await.unwrap();
+    let idp = MockOidcIdp::new("boot-kid", "https://boot-idp.example.test");
+
+    let cfg = cc_lb_config::FederationConfig {
+        enabled: true,
+        token_issuer: "cc-lb".to_owned(),
+        allow_loopback_jwks_http: false,
+        issuers: vec![cc_lb_config::FederationIssuerBootstrapConfig {
+            id: Some("boot-issuer".to_owned()),
+            name: "boot-issuer".to_owned(),
+            issuer_url: idp.issuer.clone(),
+            jwks_uri: None,
+            inline_jwks: Some(idp.inline_jwks_json()),
+            audiences: vec!["cc-lb".to_owned()],
+            enabled: true,
+        }],
+        rules: vec![cc_lb_config::FederationRuleBootstrapConfig {
+            id: Some("boot-rule".to_owned()),
+            issuer_id: "boot-issuer".to_owned(),
+            name: "boot-rule".to_owned(),
+            match_claims: cc_lb_config::FederationMatchClaimsConfig {
+                email_domain: Some("example.test".to_owned()),
+                ..Default::default()
+            },
+            mapping_mode: cc_lb_config::FederationMappingModeConfig::JitHuman,
+            target_principal_id: None,
+            target_principal_name: None,
+            jit_template: Some(cc_lb_config::FederationJitTemplateConfig::default()),
+            token_ttl_secs: 900,
+            enabled: true,
+        }],
+    };
+
+    let now = now_unix_secs();
+    cc_lb_runtime_sync::federation_bootstrap::bootstrap_federation_config(&storage, &cfg, now)
+        .await
+        .unwrap();
+
+    // Admin disables both issuer and rule.
+    storage
+        .update_federation_issuer(
+            "boot-issuer",
+            0,
+            cc_lb_storage_api::FederationIssuerUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            now + 5,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    storage
+        .update_federation_rule(
+            "boot-rule",
+            0,
+            cc_lb_storage_api::FederationRuleUpdate {
+                enabled: Some(false),
+                ..Default::default()
+            },
+            now + 5,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Second boot with enabled=true in config must keep both disabled!
+    cc_lb_runtime_sync::federation_bootstrap::bootstrap_federation_config(&storage, &cfg, now + 10)
+        .await
+        .unwrap();
+    let issuer = storage
+        .get_federation_issuer("boot-issuer")
+        .await
+        .unwrap()
+        .unwrap();
+    let rule = storage
+        .get_federation_rule("boot-rule")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!issuer.enabled);
+    assert_eq!(issuer.revision, 1);
+    assert!(!rule.enabled);
+    assert_eq!(rule.revision, 1);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn federated_postgres_multi_replica_and_split_mode_propagation() {
+    use axum::{Router, routing::post};
+    use cc_lb_aead::AeadService;
+    use cc_lb_config::{AdminAuthProviderConfig, Config, PostgresPoolConfig, StorageConfig};
+    use cc_lb_server::app::{ProxyRole, build_app_with_storage, build_proxy_app_with_storage};
+    use cc_lb_storage_api::Storage as StorageTrait;
+    use cc_lb_storage_postgres::adapter::retry::RetryPolicy;
+    use cc_lb_storage_postgres::{PostgresManagedKeyStore, PostgresStorage};
+    use sqlx::postgres::PgPoolOptions;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let Ok(admin_pg_url) =
+        std::env::var("TEST_DATABASE_URL").or_else(|_| std::env::var("CI_POSTGRES_URL"))
+    else {
+        eprintln!("skipped: TEST_DATABASE_URL / CI_POSTGRES_URL unset");
+        return;
+    };
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let db =
+        common::IsolatedPostgresDb::create(&admin_pg_url, "cc_lb_fed_qa", "CC_LB_PG_FULL_TEMPLATE")
+            .await
+            .expect("create isolated PG DB");
+
+    // Fake Anthropic upstream responding 200 to /v1/messages.
+    let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_addr = upstream_listener.local_addr().unwrap();
+    let upstream_app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            (
+                [(axum::http::header::CONTENT_TYPE, "application/json")],
+                r#"{"id":"msg_pg","type":"message","role":"assistant","model":"claude-3-5-sonnet-20241022","content":[{"type":"text","text":"ok"}],"stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":3}}"#,
+            )
+        }),
+    );
+    let upstream_task =
+        tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await });
+
+    let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+    let pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&db.url)
+        .await
+        .expect("connect isolated PG");
+    let managed_a: Arc<dyn cc_lb_storage_api::ManagedKeyStore> =
+        Arc::new(PostgresManagedKeyStore::new(
+            pool.clone(),
+            Arc::new(RetryPolicy::default()),
+            clock.clone(),
+        ));
+    let storage_a: Arc<dyn StorageTrait> =
+        Arc::new(PostgresStorage::new(pool.clone(), clock.clone()));
+    storage_a.initialize().await.expect("PG migrations");
+    common::seed_app_testing_storage(
+        storage_a.as_ref(),
+        Some(url::Url::parse(&format!("http://{upstream_addr}")).unwrap()),
+        &*clock,
+    )
+    .await
+    .expect("seed upstream");
+
+    let mut cfg = Config::default();
+    cfg.listener.proxy_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.listener.admin_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.storage = StorageConfig::Postgres {
+        url: db.url.clone(),
+        pool: PostgresPoolConfig::default(),
+    };
+    cfg.admin.auth.providers = vec![AdminAuthProviderConfig::StaticToken {
+        id: "test".to_owned(),
+        token_env: common::TEST_NONEMPTY_ENV.to_owned(),
+    }];
+    let aead = Arc::new(AeadService::from_master_key([0u8; 32]));
+
+    let app_a = build_app_with_storage(
+        cfg.clone(),
+        None,
+        managed_a,
+        storage_a,
+        aead.clone(),
+        clock.clone(),
+    )
+    .await
+    .expect("build replica A (admin + proxy)");
+
+    let pool_b = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&db.url)
+        .await
+        .expect("connect pool B");
+    let managed_b: Arc<dyn cc_lb_storage_api::ManagedKeyStore> =
+        Arc::new(PostgresManagedKeyStore::new(
+            pool_b.clone(),
+            Arc::new(RetryPolicy::default()),
+            clock.clone(),
+        ));
+    let storage_b: Arc<dyn StorageTrait> = Arc::new(PostgresStorage::new(pool_b, clock.clone()));
+    let proxy_b =
+        build_proxy_app_with_storage(cfg, ProxyRole::ProxyOnly, managed_b, storage_b, aead, clock)
+            .await
+            .expect("build split replica B (proxy only)");
+
+    let pa_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let admin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let pb_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_a_addr = pa_listener.local_addr().unwrap();
+    let admin_a_addr = admin_listener.local_addr().unwrap();
+    let proxy_b_addr = pb_listener.local_addr().unwrap();
+
+    let t_pa = tokio::spawn({
+        let router = app_a.router.clone();
+        async move { axum::serve(pa_listener, router).await }
+    });
+    let t_ad = tokio::spawn({
+        let router = app_a.admin_router.clone();
+        async move { axum::serve(admin_listener, router).await }
+    });
+    let t_pb = tokio::spawn({
+        let router = proxy_b.router.clone();
+        async move { axum::serve(pb_listener, router).await }
+    });
+    let _keep_apps = (&app_a, &proxy_b);
+
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+    let idp = MockOidcIdp::new("pg-idp-kid", "https://pg-idp.example.test");
+    let admin_token = std::env::var(common::TEST_NONEMPTY_ENV).unwrap();
+    let admin_token = admin_token.as_str();
+
+    // 1. Admin (on Replica A) creates issuer and JIT rule.
+    assert_eq!(
+        client
+            .post(format!("http://{admin_a_addr}/admin/v1/federation/issuers"))
+            .bearer_auth(admin_token)
+            .json(&json!({
+                "id": "pg-issuer",
+                "name": "pg-issuer",
+                "issuer_url": idp.issuer,
+                "inline_jwks": idp.inline_jwks_json(),
+                "audiences": ["https://cc-lb.local"],
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert_eq!(
+        client
+            .post(format!("http://{admin_a_addr}/admin/v1/federation/rules"))
+            .bearer_auth(admin_token)
+            .json(&json!({
+                "id": "pg-rule-jit",
+                "issuer_id": "pg-issuer",
+                "name": "pg-jit",
+                "match_claims": { "email_domain": "pg.example" },
+                "mapping_mode": "jit_human",
+                "jit_template": {},
+                "token_ttl_secs": 900,
+                "enabled": true
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    // 2. Exchange JIT token on Replica A -> IMMEDIATELY call Proxy B (cross-replica read-your-own-writes)!
+    let assertion = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": "https://cc-lb.local",
+        "sub": "pg-user-1",
+        "email": "u1@pg.example",
+        "email_verified": true,
+        "exp": now + 600,
+    }));
+    let jwt_1 = exchange_token(
+        &client,
+        &format!("http://{proxy_a_addr}/v1/oauth/token"),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &assertion,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Poll briefly up to 3s for signing key sync if NOTIFY hasn't arrived yet; once signing key is loaded, on-miss PrincipalStore fallback resolves the brand-new JIT principal immediately!
+    let mut reached_200 = false;
+    for _ in 0..30 {
+        let r = client
+            .post(format!("http://{proxy_b_addr}/v1/messages"))
+            .bearer_auth(&jwt_1)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 200 {
+            reached_200 = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        reached_200,
+        "split Proxy B must accept freshly JIT-provisioned token from Proxy A"
+    );
+
+    // 3. Disable JIT principal on Admin A -> Proxy B converges and returns 403!
+    let identities_json: Value = client
+        .get(format!(
+            "http://{admin_a_addr}/admin/v1/federation/identities"
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let jit_principal_id = identities_json["identities"][0]["principal_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{admin_a_addr}/admin/v1/principals/{jit_principal_id}/disable"
+            ))
+            .bearer_auth(admin_token)
+            .header("if-match", "0")
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let mut disabled_rejected = false;
+    for _ in 0..40 {
+        let r = client
+            .post(format!("http://{proxy_b_addr}/v1/messages"))
+            .bearer_auth(&jwt_1)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 403 {
+            disabled_rejected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        disabled_rejected,
+        "split Proxy B must return 403 after principal disable"
+    );
+
+    // 4. Rotate + Retire signing key on Admin A -> Proxy B converges and rejects jwt_1 with 401!
+    let keys_json: Value = client
+        .get(format!(
+            "http://{admin_a_addr}/admin/v1/federation/signing-keys"
+        ))
+        .bearer_auth(admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let old_kid = keys_json["signing_keys"][0]["kid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{admin_a_addr}/admin/v1/federation/signing-keys/rotate"
+            ))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{admin_a_addr}/admin/v1/federation/signing-keys/{old_kid}/retire"
+            ))
+            .bearer_auth(admin_token)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let mut retired_rejected = false;
+    for _ in 0..40 {
+        let r = client
+            .post(format!("http://{proxy_b_addr}/v1/messages"))
+            .bearer_auth(&jwt_1)
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .unwrap();
+        if r.status() == 401 {
+            retired_rejected = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        retired_rejected,
+        "split Proxy B must reject retired signing key"
+    );
+
+    t_pa.abort();
+    t_ad.abort();
+    t_pb.abort();
+    upstream_task.abort();
+    let _ = db.drop().await;
 }
