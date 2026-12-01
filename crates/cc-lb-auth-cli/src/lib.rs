@@ -1,0 +1,282 @@
+pub mod cache;
+pub mod cli;
+pub mod config;
+pub mod http;
+pub mod keyring_store;
+pub mod oidc;
+
+use std::fmt;
+use std::io::Write;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use secrecy::ExposeSecret;
+
+use crate::cli::{Command, OutputFormat};
+use crate::config::{AssertionSource, LoadedConfig, ProfileConfig};
+use crate::http::{build_agent, exchange_proxy_token};
+use crate::keyring_store::OidcSecretStore;
+use crate::oidc::{
+    build_token_cache_record, login_device_code, login_pkce, refresh_oidc_assertion,
+};
+
+#[derive(Debug)]
+pub enum AuthCliError {
+    Usage(String),
+    Config(String),
+    Security(String),
+    Http(String),
+    Protocol(String),
+    Keyring(String),
+    Io(String),
+}
+
+impl fmt::Display for AuthCliError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Usage(msg) => write!(f, "usage error: {msg}"),
+            Self::Config(msg) => write!(f, "config error: {msg}"),
+            Self::Security(msg) => write!(f, "security policy error: {msg}"),
+            Self::Http(msg) => write!(f, "http error: {msg}"),
+            Self::Protocol(msg) => write!(f, "protocol error: {msg}"),
+            Self::Keyring(msg) => write!(f, "keyring error: {msg}"),
+            Self::Io(msg) => write!(f, "io error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for AuthCliError {}
+
+pub type Result<T> = std::result::Result<T, AuthCliError>;
+
+pub fn unix_now_secs() -> Result<u64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|_| AuthCliError::Io("system clock is before UNIX epoch".to_owned()))
+}
+
+pub fn run_from_args<I, S>(args: I, stdout: &mut dyn Write, stderr: &mut dyn Write) -> Result<()>
+where
+    I: IntoIterator<Item = S>,
+    S: Into<std::ffi::OsString>,
+{
+    let parsed = cli::parse_args(args)?;
+    match parsed {
+        Command::Help => {
+            writeln!(stdout, "{}", cli::HELP_TEXT)
+                .map_err(|e| AuthCliError::Io(format!("write help: {e}")))?;
+            Ok(())
+        }
+        Command::Version => {
+            writeln!(stdout, "cc-lb-auth {}", env!("CARGO_PKG_VERSION"))
+                .map_err(|e| AuthCliError::Io(format!("write version: {e}")))?;
+            Ok(())
+        }
+        Command::Token(opts) => {
+            let loaded = LoadedConfig::load(opts.config.as_deref(), opts.profile.as_deref())?;
+            let cache_dir = cache::resolve_cache_dir(opts.cache_dir.as_deref())?;
+            let token_record = acquire_proxy_token(
+                &loaded.profile_name,
+                &loaded.profile,
+                &cache_dir,
+                opts.force_refresh,
+            )?;
+            match opts.format {
+                OutputFormat::Raw => {
+                    write!(stdout, "{}", token_record.access_token.expose_secret())
+                        .map_err(|e| AuthCliError::Io(format!("write token: {e}")))?;
+                }
+                OutputFormat::Json => {
+                    let payload = serde_json::json!({
+                        "access_token": token_record.access_token.expose_secret(),
+                        "token_type": "Bearer",
+                        "expires_at_unix_secs": token_record.expires_at_unix_secs,
+                        "profile": loaded.profile_name,
+                    });
+                    writeln!(stdout, "{payload}")
+                        .map_err(|e| AuthCliError::Io(format!("write token json: {e}")))?;
+                }
+            }
+            stdout
+                .flush()
+                .map_err(|e| AuthCliError::Io(format!("flush stdout: {e}")))?;
+            Ok(())
+        }
+        Command::Login(opts) => {
+            let loaded = LoadedConfig::load(opts.config.as_deref(), opts.profile.as_deref())?;
+            let cache_dir = cache::resolve_cache_dir(opts.cache_dir.as_deref())?;
+            let oidc = match &loaded.profile.assertion_source {
+                AssertionSource::Oidc(oidc) => oidc,
+                AssertionSource::Command(_) | AssertionSource::File(_) => {
+                    return Err(AuthCliError::Usage(
+                        "login is only needed for oidc profiles; command/file profiles acquire assertions directly"
+                            .to_owned(),
+                    ));
+                }
+            };
+            let agent = build_agent();
+            let store = OidcSecretStore::new(
+                &loaded.profile_name,
+                loaded.profile.keyring_backend,
+                &cache_dir,
+            );
+            let secrets = if opts.device_code {
+                login_device_code(&agent, oidc, loaded.profile.allow_insecure_http, stderr)?
+            } else {
+                login_pkce(
+                    &agent,
+                    oidc,
+                    loaded.profile.allow_insecure_http,
+                    opts.no_browser,
+                    stderr,
+                )?
+            };
+            store.save_oidc_secrets(&secrets)?;
+            writeln!(
+                stderr,
+                "Authenticated profile '{}' against {}",
+                loaded.profile_name, oidc.issuer_url
+            )
+            .map_err(|e| AuthCliError::Io(format!("write login status: {e}")))?;
+            Ok(())
+        }
+        Command::Status(opts) => {
+            let loaded = LoadedConfig::load(opts.config.as_deref(), opts.profile.as_deref())?;
+            let cache_dir = cache::resolve_cache_dir(opts.cache_dir.as_deref())?;
+            let key = cache::profile_cache_key(&loaded.profile_name, &loaded.profile);
+            let cached = cache::read_cached_token_unlocked(&cache_dir, &key)?;
+            let now = unix_now_secs()?;
+
+            let has_refresh_token = match &loaded.profile.assertion_source {
+                AssertionSource::Oidc(_) => {
+                    let store = OidcSecretStore::new(
+                        &loaded.profile_name,
+                        loaded.profile.keyring_backend,
+                        &cache_dir,
+                    );
+                    store.has_stored_secrets()?
+                }
+                AssertionSource::Command(_) | AssertionSource::File(_) => false,
+            };
+
+            let valid_remaining_secs = cached
+                .as_ref()
+                .map(|c| c.expires_at_unix_secs.saturating_sub(now))
+                .unwrap_or(0);
+            let is_cached_valid = cached.as_ref().is_some_and(|c| {
+                now.saturating_add(loaded.profile.refresh_leeway_secs) < c.expires_at_unix_secs
+            });
+
+            if opts.json {
+                let status = serde_json::json!({
+                    "profile": loaded.profile_name,
+                    "proxy_url": loaded.profile.proxy_url,
+                    "source": loaded.profile.assertion_source.kind_name(),
+                    "cached_token_present": cached.is_some(),
+                    "cached_token_valid": is_cached_valid,
+                    "expires_at_unix_secs": cached.as_ref().map(|c| c.expires_at_unix_secs),
+                    "remaining_secs": valid_remaining_secs,
+                    "oidc_session_present": has_refresh_token,
+                });
+                writeln!(stdout, "{status}")
+                    .map_err(|e| AuthCliError::Io(format!("write status json: {e}")))?;
+            } else {
+                writeln!(stdout, "Profile: {}", loaded.profile_name)
+                    .map_err(|e| AuthCliError::Io(format!("write status: {e}")))?;
+                writeln!(stdout, "Proxy: {}", loaded.profile.proxy_url)
+                    .map_err(|e| AuthCliError::Io(format!("write status: {e}")))?;
+                writeln!(
+                    stdout,
+                    "Source: {}",
+                    loaded.profile.assertion_source.kind_name()
+                )
+                .map_err(|e| AuthCliError::Io(format!("write status: {e}")))?;
+                writeln!(
+                    stdout,
+                    "Cached token: {}",
+                    if is_cached_valid {
+                        format!("valid ({valid_remaining_secs}s remaining)")
+                    } else if cached.is_some() {
+                        "expired / within leeway".to_owned()
+                    } else {
+                        "none".to_owned()
+                    }
+                )
+                .map_err(|e| AuthCliError::Io(format!("write status: {e}")))?;
+                if matches!(loaded.profile.assertion_source, AssertionSource::Oidc(_)) {
+                    writeln!(
+                        stdout,
+                        "OIDC keyring session: {}",
+                        if has_refresh_token {
+                            "present"
+                        } else {
+                            "not logged in"
+                        }
+                    )
+                    .map_err(|e| AuthCliError::Io(format!("write status: {e}")))?;
+                }
+            }
+            Ok(())
+        }
+        Command::Logout(opts) => {
+            let loaded = LoadedConfig::load(opts.config.as_deref(), opts.profile.as_deref())?;
+            let cache_dir = cache::resolve_cache_dir(opts.cache_dir.as_deref())?;
+            let key = cache::profile_cache_key(&loaded.profile_name, &loaded.profile);
+            let removed_cache = cache::clear_cached_token(&cache_dir, &key)?;
+            if matches!(loaded.profile.assertion_source, AssertionSource::Oidc(_)) {
+                let store = OidcSecretStore::new(
+                    &loaded.profile_name,
+                    loaded.profile.keyring_backend,
+                    &cache_dir,
+                );
+                store.clear_oidc_secrets()?;
+            }
+            writeln!(
+                stderr,
+                "Logged out profile '{}' (cache cleared: {removed_cache})",
+                loaded.profile_name
+            )
+            .map_err(|e| AuthCliError::Io(format!("write logout: {e}")))?;
+            Ok(())
+        }
+    }
+}
+
+pub fn acquire_proxy_token(
+    profile_name: &str,
+    profile: &ProfileConfig,
+    cache_dir: &std::path::Path,
+    force_refresh: bool,
+) -> Result<cache::CachedTokenRecord> {
+    let key = cache::profile_cache_key(profile_name, profile);
+    cache::with_profile_lock(cache_dir, &key, || {
+        let now = unix_now_secs()?;
+        if !force_refresh
+            && let Some(cached) = cache::read_cached_token_unlocked(cache_dir, &key)?
+            && now.saturating_add(profile.refresh_leeway_secs) < cached.expires_at_unix_secs
+        {
+            return Ok(cached);
+        }
+
+        let agent = build_agent();
+        let assertion = match &profile.assertion_source {
+            AssertionSource::Command(argv) => {
+                // Deliberately never touch keyring for external assertion commands.
+                config::run_assertion_command(argv)?
+            }
+            AssertionSource::File(path) => {
+                // Deliberately never touch keyring for assertion files.
+                config::read_assertion_file(path)?
+            }
+            AssertionSource::Oidc(oidc) => {
+                let store = OidcSecretStore::new(profile_name, profile.keyring_backend, cache_dir);
+                refresh_oidc_assertion(&agent, oidc, profile.allow_insecure_http, &store)?
+            }
+        };
+
+        let exchange = exchange_proxy_token(&agent, &assertion, profile)?;
+        let fresh = build_token_cache_record(exchange, unix_now_secs()?, profile);
+        cache::write_cached_token_unlocked(cache_dir, &key, &fresh)?;
+        Ok(fresh)
+    })
+}

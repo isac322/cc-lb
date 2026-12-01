@@ -228,6 +228,7 @@
           "packages": [
             "cache-aware-wasmtime",
             "cc-lb-aead",
+            "cc-lb-auth-cli",
             "cc-lb-clock",
             "cc-lb-config",
             "cc-lb-control",
