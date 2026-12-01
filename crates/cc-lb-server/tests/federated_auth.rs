@@ -748,7 +748,7 @@ async fn federated_qa_protocol_abuse_scrubbing_sse_and_audit() {
     let machine_json: Value = json_exchange.json().await.unwrap();
     let expires_in = machine_json["expires_in"].as_u64().unwrap();
     assert!(
-        expires_in <= 125 && expires_in >= 110,
+        (110..=125).contains(&expires_in),
         "expected expires_in clamped to IdP exp (~120s), got {expires_in}"
     );
     let machine_jwt = machine_json["access_token"].as_str().unwrap().to_owned();

@@ -166,13 +166,13 @@ pub fn exchange_proxy_token(
 }
 
 pub fn format_oauth_error(context: &str, status: u16, body: &[u8]) -> String {
-    if let Ok(parsed) = serde_json::from_slice::<SanitizedOAuthError>(body) {
-        if let Some(code) = parsed.error {
-            if let Some(desc) = parsed.error_description {
-                return format!("{context} failed (HTTP {status}: {code} - {desc})");
-            }
-            return format!("{context} failed (HTTP {status}: {code})");
+    if let Ok(parsed) = serde_json::from_slice::<SanitizedOAuthError>(body)
+        && let Some(code) = parsed.error
+    {
+        if let Some(desc) = parsed.error_description {
+            return format!("{context} failed (HTTP {status}: {code} - {desc})");
         }
+        return format!("{context} failed (HTTP {status}: {code})");
     }
     format!("{context} failed with HTTP {status}")
 }

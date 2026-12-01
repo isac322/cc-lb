@@ -92,10 +92,7 @@ fn is_forbidden_ipv4(ip: Ipv4Addr, policy: JwksFetchPolicy) -> bool {
     let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
     let is_this_net = octets[0] == 0;
     let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
-    if (ip.is_private() || is_cgnat || is_this_net || is_benchmark) && !policy.allow_private_ips {
-        return true;
-    }
-    false
+    (ip.is_private() || is_cgnat || is_this_net || is_benchmark) && !policy.allow_private_ips
 }
 
 pub fn validate_oidc_url(raw_url: &str, policy: JwksFetchPolicy) -> Result<Url, JwksError> {
@@ -493,11 +490,11 @@ impl JwksCache {
     ) -> Result<(), JwksError> {
         let keys = match &self.source {
             JwksSource::Inline(raw_json) => {
-                parse_jwks_bytes(raw_json.as_bytes()).map_err(|()| JwksError::InvalidDocument)?
+                parse_jwks_bytes(raw_json.as_bytes()).map_err(|_| JwksError::InvalidDocument)?
             }
             JwksSource::JwksUrl(url) => {
                 let body = self.fetch_bounded_bytes(url).await?;
-                parse_jwks_bytes(&body).map_err(|()| JwksError::InvalidDocument)?
+                parse_jwks_bytes(&body).map_err(|_| JwksError::InvalidDocument)?
             }
             JwksSource::OidcDiscovery { issuer_url } => {
                 let normalized_issuer = issuer_url.trim_end_matches('/');
@@ -510,7 +507,7 @@ impl JwksCache {
                     return Err(JwksError::DiscoveryIssuerMismatch);
                 }
                 let jwks_body = self.fetch_bounded_bytes(&discovery.jwks_uri).await?;
-                parse_jwks_bytes(&jwks_body).map_err(|()| JwksError::InvalidDocument)?
+                parse_jwks_bytes(&jwks_body).map_err(|_| JwksError::InvalidDocument)?
             }
         };
 

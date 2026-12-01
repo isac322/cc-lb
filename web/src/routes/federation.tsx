@@ -505,6 +505,8 @@ export function FederationPage() {
                 void Promise.all([
                   issuersQuery.refetch(),
                   rulesQuery.refetch(),
+                  identitiesQuery.refetch(),
+                  signingKeysQuery.refetch(),
                 ]);
               }}
             >

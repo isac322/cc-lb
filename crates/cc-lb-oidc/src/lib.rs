@@ -20,7 +20,7 @@ pub use ed25519::{
     FederatedTokenError, FederatedTokenVerifier, FederatedVerifyingKey, VerifiedFederatedToken,
 };
 pub use jws::{
-    CompactJwt, Jwk, JwksDocument, JwsAlgorithm, JwsError, JwsKey, JwtHeader,
+    CompactJwt, InvalidJwksError, Jwk, JwksDocument, JwsAlgorithm, JwsError, JwsKey, JwtHeader,
     MAX_COMPACT_JWT_BYTES, MAX_JWKS_BODY_BYTES, MAX_KID_LEN, parse_jwks_bytes,
 };
 

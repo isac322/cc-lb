@@ -318,11 +318,23 @@ pub struct Jwk {
     pub y: Option<String>,
 }
 
-pub fn parse_jwks_bytes(body: &[u8]) -> Result<HashMap<String, Arc<JwsKey>>, ()> {
-    if body.len() > MAX_JWKS_BODY_BYTES {
-        return Err(());
+/// Error returned when a raw JWKS document cannot be parsed or yields no usable keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InvalidJwksError;
+
+impl std::fmt::Display for InvalidJwksError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid JWKS document")
     }
-    let document: JwksDocument = sonic_rs::from_slice(body).map_err(|_| ())?;
+}
+
+impl std::error::Error for InvalidJwksError {}
+
+pub fn parse_jwks_bytes(body: &[u8]) -> Result<HashMap<String, Arc<JwsKey>>, InvalidJwksError> {
+    if body.len() > MAX_JWKS_BODY_BYTES {
+        return Err(InvalidJwksError);
+    }
+    let document: JwksDocument = sonic_rs::from_slice(body).map_err(|_| InvalidJwksError)?;
     let mut keys = HashMap::with_capacity(document.keys.len());
     for jwk in document.keys {
         if let Some(parsed) = JwsKey::from_jwk(&jwk) {
@@ -330,7 +342,7 @@ pub fn parse_jwks_bytes(body: &[u8]) -> Result<HashMap<String, Arc<JwsKey>>, ()>
         }
     }
     if keys.is_empty() {
-        return Err(());
+        return Err(InvalidJwksError);
     }
     Ok(keys)
 }
