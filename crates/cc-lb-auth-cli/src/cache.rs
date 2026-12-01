@@ -128,12 +128,128 @@ fn os_user_home_dir(uid: u32) -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
+pub fn resolve_native_session_lock_dir_for_uid(uid: u32) -> Result<PathBuf> {
+    let home = os_user_home_dir(uid).ok_or_else(|| {
+        AuthCliError::Config(format!(
+            "could not resolve OS account home directory for uid {uid} to lock native keyring session"
+        ))
+    })?;
+    Ok(home.join(".cache").join("cc-lb-auth-locks"))
+}
+
+#[cfg(unix)]
 pub fn resolve_native_session_lock_dir() -> Result<PathBuf> {
-    let uid = crate::config::unsafe_free_geteuid();
-    if let Some(home) = os_user_home_dir(uid) {
-        return Ok(home.join(".cache").join("cc-lb-auth-locks"));
+    resolve_native_session_lock_dir_for_uid(crate::config::unsafe_free_geteuid())
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_profile {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt as _;
+    use std::path::PathBuf;
+
+    use crate::{AuthCliError, Result};
+
+    const TOKEN_QUERY: u32 = 0x0008;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
     }
-    Ok(PathBuf::from(format!("/tmp/cc-lb-auth-locks-{uid}")))
+
+    #[link(name = "advapi32")]
+    unsafe extern "system" {
+        fn OpenProcessToken(
+            process_handle: *mut c_void,
+            desired_access: u32,
+            token_handle: *mut *mut c_void,
+        ) -> i32;
+    }
+
+    #[link(name = "userenv")]
+    unsafe extern "system" {
+        fn GetUserProfileDirectoryW(
+            h_token: *mut c_void,
+            lp_profile_dir: *mut u16,
+            lpcch_size: *mut u32,
+        ) -> i32;
+    }
+
+    struct TokenHandle(*mut c_void);
+
+    impl Drop for TokenHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: `self.0` is an open handle returned by `OpenProcessToken`.
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn resolve_user_profile_dir() -> Result<PathBuf> {
+        let mut raw_token: *mut c_void = std::ptr::null_mut();
+        // SAFETY: `GetCurrentProcess()` returns the current process pseudo-handle and `raw_token` is a valid out-pointer.
+        let opened = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut raw_token) };
+        if opened == 0 || raw_token.is_null() {
+            return Err(AuthCliError::Config(format!(
+                "could not open Windows process token to lock native keyring session: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+        let token = TokenHandle(raw_token);
+
+        let mut size: u32 = 0;
+        // SAFETY: Querying required UTF-16 buffer length with NULL destination buffer.
+        let _ = unsafe { GetUserProfileDirectoryW(token.0, std::ptr::null_mut(), &mut size) };
+        if size == 0 {
+            return Err(AuthCliError::Config(format!(
+                "could not query Windows user profile directory size to lock native keyring session: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let mut buf = vec![0u16; size as usize];
+        // SAFETY: `buf` has capacity `size` u16 elements and matches `size`.
+        let ok = unsafe { GetUserProfileDirectoryW(token.0, buf.as_mut_ptr(), &mut size) };
+        if ok == 0 {
+            return Err(AuthCliError::Config(format!(
+                "could not resolve Windows user profile directory to lock native keyring session: {}",
+                std::io::Error::last_os_error()
+            )));
+        }
+
+        let end = buf.iter().position(|&ch| ch == 0).unwrap_or(buf.len());
+        if end == 0 {
+            return Err(AuthCliError::Config(
+                "Windows user profile directory lookup returned empty path".to_owned(),
+            ));
+        }
+        let path = PathBuf::from(OsString::from_wide(&buf[..end]));
+        if !path.is_absolute() {
+            return Err(AuthCliError::Config(format!(
+                "Windows user profile directory lookup returned non-absolute path: {}",
+                path.display()
+            )));
+        }
+        Ok(path)
+    }
+}
+
+#[cfg(windows)]
+pub fn resolve_native_session_lock_dir() -> Result<PathBuf> {
+    let profile_dir = windows_profile::resolve_user_profile_dir()?;
+    Ok(profile_dir.join(".cache").join("cc-lb-auth-locks"))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn resolve_native_session_lock_dir() -> Result<PathBuf> {
+    Err(AuthCliError::Config(
+        "native keyring session locking is unsupported on this platform".to_owned(),
+    ))
 }
 
 fn uses_native_session_lock(profile: &ProfileConfig) -> bool {
@@ -146,91 +262,6 @@ fn uses_native_session_lock(profile: &ProfileConfig) -> bool {
     )
 }
 
-#[cfg(windows)]
-#[allow(unsafe_code)]
-mod windows_lock {
-    use std::ffi::c_void;
-
-    use crate::{AuthCliError, Result};
-
-    const INFINITE: u32 = 0xFFFF_FFFF;
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_ABANDONED: u32 = 0x0000_0080;
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn CreateMutexW(
-            lp_mutex_attributes: *const c_void,
-            b_initial_owner: i32,
-            lp_name: *const u16,
-        ) -> *mut c_void;
-        fn WaitForSingleObject(h_handle: *mut c_void, dw_milliseconds: u32) -> u32;
-        fn ReleaseMutex(h_mutex: *mut c_void) -> i32;
-        fn CloseHandle(h_object: *mut c_void) -> i32;
-    }
-
-    struct NamedMutexGuard {
-        handle: *mut c_void,
-        held: bool,
-    }
-
-    impl Drop for NamedMutexGuard {
-        fn drop(&mut self) {
-            if self.held {
-                // SAFETY: `self.handle` is a valid mutex handle owned by this thread (`held == true`).
-                unsafe {
-                    let _ = ReleaseMutex(self.handle);
-                }
-            }
-            // SAFETY: `self.handle` is a valid non-null kernel handle opened by `CreateMutexW`.
-            unsafe {
-                let _ = CloseHandle(self.handle);
-            }
-        }
-    }
-
-    pub fn with_named_session_lock<T, F>(key: &str, f: F) -> Result<T>
-    where
-        F: FnOnce() -> Result<T>,
-    {
-        let mut wide_name: Vec<u16> = format!("Local\\cc-lb-auth-session-{key}")
-            .encode_utf16()
-            .collect();
-        wide_name.push(0);
-
-        // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 string and null security attributes use default DACL for current logon session.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, wide_name.as_ptr()) };
-        if handle.is_null() {
-            return Err(AuthCliError::Io(format!(
-                "create session mutex for {key}: {}",
-                std::io::Error::last_os_error()
-            )));
-        }
-        let mut guard = NamedMutexGuard {
-            handle,
-            held: false,
-        };
-
-        // SAFETY: `guard.handle` is a valid waitable mutex handle.
-        let wait = unsafe { WaitForSingleObject(guard.handle, INFINITE) };
-        match wait {
-            WAIT_OBJECT_0 | WAIT_ABANDONED => {
-                guard.held = true;
-            }
-            other => {
-                return Err(AuthCliError::Io(format!(
-                    "wait session mutex for {key} failed ({other:#x}): {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-        }
-
-        let res = f();
-        drop(guard);
-        res
-    }
-}
-
 pub fn with_session_lock<T, F>(
     cache_dir: &Path,
     profile: &ProfileConfig,
@@ -240,23 +271,12 @@ pub fn with_session_lock<T, F>(
 where
     F: FnOnce() -> Result<T>,
 {
-    if !uses_native_session_lock(profile) {
-        return with_profile_lock(cache_dir, key, f);
-    }
-
-    #[cfg(unix)]
-    {
-        let lock_dir = resolve_native_session_lock_dir()?;
-        with_profile_lock(&lock_dir, key, f)
-    }
-    #[cfg(windows)]
-    {
-        windows_lock::with_named_session_lock(key, f)
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        with_profile_lock(cache_dir, key, f)
-    }
+    let dir = if uses_native_session_lock(profile) {
+        resolve_native_session_lock_dir()?
+    } else {
+        cache_dir.to_path_buf()
+    };
+    with_profile_lock(&dir, key, f)
 }
 
 pub fn ensure_secure_dir(dir: &Path) -> Result<()> {
@@ -696,10 +716,8 @@ mod tests {
         #[cfg(unix)]
         {
             let uid = crate::config::unsafe_free_geteuid();
-            let expected_dir = match os_user_home_dir(uid) {
-                Some(home) => home.join(".cache").join("cc-lb-auth-locks"),
-                None => PathBuf::from(format!("/tmp/cc-lb-auth-locks-{uid}")),
-            };
+            let home = os_user_home_dir(uid).expect("current test user must have an OS home dir");
+            let expected_dir = home.join(".cache").join("cc-lb-auth-locks");
             assert_eq!(resolve_native_session_lock_dir().unwrap(), expected_dir);
         }
 
@@ -779,5 +797,16 @@ mod tests {
         let file_cache_dir = custom_dir_a.path().join("file_cache");
         with_session_lock(&file_cache_dir, &file_prof, "file-lock-key", || Ok(())).unwrap();
         assert!(file_cache_dir.join("file-lock-key.lock").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_native_session_lock_dir_fails_closed_for_unknown_uid() {
+        let missing_uid = (u32::MAX - 10..=u32::MAX - 1)
+            .rev()
+            .find(|&candidate| os_user_home_dir(candidate).is_none())
+            .expect("expected an unallocated high uid without a passwd entry");
+        let err = resolve_native_session_lock_dir_for_uid(missing_uid).unwrap_err();
+        assert!(matches!(err, AuthCliError::Config(_)));
     }
 }

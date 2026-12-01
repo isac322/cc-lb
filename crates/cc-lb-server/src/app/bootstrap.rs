@@ -1547,6 +1547,17 @@ pub(super) async fn build_runtime_with_storage_core(
         )
         .with_serving_view_loader(serving_view_loader),
     );
+    {
+        let federation_for_shutdown = Arc::clone(&federation_service);
+        signals.add_shutdown_hook(move || {
+            let federation = Arc::clone(&federation_for_shutdown);
+            async move {
+                let _ = federation
+                    .drain_outcome_audits(std::time::Duration::from_secs(5))
+                    .await;
+            }
+        });
+    }
     let state = ProxyState {
         lifecycle: lifecycle.clone(),
         body_caps,

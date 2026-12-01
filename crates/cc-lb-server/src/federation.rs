@@ -1342,6 +1342,11 @@ impl FederationService {
 
     fn enqueue_exchange_audit(&self, entry: AuditEntry) {
         let Ok(permit) = Arc::clone(&self.outcome_audit_semaphore).try_acquire_owned() else {
+            metrics::counter!(
+                "cclb_federation_exchange_outcome_audit_dropped_total",
+                "reason" => "queue_full",
+            )
+            .increment(1);
             tracing::warn!(
                 request_id = %entry.request_id,
                 "dropping federation token exchange outcome audit because inflight limit was reached"
@@ -1363,6 +1368,11 @@ impl FederationService {
             {
                 Ok(Ok(())) => {}
                 Ok(Err(err)) => {
+                    metrics::counter!(
+                        "cclb_federation_exchange_outcome_audit_dropped_total",
+                        "reason" => "storage_error",
+                    )
+                    .increment(1);
                     tracing::warn!(
                         %err,
                         request_id = %entry.request_id,
@@ -1370,6 +1380,11 @@ impl FederationService {
                     );
                 }
                 Err(_) => {
+                    metrics::counter!(
+                        "cclb_federation_exchange_outcome_audit_dropped_total",
+                        "reason" => "timeout",
+                    )
+                    .increment(1);
                     tracing::warn!(
                         request_id = %entry.request_id,
                         "timed out recording federation token exchange outcome audit event"
@@ -1377,6 +1392,27 @@ impl FederationService {
                 }
             }
         });
+    }
+
+    pub async fn drain_outcome_audits(&self, timeout: Duration) -> bool {
+        let count = u32::try_from(MAX_INFLIGHT_OUTCOME_AUDITS).unwrap_or(u32::MAX);
+        match tokio::time::timeout(timeout, self.outcome_audit_semaphore.acquire_many(count)).await
+        {
+            Ok(Ok(_permits)) => true,
+            Ok(Err(_closed)) => true,
+            Err(_) => {
+                metrics::counter!(
+                    "cclb_federation_exchange_outcome_audit_dropped_total",
+                    "reason" => "shutdown_timeout",
+                )
+                .increment(1);
+                tracing::warn!(
+                    timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX),
+                    "timed out draining federation token exchange outcome audit tasks"
+                );
+                false
+            }
+        }
     }
 }
 
@@ -2199,15 +2235,17 @@ mod tests {
                 })
             }
         });
-        let svc_b = FederationService::new(
-            Arc::clone(&storage),
-            aead,
-            clock_b.clone(),
-            FederationServiceConfig::default(),
-            None,
-        )
-        .with_reject_delay(Duration::ZERO)
-        .with_audit_hook(hook_b);
+        let svc_b = Arc::new(
+            FederationService::new(
+                Arc::clone(&storage),
+                aead,
+                clock_b.clone(),
+                FederationServiceConfig::default(),
+                None,
+            )
+            .with_reject_delay(Duration::ZERO)
+            .with_audit_hook(hook_b),
+        );
 
         let valid_assertion = sign_test_oidc_jwt(
             "idp-k1",
@@ -2227,34 +2265,44 @@ mod tests {
         assert_eq!(resp.expires_in, 400);
 
         outcome_started.notified().await;
+        let drain_task = tokio::spawn({
+            let svc = Arc::clone(&svc_b);
+            async move { svc.drain_outcome_audits(Duration::from_secs(2)).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(
+            !drain_task.is_finished(),
+            "drain_outcome_audits must wait for inflight background outcome audit tasks"
+        );
         outcome_release.notify_one();
+        assert!(
+            drain_task.await.unwrap(),
+            "drain_outcome_audits must complete cleanly once outcome audit finishes"
+        );
 
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        loop {
-            let audits_b = storage
-                .query_recent_audit(
-                    cc_lb_storage_api::AuditQueryScope::All,
-                    0,
-                    u64::MAX,
-                    20,
-                    true,
-                )
-                .await
-                .unwrap();
-            if let Some(prep_b) = audits_b.iter().find(|a| {
+        let audits_b = storage
+            .query_recent_audit(
+                cc_lb_storage_api::AuditQueryScope::All,
+                0,
+                u64::MAX,
+                20,
+                true,
+            )
+            .await
+            .unwrap();
+        let prep_b = audits_b
+            .iter()
+            .find(|a| {
                 a.admin_action.as_deref() == Some("federation_token_exchange_prepared")
                     && a.actor_subject.as_deref() == Some("bob")
-            }) && audits_b.iter().any(|a| {
+            })
+            .expect("prepared audit for bob must be persisted");
+        assert!(
+            audits_b.iter().any(|a| {
                 a.request_id == prep_b.request_id
                     && a.admin_action.as_deref() == Some("federation_token_exchange")
-            }) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "timed out waiting for background outcome audit to persist"
-            );
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+            }),
+            "drain_outcome_audits must flush correlated outcome audit before returning"
+        );
     }
 }
