@@ -512,6 +512,12 @@ async fn collect_plan_metadata_hash(stores: &Stores) -> StorageResult<u64> {
         bytes.extend_from_slice(&entry.observed_at_unix_millis.to_le_bytes());
     }
 
+    if let Some(federation) = &stores.federation {
+        let fingerprint = federation.store.federation_revision_fingerprint().await?;
+        push_str(&mut bytes, &federation.token_issuer);
+        push_str(&mut bytes, &fingerprint);
+    }
+
     Ok(xxh3_64(&bytes))
 }
 

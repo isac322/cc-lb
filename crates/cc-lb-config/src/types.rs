@@ -67,6 +67,8 @@ pub struct Config {
     pub prompt_cache_shadow: PromptCacheShadowConfig,
     #[serde(default)]
     pub limit_reservation_ttl: LimitReservationTtlConfig,
+    #[serde(default)]
+    pub federation: FederationConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -93,6 +95,7 @@ impl Default for Config {
             openai_public_api: OpenaiPublicApiConfig::default(),
             prompt_cache_shadow: PromptCacheShadowConfig::default(),
             limit_reservation_ttl: LimitReservationTtlConfig::default(),
+            federation: FederationConfig::default(),
         }
     }
 }
@@ -954,6 +957,161 @@ fn default_true() -> bool {
     true
 }
 
+fn default_federation_token_issuer() -> String {
+    "cc-lb".to_owned()
+}
+
+fn default_federation_token_ttl_secs() -> u64 {
+    900
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FederationConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_federation_token_issuer")]
+    pub token_issuer: String,
+    #[serde(default)]
+    pub allow_loopback_jwks_http: bool,
+    #[serde(default)]
+    pub issuers: Vec<FederationIssuerBootstrapConfig>,
+    #[serde(default)]
+    pub rules: Vec<FederationRuleBootstrapConfig>,
+}
+
+impl Default for FederationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            token_issuer: default_federation_token_issuer(),
+            allow_loopback_jwks_http: false,
+            issuers: Vec::new(),
+            rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FederationIssuerBootstrapConfig {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub name: String,
+    pub issuer_url: String,
+    #[serde(default)]
+    pub jwks_uri: Option<String>,
+    #[serde(default)]
+    pub inline_jwks: Option<String>,
+    #[serde(default)]
+    pub audiences: Vec<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for FederationIssuerBootstrapConfig {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: String::new(),
+            issuer_url: String::new(),
+            jwks_uri: None,
+            inline_jwks: None,
+            audiences: Vec::new(),
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationMappingModeConfig {
+    #[default]
+    ExplicitPrincipal,
+    JitHuman,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FederationMatchClaimsConfig {
+    #[serde(default)]
+    pub sub_exact: Option<String>,
+    #[serde(default)]
+    pub sub_prefix: Option<String>,
+    #[serde(default)]
+    pub email: Option<String>,
+    #[serde(default)]
+    pub email_domain: Option<String>,
+    #[serde(default)]
+    pub groups_any: Vec<String>,
+    #[serde(default)]
+    pub exact_claims: BTreeMap<String, String>,
+    #[serde(default)]
+    pub allow_unverified_email: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FederationLimitConfig {
+    pub kind: String,
+    #[serde(default)]
+    pub window_secs: u64,
+    pub cap_micros: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FederationJitTemplateConfig {
+    #[serde(default)]
+    pub name_prefix: Option<String>,
+    #[serde(default)]
+    pub allowed_models: Vec<String>,
+    #[serde(default)]
+    pub allowed_upstreams: Vec<String>,
+    #[serde(default)]
+    pub default_limits: Vec<FederationLimitConfig>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct FederationRuleBootstrapConfig {
+    #[serde(default)]
+    pub id: Option<String>,
+    pub issuer_id: String,
+    pub name: String,
+    #[serde(default)]
+    pub match_claims: FederationMatchClaimsConfig,
+    #[serde(default)]
+    pub mapping_mode: FederationMappingModeConfig,
+    #[serde(default)]
+    pub target_principal_id: Option<String>,
+    #[serde(default)]
+    pub target_principal_name: Option<String>,
+    #[serde(default)]
+    pub jit_template: Option<FederationJitTemplateConfig>,
+    #[serde(default = "default_federation_token_ttl_secs")]
+    pub token_ttl_secs: u64,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for FederationRuleBootstrapConfig {
+    fn default() -> Self {
+        Self {
+            id: None,
+            issuer_id: String::new(),
+            name: String::new(),
+            match_claims: FederationMatchClaimsConfig::default(),
+            mapping_mode: FederationMappingModeConfig::ExplicitPrincipal,
+            target_principal_id: None,
+            target_principal_name: None,
+            jit_template: None,
+            token_ttl_secs: default_federation_token_ttl_secs(),
+            enabled: true,
+        }
+    }
+}
+
 fn default_messages_cap_bytes() -> u64 {
     DEFAULT_MESSAGES_CAP_BYTES
 }
@@ -1381,5 +1539,90 @@ pg_notify_channel = "cc_lb_events_partial_custom"
             config.event_bus.pg_notify_channel,
             "cc_lb_events_partial_custom"
         );
+    }
+
+    #[test]
+    fn federation_config_deserializes_and_validates() {
+        let defaults = Config::default();
+        assert!(defaults.federation.enabled);
+        assert_eq!(defaults.federation.token_issuer, "cc-lb");
+        assert!(!defaults.federation.allow_loopback_jwks_http);
+        assert!(defaults.federation.issuers.is_empty());
+
+        let loaded = load_config(
+            r#"
+[federation]
+enabled = true
+token_issuer = "cc-lb-prod"
+allow_loopback_jwks_http = false
+
+[[federation.issuers]]
+id = "google"
+name = "google-corp"
+issuer_url = "https://accounts.google.com"
+audiences = ["cc-lb"]
+
+[[federation.rules]]
+id = "eng"
+issuer_id = "google"
+name = "engineers"
+mapping_mode = "jit_human"
+token_ttl_secs = 900
+
+[federation.rules.match_claims]
+email_domain = "example.com"
+
+[federation.rules.jit_template]
+name_prefix = "eng"
+"#,
+        )
+        .expect("valid federation config loads");
+        assert_eq!(loaded.federation.token_issuer, "cc-lb-prod");
+        assert_eq!(loaded.federation.issuers.len(), 1);
+        assert_eq!(loaded.federation.rules.len(), 1);
+
+        // Reject cross-issuer name/id alias collision.
+        let alias_collision = load_config(
+            r#"
+[federation]
+[[federation.issuers]]
+id = "alpha"
+name = "beta"
+issuer_url = "https://alpha.example.com"
+audiences = ["cc-lb"]
+
+[[federation.issuers]]
+id = "beta"
+name = "gamma"
+issuer_url = "https://beta.example.com"
+audiences = ["cc-lb"]
+"#,
+        );
+        assert!(alias_collision.is_err());
+
+        // Reject non-URL-safe custom issuer/rule IDs.
+        for bad_id in [
+            "foo/bar",
+            "foo?x=1",
+            "foo#frag",
+            "foo%20bar",
+            "foo bar",
+            "..",
+        ] {
+            let cfg = format!(
+                r#"
+[federation]
+[[federation.issuers]]
+id = "{bad_id}"
+name = "bad"
+issuer_url = "https://bad.example.com"
+audiences = ["cc-lb"]
+"#
+            );
+            assert!(
+                load_config(&cfg).is_err(),
+                "expected bad_id '{bad_id}' to fail validation"
+            );
+        }
     }
 }

@@ -32,6 +32,7 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     validate_storage(config)?;
     validate_storage_filesystem(config)?;
     validate_oauth(config)?;
+    validate_federation(config)?;
     validate_upstream_affinity(config)?;
     validate_api_key_usage_poll(config)?;
     validate_warmup(config)?;
@@ -47,6 +48,7 @@ pub fn validate_config_without_filesystem(config: &Config) -> Result<(), ConfigE
     validate_tls(config)?;
     validate_storage(config)?;
     validate_oauth(config)?;
+    validate_federation(config)?;
     validate_upstream_affinity(config)?;
     validate_api_key_usage_poll(config)?;
     validate_warmup(config)?;
@@ -374,6 +376,241 @@ fn validate_oauth(config: &Config) -> Result<(), ValidationError> {
         ));
     }
     Ok(())
+}
+
+fn validate_federation(config: &Config) -> Result<(), ValidationError> {
+    let fed = &config.federation;
+    if fed.token_issuer.trim().is_empty() || fed.token_issuer.contains('\0') {
+        return Err(ValidationError::new(
+            "federation.token_issuer",
+            "token_issuer must not be empty",
+        ));
+    }
+
+    let mut issuer_ids = HashSet::new();
+    let mut issuer_names = HashSet::new();
+    let mut issuer_urls = HashSet::new();
+
+    for (idx, issuer) in fed.issuers.iter().enumerate() {
+        let prefix = format!("federation.issuers[{idx}]");
+        if let Some(id) = issuer.id.as_deref() {
+            validate_federation_record_id(&format!("{prefix}.id"), id)?;
+            if !issuer_ids.insert(id.to_owned()) {
+                return Err(ValidationError::new(
+                    format!("{prefix}.id"),
+                    format!("duplicate issuer id '{id}'"),
+                ));
+            }
+        }
+        if issuer.name.trim().is_empty() || issuer.name.contains('\0') {
+            return Err(ValidationError::new(
+                format!("{prefix}.name"),
+                "issuer name must not be empty",
+            ));
+        }
+        if !issuer_names.insert(issuer.name.clone()) {
+            return Err(ValidationError::new(
+                format!("{prefix}.name"),
+                format!("duplicate issuer name '{}'", issuer.name),
+            ));
+        }
+        validate_federation_url(
+            &format!("{prefix}.issuer_url"),
+            &issuer.issuer_url,
+            fed.allow_loopback_jwks_http,
+        )?;
+        if !issuer_urls.insert(issuer.issuer_url.clone()) {
+            return Err(ValidationError::new(
+                format!("{prefix}.issuer_url"),
+                format!("duplicate issuer_url '{}'", issuer.issuer_url),
+            ));
+        }
+        if let Some(jwks_uri) = issuer.jwks_uri.as_deref() {
+            validate_federation_url(
+                &format!("{prefix}.jwks_uri"),
+                jwks_uri,
+                fed.allow_loopback_jwks_http,
+            )?;
+        }
+        if issuer.audiences.is_empty()
+            || issuer
+                .audiences
+                .iter()
+                .any(|aud| aud.trim().is_empty() || aud.contains('\0'))
+        {
+            return Err(ValidationError::new(
+                format!("{prefix}.audiences"),
+                "audiences must contain at least one non-empty value",
+            ));
+        }
+    }
+
+    for (idx, issuer) in fed.issuers.iter().enumerate() {
+        if issuer_ids.contains(&issuer.name) && issuer.id.as_deref() != Some(issuer.name.as_str()) {
+            return Err(ValidationError::new(
+                format!("federation.issuers[{idx}].name"),
+                format!(
+                    "issuer name '{}' collides with another issuer's id",
+                    issuer.name
+                ),
+            ));
+        }
+    }
+
+    for (idx, rule) in fed.rules.iter().enumerate() {
+        let prefix = format!("federation.rules[{idx}]");
+        if let Some(id) = rule.id.as_deref() {
+            validate_federation_record_id(&format!("{prefix}.id"), id)?;
+        }
+        if rule.issuer_id.trim().is_empty() {
+            return Err(ValidationError::new(
+                format!("{prefix}.issuer_id"),
+                "issuer_id must not be empty",
+            ));
+        }
+        if !fed.issuers.is_empty()
+            && !issuer_ids.contains(&rule.issuer_id)
+            && !issuer_names.contains(&rule.issuer_id)
+        {
+            return Err(ValidationError::new(
+                format!("{prefix}.issuer_id"),
+                format!(
+                    "issuer_id '{}' does not match any federation.issuers entry",
+                    rule.issuer_id
+                ),
+            ));
+        }
+        if rule.name.trim().is_empty() || rule.name.contains('\0') {
+            return Err(ValidationError::new(
+                format!("{prefix}.name"),
+                "rule name must not be empty",
+            ));
+        }
+        if !(1..=3600).contains(&rule.token_ttl_secs) {
+            return Err(ValidationError::new(
+                format!("{prefix}.token_ttl_secs"),
+                "token_ttl_secs must be between 1 and 3600",
+            ));
+        }
+        match rule.mapping_mode {
+            crate::types::FederationMappingModeConfig::ExplicitPrincipal => {
+                if rule.target_principal_id.is_none() && rule.target_principal_name.is_none() {
+                    return Err(ValidationError::new(
+                        format!("{prefix}.target_principal_id"),
+                        "explicit_principal rule requires target_principal_id or target_principal_name",
+                    ));
+                }
+                if let Some(pid) = rule.target_principal_id.as_deref()
+                    && !looks_like_uuid(pid)
+                {
+                    return Err(ValidationError::new(
+                        format!("{prefix}.target_principal_id"),
+                        "target_principal_id must be a valid UUID",
+                    ));
+                }
+            }
+            crate::types::FederationMappingModeConfig::JitHuman => {
+                let Some(tmpl) = rule.jit_template.as_ref() else {
+                    return Err(ValidationError::new(
+                        format!("{prefix}.jit_template"),
+                        "jit_human rule requires jit_template",
+                    ));
+                };
+                for (u_idx, uid) in tmpl.allowed_upstreams.iter().enumerate() {
+                    if !looks_like_uuid(uid) {
+                        return Err(ValidationError::new(
+                            format!("{prefix}.jit_template.allowed_upstreams[{u_idx}]"),
+                            "allowed upstream entry must be a valid UUID",
+                        ));
+                    }
+                }
+                for (l_idx, limit) in tmpl.default_limits.iter().enumerate() {
+                    if !matches!(
+                        limit.kind.as_str(),
+                        "requests"
+                            | "input_tokens"
+                            | "output_tokens"
+                            | "total_tokens"
+                            | "cost_usd"
+                            | "concurrent"
+                    ) {
+                        return Err(ValidationError::new(
+                            format!("{prefix}.jit_template.default_limits[{l_idx}].kind"),
+                            "limit kind must be one of requests, input_tokens, output_tokens, total_tokens, cost_usd, concurrent",
+                        ));
+                    }
+                    if limit.cap_micros < 0 {
+                        return Err(ValidationError::new(
+                            format!("{prefix}.jit_template.default_limits[{l_idx}].cap_micros"),
+                            "cap_micros must be non-negative",
+                        ));
+                    }
+                    if limit.kind != "concurrent" && !(1..=604_800).contains(&limit.window_secs) {
+                        return Err(ValidationError::new(
+                            format!("{prefix}.jit_template.default_limits[{l_idx}].window_secs"),
+                            "window_secs must be between 1 and 604800",
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_federation_record_id(field: &str, id: &str) -> Result<(), ValidationError> {
+    if id.is_empty()
+        || id.len() > 128
+        || id == "."
+        || id == ".."
+        || id.starts_with("system.")
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(ValidationError::new(
+            field.to_owned(),
+            "federation id must be 1..=128 ASCII [A-Za-z0-9._-] characters and not '.', '..', or 'system.*'",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_federation_url(
+    field: &str,
+    raw: &str,
+    allow_loopback_http: bool,
+) -> Result<(), ValidationError> {
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| ValidationError::new(field.to_owned(), "invalid URL syntax"))?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    match parsed.scheme() {
+        "https" if !host.is_empty() => Ok(()),
+        "http"
+            if allow_loopback_http
+                && matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") =>
+        {
+            Ok(())
+        }
+        _ => Err(ValidationError::new(
+            field.to_owned(),
+            "federation URL must use https:// (or http:// loopback when allow_loopback_jwks_http = true)",
+        )),
+    }
+}
+
+fn looks_like_uuid(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, &b)| {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            b == b'-'
+        } else {
+            b.is_ascii_hexdigit()
+        }
+    })
 }
 
 pub fn validate_postgres_url(url: &str) -> Result<(), ConfigError> {

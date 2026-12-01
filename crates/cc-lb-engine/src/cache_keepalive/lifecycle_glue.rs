@@ -142,7 +142,7 @@ pub(crate) struct LifecycleKeepaliveContext {
 }
 
 struct LifecycleKeepaliveRenewal {
-    accounting_key_id: String,
+    accounting_key_id: Option<String>,
     cache_metadata: RequestCacheMetadata,
     upstream_id: Uuid,
     shaped_body: Bytes,
@@ -168,7 +168,7 @@ impl LifecycleKeepaliveContext {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_renewal(
         mut self,
-        accounting_key_id: String,
+        accounting_key_id: Option<String>,
         cache_metadata: RequestCacheMetadata,
         upstream_id: Uuid,
         shaped_body: Bytes,
@@ -441,7 +441,7 @@ impl LifecycleKeepalive {
         &self,
         response_body_json: &serde_json::Value,
         principal: &Principal,
-        accounting_key_id: String,
+        accounting_key_id: impl Into<Option<String>>,
         cache_metadata: &RequestCacheMetadata,
         upstream_id: uuid::Uuid,
         shaped_body: Bytes,
@@ -451,6 +451,7 @@ impl LifecycleKeepalive {
         cached_tokens: u64,
         request_start_order: Option<RequestStartOrder>,
     ) {
+        let accounting_key_id = accounting_key_id.into();
         if self.enqueuer.is_none() {
             return;
         }
@@ -728,7 +729,7 @@ impl LifecycleKeepalive {
         completion_seq: u64,
         response_body_json: &serde_json::Value,
         principal: &Principal,
-        accounting_key_id: String,
+        accounting_key_id: impl Into<Option<String>>,
         cache_metadata: &RequestCacheMetadata,
         upstream_id: uuid::Uuid,
         shaped_body: Bytes,
@@ -738,6 +739,7 @@ impl LifecycleKeepalive {
         cached_tokens: u64,
         request_start_order: Option<&RequestStartOrder>,
     ) -> CompletionDisposition {
+        let accounting_key_id = accounting_key_id.into();
         let Some(enqueuer) = self.enqueuer.as_ref() else {
             return CompletionDisposition::NotRenewable;
         };
@@ -1049,7 +1051,7 @@ impl LifecycleKeepalive {
                     .enqueue_cache_keepalive(CacheKeepaliveEnqueueRequest {
                         session_key_hash,
                         principal_id: principal.id.clone(),
-                        accounting_key_id: Some(accounting_key_id),
+                        accounting_key_id,
                         cycle_id: Uuid::new_v4(),
                         cache_anchor_age,
                         expected_generation,

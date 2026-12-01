@@ -4,6 +4,7 @@ pub mod audit;
 pub mod cache_keepalive;
 pub mod cache_keepalive_sessions;
 pub mod error;
+pub mod federation;
 pub mod limits;
 pub mod oauth_pkce;
 pub mod openai_reporting;
@@ -41,6 +42,7 @@ pub use cache_keepalive::{CacheKeepaliveConfig, CacheTtl, ClassifierConfig};
 pub use cache_keepalive_sessions::*;
 
 pub use error::{PluginChainConflictReason, StorageError, StorageResult};
+pub use federation::*;
 pub use limits::*;
 pub use oauth_pkce::{OAuthPkceStore, StoredOAuthPkceFlow};
 pub use openai_reporting::*;

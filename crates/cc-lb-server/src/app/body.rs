@@ -534,6 +534,22 @@ pub(super) async fn oauth_usage_handler(
         state.lifecycle.record_local_auth_succeeded(&auth, ctx);
     }
 
+    if let Some(fed) = auth.success().federation.as_ref()
+        && fed.principal_kind != cc_lb_storage_api::PrincipalKind::Human
+    {
+        let mut response = json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "error": "forbidden",
+                "message": "federated machine principals are not permitted on /api/oauth/usage"
+            }),
+        );
+        response
+            .extensions_mut()
+            .insert(TerminalClassification::local(StatusCode::FORBIDDEN));
+        return response;
+    }
+
     let mut response = match cc_lb_control::subscription_quotas::build_cc_lb_oauth_usage_response(
         state.storage.as_ref(),
         &state.dynamic_view,
@@ -552,6 +568,211 @@ pub(super) async fn oauth_usage_handler(
     };
     let _ = &auth;
     let status = response.status();
+    response
+        .extensions_mut()
+        .insert(TerminalClassification::local(status));
+    response
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+struct TokenExchangeRequestPayload {
+    #[serde(default)]
+    grant_type: String,
+    #[serde(default)]
+    assertion: String,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    federation_rule_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    organization_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    service_account_id: Option<String>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    workspace_id: Option<String>,
+}
+
+fn parse_token_exchange_payload(
+    content_type: Option<&str>,
+    body_bytes: &[u8],
+) -> Result<TokenExchangeRequestPayload, &'static str> {
+    let trimmed_start = body_bytes
+        .iter()
+        .copied()
+        .find(|b| !b.is_ascii_whitespace());
+    let is_json = content_type.is_some_and(|ct| {
+        ct.split(';')
+            .next()
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+    }) || (content_type.is_none() && trimmed_start == Some(b'{'));
+
+    if is_json {
+        return serde_json::from_slice::<TokenExchangeRequestPayload>(body_bytes)
+            .map_err(|_| "invalid JSON token exchange body");
+    }
+
+    let mut grant_type: Option<String> = None;
+    let mut assertion: Option<String> = None;
+    let mut issuer: Option<String> = None;
+    let mut federation_rule_id: Option<String> = None;
+    let mut organization_id: Option<String> = None;
+    let mut service_account_id: Option<String> = None;
+    let mut workspace_id: Option<String> = None;
+
+    for (k, v) in url::form_urlencoded::parse(body_bytes) {
+        let slot = match k.as_ref() {
+            "grant_type" => &mut grant_type,
+            "assertion" => &mut assertion,
+            "issuer" => &mut issuer,
+            "federation_rule_id" => &mut federation_rule_id,
+            "organization_id" => &mut organization_id,
+            "service_account_id" => &mut service_account_id,
+            "workspace_id" => &mut workspace_id,
+            _ => continue,
+        };
+        if slot.is_some() {
+            return Err("duplicate token exchange form parameter");
+        }
+        *slot = Some(v.into_owned());
+    }
+
+    Ok(TokenExchangeRequestPayload {
+        grant_type: grant_type.unwrap_or_default(),
+        assertion: assertion.unwrap_or_default(),
+        issuer,
+        federation_rule_id,
+        organization_id,
+        service_account_id,
+        workspace_id,
+    })
+}
+
+pub(super) async fn oauth_token_exchange_handler(
+    State(state): State<ProxyState>,
+    request: Request<Body>,
+) -> Response<Body> {
+    let peer_ip = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let content_type = request
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned);
+
+    let Some(federation) = state.federation_service.as_ref() else {
+        return finalize_token_exchange_response(
+            StatusCode::FORBIDDEN,
+            None,
+            serde_json::json!({
+                "error": "access_denied",
+                "error_description": "federated authentication is disabled",
+            }),
+        );
+    };
+
+    if let Err(err) = federation.admit_exchange(peer_ip).await {
+        return finalize_token_exchange_response(
+            err.status_code(),
+            err.retry_after_secs(),
+            serde_json::json!({
+                "error": err.oauth_error_code(),
+                "error_description": err.error_description(),
+            }),
+        );
+    }
+
+    let body_bytes = match Limited::new(
+        request.into_body(),
+        crate::federation::MAX_TOKEN_EXCHANGE_BODY_BYTES,
+    )
+    .collect()
+    .await
+    {
+        Ok(collected) => collected.to_bytes(),
+        Err(err) => {
+            let rej = if err.downcast_ref::<LengthLimitError>().is_some() {
+                crate::federation::TokenExchangeError::PayloadTooLarge(
+                    "token exchange body exceeds 32 KiB limit",
+                )
+            } else {
+                crate::federation::TokenExchangeError::InvalidRequest(
+                    "failed to read token exchange body",
+                )
+            };
+            let err = federation.record_rejected_request(rej).await;
+            return finalize_token_exchange_response(
+                err.status_code(),
+                err.retry_after_secs(),
+                serde_json::json!({
+                    "error": err.oauth_error_code(),
+                    "error_description": err.error_description(),
+                }),
+            );
+        }
+    };
+
+    let payload = match parse_token_exchange_payload(content_type.as_deref(), &body_bytes) {
+        Ok(payload) => payload,
+        Err(msg) => {
+            let err = federation
+                .record_rejected_request(crate::federation::TokenExchangeError::InvalidRequest(msg))
+                .await;
+            return finalize_token_exchange_response(
+                err.status_code(),
+                err.retry_after_secs(),
+                serde_json::json!({
+                    "error": err.oauth_error_code(),
+                    "error_description": err.error_description(),
+                }),
+            );
+        }
+    };
+
+    match federation
+        .exchange_jwt_bearer_admitted(
+            &payload.grant_type,
+            &payload.assertion,
+            payload.issuer.as_deref(),
+            payload.federation_rule_id.as_deref(),
+        )
+        .await
+    {
+        Ok(token) => finalize_token_exchange_response(StatusCode::OK, None, token),
+        Err(err) => finalize_token_exchange_response(
+            err.status_code(),
+            err.retry_after_secs(),
+            serde_json::json!({
+                "error": err.oauth_error_code(),
+                "error_description": err.error_description(),
+            }),
+        ),
+    }
+}
+
+fn finalize_token_exchange_response(
+    status: StatusCode,
+    retry_after_secs: Option<u64>,
+    payload: impl Serialize,
+) -> Response<Body> {
+    let mut response = json_response(status, payload);
+    response.headers_mut().insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    response.headers_mut().insert(
+        axum::http::header::PRAGMA,
+        HeaderValue::from_static("no-cache"),
+    );
+    if let Some(secs) = retry_after_secs
+        && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+    {
+        response.headers_mut().insert(RETRY_AFTER, val);
+    }
     response
         .extensions_mut()
         .insert(TerminalClassification::local(status));

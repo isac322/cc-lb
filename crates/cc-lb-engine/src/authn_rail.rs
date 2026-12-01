@@ -191,6 +191,11 @@ impl Authenticated {
         &self.success.key_id
     }
 
+    /// Returns the managed API key ID, or `None` for federated tokens.
+    pub fn managed_api_key_id(&self) -> Option<&str> {
+        self.success.managed_api_key_id()
+    }
+
     /// How long authentication took, in milliseconds.
     pub fn auth_ms(&self) -> u64 {
         self.auth_ms

@@ -415,6 +415,7 @@ impl Fixture {
             prompt_cache_observations: self.storage_dyn.clone(),
             anthropic_compatibility_kv: self.storage_dyn.clone(),
             audit: Some(self.storage_dyn.clone()),
+            federation: None,
         });
         SchedulerDispatch::new(SchedulerDispatchDeps {
             backend: self.scheduler.backend.clone(),

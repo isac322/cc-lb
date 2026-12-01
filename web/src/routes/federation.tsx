@@ -1,0 +1,2089 @@
+import { createFileRoute, Link } from '@tanstack/react-router';
+import {
+  KeyRound,
+  Pencil,
+  Plus,
+  ShieldCheck,
+  Trash2,
+  Unlink,
+  X,
+} from 'lucide-react';
+import { useMemo, useRef, useState } from 'react';
+import { toast } from 'sonner';
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  cx,
+  EmptyState,
+  Field,
+  INPUT_CLASS,
+  Modal,
+  Notice,
+  PageContainer,
+  PageHeader,
+  Section,
+  SkeletonRow,
+  StatusBadge,
+  ToggleSwitch,
+} from '../components/ui/primitives';
+import { RelativeTime } from '../components/ui/RelativeTime';
+import { Select } from '../components/ui/Select';
+import {
+  EmptyValue,
+  Table,
+  TableCell,
+  TableHead,
+  TableHeadCell,
+  TableRow,
+} from '../components/ui/Table';
+import {
+  ApiError,
+  apiErrorDetail,
+  type FederationMatchClaims,
+} from '../lib/api';
+import {
+  type FederationExternalIdentity,
+  type FederationIssuer,
+  type FederationRule,
+  type FederationSigningKey,
+  useCreateFederationIssuer,
+  useCreateFederationRule,
+  useDeleteFederationIssuer,
+  useDeleteFederationRule,
+  useFederationIdentities,
+  useFederationIssuers,
+  useFederationRules,
+  useFederationSigningKeys,
+  usePrincipalNameMap,
+  usePrincipals,
+  useRetireFederationSigningKey,
+  useRotateFederationSigningKey,
+  useUnlinkFederationIdentity,
+  useUpdateFederationIssuer,
+  useUpdateFederationRule,
+} from '../lib/queries';
+
+export const Route = createFileRoute('/federation')({
+  component: FederationPage,
+});
+
+// Single-DOM mobile card reflow below 48rem (`@3xl`) so status badges,
+// metadata, and row actions stay visible without horizontal scrolling.
+const FED_TABLE_WRAPPER_CLASS = '@container glass rounded-md overflow-x-auto';
+const FED_TABLE_CLASS = '@max-3xl:block';
+const FED_THEAD_CLASS = '@max-3xl:hidden';
+const FED_TBODY_CLASS = '@max-3xl:block';
+const FED_CARD_ROW_CLASS =
+  '@max-3xl:flex @max-3xl:h-auto @max-3xl:flex-wrap @max-3xl:items-start @max-3xl:gap-x-3 @max-3xl:gap-y-2 @max-3xl:p-4';
+const FED_CELL_RESET_CLASS = '@max-3xl:p-0!';
+
+interface DialogErrorState {
+  message: string;
+  isStaleRevision: boolean;
+}
+
+function classifyDialogError(
+  error: unknown,
+  fallback: string,
+): DialogErrorState {
+  if (error instanceof ApiError) {
+    const detail = apiErrorDetail(error);
+    if (error.status === 409) {
+      const isStaleRevision = !detail || /revision|stale/i.test(detail);
+      return {
+        isStaleRevision,
+        message: isStaleRevision
+          ? detail
+            ? `Revision conflict (409): ${detail}. Reload the latest revision to review changes before retrying.`
+            : 'Revision conflict (409): this record changed elsewhere. Reload the latest revision before retrying.'
+          : detail
+            ? `Conflict (409): ${detail}.`
+            : 'Conflict (409): operation conflicts with existing dependencies or constraints.',
+      };
+    }
+    return {
+      isStaleRevision: false,
+      message: detail ?? error.message ?? fallback,
+    };
+  }
+  if (error instanceof Error && error.message) {
+    return { isStaleRevision: false, message: error.message };
+  }
+  return { isStaleRevision: false, message: fallback };
+}
+
+function formatMutationError(error: unknown, fallback: string): string {
+  return classifyDialogError(error, fallback).message;
+}
+
+function splitCsv(raw: string): string[] {
+  return raw
+    .split(/[\n,]/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function summarizeRuleClaims(rule: FederationRule): string {
+  const parts: string[] = [];
+  const mc = rule.match_claims;
+  if (mc.sub_exact) parts.push(`sub=${mc.sub_exact}`);
+  if (mc.sub_prefix) parts.push(`sub~${mc.sub_prefix}*`);
+  if (mc.email) parts.push(`email=${mc.email}`);
+  if (mc.email_domain) parts.push(`@${mc.email_domain}`);
+  if (mc.groups_any && mc.groups_any.length > 0) {
+    parts.push(`groups:[${mc.groups_any.join(',')}]`);
+  }
+  if (mc.exact_claims) {
+    for (const [k, v] of Object.entries(mc.exact_claims)) {
+      parts.push(`${k}=${v}`);
+    }
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'any valid token';
+}
+
+function signingKeyTone(
+  status: FederationSigningKey['status'],
+): 'ok' | 'warn' | 'neutral' {
+  if (status === 'active') return 'ok';
+  if (status === 'verify_only') return 'warn';
+  return 'neutral';
+}
+
+interface IssuerFormState {
+  mode: 'create' | 'edit';
+  issuer?: FederationIssuer;
+  name: string;
+  issuerUrl: string;
+  audiencesText: string;
+  jwksUri: string;
+  inlineJwks: string;
+  enabled: boolean;
+}
+
+interface RuleFormState {
+  mode: 'create' | 'edit';
+  rule?: FederationRule;
+  issuerId: string;
+  name: string;
+  mappingMode: 'explicit_principal' | 'jit_human';
+  targetPrincipalId: string;
+  jitNamePrefix: string;
+  jitAllowedModelsText: string;
+  subExact: string;
+  subPrefix: string;
+  email: string;
+  emailDomain: string;
+  groupsAny: string[];
+  groupDraft: string;
+  groupsAnyDirty: boolean;
+  allowUnverifiedEmail: boolean;
+  tokenTtlSecs: string;
+  enabled: boolean;
+}
+
+export function FederationPage() {
+  const issuersQuery = useFederationIssuers();
+  const [issuerFilter, setIssuerFilter] = useState('');
+  const rulesQuery = useFederationRules(issuerFilter || undefined);
+  const identitiesQuery = useFederationIdentities();
+  const signingKeysQuery = useFederationSigningKeys();
+  const principalsQuery = usePrincipals();
+  const principalNameMap = usePrincipalNameMap();
+
+  const createIssuer = useCreateFederationIssuer();
+  const updateIssuer = useUpdateFederationIssuer();
+  const deleteIssuer = useDeleteFederationIssuer();
+  const createRule = useCreateFederationRule();
+  const updateRule = useUpdateFederationRule();
+  const deleteRule = useDeleteFederationRule();
+  const unlinkIdentity = useUnlinkFederationIdentity();
+  const rotateSigningKey = useRotateFederationSigningKey();
+  const retireSigningKey = useRetireFederationSigningKey();
+
+  const [conflictBanner, setConflictBanner] = useState<string | null>(null);
+  const [issuerModal, setIssuerModal] = useState<IssuerFormState | null>(null);
+  const [issuerFormError, setIssuerFormError] =
+    useState<DialogErrorState | null>(null);
+  const [issuerReviewNote, setIssuerReviewNote] = useState<string | null>(null);
+  const [pendingDeleteIssuer, setPendingDeleteIssuer] =
+    useState<FederationIssuer | null>(null);
+  const [deleteIssuerError, setDeleteIssuerError] =
+    useState<DialogErrorState | null>(null);
+
+  const [ruleModal, setRuleModal] = useState<RuleFormState | null>(null);
+  const [ruleFormError, setRuleFormError] = useState<DialogErrorState | null>(
+    null,
+  );
+  const [ruleReviewNote, setRuleReviewNote] = useState<string | null>(null);
+  const [pendingDeleteRule, setPendingDeleteRule] =
+    useState<FederationRule | null>(null);
+  const [deleteRuleError, setDeleteRuleError] =
+    useState<DialogErrorState | null>(null);
+
+  const issuerModalSessionRef = useRef(0);
+  const deleteIssuerSessionRef = useRef(0);
+  const ruleModalSessionRef = useRef(0);
+  const deleteRuleSessionRef = useRef(0);
+
+  const setIssuerModalSession = (next: IssuerFormState | null) => {
+    issuerModalSessionRef.current += 1;
+    setIssuerModal(next);
+  };
+  const setDeleteIssuerSession = (next: FederationIssuer | null) => {
+    deleteIssuerSessionRef.current += 1;
+    setPendingDeleteIssuer(next);
+  };
+  const setRuleModalSession = (next: RuleFormState | null) => {
+    ruleModalSessionRef.current += 1;
+    setRuleModal(next);
+  };
+  const setDeleteRuleSession = (next: FederationRule | null) => {
+    deleteRuleSessionRef.current += 1;
+    setPendingDeleteRule(next);
+  };
+
+  const [pendingUnlink, setPendingUnlink] =
+    useState<FederationExternalIdentity | null>(null);
+  const [rotateConfirmOpen, setRotateConfirmOpen] = useState(false);
+  const [pendingRetireKid, setPendingRetireKid] = useState<string | null>(null);
+
+  const issuers = issuersQuery.data?.issuers ?? [];
+  const rules = rulesQuery.data?.rules ?? [];
+  const identities = identitiesQuery.data?.identities ?? [];
+  const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
+  const principals = principalsQuery.data?.principals ?? [];
+
+  const issuerNameById = useMemo(
+    () => new Map(issuers.map((i) => [i.id, i.name])),
+    [issuers],
+  );
+
+  const issuerSelectOptions = useMemo(
+    () => issuers.map((i) => ({ value: i.id, label: i.name })),
+    [issuers],
+  );
+
+  const principalSelectOptions = useMemo(
+    () =>
+      principals.map((p) => ({
+        value: p.id,
+        label: `${p.name} (${p.kind})`,
+      })),
+    [principals],
+  );
+
+  const openCreateIssuer = () => {
+    setIssuerFormError(null);
+    setIssuerReviewNote(null);
+    setIssuerModalSession({
+      mode: 'create',
+      name: '',
+      issuerUrl: '',
+      audiencesText: '',
+      jwksUri: '',
+      inlineJwks: '',
+      enabled: true,
+    });
+  };
+
+  const openEditIssuer = (issuer: FederationIssuer) => {
+    setIssuerFormError(null);
+    setIssuerReviewNote(null);
+    setIssuerModalSession({
+      mode: 'edit',
+      issuer,
+      name: issuer.name,
+      issuerUrl: issuer.issuer_url,
+      audiencesText: issuer.audiences.join(', '),
+      jwksUri: issuer.jwks_uri ?? '',
+      inlineJwks: issuer.inline_jwks ?? '',
+      enabled: issuer.enabled,
+    });
+  };
+
+  const reloadLatestIssuerInModal = async () => {
+    if (!issuerModal?.issuer) return;
+    const session = issuerModalSessionRef.current;
+    const targetId = issuerModal.issuer.id;
+    let result: Awaited<ReturnType<typeof issuersQuery.refetch>>;
+    try {
+      result = await issuersQuery.refetch();
+    } catch {
+      if (issuerModalSessionRef.current !== session) return;
+      setIssuerFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before saving.',
+      });
+      setIssuerReviewNote(null);
+      return;
+    }
+    if (issuerModalSessionRef.current !== session) return;
+    if (result.isError || !result.data) {
+      setIssuerFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before saving.',
+      });
+      setIssuerReviewNote(null);
+      return;
+    }
+    const latest = result.data.issuers.find((i) => i.id === targetId);
+    if (!latest) {
+      setIssuerFormError({
+        isStaleRevision: false,
+        message: 'This issuer was deleted elsewhere and no longer exists.',
+      });
+      setIssuerReviewNote(null);
+      return;
+    }
+    setIssuerFormError(null);
+    setIssuerModal({
+      mode: 'edit',
+      issuer: latest,
+      name: latest.name,
+      issuerUrl: latest.issuer_url,
+      audiencesText: latest.audiences.join(', '),
+      jwksUri: latest.jwks_uri ?? '',
+      inlineJwks: latest.inline_jwks ?? '',
+      enabled: latest.enabled,
+    });
+    setIssuerReviewNote(
+      `Loaded latest revision ${latest.revision}. Review the fields above before saving.`,
+    );
+  };
+
+  const submitIssuerModal = async () => {
+    if (!issuerModal) return;
+    setIssuerFormError(null);
+    setIssuerReviewNote(null);
+    const name = issuerModal.name.trim();
+    const issuerUrl = issuerModal.issuerUrl.trim();
+    const audiences = splitCsv(issuerModal.audiencesText);
+    const jwksUri = issuerModal.jwksUri.trim();
+    const inlineJwks = issuerModal.inlineJwks.trim();
+
+    if (!name || !issuerUrl || audiences.length === 0) {
+      setIssuerFormError({
+        isStaleRevision: false,
+        message: 'Name, Issuer URL, and at least one audience are required.',
+      });
+      return;
+    }
+
+    try {
+      if (issuerModal.mode === 'create') {
+        await createIssuer.mutateAsync({
+          name,
+          issuer_url: issuerUrl,
+          audiences,
+          jwks_uri: jwksUri || null,
+          inline_jwks: inlineJwks || null,
+          enabled: issuerModal.enabled,
+        });
+        toast.success(`Created issuer ${name}`);
+      } else if (issuerModal.issuer) {
+        await updateIssuer.mutateAsync({
+          id: issuerModal.issuer.id,
+          revision: issuerModal.issuer.revision,
+          body: {
+            name,
+            issuer_url: issuerUrl,
+            audiences,
+            jwks_uri: jwksUri || null,
+            inline_jwks: inlineJwks || null,
+            enabled: issuerModal.enabled,
+          },
+        });
+        toast.success(`Updated issuer ${name}`);
+      }
+      setConflictBanner(null);
+      setIssuerModalSession(null);
+    } catch (error) {
+      const classified = classifyDialogError(error, 'Failed to save issuer.');
+      setIssuerFormError(classified);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
+      }
+    }
+  };
+
+  const reloadLatestDeleteIssuer = async () => {
+    if (!pendingDeleteIssuer) return;
+    const session = deleteIssuerSessionRef.current;
+    const targetId = pendingDeleteIssuer.id;
+    let result: Awaited<ReturnType<typeof issuersQuery.refetch>>;
+    try {
+      result = await issuersQuery.refetch();
+    } catch {
+      if (deleteIssuerSessionRef.current !== session) return;
+      setDeleteIssuerError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before deleting.',
+      });
+      return;
+    }
+    if (deleteIssuerSessionRef.current !== session) return;
+    if (result.isError || !result.data) {
+      setDeleteIssuerError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest issuer. Retry before deleting.',
+      });
+      return;
+    }
+    const latest = result.data.issuers.find((i) => i.id === targetId);
+    if (!latest) {
+      setDeleteIssuerError(null);
+      setDeleteIssuerSession(null);
+      toast.info('Issuer was already deleted.');
+      return;
+    }
+    setPendingDeleteIssuer(latest);
+    setDeleteIssuerError({
+      isStaleRevision: false,
+      message: `Loaded latest revision ${latest.revision} for "${latest.name}". Confirm again to delete it.`,
+    });
+  };
+
+  const confirmDeleteIssuer = async () => {
+    if (!pendingDeleteIssuer) return;
+    setDeleteIssuerError(null);
+    try {
+      await deleteIssuer.mutateAsync({
+        id: pendingDeleteIssuer.id,
+        revision: pendingDeleteIssuer.revision,
+      });
+      toast.success(`Deleted issuer ${pendingDeleteIssuer.name}`);
+      setConflictBanner(null);
+      setDeleteIssuerSession(null);
+    } catch (error) {
+      const classified = classifyDialogError(error, 'Failed to delete issuer.');
+      setDeleteIssuerError(classified);
+      toast.error(classified.message);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
+      }
+    }
+  };
+
+  const openCreateRule = () => {
+    setRuleFormError(null);
+    setRuleReviewNote(null);
+    setRuleModalSession({
+      mode: 'create',
+      issuerId: issuerFilter || issuers[0]?.id || '',
+      name: '',
+      mappingMode: 'jit_human',
+      targetPrincipalId: principals[0]?.id ?? '',
+      jitNamePrefix: '',
+      jitAllowedModelsText: '',
+      subExact: '',
+      subPrefix: '',
+      email: '',
+      emailDomain: '',
+      groupsAny: [],
+      groupDraft: '',
+      groupsAnyDirty: false,
+      allowUnverifiedEmail: false,
+      tokenTtlSecs: '900',
+      enabled: true,
+    });
+  };
+
+  const openEditRule = (rule: FederationRule) => {
+    setRuleFormError(null);
+    setRuleReviewNote(null);
+    setRuleModalSession({
+      mode: 'edit',
+      rule,
+      issuerId: rule.issuer_id,
+      name: rule.name,
+      mappingMode: rule.mapping_mode,
+      targetPrincipalId: rule.target_principal_id ?? principals[0]?.id ?? '',
+      jitNamePrefix: rule.jit_template?.name_prefix ?? '',
+      jitAllowedModelsText: (rule.jit_template?.allowed_models ?? []).join(
+        ', ',
+      ),
+      subExact: rule.match_claims.sub_exact ?? '',
+      subPrefix: rule.match_claims.sub_prefix ?? '',
+      email: rule.match_claims.email ?? '',
+      emailDomain: rule.match_claims.email_domain ?? '',
+      groupsAny: rule.match_claims.groups_any ?? [],
+      groupDraft: '',
+      groupsAnyDirty: false,
+      allowUnverifiedEmail: Boolean(rule.match_claims.allow_unverified_email),
+      tokenTtlSecs: String(rule.token_ttl_secs),
+      enabled: rule.enabled,
+    });
+  };
+
+  const reloadLatestRuleInModal = async () => {
+    if (!ruleModal?.rule) return;
+    const session = ruleModalSessionRef.current;
+    const targetId = ruleModal.rule.id;
+    let issuersResult: Awaited<ReturnType<typeof issuersQuery.refetch>>;
+    let rulesResult: Awaited<ReturnType<typeof rulesQuery.refetch>>;
+    try {
+      [issuersResult, rulesResult] = await Promise.all([
+        issuersQuery.refetch(),
+        rulesQuery.refetch(),
+      ]);
+    } catch {
+      if (ruleModalSessionRef.current !== session) return;
+      setRuleFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before saving.',
+      });
+      setRuleReviewNote(null);
+      return;
+    }
+    if (ruleModalSessionRef.current !== session) return;
+    if (issuersResult.isError || rulesResult.isError || !rulesResult.data) {
+      setRuleFormError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before saving.',
+      });
+      setRuleReviewNote(null);
+      return;
+    }
+    const latest = rulesResult.data.rules.find((r) => r.id === targetId);
+    if (!latest) {
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'This rule was deleted elsewhere and no longer exists.',
+      });
+      setRuleReviewNote(null);
+      return;
+    }
+    setRuleFormError(null);
+    setRuleModal({
+      mode: 'edit',
+      rule: latest,
+      issuerId: latest.issuer_id,
+      name: latest.name,
+      mappingMode: latest.mapping_mode,
+      targetPrincipalId: latest.target_principal_id ?? principals[0]?.id ?? '',
+      jitNamePrefix: latest.jit_template?.name_prefix ?? '',
+      jitAllowedModelsText: (latest.jit_template?.allowed_models ?? []).join(
+        ', ',
+      ),
+      subExact: latest.match_claims.sub_exact ?? '',
+      subPrefix: latest.match_claims.sub_prefix ?? '',
+      email: latest.match_claims.email ?? '',
+      emailDomain: latest.match_claims.email_domain ?? '',
+      groupsAny: latest.match_claims.groups_any ?? [],
+      groupDraft: '',
+      groupsAnyDirty: false,
+      allowUnverifiedEmail: Boolean(latest.match_claims.allow_unverified_email),
+      tokenTtlSecs: String(latest.token_ttl_secs),
+      enabled: latest.enabled,
+    });
+    setRuleReviewNote(
+      `Loaded latest revision ${latest.revision}. Review the fields above before saving.`,
+    );
+  };
+
+  const addRuleGroupDraft = () => {
+    if (!ruleModal) return;
+    const candidate = ruleModal.groupDraft.trim();
+    if (!candidate) return;
+    const nextGroups = ruleModal.groupsAny.includes(candidate)
+      ? ruleModal.groupsAny
+      : [...ruleModal.groupsAny, candidate];
+    setRuleModal({
+      ...ruleModal,
+      groupsAny: nextGroups,
+      groupDraft: '',
+      groupsAnyDirty: true,
+    });
+  };
+
+  const removeRuleGroup = (index: number) => {
+    if (!ruleModal) return;
+    setRuleModal({
+      ...ruleModal,
+      groupsAny: ruleModal.groupsAny.filter((_, idx) => idx !== index),
+      groupsAnyDirty: true,
+    });
+  };
+
+  const submitRuleModal = async () => {
+    if (!ruleModal) return;
+    setRuleFormError(null);
+    setRuleReviewNote(null);
+    const name = ruleModal.name.trim();
+    const ttl = Number(ruleModal.tokenTtlSecs.trim());
+    if (!ruleModal.issuerId || !name) {
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Issuer and rule name are required.',
+      });
+      return;
+    }
+    if (!Number.isInteger(ttl) || ttl < 1 || ttl > 3600) {
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Token TTL must be between 1 and 3600 seconds.',
+      });
+      return;
+    }
+    if (
+      ruleModal.mappingMode === 'explicit_principal' &&
+      !ruleModal.targetPrincipalId
+    ) {
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Select a target principal for explicit_principal rules.',
+      });
+      return;
+    }
+
+    const pendingDraft = ruleModal.groupDraft.trim();
+    const resolvedGroupsAny =
+      pendingDraft && !ruleModal.groupsAny.includes(pendingDraft)
+        ? [...ruleModal.groupsAny, pendingDraft]
+        : ruleModal.groupsAny;
+    const groupsChanged = ruleModal.groupsAnyDirty || pendingDraft.length > 0;
+
+    const matchClaims: FederationMatchClaims = {
+      sub_exact: ruleModal.subExact.trim() || null,
+      sub_prefix: ruleModal.subPrefix.trim() || null,
+      email: ruleModal.email.trim() || null,
+      email_domain: ruleModal.emailDomain.trim() || null,
+      ...(ruleModal.mode === 'create' || groupsChanged
+        ? { groups_any: resolvedGroupsAny }
+        : {}),
+      allow_unverified_email: ruleModal.allowUnverifiedEmail,
+    };
+
+    const targetPrincipalId =
+      ruleModal.mappingMode === 'explicit_principal'
+        ? ruleModal.targetPrincipalId
+        : null;
+
+    try {
+      if (ruleModal.mode === 'create') {
+        const createJitTemplate =
+          ruleModal.mappingMode === 'jit_human'
+            ? {
+                name_prefix: ruleModal.jitNamePrefix.trim() || null,
+                allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
+                allowed_upstreams: [],
+                default_limits: [],
+              }
+            : null;
+        await createRule.mutateAsync({
+          issuer_id: ruleModal.issuerId,
+          name,
+          match_claims: matchClaims,
+          mapping_mode: ruleModal.mappingMode,
+          target_principal_id: targetPrincipalId,
+          jit_template: createJitTemplate,
+          token_ttl_secs: ttl,
+          enabled: ruleModal.enabled,
+        });
+        toast.success(`Created rule ${name}`);
+      } else if (ruleModal.rule) {
+        const editJitTemplate =
+          ruleModal.mappingMode === 'jit_human'
+            ? {
+                name_prefix: ruleModal.jitNamePrefix.trim() || null,
+                allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
+              }
+            : null;
+        await updateRule.mutateAsync({
+          id: ruleModal.rule.id,
+          revision: ruleModal.rule.revision,
+          body: {
+            name,
+            match_claims: matchClaims,
+            mapping_mode: ruleModal.mappingMode,
+            target_principal_id: targetPrincipalId,
+            jit_template: editJitTemplate,
+            token_ttl_secs: ttl,
+            enabled: ruleModal.enabled,
+          },
+        });
+        toast.success(`Updated rule ${name}`);
+      }
+      setConflictBanner(null);
+      setRuleModalSession(null);
+    } catch (error) {
+      const classified = classifyDialogError(error, 'Failed to save rule.');
+      setRuleFormError(classified);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
+      }
+    }
+  };
+
+  const reloadLatestDeleteRule = async () => {
+    if (!pendingDeleteRule) return;
+    const session = deleteRuleSessionRef.current;
+    const targetId = pendingDeleteRule.id;
+    let result: Awaited<ReturnType<typeof rulesQuery.refetch>>;
+    try {
+      result = await rulesQuery.refetch();
+    } catch {
+      if (deleteRuleSessionRef.current !== session) return;
+      setDeleteRuleError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before deleting.',
+      });
+      return;
+    }
+    if (deleteRuleSessionRef.current !== session) return;
+    if (result.isError || !result.data) {
+      setDeleteRuleError({
+        isStaleRevision: true,
+        message: 'Failed to load the latest rule. Retry before deleting.',
+      });
+      return;
+    }
+    const latest = result.data.rules.find((r) => r.id === targetId);
+    if (!latest) {
+      setDeleteRuleError(null);
+      setDeleteRuleSession(null);
+      toast.info('Rule was already deleted.');
+      return;
+    }
+    setPendingDeleteRule(latest);
+    setDeleteRuleError({
+      isStaleRevision: false,
+      message: `Loaded latest revision ${latest.revision} for "${latest.name}". Confirm again to delete it.`,
+    });
+  };
+
+  const confirmDeleteRule = async () => {
+    if (!pendingDeleteRule) return;
+    setDeleteRuleError(null);
+    try {
+      await deleteRule.mutateAsync({
+        id: pendingDeleteRule.id,
+        revision: pendingDeleteRule.revision,
+      });
+      toast.success(`Deleted rule ${pendingDeleteRule.name}`);
+      setConflictBanner(null);
+      setDeleteRuleSession(null);
+    } catch (error) {
+      const classified = classifyDialogError(error, 'Failed to delete rule.');
+      setDeleteRuleError(classified);
+      toast.error(classified.message);
+      if (classified.isStaleRevision) {
+        setConflictBanner(classified.message);
+      }
+    }
+  };
+
+  const confirmUnlinkIdentity = async () => {
+    if (!pendingUnlink) return;
+    try {
+      await unlinkIdentity.mutateAsync(pendingUnlink.id);
+      toast.success(`Unlinked external identity ${pendingUnlink.subject}`);
+      setPendingUnlink(null);
+    } catch (error) {
+      toast.error(formatMutationError(error, 'Failed to unlink identity.'));
+    }
+  };
+
+  const confirmRotateSigningKey = async () => {
+    try {
+      const res = await rotateSigningKey.mutateAsync();
+      toast.success(`Rotated signing key (${res.signing_key.kid})`);
+      setRotateConfirmOpen(false);
+    } catch (error) {
+      toast.error(formatMutationError(error, 'Failed to rotate signing key.'));
+    }
+  };
+
+  const confirmRetireSigningKey = async () => {
+    if (!pendingRetireKid) return;
+    try {
+      await retireSigningKey.mutateAsync(pendingRetireKid);
+      toast.success(`Retired signing key ${pendingRetireKid}`);
+      setPendingRetireKid(null);
+    } catch (error) {
+      toast.error(formatMutationError(error, 'Failed to retire signing key.'));
+    }
+  };
+
+  const issuerPending = createIssuer.isPending || updateIssuer.isPending;
+  const rulePending = createRule.isPending || updateRule.isPending;
+  const dialogOpen = Boolean(
+    issuerModal || pendingDeleteIssuer || ruleModal || pendingDeleteRule,
+  );
+
+  return (
+    <PageContainer>
+      <PageHeader
+        title="Federation"
+        description="Configure OIDC Workload Identity Federation issuers, claim-to-principal mapping rules, linked external identities, and short-lived Ed25519 signing keys."
+      />
+
+      {conflictBanner && !dialogOpen ? (
+        <Notice
+          variant="banner"
+          tone="danger"
+          title="Revision conflict"
+          action={
+            <Button
+              size="sm"
+              variant="secondary"
+              onClick={() => {
+                setConflictBanner(null);
+                void Promise.all([
+                  issuersQuery.refetch(),
+                  rulesQuery.refetch(),
+                  identitiesQuery.refetch(),
+                  signingKeysQuery.refetch(),
+                ]);
+              }}
+            >
+              Refresh data
+            </Button>
+          }
+        >
+          {conflictBanner}
+        </Notice>
+      ) : null}
+
+      <Section
+        title="OIDC Issuers"
+        subtitle="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer)."
+        action={
+          <Button
+            variant="primary"
+            iconLeft={<Plus />}
+            onClick={openCreateIssuer}
+          >
+            Add issuer
+          </Button>
+        }
+      >
+        {issuersQuery.isLoading ? (
+          <div className="glass rounded-md overflow-hidden">
+            <SkeletonRow />
+            <SkeletonRow />
+          </div>
+        ) : issuersQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load OIDC issuers"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void issuersQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              issuersQuery.error,
+              'Could not load configured OIDC issuers.',
+            )}
+          </Notice>
+        ) : issuers.length === 0 ? (
+          <EmptyState
+            icon={<ShieldCheck />}
+            title="No OIDC issuers configured"
+            description="Add an OIDC issuer (Google, Okta, Entra, Keycloak, GitHub Actions, or Cloudflare Access) to exchange external JWTs for short-lived proxy tokens."
+            action={
+              <Button
+                variant="primary"
+                iconLeft={<Plus />}
+                onClick={openCreateIssuer}
+              >
+                Add issuer
+              </Button>
+            }
+          />
+        ) : (
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
+                <TableRow>
+                  <TableHeadCell>Name</TableHeadCell>
+                  <TableHeadCell>Issuer URL</TableHeadCell>
+                  <TableHeadCell>Audiences</TableHeadCell>
+                  <TableHeadCell>Status</TableHeadCell>
+                  <TableHeadCell className="text-right">Actions</TableHeadCell>
+                </TableRow>
+              </TableHead>
+              <tbody className={FED_TBODY_CLASS}>
+                {issuers.map((issuer) => (
+                  <TableRow key={issuer.id} className={FED_CARD_ROW_CLASS}>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                      )}
+                    >
+                      <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
+                        {issuer.name}
+                      </div>
+                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-caption text-text-muted">
+                        <span className="font-mono break-all">{issuer.id}</span>
+                        <span>rev {issuer.revision}</span>
+                        {issuer.seeded_by_config ? (
+                          <Badge tone="neutral">config</Badge>
+                        ) : null}
+                      </div>
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-body-sm text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
+                      )}
+                    >
+                      {issuer.issuer_url}
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full',
+                      )}
+                    >
+                      <div className="flex min-w-0 max-w-full flex-wrap gap-1">
+                        {issuer.audiences.map((aud) => (
+                          <Badge
+                            key={aud}
+                            tone="neutral"
+                            className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+                          >
+                            {aud}
+                          </Badge>
+                        ))}
+                      </div>
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-2 @max-3xl:shrink-0',
+                      )}
+                    >
+                      <StatusBadge
+                        tone={issuer.enabled ? 'ok' : 'neutral'}
+                        label={issuer.enabled ? 'Enabled' : 'Disabled'}
+                      />
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'text-right @max-3xl:order-5 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                      )}
+                    >
+                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          iconLeft={<Pencil />}
+                          onClick={() => openEditIssuer(issuer)}
+                        >
+                          Edit
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          iconLeft={<Trash2 />}
+                          onClick={() => {
+                            setDeleteIssuerError(null);
+                            setDeleteIssuerSession(issuer);
+                          }}
+                        >
+                          Delete
+                        </Button>
+                      </div>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </tbody>
+            </Table>
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="Mapping Rules"
+        subtitle="Match verified IdP claims to either a pre-created principal or JIT human provisioning."
+        action={
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              aria-label="Filter rules by issuer"
+              className="w-48"
+              size="sm"
+              value={issuerFilter}
+              allLabel="All issuers"
+              options={issuerSelectOptions}
+              onChange={setIssuerFilter}
+            />
+            <Button
+              variant="secondary"
+              iconLeft={<Plus />}
+              disabled={issuers.length === 0}
+              onClick={openCreateRule}
+            >
+              Add rule
+            </Button>
+          </div>
+        }
+      >
+        {rulesQuery.isLoading ? (
+          <div className="glass rounded-md overflow-hidden">
+            <SkeletonRow />
+            <SkeletonRow />
+          </div>
+        ) : rulesQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load mapping rules"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void rulesQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              rulesQuery.error,
+              'Could not load federation mapping rules.',
+            )}
+          </Notice>
+        ) : rules.length === 0 ? (
+          <EmptyState
+            icon={<ShieldCheck />}
+            title="No mapping rules"
+            description={
+              issuers.length === 0
+                ? 'Create an OIDC issuer first before adding mapping rules.'
+                : 'Add a rule to map incoming OIDC claims to principals and token TTLs.'
+            }
+            action={
+              issuers.length > 0 ? (
+                <Button
+                  variant="secondary"
+                  iconLeft={<Plus />}
+                  onClick={openCreateRule}
+                >
+                  Add rule
+                </Button>
+              ) : undefined
+            }
+          />
+        ) : (
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
+                <TableRow>
+                  <TableHeadCell>Rule</TableHeadCell>
+                  <TableHeadCell>Issuer</TableHeadCell>
+                  <TableHeadCell>Mode</TableHeadCell>
+                  <TableHeadCell>Claims</TableHeadCell>
+                  <TableHeadCell>TTL</TableHeadCell>
+                  <TableHeadCell>Status</TableHeadCell>
+                  <TableHeadCell className="text-right">Actions</TableHeadCell>
+                </TableRow>
+              </TableHead>
+              <tbody className={FED_TBODY_CLASS}>
+                {rules.map((rule) => {
+                  const targetName = rule.target_principal_id
+                    ? (principalNameMap.get(rule.target_principal_id) ??
+                      rule.target_principal_id)
+                    : null;
+                  return (
+                    <TableRow key={rule.id} className={FED_CARD_ROW_CLASS}>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                        )}
+                      >
+                        <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
+                          {rule.name}
+                        </div>
+                        <div className="mt-0.5 break-all text-caption text-text-muted font-mono">
+                          {rule.id} · rev {rule.revision}
+                        </div>
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:text-body-sm @max-3xl:text-text-muted @max-3xl:[overflow-wrap:anywhere]',
+                        )}
+                      >
+                        <span className="hidden @max-3xl:inline">Issuer: </span>
+                        {issuerNameById.get(rule.issuer_id) ?? rule.issuer_id}
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full',
+                        )}
+                      >
+                        <Badge
+                          tone="neutral"
+                          className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+                        >
+                          {rule.mapping_mode}
+                        </Badge>
+                        {targetName ? (
+                          <div className="mt-0.5 text-caption text-text-muted break-all">
+                            → {targetName}
+                          </div>
+                        ) : rule.jit_template?.name_prefix ? (
+                          <div className="mt-0.5 text-caption text-text-muted @max-3xl:[overflow-wrap:anywhere]">
+                            prefix: {rule.jit_template.name_prefix}
+                          </div>
+                        ) : null}
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          'font-mono text-caption text-text-muted @max-3xl:order-6 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
+                        )}
+                      >
+                        {summarizeRuleClaims(rule)}
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          'font-mono text-body-sm @max-3xl:order-5 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
+                        )}
+                      >
+                        <span className="hidden font-sans @max-3xl:inline">
+                          TTL{' '}
+                        </span>
+                        {rule.token_ttl_secs}s
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          '@max-3xl:order-2 @max-3xl:shrink-0',
+                        )}
+                      >
+                        <StatusBadge
+                          tone={rule.enabled ? 'ok' : 'neutral'}
+                          label={rule.enabled ? 'Enabled' : 'Disabled'}
+                        />
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          FED_CELL_RESET_CLASS,
+                          'text-right @max-3xl:order-7 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                        )}
+                      >
+                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            iconLeft={<Pencil />}
+                            onClick={() => openEditRule(rule)}
+                          >
+                            Edit
+                          </Button>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            iconLeft={<Trash2 />}
+                            onClick={() => {
+                              setDeleteRuleError(null);
+                              setDeleteRuleSession(rule);
+                            }}
+                          >
+                            Delete
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </tbody>
+            </Table>
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="External Identities"
+        subtitle="Canonical (authority, subject) bindings mapped to cc-lb principals."
+      >
+        {identitiesQuery.isLoading ? (
+          <div className="glass rounded-md overflow-hidden">
+            <SkeletonRow />
+          </div>
+        ) : identitiesQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load external identities"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void identitiesQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              identitiesQuery.error,
+              'Could not load linked external identities.',
+            )}
+          </Notice>
+        ) : identities.length === 0 ? (
+          <EmptyState
+            icon={<Unlink />}
+            title="No federated external identities yet"
+            description="Identities appear automatically after a user or workload exchanges an OIDC token via a JIT rule."
+          />
+        ) : (
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
+                <TableRow>
+                  <TableHeadCell>Subject</TableHeadCell>
+                  <TableHeadCell>Authority</TableHeadCell>
+                  <TableHeadCell>Principal</TableHeadCell>
+                  <TableHeadCell>Last seen</TableHeadCell>
+                  <TableHeadCell className="text-right">Actions</TableHeadCell>
+                </TableRow>
+              </TableHead>
+              <tbody className={FED_TBODY_CLASS}>
+                {identities.map((identity) => (
+                  <TableRow key={identity.id} className={FED_CARD_ROW_CLASS}>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                      )}
+                    >
+                      <div className="font-mono text-body-sm text-text break-all">
+                        {identity.subject}
+                      </div>
+                      {identity.email_snapshot ? (
+                        <div className="text-caption text-text-muted break-all">
+                          {identity.email_snapshot}
+                        </div>
+                      ) : null}
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-caption text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
+                      )}
+                    >
+                      {identity.authority}
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:flex-1',
+                      )}
+                    >
+                      <Link
+                        to="/principals"
+                        search={{ selectedId: identity.principal_id }}
+                        className="text-accent hover:underline font-medium break-all"
+                      >
+                        {principalNameMap.get(identity.principal_id) ??
+                          identity.principal_id}
+                      </Link>
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
+                      )}
+                    >
+                      <RelativeTime
+                        ts={identity.last_seen_unix_secs * 1000}
+                        compact
+                      />
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'text-right @max-3xl:order-5 @max-3xl:shrink-0',
+                      )}
+                    >
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        iconLeft={<Unlink />}
+                        onClick={() => setPendingUnlink(identity)}
+                      >
+                        Unlink
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </tbody>
+            </Table>
+          </div>
+        )}
+      </Section>
+
+      <Section
+        title="Signing Keys"
+        subtitle="Server-managed Ed25519 keys for short-lived federated proxy bearer tokens (at+jwt)."
+        action={
+          <Button
+            variant="secondary"
+            iconLeft={<KeyRound />}
+            disabled={signingKeysQuery.isLoading || signingKeysQuery.isError}
+            onClick={() => setRotateConfirmOpen(true)}
+          >
+            Rotate signing key
+          </Button>
+        }
+      >
+        <Notice tone="info" title="Key rotation lifecycle">
+          Rotating promotes a fresh <span className="font-mono">active</span>{' '}
+          Ed25519 key while keeping the prior key as{' '}
+          <span className="font-mono">verify_only</span> so active bearer tokens
+          drain cleanly. Retiring a{' '}
+          <span className="font-mono">verify_only</span> key rejects any
+          remaining tokens signed by it.
+        </Notice>
+
+        {signingKeysQuery.isLoading ? (
+          <div className="glass rounded-md overflow-hidden">
+            <SkeletonRow />
+          </div>
+        ) : signingKeysQuery.isError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load signing keys"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => void signingKeysQuery.refetch()}
+              >
+                Retry
+              </Button>
+            }
+          >
+            {formatMutationError(
+              signingKeysQuery.error,
+              'Could not load federated signing keys.',
+            )}
+          </Notice>
+        ) : signingKeys.length === 0 ? (
+          <EmptyState
+            icon={<KeyRound />}
+            title="No federated signing keys minted yet"
+            description="A signing key is bootstrapped automatically on first token exchange, or you can rotate one now."
+            action={
+              <Button
+                variant="secondary"
+                iconLeft={<KeyRound />}
+                onClick={() => setRotateConfirmOpen(true)}
+              >
+                Mint signing key
+              </Button>
+            }
+          />
+        ) : (
+          <div className={FED_TABLE_WRAPPER_CLASS}>
+            <Table className={FED_TABLE_CLASS}>
+              <TableHead className={FED_THEAD_CLASS}>
+                <TableRow>
+                  <TableHeadCell>KID</TableHeadCell>
+                  <TableHeadCell>Algorithm</TableHeadCell>
+                  <TableHeadCell>Status</TableHeadCell>
+                  <TableHeadCell>Created</TableHeadCell>
+                  <TableHeadCell>Rotated / Retired</TableHeadCell>
+                  <TableHeadCell className="text-right">Actions</TableHeadCell>
+                </TableRow>
+              </TableHead>
+              <tbody className={FED_TBODY_CLASS}>
+                {signingKeys.map((key) => (
+                  <TableRow key={key.kid} className={FED_CARD_ROW_CLASS}>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-body-sm text-text @max-3xl:order-1 @max-3xl:min-w-[11rem] @max-3xl:flex-1 @max-3xl:break-all',
+                      )}
+                    >
+                      {key.kid}
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'font-mono text-caption text-text-muted @max-3xl:order-3',
+                      )}
+                    >
+                      {key.algorithm}
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-2 @max-3xl:shrink-0',
+                      )}
+                    >
+                      <StatusBadge
+                        tone={signingKeyTone(key.status)}
+                        label={key.status}
+                      />
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-4 @max-3xl:text-caption @max-3xl:text-text-muted',
+                      )}
+                    >
+                      <span className="hidden @max-3xl:inline">Created </span>
+                      <RelativeTime
+                        ts={key.created_at_unix_secs * 1000}
+                        compact
+                      />
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        '@max-3xl:order-5 @max-3xl:text-caption @max-3xl:text-text-muted',
+                      )}
+                    >
+                      {key.retired_at_unix_secs ? (
+                        <>
+                          <span className="hidden @max-3xl:inline">
+                            Retired{' '}
+                          </span>
+                          <RelativeTime
+                            ts={key.retired_at_unix_secs * 1000}
+                            compact
+                          />
+                        </>
+                      ) : key.rotated_at_unix_secs ? (
+                        <>
+                          <span className="hidden @max-3xl:inline">
+                            Rotated{' '}
+                          </span>
+                          <RelativeTime
+                            ts={key.rotated_at_unix_secs * 1000}
+                            compact
+                          />
+                        </>
+                      ) : (
+                        <EmptyValue />
+                      )}
+                    </TableCell>
+                    <TableCell
+                      className={cx(
+                        FED_CELL_RESET_CLASS,
+                        'text-right @max-3xl:order-6 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                      )}
+                    >
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        disabled={key.status !== 'verify_only'}
+                        onClick={() => setPendingRetireKid(key.kid)}
+                      >
+                        Retire
+                      </Button>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </tbody>
+            </Table>
+          </div>
+        )}
+      </Section>
+
+      <Modal
+        open={Boolean(issuerModal)}
+        onOpenChange={(open) => {
+          if (!open && !issuerPending) setIssuerModalSession(null);
+        }}
+        title={
+          issuerModal?.mode === 'edit' ? 'Edit OIDC issuer' : 'Add OIDC issuer'
+        }
+        description="Verify incoming OIDC assertions using Discovery, an explicit JWKS URI, or inline JWKS."
+        preventDismiss={issuerPending}
+        size="lg"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              disabled={issuerPending}
+              onClick={() => setIssuerModalSession(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={issuerPending}
+              onClick={() => void submitIssuerModal()}
+            >
+              {issuerModal?.mode === 'edit' ? 'Save issuer' : 'Create issuer'}
+            </Button>
+          </>
+        }
+      >
+        {issuerModal ? (
+          <div className="space-y-4">
+            {issuerFormError ? (
+              <Notice
+                tone="danger"
+                title={
+                  issuerFormError.isStaleRevision
+                    ? 'Revision conflict'
+                    : 'Unable to save issuer'
+                }
+                action={
+                  issuerFormError.isStaleRevision && issuerModal.issuer ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void reloadLatestIssuerInModal()}
+                    >
+                      Reload latest
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {issuerFormError.message}
+              </Notice>
+            ) : null}
+            {issuerReviewNote ? (
+              <Notice tone="info" title="Latest revision loaded">
+                {issuerReviewNote}
+              </Notice>
+            ) : null}
+            <Field label="Display name">
+              <input
+                id="fed-issuer-name"
+                className={INPUT_CLASS}
+                placeholder="Google Workspace"
+                value={issuerModal.name}
+                onChange={(e) =>
+                  setIssuerModal({ ...issuerModal, name: e.target.value })
+                }
+              />
+            </Field>
+            <Field
+              label="Issuer URL"
+              hint="Must match the JWT iss claim exactly."
+            >
+              <input
+                id="fed-issuer-url"
+                className={INPUT_CLASS}
+                placeholder="https://accounts.google.com"
+                value={issuerModal.issuerUrl}
+                onChange={(e) =>
+                  setIssuerModal({ ...issuerModal, issuerUrl: e.target.value })
+                }
+              />
+            </Field>
+            <Field
+              label="Accepted audiences"
+              hint="Comma or newline separated values accepted in aud."
+            >
+              <input
+                id="fed-issuer-audiences"
+                className={INPUT_CLASS}
+                placeholder="cc-lb-proxy, api://cc-lb"
+                value={issuerModal.audiencesText}
+                onChange={(e) =>
+                  setIssuerModal({
+                    ...issuerModal,
+                    audiencesText: e.target.value,
+                  })
+                }
+              />
+            </Field>
+            <Field
+              label="JWKS URI override (optional)"
+              hint="Leave empty to resolve via OIDC Discovery (/.well-known/openid-configuration)."
+            >
+              <input
+                id="fed-issuer-jwks-uri"
+                className={INPUT_CLASS}
+                placeholder="https://team.cloudflareaccess.com/cdn-cgi/access/certs"
+                value={issuerModal.jwksUri}
+                onChange={(e) =>
+                  setIssuerModal({ ...issuerModal, jwksUri: e.target.value })
+                }
+              />
+            </Field>
+            <details className="rounded-sm border border-subtle p-3">
+              <summary className="cursor-pointer text-body-sm font-medium text-text">
+                Advanced: Inline JWKS (offline / air-gapped JSON)
+              </summary>
+              <div className="mt-3">
+                <Field
+                  label="Inline JWKS JSON"
+                  hint='Optional {"keys": [...]} JSON set. Avoids outbound JWKS HTTP fetches.'
+                >
+                  <textarea
+                    id="fed-issuer-inline-jwks"
+                    className={`${INPUT_CLASS} h-24 py-2 font-mono text-caption`}
+                    placeholder='{"keys": [...]}'
+                    value={issuerModal.inlineJwks}
+                    onChange={(e) =>
+                      setIssuerModal({
+                        ...issuerModal,
+                        inlineJwks: e.target.value,
+                      })
+                    }
+                  />
+                </Field>
+              </div>
+            </details>
+            <ToggleSwitch
+              label="Enabled"
+              description="Accept tokens issued by this OIDC issuer."
+              checked={issuerModal.enabled}
+              onChange={(e) =>
+                setIssuerModal({ ...issuerModal, enabled: e.target.checked })
+              }
+            />
+          </div>
+        ) : null}
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteIssuer)}
+        onOpenChange={(open) => {
+          if (!open && !deleteIssuer.isPending) {
+            setDeleteIssuerError(null);
+            setDeleteIssuerSession(null);
+          }
+        }}
+        title="Delete OIDC issuer"
+        description={
+          pendingDeleteIssuer
+            ? `Delete issuer "${pendingDeleteIssuer.name}" and fail future token exchanges referencing it?`
+            : undefined
+        }
+        confirmLabel="Delete issuer"
+        destructive
+        pending={deleteIssuer.isPending}
+        closeOnConfirm={false}
+        onConfirm={() => void confirmDeleteIssuer()}
+      >
+        {deleteIssuerError ? (
+          <Notice
+            tone="danger"
+            title={
+              deleteIssuerError.isStaleRevision
+                ? 'Revision conflict'
+                : 'Cannot delete issuer'
+            }
+            action={
+              deleteIssuerError.isStaleRevision ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void reloadLatestDeleteIssuer()}
+                >
+                  Reload latest
+                </Button>
+              ) : undefined
+            }
+          >
+            {deleteIssuerError.message}
+          </Notice>
+        ) : null}
+      </ConfirmDialog>
+
+      <Modal
+        open={Boolean(ruleModal)}
+        onOpenChange={(open) => {
+          if (!open && !rulePending) setRuleModalSession(null);
+        }}
+        title={
+          ruleModal?.mode === 'edit' ? 'Edit mapping rule' : 'Add mapping rule'
+        }
+        description="Define claim matchers and how matched tokens resolve to principals."
+        preventDismiss={rulePending}
+        size="lg"
+        footer={
+          <>
+            <Button
+              variant="secondary"
+              disabled={rulePending}
+              onClick={() => setRuleModalSession(null)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="primary"
+              loading={rulePending}
+              onClick={() => void submitRuleModal()}
+            >
+              {ruleModal?.mode === 'edit' ? 'Save rule' : 'Create rule'}
+            </Button>
+          </>
+        }
+      >
+        {ruleModal ? (
+          <div className="space-y-4">
+            {ruleFormError ? (
+              <Notice
+                tone="danger"
+                title={
+                  ruleFormError.isStaleRevision
+                    ? 'Revision conflict'
+                    : 'Unable to save rule'
+                }
+                action={
+                  ruleFormError.isStaleRevision && ruleModal.rule ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void reloadLatestRuleInModal()}
+                    >
+                      Reload latest
+                    </Button>
+                  ) : undefined
+                }
+              >
+                {ruleFormError.message}
+              </Notice>
+            ) : null}
+            {ruleReviewNote ? (
+              <Notice tone="info" title="Latest revision loaded">
+                {ruleReviewNote}
+              </Notice>
+            ) : null}
+            {ruleModal.mode === 'create' ? (
+              <Field label="OIDC issuer">
+                <Select
+                  id="fed-rule-issuer"
+                  className="w-full"
+                  value={ruleModal.issuerId}
+                  options={issuerSelectOptions}
+                  onChange={(value) =>
+                    setRuleModal({ ...ruleModal, issuerId: value })
+                  }
+                />
+              </Field>
+            ) : null}
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Rule name">
+                <input
+                  id="fed-rule-name"
+                  className={INPUT_CLASS}
+                  placeholder="eng-humans"
+                  value={ruleModal.name}
+                  onChange={(e) =>
+                    setRuleModal({ ...ruleModal, name: e.target.value })
+                  }
+                />
+              </Field>
+              <Field label="Mapping mode">
+                <Select
+                  id="fed-rule-mode"
+                  className="w-full"
+                  value={ruleModal.mappingMode}
+                  options={[
+                    { value: 'jit_human', label: 'jit_human (auto-provision)' },
+                    {
+                      value: 'explicit_principal',
+                      label: 'explicit_principal (fixed target)',
+                    },
+                  ]}
+                  onChange={(value) =>
+                    setRuleModal({
+                      ...ruleModal,
+                      mappingMode:
+                        value === 'explicit_principal'
+                          ? 'explicit_principal'
+                          : 'jit_human',
+                    })
+                  }
+                />
+              </Field>
+            </div>
+
+            {ruleModal.mappingMode === 'explicit_principal' ? (
+              <Field label="Target principal">
+                <Select
+                  id="fed-rule-principal"
+                  className="w-full"
+                  value={ruleModal.targetPrincipalId}
+                  options={principalSelectOptions}
+                  placeholder="Select principal…"
+                  onChange={(value) =>
+                    setRuleModal({ ...ruleModal, targetPrincipalId: value })
+                  }
+                />
+              </Field>
+            ) : (
+              <div className="grid gap-4 sm:grid-cols-2">
+                <Field label="JIT name prefix (optional)">
+                  <input
+                    id="fed-rule-jit-prefix"
+                    className={INPUT_CLASS}
+                    placeholder="jit-"
+                    value={ruleModal.jitNamePrefix}
+                    onChange={(e) =>
+                      setRuleModal({
+                        ...ruleModal,
+                        jitNamePrefix: e.target.value,
+                      })
+                    }
+                  />
+                </Field>
+                <Field
+                  label="Default allowed models (optional)"
+                  hint="Comma-separated model globs; empty inherits unrestricted."
+                >
+                  <input
+                    id="fed-rule-jit-models"
+                    className={INPUT_CLASS}
+                    placeholder="claude-*"
+                    value={ruleModal.jitAllowedModelsText}
+                    onChange={(e) =>
+                      setRuleModal({
+                        ...ruleModal,
+                        jitAllowedModelsText: e.target.value,
+                      })
+                    }
+                  />
+                </Field>
+              </div>
+            )}
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="sub exact">
+                <input
+                  id="fed-rule-sub-exact"
+                  className={INPUT_CLASS}
+                  placeholder="Optional exact subject"
+                  value={ruleModal.subExact}
+                  onChange={(e) =>
+                    setRuleModal({ ...ruleModal, subExact: e.target.value })
+                  }
+                />
+              </Field>
+              <Field label="sub prefix">
+                <input
+                  id="fed-rule-sub-prefix"
+                  className={INPUT_CLASS}
+                  placeholder="repo:org/"
+                  value={ruleModal.subPrefix}
+                  onChange={(e) =>
+                    setRuleModal({ ...ruleModal, subPrefix: e.target.value })
+                  }
+                />
+              </Field>
+              <Field label="email">
+                <input
+                  id="fed-rule-email"
+                  className={INPUT_CLASS}
+                  placeholder="alice@example.com"
+                  value={ruleModal.email}
+                  onChange={(e) =>
+                    setRuleModal({ ...ruleModal, email: e.target.value })
+                  }
+                />
+              </Field>
+              <Field label="email domain">
+                <input
+                  id="fed-rule-email-domain"
+                  className={INPUT_CLASS}
+                  placeholder="example.com"
+                  value={ruleModal.emailDomain}
+                  onChange={(e) =>
+                    setRuleModal({ ...ruleModal, emailDomain: e.target.value })
+                  }
+                />
+              </Field>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Field
+                  label="groups any"
+                  hint="Each entry is preserved literally (including commas in directory DNs)."
+                >
+                  <input
+                    id="fed-rule-groups"
+                    className={INPUT_CLASS}
+                    placeholder="CN=Engineering,OU=Groups,DC=example,DC=com"
+                    value={ruleModal.groupDraft}
+                    onChange={(e) =>
+                      setRuleModal({
+                        ...ruleModal,
+                        groupDraft: e.target.value,
+                      })
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addRuleGroupDraft();
+                      }
+                    }}
+                  />
+                </Field>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={addRuleGroupDraft}
+                    disabled={!ruleModal.groupDraft.trim()}
+                  >
+                    Add group
+                  </Button>
+                  {ruleModal.groupsAny.map((group, idx) => (
+                    <span
+                      key={`${group}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
+                    >
+                      <span className="font-mono break-all">{group}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove group ${group}`}
+                        onClick={() => removeRuleGroup(idx)}
+                        className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
+                </div>
+              </div>
+              <Field
+                label="Token TTL (seconds)"
+                hint="Default 900s, hard cap 3600s."
+              >
+                <input
+                  id="fed-rule-ttl"
+                  type="number"
+                  min={1}
+                  max={3600}
+                  className={INPUT_CLASS}
+                  value={ruleModal.tokenTtlSecs}
+                  onChange={(e) =>
+                    setRuleModal({ ...ruleModal, tokenTtlSecs: e.target.value })
+                  }
+                />
+              </Field>
+            </div>
+
+            <ToggleSwitch
+              label="Allow unverified email claims"
+              description="Unsafe unless the IdP verifies emails without emitting email_verified=true (e.g., Cloudflare Access)."
+              checked={ruleModal.allowUnverifiedEmail}
+              onChange={(e) =>
+                setRuleModal({
+                  ...ruleModal,
+                  allowUnverifiedEmail: e.target.checked,
+                })
+              }
+            />
+            <ToggleSwitch
+              label="Enabled"
+              description="Evaluate this rule during token exchange."
+              checked={ruleModal.enabled}
+              onChange={(e) =>
+                setRuleModal({ ...ruleModal, enabled: e.target.checked })
+              }
+            />
+          </div>
+        ) : null}
+      </Modal>
+
+      <ConfirmDialog
+        open={Boolean(pendingDeleteRule)}
+        onOpenChange={(open) => {
+          if (!open && !deleteRule.isPending) {
+            setDeleteRuleError(null);
+            setDeleteRuleSession(null);
+          }
+        }}
+        title="Delete mapping rule"
+        description={
+          pendingDeleteRule
+            ? `Delete mapping rule "${pendingDeleteRule.name}"?`
+            : undefined
+        }
+        confirmLabel="Delete rule"
+        destructive
+        pending={deleteRule.isPending}
+        closeOnConfirm={false}
+        onConfirm={() => void confirmDeleteRule()}
+      >
+        {deleteRuleError ? (
+          <Notice
+            tone="danger"
+            title={
+              deleteRuleError.isStaleRevision
+                ? 'Revision conflict'
+                : 'Cannot delete rule'
+            }
+            action={
+              deleteRuleError.isStaleRevision ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => void reloadLatestDeleteRule()}
+                >
+                  Reload latest
+                </Button>
+              ) : undefined
+            }
+          >
+            {deleteRuleError.message}
+          </Notice>
+        ) : null}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={Boolean(pendingUnlink)}
+        onOpenChange={(open) => {
+          if (!open && !unlinkIdentity.isPending) setPendingUnlink(null);
+        }}
+        title="Unlink external identity"
+        description={
+          pendingUnlink
+            ? `Unlink (${pendingUnlink.authority}, ${pendingUnlink.subject}) from its cc-lb principal?`
+            : undefined
+        }
+        confirmLabel="Unlink"
+        destructive
+        pending={unlinkIdentity.isPending}
+        closeOnConfirm={false}
+        onConfirm={() => void confirmUnlinkIdentity()}
+      />
+
+      <ConfirmDialog
+        open={rotateConfirmOpen}
+        onOpenChange={(open) => {
+          if (!open && !rotateSigningKey.isPending) setRotateConfirmOpen(false);
+        }}
+        title="Rotate federated signing key"
+        description="Generate a new active Ed25519 signing key and demote the current active key to verify_only so existing tokens continue verifying until expiry?"
+        confirmLabel="Rotate key"
+        pending={rotateSigningKey.isPending}
+        closeOnConfirm={false}
+        onConfirm={() => void confirmRotateSigningKey()}
+      />
+
+      <ConfirmDialog
+        open={Boolean(pendingRetireKid)}
+        onOpenChange={(open) => {
+          if (!open && !retireSigningKey.isPending) setPendingRetireKid(null);
+        }}
+        title="Retire signing key"
+        description={
+          pendingRetireKid
+            ? `Retire signing key ${pendingRetireKid}? Any unexpired proxy bearer tokens signed with this key will immediately stop working.`
+            : undefined
+        }
+        confirmLabel="Retire key"
+        destructive
+        pending={retireSigningKey.isPending}
+        closeOnConfirm={false}
+        onConfirm={() => void confirmRetireSigningKey()}
+      />
+    </PageContainer>
+  );
+}

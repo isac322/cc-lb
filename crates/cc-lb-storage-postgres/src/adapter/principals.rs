@@ -334,7 +334,7 @@ impl PostgresStorage {
 
 /// Queues the principal-change notification inside the mutation's transaction
 /// so it is delivered exactly when the change commits; a failure rolls back.
-async fn notify_principal_changed(
+pub(crate) async fn notify_principal_changed(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     id: Uuid,
 ) -> StorageResult<()> {
@@ -346,7 +346,7 @@ async fn notify_principal_changed(
     Ok(())
 }
 
-fn principal_from_row(row: sqlx::postgres::PgRow) -> StorageResult<PrincipalRecord> {
+pub(crate) fn principal_from_row(row: sqlx::postgres::PgRow) -> StorageResult<PrincipalRecord> {
     let allowed_models: Value = row.try_get("allowed_models").map_err(map_sqlx_error)?;
     let allowed_upstreams: Vec<Uuid> = row.try_get("allowed_upstreams").map_err(map_sqlx_error)?;
     let default_limits: Value = row.try_get("default_limits").map_err(map_sqlx_error)?;

@@ -1,0 +1,87 @@
+{
+  "pr": 1442,
+  "baseSource": "b0b4e9ea6c2fb089ddad7020ea21d1fb2820ed9d",
+  "afterSource": "2eec953e629684ad65745289837aea708e78227b",
+  "surface": "New /federation page (OIDC Issuers, Mapping Rules, External Identities, Signing Keys), Edit mapping rule groups_any discrete chip editor, and /principals Federated identities card across desktop (1440x900 Dark/Light), tablet (768x1024 Dark), and mobile (390x844 Dark) single-DOM card reflow",
+  "widths": [
+    390,
+    768,
+    1440
+  ],
+  "heights": [
+    844,
+    900,
+    1024
+  ],
+  "fixture": "Synthetic sanitized local QA SQLite fixture with mock OIDC IdP (http://127.0.0.1:19182), QA JIT rules, active and retired EdDSA signing keys, linked external identities (agent-dev / dev@agent.example), and synthetic principal fed-dev-82217924",
+  "backend": "Production Admin Web SPA bundles served locally behind reverse proxies injecting bearer auth server-side against local cc-lb serve (no browser-stored credentials)",
+  "captureScript": "Camofox browser automation asserting zero documentElement overflow, zero inner div.overflow-x-auto overflow, zero console/page/HTTP/unhandled-rejection errors, and visual inspection of all 13 PNGs",
+  "browser": "Camoufox",
+  "checks": [
+    {
+      "name": "before-principals-1440-dark",
+      "outcome": "passed",
+      "details": "Base b0b4e9ea6 /principals at 1440x900 dark aligned at API keys -> Access: scrollWidth=1440<=1440, no Federation nav item and no Federated identities card."
+    },
+    {
+      "name": "before-principals-390-dark",
+      "outcome": "passed",
+      "details": "Base b0b4e9ea6 /principals at 390x844 dark mobile aligned at API keys -> Access: scrollWidth=390<=390, inner wrapper 356<=356."
+    },
+    {
+      "name": "after-federation-1440-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /federation at 1440x900 dark: scrollWidth=1440<=1440, all 4 inner wrappers 1150<=1150; Federation nav item, OIDC Issuers, Mapping Rules, and External Identities visible."
+    },
+    {
+      "name": "after-federation-1440-light",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /federation at 1440x900 light: scrollWidth=1440<=1440, all 4 inner wrappers 1150<=1150."
+    },
+    {
+      "name": "after-federation-signing-keys-1440-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /federation at 1440x900 dark scrolled to External Identities and Signing Keys: scrollWidth=1440<=1440, active & retired keys and Retire actions visible."
+    },
+    {
+      "name": "after-federation-768-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /federation at 768x1024 dark tablet: scrollWidth=768<=768, all 4 inner wrappers 702<=702, zero sideways table scrolling."
+    },
+    {
+      "name": "after-federation-390-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /federation at 390x844 dark mobile: scrollWidth=390<=390, all 4 inner wrappers 356<=356; Issuer Status/Audiences/Edit/Delete and Rule Mode/TTL/Claims/Actions visible without horizontal scrolling."
+    },
+    {
+      "name": "after-federation-signing-keys-390-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /federation at 390x844 dark mobile scrolled to Signing Keys: scrollWidth=390<=390, wrappers 356<=356; active/retired KIDs, EdDSA, Created/Retired timestamps, and Retire controls visible cleanly."
+    },
+    {
+      "name": "after-federation-rule-dialog-1440-dark",
+      "outcome": "passed",
+      "details": "Edit mapping rule dialog on QA JIT Human at 1440x900 dark: groups any input, Add group button, and literal DN chip remove control separated from label."
+    },
+    {
+      "name": "after-federation-rule-dialog-390-dark",
+      "outcome": "passed",
+      "details": "Edit mapping rule dialog on QA JIT Human at 390x844 dark mobile: scrollWidth=390<=390; groups any input, Add group, chip, and Save/Cancel footer visible cleanly."
+    },
+    {
+      "name": "after-principals-1440-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /principals at 1440x900 dark aligned at API keys -> Federated identities -> Access: scrollWidth=1440<=1440, wrappers 758<=758."
+    },
+    {
+      "name": "after-principals-768-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /principals at 768x1024 dark tablet: scrollWidth=768<=768, wrappers 342<=342; Subject, Unlink, Authority, Last seen visible."
+    },
+    {
+      "name": "after-principals-390-dark",
+      "outcome": "passed",
+      "details": "PR head a6e5661de /principals at 390x844 dark mobile: scrollWidth=390<=390, wrappers 356<=356; Subject, Unlink, Authority, and Last seen 3h ago visible in single card without clipping or horizontal scrolling."
+    }
+  ]
+}

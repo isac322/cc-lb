@@ -165,6 +165,7 @@ impl Fixture {
             prompt_cache_observations: storage.clone(),
             anthropic_compatibility_kv: storage.clone(),
             audit: None,
+            federation: None,
         };
         let aead = Arc::new(AeadService::from_master_key([9; 32]));
         Self {

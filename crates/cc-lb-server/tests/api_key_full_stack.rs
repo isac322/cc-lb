@@ -840,6 +840,7 @@ async fn admin_with_fake_org(stack: &Stack) -> Router {
         prompt_cache_observations: storage.clone(),
         anthropic_compatibility_kv: storage.clone(),
         audit: Some(storage.clone()),
+        federation: None,
     };
     let runtime = Arc::new(WasmtimeRuntime::with_defaults().expect("wasm runtime"));
     let view = build_dynamic_view(

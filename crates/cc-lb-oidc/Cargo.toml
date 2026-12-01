@@ -1,0 +1,30 @@
+[package]
+name = "cc-lb-oidc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[features]
+default = ["fetch"]
+fetch = ["dep:reqwest", "dep:rustls", "dep:tokio", "dep:url"]
+
+[dependencies]
+arc-swap.workspace = true
+base64.workspace = true
+ring.workspace = true
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+sonic-rs.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["net", "sync"], optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+cc-lb-workspace-hack.workspace = true
+tokio = { workspace = true, features = ["full", "test-util"] }
+wiremock = "0.6"

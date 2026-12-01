@@ -209,7 +209,12 @@ fn renewal_request_event(input: RenewalRequestEventInput<'_>) -> RequestEvent {
         source_ref_id: Some(input.source_ref_id.to_owned()),
         event_kind: Some(cc_lb_request_log::RequestEventKind::Renewal),
         principal_id: Some(input.record.principal_id.clone()),
-        key_id: input.record.accounting_key_id.clone(),
+        key_id: input
+            .record
+            .accounting_key_id
+            .as_deref()
+            .filter(|id| !cc_lb_control::api_keys::builtin_authn::is_federated_subject_id(id))
+            .map(str::to_owned),
         principal_kind: None,
         upstream_id: Some(input.upstream.id),
         upstream_name: Some(input.upstream.name.clone()),
@@ -263,7 +268,12 @@ fn renewal_projections(input: RenewalProjectionInput<'_>) -> RequestEventProject
             source_ref_id: input.source_ref_id.to_owned(),
             session_key_hash: input.record.session_key_hash.clone(),
             principal_id: input.record.principal_id.clone(),
-            accounting_key_id: input.record.accounting_key_id.clone(),
+            accounting_key_id: input
+                .record
+                .accounting_key_id
+                .as_deref()
+                .filter(|id| !cc_lb_control::api_keys::builtin_authn::is_federated_subject_id(id))
+                .map(str::to_owned),
             upstream_id: input.record.upstream_id,
             cycle_id: input.record.cycle_id,
             model: input.model.to_owned(),

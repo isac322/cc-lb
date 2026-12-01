@@ -6,6 +6,7 @@ import {
   ScrollText,
   Server,
   Settings,
+  ShieldCheck,
   Users,
 } from 'lucide-react';
 
@@ -17,6 +18,7 @@ export interface NavItem {
     | '/upstreams'
     | '/principals'
     | '/plugins'
+    | '/federation'
     | '/settings';
   label: string;
   Icon: LucideIcon;
@@ -43,6 +45,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       { path: '/upstreams', label: 'Upstreams', Icon: Server },
       { path: '/principals', label: 'Principals', Icon: Users },
       { path: '/plugins', label: 'Plugins', Icon: Blocks },
+      { path: '/federation', label: 'Federation', Icon: ShieldCheck },
       { path: '/settings', label: 'Settings', Icon: Settings },
     ],
   },

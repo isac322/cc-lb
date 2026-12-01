@@ -81,6 +81,7 @@ trybuild = "1"
 cc-lb-workspace-hack.workspace = true
 cc-lb-aead = { path = "../cc-lb-aead" }
 cc-lb-event-pipeline = { workspace = true, features = ["postgres"] }
+cc-lb-oidc.workspace = true
 cc-lb-routing-eval = { path = "../cc-lb-routing-eval", features = ["test-utils"] }
 cc-lb-runtime-sync = { workspace = true, features = ["default", "sqlite", "postgres"] }
 cc-lb-signer-anthropic-key = { path = "../cc-lb-signer-anthropic-key" }

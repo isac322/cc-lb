@@ -73,6 +73,8 @@ vi.mock('../lib/queries', async () => {
     useRevokeKey: vi.fn(),
     useUsage: vi.fn(),
     useUpstreams: vi.fn(),
+    useFederationIdentities: vi.fn(),
+    useUnlinkFederationIdentity: vi.fn(),
   };
 });
 
@@ -299,6 +301,15 @@ beforeEach(() => {
     mutate: vi.fn(),
     isPending: false,
   } as never);
+  vi.mocked(queries.useFederationIdentities).mockReturnValue({
+    data: { identities: [] },
+    isLoading: false,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
+    mutate: vi.fn(),
+    isPending: false,
+  } as never);
 
   Object.defineProperty(window, 'matchMedia', {
     writable: true,
@@ -397,6 +408,7 @@ test('principal detail reads keepalive to access with every section expanded', (
     'Router',
     'Shape',
     'API keys',
+    'Federated identities',
     'Access',
   ]);
   // Nothing is folded away: no disclosure, and Shape content renders without
@@ -709,6 +721,15 @@ test('API key loading keeps the table header and per-column skeleton rows', () =
     isPending: false,
   } as never);
   vi.mocked(queries.useRevokeKey).mockReturnValue({
+    mutate: vi.fn(),
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIdentities).mockReturnValue({
+    data: { identities: [] },
+    isLoading: false,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
     mutate: vi.fn(),
     isPending: false,
   } as never);

@@ -29,12 +29,19 @@ import {
   type ConfigFileSavedResponse,
   type ConfigHistoryResponse,
   type ConfigValidationReport,
+  type CreateFederationIssuerInput,
+  type CreateFederationRuleInput,
   type CreditHistoryResponse,
   completeOauthDraft,
+  createFederationIssuer,
+  createFederationRule,
   createUpstreamFromOauthDraft,
   type DashboardSummaryResponse,
   type DashboardUsageGroup,
   type DashboardUsageResponse,
+  deleteFederationIdentity,
+  deleteFederationIssuer,
+  deleteFederationRule,
   deleteJson,
   type EventsHistogramPayload,
   type EventsHistogramRange,
@@ -43,6 +50,10 @@ import {
   getJson,
   type KeyListResponse,
   type LatestResponse,
+  listFederationIdentities,
+  listFederationIssuers,
+  listFederationRules,
+  listFederationSigningKeys,
   type OAuthCompletePendingResponse,
   type OAuthFallbackReason,
   type OAuthProvider,
@@ -57,13 +68,19 @@ import {
   type RecentEventsPayload,
   type RequestEvent,
   recheckApiKey,
+  retireFederationSigningKey,
+  rotateFederationSigningKey,
   type SeriesResponse,
   type SubscriptionMetadataResponse,
   startOauthDraft,
   triggerSubscriptionMetadataRefresh,
+  type UpdateFederationIssuerInput,
+  type UpdateFederationRuleInput,
   type UpstreamKeyUsageResponse,
   type UpstreamOAuthStatusResponse,
   type UpstreamWorkspacesResponse,
+  updateFederationIssuer,
+  updateFederationRule,
 } from './api';
 
 import {
@@ -394,6 +411,12 @@ export const qk = {
       horizon,
       rowFingerprint,
     ] as const,
+  federationIssuers: ['federation', 'issuers'] as const,
+  federationRules: (issuerId?: string) =>
+    ['federation', 'rules', issuerId ?? 'all'] as const,
+  federationIdentities: (principalId?: string) =>
+    ['federation', 'identities', principalId ?? 'all'] as const,
+  federationSigningKeys: ['federation', 'signing-keys'] as const,
 };
 
 async function invalidatePrincipalRecordQueries(
@@ -2412,5 +2435,160 @@ export function useCacheKeepaliveSessionDetail(
     },
     queryFn: () =>
       getCacheKeepaliveSessionDetail(principalId, sessionId ?? '', horizon),
+  });
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Federation queries & mutations
+
+export type {
+  CreateFederationIssuerInput,
+  CreateFederationRuleInput,
+  FederationExternalIdentity,
+  FederationIssuer,
+  FederationRule,
+  FederationSigningKey,
+  UpdateFederationIssuerInput,
+  UpdateFederationRuleInput,
+} from './api';
+
+export function useFederationIssuers() {
+  return useQuery({
+    queryKey: qk.federationIssuers,
+    queryFn: ({ signal }) => listFederationIssuers({ signal }),
+  });
+}
+
+export function useFederationRules(issuerId?: string) {
+  return useQuery({
+    queryKey: qk.federationRules(issuerId),
+    queryFn: ({ signal }) => listFederationRules(issuerId, { signal }),
+  });
+}
+
+export function useFederationIdentities(principalId?: string, enabled = true) {
+  return useQuery({
+    queryKey: qk.federationIdentities(principalId),
+    enabled,
+    queryFn: ({ signal }) =>
+      listFederationIdentities(principalId ? { principalId } : undefined, {
+        signal,
+      }),
+  });
+}
+
+export function useFederationSigningKeys() {
+  return useQuery({
+    queryKey: qk.federationSigningKeys,
+    queryFn: ({ signal }) => listFederationSigningKeys({ signal }),
+  });
+}
+
+export function useCreateFederationIssuer() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateFederationIssuerInput) =>
+      createFederationIssuer(body),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
+  });
+}
+
+export function useUpdateFederationIssuer() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      revision,
+      body,
+    }: {
+      id: string;
+      revision: number;
+      body: UpdateFederationIssuerInput;
+    }) => updateFederationIssuer(id, revision, body),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      ]),
+  });
+}
+
+export function useDeleteFederationIssuer() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, revision }: { id: string; revision: number }) =>
+      deleteFederationIssuer(id, revision),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
+        qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+      ]),
+  });
+}
+
+export function useCreateFederationRule() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateFederationRuleInput) => createFederationRule(body),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+  });
+}
+
+export function useUpdateFederationRule() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      id,
+      revision,
+      body,
+    }: {
+      id: string;
+      revision: number;
+      body: UpdateFederationRuleInput;
+    }) => updateFederationRule(id, revision, body),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+  });
+}
+
+export function useDeleteFederationRule() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, revision }: { id: string; revision: number }) =>
+      deleteFederationRule(id, revision),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
+  });
+}
+
+export function useUnlinkFederationIdentity() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => deleteFederationIdentity(id),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['federation', 'identities'] }),
+        qc.invalidateQueries({ queryKey: qk.principals }),
+      ]),
+  });
+}
+
+export function useRotateFederationSigningKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: () => rotateFederationSigningKey(),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: qk.federationSigningKeys }),
+  });
+}
+
+export function useRetireFederationSigningKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (kid: string) => retireFederationSigningKey(kid),
+    onSuccess: () =>
+      qc.invalidateQueries({ queryKey: qk.federationSigningKeys }),
   });
 }

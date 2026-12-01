@@ -92,6 +92,8 @@ pub enum AdminBuildError {
     PgNotifyPoolUnavailable,
     #[error("anthropic org api origin is invalid: {0}")]
     AnthropicOrgOrigin(#[source] url::ParseError),
+    #[error("federation config bootstrap failed: {message}")]
+    FederationBootstrap { message: String },
     #[error(transparent)]
     WasmtimeRuntimeInit(#[from] cc_lb_runtime_wasmtime::WasmtimeRuntimeError),
 }
@@ -335,6 +337,13 @@ async fn build_admin_app_with_storage_inner(
     let _ = rustls::crypto::ring::default_provider().install_default();
     let _ = cc_lb_providers::builtin_provider_registry();
     startup_config_overrides.split_mode_read_only_config = true;
+    cc_lb_runtime_sync::federation_bootstrap::bootstrap_federation_config(
+        storage.as_ref(),
+        &config.federation,
+        cc_lb_clock::unix_secs(clock.now()),
+    )
+    .await
+    .map_err(|message| AdminBuildError::FederationBootstrap { message })?;
 
     let data_dir = resolve_data_dir(None, config.runtime.data_dir.as_deref(), "CC_LB_DATA_DIR")?;
     let replica_identity = Some(cc_lb_domain::ReplicaIdentity {

@@ -17,6 +17,7 @@ postgres = ["live-tail-pg", "dep:cc-lb-storage-postgres"]
 [dependencies]
 axum = { workspace = true }
 backon.workspace = true
+base64.workspace = true
 cc-lb-aead = { path = "../cc-lb-aead" }
 cc-lb-clock = { path = "../cc-lb-clock" }
 cc-lb-config = { path = "../cc-lb-config" }
@@ -39,6 +40,7 @@ tower-http = { workspace = true, features = ["compression-br", "compression-gzip
 tracing.workspace = true
 url.workspace = true
 uuid = { workspace = true, features = ["v4", "v7", "serde"] }
+zeroize.workspace = true
 
 [dev-dependencies]
 cc-lb-workspace-hack.workspace = true

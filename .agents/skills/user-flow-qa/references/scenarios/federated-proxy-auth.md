@@ -1,0 +1,35 @@
+# Federated proxy authentication (WIF / OIDC) user-flow QA
+
+## Purpose
+
+Verify the end-to-end user flow for RFC 7523 federated proxy authentication across storage, the admin API, the proxy data plane, and the real admin-web UI:
+
+- **Point in time:** Newly created OIDC issuers and claim-mapping rules match incoming assertions, JIT-provision a `human` principal + `principal_external_identities` row, mint short-lived Ed25519 `at+jwt` tokens, and keep `request_events_v1.key_id IS NULL`.
+- **State transition:** Admin mutations (disabling the JIT principal, narrowing `allowed_models`, rotating/retiring signing keys, and `409` stale-revision conflicts) immediately propagate across proxy auth enforcement and Admin Web UI views without leaving raw assertions or tokens in logs or storage.
+
+## 0. Isolated environment
+
+Start an isolated `cc-lb` server (disposable SQLite DB + ports, or PostgreSQL when testing multi-replica convergence) with the built `web/dist` embedded (or dev proxy in front of the Admin API), plus a local mock OIDC IdP / inline JWKS signer and mock upstream.
+
+## 1. Admin Web UI: create issuer & JIT mapping rule
+
+1. Navigate to `/federation` in the real browser (`1440×900` desktop and `390×844` mobile viewports).
+2. Assert initial empty state renders cleanly without horizontal overflow.
+3. Click **Add issuer**, fill **Display name**, **Issuer URL**, **Accepted audiences**, and (in air-gapped QA) expand **Advanced: Inline JWKS** and paste the mock IdP public JWKS. Submit **Create issuer**.
+4. Assert `POST /admin/v1/federation/issuers` returns `201` with an `ETag`, and the issuer row appears with `Enabled` status.
+5. Click **Add rule**, choose the created issuer, select `jit_human`, set `email_domain`, `token_ttl_secs = 900`, and **Create rule**. Assert `201` and rule row appears.
+
+## 2. Token exchange & proxy traffic
+
+1. Execute `POST /v1/oauth/token` (and `/anthropic/v1/oauth/token`) with `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer` and a verified OIDC assertion (`email_verified = true`).
+2. Assert `200 OK`, `Cache-Control: no-store`, `Pragma: no-cache`, and an Ed25519 `at+jwt` (`typ = "at+jwt"`).
+3. Send `POST /v1/messages` authenticated via `Authorization: Bearer <at+jwt>` (and `GET /api/oauth/usage`, allowed for `human` principals). Assert `200 OK` and confirm upstream never received the bearer token or ingress headers.
+4. Refresh `/federation` and navigate via the External Identities link to `/principals?selectedId=<principal_id>`.
+5. Assert the **Federated identities** card displays `(authority, subject)` and the Logs page shows `key_id = —` (`NULL`) attributed to the JIT principal.
+
+## 3. Revision conflict (`409`), principal disable & signing key lifecycle
+
+1. Mutate the issuer via `PATCH /admin/v1/federation/issuers/{id}` behind the scenes to bump `revision`.
+2. Edit and submit the stale issuer form in the UI modal; assert the `409 Conflict` banner (`Revision conflict`) renders cleanly and **Refresh data** clears it after reloading.
+3. Disable the JIT principal via the accessible confirmation dialog on `/principals`; assert the same unexpired `at+jwt` immediately returns `403` on `/v1/messages`.
+4. Return to `/federation`, click **Rotate signing key** → confirm; assert a new `active` KID appears while the prior KID becomes `verify_only`. Click **Retire** on the `verify_only` KID → confirm; assert old tokens signed by that KID immediately return `401`.

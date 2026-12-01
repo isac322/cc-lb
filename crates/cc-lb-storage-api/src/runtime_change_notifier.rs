@@ -20,10 +20,12 @@ pub enum ChangeChannel {
     PluginChain,
     UpstreamRateLimit,
     SubscriptionQuota,
+    Federation,
+    FederationSigningKey,
 }
 
 impl ChangeChannel {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::Upstream,
         Self::Principal,
         Self::ManagedKey,
@@ -32,6 +34,8 @@ impl ChangeChannel {
         Self::PluginChain,
         Self::UpstreamRateLimit,
         Self::SubscriptionQuota,
+        Self::Federation,
+        Self::FederationSigningKey,
     ];
 
     pub fn postgres_channel(self) -> &'static str {
@@ -44,6 +48,8 @@ impl ChangeChannel {
             Self::PluginChain => "cclb_plugin_chain_changed",
             Self::UpstreamRateLimit => "cclb_upstream_rate_limit_changed",
             Self::SubscriptionQuota => "cclb_subscription_quota_changed",
+            Self::Federation => "cclb_federation_changed",
+            Self::FederationSigningKey => "cclb_federation_signing_key_changed",
         }
     }
 
@@ -57,6 +63,8 @@ impl ChangeChannel {
             "cclb_plugin_chain_changed" => Some(Self::PluginChain),
             "cclb_upstream_rate_limit_changed" => Some(Self::UpstreamRateLimit),
             "cclb_subscription_quota_changed" => Some(Self::SubscriptionQuota),
+            "cclb_federation_changed" => Some(Self::Federation),
+            "cclb_federation_signing_key_changed" => Some(Self::FederationSigningKey),
             _ => None,
         }
     }

@@ -1,17 +1,16 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use cc_lb_oidc::{
+    Audience, CompactJwt, JwksCache, JwksError, JwksFetchPolicy, JwsAlgorithm,
+    MAX_COMPACT_JWT_BYTES,
+};
 use http::{HeaderMap, HeaderName};
 use serde::Deserialize;
 
-use super::jwks::{JwksCache, JwksError};
 use super::{AdminActorKind, AdminAuthProvider, AdminIdentity, ProviderOutcome};
 
 const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
-const MAX_COMPACT_JWT_BYTES: usize = 16 * 1024;
-const MAX_KID_LEN: usize = 256;
 
 pub(crate) struct CloudflareAccessProvider {
     id: String,
@@ -35,13 +34,19 @@ impl CloudflareAccessProvider {
             header: HeaderName::from_bytes(header.as_bytes()).map_err(|_| ())?,
             issuer,
             audiences,
-            jwks: JwksCache::new(jwks_url),
+            jwks: JwksCache::with_policy(
+                jwks_url,
+                JwksFetchPolicy::https_or_loopback_http().with_allow_env_proxy(true),
+            ),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn with_jwks_url(mut self, jwks_url: String) -> Self {
-        self.jwks = JwksCache::new(jwks_url);
+        self.jwks = JwksCache::with_policy(
+            jwks_url,
+            JwksFetchPolicy::https_or_loopback_http().with_allow_env_proxy(true),
+        );
         self
     }
 
@@ -63,25 +68,16 @@ impl CloudflareAccessProvider {
         let Ok(token) = header_value.to_str() else {
             return ProviderOutcome::Rejected("cf_access_invalid_token");
         };
-        if token.len() > MAX_COMPACT_JWT_BYTES {
-            return ProviderOutcome::Rejected("cf_access_invalid_token");
-        }
 
-        let jwt = match CompactJwt::parse(token) {
-            Ok(jwt)
-                if jwt.header.algorithm == "RS256"
-                    && !jwt.header.key_id.is_empty()
-                    && jwt.header.key_id.len() <= MAX_KID_LEN =>
-            {
-                jwt
-            }
+        let jwt = match CompactJwt::parse(token, MAX_COMPACT_JWT_BYTES) {
+            Ok(jwt) if jwt.alg == JwsAlgorithm::Rs256 => jwt,
             _ => return ProviderOutcome::Rejected("cf_access_invalid_token"),
         };
 
         // Validate claim format, issuer, audience, and time window before any JWKS
         // lookup so unauthenticated tokens with invalid metadata cannot trigger
         // JWKS fetches or unknown-kid cache Churn.
-        let claims: CfClaims = match sonic_rs::from_slice(&jwt.claims) {
+        let claims: CfClaims = match sonic_rs::from_slice(&jwt.claims_bytes) {
             Ok(claims) => claims,
             Err(_) => return ProviderOutcome::Rejected("cf_access_invalid_token"),
         };
@@ -101,12 +97,20 @@ impl CloudflareAccessProvider {
                 return ProviderOutcome::Rejected("cf_access_invalid_token");
             }
             Err(
-                JwksError::Request(_) | JwksError::InvalidDocument | JwksError::RefreshThrottled,
+                JwksError::Request(_)
+                | JwksError::InvalidDocument
+                | JwksError::DiscoveryIssuerMismatch
+                | JwksError::RedirectDisallowed
+                | JwksError::UnsafeUrl(_)
+                | JwksError::RefreshThrottled,
             ) => {
                 return ProviderOutcome::Rejected("cf_access_jwks_unavailable");
             }
         };
-        if key.verify_rs256(jwt.signing_input, &jwt.signature).is_err() {
+        if key
+            .verify(JwsAlgorithm::Rs256, jwt.signing_input, &jwt.signature)
+            .is_err()
+        {
             return ProviderOutcome::Rejected("cf_access_invalid_token");
         }
         let Some(verified_now) = now_secs_fn() else {
@@ -157,51 +161,6 @@ impl AdminAuthProvider for CloudflareAccessProvider {
     }
 }
 
-struct CompactJwt<'a> {
-    header: JwtHeader,
-    claims: Vec<u8>,
-    signing_input: &'a [u8],
-    signature: Vec<u8>,
-}
-
-impl<'a> CompactJwt<'a> {
-    fn parse(token: &'a str) -> Result<Self, ()> {
-        let mut segments = token.split('.');
-        let (Some(header), Some(claims), Some(signature), None) = (
-            segments.next(),
-            segments.next(),
-            segments.next(),
-            segments.next(),
-        ) else {
-            return Err(());
-        };
-        if header.is_empty() || claims.is_empty() || signature.is_empty() {
-            return Err(());
-        }
-
-        let signing_input_len = header.len() + 1 + claims.len();
-        let header_bytes = URL_SAFE_NO_PAD.decode(header).map_err(|_| ())?;
-        let header = sonic_rs::from_slice(&header_bytes).map_err(|_| ())?;
-        let claims = URL_SAFE_NO_PAD.decode(claims).map_err(|_| ())?;
-        let signature = URL_SAFE_NO_PAD.decode(signature).map_err(|_| ())?;
-
-        Ok(Self {
-            header,
-            claims,
-            signing_input: &token.as_bytes()[..signing_input_len],
-            signature,
-        })
-    }
-}
-
-#[derive(Deserialize)]
-struct JwtHeader {
-    #[serde(rename = "alg")]
-    algorithm: String,
-    #[serde(rename = "kid")]
-    key_id: String,
-}
-
 #[derive(Deserialize)]
 struct CfClaims {
     sub: String,
@@ -215,24 +174,6 @@ struct CfClaims {
     nbf: Option<u64>,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Audience {
-    One(String),
-    Many(Vec<String>),
-}
-
-impl Audience {
-    fn matches_any(&self, expected: &[String]) -> bool {
-        match self {
-            Self::One(actual) => expected.iter().any(|candidate| candidate == actual),
-            Self::Many(actual) => actual
-                .iter()
-                .any(|audience| expected.iter().any(|candidate| candidate == audience)),
-        }
-    }
-}
-
 fn unix_secs() -> Option<u64> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -243,6 +184,8 @@ fn unix_secs() -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use ring::rand::SystemRandom;
     use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
     use serde_json::json;

@@ -11,6 +11,7 @@ export interface NavItem {
     | '/principals'
     | '/logs'
     | '/plugins'
+    | '/federation'
     | '/settings'
     | '/audit'
     | '/providers/$provider';

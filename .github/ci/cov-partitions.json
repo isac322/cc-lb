@@ -228,6 +228,7 @@
           "packages": [
             "cache-aware-wasmtime",
             "cc-lb-aead",
+            "cc-lb-auth-cli",
             "cc-lb-clock",
             "cc-lb-config",
             "cc-lb-control",
@@ -235,6 +236,7 @@
             "cc-lb-lifecycle",
             "cc-lb-oauth-protocol",
             "cc-lb-observability",
+            "cc-lb-oidc",
             "cc-lb-pdk-wasmtime",
             "cc-lb-pdk-wasmtime-macros",
             "cc-lb-plugin-conformance",

@@ -1,3 +1,5 @@
+#[cfg(test)]
+mod federation_store;
 pub mod harness;
 pub mod plugin_registry_store;
 #[cfg(test)]

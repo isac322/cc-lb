@@ -178,6 +178,7 @@ async fn dispatch_uses_resolved_upstream_base_url_not_first_route_dialect() {
         plan_tiers: storage.clone(),
         anthropic_compatibility_kv: storage.clone(),
         audit: Some(storage.clone()),
+        federation: None,
         prompt_cache_observations: storage.clone(),
     });
 

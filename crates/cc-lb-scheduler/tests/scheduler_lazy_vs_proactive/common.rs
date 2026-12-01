@@ -74,6 +74,7 @@ where
         prompt_cache_observations,
         anthropic_compatibility_kv,
         audit: Some(audit),
+        federation: None,
     })
 }
 
