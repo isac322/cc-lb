@@ -291,10 +291,11 @@ impl JwksCache {
                 let _ = rustls::crypto::ring::default_provider().install_default();
                 let mut builder = reqwest::Client::builder()
                     .timeout(REQUEST_TIMEOUT)
-                    .redirect(reqwest::redirect::Policy::none())
-                    .dns_resolver(Arc::new(SsrfGuardedResolver { policy }));
+                    .redirect(reqwest::redirect::Policy::none());
                 if !policy.allow_env_proxy {
-                    builder = builder.no_proxy();
+                    builder = builder
+                        .no_proxy()
+                        .dns_resolver(Arc::new(SsrfGuardedResolver { policy }));
                 }
                 Some(
                     builder

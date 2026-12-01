@@ -1745,61 +1745,57 @@ export function FederationPage() {
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field
-                label="groups any"
-                hint="Each entry is preserved literally (including commas in directory DNs)."
-              >
-                <div className="space-y-2">
-                  {ruleModal.groupsAny.length > 0 ? (
-                    <div className="flex flex-wrap gap-1.5">
-                      {ruleModal.groupsAny.map((group, idx) => (
-                        <span
-                          key={`${group}-${idx}`}
-                          className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
-                        >
-                          <span className="font-mono break-all">{group}</span>
-                          <button
-                            type="button"
-                            aria-label={`Remove group ${group}`}
-                            onClick={() => removeRuleGroup(idx)}
-                            className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </span>
-                      ))}
-                    </div>
-                  ) : null}
-                  <div className="flex gap-2">
-                    <input
-                      id="fed-rule-groups"
-                      className={INPUT_CLASS}
-                      placeholder="CN=Engineering,OU=Groups,DC=example,DC=com"
-                      value={ruleModal.groupDraft}
-                      onChange={(e) =>
-                        setRuleModal({
-                          ...ruleModal,
-                          groupDraft: e.target.value,
-                        })
+              <div className="space-y-2">
+                <Field
+                  label="groups any"
+                  hint="Each entry is preserved literally (including commas in directory DNs)."
+                >
+                  <input
+                    id="fed-rule-groups"
+                    className={INPUT_CLASS}
+                    placeholder="CN=Engineering,OU=Groups,DC=example,DC=com"
+                    value={ruleModal.groupDraft}
+                    onChange={(e) =>
+                      setRuleModal({
+                        ...ruleModal,
+                        groupDraft: e.target.value,
+                      })
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        addRuleGroupDraft();
                       }
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          addRuleGroupDraft();
-                        }
-                      }}
-                    />
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={addRuleGroupDraft}
-                      disabled={!ruleModal.groupDraft.trim()}
+                    }}
+                  />
+                </Field>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={addRuleGroupDraft}
+                    disabled={!ruleModal.groupDraft.trim()}
+                  >
+                    Add group
+                  </Button>
+                  {ruleModal.groupsAny.map((group, idx) => (
+                    <span
+                      key={`${group}-${idx}`}
+                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
                     >
-                      Add group
-                    </Button>
-                  </div>
+                      <span className="font-mono break-all">{group}</span>
+                      <button
+                        type="button"
+                        aria-label={`Remove group ${group}`}
+                        onClick={() => removeRuleGroup(idx)}
+                        className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  ))}
                 </div>
-              </Field>
+              </div>
               <Field
                 label="Token TTL (seconds)"
                 hint="Default 900s, hard cap 3600s."

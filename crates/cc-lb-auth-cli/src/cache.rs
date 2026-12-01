@@ -73,15 +73,51 @@ pub fn resolve_cache_dir(override_dir: Option<&Path>) -> Result<PathBuf> {
     Ok(dir)
 }
 
+pub fn resolve_native_session_lock_dir() -> Result<PathBuf> {
+    #[cfg(unix)]
+    {
+        if let Ok(home) = std::env::var("HOME")
+            && !home.is_empty()
+        {
+            return Ok(PathBuf::from(home).join(".cache").join("cc-lb-auth-locks"));
+        }
+        if let Ok(cache_home) = std::env::var("XDG_CACHE_HOME")
+            && !cache_home.is_empty()
+        {
+            return Ok(PathBuf::from(cache_home).join("cc-lb-auth-locks"));
+        }
+        if let Ok(runtime_dir) = std::env::var("XDG_RUNTIME_DIR")
+            && !runtime_dir.is_empty()
+        {
+            return Ok(PathBuf::from(runtime_dir).join("cc-lb-auth-locks"));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if let Ok(local_app) = std::env::var("LOCALAPPDATA")
+            && !local_app.is_empty()
+        {
+            return Ok(PathBuf::from(local_app).join("cc-lb-auth").join("locks"));
+        }
+        if let Ok(profile_dir) = std::env::var("USERPROFILE")
+            && !profile_dir.is_empty()
+        {
+            return Ok(PathBuf::from(profile_dir)
+                .join(".cache")
+                .join("cc-lb-auth-locks"));
+        }
+    }
+    Err(AuthCliError::Config(
+        "could not resolve invariant user lock directory for native keyring session".to_owned(),
+    ))
+}
+
 pub fn session_lock_dir(cache_dir: &Path, profile: &ProfileConfig) -> Result<PathBuf> {
     let dir = match (&profile.assertion_source, profile.keyring_backend) {
         (
             AssertionSource::Oidc(_),
             KeyringBackend::Auto | KeyringBackend::Native | KeyringBackend::SecurityCli,
-        ) => match resolve_default_cache_dir() {
-            Ok(shared) => shared,
-            Err(_) => cache_dir.to_path_buf(),
-        },
+        ) => resolve_native_session_lock_dir()?,
         _ => cache_dir.to_path_buf(),
     };
     ensure_secure_dir(&dir)?;
@@ -136,6 +172,14 @@ pub fn oidc_session_scope(
     append_len_prefixed(&mut material, profile_name.as_bytes());
     append_len_prefixed(&mut material, oidc.issuer_url.as_bytes());
     append_len_prefixed(&mut material, oidc.client_id.as_bytes());
+    append_len_prefixed(
+        &mut material,
+        if oidc.use_access_token_assertion {
+            b"1"
+        } else {
+            b"0"
+        },
+    );
     sha256_hex_16(&material)
 }
 
@@ -174,6 +218,14 @@ pub fn profile_cache_key(
             material.extend_from_slice(b"oidc");
             append_len_prefixed(&mut material, o.issuer_url.as_bytes());
             append_len_prefixed(&mut material, o.client_id.as_bytes());
+            append_len_prefixed(
+                &mut material,
+                if o.use_access_token_assertion {
+                    b"1"
+                } else {
+                    b"0"
+                },
+            );
         }
     }
     sha256_hex_16(&material)
@@ -430,6 +482,90 @@ mod tests {
             oidc_session_scope(&path_a, "dev", &oidc),
             oidc_session_scope(&path_b, "dev", &oidc),
             "distinct non-UTF-8 paths must produce distinct session scopes"
+        );
+    }
+
+    #[test]
+    fn oidc_session_scope_and_cache_key_separate_access_token_assertion_mode() {
+        let oidc_id_only = OidcProfileConfig {
+            issuer_url: "https://issuer.example.com".to_owned(),
+            client_id: "cid".to_owned(),
+            scopes: vec!["openid".to_owned()],
+            audience: None,
+            authorization_endpoint: None,
+            token_endpoint: None,
+            device_authorization_endpoint: None,
+            redirect_port: 0,
+            use_access_token_assertion: false,
+        };
+        let mut oidc_access = oidc_id_only.clone();
+        oidc_access.use_access_token_assertion = true;
+        let cfg = PathBuf::from("/tmp/config.toml");
+
+        assert_ne!(
+            oidc_session_scope(&cfg, "dev", &oidc_id_only),
+            oidc_session_scope(&cfg, "dev", &oidc_access),
+        );
+
+        let prof_id = ProfileConfig {
+            proxy_url: "https://proxy.example.com".to_owned(),
+            token_endpoint: "https://proxy.example.com/v1/oauth/token".to_owned(),
+            federation_rule_id: None,
+            organization_id: None,
+            service_account_id: None,
+            workspace_id: None,
+            refresh_leeway_secs: 30,
+            allow_insecure_http: false,
+            keyring_backend: KeyringBackend::Auto,
+            assertion_source: AssertionSource::Oidc(oidc_id_only),
+        };
+        let mut prof_access = prof_id.clone();
+        prof_access.assertion_source = AssertionSource::Oidc(oidc_access);
+        assert_ne!(
+            profile_cache_key(&cfg, "dev", &prof_id),
+            profile_cache_key(&cfg, "dev", &prof_access),
+        );
+    }
+
+    #[test]
+    fn session_lock_dir_ignores_cache_dir_override_for_native_oidc() {
+        let custom_dir_a = tempfile::tempdir().unwrap();
+        let custom_dir_b = tempfile::tempdir().unwrap();
+        let oidc = OidcProfileConfig {
+            issuer_url: "https://issuer.example.com".to_owned(),
+            client_id: "cid".to_owned(),
+            scopes: vec!["openid".to_owned()],
+            audience: None,
+            authorization_endpoint: None,
+            token_endpoint: None,
+            device_authorization_endpoint: None,
+            redirect_port: 0,
+            use_access_token_assertion: false,
+        };
+        let native_prof = ProfileConfig {
+            proxy_url: "https://proxy.example.com".to_owned(),
+            token_endpoint: "https://proxy.example.com/v1/oauth/token".to_owned(),
+            federation_rule_id: None,
+            organization_id: None,
+            service_account_id: None,
+            workspace_id: None,
+            refresh_leeway_secs: 30,
+            allow_insecure_http: false,
+            keyring_backend: KeyringBackend::Auto,
+            assertion_source: AssertionSource::Oidc(oidc.clone()),
+        };
+        let lock_a = session_lock_dir(custom_dir_a.path(), &native_prof).unwrap();
+        let lock_b = session_lock_dir(custom_dir_b.path(), &native_prof).unwrap();
+        assert_eq!(lock_a, lock_b);
+        assert_ne!(lock_a, custom_dir_a.path());
+        assert_ne!(lock_b, custom_dir_b.path());
+
+        let mut file_prof = native_prof;
+        file_prof.keyring_backend = KeyringBackend::File0600;
+        let file_cache_dir = custom_dir_a.path().join("file_cache");
+        assert_eq!(
+            session_lock_dir(&file_cache_dir, &file_prof).unwrap(),
+            file_cache_dir
         );
     }
 }

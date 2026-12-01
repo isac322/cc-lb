@@ -47,6 +47,7 @@ const REJECT_AUDIT_REFILL_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_CONCURRENT_REJECT_AUDITS: usize = 4;
 const REJECT_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVING_VIEW_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_JWKS_CACHE_ENTRIES: usize = 256;
 
 pub type ReconcileCallback =
     Arc<dyn Fn() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send + Sync>;
@@ -245,12 +246,6 @@ struct JwksCacheKey {
     allow_loopback_http: bool,
 }
 
-impl JwksCacheKey {
-    fn generation(&self) -> (u64, u64) {
-        (self.created_at_unix_secs, self.revision)
-    }
-}
-
 struct ReconcileFlightGuard<'a> {
     slot: &'a Mutex<Option<tokio::sync::watch::Receiver<bool>>>,
     tx: Option<tokio::sync::watch::Sender<bool>>,
@@ -392,7 +387,8 @@ pub struct FederationService {
     aead: Arc<AeadService>,
     clock: ClockHandle,
     config: RwLock<FederationServiceConfig>,
-    jwks_caches: DashMap<JwksCacheKey, Arc<JwksCache>>,
+    jwks_caches: DashMap<JwksCacheKey, (Arc<JwksCache>, AtomicU64)>,
+    jwks_cache_access_seq: AtomicU64,
     active_signing_key: RwLock<Option<Arc<FederatedSigningKeyPair>>>,
     rate_limiter: ExchangeRateLimiter,
     rejection_guard: ExchangeRejectionGuard,
@@ -415,6 +411,7 @@ impl FederationService {
             clock,
             config: RwLock::new(config),
             jwks_caches: DashMap::new(),
+            jwks_cache_access_seq: AtomicU64::new(0),
             active_signing_key: RwLock::new(None),
             rate_limiter: ExchangeRateLimiter::default(),
             rejection_guard: ExchangeRejectionGuard::new(DEFAULT_REJECT_DELAY),
@@ -746,10 +743,12 @@ impl FederationService {
             }
         };
 
-        let audit_now = unix_secs(self.clock.now());
-        if exp <= audit_now {
+        let exchange_request_id = Uuid::now_v7().to_string();
+        let prep_now = unix_secs(self.clock.now());
+        if exp <= prep_now {
             return Err(self
-                .record_failure_and_audit_with_rule(
+                .record_failure_and_audit_with_request_id(
+                    Some(&exchange_request_id),
                     TokenExchangeError::InvalidGrant("OIDC assertion expired"),
                     Some(&issuer.issuer_url),
                     Some(&issuer.id),
@@ -759,10 +758,49 @@ impl FederationService {
                 )
                 .await);
         }
-        let audit_expires_in = exp - audit_now;
+
+        // Persist preparation first, then perform the final expiry check before recording the definitive outcome.
+        self.append_exchange_audit(
+            &exchange_request_id,
+            "federation_token_exchange_prepared",
+            prep_now,
+            &principal_id_str,
+            &issuer.issuer_url,
+            &claims.sub,
+            claims.email.as_deref(),
+            StatusCode::PROCESSING,
+            json!({
+                "issuer_id": issuer.id,
+                "rule_id": matched_rule.id,
+                "mapping_mode": matched_rule.mapping_mode,
+                "jit_created": created_new_principal,
+                "kid": signing_key.kid(),
+                "jti": jti,
+                "outcome": "prepared",
+            }),
+        )
+        .await;
+
+        let response_now = unix_secs(self.clock.now());
+        if exp <= response_now {
+            return Err(self
+                .record_failure_and_audit_with_request_id(
+                    Some(&exchange_request_id),
+                    TokenExchangeError::InvalidGrant("OIDC assertion expired"),
+                    Some(&issuer.issuer_url),
+                    Some(&issuer.id),
+                    Some(&matched_rule.id),
+                    Some(&claims.sub),
+                    claims.email.as_deref(),
+                )
+                .await);
+        }
+        let expires_in = exp - response_now;
 
         self.append_exchange_audit(
-            audit_now,
+            &exchange_request_id,
+            "federation_token_exchange",
+            response_now,
             &principal_id_str,
             &issuer.issuer_url,
             &claims.sub,
@@ -775,26 +813,11 @@ impl FederationService {
                 "jit_created": created_new_principal,
                 "kid": signing_key.kid(),
                 "jti": jti,
-                "expires_in": audit_expires_in,
+                "expires_in": expires_in,
                 "outcome": "issued",
             }),
         )
         .await;
-
-        let response_now = unix_secs(self.clock.now());
-        if exp <= response_now {
-            return Err(self
-                .record_failure_and_audit_with_rule(
-                    TokenExchangeError::InvalidGrant("OIDC assertion expired"),
-                    Some(&issuer.issuer_url),
-                    Some(&issuer.id),
-                    Some(&matched_rule.id),
-                    Some(&claims.sub),
-                    claims.email.as_deref(),
-                )
-                .await);
-        }
-        let expires_in = exp - response_now;
         metrics::counter!("cclb_federation_exchange_total", "outcome" => "issued").increment(1);
 
         Ok(TokenExchangeResponse {
@@ -903,6 +926,23 @@ impl FederationService {
         ext_sub: Option<&str>,
         email: Option<&str>,
     ) -> TokenExchangeError {
+        self.record_failure_and_audit_with_request_id(
+            None, err, issuer_url, issuer_id, rule_id, ext_sub, email,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_failure_and_audit_with_request_id(
+        &self,
+        request_id: Option<&str>,
+        err: TokenExchangeError,
+        issuer_url: Option<&str>,
+        issuer_id: Option<&str>,
+        rule_id: Option<&str>,
+        ext_sub: Option<&str>,
+        email: Option<&str>,
+    ) -> TokenExchangeError {
         let outcome = err.outcome_label();
         metrics::counter!(
             "cclb_federation_exchange_total",
@@ -949,7 +989,9 @@ impl FederationService {
             let ts = unix_secs(self.clock.now());
             let entry = AuditEntry {
                 ts,
-                request_id: Uuid::now_v7().to_string(),
+                request_id: request_id
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| Uuid::now_v7().to_string()),
                 principal_id: String::new(),
                 route: "/v1/oauth/token".to_owned(),
                 upstream: "federation".to_owned(),
@@ -1007,6 +1049,7 @@ impl FederationService {
             inline_jwks: issuer.inline_jwks.clone(),
             allow_loopback_http,
         };
+        let seq = self.jwks_cache_access_seq.fetch_add(1, Ordering::Relaxed);
         let cache = {
             let entry = self.jwks_caches.entry(key.clone()).or_insert_with(|| {
                 let source = if let Some(inline) = issuer
@@ -1032,16 +1075,24 @@ impl FederationService {
                 } else {
                     JwksFetchPolicy::strict()
                 };
-                Arc::new(JwksCache::with_source_and_policy(source, policy))
+                (
+                    Arc::new(JwksCache::with_source_and_policy(source, policy)),
+                    AtomicU64::new(seq),
+                )
             });
-            Arc::clone(entry.value())
+            entry.value().1.store(seq, Ordering::Relaxed);
+            Arc::clone(&entry.value().0)
         };
-        let current_gen = key.generation();
-        self.jwks_caches.retain(|existing, _| {
-            existing.issuer_id != issuer.id
-                || existing == &key
-                || existing.generation() > current_gen
-        });
+        if self.jwks_caches.len() > MAX_JWKS_CACHE_ENTRIES
+            && let Some(evict_key) = self
+                .jwks_caches
+                .iter()
+                .filter(|item| item.key() != &key)
+                .min_by_key(|item| item.value().1.load(Ordering::Relaxed))
+                .map(|item| item.key().clone())
+        {
+            self.jwks_caches.remove(&evict_key);
+        }
         cache
     }
 
@@ -1207,6 +1258,8 @@ impl FederationService {
     #[allow(clippy::too_many_arguments)]
     async fn append_exchange_audit(
         &self,
+        request_id: &str,
+        admin_action: &str,
         ts: u64,
         principal_id: &str,
         authority: &str,
@@ -1217,7 +1270,7 @@ impl FederationService {
     ) {
         let entry = AuditEntry {
             ts,
-            request_id: Uuid::now_v7().to_string(),
+            request_id: request_id.to_owned(),
             principal_id: principal_id.to_owned(),
             route: "/v1/oauth/token".to_owned(),
             upstream: "federation".to_owned(),
@@ -1226,7 +1279,7 @@ impl FederationService {
             output_tokens: Some(0),
             duration_ms: 0,
             api_key_id: None,
-            admin_action: Some("federation_token_exchange".to_owned()),
+            admin_action: Some(admin_action.to_owned()),
             actor: Some(email.unwrap_or(subject).to_owned()),
             actor_authority: Some(authority.to_owned()),
             actor_subject: Some(subject.to_owned()),
@@ -1844,14 +1897,28 @@ mod tests {
         };
         let mut new_issuer = old_issuer.clone();
         new_issuer.revision = 1;
-        new_issuer.inline_jwks = Some(jwks_new);
+        new_issuer.inline_jwks = Some(jwks_new.clone());
 
         let newer_first = svc.jwks_cache_for_issuer(&new_issuer, false);
-        let _older_call = svc.jwks_cache_for_issuer(&old_issuer, false);
+        let older_first = svc.jwks_cache_for_issuer(&old_issuer, false);
+        assert!(!Arc::ptr_eq(&newer_first, &older_first));
         let newer_again = svc.jwks_cache_for_issuer(&new_issuer, false);
         assert!(
             Arc::ptr_eq(&newer_first, &newer_again),
             "older issuer call must not evict newer revision's JWKS cache"
+        );
+
+        // Even when deleted and recreated at rev 0 within the exact same second,
+        // an older rev 1 request cannot evict the recreated rev 0 cache.
+        let mut recreated_rev0 = old_issuer;
+        let (_, jwks_recreated) = p256_key_and_jwks("k-recreated");
+        recreated_rev0.inline_jwks = Some(jwks_recreated);
+        let recreated_first = svc.jwks_cache_for_issuer(&recreated_rev0, false);
+        let _edited_old_call = svc.jwks_cache_for_issuer(&new_issuer, false);
+        let recreated_again = svc.jwks_cache_for_issuer(&recreated_rev0, false);
+        assert!(
+            Arc::ptr_eq(&recreated_first, &recreated_again),
+            "edited prior issuer row must not evict same-second recreated rev-0 cache"
         );
     }
 

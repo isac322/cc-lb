@@ -592,9 +592,12 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
 
   renderPage();
 
-  // 1. Rename rule without touching groups_any -> groups_any omitted from PATCH body.
+  // 1. Clicking the "groups any" label does NOT trigger a remove-group button,
+  //    and renaming without touching groups_any omits groups_any from PATCH body.
   const editButtons = screen.getAllByRole('button', { name: 'Edit' });
   fireEvent.click(editButtons[1] as HTMLElement);
+  fireEvent.click(screen.getByText('groups any'));
+  expect(screen.getByLabelText(`Remove group ${dnGroup}`)).toBeDefined();
   fireEvent.change(screen.getByDisplayValue('Original DN Rule'), {
     target: { value: 'Renamed DN Rule' },
   });
