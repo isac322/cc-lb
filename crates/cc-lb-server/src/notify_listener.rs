@@ -495,6 +495,8 @@ fn is_rebind_channel(channel: ChangeChannel) -> bool {
             | ChangeChannel::Principal
             | ChangeChannel::PluginRegistry
             | ChangeChannel::PluginChain
+            | ChangeChannel::Federation
+            | ChangeChannel::FederationSigningKey
     )
 }
 

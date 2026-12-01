@@ -375,7 +375,7 @@ async fn cascade_plugin_chains_in_tx(
     Ok(())
 }
 
-fn principal_from_row(row: SqliteRow) -> StorageResult<PrincipalRecord> {
+pub(crate) fn principal_from_row(row: SqliteRow) -> StorageResult<PrincipalRecord> {
     let id = row.try_get::<String, _>("id").map_err(map_sqlx_error)?;
     let router_terminal_strategy = row
         .try_get::<String, _>("router_terminal_strategy")
