@@ -919,7 +919,9 @@ export function FederationPage() {
                         '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
                       )}
                     >
-                      <div className="font-medium text-text">{issuer.name}</div>
+                      <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
+                        {issuer.name}
+                      </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-caption text-text-muted">
                         <span className="font-mono break-all">{issuer.id}</span>
                         <span>rev {issuer.revision}</span>
@@ -931,7 +933,7 @@ export function FederationPage() {
                     <TableCell
                       className={cx(
                         FED_CELL_RESET_CLASS,
-                        'font-mono text-body-sm text-text-muted @max-3xl:order-3 @max-3xl:basis-full @max-3xl:break-all',
+                        'font-mono text-body-sm text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
                       )}
                     >
                       {issuer.issuer_url}
@@ -939,12 +941,16 @@ export function FederationPage() {
                     <TableCell
                       className={cx(
                         FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-4 @max-3xl:basis-full',
+                        '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full',
                       )}
                     >
-                      <div className="flex flex-wrap gap-1">
+                      <div className="flex min-w-0 max-w-full flex-wrap gap-1">
                         {issuer.audiences.map((aud) => (
-                          <Badge key={aud} tone="neutral">
+                          <Badge
+                            key={aud}
+                            tone="neutral"
+                            className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+                          >
                             {aud}
                           </Badge>
                         ))}
@@ -1095,7 +1101,9 @@ export function FederationPage() {
                           '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
                         )}
                       >
-                        <div className="font-medium text-text">{rule.name}</div>
+                        <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
+                          {rule.name}
+                        </div>
                         <div className="mt-0.5 break-all text-caption text-text-muted font-mono">
                           {rule.id} · rev {rule.revision}
                         </div>
@@ -1103,7 +1111,7 @@ export function FederationPage() {
                       <TableCell
                         className={cx(
                           FED_CELL_RESET_CLASS,
-                          '@max-3xl:order-3 @max-3xl:basis-full @max-3xl:text-body-sm @max-3xl:text-text-muted',
+                          '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:text-body-sm @max-3xl:text-text-muted @max-3xl:[overflow-wrap:anywhere]',
                         )}
                       >
                         <span className="hidden @max-3xl:inline">Issuer: </span>
@@ -1112,16 +1120,21 @@ export function FederationPage() {
                       <TableCell
                         className={cx(
                           FED_CELL_RESET_CLASS,
-                          '@max-3xl:order-4 @max-3xl:min-w-0',
+                          '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full',
                         )}
                       >
-                        <Badge tone="neutral">{rule.mapping_mode}</Badge>
+                        <Badge
+                          tone="neutral"
+                          className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+                        >
+                          {rule.mapping_mode}
+                        </Badge>
                         {targetName ? (
                           <div className="mt-0.5 text-caption text-text-muted break-all">
                             → {targetName}
                           </div>
                         ) : rule.jit_template?.name_prefix ? (
-                          <div className="mt-0.5 text-caption text-text-muted">
+                          <div className="mt-0.5 text-caption text-text-muted @max-3xl:[overflow-wrap:anywhere]">
                             prefix: {rule.jit_template.name_prefix}
                           </div>
                         ) : null}
@@ -1129,7 +1142,7 @@ export function FederationPage() {
                       <TableCell
                         className={cx(
                           FED_CELL_RESET_CLASS,
-                          'font-mono text-caption text-text-muted @max-3xl:order-6 @max-3xl:basis-full @max-3xl:break-words',
+                          'font-mono text-caption text-text-muted @max-3xl:order-6 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
                         )}
                       >
                         {summarizeRuleClaims(rule)}
@@ -1259,7 +1272,7 @@ export function FederationPage() {
                     <TableCell
                       className={cx(
                         FED_CELL_RESET_CLASS,
-                        'font-mono text-caption text-text-muted @max-3xl:order-3 @max-3xl:basis-full @max-3xl:break-all',
+                        'font-mono text-caption text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
                       )}
                     >
                       {identity.authority}
