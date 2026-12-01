@@ -235,6 +235,7 @@
             "cc-lb-lifecycle",
             "cc-lb-oauth-protocol",
             "cc-lb-observability",
+            "cc-lb-oidc",
             "cc-lb-pdk-wasmtime",
             "cc-lb-pdk-wasmtime-macros",
             "cc-lb-plugin-conformance",

@@ -38,6 +38,7 @@ cc-lb-quota.workspace = true
 cc-lb-request-log.workspace = true
 cc-lb-config = { path = "../cc-lb-config" }
 cc-lb-oauth-protocol = { path = "../cc-lb-oauth-protocol" }
+cc-lb-oidc = { workspace = true }
 cc-lb-scheduler = { path = "../cc-lb-scheduler", default-features = false }
 cc-lb-plugin-wire = { path = "../cc-lb-plugin-wire", features = ["std"] }
 cc-lb-pricing = { path = "../cc-lb-pricing" }

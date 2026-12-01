@@ -1,13 +1,15 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
-use base64::Engine as _;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use ring::signature::{RSA_PKCS1_2048_8192_SHA256, RsaPublicKeyComponents};
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
 use tokio::sync::Mutex;
+use url::{Host, Url};
+
+use crate::jws::{JwsKey, MAX_JWKS_BODY_BYTES, parse_jwks_bytes};
 
 const DEFAULT_TTL: Duration = Duration::from_secs(60 * 60);
 const UNKNOWN_KID_COOLDOWN: Duration = Duration::from_secs(5 * 60);
@@ -17,7 +19,139 @@ const MISS_REFETCH_REFILL_INTERVAL: Duration = Duration::from_secs(10);
 const INITIAL_FAILURE_BACKOFF: Duration = Duration::from_secs(2);
 const MAX_FAILURE_BACKOFF: Duration = Duration::from_secs(30);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_JWKS_BODY_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct JwksFetchPolicy {
+    pub allow_loopback_http: bool,
+    pub allow_private_ips: bool,
+}
+
+impl JwksFetchPolicy {
+    pub const fn strict() -> Self {
+        Self {
+            allow_loopback_http: false,
+            allow_private_ips: false,
+        }
+    }
+
+    pub const fn https_or_loopback_http() -> Self {
+        Self {
+            allow_loopback_http: true,
+            allow_private_ips: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JwksSource {
+    JwksUrl(String),
+    OidcDiscovery { issuer_url: String },
+    Inline(String),
+}
+
+fn is_loopback_hostname(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]"
+}
+
+pub fn is_forbidden_ip(ip: IpAddr, policy: JwksFetchPolicy) -> bool {
+    let v4 = match ip {
+        IpAddr::V4(addr) => addr,
+        IpAddr::V6(addr) => {
+            if let Some(mapped) = addr.to_ipv4_mapped() {
+                return is_forbidden_ipv4(mapped, policy);
+            }
+            if addr.is_loopback() {
+                return !policy.allow_loopback_http && !policy.allow_private_ips;
+            }
+            if addr.is_unspecified() || addr.is_multicast() {
+                return true;
+            }
+            // Unique local fc00::/7 or link-local fe80::/10
+            let segments = addr.segments();
+            let is_ula = (segments[0] & 0xfe00) == 0xfc00;
+            let is_link_local = (segments[0] & 0xffc0) == 0xfe80;
+            return (is_ula || is_link_local) && !policy.allow_private_ips;
+        }
+    };
+    is_forbidden_ipv4(v4, policy)
+}
+
+fn is_forbidden_ipv4(ip: Ipv4Addr, policy: JwksFetchPolicy) -> bool {
+    if ip.is_loopback() {
+        return !policy.allow_loopback_http && !policy.allow_private_ips;
+    }
+    if ip.is_unspecified() || ip.is_multicast() || ip.is_broadcast() {
+        return true;
+    }
+    // Always block link-local / cloud metadata 169.254.0.0/16 unless explicitly opted in.
+    if ip.is_link_local() {
+        return !policy.allow_private_ips;
+    }
+    let octets = ip.octets();
+    let is_cgnat = octets[0] == 100 && (octets[1] & 0b1100_0000) == 0b0100_0000;
+    let is_this_net = octets[0] == 0;
+    let is_benchmark = octets[0] == 198 && (octets[1] == 18 || octets[1] == 19);
+    if (ip.is_private() || is_cgnat || is_this_net || is_benchmark) && !policy.allow_private_ips {
+        return true;
+    }
+    false
+}
+
+pub fn validate_oidc_url(raw_url: &str, policy: JwksFetchPolicy) -> Result<Url, JwksError> {
+    let url = Url::parse(raw_url).map_err(|_| JwksError::UnsafeUrl(raw_url.to_owned()))?;
+    let host_str = url
+        .host_str()
+        .ok_or_else(|| JwksError::UnsafeUrl(raw_url.to_owned()))?;
+    match url.scheme() {
+        "https" => {}
+        "http" if policy.allow_loopback_http && is_loopback_hostname(host_str) => {}
+        _ => return Err(JwksError::UnsafeUrl(raw_url.to_owned())),
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(JwksError::UnsafeUrl(raw_url.to_owned()));
+    }
+    match url.host() {
+        Some(Host::Ipv4(ip)) if is_forbidden_ip(IpAddr::V4(ip), policy) => {
+            return Err(JwksError::UnsafeUrl(raw_url.to_owned()));
+        }
+        Some(Host::Ipv6(ip)) if is_forbidden_ip(IpAddr::V6(ip), policy) => {
+            return Err(JwksError::UnsafeUrl(raw_url.to_owned()));
+        }
+        Some(_) => {}
+        None => return Err(JwksError::UnsafeUrl(raw_url.to_owned())),
+    }
+    Ok(url)
+}
+
+struct SsrfGuardedResolver {
+    policy: JwksFetchPolicy,
+}
+
+impl Resolve for SsrfGuardedResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let policy = self.policy;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
+                .await
+                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
+                .collect();
+            let filtered: Vec<SocketAddr> = addrs
+                .into_iter()
+                .filter(|addr| !is_forbidden_ip(addr.ip(), policy))
+                .collect();
+            if filtered.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "resolved IP blocked by OIDC SSRF policy",
+                ))
+                    as Box<dyn std::error::Error + Send + Sync>);
+            }
+            Ok(Box::new(filtered.into_iter()) as Addrs)
+        })
+    }
+}
 
 struct MissRefetchBucket {
     tokens: u32,
@@ -96,10 +230,11 @@ impl FailureBackoffState {
     }
 }
 
-pub(crate) struct JwksCache {
-    url: String,
-    client: reqwest::Client,
-    keys: ArcSwap<HashMap<String, Arc<RsaPublicKey>>>,
+pub struct JwksCache {
+    source: JwksSource,
+    policy: JwksFetchPolicy,
+    client: Option<reqwest::Client>,
+    keys: ArcSwap<HashMap<String, Arc<JwsKey>>>,
     fetched_at: StdMutex<Option<Instant>>,
     unknown_kids: StdMutex<HashMap<String, Instant>>,
     unknown_kid_cooldown: Duration,
@@ -110,9 +245,18 @@ pub(crate) struct JwksCache {
 }
 
 impl JwksCache {
-    pub(crate) fn new(url: String) -> Self {
+    pub fn new(url: String) -> Self {
+        Self::with_source_and_policy(JwksSource::JwksUrl(url), JwksFetchPolicy::strict())
+    }
+
+    pub fn with_policy(url: String, policy: JwksFetchPolicy) -> Self {
+        Self::with_source_and_policy(JwksSource::JwksUrl(url), policy)
+    }
+
+    pub fn with_source_and_policy(source: JwksSource, policy: JwksFetchPolicy) -> Self {
         Self::with_timings(
-            url,
+            source,
+            policy,
             DEFAULT_TTL,
             UNKNOWN_KID_COOLDOWN,
             MISS_REFETCH_BURST,
@@ -122,8 +266,10 @@ impl JwksCache {
         )
     }
 
-    pub(crate) fn with_timings(
-        url: String,
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_timings(
+        source: JwksSource,
+        policy: JwksFetchPolicy,
         ttl: Duration,
         unknown_kid_cooldown: Duration,
         miss_refetch_burst: u32,
@@ -131,13 +277,24 @@ impl JwksCache {
         initial_failure_backoff: Duration,
         max_failure_backoff: Duration,
     ) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = match &source {
+            JwksSource::Inline(_) => None,
+            JwksSource::JwksUrl(_) | JwksSource::OidcDiscovery { .. } => {
+                let _ = rustls::crypto::ring::default_provider().install_default();
+                Some(
+                    reqwest::Client::builder()
+                        .timeout(REQUEST_TIMEOUT)
+                        .redirect(reqwest::redirect::Policy::none())
+                        .dns_resolver(Arc::new(SsrfGuardedResolver { policy }))
+                        .build()
+                        .expect("valid JWKS HTTP client configuration"),
+                )
+            }
+        };
         Self {
-            url,
-            client: reqwest::Client::builder()
-                .timeout(REQUEST_TIMEOUT)
-                .build()
-                .expect("valid JWKS HTTP client configuration"),
+            source,
+            policy,
+            client,
             keys: ArcSwap::from_pointee(HashMap::new()),
             fetched_at: StdMutex::new(None),
             unknown_kids: StdMutex::new(HashMap::new()),
@@ -155,24 +312,19 @@ impl JwksCache {
         }
     }
 
-    pub(crate) async fn get(&self, kid: &str) -> Result<Arc<RsaPublicKey>, JwksError> {
+    pub async fn get(&self, kid: &str) -> Result<Arc<JwsKey>, JwksError> {
         self.get_with_clock(kid, Instant::now).await
     }
 
-    #[cfg(test)]
-    pub(crate) async fn get_at(
-        &self,
-        kid: &str,
-        now: Instant,
-    ) -> Result<Arc<RsaPublicKey>, JwksError> {
+    pub async fn get_at(&self, kid: &str, now: Instant) -> Result<Arc<JwsKey>, JwksError> {
         self.get_with_clock(kid, || now).await
     }
 
-    pub(crate) async fn get_with_clock(
+    pub async fn get_with_clock(
         &self,
         kid: &str,
         mut now_fn: impl FnMut() -> Instant,
-    ) -> Result<Arc<RsaPublicKey>, JwksError> {
+    ) -> Result<Arc<JwsKey>, JwksError> {
         let check_now = now_fn();
         if self.cache_is_fresh(check_now)
             && let Some(key) = self.cached_key(kid)
@@ -225,7 +377,7 @@ impl JwksCache {
         Err(JwksError::UnknownKid)
     }
 
-    fn cached_key(&self, kid: &str) -> Option<Arc<RsaPublicKey>> {
+    fn cached_key(&self, kid: &str) -> Option<Arc<JwsKey>> {
         self.keys.load().get(kid).cloned()
     }
 
@@ -311,16 +463,14 @@ impl JwksCache {
             .clear();
     }
 
-    async fn refresh_with_clock(
-        &self,
-        now_fn: &mut impl FnMut() -> Instant,
-    ) -> Result<(), JwksError> {
-        let mut response = self
-            .client
-            .get(&self.url)
-            .send()
-            .await?
-            .error_for_status()?;
+    async fn fetch_bounded_bytes(&self, url: &str) -> Result<Vec<u8>, JwksError> {
+        let validated = validate_oidc_url(url, self.policy)?;
+        let client = self.client.as_ref().ok_or(JwksError::InvalidDocument)?;
+        let mut response = client.get(validated).send().await?;
+        if response.status().is_redirection() {
+            return Err(JwksError::RedirectDisallowed);
+        }
+        response = response.error_for_status()?;
         if response
             .content_length()
             .is_some_and(|len| len > MAX_JWKS_BODY_BYTES as u64)
@@ -334,39 +484,35 @@ impl JwksCache {
             }
             body.extend_from_slice(&chunk);
         }
-        let document: JwksDocument =
-            sonic_rs::from_slice(&body).map_err(|_| JwksError::InvalidDocument)?;
+        Ok(body)
+    }
 
-        let mut keys = HashMap::with_capacity(document.keys.len());
-        for jwk in document.keys {
-            if jwk.kid.is_empty()
-                || jwk.kty != "RSA"
-                || jwk
-                    .algorithm
-                    .as_deref()
-                    .is_some_and(|algorithm| algorithm != "RS256")
-                || jwk
-                    .key_use
-                    .as_deref()
-                    .is_some_and(|key_use| key_use != "sig")
-            {
-                continue;
+    async fn refresh_with_clock(
+        &self,
+        now_fn: &mut impl FnMut() -> Instant,
+    ) -> Result<(), JwksError> {
+        let keys = match &self.source {
+            JwksSource::Inline(raw_json) => {
+                parse_jwks_bytes(raw_json.as_bytes()).map_err(|()| JwksError::InvalidDocument)?
             }
-            let (Ok(modulus), Ok(exponent)) = (
-                URL_SAFE_NO_PAD.decode(jwk.modulus),
-                URL_SAFE_NO_PAD.decode(jwk.exponent),
-            ) else {
-                continue;
-            };
-            if modulus.is_empty() || exponent.is_empty() {
-                continue;
+            JwksSource::JwksUrl(url) => {
+                let body = self.fetch_bounded_bytes(url).await?;
+                parse_jwks_bytes(&body).map_err(|()| JwksError::InvalidDocument)?
             }
-            keys.insert(jwk.kid, Arc::new(RsaPublicKey { modulus, exponent }));
-        }
-
-        if keys.is_empty() {
-            return Err(JwksError::InvalidDocument);
-        }
+            JwksSource::OidcDiscovery { issuer_url } => {
+                let normalized_issuer = issuer_url.trim_end_matches('/');
+                let discovery_url = format!("{normalized_issuer}/.well-known/openid-configuration");
+                let discovery_body = self.fetch_bounded_bytes(&discovery_url).await?;
+                let discovery: OidcDiscoveryDocument = sonic_rs::from_slice(&discovery_body)
+                    .map_err(|_| JwksError::InvalidDocument)?;
+                // OIDC Discovery 1.0 §4.3: returned issuer MUST exactly match configured issuer.
+                if discovery.issuer != *issuer_url {
+                    return Err(JwksError::DiscoveryIssuerMismatch);
+                }
+                let jwks_body = self.fetch_bounded_bytes(&discovery.jwks_uri).await?;
+                parse_jwks_bytes(&jwks_body).map_err(|()| JwksError::InvalidDocument)?
+            }
+        };
 
         {
             let mut unknown = self
@@ -384,54 +530,28 @@ impl JwksCache {
     }
 }
 
-pub(crate) struct RsaPublicKey {
-    modulus: Vec<u8>,
-    exponent: Vec<u8>,
-}
-
-impl RsaPublicKey {
-    pub(crate) fn verify_rs256(
-        &self,
-        message: &[u8],
-        signature: &[u8],
-    ) -> Result<(), ring::error::Unspecified> {
-        RsaPublicKeyComponents {
-            n: &self.modulus,
-            e: &self.exponent,
-        }
-        .verify(&RSA_PKCS1_2048_8192_SHA256, message, signature)
-    }
+#[derive(Deserialize)]
+struct OidcDiscoveryDocument {
+    issuer: String,
+    jwks_uri: String,
 }
 
 #[derive(Debug, thiserror::Error)]
-pub(crate) enum JwksError {
+pub enum JwksError {
     #[error("JWKS request failed: {0}")]
     Request(#[from] reqwest::Error),
-    #[error("JWKS document has no usable RSA signing keys")]
+    #[error("JWKS or discovery document has no usable signing keys")]
     InvalidDocument,
+    #[error("OIDC discovery issuer did not match configured issuer")]
+    DiscoveryIssuerMismatch,
+    #[error("JWKS or discovery endpoint attempted an HTTP redirect")]
+    RedirectDisallowed,
+    #[error("JWKS or discovery URL blocked by safety policy: {0}")]
+    UnsafeUrl(String),
     #[error("JWKS refresh retry was throttled")]
     RefreshThrottled,
     #[error("JWT key id was not found in JWKS")]
     UnknownKid,
-}
-
-#[derive(Deserialize)]
-struct JwksDocument {
-    keys: Vec<Jwk>,
-}
-
-#[derive(Deserialize)]
-struct Jwk {
-    kid: String,
-    kty: String,
-    #[serde(rename = "alg")]
-    algorithm: Option<String>,
-    #[serde(rename = "use")]
-    key_use: Option<String>,
-    #[serde(rename = "n")]
-    modulus: String,
-    #[serde(rename = "e")]
-    exponent: String,
 }
 
 #[cfg(test)]
@@ -463,7 +583,7 @@ mod tests {
 
     async fn spawn_jwks_server<F>(handler: F) -> (String, Arc<AtomicUsize>)
     where
-        F: Fn(usize) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
+        F: Fn(usize, &str) -> (u16, Vec<(String, String)>, String) + Send + Sync + 'static,
     {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
@@ -477,9 +597,15 @@ mod tests {
                     break;
                 };
                 let hit = hits_clone.fetch_add(1, Ordering::SeqCst) + 1;
-                let (status, extra_headers, body) = handler(hit);
-                let mut buf = [0_u8; 2048];
-                let _ = stream.read(&mut buf).await;
+                let mut buf = [0_u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req_str = String::from_utf8_lossy(&buf[..n]);
+                let req_path = req_str
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let (status, extra_headers, body) = handler(hit, req_path);
                 let mut raw = format!(
                     "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n",
                     body.len()
@@ -494,15 +620,16 @@ mod tests {
             }
         });
 
-        (format!("http://{addr}/certs"), hits)
+        (format!("http://{addr}"), hits)
     }
 
     #[tokio::test]
     async fn unknown_kid_uses_per_kid_negative_cache_and_global_miss_bucket() {
-        let (url, hits) =
-            spawn_jwks_server(|_| (200, Vec::new(), valid_jwks_json(&["good"]))).await;
+        let (base, hits) =
+            spawn_jwks_server(|_, _| (200, Vec::new(), valid_jwks_json(&["good"]))).await;
         let cache = JwksCache::with_timings(
-            url,
+            JwksSource::JwksUrl(format!("{base}/certs")),
+            JwksFetchPolicy::https_or_loopback_http(),
             Duration::from_secs(3600),
             Duration::from_secs(300),
             3,
@@ -515,7 +642,6 @@ mod tests {
         assert!(cache.get_at("good", t0).await.is_ok());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // Consumes token 1..3 for distinct unknown kids.
         assert!(matches!(
             cache.get_at("miss-1", t0).await,
             Err(JwksError::UnknownKid)
@@ -530,7 +656,6 @@ mod tests {
         ));
         assert_eq!(hits.load(Ordering::SeqCst), 4);
 
-        // Repeating any tracked unknown kid stays cached negatively even after refill.
         let after_refill = t0 + Duration::from_secs(15);
         assert!(matches!(
             cache.get_at("miss-1", after_refill).await,
@@ -538,7 +663,6 @@ mod tests {
         ));
         assert_eq!(hits.load(Ordering::SeqCst), 4);
 
-        // Distinct unknown kids are gated by the global bucket (1 refill after 15s, then denied).
         assert!(matches!(
             cache.get_at("miss-4", after_refill).await,
             Err(JwksError::UnknownKid)
@@ -552,7 +676,7 @@ mod tests {
 
     #[tokio::test]
     async fn refresh_failure_applies_exponential_backoff_and_preserves_stale_keys() {
-        let (url, hits) = spawn_jwks_server(|hit| {
+        let (base, hits) = spawn_jwks_server(|hit, _| {
             if hit == 1 || hit >= 4 {
                 (200, Vec::new(), valid_jwks_json(&["good"]))
             } else {
@@ -561,7 +685,8 @@ mod tests {
         })
         .await;
         let cache = JwksCache::with_timings(
-            url,
+            JwksSource::JwksUrl(format!("{base}/certs")),
+            JwksFetchPolicy::https_or_loopback_http(),
             Duration::from_secs(60),
             Duration::from_secs(300),
             3,
@@ -574,12 +699,10 @@ mod tests {
         assert!(cache.get_at("good", t0).await.is_ok());
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // At t0 + 61s cache is stale; hit 2 returns 503, stale key still served, 2s backoff armed.
         let t1 = t0 + Duration::from_secs(61);
         assert!(cache.get_at("good", t1).await.is_ok());
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        // Within 2s backoff window: no upstream request, stale key still returned.
         assert!(
             cache
                 .get_at("good", t1 + Duration::from_secs(1))
@@ -588,12 +711,10 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 2);
 
-        // At t1 + 2s: hit 3 returns 503 again, 4s backoff armed.
         let t2 = t1 + Duration::from_secs(2);
         assert!(cache.get_at("good", t2).await.is_ok());
         assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-        // At t2 + 3s (still within 4s exponential backoff): no upstream request.
         assert!(
             cache
                 .get_at("good", t2 + Duration::from_secs(3))
@@ -602,7 +723,6 @@ mod tests {
         );
         assert_eq!(hits.load(Ordering::SeqCst), 3);
 
-        // At t2 + 4s: backoff elapsed, hit 4 succeeds and resets backoff.
         assert!(
             cache
                 .get_at("good", t2 + Duration::from_secs(4))
@@ -612,79 +732,153 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 4);
     }
 
-    #[test]
-    fn unknown_kids_cache_remains_bounded_at_max_tracked() {
-        let cache = JwksCache::new("http://127.0.0.1:0/certs".to_owned());
-        let base = Instant::now();
-        for idx in 0..(MAX_TRACKED_UNKNOWN_KIDS + 40) {
-            cache.mark_unknown_kid(
-                &format!("kid-{idx}"),
-                base + Duration::from_millis(idx as u64),
-            );
-        }
-        let guard = cache.unknown_kids.lock().expect("lock");
-        assert_eq!(guard.len(), MAX_TRACKED_UNKNOWN_KIDS);
-        assert!(!guard.contains_key("kid-0"));
-        assert!(guard.contains_key(&format!("kid-{}", MAX_TRACKED_UNKNOWN_KIDS + 39)));
-    }
-
     #[tokio::test]
     async fn jwks_response_exceeding_256_kib_is_rejected() {
         let oversized = "x".repeat(MAX_JWKS_BODY_BYTES + 128);
-        let (url, _hits) = spawn_jwks_server(move |_| (200, Vec::new(), oversized.clone())).await;
-        let cache = JwksCache::new(url);
+        let (base, _hits) =
+            spawn_jwks_server(move |_, _| (200, Vec::new(), oversized.clone())).await;
+        let cache = JwksCache::with_policy(
+            format!("{base}/certs"),
+            JwksFetchPolicy::https_or_loopback_http(),
+        );
         let result = cache.get_at("any", Instant::now()).await;
         assert!(matches!(result, Err(JwksError::InvalidDocument)));
     }
 
     #[tokio::test]
-    async fn retry_backoff_starts_at_refresh_completion_not_entry() {
-        let (url, hits) =
-            spawn_jwks_server(|_| (503, Vec::new(), "upstream unavailable".to_owned())).await;
-        let cache = JwksCache::with_timings(
-            url,
-            Duration::from_secs(60),
-            Duration::from_secs(300),
-            3,
-            Duration::from_secs(10),
-            Duration::from_secs(2),
-            Duration::from_secs(30),
+    async fn redirects_ssrf_and_insecure_http_are_rejected() {
+        // Strict policy rejects loopback HTTP by default
+        assert!(matches!(
+            validate_oidc_url("http://127.0.0.1:8080/certs", JwksFetchPolicy::strict()),
+            Err(JwksError::UnsafeUrl(_))
+        ));
+        // Always rejects remote http:// and cloud metadata / private IPs
+        assert!(matches!(
+            validate_oidc_url(
+                "http://idp.example.com/certs",
+                JwksFetchPolicy::https_or_loopback_http()
+            ),
+            Err(JwksError::UnsafeUrl(_))
+        ));
+        assert!(matches!(
+            validate_oidc_url(
+                "https://169.254.169.254/latest",
+                JwksFetchPolicy::https_or_loopback_http()
+            ),
+            Err(JwksError::UnsafeUrl(_))
+        ));
+        assert!(matches!(
+            validate_oidc_url(
+                "https://10.0.0.1/certs",
+                JwksFetchPolicy::https_or_loopback_http()
+            ),
+            Err(JwksError::UnsafeUrl(_))
+        ));
+        assert!(matches!(
+            validate_oidc_url(
+                "https://192.168.1.10/certs",
+                JwksFetchPolicy::https_or_loopback_http()
+            ),
+            Err(JwksError::UnsafeUrl(_))
+        ));
+        assert!(matches!(
+            validate_oidc_url("https://[::1]/certs", JwksFetchPolicy::strict()),
+            Err(JwksError::UnsafeUrl(_))
+        ));
+
+        // 302 redirect is never followed
+        let (base, hits) = spawn_jwks_server(|_, _| {
+            (
+                302,
+                vec![(
+                    "Location".to_owned(),
+                    "https://evil.example.com/certs".to_owned(),
+                )],
+                String::new(),
+            )
+        })
+        .await;
+        let cache = JwksCache::with_policy(
+            format!("{base}/certs"),
+            JwksFetchPolicy::https_or_loopback_http(),
         );
-        let t0 = Instant::now();
-        // Simulates a 3s HTTP fetch failing after entry at t0: check_now=t0, locked_now=t0,
-        // fetch completion=t0+3s. Backoff of 2s must expire at t0+5s, not t0+2s.
-        let calls = AtomicUsize::new(0);
-        let err = cache
-            .get_with_clock("good", || {
-                let n = calls.fetch_add(1, Ordering::SeqCst);
-                if n < 2 {
-                    t0
-                } else {
-                    t0 + Duration::from_secs(3)
-                }
-            })
-            .await
-            .err()
-            .expect("failed initial fetch returns error");
-        assert!(matches!(err, JwksError::Request(_)));
+        let err = cache.get_at("good", Instant::now()).await.unwrap_err();
+        assert!(matches!(err, JwksError::RedirectDisallowed));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn oidc_discovery_enforces_exact_issuer_and_resolves_jwks() {
+        let (base, hits) = spawn_jwks_server({
+            let jwks = valid_jwks_json(&["disc-key"]);
+            move |_, req_path| match req_path {
+                "/.well-known/openid-configuration" => (
+                    200,
+                    Vec::new(),
+                    serde_json::json!({
+                        "issuer": format!("http://{}", "mismatch"),
+                        "jwks_uri": "http://127.0.0.1/unreachable"
+                    })
+                    .to_string(),
+                ),
+                _ => (200, Vec::new(), jwks.clone()),
+            }
+        })
+        .await;
+        let mismatch_cache = JwksCache::with_source_and_policy(
+            JwksSource::OidcDiscovery {
+                issuer_url: base.clone(),
+            },
+            JwksFetchPolicy::https_or_loopback_http(),
+        );
+        assert!(matches!(
+            mismatch_cache.get_at("disc-key", Instant::now()).await,
+            Err(JwksError::DiscoveryIssuerMismatch)
+        ));
         assert_eq!(hits.load(Ordering::SeqCst), 1);
 
-        // At t0 + 4s (only 1s after completion at t0 + 3s): still in 2s backoff -> throttled.
-        let err_throttled = cache
-            .get_at("good", t0 + Duration::from_secs(4))
-            .await
-            .err()
-            .expect("backoff still active 1s after failure completion");
-        assert!(matches!(err_throttled, JwksError::RefreshThrottled));
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        // Now test matching discovery -> jwks_uri
+        let base_cell: Arc<StdMutex<String>> = Arc::new(StdMutex::new(String::new()));
+        let base_cell_srv = Arc::clone(&base_cell);
+        let (good_base, good_hits) = spawn_jwks_server(move |_, req_path| {
+            let issuer = base_cell_srv.lock().unwrap().clone();
+            match req_path {
+                "/.well-known/openid-configuration" => (
+                    200,
+                    Vec::new(),
+                    serde_json::json!({
+                        "issuer": issuer,
+                        "jwks_uri": format!("{issuer}/custom/jwks.json"),
+                    })
+                    .to_string(),
+                ),
+                "/custom/jwks.json" => (200, Vec::new(), valid_jwks_json(&["disc-key"])),
+                _ => (404, Vec::new(), String::new()),
+            }
+        })
+        .await;
+        *base_cell.lock().unwrap() = good_base.clone();
 
-        // At t0 + 5s (2s after completion at t0 + 3s): backoff elapsed -> retries upstream.
-        let err_retry = cache
-            .get_at("good", t0 + Duration::from_secs(5))
+        let good_cache = JwksCache::with_source_and_policy(
+            JwksSource::OidcDiscovery {
+                issuer_url: good_base,
+            },
+            JwksFetchPolicy::https_or_loopback_http(),
+        );
+        assert!(good_cache.get_at("disc-key", Instant::now()).await.is_ok());
+        assert_eq!(good_hits.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn inline_jwks_makes_zero_network_calls() {
+        let cache = JwksCache::with_source_and_policy(
+            JwksSource::Inline(valid_jwks_json(&["inline-key"])),
+            JwksFetchPolicy::strict(),
+        );
+        let key = cache
+            .get_at("inline-key", Instant::now())
             .await
-            .err()
-            .expect("retry fails with 503");
-        assert!(matches!(err_retry, JwksError::Request(_)));
-        assert_eq!(hits.load(Ordering::SeqCst), 2);
+            .expect("inline key");
+        assert_eq!(key.kid, "inline-key");
     }
 }

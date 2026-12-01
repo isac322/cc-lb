@@ -1,7 +1,6 @@
 mod authorize;
 pub(crate) mod cloudflare_access;
 mod identity;
-pub(crate) mod jwks;
 pub(crate) mod static_token;
 
 use std::sync::atomic::{AtomicU64, Ordering};
