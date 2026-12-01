@@ -50,6 +50,8 @@ mod events_request_log_contracts;
 mod events_stream;
 #[path = "export_supported_slots.rs"]
 mod export_supported_slots;
+#[path = "federation.rs"]
+mod federation;
 #[path = "insert_chain_validates_wire_version.rs"]
 mod insert_chain_validates_wire_version;
 #[path = "new_admin_modules_smoke.rs"]

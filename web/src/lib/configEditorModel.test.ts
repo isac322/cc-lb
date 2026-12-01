@@ -492,7 +492,7 @@ describe('resolved editor model', () => {
     );
 
     expect(CONFIG_EDITOR_CATEGORIES).toHaveLength(7);
-    expect(new Set(roots).size).toBe(22);
+    expect(new Set(roots).size).toBe(23);
     expect(roots).toEqual(
       expect.arrayContaining([
         'listener',
@@ -509,6 +509,7 @@ describe('resolved editor model', () => {
         'observability',
         'admin',
         'event_bus',
+        'federation',
         'oauth',
         'openai_oauth_compat',
         'subscription_quota',

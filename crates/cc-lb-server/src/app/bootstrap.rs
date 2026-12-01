@@ -206,6 +206,8 @@ pub enum BuildError {
     SchedulerFactory(#[from] crate::scheduler_factory::SchedulerFactoryError),
     #[error("admin authentication configuration failed: {message}")]
     AdminAuth { message: String },
+    #[error("federation config bootstrap failed: {message}")]
+    FederationBootstrap { message: String },
     #[error(transparent)]
     Tls(#[from] crate::tls::TlsError),
     #[error(transparent)]
@@ -676,6 +678,16 @@ pub(super) async fn build_runtime_with_storage_core(
     let metrics_hook: Arc<dyn cc_lb_observability::EngineMetricsHook> =
         Arc::new(cc_lb_observability::MetricsCrateHook);
     let data_dir = resolve_data_dir(None, config.runtime.data_dir.as_deref(), "CC_LB_DATA_DIR")?;
+    if let Err(error) = cc_lb_runtime_sync::federation_bootstrap::bootstrap_federation_config(
+        storage.as_ref(),
+        &config.federation,
+        cc_lb_clock::unix_secs(clock.now()),
+    )
+    .await
+    {
+        tracing::error!(%error, "failed to bootstrap [federation] configuration");
+        return Err(BuildError::FederationBootstrap { message: error });
+    }
     let storage_for_dynamic = storage.clone();
     ensure_wasm_cache_dirs(&data_dir)?;
     let stores = Arc::new(DynamicStores {
@@ -691,9 +703,10 @@ pub(super) async fn build_runtime_with_storage_core(
         prompt_cache_observations: storage_for_dynamic.clone(),
         anthropic_compatibility_kv: storage_for_dynamic.clone(),
         audit: Some(storage_for_dynamic.clone()),
-        federation: Some(crate::dynamic_view_builder::FederationStores::new(
-            storage_for_dynamic.clone(),
-        )),
+        federation: Some(
+            crate::dynamic_view_builder::FederationStores::new(storage_for_dynamic.clone())
+                .with_token_issuer(config.federation.token_issuer.clone()),
+        ),
     });
     if let Some(startup_preflight) = startup_preflight {
         let report = preflight::run_preflight(&stores, &data_dir, &config, aead.as_ref()).await?;
@@ -1500,7 +1513,11 @@ pub(super) async fn build_runtime_with_storage_core(
         storage.clone(),
         aead.clone(),
         clock.clone(),
-        crate::federation::FederationServiceConfig::default(),
+        crate::federation::FederationServiceConfig {
+            enabled: config.federation.enabled,
+            token_issuer: config.federation.token_issuer.clone(),
+            allow_loopback_jwks_http: config.federation.allow_loopback_jwks_http,
+        },
         Some(Arc::new(move || {
             let reconciler = Arc::clone(&trigger_reconcile);
             Box::pin(async move {

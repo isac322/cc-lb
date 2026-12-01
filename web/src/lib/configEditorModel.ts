@@ -63,8 +63,8 @@ export const CONFIG_EDITOR_CATEGORIES = [
   {
     id: 'identity',
     label: 'Identity & access',
-    description: 'Admin authentication and OAuth.',
-    roots: ['admin', 'oauth', 'openai_oauth_compat'],
+    description: 'Admin authentication, proxy federation, and OAuth.',
+    roots: ['admin', 'federation', 'oauth', 'openai_oauth_compat'],
   },
   {
     id: 'quota',
@@ -469,6 +469,22 @@ export const CONFIG_EDITOR_SECTIONS = [
     paths: ['openai_oauth_compat.*'],
     advancedPaths: [],
     danger: [],
+  },
+  {
+    id: 'proxy-federation',
+    categoryId: 'identity',
+    label: 'Proxy federation (WIF / OIDC)',
+    description:
+      'Bootstrap configuration for RFC 7523 federated proxy authentication and local test JWKS overrides.',
+    paths: ['federation.**'],
+    advancedPaths: [],
+    danger: [
+      {
+        path: 'federation.allow_loopback_jwks_http',
+        impact:
+          'Allowing loopback HTTP OIDC/JWKS URLs is intended for local testing only.',
+      },
+    ],
   },
 ] as const satisfies readonly ConfigEditorSectionMetadata[];
 

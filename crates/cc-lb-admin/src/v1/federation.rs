@@ -1,0 +1,834 @@
+use axum::{
+    Extension, Json, Router,
+    extract::{Path, Query, State},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    response::IntoResponse,
+    routing::{delete, get, post},
+};
+use cc_lb_oidc::FederatedSigningKeyPair;
+use cc_lb_runtime_sync::federation_bootstrap::encrypt_signing_key_pkcs8;
+use cc_lb_storage_api::{
+    FederationIssuerCreate, FederationIssuerRecord, FederationIssuerUpdate, FederationJitTemplate,
+    FederationMappingMode, FederationMatchClaims, FederationRuleCreate, FederationRuleRecord,
+    FederationRuleUpdate, FederationSigningKeyCreate, FederationSigningKeyRecord, SigningKeyStatus,
+    StorageError,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use super::add_dynamic_rebind_headers;
+use super::post_commit::{PostCommitAborted, complete_after_commit, rebuild_after_audit_failure};
+use crate::{
+    AdminState,
+    audit::{AdminAuditEvent, record_admin_audit},
+    auth::{AdminAction, AdminIdentity, authorize},
+};
+
+const DEFAULT_IDENTITIES_LIMIT: usize = 200;
+const MAX_IDENTITIES_LIMIT: usize = 1000;
+
+pub fn router() -> Router<AdminState> {
+    Router::new()
+        .route(
+            "/admin/v1/federation/issuers",
+            get(list_issuers).post(create_issuer),
+        )
+        .route(
+            "/admin/v1/federation/issuers/{id}",
+            get(get_issuer).patch(update_issuer).delete(delete_issuer),
+        )
+        .route(
+            "/admin/v1/federation/rules",
+            get(list_rules).post(create_rule),
+        )
+        .route(
+            "/admin/v1/federation/rules/{id}",
+            get(get_rule).patch(update_rule).delete(delete_rule),
+        )
+        .route("/admin/v1/federation/identities", get(list_identities))
+        .route(
+            "/admin/v1/federation/identities/{id}",
+            delete(delete_identity),
+        )
+        .route("/admin/v1/federation/signing-keys", get(list_signing_keys))
+        .route(
+            "/admin/v1/federation/signing-keys/rotate",
+            post(rotate_signing_key),
+        )
+        .route(
+            "/admin/v1/federation/signing-keys/{kid}/retire",
+            post(retire_signing_key),
+        )
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateIssuerBody {
+    id: Option<String>,
+    name: String,
+    issuer_url: String,
+    jwks_uri: Option<String>,
+    inline_jwks: Option<String>,
+    audiences: Vec<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateIssuerBody {
+    expected_revision: Option<u64>,
+    name: Option<String>,
+    issuer_url: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    jwks_uri: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    inline_jwks: Option<Option<String>>,
+    audiences: Option<Vec<String>>,
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateRuleBody {
+    id: Option<String>,
+    issuer_id: String,
+    name: String,
+    #[serde(default)]
+    match_claims: FederationMatchClaims,
+    mapping_mode: FederationMappingMode,
+    target_principal_id: Option<Uuid>,
+    jit_template: Option<FederationJitTemplate>,
+    #[serde(default = "default_ttl_secs")]
+    token_ttl_secs: u64,
+    #[serde(default = "default_true")]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateRuleBody {
+    expected_revision: Option<u64>,
+    name: Option<String>,
+    match_claims: Option<FederationMatchClaims>,
+    mapping_mode: Option<FederationMappingMode>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    target_principal_id: Option<Option<Uuid>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    jit_template: Option<Option<FederationJitTemplate>>,
+    token_ttl_secs: Option<u64>,
+    enabled: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListRulesQuery {
+    issuer_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListIdentitiesQuery {
+    principal_id: Option<Uuid>,
+    limit: Option<usize>,
+    offset: Option<usize>,
+}
+
+#[derive(Debug, Serialize)]
+struct SigningKeySummary {
+    kid: String,
+    algorithm: String,
+    public_key_b64: String,
+    status: SigningKeyStatus,
+    created_at_unix_secs: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotated_at_unix_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired_at_unix_secs: Option<u64>,
+}
+
+impl From<FederationSigningKeyRecord> for SigningKeySummary {
+    fn from(value: FederationSigningKeyRecord) -> Self {
+        Self {
+            kid: value.kid,
+            algorithm: value.algorithm,
+            public_key_b64: value.public_key_b64,
+            status: value.status,
+            created_at_unix_secs: value.created_at_unix_secs,
+            rotated_at_unix_secs: value.rotated_at_unix_secs,
+            retired_at_unix_secs: value.retired_at_unix_secs,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ttl_secs() -> u64 {
+    900
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
+async fn list_issuers(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Read).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.list_federation_issuers().await {
+        Ok(issuers) => Json(json!({ "issuers": issuers })).into_response(),
+        Err(err) => storage_error(err),
+    }
+}
+
+async fn get_issuer(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Read).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.get_federation_issuer(&id).await {
+        Ok(Some(issuer)) => issuer_response_with_etag(StatusCode::OK, issuer),
+        Ok(None) => not_found("federation_issuer_not_found"),
+        Err(err) => storage_error(err),
+    }
+}
+
+async fn create_issuer(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Json(body): Json<CreateIssuerBody>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    let input = FederationIssuerCreate {
+        id: body.id,
+        name: body.name,
+        issuer_url: body.issuer_url,
+        jwks_uri: body.jwks_uri,
+        inline_jwks: body.inline_jwks,
+        audiences: body.audiences,
+        enabled: body.enabled,
+        seeded_by_config: false,
+    };
+    match storage.create_federation_issuer(input, now).await {
+        Ok(record) => {
+            let audit = FederationAudit {
+                action: "federation_issuer_create".to_owned(),
+                route: "/admin/v1/federation/issuers".to_owned(),
+                status: StatusCode::CREATED,
+                payload: Some(json!({
+                    "issuer_id": record.id,
+                    "issuer_url": record.issuer_url,
+                    "enabled": record.enabled,
+                })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, move || {
+                let mut resp = issuer_response_with_etag(StatusCode::CREATED, record.clone());
+                let location = format!("/admin/v1/federation/issuers/{}", record.id);
+                insert_header(resp.headers_mut(), header::LOCATION, &location);
+                resp
+            })
+            .await
+        }
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn update_issuer(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateIssuerBody>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let Some(expected_revision) = if_match_revision(&headers).or(body.expected_revision) else {
+        return missing_if_match();
+    };
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    let update = FederationIssuerUpdate {
+        name: body.name,
+        issuer_url: body.issuer_url,
+        jwks_uri: body.jwks_uri,
+        inline_jwks: body.inline_jwks,
+        audiences: body.audiences,
+        enabled: body.enabled,
+        seeded_by_config: None,
+    };
+    match storage
+        .update_federation_issuer(&id, expected_revision, update, now)
+        .await
+    {
+        Ok(Some(record)) => {
+            let route = format!("/admin/v1/federation/issuers/{}", record.id);
+            let audit = FederationAudit {
+                action: "federation_issuer_update".to_owned(),
+                route,
+                status: StatusCode::OK,
+                payload: Some(json!({
+                    "issuer_id": record.id,
+                    "revision": record.revision,
+                    "enabled": record.enabled,
+                })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, move || {
+                issuer_response_with_etag(StatusCode::OK, record)
+            })
+            .await
+        }
+        Ok(None) => not_found("federation_issuer_not_found"),
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn delete_issuer(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let Some(expected_revision) = if_match_revision(&headers) else {
+        return missing_if_match();
+    };
+    match storage
+        .delete_federation_issuer(&id, expected_revision)
+        .await
+    {
+        Ok(true) => {
+            let route = format!("/admin/v1/federation/issuers/{id}");
+            let audit = FederationAudit {
+                action: "federation_issuer_delete".to_owned(),
+                route,
+                status: StatusCode::NO_CONTENT,
+                payload: Some(json!({ "issuer_id": id })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, || {
+                StatusCode::NO_CONTENT.into_response()
+            })
+            .await
+        }
+        Ok(false) => not_found("federation_issuer_not_found"),
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn list_rules(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Query(query): Query<ListRulesQuery>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Read).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage
+        .list_federation_rules(query.issuer_id.as_deref())
+        .await
+    {
+        Ok(rules) => Json(json!({ "rules": rules })).into_response(),
+        Err(err) => storage_error(err),
+    }
+}
+
+async fn get_rule(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Read).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.get_federation_rule(&id).await {
+        Ok(Some(rule)) => rule_response_with_etag(StatusCode::OK, rule),
+        Ok(None) => not_found("federation_rule_not_found"),
+        Err(err) => storage_error(err),
+    }
+}
+
+async fn create_rule(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Json(body): Json<CreateRuleBody>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    let input = FederationRuleCreate {
+        id: body.id,
+        issuer_id: body.issuer_id,
+        name: body.name,
+        match_claims: body.match_claims,
+        mapping_mode: body.mapping_mode,
+        target_principal_id: body.target_principal_id,
+        jit_template: body.jit_template,
+        token_ttl_secs: body.token_ttl_secs,
+        enabled: body.enabled,
+        seeded_by_config: false,
+    };
+    match storage.create_federation_rule(input, now).await {
+        Ok(record) => {
+            let audit = FederationAudit {
+                action: "federation_rule_create".to_owned(),
+                route: "/admin/v1/federation/rules".to_owned(),
+                status: StatusCode::CREATED,
+                payload: Some(json!({
+                    "rule_id": record.id,
+                    "issuer_id": record.issuer_id,
+                    "mapping_mode": record.mapping_mode,
+                })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, move || {
+                let mut resp = rule_response_with_etag(StatusCode::CREATED, record.clone());
+                let location = format!("/admin/v1/federation/rules/{}", record.id);
+                insert_header(resp.headers_mut(), header::LOCATION, &location);
+                resp
+            })
+            .await
+        }
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn update_rule(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Json(body): Json<UpdateRuleBody>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let Some(expected_revision) = if_match_revision(&headers).or(body.expected_revision) else {
+        return missing_if_match();
+    };
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    let update = FederationRuleUpdate {
+        name: body.name,
+        match_claims: body.match_claims,
+        mapping_mode: body.mapping_mode,
+        target_principal_id: body.target_principal_id,
+        jit_template: body.jit_template,
+        token_ttl_secs: body.token_ttl_secs,
+        enabled: body.enabled,
+        seeded_by_config: None,
+    };
+    match storage
+        .update_federation_rule(&id, expected_revision, update, now)
+        .await
+    {
+        Ok(Some(record)) => {
+            let route = format!("/admin/v1/federation/rules/{}", record.id);
+            let audit = FederationAudit {
+                action: "federation_rule_update".to_owned(),
+                route,
+                status: StatusCode::OK,
+                payload: Some(json!({
+                    "rule_id": record.id,
+                    "revision": record.revision,
+                    "enabled": record.enabled,
+                })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, move || {
+                rule_response_with_etag(StatusCode::OK, record)
+            })
+            .await
+        }
+        Ok(None) => not_found("federation_rule_not_found"),
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn delete_rule(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let Some(expected_revision) = if_match_revision(&headers) else {
+        return missing_if_match();
+    };
+    match storage.delete_federation_rule(&id, expected_revision).await {
+        Ok(true) => {
+            let route = format!("/admin/v1/federation/rules/{id}");
+            let audit = FederationAudit {
+                action: "federation_rule_delete".to_owned(),
+                route,
+                status: StatusCode::NO_CONTENT,
+                payload: Some(json!({ "rule_id": id })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, || {
+                StatusCode::NO_CONTENT.into_response()
+            })
+            .await
+        }
+        Ok(false) => not_found("federation_rule_not_found"),
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn list_identities(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Query(query): Query<ListIdentitiesQuery>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Read).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let limit = query
+        .limit
+        .unwrap_or(DEFAULT_IDENTITIES_LIMIT)
+        .min(MAX_IDENTITIES_LIMIT);
+    let offset = query.offset.unwrap_or(0);
+    let result = match query.principal_id {
+        Some(principal_id) => {
+            storage
+                .list_external_identities_for_principal(principal_id)
+                .await
+        }
+        None => storage.list_external_identities(limit, offset).await,
+    };
+    match result {
+        Ok(identities) => Json(json!({ "identities": identities })).into_response(),
+        Err(err) => storage_error(err),
+    }
+}
+
+async fn delete_identity(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(id): Path<Uuid>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.delete_external_identity(id).await {
+        Ok(true) => {
+            let route = format!("/admin/v1/federation/identities/{id}");
+            let audit = FederationAudit {
+                action: "federation_identity_unlink".to_owned(),
+                route,
+                status: StatusCode::NO_CONTENT,
+                payload: Some(json!({ "identity_id": id })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, || {
+                StatusCode::NO_CONTENT.into_response()
+            })
+            .await
+        }
+        Ok(false) => not_found("federation_identity_not_found"),
+        Err(err) => storage_error(err),
+    }
+}
+
+async fn list_signing_keys(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Read).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.list_federation_signing_keys().await {
+        Ok(keys) => {
+            let summaries: Vec<SigningKeySummary> = keys.into_iter().map(Into::into).collect();
+            Json(json!({ "signing_keys": summaries })).into_response()
+        }
+        Err(err) => storage_error(err),
+    }
+}
+
+async fn rotate_signing_key(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let kid = format!("fed-{}", Uuid::now_v7().simple());
+    let Ok(pair) = FederatedSigningKeyPair::generate(kid.clone()) else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "key_generation_failed");
+    };
+    let Ok(ciphertext) = encrypt_signing_key_pkcs8(&state.aead, &kid, pair.pkcs8_bytes()) else {
+        return error_response(StatusCode::INTERNAL_SERVER_ERROR, "key_encryption_failed");
+    };
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    let create = FederationSigningKeyCreate {
+        kid,
+        algorithm: "EdDSA".to_owned(),
+        public_key_b64: pair.public_key_b64().to_owned(),
+        private_key_ciphertext: ciphertext,
+    };
+    match storage.rotate_federation_signing_key(create, now).await {
+        Ok(record) => {
+            let summary = SigningKeySummary::from(record);
+            let audit = FederationAudit {
+                action: "federation_signing_key_rotate".to_owned(),
+                route: "/admin/v1/federation/signing-keys/rotate".to_owned(),
+                status: StatusCode::OK,
+                payload: Some(json!({ "kid": summary.kid })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, move || {
+                Json(json!({ "signing_key": summary })).into_response()
+            })
+            .await
+        }
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+async fn retire_signing_key(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(kid): Path<String>,
+) -> axum::response::Response {
+    if authorize(&identity, AdminAction::Write).is_err() {
+        return forbidden();
+    }
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    match storage.retire_federation_signing_key(&kid, now).await {
+        Ok(Some(record)) => {
+            let summary = SigningKeySummary::from(record);
+            let route = format!("/admin/v1/federation/signing-keys/{kid}/retire");
+            let audit = FederationAudit {
+                action: "federation_signing_key_retire".to_owned(),
+                route,
+                status: StatusCode::OK,
+                payload: Some(json!({ "kid": summary.kid })),
+            };
+            complete_federation_mutation(state.clone(), identity, audit, move || {
+                Json(json!({ "signing_key": summary })).into_response()
+            })
+            .await
+        }
+        Ok(None) => not_found("federation_signing_key_not_found"),
+        Err(err) => storage_mutation_error(err),
+    }
+}
+
+struct FederationAudit {
+    action: String,
+    route: String,
+    status: StatusCode,
+    payload: Option<serde_json::Value>,
+}
+
+async fn complete_federation_mutation<R>(
+    state: AdminState,
+    identity: AdminIdentity,
+    audit: FederationAudit,
+    respond: R,
+) -> axum::response::Response
+where
+    R: FnOnce() -> axum::response::Response + Send + 'static,
+{
+    let post_commit_tracker = state.post_commit_tracker.clone();
+    let continuation = async move {
+        if let Err(error) = record_admin_audit(
+            &state,
+            AdminAuditEvent {
+                identity: Some(&identity),
+                system_component: None,
+                action: &audit.action,
+                route: &audit.route,
+                target_principal_id: None,
+                target_upstream: None,
+                api_key_id: None,
+                status: audit.status.as_u16(),
+                payload: audit.payload,
+            },
+        )
+        .await
+        {
+            tracing::error!(error = %error, action = %audit.action, "admin audit write failed");
+            rebuild_after_audit_failure(&state).await;
+            return error_response(StatusCode::INTERNAL_SERVER_ERROR, "audit_write_failed");
+        }
+        let mut response = respond();
+        add_dynamic_rebind_headers(&mut response, &state).await;
+        response
+    };
+    match complete_after_commit(&post_commit_tracker, continuation).await {
+        Ok(response) => response,
+        Err(PostCommitAborted) => {
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
+        }
+    }
+}
+
+fn issuer_response_with_etag(
+    status: StatusCode,
+    record: FederationIssuerRecord,
+) -> axum::response::Response {
+    let mut headers = HeaderMap::new();
+    insert_header(
+        &mut headers,
+        header::ETAG,
+        &format!("W/\"{}\"", record.revision),
+    );
+    (status, headers, Json(record)).into_response()
+}
+
+fn rule_response_with_etag(
+    status: StatusCode,
+    record: FederationRuleRecord,
+) -> axum::response::Response {
+    let mut headers = HeaderMap::new();
+    insert_header(
+        &mut headers,
+        header::ETAG,
+        &format!("W/\"{}\"", record.revision),
+    );
+    (status, headers, Json(record)).into_response()
+}
+
+fn if_match_revision(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers.get(header::IF_MATCH)?.to_str().ok()?.trim();
+    if let Some(inner) = raw.strip_prefix("W/\"").and_then(|v| v.strip_suffix('"')) {
+        return inner.parse().ok();
+    }
+    if let Some(inner) = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        return inner.parse().ok();
+    }
+    raw.parse().ok()
+}
+
+fn insert_header(
+    headers: &mut HeaderMap,
+    name: impl axum::http::header::IntoHeaderName,
+    value: &str,
+) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.insert(name, value);
+    }
+}
+
+fn forbidden() -> axum::response::Response {
+    error_response(StatusCode::FORBIDDEN, "forbidden")
+}
+
+fn not_found(code: &'static str) -> axum::response::Response {
+    error_response(StatusCode::NOT_FOUND, code)
+}
+
+fn missing_if_match() -> axum::response::Response {
+    error_response(StatusCode::PRECONDITION_REQUIRED, "missing_if_match")
+}
+
+fn storage_unavailable() -> axum::response::Response {
+    error_response(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+}
+
+fn error_response(status: StatusCode, code: &'static str) -> axum::response::Response {
+    (status, Json(json!({ "error": code }))).into_response()
+}
+
+fn storage_mutation_error(error: StorageError) -> axum::response::Response {
+    if let StorageError::Conflict { message } = &error {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "conflict", "message": message })),
+        )
+            .into_response();
+    }
+    storage_error(error)
+}
+
+fn storage_error(error: StorageError) -> axum::response::Response {
+    match error {
+        StorageError::InvalidInput { field, reason } => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "invalid_input", "field": field, "reason": reason })),
+        )
+            .into_response(),
+        StorageError::Conflict { message } => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "conflict", "message": message })),
+        )
+            .into_response(),
+        StorageError::PrincipalNotFound { .. } => {
+            error_response(StatusCode::BAD_REQUEST, "principal_not_found")
+        }
+        StorageError::Unavailable { .. } | StorageError::Transient { .. } => {
+            error_response(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
+        }
+        _ => error_response(StatusCode::INTERNAL_SERVER_ERROR, "storage_error"),
+    }
+}

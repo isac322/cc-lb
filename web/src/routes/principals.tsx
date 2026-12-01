@@ -17,7 +17,9 @@ import {
   Copy,
   KeyRound,
   Plus,
+  ShieldCheck,
   Trash2,
+  Unlink,
   X,
   XCircle,
 } from 'lucide-react';
@@ -85,6 +87,7 @@ import {
 } from '../lib/providers';
 import {
   type ChainSlot,
+  type FederationExternalIdentity,
   type LimitKind,
   type PluginEntry,
   type Principal,
@@ -93,6 +96,7 @@ import {
   useCreatePrincipal,
   useDeleteChainEntry,
   useDeletePrincipal,
+  useFederationIdentities,
   useInsertChainEntry,
   useIssueKey,
   usePluginChain,
@@ -106,6 +110,7 @@ import {
   useRouterTerminalStrategy,
   useSetAllowedModels,
   useTogglePrincipal,
+  useUnlinkFederationIdentity,
   useUpdatePrincipalDefaultLimits,
   useUpdateRouterTerminalStrategy,
   useUpstreams,
@@ -800,6 +805,7 @@ function PrincipalDetail({
         />
         <ShapeSlotEditor principalId={principal.id} />
         <ApiKeysCard principal={principal} />
+        <FederatedIdentitiesCard principal={principal} />
         <AccessCard principal={principal} />
       </DetailSectionGrid>
     </DetailPane>
@@ -3055,5 +3061,111 @@ function CreatePrincipalModal({
         </div>
       </div>
     </Modal>
+  );
+}
+
+function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
+  const identitiesQuery = useFederationIdentities(principal.id);
+  const unlinkMutation = useUnlinkFederationIdentity();
+  const [pendingUnlink, setPendingUnlink] =
+    useState<FederationExternalIdentity | null>(null);
+  const identities = identitiesQuery.data?.identities ?? [];
+
+  const confirmUnlink = () => {
+    if (!pendingUnlink) return;
+    const target = pendingUnlink;
+    unlinkMutation.mutate(target.id, {
+      onSuccess: () => {
+        toast.success(`Unlinked ${target.subject}`);
+        setPendingUnlink(null);
+      },
+      onError: () => {
+        toast.error('Failed to unlink federated identity');
+      },
+    });
+  };
+
+  return (
+    <DetailSection
+      span="full"
+      title="Federated identities"
+      description="External OIDC (authority, subject) bindings mapped to this principal."
+    >
+      {identitiesQuery.isLoading ? (
+        <SkeletonRow />
+      ) : identities.length === 0 ? (
+        <EmptyState
+          icon={<ShieldCheck />}
+          title="No linked external identities"
+          description="OIDC logins or WIF exchanges mapped to this principal appear here."
+        />
+      ) : (
+        <div className="overflow-x-auto">
+          <Table>
+            <TableHead>
+              <TableRow>
+                <TableHeadCell>Subject</TableHeadCell>
+                <TableHeadCell>Authority</TableHeadCell>
+                <TableHeadCell>Last seen</TableHeadCell>
+                <TableHeadCell className="text-right">Actions</TableHeadCell>
+              </TableRow>
+            </TableHead>
+            <tbody>
+              {identities.map((identity) => (
+                <TableRow key={identity.id}>
+                  <TableCell>
+                    <div className="font-mono text-body-sm text-text">
+                      {identity.subject}
+                    </div>
+                    {identity.email_snapshot ? (
+                      <div className="text-caption text-text-muted">
+                        {identity.email_snapshot}
+                      </div>
+                    ) : null}
+                  </TableCell>
+                  <TableCell className="font-mono text-caption text-text-muted">
+                    {identity.authority}
+                  </TableCell>
+                  <TableCell>
+                    <RelativeTime
+                      ts={identity.last_seen_unix_secs * 1000}
+                      compact
+                    />
+                  </TableCell>
+                  <TableCell className="text-right">
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      iconLeft={<Unlink />}
+                      onClick={() => setPendingUnlink(identity)}
+                    >
+                      Unlink
+                    </Button>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </tbody>
+          </Table>
+        </div>
+      )}
+
+      <ConfirmDialog
+        open={Boolean(pendingUnlink)}
+        onOpenChange={(open) => {
+          if (!open && !unlinkMutation.isPending) setPendingUnlink(null);
+        }}
+        title="Unlink external identity"
+        description={
+          pendingUnlink
+            ? `Unlink (${pendingUnlink.authority}, ${pendingUnlink.subject}) from ${principal.name}?`
+            : undefined
+        }
+        confirmLabel="Unlink"
+        destructive
+        pending={unlinkMutation.isPending}
+        closeOnConfirm={false}
+        onConfirm={confirmUnlink}
+      />
+    </DetailSection>
   );
 }

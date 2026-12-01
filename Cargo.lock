@@ -1310,6 +1310,7 @@ version = "2.2.1"
 dependencies = [
  "axum",
  "backon",
+ "base64 0.23.1",
  "cc-lb-aead",
  "cc-lb-clock",
  "cc-lb-config",
@@ -1334,6 +1335,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

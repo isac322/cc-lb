@@ -1897,3 +1897,236 @@ export async function createUpstreamFromOauthDraft(body: {
   );
   return UpstreamSchema.parse(response);
 }
+
+// ─── Federation ─────────────────────────────────────────────────────────────
+
+export type FederationMappingMode = 'explicit_principal' | 'jit_human';
+export type FederationSigningKeyStatus = 'active' | 'verify_only' | 'retired';
+
+export interface FederationIssuer {
+  id: string;
+  name: string;
+  issuer_url: string;
+  jwks_uri?: string | null;
+  inline_jwks?: string | null;
+  audiences: string[];
+  enabled: boolean;
+  seeded_by_config: boolean;
+  revision: number;
+  created_at_unix_secs: number;
+  updated_at_unix_secs: number;
+}
+
+export interface CreateFederationIssuerInput {
+  id?: string;
+  name: string;
+  issuer_url: string;
+  jwks_uri?: string | null;
+  inline_jwks?: string | null;
+  audiences: string[];
+  enabled: boolean;
+}
+
+export interface UpdateFederationIssuerInput {
+  name?: string;
+  issuer_url?: string;
+  jwks_uri?: string | null;
+  inline_jwks?: string | null;
+  audiences?: string[];
+  enabled?: boolean;
+}
+
+export interface FederationMatchClaims {
+  sub_exact?: string | null;
+  sub_prefix?: string | null;
+  email?: string | null;
+  email_domain?: string | null;
+  groups_any?: string[];
+  exact_claims?: Record<string, string>;
+  allow_unverified_email?: boolean;
+}
+
+export interface FederationJitLimit {
+  kind:
+    | 'requests'
+    | 'input_tokens'
+    | 'output_tokens'
+    | 'total_tokens'
+    | 'cost_usd'
+    | 'concurrent';
+  window_secs: number;
+  cap_micros: number;
+}
+
+export interface FederationJitTemplate {
+  name_prefix?: string | null;
+  allowed_models: string[];
+  allowed_upstreams: string[];
+  default_limits: FederationJitLimit[];
+}
+
+export interface FederationRule {
+  id: string;
+  issuer_id: string;
+  name: string;
+  match_claims: FederationMatchClaims;
+  mapping_mode: FederationMappingMode;
+  target_principal_id?: string | null;
+  jit_template?: FederationJitTemplate | null;
+  token_ttl_secs: number;
+  enabled: boolean;
+  seeded_by_config: boolean;
+  revision: number;
+  created_at_unix_secs: number;
+  updated_at_unix_secs: number;
+}
+
+export interface CreateFederationRuleInput {
+  id?: string;
+  issuer_id: string;
+  name: string;
+  match_claims: FederationMatchClaims;
+  mapping_mode: FederationMappingMode;
+  target_principal_id?: string | null;
+  jit_template?: FederationJitTemplate | null;
+  token_ttl_secs: number;
+  enabled: boolean;
+}
+
+export interface UpdateFederationRuleInput {
+  name?: string;
+  match_claims?: FederationMatchClaims;
+  mapping_mode?: FederationMappingMode;
+  target_principal_id?: string | null;
+  jit_template?: FederationJitTemplate | null;
+  token_ttl_secs?: number;
+  enabled?: boolean;
+}
+
+export interface FederationExternalIdentity {
+  id: string;
+  authority: string;
+  subject: string;
+  principal_id: string;
+  issuer_id?: string | null;
+  rule_id?: string | null;
+  email_snapshot?: string | null;
+  created_at_unix_secs: number;
+  last_seen_unix_secs: number;
+}
+
+export interface FederationSigningKey {
+  kid: string;
+  algorithm: string;
+  public_key_b64: string;
+  status: FederationSigningKeyStatus;
+  created_at_unix_secs: number;
+  rotated_at_unix_secs?: number | null;
+  retired_at_unix_secs?: number | null;
+}
+
+export function listFederationIssuers(options?: {
+  signal?: AbortSignal;
+}): Promise<{ issuers: FederationIssuer[] }> {
+  return getJson('/admin/v1/federation/issuers', options);
+}
+
+export function createFederationIssuer(
+  body: CreateFederationIssuerInput,
+): Promise<FederationIssuer> {
+  return postJson('/admin/v1/federation/issuers', body);
+}
+
+export function updateFederationIssuer(
+  id: string,
+  revision: number,
+  body: UpdateFederationIssuerInput,
+): Promise<FederationIssuer> {
+  return patchJson(`/admin/v1/federation/issuers/${id}`, body, {
+    ifMatch: revision,
+  });
+}
+
+export function deleteFederationIssuer(
+  id: string,
+  revision: number,
+): Promise<unknown> {
+  return deleteJson(`/admin/v1/federation/issuers/${id}`, {
+    ifMatch: revision,
+  });
+}
+
+export function listFederationRules(
+  issuerId?: string,
+  options?: { signal?: AbortSignal },
+): Promise<{ rules: FederationRule[] }> {
+  const params = new URLSearchParams();
+  if (issuerId) params.set('issuer_id', issuerId);
+  const qs = params.toString();
+  const path = qs
+    ? `/admin/v1/federation/rules?${qs}`
+    : '/admin/v1/federation/rules';
+  return getJson(path, options);
+}
+
+export function createFederationRule(
+  body: CreateFederationRuleInput,
+): Promise<FederationRule> {
+  return postJson('/admin/v1/federation/rules', body);
+}
+
+export function updateFederationRule(
+  id: string,
+  revision: number,
+  body: UpdateFederationRuleInput,
+): Promise<FederationRule> {
+  return patchJson(`/admin/v1/federation/rules/${id}`, body, {
+    ifMatch: revision,
+  });
+}
+
+export function deleteFederationRule(
+  id: string,
+  revision: number,
+): Promise<unknown> {
+  return deleteJson(`/admin/v1/federation/rules/${id}`, {
+    ifMatch: revision,
+  });
+}
+
+export function listFederationIdentities(
+  params?: { principalId?: string; limit?: number; offset?: number },
+  options?: { signal?: AbortSignal },
+): Promise<{ identities: FederationExternalIdentity[] }> {
+  const search = new URLSearchParams();
+  if (params?.principalId) search.set('principal_id', params.principalId);
+  if (params?.limit !== undefined) search.set('limit', String(params.limit));
+  if (params?.offset !== undefined) search.set('offset', String(params.offset));
+  const qs = search.toString();
+  const path = qs
+    ? `/admin/v1/federation/identities?${qs}`
+    : '/admin/v1/federation/identities';
+  return getJson(path, options);
+}
+
+export function deleteFederationIdentity(id: string): Promise<unknown> {
+  return deleteJson(`/admin/v1/federation/identities/${id}`);
+}
+
+export function listFederationSigningKeys(options?: {
+  signal?: AbortSignal;
+}): Promise<{ signing_keys: FederationSigningKey[] }> {
+  return getJson('/admin/v1/federation/signing-keys', options);
+}
+
+export function rotateFederationSigningKey(): Promise<{
+  signing_key: FederationSigningKey;
+}> {
+  return postJson('/admin/v1/federation/signing-keys/rotate', {});
+}
+
+export function retireFederationSigningKey(kid: string): Promise<{
+  signing_key: FederationSigningKey;
+}> {
+  return postJson(`/admin/v1/federation/signing-keys/${kid}/retire`, {});
+}

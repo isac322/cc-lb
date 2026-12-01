@@ -6,6 +6,7 @@
 pub mod admin_http;
 pub mod aead_key;
 pub mod build_meta;
+pub mod federation_bootstrap;
 pub mod live_tail;
 pub mod replica;
 pub mod runtime_utils;

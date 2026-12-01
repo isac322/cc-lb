@@ -26,7 +26,6 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use url::Url;
 use uuid::Uuid;
-use zeroize::Zeroizing;
 
 pub const DEFAULT_FEDERATED_TOKEN_ISSUER: &str = "cc-lb";
 pub const JWT_BEARER_GRANT_TYPE: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
@@ -131,31 +130,18 @@ impl TokenExchangeError {
     }
 }
 
-pub fn signing_key_aad(kid: &str) -> Vec<u8> {
-    format!("cc-lb:federation-signing-key:v1:{kid}").into_bytes()
-}
-
-pub fn encrypt_signing_key_pkcs8(
-    aead: &AeadService,
-    kid: &str,
-    pkcs8_bytes: &[u8],
-) -> Result<String, cc_lb_aead::AeadError> {
-    let encrypted = aead.encrypt(pkcs8_bytes, &signing_key_aad(kid))?;
-    Ok(URL_SAFE_NO_PAD.encode(encrypted))
-}
+pub use cc_lb_runtime_sync::federation_bootstrap::{encrypt_signing_key_pkcs8, signing_key_aad};
 
 pub fn decrypt_signing_key_pkcs8(
     aead: &AeadService,
     kid: &str,
     ciphertext_b64: &str,
 ) -> Result<FederatedSigningKeyPair, &'static str> {
-    let raw_cipher = URL_SAFE_NO_PAD
-        .decode(ciphertext_b64)
-        .map_err(|_| "invalid ciphertext base64 encoding")?;
-    let pkcs8 = Zeroizing::new(
-        aead.decrypt(&raw_cipher, &signing_key_aad(kid))
-            .map_err(|_| "signing key AEAD decryption failed")?,
-    );
+    let pkcs8 = cc_lb_runtime_sync::federation_bootstrap::decrypt_signing_key_pkcs8_bytes(
+        aead,
+        kid,
+        ciphertext_b64,
+    )?;
     FederatedSigningKeyPair::from_pkcs8_bytes(kid.to_owned(), pkcs8.to_vec())
         .map_err(|_| "invalid Ed25519 PKCS8 keypair")
 }

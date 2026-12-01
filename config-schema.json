@@ -48,6 +48,16 @@
         "storage_tail_poll_interval_ms": 250
       }
     },
+    "federation": {
+      "$ref": "#/$defs/FederationConfig",
+      "default": {
+        "allow_loopback_jwks_http": false,
+        "enabled": true,
+        "issuers": [],
+        "rules": [],
+        "token_issuer": "cc-lb"
+      }
+    },
     "limit_reservation_ttl": {
       "$ref": "#/$defs/LimitReservationTtlConfig",
       "default": {
@@ -604,6 +614,272 @@
           "type": "integer",
           "format": "uint64",
           "default": 250,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "FederationConfig": {
+      "type": "object",
+      "properties": {
+        "allow_loopback_jwks_http": {
+          "type": "boolean",
+          "default": false
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "issuers": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/FederationIssuerBootstrapConfig"
+          }
+        },
+        "rules": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/FederationRuleBootstrapConfig"
+          }
+        },
+        "token_issuer": {
+          "type": "string",
+          "default": "cc-lb"
+        }
+      },
+      "additionalProperties": false
+    },
+    "FederationIssuerBootstrapConfig": {
+      "type": "object",
+      "properties": {
+        "audiences": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "inline_jwks": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "issuer_url": {
+          "type": "string",
+          "default": ""
+        },
+        "jwks_uri": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "name": {
+          "type": "string",
+          "default": ""
+        }
+      },
+      "additionalProperties": false
+    },
+    "FederationJitTemplateConfig": {
+      "type": "object",
+      "properties": {
+        "allowed_models": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "allowed_upstreams": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "default_limits": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/FederationLimitConfig"
+          }
+        },
+        "name_prefix": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "FederationLimitConfig": {
+      "type": "object",
+      "properties": {
+        "cap_micros": {
+          "type": "integer",
+          "format": "int64"
+        },
+        "kind": {
+          "type": "string"
+        },
+        "window_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 0,
+          "minimum": 0
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "kind",
+        "cap_micros"
+      ]
+    },
+    "FederationMappingModeConfig": {
+      "type": "string",
+      "enum": [
+        "explicit_principal",
+        "jit_human"
+      ]
+    },
+    "FederationMatchClaimsConfig": {
+      "type": "object",
+      "properties": {
+        "allow_unverified_email": {
+          "type": "boolean",
+          "default": false
+        },
+        "email": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "email_domain": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "exact_claims": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "groups_any": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "sub_exact": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "sub_prefix": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "FederationRuleBootstrapConfig": {
+      "type": "object",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "issuer_id": {
+          "type": "string",
+          "default": ""
+        },
+        "jit_template": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/FederationJitTemplateConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "mapping_mode": {
+          "$ref": "#/$defs/FederationMappingModeConfig",
+          "default": "explicit_principal"
+        },
+        "match_claims": {
+          "$ref": "#/$defs/FederationMatchClaimsConfig",
+          "default": {
+            "allow_unverified_email": false,
+            "email": null,
+            "email_domain": null,
+            "exact_claims": {},
+            "groups_any": [],
+            "sub_exact": null,
+            "sub_prefix": null
+          }
+        },
+        "name": {
+          "type": "string",
+          "default": ""
+        },
+        "target_principal_id": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "target_principal_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "token_ttl_secs": {
+          "type": "integer",
+          "format": "uint64",
+          "default": 900,
           "minimum": 0
         }
       },

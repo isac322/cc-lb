@@ -1,0 +1,272 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from '@testing-library/react';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { ApiError } from '../lib/api';
+import * as queries from '../lib/queries';
+import { Route } from './federation';
+
+vi.mock('@tanstack/react-router', async () => {
+  const actual = await vi.importActual('@tanstack/react-router');
+  return {
+    ...actual,
+    Link: ({ children, to }: { children: React.ReactNode; to: string }) => (
+      <a href={to}>{children}</a>
+    ),
+  };
+});
+
+vi.mock('../lib/queries', async () => {
+  const actual = await vi.importActual<typeof queries>('../lib/queries');
+  return {
+    ...actual,
+    useFederationIssuers: vi.fn(),
+    useFederationRules: vi.fn(),
+    useFederationIdentities: vi.fn(),
+    useFederationSigningKeys: vi.fn(),
+    usePrincipals: vi.fn(),
+    usePrincipalNameMap: vi.fn(),
+    useCreateFederationIssuer: vi.fn(),
+    useUpdateFederationIssuer: vi.fn(),
+    useDeleteFederationIssuer: vi.fn(),
+    useCreateFederationRule: vi.fn(),
+    useUpdateFederationRule: vi.fn(),
+    useDeleteFederationRule: vi.fn(),
+    useUnlinkFederationIdentity: vi.fn(),
+    useRotateFederationSigningKey: vi.fn(),
+    useRetireFederationSigningKey: vi.fn(),
+  };
+});
+
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false } },
+});
+
+const Component = Route.options.component as React.ComponentType;
+
+function renderPage() {
+  return render(
+    <QueryClientProvider client={queryClient}>
+      <Component />
+    </QueryClientProvider>,
+  );
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  queryClient.clear();
+  vi.mocked(queries.usePrincipals).mockReturnValue({
+    data: {
+      principals: [
+        {
+          id: '00000000-0000-4000-8000-000000000001',
+          name: 'alice',
+          kind: 'human',
+          enabled: true,
+          revision: 1,
+          allowed_models: [],
+          allowed_upstreams: [],
+          default_limits: [],
+        },
+      ],
+    },
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.usePrincipalNameMap).mockReturnValue(
+    new Map([['00000000-0000-4000-8000-000000000001', 'alice']]),
+  );
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [] },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [] },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationIdentities).mockReturnValue({
+    data: { identities: [] },
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
+    data: { signing_keys: [] },
+    isLoading: false,
+  } as never);
+
+  const idle = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
+  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue(idle as never);
+  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue(idle as never);
+  vi.mocked(queries.useDeleteFederationIssuer).mockReturnValue(idle as never);
+  vi.mocked(queries.useCreateFederationRule).mockReturnValue(idle as never);
+  vi.mocked(queries.useUpdateFederationRule).mockReturnValue(idle as never);
+  vi.mocked(queries.useDeleteFederationRule).mockReturnValue(idle as never);
+  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue(idle as never);
+  vi.mocked(queries.useRotateFederationSigningKey).mockReturnValue(
+    idle as never,
+  );
+  vi.mocked(queries.useRetireFederationSigningKey).mockReturnValue(
+    idle as never,
+  );
+});
+
+afterEach(() => {
+  cleanup();
+});
+
+test('renders empty states cleanly when federation is unconfigured', () => {
+  renderPage();
+
+  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
+  expect(screen.getByText('No mapping rules')).toBeDefined();
+  expect(
+    screen.getByText('No federated external identities yet'),
+  ).toBeDefined();
+  expect(
+    screen.getByText('No federated signing keys minted yet'),
+  ).toBeDefined();
+});
+
+test('renders populated federation tables and submits create issuer modal', async () => {
+  const createMutateAsync = vi.fn().mockResolvedValue({
+    id: 'fdis_new',
+    name: 'Okta',
+    issuer_url: 'https://example.okta.com',
+    audiences: ['cc-lb'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue({
+    mutateAsync: createMutateAsync,
+    isPending: false,
+  } as never);
+
+  renderPage();
+
+  fireEvent.click(screen.getAllByRole('button', { name: 'Add issuer' })[0]);
+  fireEvent.change(screen.getByLabelText('Display name'), {
+    target: { value: 'Okta' },
+  });
+  fireEvent.change(screen.getByLabelText('Issuer URL'), {
+    target: { value: 'https://example.okta.com' },
+  });
+  fireEvent.change(screen.getByLabelText('Accepted audiences'), {
+    target: { value: 'cc-lb, mcp' },
+  });
+
+  fireEvent.click(screen.getByRole('button', { name: 'Create issuer' }));
+
+  await waitFor(() => {
+    expect(createMutateAsync).toHaveBeenCalledWith({
+      name: 'Okta',
+      issuer_url: 'https://example.okta.com',
+      audiences: ['cc-lb', 'mcp'],
+      jwks_uri: null,
+      inline_jwks: null,
+      enabled: true,
+    });
+  });
+});
+
+test('handles signing key rotate and retire confirmation dialogs and 409 conflict banner', async () => {
+  const rotateMutateAsync = vi.fn().mockResolvedValue({
+    signing_key: { kid: 'fed-2', status: 'active' },
+  });
+  const retireMutateAsync = vi.fn().mockResolvedValue({
+    signing_key: { kid: 'fed-old', status: 'retired' },
+  });
+  const updateIssuerMutateAsync = vi
+    .fn()
+    .mockRejectedValue(
+      new ApiError(409, 'conflict', { message: 'stale revision' }, 'Conflict'),
+    );
+
+  vi.mocked(queries.useRotateFederationSigningKey).mockReturnValue({
+    mutateAsync: rotateMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useRetireFederationSigningKey).mockReturnValue({
+    mutateAsync: retireMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
+    mutateAsync: updateIssuerMutateAsync,
+    isPending: false,
+  } as never);
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 3,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
+    data: {
+      signing_keys: [
+        {
+          kid: 'fed-active',
+          algorithm: 'EdDSA',
+          public_key_b64: 'abc',
+          status: 'active',
+          created_at_unix_secs: 1700000100,
+        },
+        {
+          kid: 'fed-old',
+          algorithm: 'EdDSA',
+          public_key_b64: 'def',
+          status: 'verify_only',
+          created_at_unix_secs: 1700000000,
+          rotated_at_unix_secs: 1700000100,
+        },
+      ],
+    },
+    isLoading: false,
+  } as never);
+
+  renderPage();
+
+  // Rotate signing key dialog
+  fireEvent.click(screen.getByRole('button', { name: 'Rotate signing key' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Rotate key' }));
+  await waitFor(() => expect(rotateMutateAsync).toHaveBeenCalledTimes(1));
+
+  // Active key cannot be retired, verify_only key can
+  const retireButtons = screen.getAllByRole('button', { name: 'Retire' });
+  expect((retireButtons[0] as HTMLButtonElement).disabled).toBe(true);
+  expect((retireButtons[1] as HTMLButtonElement).disabled).toBe(false);
+  fireEvent.click(retireButtons[1]);
+  fireEvent.click(screen.getByRole('button', { name: 'Retire key' }));
+  await waitFor(() =>
+    expect(retireMutateAsync).toHaveBeenCalledWith('fed-old'),
+  );
+
+  // 409 conflict on editing issuer shows banner
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
+  await waitFor(() => {
+    expect(screen.getByText('Revision conflict')).toBeDefined();
+  });
+});
