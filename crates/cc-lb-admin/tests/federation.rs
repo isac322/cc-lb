@@ -183,7 +183,107 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
             .is_none()
     );
 
-    // 7. Audit events recorded for federation mutations
+    // 7. Partial rule PATCH preserves unedited fields including >2^53 cap_micros and exact_claims
+    let (status, _, jit_issuer) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/issuers",
+            json!({
+                "id": "patch-issuer",
+                "name": "Patch Issuer",
+                "issuer_url": "https://patch.example.com",
+                "inline_jwks": "{\"keys\":[]}",
+                "audiences": ["cc-lb"],
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create patch-issuer: {jit_issuer}"
+    );
+
+    let upstream_id = Uuid::new_v4();
+    let high_precision_cap: i64 = 9_007_199_254_740_993; // 2^53 + 1, loses precision as JS Number
+    let (status, _, created_jit_rule) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/rules",
+            json!({
+                "id": "rule-jit-patch",
+                "issuer_id": "patch-issuer",
+                "name": "jit-original",
+                "match_claims": {
+                    "email_domain": "example.com",
+                    "groups_any": ["eng"],
+                    "exact_claims": { "hd": "example.com", "tier": "staff" },
+                    "allow_unverified_email": false
+                },
+                "mapping_mode": "jit_human",
+                "jit_template": {
+                    "name_prefix": "oidc-",
+                    "allowed_models": ["claude-sonnet-4-5"],
+                    "allowed_upstreams": [upstream_id],
+                    "default_limits": [
+                        { "kind": "input_tokens", "window_secs": 3600, "cap_micros": high_precision_cap }
+                    ]
+                },
+                "token_ttl_secs": 900,
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create jit rule: {created_jit_rule}"
+    );
+
+    let (status, _, patched_jit_rule) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/rule-jit-patch",
+            Some(json!({
+                "name": "jit-renamed",
+                "match_claims": {
+                    "email_domain": "example.com",
+                    "groups_any": ["eng", "platform"],
+                    "allow_unverified_email": false
+                },
+                "mapping_mode": "jit_human",
+                "jit_template": {
+                    "name_prefix": "oidc-v2-",
+                    "allowed_models": ["claude-opus-4-1"]
+                },
+                "token_ttl_secs": 600,
+                "enabled": true
+            })),
+            &[("if-match", "W/\"0\"")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "patch jit rule: {patched_jit_rule}");
+    assert_eq!(patched_jit_rule["revision"], 1);
+    assert_eq!(patched_jit_rule["name"], "jit-renamed");
+    assert_eq!(
+        patched_jit_rule["match_claims"]["exact_claims"]["hd"],
+        "example.com"
+    );
+    assert_eq!(
+        patched_jit_rule["match_claims"]["exact_claims"]["tier"],
+        "staff"
+    );
+    assert_eq!(
+        patched_jit_rule["jit_template"]["allowed_upstreams"],
+        json!([upstream_id])
+    );
+    assert_eq!(
+        patched_jit_rule["jit_template"]["default_limits"][0]["cap_micros"].as_i64(),
+        Some(high_precision_cap)
+    );
+
+    // 8. Audit events recorded for federation mutations
     let audits = server
         .storage
         .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 50, true)

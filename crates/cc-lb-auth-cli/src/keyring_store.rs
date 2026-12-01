@@ -66,13 +66,7 @@ impl OidcSecretStore {
             KeyringBackend::SecurityCli => self.security_cli_set(wrapped.expose_secret()),
             KeyringBackend::Native | KeyringBackend::Auto => {
                 KEYRING_INIT_COUNT.fetch_add(1, Ordering::AcqRel);
-                let store = build_native_store()?;
-                let entry =
-                    keyring_core::Entry::new_in_store(&store, SERVICE_NAME, &self.account_name())
-                        .map_err(|e| AuthCliError::Keyring(format!("open keyring entry: {e}")))?;
-                entry
-                    .set_password(wrapped.expose_secret())
-                    .map_err(|e| AuthCliError::Keyring(format!("store keyring secret: {e}")))
+                self.native_set(wrapped.expose_secret())
             }
         }
     }
@@ -83,17 +77,7 @@ impl OidcSecretStore {
             KeyringBackend::SecurityCli => self.security_cli_get()?,
             KeyringBackend::Native | KeyringBackend::Auto => {
                 KEYRING_INIT_COUNT.fetch_add(1, Ordering::AcqRel);
-                let store = build_native_store()?;
-                let entry =
-                    keyring_core::Entry::new_in_store(&store, SERVICE_NAME, &self.account_name())
-                        .map_err(|e| AuthCliError::Keyring(format!("open keyring entry: {e}")))?;
-                match entry.get_password() {
-                    Ok(pw) => Some(SecretString::from(pw)),
-                    Err(keyring_core::Error::NoEntry) => None,
-                    Err(err) => {
-                        return Err(AuthCliError::Keyring(format!("read keyring secret: {err}")));
-                    }
-                }
+                self.native_get()?
             }
         };
 
@@ -115,16 +99,7 @@ impl OidcSecretStore {
             KeyringBackend::SecurityCli => self.security_cli_delete(),
             KeyringBackend::Native | KeyringBackend::Auto => {
                 KEYRING_INIT_COUNT.fetch_add(1, Ordering::AcqRel);
-                let store = build_native_store()?;
-                let entry =
-                    keyring_core::Entry::new_in_store(&store, SERVICE_NAME, &self.account_name())
-                        .map_err(|e| AuthCliError::Keyring(format!("open keyring entry: {e}")))?;
-                match entry.delete_credential() {
-                    Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
-                    Err(err) => Err(AuthCliError::Keyring(format!(
-                        "delete keyring secret: {err}"
-                    ))),
-                }
+                self.native_delete()
             }
         }
     }
@@ -304,8 +279,154 @@ impl OidcSecretStore {
             "keyring_backend = \"security-cli\" is only supported on macOS".to_owned(),
         ))
     }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn native_set(&self, secret: &str) -> Result<()> {
+        let store = build_native_store()?;
+        let entry = keyring_core::Entry::new_in_store(&store, SERVICE_NAME, &self.account_name())
+            .map_err(|e| AuthCliError::Keyring(format!("open keyring entry: {e}")))?;
+        entry
+            .set_password(secret)
+            .map_err(|e| AuthCliError::Keyring(format!("store keyring secret: {e}")))
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn native_get(&self) -> Result<Option<SecretString>> {
+        let store = build_native_store()?;
+        let entry = keyring_core::Entry::new_in_store(&store, SERVICE_NAME, &self.account_name())
+            .map_err(|e| AuthCliError::Keyring(format!("open keyring entry: {e}")))?;
+        match entry.get_password() {
+            Ok(pw) => Ok(Some(SecretString::from(pw))),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(err) => Err(AuthCliError::Keyring(format!("read keyring secret: {err}"))),
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    fn native_delete(&self) -> Result<()> {
+        let store = build_native_store()?;
+        let entry = keyring_core::Entry::new_in_store(&store, SERVICE_NAME, &self.account_name())
+            .map_err(|e| AuthCliError::Keyring(format!("open keyring entry: {e}")))?;
+        match entry.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(err) => Err(AuthCliError::Keyring(format!(
+                "delete keyring secret: {err}"
+            ))),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_key_description(&self) -> String {
+        format!("{SERVICE_NAME}:{}", self.account_name())
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_set(&self, secret: &str) -> Result<()> {
+        let ring = canonical_linux_keyring()?;
+        ring.add_key(&self.linux_key_description(), secret.as_bytes())
+            .map(|_| ())
+            .map_err(|e| AuthCliError::Keyring(format!("store Linux keyring secret: {e}")))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_get(&self) -> Result<Option<SecretString>> {
+        use linux_keyutils::KeyError;
+        use zeroize::Zeroize;
+
+        let ring = canonical_linux_keyring()?;
+        let key = match ring.search(&self.linux_key_description()) {
+            Ok(key) => key,
+            Err(KeyError::KeyDoesNotExist | KeyError::KeyExpired | KeyError::KeyRevoked) => {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(AuthCliError::Keyring(format!(
+                    "search Linux keyring secret: {err}"
+                )));
+            }
+        };
+        let raw = key
+            .read_to_vec()
+            .map_err(|e| AuthCliError::Keyring(format!("read Linux keyring secret: {e}")))?;
+        match String::from_utf8(raw) {
+            Ok(s) => Ok(Some(SecretString::from(s))),
+            Err(err) => {
+                let mut bytes = err.into_bytes();
+                bytes.zeroize();
+                Err(AuthCliError::Keyring(
+                    "Linux keyring item is not UTF-8".to_owned(),
+                ))
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn native_delete(&self) -> Result<()> {
+        use linux_keyutils::KeyError;
+
+        let ring = canonical_linux_keyring()?;
+        match ring.search(&self.linux_key_description()) {
+            Ok(key) => {
+                let inv = key.invalidate();
+                let unlink = ring.unlink_key(key);
+                match (inv, unlink) {
+                    (Ok(()), _) | (_, Ok(())) => Ok(()),
+                    (
+                        Err(
+                            KeyError::KeyDoesNotExist | KeyError::KeyRevoked | KeyError::KeyExpired,
+                        ),
+                        _,
+                    ) => Ok(()),
+                    (Err(err), _) => Err(AuthCliError::Keyring(format!(
+                        "delete Linux keyring secret: {err}"
+                    ))),
+                }
+            }
+            Err(KeyError::KeyDoesNotExist | KeyError::KeyExpired | KeyError::KeyRevoked) => Ok(()),
+            Err(err) => Err(AuthCliError::Keyring(format!(
+                "search Linux keyring secret: {err}"
+            ))),
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    fn native_set(&self, _secret: &str) -> Result<()> {
+        Err(AuthCliError::Keyring(
+            "no native OS keyring backend on this platform; set keyring_backend = \"file-0600\""
+                .to_owned(),
+        ))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    fn native_get(&self) -> Result<Option<SecretString>> {
+        Err(AuthCliError::Keyring(
+            "no native OS keyring backend on this platform; set keyring_backend = \"file-0600\""
+                .to_owned(),
+        ))
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    fn native_delete(&self) -> Result<()> {
+        Err(AuthCliError::Keyring(
+            "no native OS keyring backend on this platform; set keyring_backend = \"file-0600\""
+                .to_owned(),
+        ))
+    }
 }
 
+#[cfg(target_os = "linux")]
+fn canonical_linux_keyring() -> Result<linux_keyutils::KeyRing> {
+    use linux_keyutils::{KeyRing, KeyRingIdentifier};
+
+    // Always resolve the UID's shared persistent (or user) keyring rather than the
+    // per-session keyring so logins and logouts across terminal sessions see the same credential.
+    KeyRing::get_persistent(KeyRingIdentifier::Session)
+        .or_else(|_| KeyRing::get_persistent(KeyRingIdentifier::User))
+        .or_else(|_| KeyRing::from_special_id(KeyRingIdentifier::User, false))
+        .map_err(|e| AuthCliError::Keyring(format!("init Linux persistent/user keyring: {e}")))
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn build_native_store() -> Result<std::sync::Arc<keyring_core::CredentialStore>> {
     #[cfg(target_os = "macos")]
     {
@@ -313,23 +434,10 @@ fn build_native_store() -> Result<std::sync::Arc<keyring_core::CredentialStore>>
             .map(|s| s as std::sync::Arc<keyring_core::CredentialStore>)
             .map_err(|e| AuthCliError::Keyring(format!("init macOS Keychain store: {e}")))
     }
-    #[cfg(target_os = "linux")]
-    {
-        linux_keyutils_keyring_store::Store::new()
-            .map(|s| s as std::sync::Arc<keyring_core::CredentialStore>)
-            .map_err(|e| AuthCliError::Keyring(format!("init Linux keyutils store: {e}")))
-    }
     #[cfg(target_os = "windows")]
     {
         windows_native_keyring_store::Store::new()
             .map(|s| s as std::sync::Arc<keyring_core::CredentialStore>)
             .map_err(|e| AuthCliError::Keyring(format!("init Windows credential store: {e}")))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
-    {
-        Err(AuthCliError::Keyring(
-            "no native OS keyring backend on this platform; set keyring_backend = \"file-0600\""
-                .to_owned(),
-        ))
     }
 }

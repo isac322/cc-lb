@@ -9,9 +9,9 @@ use cc_lb_oidc::FederatedSigningKeyPair;
 use cc_lb_runtime_sync::federation_bootstrap::encrypt_signing_key_pkcs8;
 use cc_lb_storage_api::{
     FederationIssuerCreate, FederationIssuerRecord, FederationIssuerUpdate, FederationJitTemplate,
-    FederationMappingMode, FederationMatchClaims, FederationRuleCreate, FederationRuleRecord,
-    FederationRuleUpdate, FederationSigningKeyCreate, FederationSigningKeyRecord, SigningKeyStatus,
-    StorageError,
+    FederationJitTemplatePatch, FederationMappingMode, FederationMatchClaims,
+    FederationMatchClaimsPatch, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
+    FederationSigningKeyCreate, FederationSigningKeyRecord, SigningKeyStatus, StorageError,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -115,7 +115,7 @@ struct CreateRuleBody {
 struct UpdateRuleBody {
     expected_revision: Option<u64>,
     name: Option<String>,
-    match_claims: Option<FederationMatchClaims>,
+    match_claims: Option<FederationMatchClaimsPatch>,
     mapping_mode: Option<FederationMappingMode>,
     #[serde(
         default,
@@ -128,7 +128,7 @@ struct UpdateRuleBody {
         deserialize_with = "deserialize_double_option",
         skip_serializing_if = "Option::is_none"
     )]
-    jit_template: Option<Option<FederationJitTemplate>>,
+    jit_template: Option<Option<FederationJitTemplatePatch>>,
     token_ttl_secs: Option<u64>,
     enabled: Option<bool>,
 }
@@ -462,10 +462,12 @@ async fn update_rule(
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let update = FederationRuleUpdate {
         name: body.name,
-        match_claims: body.match_claims,
+        match_claims: None,
+        match_claims_patch: body.match_claims,
         mapping_mode: body.mapping_mode,
         target_principal_id: body.target_principal_id,
-        jit_template: body.jit_template,
+        jit_template: None,
+        jit_template_patch: body.jit_template,
         token_ttl_secs: body.token_ttl_secs,
         enabled: body.enabled,
         seeded_by_config: None,

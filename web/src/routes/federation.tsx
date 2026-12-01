@@ -517,27 +517,8 @@ export function FederationPage() {
       email: ruleModal.email.trim() || null,
       email_domain: ruleModal.emailDomain.trim() || null,
       groups_any: splitCsv(ruleModal.groupsAnyText),
-      ...(ruleModal.mode === 'edit' && ruleModal.rule?.match_claims.exact_claims
-        ? { exact_claims: ruleModal.rule.match_claims.exact_claims }
-        : {}),
       allow_unverified_email: ruleModal.allowUnverifiedEmail,
     };
-
-    const jitTemplate =
-      ruleModal.mappingMode === 'jit_human'
-        ? {
-            name_prefix: ruleModal.jitNamePrefix.trim() || null,
-            allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
-            allowed_upstreams:
-              ruleModal.mode === 'edit'
-                ? (ruleModal.rule?.jit_template?.allowed_upstreams ?? [])
-                : [],
-            default_limits:
-              ruleModal.mode === 'edit'
-                ? (ruleModal.rule?.jit_template?.default_limits ?? [])
-                : [],
-          }
-        : null;
 
     const targetPrincipalId =
       ruleModal.mappingMode === 'explicit_principal'
@@ -546,18 +527,34 @@ export function FederationPage() {
 
     try {
       if (ruleModal.mode === 'create') {
+        const createJitTemplate =
+          ruleModal.mappingMode === 'jit_human'
+            ? {
+                name_prefix: ruleModal.jitNamePrefix.trim() || null,
+                allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
+                allowed_upstreams: [],
+                default_limits: [],
+              }
+            : null;
         await createRule.mutateAsync({
           issuer_id: ruleModal.issuerId,
           name,
           match_claims: matchClaims,
           mapping_mode: ruleModal.mappingMode,
           target_principal_id: targetPrincipalId,
-          jit_template: jitTemplate,
+          jit_template: createJitTemplate,
           token_ttl_secs: ttl,
           enabled: ruleModal.enabled,
         });
         toast.success(`Created rule ${name}`);
       } else if (ruleModal.rule) {
+        const editJitTemplate =
+          ruleModal.mappingMode === 'jit_human'
+            ? {
+                name_prefix: ruleModal.jitNamePrefix.trim() || null,
+                allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
+              }
+            : null;
         await updateRule.mutateAsync({
           id: ruleModal.rule.id,
           revision: ruleModal.rule.revision,
@@ -566,7 +563,7 @@ export function FederationPage() {
             match_claims: matchClaims,
             mapping_mode: ruleModal.mappingMode,
             target_principal_id: targetPrincipalId,
-            jit_template: jitTemplate,
+            jit_template: editJitTemplate,
             token_ttl_secs: ttl,
             enabled: ruleModal.enabled,
           },

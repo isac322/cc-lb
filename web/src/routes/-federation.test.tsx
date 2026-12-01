@@ -271,7 +271,7 @@ test('handles signing key rotate and retire confirmation dialogs and 409 conflic
   });
 });
 
-test('editing an existing rule preserves exact_claims, allowed_upstreams, and default_limits', async () => {
+test('editing an existing rule omits unexposed exact_claims, allowed_upstreams, and default_limits so storage preserves them losslessly', async () => {
   const updateRuleMutateAsync = vi.fn().mockResolvedValue({
     id: 'rule_1',
     revision: 3,
@@ -344,21 +344,12 @@ test('editing an existing rule preserves exact_claims, allowed_upstreams, and de
   fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
 
   await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
-  expect(updateRuleMutateAsync).toHaveBeenCalledWith({
-    id: 'rule_1',
-    revision: 2,
-    body: expect.objectContaining({
-      match_claims: expect.objectContaining({
-        exact_claims: { hd: 'example.com', department: 'core' },
-      }),
-      jit_template: expect.objectContaining({
-        allowed_upstreams: ['00000000-0000-4000-8000-000000000099'],
-        default_limits: [
-          { kind: 'requests', window_secs: 60, cap_micros: 120 },
-        ],
-      }),
-    }),
-  });
+  const call = updateRuleMutateAsync.mock.calls[0]?.[0];
+  expect(call?.id).toBe('rule_1');
+  expect(call?.revision).toBe(2);
+  expect(call?.body?.match_claims?.exact_claims).toBeUndefined();
+  expect(call?.body?.jit_template?.allowed_upstreams).toBeUndefined();
+  expect(call?.body?.jit_template?.default_limits).toBeUndefined();
 });
 
 test('reloads latest revision inside open edit modal and distinguishes dependency 409 conflicts', async () => {

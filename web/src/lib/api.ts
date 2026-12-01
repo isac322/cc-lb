@@ -1993,12 +1993,19 @@ export interface CreateFederationRuleInput {
   enabled: boolean;
 }
 
+export interface UpdateFederationJitTemplateInput {
+  name_prefix?: string | null;
+  allowed_models?: string[];
+  allowed_upstreams?: string[];
+  default_limits?: FederationJitLimit[];
+}
+
 export interface UpdateFederationRuleInput {
   name?: string;
   match_claims?: FederationMatchClaims;
   mapping_mode?: FederationMappingMode;
   target_principal_id?: string | null;
-  jit_template?: FederationJitTemplate | null;
+  jit_template?: UpdateFederationJitTemplateInput | null;
   token_ttl_secs?: number;
   enabled?: boolean;
 }

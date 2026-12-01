@@ -316,16 +316,16 @@ impl FederationStore for PostgresStorage {
             )));
         }
 
-        let name = update.name.unwrap_or(current.name);
-        let match_claims = update.match_claims.unwrap_or(current.match_claims);
-        let mapping_mode = update.mapping_mode.unwrap_or(current.mapping_mode);
-        let target_principal_id = update
-            .target_principal_id
-            .unwrap_or(current.target_principal_id);
-        let jit_template = update.jit_template.unwrap_or(current.jit_template);
-        let token_ttl_secs = update.token_ttl_secs.unwrap_or(current.token_ttl_secs);
-        let enabled = update.enabled.unwrap_or(current.enabled);
-        let seeded_by_config = update.seeded_by_config.unwrap_or(current.seeded_by_config);
+        let cc_lb_storage_api::federation::ResolvedFederationRuleFields {
+            name,
+            match_claims,
+            mapping_mode,
+            target_principal_id,
+            jit_template,
+            token_ttl_secs,
+            enabled,
+            seeded_by_config,
+        } = update.resolve_fields(&current);
 
         validate_federation_rule_fields(
             &name,

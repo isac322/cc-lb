@@ -127,6 +127,77 @@ where
         ensure!(rule.revision == 0);
         ensure!(storage.list_federation_rules(Some(&issuer.id)).await?.len() == 1);
 
+        let upstream_id = Uuid::new_v4();
+        let high_precision_cap = 9_007_199_254_740_993_i64;
+        let jit_rule = storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some("rule-patch-conformance".to_owned()),
+                    issuer_id: issuer.id.clone(),
+                    name: "jit-before".to_owned(),
+                    match_claims: FederationMatchClaims {
+                        email_domain: Some("example.com".to_owned()),
+                        exact_claims: [("hd".to_owned(), "example.com".to_owned())].into(),
+                        ..Default::default()
+                    },
+                    mapping_mode: FederationMappingMode::JitHuman,
+                    target_principal_id: None,
+                    jit_template: Some(FederationJitTemplate {
+                        name_prefix: Some("before-".to_owned()),
+                        allowed_models: vec!["claude-sonnet-4-5".to_owned()],
+                        allowed_upstreams: vec![upstream_id],
+                        default_limits: vec![cc_lb_storage_api::Limit {
+                            kind: cc_lb_storage_api::LimitKind::InputTokens,
+                            window_secs: 3600,
+                            cap_micros: high_precision_cap,
+                        }],
+                    }),
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                BASE_TS + 12,
+            )
+            .await?;
+        let patched_jit = storage
+            .update_federation_rule(
+                &jit_rule.id,
+                0,
+                FederationRuleUpdate {
+                    name: Some("jit-after".to_owned()),
+                    match_claims_patch: Some(cc_lb_storage_api::FederationMatchClaimsPatch {
+                        groups_any: Some(vec!["eng".to_owned()]),
+                        ..Default::default()
+                    }),
+                    jit_template_patch: Some(Some(cc_lb_storage_api::FederationJitTemplatePatch {
+                        name_prefix: Some(Some("after-".to_owned())),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+                BASE_TS + 14,
+            )
+            .await?
+            .expect("jit rule updated");
+        ensure!(patched_jit.name == "jit-after");
+        ensure!(
+            patched_jit
+                .match_claims
+                .exact_claims
+                .get("hd")
+                .map(String::as_str)
+                == Some("example.com")
+        );
+        ensure!(patched_jit.match_claims.groups_any == vec!["eng"]);
+        let tpl = patched_jit.jit_template.expect("jit template preserved");
+        ensure!(tpl.name_prefix.as_deref() == Some("after-"));
+        ensure!(tpl.allowed_models == vec!["claude-sonnet-4-5"]);
+        ensure!(tpl.allowed_upstreams == vec![upstream_id]);
+        ensure!(
+            tpl.default_limits.len() == 1 && tpl.default_limits[0].cap_micros == high_precision_cap
+        );
+        ensure!(storage.delete_federation_rule(&jit_rule.id, 1).await?);
+
         let updated_rule = storage
             .update_federation_rule(
                 &rule.id,

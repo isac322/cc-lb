@@ -354,6 +354,16 @@ fn is_real_secondary_conflict(primary: &str, secondary: &str) -> bool {
     is_compact_jwt_candidate(primary) || is_real_credential_shape(secondary)
 }
 
+fn parse_bearer_credential(value: &str) -> Option<&str> {
+    let trimmed = value.trim_start_matches(' ');
+    let (scheme, rest) = trimmed.split_once(' ')?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return None;
+    }
+    let credential = rest.trim_start_matches(' ');
+    (!credential.is_empty()).then_some(credential)
+}
+
 fn extract_credential(headers: &http::HeaderMap) -> Result<&str, BuiltinAuthError> {
     let x_api_key = single_distinct_header(headers, "x-api-key")?;
     let x_goog_api_key = single_distinct_header(headers, "x-goog-api-key")?;
@@ -367,10 +377,7 @@ fn extract_credential(headers: &http::HeaderMap) -> Result<&str, BuiltinAuthErro
     };
 
     let authorization = single_distinct_header(headers, http::header::AUTHORIZATION)?;
-    let bearer = authorization.and_then(|value| {
-        let (scheme, credential) = value.split_once(' ')?;
-        scheme.eq_ignore_ascii_case("Bearer").then_some(credential)
-    });
+    let bearer = authorization.and_then(parse_bearer_credential);
 
     if let (Some(primary_cred), Some(bearer_cred)) = (primary, bearer)
         && primary_cred != bearer_cred
@@ -1254,5 +1261,68 @@ mod tests {
                 .await,
         );
         assert_eq!(err, BuiltinAuthError::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn bearer_header_normalizes_multiple_spaces_per_rfc6750() {
+        let generated = secret::generate_new();
+        let other = secret::generate_new();
+        let (authn, _) = api_key_authn(LookupAction::Return(Box::new(Some((
+            "principal-1".to_owned(),
+            generated.key_id.clone(),
+            active_record(&generated),
+        )))));
+        let view = principal_view(true);
+
+        // 1. Standalone Authorization with multiple spaces after Bearer authenticates.
+        let mut multi_space = HeaderMap::new();
+        multi_space.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer   {}", generated.plaintext.expose())).unwrap(),
+        );
+        let ok = authn
+            .authenticate(&multi_space, &view)
+            .await
+            .expect("multi-space Bearer header should authenticate");
+        assert_eq!(ok.key_id, generated.key_id);
+
+        // 2. Different secondary managed Bearer with multiple spaces is rejected as a conflict.
+        let mut conflicting = HeaderMap::new();
+        conflicting.insert(
+            "x-api-key",
+            HeaderValue::from_str(generated.plaintext.expose()).unwrap(),
+        );
+        conflicting.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer   {}", other.plaintext.expose())).unwrap(),
+        );
+        assert_eq!(
+            authn_error(authn.authenticate(&conflicting, &view).await),
+            BuiltinAuthError::InvalidFormat
+        );
+
+        // 3. Matching secondary federated JWT Bearer with multiple spaces is allowed.
+        use cc_lb_clock::Clock as _;
+        let now = unix_secs(cc_lb_clock::SystemClock.now());
+        let key_pair = cc_lb_oidc::FederatedSigningKeyPair::generate("kid-1".to_owned()).unwrap();
+        let jwt = key_pair
+            .sign(&federated_claims("principal-1", now))
+            .unwrap();
+        let verifier = cc_lb_oidc::FederatedTokenVerifier::with_keys(
+            "cc-lb",
+            HashMap::from([("kid-1".to_owned(), Arc::new(key_pair.verifying_key()))]),
+        );
+        let fed_view = principal_view(true).with_federation_verifier(Arc::new(verifier));
+        let mut matching = HeaderMap::new();
+        matching.insert("x-api-key", HeaderValue::from_str(&jwt).unwrap());
+        matching.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer   {jwt}")).unwrap(),
+        );
+        let auth_ok = authn
+            .authenticate(&matching, &fed_view)
+            .await
+            .expect("matching multi-space federated JWT Bearer should authenticate");
+        assert_eq!(auth_ok.principal_id, "principal-1");
     }
 }

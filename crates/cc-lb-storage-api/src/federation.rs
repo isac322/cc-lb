@@ -130,18 +130,177 @@ pub struct FederationRuleCreate {
     pub seeded_by_config: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct FederationMatchClaimsPatch {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sub_exact: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub sub_prefix: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub email: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub email_domain: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub groups_any: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_claims: Option<BTreeMap<String, String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_unverified_email: Option<bool>,
+}
+
+impl FederationMatchClaims {
+    /// Applies a partial patch onto `self`, preserving untouched fields.
+    #[must_use]
+    pub fn apply_patch(mut self, patch: FederationMatchClaimsPatch) -> Self {
+        if let Some(sub_exact) = patch.sub_exact {
+            self.sub_exact = sub_exact;
+        }
+        if let Some(sub_prefix) = patch.sub_prefix {
+            self.sub_prefix = sub_prefix;
+        }
+        if let Some(email) = patch.email {
+            self.email = email;
+        }
+        if let Some(email_domain) = patch.email_domain {
+            self.email_domain = email_domain;
+        }
+        if let Some(groups_any) = patch.groups_any {
+            self.groups_any = groups_any;
+        }
+        if let Some(exact_claims) = patch.exact_claims {
+            self.exact_claims = exact_claims;
+        }
+        if let Some(allow_unverified_email) = patch.allow_unverified_email {
+            self.allow_unverified_email = allow_unverified_email;
+        }
+        self
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct FederationJitTemplatePatch {
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub name_prefix: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_models: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_upstreams: Option<Vec<Uuid>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_limits: Option<Vec<Limit>>,
+}
+
+impl FederationJitTemplate {
+    /// Applies a partial patch onto `self`, preserving untouched fields such as exact `i64` limits.
+    #[must_use]
+    pub fn apply_patch(mut self, patch: FederationJitTemplatePatch) -> Self {
+        if let Some(name_prefix) = patch.name_prefix {
+            self.name_prefix = name_prefix;
+        }
+        if let Some(allowed_models) = patch.allowed_models {
+            self.allowed_models = allowed_models;
+        }
+        if let Some(allowed_upstreams) = patch.allowed_upstreams {
+            self.allowed_upstreams = allowed_upstreams;
+        }
+        if let Some(default_limits) = patch.default_limits {
+            self.default_limits = default_limits;
+        }
+        self
+    }
+}
+
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct FederationRuleUpdate {
     pub name: Option<String>,
     pub match_claims: Option<FederationMatchClaims>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub match_claims_patch: Option<FederationMatchClaimsPatch>,
     pub mapping_mode: Option<FederationMappingMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_principal_id: Option<Option<Uuid>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jit_template: Option<Option<FederationJitTemplate>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jit_template_patch: Option<Option<FederationJitTemplatePatch>>,
     pub token_ttl_secs: Option<u64>,
     pub enabled: Option<bool>,
     pub seeded_by_config: Option<bool>,
+}
+
+/// Merged federation rule fields produced by applying [`FederationRuleUpdate`] to a stored record.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedFederationRuleFields {
+    pub name: String,
+    pub match_claims: FederationMatchClaims,
+    pub mapping_mode: FederationMappingMode,
+    pub target_principal_id: Option<Uuid>,
+    pub jit_template: Option<FederationJitTemplate>,
+    pub token_ttl_secs: u64,
+    pub enabled: bool,
+    pub seeded_by_config: bool,
+}
+
+impl FederationRuleUpdate {
+    /// Resolves updated rule fields against `current`, applying any nested patches without clobbering omitted subfields.
+    #[must_use]
+    pub fn resolve_fields(self, current: &FederationRuleRecord) -> ResolvedFederationRuleFields {
+        let mut match_claims = self
+            .match_claims
+            .unwrap_or_else(|| current.match_claims.clone());
+        if let Some(patch) = self.match_claims_patch {
+            match_claims = match_claims.apply_patch(patch);
+        }
+
+        let mut jit_template = match self.jit_template {
+            Some(explicit) => explicit,
+            None => current.jit_template.clone(),
+        };
+        if let Some(patch_opt) = self.jit_template_patch {
+            jit_template =
+                patch_opt.map(|patch| jit_template.unwrap_or_default().apply_patch(patch));
+        }
+
+        ResolvedFederationRuleFields {
+            name: self.name.unwrap_or_else(|| current.name.clone()),
+            match_claims,
+            mapping_mode: self.mapping_mode.unwrap_or(current.mapping_mode),
+            target_principal_id: self
+                .target_principal_id
+                .unwrap_or(current.target_principal_id),
+            jit_template,
+            token_ttl_secs: self.token_ttl_secs.unwrap_or(current.token_ttl_secs),
+            enabled: self.enabled.unwrap_or(current.enabled),
+            seeded_by_config: self.seeded_by_config.unwrap_or(current.seeded_by_config),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
