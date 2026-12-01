@@ -3,7 +3,7 @@
 Captured against the built Admin Web SPA served with strictly synthetic local QA fixtures (`qa.example`, `agent.example`, `127.0.0.1:19182`, `fed-dev-82217924`) via authenticated local reverse proxies:
 
 - **Before (`baseSource`)**: `b0b4e9ea6c2fb089ddad7020ea21d1fb2820ed9d` (`origin/master`)
-- **After (`afterSource`)**: `a6e5661de8cd3d480a698b9aeab782d2710ef290` (after mobile card reflow fix for `web/src/routes/federation.tsx` and `web/src/routes/principals.tsx`; only this visual evidence directory follows)
+- **After (`afterSource`)**: `2eec953e629684ad65745289837aea708e78227b` (after narrow-card `min-w-0` + `overflow-wrap: anywhere` fix in `web/src/routes/federation.tsx`; only this visual evidence directory follows)
 
 ## Captures
 
