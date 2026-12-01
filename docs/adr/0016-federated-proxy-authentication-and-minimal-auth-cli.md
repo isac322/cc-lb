@@ -67,7 +67,7 @@ Ship client-side token acquisition in a separate lightweight workspace crate (`c
   - JSON & memory safety: Workspace `serde` + `serde_json`, `secrecy` (zeroize on drop), and Rust stdlib `std::fs::File::lock`.
 - **Dynamic linking & keyring boundary**:
   - Never link `openssl`, `libdbus`, `libsecret`, `libsqlite3`, or `libcurl`.
-  - **Linux**: Support static `*-unknown-linux-musl` builds (0 dynamic libraries) and `libc`-only glibc builds. Desktop keyring uses `keyring-core` with `zbus-secret-service-keyring-store` (`crypto-rust`), speaking D-Bus over the Unix socket in pure Rust without `libdbus` or `libsecret`; headless/SSH falls back to kernel `keyctl` or explicit opt-in `0600` storage.
+  - **Linux**: Support static `*-unknown-linux-musl` builds (0 dynamic libraries) and `libc`-only glibc builds. Kernel keyring uses `keyring-core` with `linux-keyutils-keyring-store` (`keyctl` via `libc` syscalls, without `libdbus` or `libsecret`), with explicit opt-in `0600` file storage for environments without persistent session keyrings.
   - **macOS**: Use `apple-native-keyring-store` (`Security.framework`) for signed releases, with an optional `/usr/bin/security` stdin delegation backend for unsigned/Nix local builds.
   - **Windows**: Use `windows-native-keyring-store` (system Win32 DLLs only).
   - **Lazy keyring initialization**: Profiles using external assertion commands (`cloudflared`, `gcloud`, etc.) or assertion files store no long-lived secrets and skip keyring initialization entirely, caching only the short-lived `cc-lb` JWT in a `0700`/`0600` runtime directory (`$XDG_RUNTIME_DIR` where available) via `O_NOFOLLOW`, UID/mode checks, atomic temp-file rename, and `File::lock`.

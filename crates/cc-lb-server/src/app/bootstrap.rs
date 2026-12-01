@@ -323,20 +323,28 @@ pub(super) async fn serve_runtime(
     let proxy_shutdown = signals.subscribe();
     let mut proxy = if let Some(tls_state) = tls_state {
         tokio::spawn(async move {
+            use axum::serve::ListenerExt as _;
             let proxy_listener = ReloadableListener::with_handshake_timeout(
                 proxy_listener,
                 tls_state,
                 tls_handshake_timeout,
-            );
-            axum::serve(proxy_listener, router)
-                .with_graceful_shutdown(signal::wait_for_shutdown(proxy_shutdown))
-                .await
+            )
+            .tap_io(|_| {});
+            axum::serve(
+                proxy_listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(signal::wait_for_shutdown(proxy_shutdown))
+            .await
         })
     } else {
         tokio::spawn(async move {
-            axum::serve(proxy_listener, router)
-                .with_graceful_shutdown(signal::wait_for_shutdown(proxy_shutdown))
-                .await
+            axum::serve(
+                proxy_listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(signal::wait_for_shutdown(proxy_shutdown))
+            .await
         })
     };
 

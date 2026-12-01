@@ -35,7 +35,11 @@ import {
   TableHeadCell,
   TableRow,
 } from '../components/ui/Table';
-import { ApiError, apiErrorDetail } from '../lib/api';
+import {
+  ApiError,
+  apiErrorDetail,
+  type FederationMatchClaims,
+} from '../lib/api';
 import {
   type FederationExternalIdentity,
   type FederationIssuer,
@@ -366,12 +370,15 @@ export function FederationPage() {
       return;
     }
 
-    const matchClaims = {
+    const matchClaims: FederationMatchClaims = {
       sub_exact: ruleModal.subExact.trim() || null,
       sub_prefix: ruleModal.subPrefix.trim() || null,
       email: ruleModal.email.trim() || null,
       email_domain: ruleModal.emailDomain.trim() || null,
       groups_any: splitCsv(ruleModal.groupsAnyText),
+      ...(ruleModal.mode === 'edit' && ruleModal.rule?.match_claims.exact_claims
+        ? { exact_claims: ruleModal.rule.match_claims.exact_claims }
+        : {}),
       allow_unverified_email: ruleModal.allowUnverifiedEmail,
     };
 
@@ -380,8 +387,14 @@ export function FederationPage() {
         ? {
             name_prefix: ruleModal.jitNamePrefix.trim() || null,
             allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
-            allowed_upstreams: [],
-            default_limits: [],
+            allowed_upstreams:
+              ruleModal.mode === 'edit'
+                ? (ruleModal.rule?.jit_template?.allowed_upstreams ?? [])
+                : [],
+            default_limits:
+              ruleModal.mode === 'edit'
+                ? (ruleModal.rule?.jit_template?.default_limits ?? [])
+                : [],
           }
         : null;
 

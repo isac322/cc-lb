@@ -192,15 +192,23 @@ impl OidcSecretStore {
         use std::io::Write;
         use std::process::{Command, Stdio};
 
-        if secret.contains('\n') || secret.contains('\r') || secret.contains('\0') {
+        let account = self.account_name();
+        if secret.contains('\n')
+            || secret.contains('\r')
+            || secret.contains('\0')
+            || account.contains('\n')
+            || account.contains('\r')
+            || account.contains('\0')
+        {
             return Err(AuthCliError::Keyring(
-                "secret contains invalid control characters for security CLI".to_owned(),
+                "secret or profile name contains invalid control characters for security CLI"
+                    .to_owned(),
             ));
         }
+        let escaped_account = account.replace('\\', "\\\\").replace('"', "\\\"");
         let escaped_secret = secret.replace('\\', "\\\\").replace('"', "\\\"");
         let cmd_line = format!(
-            "add-generic-password -U -s \"{SERVICE_NAME}\" -a \"{}\" -w \"{escaped_secret}\"\n",
-            self.account_name()
+            "add-generic-password -U -s \"{SERVICE_NAME}\" -a \"{escaped_account}\" -w \"{escaped_secret}\"\n"
         );
         let mut child = Command::new("/usr/bin/security")
             .arg("-i")
@@ -321,9 +329,6 @@ fn build_native_store() -> Result<std::sync::Arc<keyring_core::CredentialStore>>
     }
     #[cfg(target_os = "linux")]
     {
-        if let Ok(store) = zbus_secret_service_keyring_store::Store::new() {
-            return Ok(store as std::sync::Arc<keyring_core::CredentialStore>);
-        }
         linux_keyutils_keyring_store::Store::new()
             .map(|s| s as std::sync::Arc<keyring_core::CredentialStore>)
             .map_err(|e| AuthCliError::Keyring(format!("init Linux keyutils store: {e}")))

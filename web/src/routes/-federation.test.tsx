@@ -270,3 +270,93 @@ test('handles signing key rotate and retire confirmation dialogs and 409 conflic
     expect(screen.getByText('Revision conflict')).toBeDefined();
   });
 });
+
+test('editing an existing rule preserves exact_claims, allowed_upstreams, and default_limits', async () => {
+  const updateRuleMutateAsync = vi.fn().mockResolvedValue({
+    id: 'rule_1',
+    revision: 3,
+  });
+  vi.mocked(queries.useUpdateFederationRule).mockReturnValue({
+    mutate: vi.fn(),
+    mutateAsync: updateRuleMutateAsync,
+    isPending: false,
+  } as never);
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'rule_1',
+          issuer_id: 'fdis_1',
+          name: 'Engineering JIT',
+          match_claims: {
+            email_domain: 'example.com',
+            groups_any: ['eng'],
+            exact_claims: { hd: 'example.com', department: 'core' },
+            allow_unverified_email: false,
+          },
+          mapping_mode: 'jit_human',
+          jit_template: {
+            name_prefix: 'eng',
+            allowed_models: ['claude-sonnet-4-5'],
+            allowed_upstreams: ['00000000-0000-4000-8000-000000000099'],
+            default_limits: [
+              { kind: 'requests', window_secs: 60, cap_micros: 120 },
+            ],
+          },
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: true,
+          revision: 2,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+  fireEvent.click(editButtons[1] as HTMLElement);
+  fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
+
+  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
+  expect(updateRuleMutateAsync).toHaveBeenCalledWith({
+    id: 'rule_1',
+    revision: 2,
+    body: expect.objectContaining({
+      match_claims: expect.objectContaining({
+        exact_claims: { hd: 'example.com', department: 'core' },
+      }),
+      jit_template: expect.objectContaining({
+        allowed_upstreams: ['00000000-0000-4000-8000-000000000099'],
+        default_limits: [
+          { kind: 'requests', window_secs: 60, cap_micros: 120 },
+        ],
+      }),
+    }),
+  });
+});

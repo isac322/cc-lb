@@ -309,7 +309,7 @@ impl FederationService {
             Ok(Some(issuer)) if issuer.enabled => issuer,
             Ok(_) => {
                 return Err(self.record_failure(
-                    TokenExchangeError::InvalidGrant("unknown or disabled federation issuer"),
+                    TokenExchangeError::InvalidGrant("invalid OIDC assertion"),
                     Some(&unverified_iss),
                     None,
                 ));

@@ -1751,3 +1751,121 @@ async fn federated_postgres_multi_replica_and_split_mode_propagation() {
     upstream_task.abort();
     let _ = db.drop().await;
 }
+
+#[tokio::test]
+async fn federated_token_exchange_rate_limit_isolated_per_peer_ip() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use axum::http::Request;
+    use cc_lb_aead::AeadService;
+    use cc_lb_config::{AdminAuthProviderConfig, Config, StorageConfig};
+    use cc_lb_server::app::build_app_with_storage;
+    use std::net::SocketAddr;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+    use tower::ServiceExt as _;
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let dir = tempfile::tempdir().unwrap();
+    let sqlite_path = dir.path().join("rate_limit_ip.sqlite");
+    let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+    let storage = cc_lb_storage_sqlite::open_sqlite(
+        &format!("sqlite://{}", sqlite_path.display()),
+        clock.clone(),
+    )
+    .await
+    .unwrap();
+    use cc_lb_storage_api::MetaStore as _;
+    storage.initialize().await.unwrap();
+
+    let mut cfg = Config::default();
+    cfg.listener.proxy_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.listener.admin_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.storage = StorageConfig::Sqlite {
+        path: sqlite_path.clone(),
+    };
+    cfg.admin.auth.providers = vec![AdminAuthProviderConfig::StaticToken {
+        id: "test".to_owned(),
+        token_env: common::TEST_NONEMPTY_ENV.to_owned(),
+    }];
+
+    let storage_arc: Arc<dyn cc_lb_storage_api::Storage> = Arc::new(storage.clone());
+    let managed_arc: Arc<dyn cc_lb_storage_api::ManagedKeyStore> = Arc::new(storage);
+    let aead = Arc::new(AeadService::from_master_key([0u8; 32]));
+    let app = build_app_with_storage(cfg, None, managed_arc, storage_arc, aead, clock)
+        .await
+        .expect("build app for per-ip rate limit test");
+
+    let peer_a = SocketAddr::from(([198, 51, 100, 1], 40001));
+    let peer_b = SocketAddr::from(([198, 51, 100, 2], 40002));
+    let make_req = |peer: SocketAddr| {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/oauth/token")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"not-a-jwt"}"#,
+            ))
+            .unwrap();
+        req.extensions_mut().insert(ConnectInfo(peer));
+        req
+    };
+
+    for i in 0..20 {
+        let resp = app.router.clone().oneshot(make_req(peer_a)).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            400,
+            "peer_a burst request {i} should fail validation before rate limit"
+        );
+    }
+    let blocked_a = app.router.clone().oneshot(make_req(peer_a)).await.unwrap();
+    assert_eq!(blocked_a.status(), 429, "peer_a 21st request must hit 429");
+    assert!(blocked_a.headers().contains_key("retry-after"));
+
+    // Distinct peer_b must have its own independent rate-limit bucket (not 429).
+    let resp_b = app.router.clone().oneshot(make_req(peer_b)).await.unwrap();
+    assert_eq!(
+        resp_b.status(),
+        400,
+        "peer_b must not be throttled by peer_a's exhausted bucket"
+    );
+
+    // Also verify into_make_service_with_connect_info::<SocketAddr>() over real TCP (127.0.0.1).
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn({
+        let router = app.router.clone();
+        async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+        }
+    });
+    let client = reqwest::Client::new();
+    for i in 0..20 {
+        let r = client
+            .post(format!("http://{addr}/v1/oauth/token"))
+            .json(&json!({
+                "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+                "assertion": "not-a-jwt"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 400, "loopback tcp burst {i} before 429");
+    }
+    let r21 = client
+        .post(format!("http://{addr}/v1/oauth/token"))
+        .json(&json!({
+            "grant_type": "urn:ietf:params:oauth:grant-type:jwt-bearer",
+            "assertion": "not-a-jwt"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r21.status(), 429);
+    srv.abort();
+}

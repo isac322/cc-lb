@@ -301,18 +301,21 @@ fn single_distinct_header<'a>(
     Ok(selected)
 }
 
-fn is_real_bearer_conflict(primary: &str, bearer: &str) -> bool {
-    is_compact_jwt_candidate(primary)
-        || is_compact_jwt_candidate(bearer)
-        || bearer.starts_with("cclb_")
-        || bearer.starts_with("sk-cclb-")
+fn is_real_credential_shape(value: &str) -> bool {
+    is_compact_jwt_candidate(value) || value.starts_with("cclb_") || value.starts_with("sk-cclb-")
+}
+
+fn is_real_secondary_conflict(primary: &str, secondary: &str) -> bool {
+    is_compact_jwt_candidate(primary) || is_real_credential_shape(secondary)
 }
 
 fn extract_credential(headers: &http::HeaderMap) -> Result<&str, BuiltinAuthError> {
     let x_api_key = single_distinct_header(headers, "x-api-key")?;
     let x_goog_api_key = single_distinct_header(headers, "x-goog-api-key")?;
     let primary = match (x_api_key, x_goog_api_key) {
-        (Some(a), Some(b)) if a != b => return Err(BuiltinAuthError::InvalidFormat),
+        (Some(a), Some(b)) if a != b && is_real_secondary_conflict(a, b) => {
+            return Err(BuiltinAuthError::InvalidFormat);
+        }
         (Some(a), _) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
@@ -326,7 +329,7 @@ fn extract_credential(headers: &http::HeaderMap) -> Result<&str, BuiltinAuthErro
 
     if let (Some(primary_cred), Some(bearer_cred)) = (primary, bearer)
         && primary_cred != bearer_cred
-        && is_real_bearer_conflict(primary_cred, bearer_cred)
+        && is_real_secondary_conflict(primary_cred, bearer_cred)
     {
         return Err(BuiltinAuthError::InvalidFormat);
     }
@@ -969,7 +972,7 @@ mod tests {
             BuiltinAuthError::InvalidFormat
         );
 
-        // 5. Conflicting x-api-key and x-goog-api-key -> InvalidFormat
+        // 5. Conflicting real x-api-key and x-goog-api-key -> InvalidFormat
         let mut cross_primary = HeaderMap::new();
         cross_primary.insert("x-api-key", jwt1.parse().unwrap());
         cross_primary.insert("x-goog-api-key", jwt2.parse().unwrap());
@@ -977,6 +980,25 @@ mod tests {
             authn_error(authn.authenticate(&cross_primary, &view).await),
             BuiltinAuthError::InvalidFormat
         );
+
+        let mut cross_static = HeaderMap::new();
+        cross_static.insert("x-api-key", generated.plaintext.expose().parse().unwrap());
+        cross_static.insert("x-goog-api-key", "cclb_other_key".parse().unwrap());
+        assert_eq!(
+            authn_error(authn.authenticate(&cross_static, &view).await),
+            BuiltinAuthError::InvalidFormat
+        );
+
+        // 5b. Valid x-api-key with non-credential dummy x-goog-api-key + Bearer -> x-api-key still wins
+        let mut dummy_secondary = HeaderMap::new();
+        dummy_secondary.insert("x-api-key", generated.plaintext.expose().parse().unwrap());
+        dummy_secondary.insert("x-goog-api-key", "client-google-secret".parse().unwrap());
+        dummy_secondary.insert("authorization", "Bearer client-secret".parse().unwrap());
+        let dummy_ok = authn
+            .authenticate(&dummy_secondary, &view)
+            .await
+            .expect("dummy secondary headers should not conflict with real x-api-key");
+        assert_eq!(dummy_ok.principal_id, "principal-1");
 
         // 6. Identical dual JWT headers -> succeeds
         let same_ok = authn
