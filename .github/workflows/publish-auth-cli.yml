@@ -61,7 +61,7 @@ jobs:
       source_sha: ${{ steps.meta.outputs.source_sha }}
       source_epoch: ${{ steps.meta.outputs.source_epoch }}
       rust_version: ${{ steps.meta.outputs.rust_version }}
-      dry_run: ${{ steps.meta.outputs.dry_run }}
+      publish_authorized: ${{ steps.pre.outputs.publish_authorized }}
     steps:
       - name: Determine initial checkout ref
         id: pre
@@ -77,19 +77,14 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          publish_authorized="false"
           if [ "$EVENT_NAME" = "pull_request" ]; then
-            dry_run="true"
             checkout_ref="$GITHUB_SHA_VAL"
           else
             run_path=$(gh api "/repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID_VAL}" --jq '.path // empty')
-            if [ "$run_path" != ".github/workflows/release-server.yml" ]; then
-              dry_run="true"
-            else
-              dry_run="${INPUT_DRY_RUN:-true}"
-            fi
-            if [ "$dry_run" != "true" ]; then
-              if [ -z "$INPUT_VERSION" ] || [ -z "$INPUT_SOURCE_REF" ]; then
-                echo "::error::version and source_ref are required when dry_run is false"
+            if [ "$INPUT_DRY_RUN" = "false" ] && [ "$run_path" = ".github/workflows/release-server.yml" ]; then
+              if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "::error::invalid release version '$INPUT_VERSION'"
                 exit 1
               fi
               expected_tag="cc-lb-v$INPUT_VERSION"
@@ -97,13 +92,18 @@ jobs:
                 echo "::error::source_ref '$INPUT_SOURCE_REF' must equal '$expected_tag'"
                 exit 1
               fi
+              publish_authorized="true"
               # Fully qualify the tag ref so same-named branches cannot shadow it.
               checkout_ref="refs/tags/$expected_tag"
             else
               checkout_ref="${INPUT_SOURCE_REF:-$GITHUB_REF_VAL}"
             fi
           fi
-          printf 'dry_run=%s\ncheckout_ref=%s\n' "$dry_run" "$checkout_ref" >> "$GITHUB_OUTPUT"
+          if [[ ! "$checkout_ref" =~ ^[^[:space:]]+$ ]]; then
+            echo "::error::invalid checkout_ref '$checkout_ref'"
+            exit 1
+          fi
+          printf 'publish_authorized=%s\ncheckout_ref=%s\n' "$publish_authorized" "$checkout_ref" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@v7
         with:
@@ -113,7 +113,7 @@ jobs:
       - name: Resolve immutable source SHA and versions
         id: meta
         env:
-          DRY_RUN: ${{ steps.pre.outputs.dry_run }}
+          PUBLISH_AUTHORIZED: ${{ steps.pre.outputs.publish_authorized }}
           INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
@@ -121,12 +121,8 @@ jobs:
           source_epoch=$(git log -1 --format=%ct HEAD)
           actual_version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           rust_version=$(sed -n -E 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          if [ -z "$actual_version" ] || [ -z "$rust_version" ] || [ -z "$source_sha" ] || [ -z "$source_epoch" ]; then
-            echo "::error::failed to parse workspace version, rust-toolchain.toml channel, source SHA, or epoch"
-            exit 1
-          fi
 
-          if [ "$DRY_RUN" != "true" ]; then
+          if [ "$PUBLISH_AUTHORIZED" = "true" ]; then
             version="$INPUT_VERSION"
             if [ "$actual_version" != "$version" ]; then
               echo "::error::checked-out workspace version '$actual_version' does not match requested '$version'"
@@ -136,13 +132,30 @@ jobs:
             version="${INPUT_VERSION:-$actual_version}"
           fi
 
-          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\ndry_run=%s\n' \
-            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" "$DRY_RUN" >> "$GITHUB_OUTPUT"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid resolved version '$version'"
+            exit 1
+          fi
+          if [[ ! "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::invalid resolved source_sha '$source_sha'"
+            exit 1
+          fi
+          if [[ ! "$source_epoch" =~ ^[0-9]+$ ]]; then
+            echo "::error::invalid resolved source_epoch '$source_epoch'"
+            exit 1
+          fi
+          if [[ ! "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::invalid rust_version '$rust_version'"
+            exit 1
+          fi
+
+          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\n' \
+            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" >> "$GITHUB_OUTPUT"
 
   resolve_bundle:
     name: resolve draft recovery bundle
     needs: validate
-    if: needs.validate.outputs.dry_run != 'true'
+    if: github.event_name != 'pull_request' && needs.validate.outputs.publish_authorized == 'true'
     runs-on: ubuntu-slim
     permissions:
       contents: write
@@ -157,11 +170,24 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
           EXPECTED_TAG: ${{ needs.validate.outputs.tag }}
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
+          run_path=$(gh api "/repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID_VAL}" --jq '.path // empty')
+          if [ "$run_path" != ".github/workflows/release-server.yml" ]; then
+            echo "::error::unauthorized caller workflow path '$run_path'"
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+            || [ "$EXPECTED_TAG" != "cc-lb-v${VERSION}" ] \
+            || [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::invalid validated release inputs"
+            exit 1
+          fi
+
           persisted_artifact_id=""
           persisted_artifact_digest=""
           use_persisted_bundle="false"
@@ -525,15 +551,79 @@ jobs:
           path: ${{ runner.temp }}/out-${{ matrix.target }}/cc-lb-auth-v${{ needs.validate.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
           if-no-files-found: error
 
+  verify:
+    name: checksum & installer verify
+    needs: [validate, build]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.validate.outputs.publish_authorized != 'true' && needs.build.result == 'success' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: auth-cli-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archive set and SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "::error::missing expected release archive dist/$f"
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            LC_ALL=C sha256sum "${expected[@]}" > "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+            sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+          cat "dist/cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+
+      - name: Verify install-auth.sh against built Linux musl archive
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/test-install-auth.sh --archive-dir "$PWD/dist" --version "$VERSION"
+
   publish:
-    name: checksum, installer test & release upload
+    name: publish draft CLI assets
     needs: [validate, resolve_bundle, build]
-    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.resolve_bundle.result == 'skipped' || needs.resolve_bundle.result == 'success') && (needs.resolve_bundle.outputs.use_persisted_bundle == 'true' || needs.build.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.validate.result == 'success' && needs.validate.outputs.publish_authorized == 'true' && needs.resolve_bundle.result == 'success' && (needs.resolve_bundle.outputs.use_persisted_bundle == 'true' || needs.build.result == 'success') }}
     runs-on: ubuntu-26.04
     permissions:
       contents: write
       actions: read
     steps:
+      - name: Verify authorized release caller
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          run_path=$(gh api "/repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID_VAL}" --jq '.path // empty')
+          if [ "$run_path" != ".github/workflows/release-server.yml" ]; then
+            echo "::error::unauthorized caller workflow path '$run_path'"
+            exit 1
+          fi
+
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
@@ -629,7 +719,7 @@ jobs:
 
       - name: Persist verified release bundle before upload
         id: persist_bundle
-        if: needs.validate.outputs.dry_run != 'true' && needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
+        if: needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
         uses: actions/upload-artifact@v7
         with:
           name: verified-auth-cli-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.source_sha }}
@@ -640,7 +730,7 @@ jobs:
           if-no-files-found: error
 
       - name: Record persisted bundle provenance on draft Release
-        if: needs.validate.outputs.dry_run != 'true' && needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
+        if: needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -704,7 +794,6 @@ jobs:
             gh api -X PATCH "/repos/${GH_REPO}/releases/${release_id}" --input - >/dev/null
 
       - name: Upload cc-lb-auth assets to draft Release
-        if: needs.validate.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
