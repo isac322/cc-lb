@@ -53,7 +53,7 @@ jobs:
     name: validate release inputs
     runs-on: ubuntu-slim
     permissions:
-      contents: read
+      contents: write
       actions: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -145,46 +145,77 @@ jobs:
           persisted_artifact_digest=""
           use_persisted_bundle="false"
           if [ "$DRY_RUN" != "true" ]; then
-            bundle_name="verified-auth-cli-cc-lb-v${version}-${source_sha}"
-            if artifacts_json=$(gh api --paginate "/repos/${GH_REPO}/actions/artifacts?name=${bundle_name}&per_page=100" 2>/dev/null); then
-              candidates=$(printf '%s' "$artifacts_json" |
-                jq -sr --arg name "$bundle_name" \
-                  '[.[].artifacts[]? | select(.name == $name and .expired == false and (.digest | type == "string") and (.digest | test("^sha256:[0-9a-f]{64}$")) and .workflow_run.id != null and .workflow_run.repository_id == .workflow_run.head_repository_id)] | sort_by(.created_at) | reverse | .[] | @base64')
-              for row in $candidates; do
-                cand=$(printf '%s' "$row" | base64 --decode)
-                cand_id=$(printf '%s' "$cand" | jq -r '.id')
-                cand_digest=$(printf '%s' "$cand" | jq -r '.digest')
-                cand_run_id=$(printf '%s' "$cand" | jq -r '.workflow_run.id')
-                if ! run_meta=$(gh api "/repos/${GH_REPO}/actions/runs/${cand_run_id}" 2>/dev/null); then
-                  continue
+            expected_tag="cc-lb-v${version}"
+            bundle_name="verified-auth-cli-${expected_tag}-${source_sha}"
+            if releases_json=$(gh api --paginate "/repos/${GH_REPO}/releases?per_page=100" 2>/dev/null); then
+              draft_body=$(printf '%s' "$releases_json" |
+                jq -sr --arg tag "$expected_tag" \
+                  '(add // []) | map(select(.tag_name == $tag and .draft == true)) | if length == 1 then (.[0].body // "") else empty end' || true)
+              if [ -n "$draft_body" ]; then
+                marker_info=$(DRAFT_BODY="$draft_body" EXPECT_TAG="$expected_tag" EXPECT_SHA="$source_sha" EXPECT_VER="$version" python3 - <<'PY' || true
+          import json, os, re
+
+          body = os.environ["DRAFT_BODY"]
+          matches = re.findall(r"(?m)^\s*<!--\s*cc-lb-auth-bundle:(\{.*?\})\s*-->\s*$", body)
+          if len(matches) != 1:
+              raise SystemExit(0)
+          meta = json.loads(matches[0])
+          if (
+              meta.get("tag") != os.environ["EXPECT_TAG"]
+              or meta.get("source_sha") != os.environ["EXPECT_SHA"]
+              or meta.get("version") != os.environ["EXPECT_VER"]
+          ):
+              raise SystemExit(0)
+          aid = str(meta.get("artifact_id", ""))
+          adig = str(meta.get("artifact_digest", ""))
+          if not re.fullmatch(r"[0-9]+", aid) or not re.fullmatch(r"sha256:[0-9a-f]{64}", adig):
+              raise SystemExit(0)
+          print(f"{aid}\t{adig}")
+          PY
+                )
+                if [ -n "$marker_info" ]; then
+                  cand_id="${marker_info%%$'\t'*}"
+                  cand_digest="${marker_info#*$'\t'}"
+                  if cand=$(gh api "/repos/${GH_REPO}/actions/artifacts/${cand_id}" 2>/dev/null); then
+                    cand_valid=$(printf '%s' "$cand" | jq -r \
+                      --arg id "$cand_id" \
+                      --arg name "$bundle_name" \
+                      --arg digest "$cand_digest" '
+                      ((.id | tostring) == $id) and
+                      (.name == $name) and
+                      (.expired == false) and
+                      (.digest == $digest) and
+                      (.workflow_run.id != null) and
+                      (.workflow_run.repository_id == .workflow_run.head_repository_id)
+                    ')
+                    cand_run_id=$(printf '%s' "$cand" | jq -r '.workflow_run.id // empty')
+                    if [ "$cand_valid" = "true" ] && [ -n "$cand_run_id" ]; then
+                      if run_meta=$(gh api "/repos/${GH_REPO}/actions/runs/${cand_run_id}" 2>/dev/null) \
+                        && jobs_json=$(gh api --paginate "/repos/${GH_REPO}/actions/runs/${cand_run_id}/jobs?per_page=100" 2>/dev/null); then
+                        authorized_run=$(printf '%s' "$run_meta" | jq -r --arg repo "$GH_REPO" '
+                          (.repository.full_name == $repo) and
+                          (.head_repository.full_name == $repo) and
+                          (.head_branch == "master") and
+                          (.event == "push" or .event == "workflow_dispatch") and
+                          (.path == ".github/workflows/release-server.yml")
+                        ')
+                        authorized_jobs=$(printf '%s' "$jobs_json" | jq -sr '
+                          [.[].jobs[]?] as $jobs |
+                          ([$jobs[] | select(.name == "release-plz server release" and .conclusion == "success")] | length == 1) and
+                          ([$jobs[] | select(.name == "publish cc-lb-auth binaries / validate release inputs" and .conclusion == "success")] | length == 1) and
+                          ([$jobs[] | select(.name == "publish cc-lb-auth binaries / checksum, installer test & release upload") | .steps[]? | select(.name == "Persist verified release bundle before upload" and .conclusion == "success")] | length == 1)
+                        ')
+                        if [ "$authorized_run" = "true" ] && [ "$authorized_jobs" = "true" ]; then
+                          persisted_artifact_id="$cand_id"
+                          persisted_artifact_digest="$cand_digest"
+                          use_persisted_bundle="true"
+                          echo "Selected draft-bound release bundle artifact ${cand_id} from release-server run ${cand_run_id}."
+                        fi
+                      fi
+                    fi
+                  fi
                 fi
-                authorized_run=$(printf '%s' "$run_meta" | jq -r --arg repo "$GH_REPO" '
-                  (.repository.full_name == $repo) and
-                  (.head_repository.full_name == $repo) and
-                  (.head_branch == "master") and
-                  (.event == "push" or .event == "workflow_dispatch") and
-                  (.path == ".github/workflows/release-server.yml")
-                ')
-                if [ "$authorized_run" != "true" ]; then
-                  continue
-                fi
-                if ! jobs_json=$(gh api --paginate "/repos/${GH_REPO}/actions/runs/${cand_run_id}/jobs?per_page=100" 2>/dev/null); then
-                  continue
-                fi
-                authorized_jobs=$(printf '%s' "$jobs_json" | jq -sr '
-                  [.[].jobs[]?] as $jobs |
-                  ([$jobs[] | select(.name == "release-plz server release" and .conclusion == "success")] | length == 1) and
-                  ([$jobs[] | select(.name == "publish cc-lb-auth binaries / validate release inputs" and .conclusion == "success")] | length == 1) and
-                  ([$jobs[] | select(.name == "publish cc-lb-auth binaries / checksum, installer test & release upload") | .steps[]? | select(.name == "Persist verified release bundle before upload" and .conclusion == "success")] | length == 1)
-                ')
-                if [ "$authorized_jobs" = "true" ]; then
-                  persisted_artifact_id="$cand_id"
-                  persisted_artifact_digest="$cand_digest"
-                  use_persisted_bundle="true"
-                  echo "Selected authorized persisted release bundle artifact ${cand_id} from release-server run ${cand_run_id}."
-                  break
-                fi
-              done
+              fi
             fi
           fi
 
@@ -578,6 +609,7 @@ jobs:
           bash scripts/test-install-auth.sh --archive-dir "$PWD/dist" --version "$VERSION"
 
       - name: Persist verified release bundle before upload
+        id: persist_bundle
         if: needs.validate.outputs.dry_run != 'true' && needs.validate.outputs.use_persisted_bundle != 'true'
         uses: actions/upload-artifact@v7
         with:
@@ -587,6 +619,70 @@ jobs:
             dist/bundle-manifest.json
           retention-days: 90
           if-no-files-found: error
+
+      - name: Record persisted bundle provenance on draft Release
+        if: needs.validate.outputs.dry_run != 'true' && needs.validate.outputs.use_persisted_bundle != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          ARTIFACT_ID: ${{ steps.persist_bundle.outputs.artifact-id }}
+          RAW_ARTIFACT_DIGEST: ${{ steps.persist_bundle.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::unexpected artifact-id from persist_bundle: '$ARTIFACT_ID'"
+            exit 1
+          fi
+          case "$RAW_ARTIFACT_DIGEST" in
+            sha256:*) artifact_digest="$RAW_ARTIFACT_DIGEST" ;;
+            *) artifact_digest="sha256:${RAW_ARTIFACT_DIGEST}" ;;
+          esac
+          if [[ ! "$artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected artifact-digest from persist_bundle: '$RAW_ARTIFACT_DIGEST'"
+            exit 1
+          fi
+
+          release_json=$(gh api --paginate "/repos/${GH_REPO}/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[] | select(.tag_name == $tag)]')
+          match_count=$(printf '%s' "$release_json" | jq 'length')
+          if [ "$match_count" != "1" ]; then
+            echo "::error::expected exactly one Release for tag '$TAG', found $match_count"
+            exit 1
+          fi
+          is_draft=$(printf '%s' "$release_json" | jq -r '.[0].draft')
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::Release '$TAG' is not a draft (refusing to record provenance)"
+            exit 1
+          fi
+
+          release_id=$(printf '%s' "$release_json" | jq -r '.[0].id')
+          old_body=$(printf '%s' "$release_json" | jq -r '.[0].body // ""')
+          new_body=$(OLD_BODY="$old_body" TAG="$TAG" SOURCE_SHA="$SOURCE_SHA" VERSION="$VERSION" ARTIFACT_ID="$ARTIFACT_ID" ARTIFACT_DIGEST="$artifact_digest" python3 - <<'PY'
+          import json, os, re
+
+          cleaned = re.sub(
+              r"(?m)^[ \t]*<!--\s*cc-lb-auth-bundle:\{.*?\}\s*-->[ \t]*\n?",
+              "",
+              os.environ["OLD_BODY"],
+          ).rstrip("\n")
+          marker = "<!-- cc-lb-auth-bundle:" + json.dumps(
+              {
+                  "tag": os.environ["TAG"],
+                  "source_sha": os.environ["SOURCE_SHA"],
+                  "version": os.environ["VERSION"],
+                  "artifact_id": os.environ["ARTIFACT_ID"],
+                  "artifact_digest": os.environ["ARTIFACT_DIGEST"],
+              },
+              separators=(",", ":"),
+          ) + " -->"
+          print((cleaned + "\n\n" + marker) if cleaned else marker, end="")
+          PY
+          )
+          jq -nc --arg body "$new_body" '{body: $body}' |
+            gh api -X PATCH "/repos/${GH_REPO}/releases/${release_id}" --input - >/dev/null
 
       - name: Upload cc-lb-auth assets to draft Release
         if: needs.validate.outputs.dry_run != 'true'
@@ -611,7 +707,27 @@ jobs:
           fi
 
           release_id=$(printf '%s' "$release_json" | jq -r '.[0].id')
+          old_body=$(printf '%s' "$release_json" | jq -r '.[0].body // ""')
           assets_json=$(gh api --paginate "/repos/${GH_REPO}/releases/${release_id}/assets?per_page=100")
+
+          strip_bundle_marker() {
+            local cleaned
+            cleaned=$(OLD_BODY="$old_body" python3 - <<'PY'
+          import os, re
+
+          cleaned = re.sub(
+              r"(?m)^[ \t]*<!--\s*cc-lb-auth-bundle:\{.*?\}\s*-->[ \t]*\n?",
+              "",
+              os.environ["OLD_BODY"],
+          ).rstrip("\n")
+          print(cleaned, end="")
+          PY
+            )
+            if [ "$cleaned" != "${old_body%$'\n'}" ] && printf '%s' "$old_body" | grep -q '<!-- cc-lb-auth-bundle:'; then
+              jq -nc --arg body "$cleaned" '{body: $body}' |
+                gh api -X PATCH "/repos/${GH_REPO}/releases/${release_id}" --input - >/dev/null
+            fi
+          }
 
           files=(
             "dist/cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
@@ -674,6 +790,7 @@ jobs:
             done
             if [ "$all_present" = "true" ]; then
               echo "Reusing verified complete cc-lb-auth draft bundle for ${TAG}."
+              strip_bundle_marker
               exit 0
             fi
           fi
@@ -725,3 +842,4 @@ jobs:
           else
             echo "All cc-lb-auth draft assets already match."
           fi
+          strip_bundle_marker
