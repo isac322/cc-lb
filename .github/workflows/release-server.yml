@@ -314,7 +314,18 @@ jobs:
           # exactly the static "## Artifacts" block. Prepend the CHANGELOG.md section
           # instead of overwriting, so the Docker/Helm coordinates the template already
           # rendered are kept verbatim.
-          artifacts_body=$(gh release view "$TAG" --json body --jq .body)
+          raw_body=$(gh release view "$TAG" --json body --jq .body)
+          artifacts_body=$(RAW_BODY="$raw_body" python3 -I - <<'PY'
+          import os, re
+
+          cleaned = re.sub(
+              r"(?m)^[ \t]*<!--\s*cc-lb-auth-bundle:\{.*?\}\s*-->[ \t]*\n?",
+              "",
+              os.environ["RAW_BODY"],
+          ).rstrip("\n")
+          print(cleaned, end="")
+          PY
+          )
           if [ -z "$artifacts_body" ]; then
             echo "::error::draft Release $TAG has an empty body; expected the static Artifacts block from release-plz-server.toml"
             exit 1
