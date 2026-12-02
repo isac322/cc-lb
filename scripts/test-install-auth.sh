@@ -176,4 +176,20 @@ if find "$install_ok" -name '.cc-lb-auth.tmp.*' | grep -q .; then
   exit 1
 fi
 
-echo "PASS: offline install-auth.sh tests (valid, tamper, missing-checksum, unsupported-os, preserve-on-smoke-fail)"
+# 6. Directory collision at final destination path must fail cleanly without moving temp binary inside
+dir_collision="$tmp_root/bin-dir-collision"
+mkdir -p "$dir_collision/cc-lb-auth"
+if sh "$installer" --version "$version" --install-dir "$dir_collision" --base-url "file://${mirror}" >/dev/null 2>&1; then
+  echo "FAIL: installer succeeded when destination path is a directory" >&2
+  exit 1
+fi
+if [ -n "$(ls -A "$dir_collision/cc-lb-auth")" ]; then
+  echo "FAIL: installer wrote files inside destination directory on collision" >&2
+  exit 1
+fi
+if find "$dir_collision" -maxdepth 1 -name '.cc-lb-auth.tmp.*' | grep -q .; then
+  echo "FAIL: directory collision left staging file behind" >&2
+  exit 1
+fi
+
+echo "PASS: offline install-auth.sh tests (valid, tamper, missing-checksum, unsupported-os, preserve-on-smoke-fail, dir-collision)"

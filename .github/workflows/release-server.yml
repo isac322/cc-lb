@@ -39,6 +39,7 @@ jobs:
       version: ${{ steps.released.outputs.version || steps.resumed.outputs.version }}
       tag: ${{ steps.released.outputs.tag || steps.resumed.outputs.tag }}
       target_sha: ${{ steps.target.outputs.target_sha }}
+      has_auth_cli: ${{ steps.target.outputs.has_auth_cli }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -80,8 +81,13 @@ jobs:
             operation=auto
           fi
 
-          printf 'operation=%s\nversion=%s\nparent_version=%s\nversion_changed=%s\ntag=cc-lb-v%s\ntarget_sha=%s\n' \
-            "$operation" "$version" "$parent_version" "$version_changed" "$version" "$target_sha" \
+          has_auth_cli=false
+          if [ -f "crates/cc-lb-auth-cli/Cargo.toml" ] && [ -f "scripts/test-install-auth.sh" ]; then
+            has_auth_cli=true
+          fi
+
+          printf 'operation=%s\nversion=%s\nparent_version=%s\nversion_changed=%s\ntag=cc-lb-v%s\ntarget_sha=%s\nhas_auth_cli=%s\n' \
+            "$operation" "$version" "$parent_version" "$version_changed" "$version" "$target_sha" "$has_auth_cli" \
             >> "$GITHUB_OUTPUT"
 
       - name: Attach release-plz branch
@@ -224,7 +230,7 @@ jobs:
   publish-auth-cli:
     name: publish cc-lb-auth binaries
     needs: prepare
-    if: needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume'
+    if: (needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume') && needs.prepare.outputs.has_auth_cli == 'true'
     uses: ./.github/workflows/publish-auth-cli.yml
     permissions:
       contents: write
@@ -237,7 +243,7 @@ jobs:
   publish-release:
     name: publish GitHub Release
     needs: [prepare, publish-docker, publish-chart, publish-auth-cli]
-    if: needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume'
+    if: ${{ !cancelled() && (needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume') && needs.publish-docker.result == 'success' && needs.publish-chart.result == 'success' && (needs.prepare.outputs.has_auth_cli != 'true' || needs.publish-auth-cli.result == 'success') }}
     runs-on: ubuntu-slim
     permissions:
       contents: write

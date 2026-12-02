@@ -63,6 +63,7 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       source_sha: ${{ steps.meta.outputs.source_sha }}
+      source_epoch: ${{ steps.meta.outputs.source_epoch }}
       rust_version: ${{ steps.meta.outputs.rust_version }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
@@ -113,10 +114,11 @@ jobs:
         run: |
           set -euo pipefail
           source_sha=$(git rev-parse HEAD)
+          source_epoch=$(git log -1 --format=%ct HEAD)
           actual_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           rust_version=$(sed -n -E 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          if [ -z "$actual_version" ] || [ -z "$rust_version" ] || [ -z "$source_sha" ]; then
-            echo "::error::failed to parse workspace version, rust-toolchain.toml channel, or source SHA"
+          if [ -z "$actual_version" ] || [ -z "$rust_version" ] || [ -z "$source_sha" ] || [ -z "$source_epoch" ]; then
+            echo "::error::failed to parse workspace version, rust-toolchain.toml channel, source SHA, or epoch"
             exit 1
           fi
 
@@ -130,8 +132,8 @@ jobs:
             version="${INPUT_VERSION:-$actual_version}"
           fi
 
-          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nrust_version=%s\ndry_run=%s\n' \
-            "$version" "$version" "$source_sha" "$rust_version" "$DRY_RUN" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\ndry_run=%s\n' \
+            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" "$DRY_RUN" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
@@ -339,6 +341,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_EPOCH: ${{ needs.validate.outputs.source_epoch }}
         run: |
           set -euo pipefail
           stage="$RUNNER_TEMP/stage-${TARGET}"
@@ -348,7 +351,30 @@ jobs:
           chmod 0755 "$stage/cc-lb-auth"
           cp LICENSE "$stage/LICENSE"
           archive="cc-lb-auth-v${VERSION}-${TARGET}.tar.gz"
-          tar -czf "${out_dir}/${archive}" -C "$stage" cc-lb-auth LICENSE
+          OUT_PATH="${out_dir}/${archive}" STAGE="$stage" python3 - <<'PY'
+          import gzip
+          import os
+          import tarfile
+
+          epoch = int(os.environ["SOURCE_EPOCH"])
+          stage = os.environ["STAGE"]
+          out_path = os.environ["OUT_PATH"]
+
+          with open(out_path, "wb") as raw:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+                  with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                      for name, mode in (("LICENSE", 0o644), ("cc-lb-auth", 0o755)):
+                          p = os.path.join(stage, name)
+                          ti = tf.gettarinfo(p, arcname=name)
+                          ti.mtime = epoch
+                          ti.uid = 0
+                          ti.gid = 0
+                          ti.uname = ""
+                          ti.gname = ""
+                          ti.mode = mode
+                          with open(p, "rb") as f:
+                              tf.addfile(ti, f)
+          PY
           ls -lh "${out_dir}/${archive}"
 
       - name: Package Windows zip
@@ -357,14 +383,33 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_EPOCH: ${{ needs.validate.outputs.source_epoch }}
         run: |
+          Add-Type -AssemblyName System.IO.Compression
           $stage = Join-Path $env:RUNNER_TEMP "stage-$($env:TARGET)"
           $outDir = Join-Path $env:RUNNER_TEMP "out-$($env:TARGET)"
           New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
           Copy-Item "target\$($env:TARGET)\release\cc-lb-auth.exe" (Join-Path $stage "cc-lb-auth.exe")
           Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
           $archive = Join-Path $outDir "cc-lb-auth-v$($env:VERSION)-$($env:TARGET).zip"
-          Compress-Archive -Path (Join-Path $stage "cc-lb-auth.exe"), (Join-Path $stage "LICENSE") -DestinationPath $archive -Force
+          if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+          $ts = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_EPOCH)
+          $fs = [System.IO.File]::Open($archive, [System.IO.FileMode]::CreateNew)
+          try {
+              $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+              try {
+                  foreach ($name in @("LICENSE", "cc-lb-auth.exe")) {
+                      $src = Join-Path $stage $name
+                      $entry = $zip.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal)
+                      $entry.LastWriteTime = $ts
+                      $es = $entry.Open()
+                      try {
+                          $inf = [System.IO.File]::OpenRead($src)
+                          try { $inf.CopyTo($es) } finally { $inf.Dispose() }
+                      } finally { $es.Dispose() }
+                  }
+              } finally { $zip.Dispose() }
+          } finally { $fs.Dispose() }
           Get-Item $archive | Select-Object Name, Length
 
       - uses: actions/upload-artifact@v7
@@ -459,6 +504,54 @@ jobs:
 
           verify_tmp="$RUNNER_TEMP/verify-existing-assets"
           mkdir -p "$verify_tmp"
+
+          # If all 6 draft assets already exist and satisfy the draft SHA256SUMS.txt,
+          # reuse the verified draft bundle directly even if a later runner rebuild differs.
+          sums_name="cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          sums_asset=$(printf '%s' "$assets_json" | jq -c --arg name "$sums_name" 'map(select(.name == $name)) | .[0] // empty')
+          if [ -n "$sums_asset" ]; then
+            sums_id=$(printf '%s' "$sums_asset" | jq -r '.id')
+            gh api "/repos/${GH_REPO}/releases/assets/${sums_id}" \
+              -H "Accept: application/octet-stream" > "${verify_tmp}/${sums_name}"
+            all_present=true
+            for path in "${files[@]}"; do
+              name=$(basename "$path")
+              if [ "$name" = "$sums_name" ]; then
+                continue
+              fi
+              existing=$(printf '%s' "$assets_json" | jq -c --arg name "$name" 'map(select(.name == $name)) | .[0] // empty')
+              if [ -z "$existing" ]; then
+                all_present=false
+                break
+              fi
+              expected_sha=$(awk -v f="$name" '($2 == f || $2 == "*" f) { print tolower($1); exit }' "${verify_tmp}/${sums_name}")
+              if [ -z "$expected_sha" ]; then
+                all_present=false
+                break
+              fi
+              existing_digest=$(printf '%s' "$existing" | jq -r '.digest // empty')
+              if [ -n "$existing_digest" ]; then
+                if [ "$existing_digest" != "sha256:${expected_sha}" ]; then
+                  echo "::error::existing draft asset '$name' digest ($existing_digest) mismatches draft ${sums_name}"
+                  exit 1
+                fi
+              else
+                asset_id=$(printf '%s' "$existing" | jq -r '.id')
+                gh api "/repos/${GH_REPO}/releases/assets/${asset_id}" \
+                  -H "Accept: application/octet-stream" > "${verify_tmp}/${name}"
+                actual_sha=$(sha256sum "${verify_tmp}/${name}" | awk '{print $1}')
+                if [ "$actual_sha" != "$expected_sha" ]; then
+                  echo "::error::existing draft asset '$name' sha256 ($actual_sha) mismatches draft ${sums_name}"
+                  exit 1
+                fi
+              fi
+            done
+            if [ "$all_present" = "true" ]; then
+              echo "Reusing verified complete cc-lb-auth draft bundle for ${TAG}."
+              exit 0
+            fi
+          fi
+
           to_upload=()
           for path in "${files[@]}"; do
             name=$(basename "$path")

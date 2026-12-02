@@ -314,6 +314,10 @@ if [ ! -f "$EXTRACTED_BIN" ]; then
 fi
 
 DEST_BIN="${INSTALL_DIR%/}/cc-lb-auth"
+if [ -d "$DEST_BIN" ]; then
+  err "destination path is a directory, not a file: ${DEST_BIN}"
+  exit 1
+fi
 TMP_DEST="$(mktemp "${INSTALL_DIR%/}/.cc-lb-auth.tmp.XXXXXX")"
 cp "$EXTRACTED_BIN" "$TMP_DEST"
 chmod 0755 "$TMP_DEST"

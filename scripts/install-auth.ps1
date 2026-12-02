@@ -23,6 +23,9 @@ function Invoke-SafeDownload {
 
     $current = [Uri]$Uri
     for ($hop = 0; $hop -lt 8; $hop++) {
+        if ($current.IsUnc) {
+            throw "Refusing UNC network share URL: $current"
+        }
         if ($current.IsFile) {
             if (-not (Test-Path -LiteralPath $current.LocalPath -PathType Leaf)) {
                 throw "Local artifact not found: $($current.LocalPath)"
@@ -34,33 +37,55 @@ function Invoke-SafeDownload {
             throw "Refusing non-HTTPS URL: $current"
         }
 
+        $req = [System.Net.HttpWebRequest]::Create($current)
+        $req.AllowAutoRedirect = $false
+        $req.Method = "GET"
+        $req.UserAgent = "cc-lb-auth-installer"
+
+        $resp = $null
         try {
-            Invoke-WebRequest -UseBasicParsing -Uri $current.AbsoluteUri -OutFile $OutFile -MaximumRedirection 0 -Headers @{ "User-Agent" = "cc-lb-auth-installer" } | Out-Null
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+        }
+        catch [System.Net.WebException] {
+            if ($null -eq $_.Exception.Response) {
+                throw
+            }
+            $resp = [System.Net.HttpWebResponse]$_.Exception.Response
+        }
+
+        try {
+            $code = [int]$resp.StatusCode
+            if ($code -in @(301, 302, 303, 307, 308)) {
+                $loc = $resp.Headers["Location"]
+                if (-not $loc) {
+                    throw "Redirect ($code) missing Location header from $current"
+                }
+                $nextUri = [Uri]::new($current, [string]$loc)
+                if ($nextUri.IsUnc -or $nextUri.Scheme -ne "https") {
+                    throw "Refusing redirect downgrade from HTTPS to '$($nextUri.Scheme)': $nextUri"
+                }
+                $current = $nextUri
+                continue
+            }
+            if ($code -lt 200 -or $code -ge 300) {
+                throw "HTTP $code downloading $current"
+            }
+
+            $inStream = $resp.GetResponseStream()
+            $outStream = [System.IO.File]::Create($OutFile)
+            try {
+                $inStream.CopyTo($outStream)
+            }
+            finally {
+                $outStream.Dispose()
+                $inStream.Dispose()
+            }
             return
         }
-        catch {
-            $resp = $_.Exception.Response
-            if ($null -eq $resp) {
-                throw
+        finally {
+            if ($null -ne $resp) {
+                $resp.Dispose()
             }
-            $code = [int]$resp.StatusCode
-            if ($code -notin @(301, 302, 303, 307, 308)) {
-                throw
-            }
-            $loc = if ($resp.Headers -is [System.Net.Http.Headers.HttpResponseHeaders]) {
-                $resp.Headers.Location
-            }
-            else {
-                $resp.Headers["Location"]
-            }
-            if (-not $loc) {
-                throw "Redirect ($code) missing Location header from $current"
-            }
-            $nextUri = [Uri]::new($current, [string]$loc)
-            if ($nextUri.Scheme -ne "https") {
-                throw "Refusing redirect downgrade from HTTPS to '$($nextUri.Scheme)': $nextUri"
-            }
-            $current = $nextUri
         }
     }
 
@@ -120,8 +145,11 @@ try {
     }
     else {
         $parsedBase = [Uri]$BaseUrl
+        if ($parsedBase.IsUnc) {
+            throw "BaseUrl must not point to a UNC network share: $BaseUrl"
+        }
         if (-not $parsedBase.IsFile -and $parsedBase.Scheme -ne "https") {
-            throw "BaseUrl must use https:// (or file:// for local testing): $BaseUrl"
+            throw "BaseUrl must use https:// (or local file:// for testing): $BaseUrl"
         }
     }
     $BaseUrl = $BaseUrl.TrimEnd("/")
@@ -164,8 +192,13 @@ try {
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $destBin = Join-Path $InstallDir "cc-lb-auth.exe"
-    $tmpDest = Join-Path $InstallDir (".cc-lb-auth.tmp." + [System.Guid]::NewGuid().ToString("N") + ".exe")
+    $resolvedInstallDir = (Resolve-Path -LiteralPath $InstallDir).ProviderPath
+    $destBin = Join-Path $resolvedInstallDir "cc-lb-auth.exe"
+    if (Test-Path -LiteralPath $destBin -PathType Container) {
+        throw "Destination path is a directory, not a file: $destBin"
+    }
+
+    $tmpDest = Join-Path $resolvedInstallDir (".cc-lb-auth.tmp." + [System.Guid]::NewGuid().ToString("N") + ".exe")
     Copy-Item -LiteralPath $extractedBin -Destination $tmpDest -Force
 
     # Verify staged executable on destination filesystem before replacing any existing binary.
@@ -174,8 +207,8 @@ try {
         throw "Staged binary failed --version check"
     }
 
-    if (Test-Path -LiteralPath $destBin) {
-        [System.IO.File]::Replace($tmpDest, $destBin, $null)
+    if (Test-Path -LiteralPath $destBin -PathType Leaf) {
+        [System.IO.File]::Replace($tmpDest, $destBin, [NullString]::Value)
     }
     else {
         [System.IO.File]::Move($tmpDest, $destBin)
@@ -184,13 +217,13 @@ try {
     Write-Host "Installed $verOut -> $destBin"
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $normalizedTarget = $InstallDir.TrimEnd("\")
+    $normalizedTarget = $resolvedInstallDir.TrimEnd("\")
     $hasPath = ($env:PATH -split ";") + ($userPath -split ";") | Where-Object {
         $_.TrimEnd("\") -ieq $normalizedTarget
     }
     if (-not $hasPath) {
-        Write-Host "Note: add $InstallDir to your PATH, e.g.:"
-        Write-Host "  `$env:PATH = `"$InstallDir;`$env:PATH`""
+        Write-Host "Note: add $resolvedInstallDir to your PATH, e.g.:"
+        Write-Host "  `$env:PATH = `"$resolvedInstallDir;`$env:PATH`""
     }
 }
 finally {

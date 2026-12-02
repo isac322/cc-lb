@@ -62,17 +62,29 @@ Verify the `cc-lb-auth` Release assets and installers (download to a temporary f
 ```bash
 # Unix (macOS / Linux)
 tmp_installer="$(mktemp)"
-curl -fsSL -o "$tmp_installer" "https://raw.githubusercontent.com/isac322/cc-lb/$TAG/scripts/install-auth.sh"
-sh "$tmp_installer" --version "$VERSION"
+rc=0
+if curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp_installer" \
+  "https://raw.githubusercontent.com/isac322/cc-lb/$TAG/scripts/install-auth.sh"; then
+  sh "$tmp_installer" --version "$VERSION" || rc=$?
+else
+  rc=$?
+fi
 rm -f "$tmp_installer"
+test "$rc" -eq 0
 ```
 
 ```powershell
 # Windows (PowerShell)
-$tmpInstaller = Join-Path ([System.IO.Path]::GetTempPath()) "install-auth.ps1"
-Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/isac322/cc-lb/cc-lb-vX.Y.Z/scripts/install-auth.ps1" -OutFile $tmpInstaller
-& $tmpInstaller -Version "X.Y.Z"
-Remove-Item -Force $tmpInstaller
+$ErrorActionPreference = "Stop"
+$tmpInstaller = Join-Path ([System.IO.Path]::GetTempPath()) ("install-auth-" + [System.Guid]::NewGuid().ToString("N") + ".ps1")
+try {
+  Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/isac322/cc-lb/cc-lb-vX.Y.Z/scripts/install-auth.ps1" -OutFile $tmpInstaller
+  & $tmpInstaller -Version "X.Y.Z"
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+finally {
+  Remove-Item -LiteralPath $tmpInstaller -Force -ErrorAction SilentlyContinue
+}
 ```
 
 Verify the packaged chart metadata from a temporary directory:
