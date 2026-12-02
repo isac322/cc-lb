@@ -59,6 +59,7 @@ jobs:
     runs-on: ubuntu-slim
     permissions:
       contents: read
+      actions: read
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -66,6 +67,8 @@ jobs:
       source_epoch: ${{ steps.meta.outputs.source_epoch }}
       rust_version: ${{ steps.meta.outputs.rust_version }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
+      persisted_artifact_id: ${{ steps.meta.outputs.persisted_artifact_id }}
+      use_persisted_bundle: ${{ steps.meta.outputs.use_persisted_bundle }}
     steps:
       - name: Determine initial checkout ref
         id: pre
@@ -111,6 +114,8 @@ jobs:
         env:
           DRY_RUN: ${{ steps.pre.outputs.dry_run }}
           INPUT_VERSION: ${{ inputs.version }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           source_sha=$(git rev-parse HEAD)
@@ -132,12 +137,27 @@ jobs:
             version="${INPUT_VERSION:-$actual_version}"
           fi
 
-          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\ndry_run=%s\n' \
-            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" "$DRY_RUN" >> "$GITHUB_OUTPUT"
+          persisted_artifact_id=""
+          use_persisted_bundle="false"
+          if [ "$DRY_RUN" != "true" ]; then
+            bundle_name="verified-auth-cli-cc-lb-v${version}-${source_sha}"
+            if artifacts_json=$(gh api --paginate "/repos/${GH_REPO}/actions/artifacts?name=${bundle_name}&per_page=100" 2>/dev/null); then
+              persisted_artifact_id=$(printf '%s' "$artifacts_json" |
+                jq -sr --arg name "$bundle_name" \
+                  '[.[].artifacts[]? | select(.name == $name and .expired == false)] | sort_by(.created_at) | last | .id // empty')
+              if [ -n "$persisted_artifact_id" ]; then
+                use_persisted_bundle="true"
+              fi
+            fi
+          fi
+
+          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\ndry_run=%s\npersisted_artifact_id=%s\nuse_persisted_bundle=%s\n' \
+            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" "$DRY_RUN" "$persisted_artifact_id" "$use_persisted_bundle" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
     needs: validate
+    if: needs.validate.outputs.use_persisted_bundle != 'true'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     permissions:
@@ -206,7 +226,7 @@ jobs:
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
-          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/BREPRO"
           cargo build --release --locked -p cc-lb-auth-cli --target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -421,16 +441,50 @@ jobs:
   publish:
     name: checksum, installer test & release upload
     needs: [validate, build]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.validate.outputs.use_persisted_bundle == 'true' || needs.build.result == 'success') }}
     runs-on: ubuntu-26.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
+      - name: Restore previously verified bundle for resume
+        id: restore_bundle
+        if: needs.validate.outputs.use_persisted_bundle == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ needs.validate.outputs.persisted_artifact_id }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          zip_path="$RUNNER_TEMP/verified-bundle.zip"
+          gh api "/repos/${GH_REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > "$zip_path"
+          unzip -q -o "$zip_path" -d dist
+          if [ ! -s "dist/bundle-manifest.json" ]; then
+            echo "::error::persisted bundle artifact is missing bundle-manifest.json"
+            exit 1
+          fi
+          manifest_tag=$(jq -r '.tag // empty' dist/bundle-manifest.json)
+          manifest_sha=$(jq -r '.source_sha // empty' dist/bundle-manifest.json)
+          if [ "$manifest_tag" != "$TAG" ] || [ "$manifest_sha" != "$SOURCE_SHA" ]; then
+            echo "::error::persisted bundle manifest mismatch ($manifest_tag / $manifest_sha vs $TAG / $SOURCE_SHA)"
+            exit 1
+          fi
+          (
+            cd dist
+            sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+
       - uses: actions/download-artifact@v7
+        if: needs.validate.outputs.use_persisted_bundle != 'true'
         with:
           pattern: auth-cli-*
           merge-multiple: true
@@ -439,6 +493,9 @@ jobs:
       - name: Verify archive set and generate SHA256SUMS.txt
         env:
           VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          USE_PERSISTED: ${{ needs.validate.outputs.use_persisted_bundle }}
         run: |
           set -euo pipefail
           expected=(
@@ -456,9 +513,13 @@ jobs:
           done
           (
             cd dist
-            LC_ALL=C sha256sum "${expected[@]}" > "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+            if [ "$USE_PERSISTED" != "true" ]; then
+              LC_ALL=C sha256sum "${expected[@]}" > "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+            fi
             sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
           )
+          jq -n --arg tag "$TAG" --arg sha "$SOURCE_SHA" --arg ver "$VERSION" \
+            '{tag: $tag, source_sha: $sha, version: $ver}' > dist/bundle-manifest.json
           cat "dist/cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
 
       - name: Verify install-auth.sh against built Linux musl archive
@@ -467,6 +528,17 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/test-install-auth.sh --archive-dir "$PWD/dist" --version "$VERSION"
+
+      - name: Persist verified release bundle before upload
+        if: needs.validate.outputs.dry_run != 'true' && needs.validate.outputs.use_persisted_bundle != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: verified-auth-cli-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.source_sha }}
+          path: |
+            dist/cc-lb-auth-v${{ needs.validate.outputs.version }}-*
+            dist/bundle-manifest.json
+          retention-days: 90
+          if-no-files-found: error
 
       - name: Upload cc-lb-auth assets to draft Release
         if: needs.validate.outputs.dry_run != 'true'
@@ -524,6 +596,11 @@ jobs:
                 all_present=false
                 break
               fi
+              existing_state=$(printf '%s' "$existing" | jq -r '.state // "uploaded"')
+              if [ "$existing_state" != "uploaded" ]; then
+                all_present=false
+                break
+              fi
               expected_sha=$(awk -v f="$name" '($2 == f || $2 == "*" f) { print tolower($1); exit }' "${verify_tmp}/${sums_name}")
               if [ -z "$expected_sha" ]; then
                 all_present=false
@@ -563,7 +640,16 @@ jobs:
               continue
             fi
 
+            existing_state=$(printf '%s' "$existing" | jq -r '.state // "uploaded"')
             existing_size=$(printf '%s' "$existing" | jq -r '.size // 0')
+            if [ "$existing_state" = "starter" ] && [ "$existing_size" = "0" ]; then
+              asset_id=$(printf '%s' "$existing" | jq -r '.id')
+              echo "Clearing empty starter upload placeholder for '$name' (asset id $asset_id) on draft ${TAG}."
+              gh api -X DELETE "/repos/${GH_REPO}/releases/assets/${asset_id}"
+              to_upload+=("$path")
+              continue
+            fi
+
             existing_digest=$(printf '%s' "$existing" | jq -r '.digest // empty')
             if [ "$existing_size" = "$local_size" ] && [ "$existing_digest" = "sha256:${local_sha}" ]; then
               echo "Reusing matching draft asset by digest: $name"

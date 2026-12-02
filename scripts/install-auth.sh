@@ -78,11 +78,9 @@ fetch_to_file() {
   case "$url" in
     https://*)
       if command -v curl >/dev/null 2>&1; then
-        curl -fsSL --proto '=https' --tlsv1.2 --retry 3 -- "$url" > "$dest"
-      elif command -v wget >/dev/null 2>&1; then
-        wget -q --https-only --secure-protocol=TLSv1_2 -O "$dest" -- "$url"
+        curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 3 -- "$url" > "$dest"
       else
-        err "curl or wget is required to download release artifacts"
+        err "curl is required to download release artifacts securely over HTTPS"
         exit 1
       fi
       ;;
