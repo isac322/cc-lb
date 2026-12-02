@@ -77,13 +77,14 @@ Ship client-side token acquisition in a separate lightweight workspace crate (`c
   - Execute `assertion_command` directly via `argv` (`execve`) without `/bin/sh -c`, and refuse group/world-writable config files.
   - Subcommands: `token` (for `apiKeyHelper` and oh-my-pi `!command`), `login` (OIDC Discovery + PKCE on `127.0.0.1:0` or Device Flow), `status`, and `logout`.
   - Enforce dynamic-link checks (`ldd` / `otool -L`), `cargo deny check`, and `cargo audit --deny warnings` in CI.
-- **Installation & current distribution scope**:
-  - Because `crates/cc-lb-auth-cli` has `publish = false` and prebuilt release packaging is tracked outside this change, the currently supported installation path from a pinned repository checkout is `cargo install --path crates/cc-lb-auth-cli --locked` (or `cargo build -p cc-lb-auth-cli --release --locked`). Prebuilt binary archive distribution in the release workflow remains a follow-up item before tagging a public release.
+- **Installation & release distribution**:
+  - Prebuilt `cc-lb-auth` archives (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, and `x86_64-pc-windows-msvc` with static MSVC CRT) and `cc-lb-auth-v<version>-SHA256SUMS.txt` are built from the immutable `cc-lb-v<version>` release tag by `.github/workflows/publish-auth-cli.yml` and attached to each server GitHub Release.
+  - Supported installation paths are the SHA-256-verifying installers (`scripts/install-auth.sh` on macOS/Linux, `scripts/install-auth.ps1` on Windows) or building from a pinned checkout (`cargo install --path crates/cc-lb-auth-cli --locked`).
 
 ## Consequences
 
-- **Benefits**: Eliminates static API keys on developer workstations and CI runners; enforces IdP MFA, device posture, and fast principal disabling; supports both human helpers (`apiKeyHelper`, oh-my-pi `!command`) and native WIF workloads through one server protocol; keeps prompt-cache affinity and rate limits intact across JWT rotations; keeps the client CLI binary small with zero OpenSSL or C D-Bus dynamic dependencies.
+- **Benefits**: Eliminates static API keys on developer workstations and CI runners; enforces IdP MFA, device posture, and fast principal disabling; supports both human helpers (`apiKeyHelper`, oh-my-pi `!command`) and native WIF workloads through one server protocol; keeps prompt-cache affinity and rate limits intact across JWT rotations; keeps the client CLI binary small with zero OpenSSL or C D-Bus dynamic dependencies and SHA-256-verified cross-platform release binaries.
 - **Trade-offs**:
   - An active short-lived JWT remains valid until `exp` unless its principal is disabled or its signing key is retired; per-token revocation (`jti` denylist) is deferred until required.
   - Adding `POST /v1/oauth/token` (and `/anthropic/v1/oauth/token`) expands the public proxy surface and requires strict rate/size/audit defenses.
-  - Operators currently install `cc-lb-auth` from source (`cargo install --path crates/cc-lb-auth-cli --locked`) until the release workflow is extended to package `cc-lb-auth` binaries alongside `cc-lb-server` and `cc-lb-proxy`.
+  - Client releases track the server workspace tag (`cc-lb-v<version>`) rather than publishing `cc-lb-auth-cli` to crates.io.

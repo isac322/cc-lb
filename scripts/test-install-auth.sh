@@ -149,4 +149,31 @@ if CC_LB_AUTH_TEST_UNAME_S="FreeBSD" CC_LB_AUTH_TEST_UNAME_M="sparc64" \
   exit 1
 fi
 
-echo "PASS: offline install-auth.sh tests (valid, tamper, missing-checksum, unsupported-os)"
+# 5. Staged smoke-check failure must preserve pre-existing binary and clean up staging temp file
+stage_fail="$tmp_root/stage-fail"
+mirror_fail="$tmp_root/mirror-fail"
+mkdir -p "$stage_fail" "$mirror_fail/$tag"
+cat > "$stage_fail/cc-lb-auth" <<'EOF'
+#!/bin/sh
+exit 42
+EOF
+chmod 0755 "$stage_fail/cc-lb-auth"
+cp "$repo_root/LICENSE" "$stage_fail/LICENSE"
+tar -czf "$mirror_fail/$tag/$archive" -C "$stage_fail" cc-lb-auth LICENSE
+fail_sha="$(sha256_of "$mirror_fail/$tag/$archive")"
+printf '%s  %s\n' "$fail_sha" "$archive" > "$mirror_fail/$tag/$sums"
+
+if sh "$installer" --version "$version" --install-dir "$install_ok" --base-url "file://${mirror_fail}" >/dev/null 2>&1; then
+  echo "FAIL: installer accepted replacement failing --version smoke check" >&2
+  exit 1
+fi
+if [ "$("$install_ok/cc-lb-auth" --version)" != "cc-lb-auth 9.9.9-test" ]; then
+  echo "FAIL: failed replacement overwrote existing working binary" >&2
+  exit 1
+fi
+if find "$install_ok" -name '.cc-lb-auth.tmp.*' | grep -q .; then
+  echo "FAIL: failed replacement left staging file behind" >&2
+  exit 1
+fi
+
+echo "PASS: offline install-auth.sh tests (valid, tamper, missing-checksum, unsupported-os, preserve-on-smoke-fail)"

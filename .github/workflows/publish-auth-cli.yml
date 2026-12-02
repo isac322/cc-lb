@@ -8,9 +8,14 @@ on:
         required: true
         type: string
       source_ref:
-        description: 'Immutable cc-lb source tag to package'
+        description: 'Immutable cc-lb source tag to package (cc-lb-v<version>)'
         required: true
         type: string
+      dry_run:
+        description: 'Build, verify, and package without uploading to GitHub Releases'
+        required: false
+        type: boolean
+        default: true
   workflow_dispatch:
     inputs:
       version:
@@ -38,7 +43,12 @@ on:
       - 'rust-toolchain.toml'
 
 concurrency:
-  group: publish-auth-cli-${{ github.event_name == 'pull_request' && github.head_ref || inputs.version || github.ref_name }}
+  group: >-
+    publish-auth-cli-${{
+      github.event_name == 'pull_request'
+      && format('pr-{0}', github.event.pull_request.number)
+      || format('release-{0}', inputs.version || github.ref_name)
+    }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions: {}
@@ -52,60 +62,76 @@ jobs:
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
-      source_ref: ${{ steps.meta.outputs.source_ref }}
+      source_sha: ${{ steps.meta.outputs.source_sha }}
       rust_version: ${{ steps.meta.outputs.rust_version }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ github.event_name == 'pull_request' && github.sha || (inputs.source_ref != '' && inputs.source_ref || github.ref) }}
-          persist-credentials: false
-
-      - name: Resolve version and dry-run mode
-        id: meta
+      - name: Determine initial checkout ref
+        id: pre
         env:
           EVENT_NAME: ${{ github.event_name }}
           INPUT_VERSION: ${{ inputs.version }}
           INPUT_SOURCE_REF: ${{ inputs.source_ref }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           GITHUB_SHA_VAL: ${{ github.sha }}
+          GITHUB_REF_VAL: ${{ github.ref }}
         run: |
           set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            dry_run="true"
+            checkout_ref="$GITHUB_SHA_VAL"
+          else
+            dry_run="${INPUT_DRY_RUN:-true}"
+            if [ "$dry_run" != "true" ]; then
+              if [ -z "$INPUT_VERSION" ] || [ -z "$INPUT_SOURCE_REF" ]; then
+                echo "::error::version and source_ref are required when dry_run is false"
+                exit 1
+              fi
+              expected_tag="cc-lb-v$INPUT_VERSION"
+              if [ "$INPUT_SOURCE_REF" != "$expected_tag" ]; then
+                echo "::error::source_ref '$INPUT_SOURCE_REF' must equal '$expected_tag'"
+                exit 1
+              fi
+              # Fully qualify the tag ref so same-named branches cannot shadow it.
+              checkout_ref="refs/tags/$expected_tag"
+            else
+              checkout_ref="${INPUT_SOURCE_REF:-$GITHUB_REF_VAL}"
+            fi
+          fi
+          printf 'dry_run=%s\ncheckout_ref=%s\n' "$dry_run" "$checkout_ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.pre.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Resolve immutable source SHA and versions
+        id: meta
+        env:
+          DRY_RUN: ${{ steps.pre.outputs.dry_run }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse HEAD)
           actual_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
           rust_version=$(sed -n -E 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          if [ -z "$actual_version" ] || [ -z "$rust_version" ]; then
-            echo "::error::failed to parse workspace version or rust-toolchain.toml channel"
+          if [ -z "$actual_version" ] || [ -z "$rust_version" ] || [ -z "$source_sha" ]; then
+            echo "::error::failed to parse workspace version, rust-toolchain.toml channel, or source SHA"
             exit 1
           fi
 
-          if [ "$EVENT_NAME" = "pull_request" ]; then
-            dry_run="true"
-            version="$actual_version"
-            source_ref="$GITHUB_SHA_VAL"
-          elif [ "$EVENT_NAME" = "workflow_call" ]; then
-            dry_run="false"
+          if [ "$DRY_RUN" != "true" ]; then
             version="$INPUT_VERSION"
-            source_ref="$INPUT_SOURCE_REF"
-          else
-            dry_run="${INPUT_DRY_RUN:-true}"
-            version="${INPUT_VERSION:-$actual_version}"
-            source_ref="${INPUT_SOURCE_REF:-$GITHUB_SHA_VAL}"
-          fi
-
-          if [ "$dry_run" != "true" ]; then
-            expected_ref="cc-lb-v$version"
-            if [ "$source_ref" != "$expected_ref" ]; then
-              echo "::error::source_ref '$source_ref' must equal '$expected_ref'"
-              exit 1
-            fi
             if [ "$actual_version" != "$version" ]; then
               echo "::error::checked-out workspace version '$actual_version' does not match requested '$version'"
               exit 1
             fi
+          else
+            version="${INPUT_VERSION:-$actual_version}"
           fi
 
-          printf 'version=%s\ntag=cc-lb-v%s\nsource_ref=%s\nrust_version=%s\ndry_run=%s\n' \
-            "$version" "$version" "$source_ref" "$rust_version" "$dry_run" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nrust_version=%s\ndry_run=%s\n' \
+            "$version" "$version" "$source_sha" "$rust_version" "$DRY_RUN" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
@@ -122,31 +148,26 @@ jobs:
             runner: macos-15
             os: macos
             archive: tar.gz
-            smoke: true
           - target: x86_64-apple-darwin
-            runner: macos-15
+            runner: macos-15-intel
             os: macos
             archive: tar.gz
-            smoke: false
           - target: x86_64-unknown-linux-musl
             runner: ubuntu-26.04
             os: linux
             archive: tar.gz
-            smoke: true
           - target: aarch64-unknown-linux-musl
             runner: ubuntu-26.04-arm
             os: linux
             archive: tar.gz
-            smoke: true
           - target: x86_64-pc-windows-msvc
             runner: windows-2025
             os: windows
             archive: zip
-            smoke: true
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.validate.outputs.source_ref }}
+          ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
       - uses: ./.github/actions/setup-rustup-home
@@ -162,7 +183,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools file
+          sudo apt-get install -y --no-install-recommends musl-tools file binutils
 
       - name: Build cc-lb-auth (${{ matrix.target }})
         if: matrix.os != 'windows'
@@ -183,6 +204,7 @@ jobs:
         if: matrix.os == 'windows'
         shell: pwsh
         run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
           cargo build --release --locked -p cc-lb-auth-cli --target "${{ matrix.target }}"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -192,7 +214,6 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           OS_KIND: ${{ matrix.os }}
-          SMOKE: ${{ matrix.smoke }}
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
@@ -202,24 +223,29 @@ jobs:
           echo "file: $file_desc"
 
           if [ "$OS_KIND" = "linux" ]; then
-            if [[ "$file_desc" != *"statically linked"* ]]; then
-              echo "::error::expected static musl binary, got: $file_desc"
+            if readelf -lW "$bin" | grep -Eq '^[[:space:]]*INTERP\b'; then
+              echo "::error::unexpected PT_INTERP in static musl binary:"
+              readelf -lW "$bin"
               exit 1
             fi
-            if ldd_out=$(ldd "$bin" 2>&1); then
-              if [[ "$ldd_out" != *"not a dynamic executable"* ]] && [[ "$ldd_out" != *"statically linked"* ]]; then
-                echo "::error::unexpected dynamic dependencies in musl binary:"
-                printf '%s\n' "$ldd_out"
-                exit 1
-              fi
+            if readelf -d "$bin" 2>/dev/null | grep -Eq '\(NEEDED\)'; then
+              echo "::error::unexpected DT_NEEDED in static musl binary:"
+              readelf -d "$bin"
+              exit 1
+            fi
+            if [[ "$file_desc" != *"statically linked"* ]] && [[ "$file_desc" != *"static-pie linked"* ]]; then
+              echo "::error::expected static musl binary, got: $file_desc"
+              exit 1
             fi
           elif [ "$OS_KIND" = "macos" ]; then
             expected_arch="arm64"
             if [ "$TARGET" = "x86_64-apple-darwin" ]; then
               expected_arch="x86_64"
             fi
-            if [[ "$file_desc" != *"$expected_arch"* ]]; then
-              echo "::error::expected Mach-O arch '$expected_arch', got: $file_desc"
+            actual_arch=$(lipo -archs "$bin")
+            echo "lipo -archs: $actual_arch"
+            if [ "$actual_arch" != "$expected_arch" ]; then
+              echo "::error::expected Mach-O arch '$expected_arch', got '$actual_arch'"
               exit 1
             fi
             echo "otool -L:"
@@ -241,36 +267,68 @@ jobs:
             done < <(otool -L "$bin" | tail -n +2)
           fi
 
-          if [ "$SMOKE" = "true" ]; then
-            ver_out=$("$bin" --version)
-            echo "--version: $ver_out"
-            case "$ver_out" in
-              *"cc-lb-auth"*|*"$EXPECTED_VERSION"*) ;;
-              *)
-                echo "::error::unexpected --version output: $ver_out"
-                exit 1
-                ;;
-            esac
-            if [[ "$ver_out" != *"$EXPECTED_VERSION"* ]]; then
-              echo "::error::expected version '$EXPECTED_VERSION' in --version output: $ver_out"
-              exit 1
-            fi
-            "$bin" --help >/dev/null
+          ver_out=$("$bin" --version)
+          echo "--version: $ver_out"
+          if [[ "$ver_out" != *"cc-lb-auth"* ]] || [[ "$ver_out" != *"$EXPECTED_VERSION"* ]]; then
+            echo "::error::expected 'cc-lb-auth' and '$EXPECTED_VERSION' in --version output: $ver_out"
+            exit 1
           fi
+          "$bin" --help >/dev/null
 
-      - name: Smoke test cc-lb-auth (Windows)
+      - name: Verify PE imports and smoke test cc-lb-auth (Windows)
         if: matrix.os == 'windows'
         shell: pwsh
         env:
+          TARGET: ${{ matrix.target }}
           EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
         run: |
-          $bin = "target\${{ matrix.target }}\release\cc-lb-auth.exe"
+          $bin = "target\$($env:TARGET)\release\cc-lb-auth.exe"
           if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vcRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vcRoot) { throw "Visual Studio VC tools installation not found" }
+          $dumpbin = Get-ChildItem -Path (Join-Path $vcRoot "VC\Tools\MSVC") -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match "\\Hostx64\\x64\\dumpbin\.exe$" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vcRoot" }
+
+          $depOut = & $dumpbin /nologo /dependents $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $depOut | Write-Host
+
+          $dlls = @(
+            $depOut | ForEach-Object {
+              if ($_ -match "^\s*([A-Za-z0-9_.-]+\.dll)\s*$") { $Matches[1].ToUpperInvariant() }
+            }
+          )
+          if ($dlls.Count -eq 0) { throw "No DLL imports parsed from dumpbin output" }
+          $allowed = @(
+            "KERNEL32.DLL",
+            "WS2_32.DLL",
+            "BCRYPT.DLL",
+            "BCRYPTPRIMITIVES.DLL",
+            "ADVAPI32.DLL",
+            "CRYPT32.DLL",
+            "USER32.DLL",
+            "SHELL32.DLL",
+            "OLE32.DLL",
+            "NTDLL.DLL",
+            "USERENV.DLL",
+            "RPCRT4.DLL"
+          )
+          foreach ($dll in $dlls) {
+            if ($dll -notin $allowed -and $dll -notlike "API-MS-WIN-CORE-*.DLL") {
+              throw "Disallowed Windows DLL dependency (ensure +crt-static): $dll"
+            }
+          }
+
           $ver = (& $bin --version)
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Write-Host "--version: $ver"
-          if ($ver -notmatch [regex]::Escape($env:EXPECTED_VERSION)) {
-            throw "Expected version $($env:EXPECTED_VERSION) in output: $ver"
+          if ($ver -notmatch "cc-lb-auth" -or $ver -notmatch [regex]::Escape($env:EXPECTED_VERSION)) {
+            throw "Expected cc-lb-auth and $($env:EXPECTED_VERSION) in output: $ver"
           }
           & $bin --help | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -324,7 +382,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.validate.outputs.source_ref }}
+          ref: ${{ needs.validate.outputs.source_sha }}
           persist-credentials: false
 
       - uses: actions/download-artifact@v7
@@ -365,7 +423,7 @@ jobs:
           set -euo pipefail
           bash scripts/test-install-auth.sh --archive-dir "$PWD/dist" --version "$VERSION"
 
-      - name: Upload cc-lb-auth release assets
+      - name: Upload cc-lb-auth assets to draft Release
         if: needs.validate.outputs.dry_run != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -374,8 +432,68 @@ jobs:
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
-          if ! gh release view "$TAG" --json tagName >/dev/null 2>&1; then
-            echo "::error::expected GitHub Release '$TAG' to exist before uploading auth CLI assets"
+          release_json=$(gh api --paginate "/repos/${GH_REPO}/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[] | select(.tag_name == $tag)]')
+          match_count=$(printf '%s' "$release_json" | jq 'length')
+          if [ "$match_count" != "1" ]; then
+            echo "::error::expected exactly one Release for tag '$TAG', found $match_count"
             exit 1
           fi
-          gh release upload "$TAG" dist/cc-lb-auth-v"${VERSION}"-* --clobber
+          is_draft=$(printf '%s' "$release_json" | jq -r '.[0].draft')
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::Release '$TAG' is not a draft (refusing to modify published release)"
+            exit 1
+          fi
+
+          release_id=$(printf '%s' "$release_json" | jq -r '.[0].id')
+          assets_json=$(gh api --paginate "/repos/${GH_REPO}/releases/${release_id}/assets?per_page=100")
+
+          files=(
+            "dist/cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-x86_64-pc-windows-msvc.zip"
+            "dist/cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+
+          verify_tmp="$RUNNER_TEMP/verify-existing-assets"
+          mkdir -p "$verify_tmp"
+          to_upload=()
+          for path in "${files[@]}"; do
+            name=$(basename "$path")
+            local_sha=$(sha256sum "$path" | awk '{print $1}')
+            local_size=$(wc -c < "$path" | tr -d '[:space:]')
+            existing=$(printf '%s' "$assets_json" | jq -c --arg name "$name" 'map(select(.name == $name)) | .[0] // empty')
+            if [ -z "$existing" ]; then
+              to_upload+=("$path")
+              continue
+            fi
+
+            existing_size=$(printf '%s' "$existing" | jq -r '.size // 0')
+            existing_digest=$(printf '%s' "$existing" | jq -r '.digest // empty')
+            if [ "$existing_size" = "$local_size" ] && [ "$existing_digest" = "sha256:${local_sha}" ]; then
+              echo "Reusing matching draft asset by digest: $name"
+              continue
+            fi
+
+            if [ "$existing_size" = "$local_size" ] && [ -z "$existing_digest" ]; then
+              asset_id=$(printf '%s' "$existing" | jq -r '.id')
+              gh api "/repos/${GH_REPO}/releases/assets/${asset_id}" \
+                -H "Accept: application/octet-stream" > "${verify_tmp}/${name}"
+              existing_sha=$(sha256sum "${verify_tmp}/${name}" | awk '{print $1}')
+              if [ "$existing_sha" = "$local_sha" ]; then
+                echo "Reusing matching draft asset by downloaded sha256: $name"
+                continue
+              fi
+            fi
+
+            echo "Existing draft asset '$name' differs from newly built artifact; failing closed to protect release consistency."
+            exit 1
+          done
+
+          if [ "${#to_upload[@]}" -gt 0 ]; then
+            gh release upload "$TAG" "${to_upload[@]}"
+          else
+            echo "All cc-lb-auth draft assets already match."
+          fi

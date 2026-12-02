@@ -8,6 +8,65 @@ param(
 
 $ErrorActionPreference = "Stop"
 
+try {
+    [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+}
+catch {
+    # Ignore on platforms where ServicePointManager security protocol flags are unavailable.
+}
+
+function Invoke-SafeDownload {
+    param(
+        [Parameter(Mandatory = $true)][string]$Uri,
+        [Parameter(Mandatory = $true)][string]$OutFile
+    )
+
+    $current = [Uri]$Uri
+    for ($hop = 0; $hop -lt 8; $hop++) {
+        if ($current.IsFile) {
+            if (-not (Test-Path -LiteralPath $current.LocalPath -PathType Leaf)) {
+                throw "Local artifact not found: $($current.LocalPath)"
+            }
+            Copy-Item -LiteralPath $current.LocalPath -Destination $OutFile -Force
+            return
+        }
+        if ($current.Scheme -ne "https") {
+            throw "Refusing non-HTTPS URL: $current"
+        }
+
+        try {
+            Invoke-WebRequest -UseBasicParsing -Uri $current.AbsoluteUri -OutFile $OutFile -MaximumRedirection 0 -Headers @{ "User-Agent" = "cc-lb-auth-installer" } | Out-Null
+            return
+        }
+        catch {
+            $resp = $_.Exception.Response
+            if ($null -eq $resp) {
+                throw
+            }
+            $code = [int]$resp.StatusCode
+            if ($code -notin @(301, 302, 303, 307, 308)) {
+                throw
+            }
+            $loc = if ($resp.Headers -is [System.Net.Http.Headers.HttpResponseHeaders]) {
+                $resp.Headers.Location
+            }
+            else {
+                $resp.Headers["Location"]
+            }
+            if (-not $loc) {
+                throw "Redirect ($code) missing Location header from $current"
+            }
+            $nextUri = [Uri]::new($current, [string]$loc)
+            if ($nextUri.Scheme -ne "https") {
+                throw "Refusing redirect downgrade from HTTPS to '$($nextUri.Scheme)': $nextUri"
+            }
+            $current = $nextUri
+        }
+    }
+
+    throw "Exceeded maximum HTTPS redirects downloading $Uri"
+}
+
 if ($Repo -notmatch "^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$") {
     throw "Invalid repo '$Repo' (expected OWNER/REPO)"
 }
@@ -19,55 +78,64 @@ if ([string]::IsNullOrWhiteSpace($InstallDir)) {
     $InstallDir = Join-Path $env:LOCALAPPDATA "cc-lb-auth\bin"
 }
 
-if ([string]::IsNullOrWhiteSpace($Version)) {
-    $releasesUrl = "https://api.github.com/repos/$Repo/releases?per_page=30"
-    $releases = Invoke-RestMethod -Uri $releasesUrl -Headers @{ "User-Agent" = "cc-lb-auth-installer" }
-    $match = $releases | Where-Object {
-        (-not $_.draft) -and (-not $_.prerelease) -and ($_.tag_name -like "cc-lb-v*")
-    } | Select-Object -First 1
-    if (-not $match) {
-        throw "Could not find a published cc-lb-v* release in $Repo"
-    }
-    $Version = $match.tag_name.Substring("cc-lb-v".Length)
-}
-else {
-    if ($Version.StartsWith("cc-lb-v")) {
-        $Version = $Version.Substring("cc-lb-v".Length)
-    }
-    elseif ($Version.StartsWith("v")) {
-        $Version = $Version.Substring(1)
-    }
-}
-
-if ($Version -notmatch "^[0-9][0-9A-Za-z.+-]*$") {
-    throw "Invalid version '$Version'"
-}
-
-$arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
-if ($arch -ne [System.Runtime.InteropServices.Architecture]::X64) {
-    throw "Unsupported Windows architecture '$arch' (only x86_64/X64 prebuilt archive is published)"
-}
-$target = "x86_64-pc-windows-msvc"
-
-if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl = "https://github.com/$Repo/releases/download"
-}
-$BaseUrl = $BaseUrl.TrimEnd("/")
-
-$tag = "cc-lb-v$Version"
-$archive = "cc-lb-auth-v$Version-$target.zip"
-$sumsFile = "cc-lb-auth-v$Version-SHA256SUMS.txt"
-
 $tmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("cc-lb-auth-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tmpDir | Out-Null
+$tmpDest = $null
 
 try {
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $releasesJsonPath = Join-Path $tmpDir "releases.json"
+        $releasesUrl = "https://api.github.com/repos/$Repo/releases?per_page=30"
+        Invoke-SafeDownload -Uri $releasesUrl -OutFile $releasesJsonPath
+        $releases = Get-Content -LiteralPath $releasesJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $match = $releases | Where-Object {
+            (-not $_.draft) -and (-not $_.prerelease) -and ($_.tag_name -like "cc-lb-v*")
+        } | Select-Object -First 1
+        if (-not $match) {
+            throw "Could not find a published cc-lb-v* release in $Repo"
+        }
+        $Version = $match.tag_name.Substring("cc-lb-v".Length)
+    }
+    else {
+        if ($Version.StartsWith("cc-lb-v")) {
+            $Version = $Version.Substring("cc-lb-v".Length)
+        }
+        elseif ($Version.StartsWith("v")) {
+            $Version = $Version.Substring(1)
+        }
+    }
+
+    if ($Version -notmatch "^[0-9][0-9A-Za-z.+-]*$") {
+        throw "Invalid version '$Version'"
+    }
+
+    $arch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+    if ($arch -ne [System.Runtime.InteropServices.Architecture]::X64) {
+        throw "Unsupported Windows architecture '$arch' (only x86_64/X64 prebuilt archive is published)"
+    }
+    $target = "x86_64-pc-windows-msvc"
+
+    if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
+        $BaseUrl = "https://github.com/$Repo/releases/download"
+    }
+    else {
+        $parsedBase = [Uri]$BaseUrl
+        if (-not $parsedBase.IsFile -and $parsedBase.Scheme -ne "https") {
+            throw "BaseUrl must use https:// (or file:// for local testing): $BaseUrl"
+        }
+    }
+    $BaseUrl = $BaseUrl.TrimEnd("/")
+
+    $tag = "cc-lb-v$Version"
+    $archive = "cc-lb-auth-v$Version-$target.zip"
+    $sumsFile = "cc-lb-auth-v$Version-SHA256SUMS.txt"
+
     $archivePath = Join-Path $tmpDir $archive
     $sumsPath = Join-Path $tmpDir $sumsFile
 
     Write-Host "Installing cc-lb-auth v$Version ($target)..."
-    Invoke-WebRequest -Uri "$BaseUrl/$tag/$archive" -OutFile $archivePath
-    Invoke-WebRequest -Uri "$BaseUrl/$tag/$sumsFile" -OutFile $sumsPath
+    Invoke-SafeDownload -Uri "$BaseUrl/$tag/$archive" -OutFile $archivePath
+    Invoke-SafeDownload -Uri "$BaseUrl/$tag/$sumsFile" -OutFile $sumsPath
 
     $expectedLine = Get-Content -Path $sumsPath | Where-Object {
         $parts = ($_ -split "\s+", 2)
@@ -91,18 +159,28 @@ try {
     $extractDir = Join-Path $tmpDir "extract"
     Expand-Archive -Path $archivePath -DestinationPath $extractDir -Force
     $extractedBin = Join-Path $extractDir "cc-lb-auth.exe"
-    if (-not (Test-Path $extractedBin)) {
+    if (-not (Test-Path -LiteralPath $extractedBin -PathType Leaf)) {
         throw "Extracted archive did not contain cc-lb-auth.exe"
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
     $destBin = Join-Path $InstallDir "cc-lb-auth.exe"
-    Copy-Item -Path $extractedBin -Destination $destBin -Force
+    $tmpDest = Join-Path $InstallDir (".cc-lb-auth.tmp." + [System.Guid]::NewGuid().ToString("N") + ".exe")
+    Copy-Item -LiteralPath $extractedBin -Destination $tmpDest -Force
 
-    $verOut = & $destBin --version
+    # Verify staged executable on destination filesystem before replacing any existing binary.
+    $verOut = & $tmpDest --version
     if ($LASTEXITCODE -ne 0) {
-        throw "Installed binary failed --version check"
+        throw "Staged binary failed --version check"
     }
+
+    if (Test-Path -LiteralPath $destBin) {
+        [System.IO.File]::Replace($tmpDest, $destBin, $null)
+    }
+    else {
+        [System.IO.File]::Move($tmpDest, $destBin)
+    }
+    $tmpDest = $null
     Write-Host "Installed $verOut -> $destBin"
 
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
@@ -116,7 +194,10 @@ try {
     }
 }
 finally {
-    if (Test-Path $tmpDir) {
-        Remove-Item -Recurse -Force $tmpDir
+    if ($tmpDest -and (Test-Path -LiteralPath $tmpDest)) {
+        Remove-Item -LiteralPath $tmpDest -Force -ErrorAction SilentlyContinue
+    }
+    if (Test-Path -LiteralPath $tmpDir) {
+        Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

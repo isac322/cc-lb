@@ -237,8 +237,12 @@ fi
 TARGET="$(detect_target)"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cc-lb-auth-install.XXXXXX")"
+TMP_DEST=""
 cleanup() {
   rm -rf "$TMP_DIR"
+  if [ -n "$TMP_DEST" ] && [ -e "$TMP_DEST" ]; then
+    rm -f "$TMP_DEST"
+  fi
 }
 trap cleanup EXIT INT TERM
 
@@ -310,12 +314,12 @@ if [ ! -f "$EXTRACTED_BIN" ]; then
 fi
 
 DEST_BIN="${INSTALL_DIR%/}/cc-lb-auth"
-TMP_DEST="${INSTALL_DIR%/}/.cc-lb-auth.tmp.$$"
+TMP_DEST="$(mktemp "${INSTALL_DIR%/}/.cc-lb-auth.tmp.XXXXXX")"
 cp "$EXTRACTED_BIN" "$TMP_DEST"
 chmod 0755 "$TMP_DEST"
+INSTALLED_VER="$("$TMP_DEST" --version)"
 mv -f "$TMP_DEST" "$DEST_BIN"
-
-INSTALLED_VER="$("$DEST_BIN" --version)"
+TMP_DEST=""
 printf 'Installed %s -> %s\n' "$INSTALLED_VER" "$DEST_BIN"
 
 case ":${PATH:-}:" in
