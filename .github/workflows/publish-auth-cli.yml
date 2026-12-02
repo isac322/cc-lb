@@ -1,0 +1,381 @@
+name: publish-auth-cli
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Semver to publish without a leading v'
+        required: true
+        type: string
+      source_ref:
+        description: 'Immutable cc-lb source tag to package'
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semver to package without a leading v (defaults to Cargo.toml on dry_run)'
+        required: false
+        type: string
+      source_ref:
+        description: 'Git ref to build (tag cc-lb-v<version> when dry_run is false)'
+        required: false
+        type: string
+      dry_run:
+        description: 'Build, verify, and package without uploading to GitHub Releases'
+        required: false
+        type: boolean
+        default: true
+  pull_request:
+    paths:
+      - 'crates/cc-lb-auth-cli/**'
+      - '.github/workflows/publish-auth-cli.yml'
+      - 'scripts/install-auth.sh'
+      - 'scripts/install-auth.ps1'
+      - 'scripts/test-install-auth.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+
+concurrency:
+  group: publish-auth-cli-${{ github.event_name == 'pull_request' && github.head_ref || inputs.version || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  validate:
+    name: validate release inputs
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      source_ref: ${{ steps.meta.outputs.source_ref }}
+      rust_version: ${{ steps.meta.outputs.rust_version }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event_name == 'pull_request' && github.sha || (inputs.source_ref != '' && inputs.source_ref || github.ref) }}
+          persist-credentials: false
+
+      - name: Resolve version and dry-run mode
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          actual_version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          rust_version=$(sed -n -E 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+          if [ -z "$actual_version" ] || [ -z "$rust_version" ]; then
+            echo "::error::failed to parse workspace version or rust-toolchain.toml channel"
+            exit 1
+          fi
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            dry_run="true"
+            version="$actual_version"
+            source_ref="$GITHUB_SHA_VAL"
+          elif [ "$EVENT_NAME" = "workflow_call" ]; then
+            dry_run="false"
+            version="$INPUT_VERSION"
+            source_ref="$INPUT_SOURCE_REF"
+          else
+            dry_run="${INPUT_DRY_RUN:-true}"
+            version="${INPUT_VERSION:-$actual_version}"
+            source_ref="${INPUT_SOURCE_REF:-$GITHUB_SHA_VAL}"
+          fi
+
+          if [ "$dry_run" != "true" ]; then
+            expected_ref="cc-lb-v$version"
+            if [ "$source_ref" != "$expected_ref" ]; then
+              echo "::error::source_ref '$source_ref' must equal '$expected_ref'"
+              exit 1
+            fi
+            if [ "$actual_version" != "$version" ]; then
+              echo "::error::checked-out workspace version '$actual_version' does not match requested '$version'"
+              exit 1
+            fi
+          fi
+
+          printf 'version=%s\ntag=cc-lb-v%s\nsource_ref=%s\nrust_version=%s\ndry_run=%s\n' \
+            "$version" "$version" "$source_ref" "$rust_version" "$dry_run" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: validate
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            os: macos
+            archive: tar.gz
+            smoke: true
+          - target: x86_64-apple-darwin
+            runner: macos-15
+            os: macos
+            archive: tar.gz
+            smoke: false
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-26.04
+            os: linux
+            archive: tar.gz
+            smoke: true
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-26.04-arm
+            os: linux
+            archive: tar.gz
+            smoke: true
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            os: windows
+            archive: zip
+            smoke: true
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.source_ref }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rustup-home
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.validate.outputs.rust_version }}
+          targets: ${{ matrix.target }}
+
+      - name: Install musl C toolchain (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file
+
+      - name: Build cc-lb-auth (${{ matrix.target }})
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS_KIND: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          if [ "$OS_KIND" = "linux" ]; then
+            cc_env="CC_${TARGET//-/_}"
+            export "$cc_env=musl-gcc"
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --release --locked -p cc-lb-auth-cli --target "$TARGET"
+
+      - name: Build cc-lb-auth (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p cc-lb-auth-cli --target "${{ matrix.target }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify dynamic-link hygiene and smoke run (Unix)
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS_KIND: ${{ matrix.os }}
+          SMOKE: ${{ matrix.smoke }}
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/cc-lb-auth"
+          test -x "$bin"
+          file_desc=$(file "$bin")
+          echo "file: $file_desc"
+
+          if [ "$OS_KIND" = "linux" ]; then
+            if [[ "$file_desc" != *"statically linked"* ]]; then
+              echo "::error::expected static musl binary, got: $file_desc"
+              exit 1
+            fi
+            if ldd_out=$(ldd "$bin" 2>&1); then
+              if [[ "$ldd_out" != *"not a dynamic executable"* ]] && [[ "$ldd_out" != *"statically linked"* ]]; then
+                echo "::error::unexpected dynamic dependencies in musl binary:"
+                printf '%s\n' "$ldd_out"
+                exit 1
+              fi
+            fi
+          elif [ "$OS_KIND" = "macos" ]; then
+            expected_arch="arm64"
+            if [ "$TARGET" = "x86_64-apple-darwin" ]; then
+              expected_arch="x86_64"
+            fi
+            if [[ "$file_desc" != *"$expected_arch"* ]]; then
+              echo "::error::expected Mach-O arch '$expected_arch', got: $file_desc"
+              exit 1
+            fi
+            echo "otool -L:"
+            otool -L "$bin"
+            while IFS= read -r line; do
+              dep=$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\(compatibility.*$//')
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                /usr/lib/libSystem.B.dylib|\
+                /usr/lib/libiconv.2.dylib|\
+                /System/Library/Frameworks/Security.framework/*|\
+                /System/Library/Frameworks/CoreFoundation.framework/*)
+                  ;;
+                *)
+                  echo "::error::disallowed dynamic library dependency on macOS: $dep"
+                  exit 1
+                  ;;
+              esac
+            done < <(otool -L "$bin" | tail -n +2)
+          fi
+
+          if [ "$SMOKE" = "true" ]; then
+            ver_out=$("$bin" --version)
+            echo "--version: $ver_out"
+            case "$ver_out" in
+              *"cc-lb-auth"*|*"$EXPECTED_VERSION"*) ;;
+              *)
+                echo "::error::unexpected --version output: $ver_out"
+                exit 1
+                ;;
+            esac
+            if [[ "$ver_out" != *"$EXPECTED_VERSION"* ]]; then
+              echo "::error::expected version '$EXPECTED_VERSION' in --version output: $ver_out"
+              exit 1
+            fi
+            "$bin" --help >/dev/null
+          fi
+
+      - name: Smoke test cc-lb-auth (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $bin = "target\${{ matrix.target }}\release\cc-lb-auth.exe"
+          if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
+          $ver = (& $bin --version)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "--version: $ver"
+          if ($ver -notmatch [regex]::Escape($env:EXPECTED_VERSION)) {
+            throw "Expected version $($env:EXPECTED_VERSION) in output: $ver"
+          }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Unix tarball
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage-${TARGET}"
+          out_dir="$RUNNER_TEMP/out-${TARGET}"
+          mkdir -p "$stage" "$out_dir"
+          cp "target/${TARGET}/release/cc-lb-auth" "$stage/cc-lb-auth"
+          chmod 0755 "$stage/cc-lb-auth"
+          cp LICENSE "$stage/LICENSE"
+          archive="cc-lb-auth-v${VERSION}-${TARGET}.tar.gz"
+          tar -czf "${out_dir}/${archive}" -C "$stage" cc-lb-auth LICENSE
+          ls -lh "${out_dir}/${archive}"
+
+      - name: Package Windows zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "stage-$($env:TARGET)"
+          $outDir = Join-Path $env:RUNNER_TEMP "out-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
+          Copy-Item "target\$($env:TARGET)\release\cc-lb-auth.exe" (Join-Path $stage "cc-lb-auth.exe")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+          $archive = Join-Path $outDir "cc-lb-auth-v$($env:VERSION)-$($env:TARGET).zip"
+          Compress-Archive -Path (Join-Path $stage "cc-lb-auth.exe"), (Join-Path $stage "LICENSE") -DestinationPath $archive -Force
+          Get-Item $archive | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: auth-cli-${{ matrix.target }}
+          path: ${{ runner.temp }}/out-${{ matrix.target }}/cc-lb-auth-v${{ needs.validate.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  publish:
+    name: checksum, installer test & release upload
+    needs: [validate, build]
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.source_ref }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: auth-cli-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archive set and generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "::error::missing expected release archive dist/$f"
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            LC_ALL=C sha256sum "${expected[@]}" > "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+            sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+          cat "dist/cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+
+      - name: Verify install-auth.sh against built Linux musl archive
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/test-install-auth.sh --archive-dir "$PWD/dist" --version "$VERSION"
+
+      - name: Upload cc-lb-auth release assets
+        if: needs.validate.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --json tagName >/dev/null 2>&1; then
+            echo "::error::expected GitHub Release '$TAG' to exist before uploading auth CLI assets"
+            exit 1
+          fi
+          gh release upload "$TAG" dist/cc-lb-auth-v"${VERSION}"-* --clobber

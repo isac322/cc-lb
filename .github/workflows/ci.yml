@@ -142,6 +142,10 @@ jobs:
           node scripts/check-proxy-admin-boundary.mjs
           node scripts/check-hotpath-firewall.mjs
           node --test scripts/test-cov-partitions.mjs scripts/test-cov-feature-parity.mjs scripts/test-proxy-admin-boundary.mjs scripts/test-hotpath-firewall.mjs scripts/test-ws-mtimes.mjs scripts/test-prune-rust-target.mjs scripts/test-export-merged-lcov.mjs scripts/test-cd-deps-hash.mjs
+      - name: Verify cc-lb-auth installer script
+        run: |
+          sh -n scripts/install-auth.sh
+          bash scripts/test-install-auth.sh
 
   guard-crate-versions:
     name: guard crate versions
@@ -388,6 +392,7 @@ jobs:
           .github/workflows/cd.yml
           .github/workflows/dev-image.yml
           .github/workflows/docker-build.yml
+          .github/workflows/publish-auth-cli.yml
           .github/workflows/publish-chart.yml
           .github/workflows/release-server.yml
           .github/workflows/release-plz.yml

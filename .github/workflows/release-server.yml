@@ -221,9 +221,21 @@ jobs:
       source_ref: ${{ needs.prepare.outputs.tag }}
     secrets: inherit
 
+  publish-auth-cli:
+    name: publish cc-lb-auth binaries
+    needs: prepare
+    if: needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume'
+    uses: ./.github/workflows/publish-auth-cli.yml
+    permissions:
+      contents: write
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      source_ref: ${{ needs.prepare.outputs.tag }}
+    secrets: inherit
+
   publish-release:
     name: publish GitHub Release
-    needs: [prepare, publish-docker, publish-chart]
+    needs: [prepare, publish-docker, publish-chart, publish-auth-cli]
     if: needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume'
     runs-on: ubuntu-slim
     permissions:
