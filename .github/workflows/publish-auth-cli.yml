@@ -19,18 +19,13 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Semver to package without a leading v (defaults to Cargo.toml on dry_run)'
+        description: 'Semver to package without a leading v (defaults to Cargo.toml)'
         required: false
         type: string
       source_ref:
-        description: 'Git ref to build (tag cc-lb-v<version> when dry_run is false)'
+        description: 'Git ref to build for dry-run verification'
         required: false
         type: string
-      dry_run:
-        description: 'Build, verify, and package without uploading to GitHub Releases'
-        required: false
-        type: boolean
-        default: true
   pull_request:
     paths:
       - 'crates/cc-lb-auth-cli/**'
@@ -80,13 +75,21 @@ jobs:
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
           GITHUB_SHA_VAL: ${{ github.sha }}
           GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "pull_request" ]; then
             dry_run="true"
             checkout_ref="$GITHUB_SHA_VAL"
           else
-            dry_run="${INPUT_DRY_RUN:-true}"
+            run_path=$(gh api "/repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID_VAL}" --jq '.path // empty')
+            if [ "$run_path" != ".github/workflows/release-server.yml" ]; then
+              dry_run="true"
+            else
+              dry_run="${INPUT_DRY_RUN:-true}"
+            fi
             if [ "$dry_run" != "true" ]; then
               if [ -z "$INPUT_VERSION" ] || [ -z "$INPUT_SOURCE_REF" ]; then
                 echo "::error::version and source_ref are required when dry_run is false"
@@ -155,18 +158,30 @@ jobs:
                 if ! run_meta=$(gh api "/repos/${GH_REPO}/actions/runs/${cand_run_id}" 2>/dev/null); then
                   continue
                 fi
-                authorized=$(printf '%s' "$run_meta" | jq -r --arg repo "$GH_REPO" '
+                authorized_run=$(printf '%s' "$run_meta" | jq -r --arg repo "$GH_REPO" '
                   (.repository.full_name == $repo) and
                   (.head_repository.full_name == $repo) and
                   (.head_branch == "master") and
                   (.event == "push" or .event == "workflow_dispatch") and
-                  (.path == ".github/workflows/release-server.yml" or .path == ".github/workflows/publish-auth-cli.yml")
+                  (.path == ".github/workflows/release-server.yml")
                 ')
-                if [ "$authorized" = "true" ]; then
+                if [ "$authorized_run" != "true" ]; then
+                  continue
+                fi
+                if ! jobs_json=$(gh api --paginate "/repos/${GH_REPO}/actions/runs/${cand_run_id}/jobs?per_page=100" 2>/dev/null); then
+                  continue
+                fi
+                authorized_jobs=$(printf '%s' "$jobs_json" | jq -sr '
+                  [.[].jobs[]?] as $jobs |
+                  ([$jobs[] | select(.name == "release-plz server release" and .conclusion == "success")] | length == 1) and
+                  ([$jobs[] | select(.name == "publish cc-lb-auth binaries / validate release inputs" and .conclusion == "success")] | length == 1) and
+                  ([$jobs[] | select(.name == "publish cc-lb-auth binaries / checksum, installer test & release upload") | .steps[]? | select(.name == "Persist verified release bundle before upload" and .conclusion == "success")] | length == 1)
+                ')
+                if [ "$authorized_jobs" = "true" ]; then
                   persisted_artifact_id="$cand_id"
                   persisted_artifact_digest="$cand_digest"
                   use_persisted_bundle="true"
-                  echo "Selected authorized persisted release bundle artifact ${cand_id} from run ${cand_run_id}."
+                  echo "Selected authorized persisted release bundle artifact ${cand_id} from release-server run ${cand_run_id}."
                   break
                 fi
               done
