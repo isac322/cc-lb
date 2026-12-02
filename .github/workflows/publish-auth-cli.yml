@@ -68,6 +68,7 @@ jobs:
       rust_version: ${{ steps.meta.outputs.rust_version }}
       dry_run: ${{ steps.meta.outputs.dry_run }}
       persisted_artifact_id: ${{ steps.meta.outputs.persisted_artifact_id }}
+      persisted_artifact_digest: ${{ steps.meta.outputs.persisted_artifact_digest }}
       use_persisted_bundle: ${{ steps.meta.outputs.use_persisted_bundle }}
     steps:
       - name: Determine initial checkout ref
@@ -138,21 +139,42 @@ jobs:
           fi
 
           persisted_artifact_id=""
+          persisted_artifact_digest=""
           use_persisted_bundle="false"
           if [ "$DRY_RUN" != "true" ]; then
             bundle_name="verified-auth-cli-cc-lb-v${version}-${source_sha}"
             if artifacts_json=$(gh api --paginate "/repos/${GH_REPO}/actions/artifacts?name=${bundle_name}&per_page=100" 2>/dev/null); then
-              persisted_artifact_id=$(printf '%s' "$artifacts_json" |
+              candidates=$(printf '%s' "$artifacts_json" |
                 jq -sr --arg name "$bundle_name" \
-                  '[.[].artifacts[]? | select(.name == $name and .expired == false)] | sort_by(.created_at) | last | .id // empty')
-              if [ -n "$persisted_artifact_id" ]; then
-                use_persisted_bundle="true"
-              fi
+                  '[.[].artifacts[]? | select(.name == $name and .expired == false and (.digest | type == "string") and (.digest | test("^sha256:[0-9a-f]{64}$")) and .workflow_run.id != null and .workflow_run.repository_id == .workflow_run.head_repository_id)] | sort_by(.created_at) | reverse | .[] | @base64')
+              for row in $candidates; do
+                cand=$(printf '%s' "$row" | base64 --decode)
+                cand_id=$(printf '%s' "$cand" | jq -r '.id')
+                cand_digest=$(printf '%s' "$cand" | jq -r '.digest')
+                cand_run_id=$(printf '%s' "$cand" | jq -r '.workflow_run.id')
+                if ! run_meta=$(gh api "/repos/${GH_REPO}/actions/runs/${cand_run_id}" 2>/dev/null); then
+                  continue
+                fi
+                authorized=$(printf '%s' "$run_meta" | jq -r --arg repo "$GH_REPO" '
+                  (.repository.full_name == $repo) and
+                  (.head_repository.full_name == $repo) and
+                  (.head_branch == "master") and
+                  (.event == "push" or .event == "workflow_dispatch") and
+                  (.path == ".github/workflows/release-server.yml" or .path == ".github/workflows/publish-auth-cli.yml")
+                ')
+                if [ "$authorized" = "true" ]; then
+                  persisted_artifact_id="$cand_id"
+                  persisted_artifact_digest="$cand_digest"
+                  use_persisted_bundle="true"
+                  echo "Selected authorized persisted release bundle artifact ${cand_id} from run ${cand_run_id}."
+                  break
+                fi
+              done
             fi
           fi
 
-          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\ndry_run=%s\npersisted_artifact_id=%s\nuse_persisted_bundle=%s\n' \
-            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" "$DRY_RUN" "$persisted_artifact_id" "$use_persisted_bundle" >> "$GITHUB_OUTPUT"
+          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\ndry_run=%s\npersisted_artifact_id=%s\npersisted_artifact_digest=%s\nuse_persisted_bundle=%s\n' \
+            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" "$DRY_RUN" "$persisted_artifact_id" "$persisted_artifact_digest" "$use_persisted_bundle" >> "$GITHUB_OUTPUT"
 
   build:
     name: build (${{ matrix.target }})
@@ -459,14 +481,24 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           ARTIFACT_ID: ${{ needs.validate.outputs.persisted_artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.validate.outputs.persisted_artifact_digest }}
           TAG: ${{ needs.validate.outputs.tag }}
           SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
           VERSION: ${{ needs.validate.outputs.version }}
         run: |
           set -euo pipefail
+          if [[ ! "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::missing or invalid persisted artifact digest '$ARTIFACT_DIGEST'"
+            exit 1
+          fi
           mkdir -p dist
           zip_path="$RUNNER_TEMP/verified-bundle.zip"
           gh api "/repos/${GH_REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > "$zip_path"
+          actual_zip_digest="sha256:$(sha256sum "$zip_path" | awk '{print $1}')"
+          if [ "$actual_zip_digest" != "$ARTIFACT_DIGEST" ]; then
+            echo "::error::persisted bundle zip digest mismatch: expected '$ARTIFACT_DIGEST', got '$actual_zip_digest'"
+            exit 1
+          fi
           unzip -q -o "$zip_path" -d dist
           if [ ! -s "dist/bundle-manifest.json" ]; then
             echo "::error::persisted bundle artifact is missing bundle-manifest.json"
@@ -474,8 +506,9 @@ jobs:
           fi
           manifest_tag=$(jq -r '.tag // empty' dist/bundle-manifest.json)
           manifest_sha=$(jq -r '.source_sha // empty' dist/bundle-manifest.json)
-          if [ "$manifest_tag" != "$TAG" ] || [ "$manifest_sha" != "$SOURCE_SHA" ]; then
-            echo "::error::persisted bundle manifest mismatch ($manifest_tag / $manifest_sha vs $TAG / $SOURCE_SHA)"
+          manifest_ver=$(jq -r '.version // empty' dist/bundle-manifest.json)
+          if [ "$manifest_tag" != "$TAG" ] || [ "$manifest_sha" != "$SOURCE_SHA" ] || [ "$manifest_ver" != "$VERSION" ]; then
+            echo "::error::persisted bundle manifest mismatch ($manifest_tag / $manifest_sha / $manifest_ver vs $TAG / $SOURCE_SHA / $VERSION)"
             exit 1
           fi
           (
@@ -581,7 +614,8 @@ jobs:
           # reuse the verified draft bundle directly even if a later runner rebuild differs.
           sums_name="cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
           sums_asset=$(printf '%s' "$assets_json" | jq -c --arg name "$sums_name" 'map(select(.name == $name)) | .[0] // empty')
-          if [ -n "$sums_asset" ]; then
+          sums_state=$(printf '%s' "$sums_asset" | jq -r '.state // "uploaded"')
+          if [ -n "$sums_asset" ] && [ "$sums_state" = "uploaded" ]; then
             sums_id=$(printf '%s' "$sums_asset" | jq -r '.id')
             gh api "/repos/${GH_REPO}/releases/assets/${sums_id}" \
               -H "Accept: application/octet-stream" > "${verify_tmp}/${sums_name}"
