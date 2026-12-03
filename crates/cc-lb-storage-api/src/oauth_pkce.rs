@@ -32,4 +32,20 @@ pub trait OAuthPkceStore: Send + Sync + 'static {
 
     /// Delete the handshake. Missing keys are success.
     async fn delete_pkce_flow(&self, state_token: &str) -> StorageResult<()>;
+
+    /// Replace only the matching ciphertext, preserving the row's lifetime.
+    /// A missing or changed row returns false and is never inserted.
+    async fn replace_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> StorageResult<bool>;
+
+    /// Delete only the matching ciphertext. A missing or changed row returns false.
+    async fn delete_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+    ) -> StorageResult<bool>;
 }

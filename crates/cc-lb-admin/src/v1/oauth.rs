@@ -848,7 +848,7 @@ async fn complete_oauth_draft(
         Ok(in_flight) => in_flight,
         Err(response) => return response,
     };
-    let Some(in_flight) = in_flight else {
+    let Some((in_flight, mut snapshot)) = in_flight else {
         return invalid_state_response(
             "state token expired or already used — restart the OAuth flow",
         );
@@ -880,6 +880,7 @@ async fn complete_oauth_draft(
                 storage.as_ref(),
                 &payload.state_token,
                 &in_flight,
+                &mut snapshot,
             )
             .await
             {
@@ -1219,9 +1220,20 @@ async fn complete_oauth_draft(
                 return invalid_state_response("state token is for an existing upstream");
             }
         }
-        if let Err(response) =
+        let result = if provider == OAuthProvider::Xai {
+            replace_xai_pkce_flow(
+                &state,
+                storage.as_ref(),
+                &payload.state_token,
+                snapshot.ciphertext(),
+                &in_flight,
+            )
+            .await
+            .map_err(|response| *response)
+        } else {
             persist_pkce_flow(&state, storage.as_ref(), &payload.state_token, &in_flight).await
-        {
+        };
+        if let Err(response) = result {
             return response;
         }
 
@@ -1303,7 +1315,7 @@ async fn create_upstream_from_oauth_draft(
         Ok(in_flight) => in_flight,
         Err(response) => return response,
     };
-    let draft = in_flight.and_then(|flow| match flow.target {
+    let draft = in_flight.and_then(|(flow, _)| match flow.target {
         PkceTarget::PendingDraft {
             completed: Some(completion),
         } => Some((flow.provider, *completion, flow.initiated_by.actor)),
@@ -1536,7 +1548,7 @@ async fn complete_oauth(
         Ok(in_flight) => in_flight,
         Err(response) => return response,
     };
-    let Some(in_flight) = in_flight else {
+    let Some((in_flight, snapshot)) = in_flight else {
         tracing::warn!(
             %upstream_id,
             "oauth complete: state token not in pkce flow store (expired or already consumed)"
@@ -1577,7 +1589,7 @@ async fn complete_oauth(
                 &identity,
                 upstream_id,
                 current,
-                in_flight,
+                (in_flight, snapshot),
                 payload,
             )
             .await
@@ -1989,7 +2001,7 @@ async fn load_pkce_flow(
     state: &AdminState,
     storage: &dyn Storage,
     state_token: &str,
-) -> Result<Option<InFlightPkce>, Response> {
+) -> Result<Option<(InFlightPkce, AeadEncryptedField<InFlightPkce>)>, Response> {
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let Some(flow) = storage
         .get_pkce_flow(state_token, now)
@@ -1998,12 +2010,13 @@ async fn load_pkce_flow(
     else {
         return Ok(None);
     };
-    let in_flight = AeadEncryptedField::<InFlightPkce>::from_ciphertext(flow.encrypted_payload)
+    let snapshot = AeadEncryptedField::<InFlightPkce>::from_ciphertext(flow.encrypted_payload);
+    let in_flight = snapshot
         .decrypt(&state.aead, state_token.as_bytes())
         .map_err(|_| {
             invalid_state_response("stored PKCE handshake is corrupted — restart the OAuth flow")
         })?;
-    Ok(Some(in_flight))
+    Ok(Some((in_flight, snapshot)))
 }
 
 #[allow(clippy::result_large_err)]
@@ -2012,6 +2025,44 @@ async fn delete_pkce_flow(storage: &dyn Storage, state_token: &str) -> Result<()
         .delete_pkce_flow(state_token)
         .await
         .map_err(|error| storage_error_response(&error))
+}
+
+async fn replace_xai_pkce_flow(
+    state: &AdminState,
+    storage: &dyn Storage,
+    state_token: &str,
+    snapshot: &[u8],
+    flow: &InFlightPkce,
+) -> Result<(), Box<Response>> {
+    let replacement = AeadEncryptedField::encrypt(&state.aead, flow, state_token.as_bytes())
+        .map_err(|_| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
+    check_xai_pkce_mutation(
+        storage
+            .replace_pkce_flow_if_current(state_token, snapshot, replacement.ciphertext())
+            .await,
+    )
+}
+
+async fn consume_xai_pkce_flow(
+    storage: &dyn Storage,
+    state_token: &str,
+    snapshot: &[u8],
+) -> Result<(), Box<Response>> {
+    check_xai_pkce_mutation(
+        storage
+            .delete_pkce_flow_if_current(state_token, snapshot)
+            .await,
+    )
+}
+
+fn check_xai_pkce_mutation(result: Result<bool, StorageError>) -> Result<(), Box<Response>> {
+    match result {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Box::new(invalid_state_response(
+            "OAuth device authorization changed or was used",
+        ))),
+        Err(error) => Err(Box::new(storage_error_response(&error))),
+    }
 }
 
 fn encode_state(upstream_id: Uuid) -> Result<String, serde_json::Error> {
@@ -3055,6 +3106,7 @@ fn provider_flow_error(
         }
         "missing_existing_identity" => "The saved account identity could not be verified.",
         "missing_account_identity" => "The provider did not return an account identity.",
+        "account_mismatch" => "Reconnect with the same xAI account as the saved upstream.",
         _ => "The connection could not be completed.",
     };
     oauth_provider_error_response(
@@ -3079,9 +3131,10 @@ async fn complete_provider_oauth(
     identity: &AdminIdentity,
     upstream_id: Uuid,
     current: UpstreamRecord,
-    in_flight: InFlightPkce,
+    loaded: (InFlightPkce, AeadEncryptedField<InFlightPkce>),
     payload: CompleteRequest,
 ) -> Response {
+    let (in_flight, mut snapshot) = loaded;
     let provider = in_flight.provider;
     let response = async {
         if (current.kind == UpstreamKind::OpenaiOauth
@@ -3107,8 +3160,32 @@ async fn complete_provider_oauth(
             )
                 .into_response();
         }
+        let xai_bundle = if provider == OAuthProvider::Xai {
+            match xai_reconnect_bundle(state, &current, upstream_id) {
+                Some(bundle) => Some(bundle),
+                None => {
+                    if let Err(response) =
+                        consume_xai_pkce_flow(storage, &payload.state_token, snapshot.ciphertext())
+                            .await
+                    {
+                        return *response;
+                    }
+                    return missing_xai_existing_identity();
+                }
+            }
+        } else {
+            None
+        };
         let (credentials, account_identity) = if provider == OAuthProvider::Xai {
-            match complete_xai_device(state, storage, &payload.state_token, &in_flight).await {
+            match complete_xai_device(
+                state,
+                storage,
+                &payload.state_token,
+                &in_flight,
+                &mut snapshot,
+            )
+            .await
+            {
                 Ok(value) => value,
                 Err(response) => return *response,
             }
@@ -3267,41 +3344,49 @@ async fn complete_provider_oauth(
             };
             (credentials, account_identity)
         };
-        let Some(mut old_bundle) = current.oauth_credentials.as_ref().and_then(|tokens| {
-            tokens
-                .decrypt(state.aead.as_ref(), upstream_id.as_bytes())
-                .ok()
-        }) else {
-            return provider_flow_error(
-                provider,
-                "missing_existing_identity",
-                StatusCode::CONFLICT,
-            );
-        };
-        if old_bundle
-            .account_id
-            .as_deref()
-            .is_none_or(|value| value.trim().is_empty())
-        {
-            old_bundle.account_id = if current.kind == UpstreamKind::OpenaiOauth {
-                cc_lb_oauth_protocol::account_id_from_access_token(&old_bundle.access_token)
-            } else if current.kind == UpstreamKind::XaiOauth {
-                xai_identity_from_token(&old_bundle.access_token).account_id
-            } else {
-                let config = state.config.oauth.antigravity.clone().unwrap_or_default();
-                gemini_account_identity(&reqwest::Client::new(), &config, &old_bundle.access_token)
-                    .await
-                    .ok()
-                    .and_then(|identity| identity.account_email)
+        let mut old_bundle = if let Some(bundle) = xai_bundle {
+            bundle
+        } else {
+            let Some(mut bundle) = decrypt_saved_oauth_bundle(state, &current, upstream_id) else {
+                return provider_flow_error(
+                    provider,
+                    "missing_existing_identity",
+                    StatusCode::CONFLICT,
+                );
             };
-        }
+            if bundle
+                .account_id
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                bundle.account_id = if current.kind == UpstreamKind::OpenaiOauth {
+                    cc_lb_oauth_protocol::account_id_from_access_token(&bundle.access_token)
+                } else {
+                    let config = state.config.oauth.antigravity.clone().unwrap_or_default();
+                    gemini_account_identity(&reqwest::Client::new(), &config, &bundle.access_token)
+                        .await
+                        .ok()
+                        .and_then(|identity| identity.account_email)
+                };
+            }
+            bundle
+        };
         let new_account = match reconnect_account_id(
             provider,
             old_bundle.account_id.as_deref(),
             &account_identity,
         ) {
             Ok(account) => account.to_owned(),
-            Err(response) => return response,
+            Err(response) => {
+                if provider == OAuthProvider::Xai
+                    && let Err(response) =
+                        consume_xai_pkce_flow(storage, &payload.state_token, snapshot.ciphertext())
+                            .await
+                {
+                    return *response;
+                }
+                return response;
+            }
         };
         old_bundle.access_token = credentials.access_token;
         old_bundle.refresh_token = credentials.refresh_token;
@@ -3323,7 +3408,14 @@ async fn complete_provider_oauth(
             Ok(value) => value,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        if let Err(response) = delete_pkce_flow(storage, &payload.state_token).await {
+        let result = if provider == OAuthProvider::Xai {
+            consume_xai_pkce_flow(storage, &payload.state_token, snapshot.ciphertext())
+                .await
+                .map_err(|response| *response)
+        } else {
+            delete_pkce_flow(storage, &payload.state_token).await
+        };
+        if let Err(response) = result {
             return response;
         }
         let updated = match storage
@@ -3411,6 +3503,46 @@ async fn complete_provider_oauth(
     }
     .await;
     finish_provider_completion(provider, response)
+}
+
+fn decrypt_saved_oauth_bundle(
+    state: &AdminState,
+    upstream: &UpstreamRecord,
+    upstream_id: Uuid,
+) -> Option<OAuthTokenBundle> {
+    upstream
+        .oauth_credentials
+        .as_ref()?
+        .decrypt(state.aead.as_ref(), upstream_id.as_bytes())
+        .ok()
+}
+
+fn xai_reconnect_bundle(
+    state: &AdminState,
+    upstream: &UpstreamRecord,
+    upstream_id: Uuid,
+) -> Option<OAuthTokenBundle> {
+    let mut bundle = decrypt_saved_oauth_bundle(state, upstream, upstream_id)?;
+    if bundle
+        .account_id
+        .as_deref()
+        .is_none_or(|value| value.trim().is_empty())
+    {
+        bundle.account_id = xai_identity_from_token(&bundle.access_token).account_id;
+    }
+    bundle
+        .account_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())?;
+    Some(bundle)
+}
+
+fn missing_xai_existing_identity() -> Response {
+    provider_flow_error(
+        OAuthProvider::Xai,
+        "missing_existing_identity",
+        StatusCode::CONFLICT,
+    )
 }
 
 #[allow(clippy::result_large_err)]
@@ -3527,13 +3659,14 @@ async fn start_xai_device(
         return None;
     }
     let interval = granted.interval.unwrap_or(5).max(5);
+    let expires_at_unix_secs = now.saturating_add(granted.expires_in.min(PKCE_FLOW_TTL_SECS));
     Some((
         DeviceState {
             device_auth_id: granted.device_code,
             user_code: granted.user_code,
             poll_interval_secs: interval,
-            expires_at_unix_secs: now.saturating_add(granted.expires_in.min(PKCE_FLOW_TTL_SECS)),
-            next_poll_at_unix_secs: Some(now.saturating_add(interval)),
+            expires_at_unix_secs,
+            next_poll_at_unix_secs: Some(now.saturating_add(interval).min(expires_at_unix_secs)),
         },
         verification_url.to_string(),
     ))
@@ -3624,6 +3757,7 @@ async fn complete_xai_device(
     storage: &dyn Storage,
     state_token: &str,
     flow: &InFlightPkce,
+    snapshot: &mut AeadEncryptedField<InFlightPkce>,
 ) -> Result<(OAuthCredentials, OAuthAccountIdentity), Box<Response>> {
     use XaiDevicePollError as PollError;
     let Some(device) = flow.device.as_ref() else {
@@ -3632,38 +3766,83 @@ async fn complete_xai_device(
         )));
     };
     let now = cc_lb_clock::unix_secs(state.clock.now());
-    if now < device.expires_at_unix_secs
-        && let Some(next_poll) = device
-            .next_poll_at_unix_secs
-            .filter(|next_poll| now < *next_poll)
+    if let Some(next_poll) = device
+        .next_poll_at_unix_secs
+        .filter(|next_poll| now < *next_poll)
     {
         return Err(Box::new(xai_device_pending(next_poll - now)));
+    }
+    if now >= device.expires_at_unix_secs {
+        return Err(Box::new(provider_flow_error(
+            OAuthProvider::Xai,
+            "device_code_expired",
+            StatusCode::BAD_REQUEST,
+        )));
+    }
+    // Claim the grant before sending a request so a pending result cannot take
+    // ownership away from a concurrent successful exchange. A dropped poll
+    // becomes eligible again after the lease, which outlasts the HTTP timeout.
+    let lease_secs = METADATA_REFRESH_TIMEOUT
+        .as_secs()
+        .saturating_mul(2)
+        .saturating_add(1);
+    let lease_deadline = now.saturating_add(lease_secs);
+    let mut claimed = flow.clone();
+    if let Some(device) = &mut claimed.device {
+        device.next_poll_at_unix_secs = Some(lease_deadline);
+    }
+    let lease = AeadEncryptedField::encrypt(&state.aead, &claimed, state_token.as_bytes())
+        .map_err(|_| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
+    let acquired = storage
+        .replace_pkce_flow_if_current(state_token, snapshot.ciphertext(), lease.ciphertext())
+        .await
+        .map_err(|error| Box::new(storage_error_response(&error)))?;
+    if !acquired {
+        return Err(Box::new(xai_device_pending(device.poll_interval_secs)));
+    }
+    *snapshot = lease;
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    // Storage contention can spend part of the lease before the claim returns.
+    // Do not start an exchange unless its full timeout fits within the lease.
+    if now.saturating_add(METADATA_REFRESH_TIMEOUT.as_secs().saturating_add(1)) >= lease_deadline {
+        return Err(Box::new(xai_device_pending(
+            lease_deadline.saturating_sub(now).max(1),
+        )));
     }
     let result = poll_xai_device(&reqwest::Client::new(), XAI_OAUTH_TOKEN_URL, device, now).await;
     match result {
         Ok(credentials) => Ok(credentials),
         Err(PollError::Pending | PollError::SlowDown) => {
-            let mut flow = flow.clone();
             let interval = if matches!(result, Err(PollError::SlowDown)) {
                 device.poll_interval_secs.saturating_add(5)
             } else {
                 device.poll_interval_secs
             };
-            if let Some(device) = &mut flow.device {
+            if let Some(device) = &mut claimed.device {
                 device.poll_interval_secs = interval;
                 let now = cc_lb_clock::unix_secs(state.clock.now());
-                device.next_poll_at_unix_secs = Some(now.saturating_add(interval));
+                device.next_poll_at_unix_secs = Some(
+                    now.saturating_add(interval)
+                        .min(device.expires_at_unix_secs),
+                );
             }
-            persist_pkce_flow(state, storage, state_token, &flow)
-                .await
-                .map_err(Box::new)?;
+            replace_xai_pkce_flow(state, storage, state_token, snapshot.ciphertext(), &claimed)
+                .await?;
             Err(Box::new(xai_device_pending(interval)))
         }
         Err(PollError::Expired | PollError::Denied) => {
-            // Another poll may already have completed this flow.
             let error = if matches!(result, Err(PollError::Expired)) {
+                // Preserve the draft, but end the lease and avoid polling an
+                // authorization the provider has already marked as expired.
+                if let Some(device) = &mut claimed.device {
+                    device.expires_at_unix_secs = now;
+                    device.next_poll_at_unix_secs = None;
+                }
+                replace_xai_pkce_flow(state, storage, state_token, snapshot.ciphertext(), &claimed)
+                    .await?;
                 "device_code_expired"
             } else {
+                consume_xai_pkce_flow(storage, state_token, snapshot.ciphertext()).await?;
                 "access_denied"
             };
             Err(Box::new(provider_flow_error(
@@ -3704,6 +3883,11 @@ async fn start_provider_oauth(
         UpstreamKind::XaiOauth => OAuthProvider::Xai,
         _ => OAuthProvider::Gemini,
     };
+    if provider == OAuthProvider::Xai
+        && xai_reconnect_bundle(state, &upstream, upstream_id).is_none()
+    {
+        return missing_xai_existing_identity();
+    }
     let state_token = match encode_state(upstream_id) {
         Ok(value) => value,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),

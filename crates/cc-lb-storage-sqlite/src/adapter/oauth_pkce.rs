@@ -38,6 +38,40 @@ impl OAuthPkceStore for SqliteStorage {
         lock_pkce_flows(self)?.remove(state_token);
         Ok(())
     }
+
+    async fn replace_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> StorageResult<bool> {
+        let mut flows = lock_pkce_flows(self)?;
+        let Some(flow) = flows
+            .get_mut(state_token)
+            .filter(|flow| flow.encrypted_payload == expected)
+        else {
+            return Ok(false);
+        };
+        flow.encrypted_payload.clear();
+        flow.encrypted_payload.extend_from_slice(replacement);
+        Ok(true)
+    }
+
+    async fn delete_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+    ) -> StorageResult<bool> {
+        let mut flows = lock_pkce_flows(self)?;
+        if flows
+            .get(state_token)
+            .is_some_and(|flow| flow.encrypted_payload == expected)
+        {
+            flows.remove(state_token);
+            return Ok(true);
+        }
+        Ok(false)
+    }
 }
 
 fn lock_pkce_flows(
@@ -73,6 +107,57 @@ mod tests {
             created_at_unix_secs: created,
             expires_at_unix_secs: expires,
         }
+    }
+
+    #[tokio::test]
+    async fn stale_poll_cannot_replace_or_delete_completed_or_consumed_flow() {
+        let storage = storage().await;
+        let initial = flow("device-flow", b"pending", 100, 200);
+        storage.put_pkce_flow(&initial).await.unwrap();
+        let snapshot = &initial.encrypted_payload;
+        let key = &initial.state_token;
+
+        assert!(
+            storage
+                .replace_pkce_flow_if_current(key, snapshot, b"complete")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .replace_pkce_flow_if_current(key, snapshot, b"pending again")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .delete_pkce_flow_if_current(key, snapshot)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage.get_pkce_flow(key, 150).await.unwrap(),
+            Some(flow(key, b"complete", 100, 200))
+        );
+        assert!(
+            storage
+                .delete_pkce_flow_if_current(key, b"complete")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .delete_pkce_flow_if_current(key, b"complete")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !storage
+                .replace_pkce_flow_if_current(key, snapshot, b"pending again")
+                .await
+                .unwrap()
+        );
+        assert_eq!(storage.get_pkce_flow(key, 150).await.unwrap(), None);
     }
 
     #[tokio::test]

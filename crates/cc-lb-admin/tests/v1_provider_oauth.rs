@@ -317,7 +317,7 @@ async fn xai_device_expiry_does_not_delete_draft() {
             "user_code": "FIXTURE",
             "poll_interval_secs": 5,
             "expires_at_unix_secs": NOW + 60,
-            "next_poll_at_unix_secs": NOW + 5
+            "next_poll_at_unix_secs": NOW + 64
         }
     });
     let flow = StoredOAuthPkceFlow {
@@ -343,12 +343,28 @@ async fn xai_device_expiry_does_not_delete_draft() {
     let (status, body) = fixture
         .complete(&json!({"state_token": state_token}), None)
         .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["poll_interval_secs"], 4);
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(state_token, NOW + 60)
+            .await
+            .expect("read claimed draft"),
+        Some(flow.clone()),
+        "local expiry must not interrupt an active poll"
+    );
+    fixture.clock.advance_secs(4);
+
+    let (status, body) = fixture
+        .complete(&json!({"state_token": state_token}), None)
+        .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"], "device_code_expired");
     assert_eq!(
         fixture
             .storage
-            .get_pkce_flow(state_token, NOW + 60)
+            .get_pkce_flow(state_token, NOW + 64)
             .await
             .expect("read draft"),
         Some(flow),

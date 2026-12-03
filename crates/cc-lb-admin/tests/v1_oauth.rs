@@ -471,6 +471,39 @@ fn now_unix_secs(clock: &dyn cc_lb_clock::Clock) -> u64 {
     cc_lb_clock::unix_secs(clock.now())
 }
 
+#[tokio::test]
+async fn xai_reconnect_start_rejects_missing_or_unrecoverable_saved_subject() {
+    let fixture = Fixture::new().await;
+    let upstream = fixture
+        .create_upstream("xai-reconnect", UpstreamKind::XaiOauth)
+        .await;
+    let (status, response) = fixture.start(upstream.id).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response["error"], "missing_existing_identity");
+    assert_eq!(response["stage"], "identity");
+
+    let upstream = fixture
+        .store_bundle(
+            &upstream,
+            OAuthTokenBundle {
+                access_token: "opaque-access-token".to_owned(),
+                refresh_token: "refresh-token".to_owned(),
+                expires_at_unix_secs: TEST_NOW_UNIX_SECS + 3600,
+                refresh_token_expires_at_unix_secs: None,
+                account_id: Some(" ".to_owned()),
+                project_id: None,
+                oauth_profile: Default::default(),
+                scopes: Vec::new(),
+                never_refresh: false,
+            },
+        )
+        .await;
+    let (status, response) = fixture.start(upstream.id).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response["error"], "missing_existing_identity");
+    assert_eq!(response["stage"], "identity");
+}
+
 async fn happy_pkce_roundtrip_persists_encrypted_tokens_and_emits_redacted_audit() {
     let fixture = Fixture::new().await;
     let upstream = fixture

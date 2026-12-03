@@ -82,6 +82,41 @@ impl OAuthPkceStore for PostgresStorage {
             .map_err(map_sqlx_error)?;
         Ok(())
     }
+
+    async fn replace_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> StorageResult<bool> {
+        let result = sqlx::query(
+            "UPDATE oauth_pkce_flows_v1 SET encrypted_payload = $3 \
+             WHERE state_token = $1 AND encrypted_payload = $2",
+        )
+        .bind(state_token)
+        .bind(expected)
+        .bind(replacement)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() != 0)
+    }
+
+    async fn delete_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+    ) -> StorageResult<bool> {
+        let result = sqlx::query(
+            "DELETE FROM oauth_pkce_flows_v1 WHERE state_token = $1 AND encrypted_payload = $2",
+        )
+        .bind(state_token)
+        .bind(expected)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() != 0)
+    }
 }
 
 fn row_to_flow(row: PgRow) -> StorageResult<StoredOAuthPkceFlow> {
