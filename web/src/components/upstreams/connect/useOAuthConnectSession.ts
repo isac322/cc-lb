@@ -451,8 +451,20 @@ export function useOAuthConnectSession(
         const message = oauthCompleteErrorMessage(error, provider);
         setCompleteError(message);
         setPolling(false);
-        if (/expired|already used|restart|denied/i.test(message))
+        const errorCode = error instanceof ApiError ? error.code : null;
+        const terminalDeviceError =
+          provider === 'xai' &&
+          (errorCode === 'missing_existing_identity' ||
+            errorCode === 'missing_account_identity' ||
+            errorCode === 'account_mismatch' ||
+            errorCode === 'invalid_state');
+        if (
+          terminalDeviceError ||
+          /expired|already used|restart|denied/i.test(message)
+        ) {
+          phaseRef.current = 'expired';
           setPhase('expired');
+        }
         return null;
       } finally {
         setCompleting(false);

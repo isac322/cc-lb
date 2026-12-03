@@ -16,6 +16,7 @@ import { ApiUsageCard } from '../ApiUsageCard';
 afterEach(cleanup);
 
 const baseProps = {
+  provider: 'anthropic' as const,
   range: '24h' as const,
   onRangeChange: () => {},
   metric: 'tokens' as const,
@@ -125,6 +126,7 @@ describe('ApiUsageCard month strip and toolbar', () => {
         }}
         month={MONTH}
         {...baseProps}
+        provider="xai"
       />,
     );
     const strip = within(screen.getByTestId('api-key-credits'));

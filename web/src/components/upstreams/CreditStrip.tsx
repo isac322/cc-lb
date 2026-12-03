@@ -18,6 +18,7 @@ import {
   isIndeterminatePricing,
   pricingQualifier,
 } from '../../lib/pricingCompleteness';
+import type { ProviderFamily } from '../../lib/providers';
 import { cx, Skeleton, StatusBadge } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { CONSOLE_BILLING_URL } from './connect/apiKeyCopy';
@@ -174,11 +175,13 @@ const NO_READING = (
 );
 
 export function CreditStrip({
+  provider,
   month,
   provenance,
   isLoading,
   loadError = null,
 }: {
+  provider: ProviderFamily;
   month: KeyUsageMonth | undefined;
   provenance: KeyUsageProvenance | undefined;
   isLoading: boolean;
@@ -200,10 +203,10 @@ export function CreditStrip({
     ? `${fromFirst ? 'This month (UTC)' : `Since ${utcDay(month.start_unix_secs)} (UTC)`} · resets ${resets}`
     : 'This month (UTC)';
 
-  const billing = <ConsoleLink href={CONSOLE_BILLING_URL}>Billing</ConsoleLink>;
-  // Older Anthropic usage responses omit the provider.
-  const hasClaudeBilling =
-    provenance?.provider === undefined || provenance.provider === 'anthropic';
+  const billing =
+    provider === 'anthropic' ? (
+      <ConsoleLink href={CONSOLE_BILLING_URL}>Billing</ConsoleLink>
+    ) : null;
   const stop = month?.billing_stop ?? null;
   const stopKind = stop?.kind as string | undefined;
   const guidance = stopKind
@@ -311,14 +314,14 @@ export function CreditStrip({
                     />
                   </>
                 )}
-                {anthropicStop ? (
+                {anthropicStop && billing ? (
                   <>
                     {' · '}
                     {billing}
                   </>
                 ) : null}
               </>
-            ) : hasClaudeBilling ? (
+            ) : billing ? (
               <>Not in API · {billing}</>
             ) : (
               'Not in API'

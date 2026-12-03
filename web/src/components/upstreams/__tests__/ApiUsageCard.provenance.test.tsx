@@ -98,6 +98,7 @@ function renderCard(
   render(
     <ApiUsageCard
       {...baseProps}
+      provider={provenance?.provider ?? 'anthropic'}
       data={opts.data ?? EMPTY}
       isLoading={false}
       metric={opts.metric ?? 'tokens'}

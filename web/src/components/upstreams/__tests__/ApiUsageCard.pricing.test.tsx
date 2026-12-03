@@ -162,6 +162,7 @@ const month: KeyUsageMonth = {
   billing_stop: null,
 };
 const props = {
+  provider: 'openai' as const,
   data,
   isLoading: false,
   range: '24h' as const,

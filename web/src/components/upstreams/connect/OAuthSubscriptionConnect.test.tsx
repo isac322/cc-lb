@@ -558,6 +558,66 @@ describe('provider subscription OAuth flows', () => {
     expect(completeCalls).toBe(0);
   });
 
+  test.each([
+    [
+      'missing_existing_identity',
+      409,
+      'The saved account identity could not be verified.',
+    ],
+    [
+      'missing_account_identity',
+      400,
+      'The provider did not return an account identity.',
+    ],
+    [
+      'account_mismatch',
+      409,
+      'Reconnect with the same xAI account as the saved upstream.',
+    ],
+    ['invalid_state', 400, 'OAuth device authorization changed or was used'],
+  ] as const)(
+    'xAI reconnect stops polling after %s and keeps the error visible',
+    async (error, status, detail) => {
+      vi.useFakeTimers();
+      let polls = 0;
+      let starts = 0;
+      route = (path) => {
+        if (path.endsWith('/oauth/start')) {
+          starts += 1;
+          return { status: 200, body: startResponse('xai') };
+        }
+        if (path.endsWith('/oauth/complete')) {
+          polls += 1;
+          if (polls === 2) return { status, body: { error, detail } };
+          return { status: 202, body: { status: 'pending' } };
+        }
+        return { status: 404, body: {} };
+      };
+      const rendered = renderDialog({
+        mode: 'reconnect',
+        upstream: upstream('xai_oauth'),
+      });
+      const dialog = within(rendered.dialog());
+      await act(async () => {});
+      expect(dialog.getByText('Waiting for sign-in…')).toBeDefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(polls).toBe(2);
+      expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
+      await act(async () => {
+        fireEvent.click(dialog.getByRole('button', { name: 'Get a new link' }));
+      });
+      expect(starts).toBe(2);
+      expect(polls).toBe(3);
+      expect(dialog.getByText('Waiting for sign-in…')).toBeDefined();
+    },
+  );
+
   test('expired OpenAI device flow can be restarted', async () => {
     vi.useFakeTimers();
     let starts = 0;

@@ -2356,6 +2356,7 @@ export function DetailView({
             </>
           ) : isApiKey ? (
             <ApiUsageCard
+              provider={providerOf(upstream.kind)}
               data={apiUsageQ.data}
               isLoading={apiUsageQ.data === undefined && apiUsageQ.isPending}
               range={range}
