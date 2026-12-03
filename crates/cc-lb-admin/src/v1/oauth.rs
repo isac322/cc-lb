@@ -3267,10 +3267,6 @@ async fn complete_provider_oauth(
             };
             (credentials, account_identity)
         };
-        let account_id = account_identity
-            .account_id
-            .clone()
-            .or(account_identity.account_email.clone());
         let Some(mut old_bundle) = current.oauth_credentials.as_ref().and_then(|tokens| {
             tokens
                 .decrypt(state.aead.as_ref(), upstream_id.as_bytes())
@@ -3299,52 +3295,14 @@ async fn complete_provider_oauth(
                     .and_then(|identity| identity.account_email)
             };
         }
-        let old_account = old_bundle.account_id.as_deref();
-        if old_account.is_none() && current.kind != UpstreamKind::XaiOauth {
-            return provider_flow_error(
-                provider,
-                "missing_existing_identity",
-                StatusCode::CONFLICT,
-            );
+        let new_account = match reconnect_account_id(
+            provider,
+            old_bundle.account_id.as_deref(),
+            &account_identity,
+        ) {
+            Ok(account) => account.to_owned(),
+            Err(response) => return response,
         };
-        let Some(new_account) = account_id.filter(|value| !value.trim().is_empty()) else {
-            return provider_flow_error(
-                provider,
-                "missing_account_identity",
-                StatusCode::BAD_REQUEST,
-            );
-        };
-        if current.kind == UpstreamKind::XaiOauth
-            && old_account.is_some_and(|old_account| old_account != new_account)
-        {
-            return provider_flow_error(provider, "account_mismatch", StatusCode::CONFLICT);
-        }
-        if current.kind == UpstreamKind::OpenaiOauth && Some(new_account.as_str()) != old_account {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": "account_mismatch",
-                    "detail": "Reconnect with the same ChatGPT account as the saved upstream.",
-                    "previous_account_id": old_bundle.account_id,
-                    "account_id": new_account,
-                })),
-            )
-                .into_response();
-        }
-        if current.kind == UpstreamKind::GeminiOauth
-            && !old_account.is_some_and(|old_account| new_account.eq_ignore_ascii_case(old_account))
-        {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({
-                    "error": "account_mismatch",
-                    "detail": "Reconnect with the same Google account as the saved upstream.",
-                    "previous_email": old_bundle.account_id,
-                    "email": new_account,
-                })),
-            )
-                .into_response();
-        }
         old_bundle.access_token = credentials.access_token;
         old_bundle.refresh_token = credentials.refresh_token;
         old_bundle.expires_at_unix_secs = credentials.expires_at;
@@ -3454,6 +3412,68 @@ async fn complete_provider_oauth(
     .await;
     finish_provider_completion(provider, response)
 }
+
+#[allow(clippy::result_large_err)]
+fn reconnect_account_id<'a>(
+    provider: OAuthProvider,
+    old_account: Option<&str>,
+    identity: &'a OAuthAccountIdentity,
+) -> Result<&'a str, Response> {
+    let Some(old_account) = old_account else {
+        return Err(provider_flow_error(
+            provider,
+            "missing_existing_identity",
+            StatusCode::CONFLICT,
+        ));
+    };
+    let account_id = identity.account_id.as_deref();
+    let account_id = if provider == OAuthProvider::Xai {
+        // An email match does not prove ownership of xAI's account-bound state.
+        account_id
+    } else {
+        account_id.or(identity.account_email.as_deref())
+    };
+    let Some(new_account) = account_id.filter(|value| !value.trim().is_empty()) else {
+        return Err(provider_flow_error(
+            provider,
+            "missing_account_identity",
+            StatusCode::BAD_REQUEST,
+        ));
+    };
+    if provider == OAuthProvider::Xai && old_account != new_account {
+        return Err(provider_flow_error(
+            provider,
+            "account_mismatch",
+            StatusCode::CONFLICT,
+        ));
+    }
+    if provider == OAuthProvider::Openai && old_account != new_account {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "account_mismatch",
+                "detail": "Reconnect with the same ChatGPT account as the saved upstream.",
+                "previous_account_id": old_account,
+                "account_id": new_account,
+            })),
+        )
+            .into_response());
+    }
+    if provider == OAuthProvider::Gemini && !new_account.eq_ignore_ascii_case(old_account) {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({
+                "error": "account_mismatch",
+                "detail": "Reconnect with the same Google account as the saved upstream.",
+                "previous_email": old_account,
+                "email": new_account,
+            })),
+        )
+            .into_response());
+    }
+    Ok(new_account)
+}
+
 #[derive(Deserialize)]
 struct XaiDeviceAuthorization {
     device_code: String,
@@ -3640,9 +3660,7 @@ async fn complete_xai_device(
             Err(Box::new(xai_device_pending(interval)))
         }
         Err(PollError::Expired | PollError::Denied) => {
-            delete_pkce_flow(storage, state_token)
-                .await
-                .map_err(Box::new)?;
+            // Another poll may already have completed this flow.
             let error = if matches!(result, Err(PollError::Expired)) {
                 "device_code_expired"
             } else {
@@ -3991,6 +4009,54 @@ mod tests {
             identity.account_email.as_deref(),
             Some("fixture@example.test")
         );
+    }
+
+    #[tokio::test]
+    async fn xai_reconnect_requires_same_known_subject() {
+        use http_body_util::BodyExt as _;
+
+        use super::{OAuthAccountIdentity, OAuthProvider, StatusCode, reconnect_account_id};
+
+        let identity = OAuthAccountIdentity {
+            account_id: Some("fixture-subject".to_owned()),
+            account_email: Some("changed@example.test".to_owned()),
+            ..OAuthAccountIdentity::default()
+        };
+        assert_eq!(
+            reconnect_account_id(OAuthProvider::Xai, Some("fixture-subject"), &identity).ok(),
+            Some("fixture-subject")
+        );
+        let email_only = OAuthAccountIdentity {
+            account_email: identity.account_email.clone(),
+            ..OAuthAccountIdentity::default()
+        };
+        for (old_account, identity, status, code) in [
+            (
+                Some("other-subject"),
+                &identity,
+                StatusCode::CONFLICT,
+                "account_mismatch",
+            ),
+            (
+                None,
+                &identity,
+                StatusCode::CONFLICT,
+                "missing_existing_identity",
+            ),
+            (
+                Some("changed@example.test"),
+                &email_only,
+                StatusCode::BAD_REQUEST,
+                "missing_account_identity",
+            ),
+        ] {
+            let error = reconnect_account_id(OAuthProvider::Xai, old_account, identity)
+                .expect_err("reject reconnect without a matching stored account");
+            assert_eq!(error.status(), status);
+            let bytes = error.into_body().collect().await.expect("body").to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).expect("JSON response");
+            assert_eq!(body["error"], code);
+        }
     }
 
     #[test]

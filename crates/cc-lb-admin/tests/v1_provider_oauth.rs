@@ -13,8 +13,8 @@ use cc_lb_aead::{AeadEncryptedField, AeadService, OAuthTokenBundle};
 use cc_lb_clock::{ClockHandle, TestClock};
 use cc_lb_config::{AntigravityOAuthConfig, Config, GeminiOAuthConfig, OpenAiOAuthConfig};
 use cc_lb_storage_api::{
-    OAuthTokensCreate, UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStore,
-    UpstreamSubscriptionMetadataStore,
+    AuditActorFields, OAuthPkceStore, OAuthTokensCreate, StoredOAuthPkceFlow, UpstreamCreate,
+    UpstreamKind, UpstreamRecord, UpstreamStore, UpstreamSubscriptionMetadataStore,
 };
 use cc_lb_storage_sqlite::SqliteStorage;
 use http_body_util::BodyExt;
@@ -300,6 +300,59 @@ async fn openai_device_local_expiry_does_not_poll_provider() {
         requests
             .iter()
             .all(|request| request.url.path() != "/device/token")
+    );
+}
+
+#[tokio::test]
+async fn xai_device_expiry_does_not_delete_draft() {
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let state_token = "fixture-xai-draft";
+    let payload = json!({
+        "provider": "xai",
+        "created_at_unix_secs": NOW,
+        "initiated_by": AuditActorFields::system("fixture"),
+        "target": {"PendingDraft": {"completed": null}},
+        "device": {
+            "device_auth_id": "fixture-device",
+            "user_code": "FIXTURE",
+            "poll_interval_secs": 5,
+            "expires_at_unix_secs": NOW + 60,
+            "next_poll_at_unix_secs": NOW + 5
+        }
+    });
+    let flow = StoredOAuthPkceFlow {
+        state_token: state_token.to_owned(),
+        encrypted_payload: AeadEncryptedField::encrypt(
+            &fixture.aead,
+            &payload,
+            state_token.as_bytes(),
+        )
+        .expect("seal fixture draft")
+        .ciphertext()
+        .to_vec(),
+        created_at_unix_secs: NOW,
+        expires_at_unix_secs: NOW + 900,
+    };
+    fixture
+        .storage
+        .put_pkce_flow(&flow)
+        .await
+        .expect("store draft");
+    fixture.clock.advance_secs(60);
+
+    let (status, body) = fixture
+        .complete(&json!({"state_token": state_token}), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "device_code_expired");
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(state_token, NOW + 60)
+            .await
+            .expect("read draft"),
+        Some(flow),
+        "terminal poll must leave the stored draft untouched"
     );
 }
 
