@@ -201,6 +201,9 @@ export function CreditStrip({
     : 'This month (UTC)';
 
   const billing = <ConsoleLink href={CONSOLE_BILLING_URL}>Billing</ConsoleLink>;
+  // Older Anthropic usage responses omit the provider.
+  const hasClaudeBilling =
+    provenance?.provider === undefined || provenance.provider === 'anthropic';
   const stop = month?.billing_stop ?? null;
   const stopKind = stop?.kind as string | undefined;
   const guidance = stopKind
@@ -315,8 +318,10 @@ export function CreditStrip({
                   </>
                 ) : null}
               </>
-            ) : (
+            ) : hasClaudeBilling ? (
               <>Not in API · {billing}</>
+            ) : (
+              'Not in API'
             )
           }
         />

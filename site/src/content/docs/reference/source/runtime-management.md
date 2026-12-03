@@ -1065,12 +1065,27 @@ body on create and update:
 }
 ```
 
-`access_token` must be non-empty. `refresh_token`, `expires_at_unix_secs`, and
-`scopes` remain required fields; `refresh_token` must be the empty string.
-Omit `refresh_token_expires_at_unix_secs` or set it to `null`. Any non-empty
+`access_token` must be non-empty and `expires_at_unix_secs` is required.
+Omit `refresh_token` or set it to the empty string, and omit
+`refresh_token_expires_at_unix_secs` or set it to `null`. Any non-empty
 refresh token, including whitespace, or any non-null refresh-token expiry is
-rejected before storage. Gemini still requires the project id described above;
-OpenAI still rejects a project id and permits an optional account id.
+rejected in access-only mode. Omitted `scopes` defaults to `[]`.
+Gemini still requires the project id described above. OpenAI and xAI reject
+`project_id`; OpenAI accepts an optional `account_id`.
+
+For xAI, cc-lb infers `never_refresh: true` if `refresh_token` is omitted or
+empty. To create an upstream with an access-only xAI bundle, send:
+
+```json
+{
+  "name": "grok-subscription",
+  "kind": "xai_oauth",
+  "oauth_tokens": {
+    "access_token": "<ACCESS_TOKEN>",
+    "expires_at_unix_secs": 1760000000
+  }
+}
+```
 
 Updating `oauth_tokens` replaces the complete stored bundle atomically,
 including `never_refresh`; it does not retain a previous refresh token.
@@ -1091,10 +1106,8 @@ credentials, including their retained but unused refresh token, are unchanged.
 On successful create or update, cc-lb encrypts the bundle with AEAD storage
 and seeds an `OAuthRefreshJob`. The response never contains the access token,
 refresh token, or full bundle; inspect only the returned upstream metadata.
-Imported credentials are supported only for OpenAI and Gemini OAuth. An
-Anthropic OAuth upstream continues to use the Admin Web/PKCE connect and
-reconnect flow below, and API-key upstreams continue to use API-key fields and
-preflight.
+Anthropic OAuth upstreams use the Admin Web/PKCE connect and reconnect flow
+below. API-key upstreams use API-key fields and preflight.
 
 Treat the JSON input as a secret-bearing file. Prefer stdin or a temporary
 file with mode `0600`, keep it out of shell history and source control, do not
