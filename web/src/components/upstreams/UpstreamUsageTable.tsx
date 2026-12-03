@@ -88,6 +88,7 @@ const USAGE_WINDOWS_BY_PROVIDER: Record<
   anthropic: ['5h', '7d', '7d_fable'],
   openai: ['5h', '7d', 'unified'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
+  xai: [],
 };
 type UsageWindow = SubscriptionQuotaWindow;
 
@@ -115,6 +116,7 @@ export const UPSTREAM_LATEST_WINDOWS_BY_PROVIDER: Record<
   anthropic: '5h,7d,7d_sonnet,7d_opus,7d_fable,overage',
   openai: '5h,7d,overage,unified',
   gemini: USAGE_WINDOWS_BY_PROVIDER.gemini.join(','),
+  xai: '',
 };
 
 /**
@@ -233,7 +235,11 @@ export function useUpstreamUsageData(
   );
   const coupons = useUpstreamCouponInventory(upstreams);
   const upstreamIds = useMemo(
-    () => upstreams.map((u) => u.id).join(','),
+    () =>
+      upstreams
+        .filter((u) => providerOf(u.kind) !== 'xai')
+        .map((u) => u.id)
+        .join(','),
     [upstreams],
   );
   const quotaWindows =
@@ -244,6 +250,8 @@ export function useUpstreamUsageData(
     upstreamIds,
     windows: quotaWindows,
     source: 'merged',
+    enabled:
+      provider !== 'xai' && (upstreamIds !== '' || upstreams.length === 0),
     refetchInterval: 5_000,
   });
   const statusQ = useStatus();

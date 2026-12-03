@@ -215,10 +215,12 @@ export function ApiUsageCard({
       ? 'OpenAI'
       : provenance?.provider === 'gemini'
         ? 'Gemini'
-        : provenance?.provider === 'anthropic' ||
-            provenance?.provider_report_state === undefined
-          ? 'Anthropic'
-          : 'the provider';
+        : provenance?.provider === 'xai'
+          ? 'xAI (Grok)'
+          : provenance?.provider === 'anthropic' ||
+              provenance?.provider_report_state === undefined
+            ? 'Anthropic'
+            : 'the provider';
   const reportState =
     provenance?.provider_report_state ??
     (provenance?.source !== 'reported' && provenance?.source !== 'estimated'

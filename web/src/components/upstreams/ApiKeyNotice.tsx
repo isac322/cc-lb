@@ -6,6 +6,7 @@
 
 import { KeyRound } from 'lucide-react';
 import type { ApiKeyAccess, ApiKeyProvider } from '../../lib/api';
+import { PROVIDER_LABELS } from '../../lib/providers';
 import { Button, Notice } from '../ui/primitives';
 
 export type ApiKeyNoticeKind = 'rejected' | 'never_checked' | 'check_failed';
@@ -50,14 +51,7 @@ export function ApiKeyNotice({
   /** Why the last Re-check from this notice failed. */
   recheckError: string | null;
 }) {
-  const providerLabel =
-    provider === 'anthropic'
-      ? 'Anthropic'
-      : provider === 'openai'
-        ? 'OpenAI'
-        : provider === 'gemini'
-          ? 'Gemini'
-          : null;
+  const providerLabel = provider ? PROVIDER_LABELS[provider] : null;
   const failure = recheckError ? (
     <p role="alert" className="mt-1 text-danger-text">
       Re-check failed: {recheckError}

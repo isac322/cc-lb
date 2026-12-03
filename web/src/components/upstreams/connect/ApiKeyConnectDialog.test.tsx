@@ -426,6 +426,7 @@ describe('provider selection and imported credentials', () => {
   test.each([
     ['OpenAI', 'openai_api_key', 'openai-test-key'],
     ['Gemini', 'gemini_api_key', 'AIza-test-key_123'],
+    ['xAI (Grok)', 'xai_api_key', 'xai-test-key'],
   ] as const)(
     'creates a provider API-key upstream through provider preflight (%s)',
     async (label, kind, key) => {
@@ -449,7 +450,9 @@ describe('provider selection and imported credentials', () => {
       };
       const { dialog, onCreated } = renderDialog({ mode: 'create' });
       fireEvent.click(
-        within(dialog).getByRole('button', { name: new RegExp(label) }),
+        within(dialog).getByRole('button', {
+          name: label === 'xAI (Grok)' ? /xAI \(Grok\)/ : new RegExp(label),
+        }),
       );
       fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
       fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));

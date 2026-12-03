@@ -116,10 +116,14 @@ function PrincipalUsageSection({
   const geminiUsage = useUsage(range, step, 'principal', undefined, 'totals', {
     providers: providers.includes('gemini') ? ['gemini'] : [],
   });
+  const xaiUsage = useUsage(range, step, 'principal', undefined, 'totals', {
+    providers: providers.includes('xai') ? ['xai'] : [],
+  });
   const usageQueries: Record<ProviderFamily, UsageResult> = {
     anthropic: anthropicUsage,
     openai: openaiUsage,
     gemini: geminiUsage,
+    xai: xaiUsage,
   };
   const usageByProvider = useMemo(
     () =>
@@ -127,8 +131,9 @@ function PrincipalUsageSection({
         anthropic: anthropicUsage.data,
         openai: openaiUsage.data,
         gemini: geminiUsage.data,
+        xai: xaiUsage.data,
       }) as Partial<Record<ProviderFamily, DashboardUsageResponse | undefined>>,
-    [anthropicUsage.data, openaiUsage.data, geminiUsage.data],
+    [anthropicUsage.data, openaiUsage.data, geminiUsage.data, xaiUsage.data],
   );
   const rows = useMemo(
     () => mergePrincipalProviderUsage(usageByProvider, principalNames),
@@ -227,20 +232,24 @@ export function MultiProviderOverview() {
             onChange={selectRange}
           />
         </header>
-        <Section title="Pool quota usage">
-          <div className={poolGridClass}>
-            {providers.map((provider) => (
-              <ProviderPoolCard
-                compact
-                hasSubscription={hasSubscription(provider)}
-                key={provider}
-                provider={provider}
-                rangeSecs={TIME_PRESET_SECONDS[range]}
-                retention={poolRetention}
-              />
-            ))}
-          </div>
-        </Section>
+        {providers.some((provider) => provider !== 'xai') ? (
+          <Section title="Pool quota usage">
+            <div className={poolGridClass}>
+              {providers
+                .filter((provider) => provider !== 'xai')
+                .map((provider) => (
+                  <ProviderPoolCard
+                    compact
+                    hasSubscription={hasSubscription(provider)}
+                    key={provider}
+                    provider={provider}
+                    rangeSecs={TIME_PRESET_SECONDS[range]}
+                    retention={poolRetention}
+                  />
+                ))}
+            </div>
+          </Section>
+        ) : null}
         <PrincipalUsageSection
           principalNames={principalNames}
           providers={providers}

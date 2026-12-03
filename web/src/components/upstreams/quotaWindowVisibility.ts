@@ -408,6 +408,7 @@ const CANONICAL_WINDOWS: Record<ProviderFamily, readonly string[]> = {
   anthropic: ['5h', '7d'],
   openai: ['5h', '7d'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
+  xai: [],
 };
 
 export function selectQuotaDetailState({

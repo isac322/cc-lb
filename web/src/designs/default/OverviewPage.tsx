@@ -1993,6 +1993,7 @@ export function ProviderOverviewPage({
     windows: poolWindows,
     provider: scopedProvider,
     source: 'merged',
+    enabled: scopedProvider !== 'xai',
   });
 
   const seriesRangeSecs = RANGE_SECONDS[range];
@@ -2002,6 +2003,7 @@ export function ProviderOverviewPage({
     rangeSecs: seriesRangeSecs,
     windowQuantumSecs: POOL_HISTORY_WINDOW_QUANTUM_SECS,
     maxPointsPerSeries: POOL_HISTORY_MAX_POINTS_PER_SERIES,
+    enabled: scopedProvider !== 'xai',
   });
   const quotaLoading =
     (quotaAggregate.data === undefined && quotaAggregate.isPending) ||
@@ -2432,18 +2434,20 @@ export function ProviderOverviewPage({
               />
             </header>
             <div className="md:divide-y md:divide-subtle">
-              <PoolQuotaUsage
-                aggregate={normalizedPoolAggregate}
-                chart={poolQuotaChart}
-                loading={quotaLoading}
-                rangeWords={rangeWords}
-                windowLabels={poolWindowLabels}
-                windows={visiblePoolWindows}
-                legendWindows={poolLegendWindows}
-                placeholders={poolPlaceholders}
-                retention={poolRetention}
-                creditHistory={quotaPoolHistory.data?.credits}
-              />
+              {scopedProvider !== 'xai' ? (
+                <PoolQuotaUsage
+                  aggregate={normalizedPoolAggregate}
+                  chart={poolQuotaChart}
+                  loading={quotaLoading}
+                  rangeWords={rangeWords}
+                  windowLabels={poolWindowLabels}
+                  windows={visiblePoolWindows}
+                  legendWindows={poolLegendWindows}
+                  placeholders={poolPlaceholders}
+                  retention={poolRetention}
+                  creditHistory={quotaPoolHistory.data?.credits}
+                />
+              ) : null}
 
               <UsageBlock
                 subtitle={`Requests, tokens, cost, latency and errors · ${rangeWords}`}

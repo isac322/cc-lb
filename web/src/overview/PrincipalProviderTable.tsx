@@ -32,6 +32,7 @@ const providerLabel: Record<ProviderFamily, string> = {
   anthropic: 'Anthropic',
   openai: 'OpenAI',
   gemini: 'Gemini',
+  xai: 'xAI (Grok)',
 };
 // Inherit the row's opaque, transitioning fill so sticky and scrolling cells
 // paint the same surface at every point in the hover transition.

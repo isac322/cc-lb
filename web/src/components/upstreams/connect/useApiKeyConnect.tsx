@@ -28,6 +28,7 @@ import {
 } from '../../../lib/api';
 import {
   defaultEndpointFor,
+  isDefaultProviderEndpoint,
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
@@ -182,12 +183,7 @@ export function useApiKeyConnect({
   // instead of overwriting that save with this older draft.
   const [opened] = useState(replace);
   const provider = opened ? providerOf(opened.kind) : createProvider;
-  const kind =
-    provider === 'openai'
-      ? 'openai_api_key'
-      : provider === 'gemini'
-        ? 'gemini_api_key'
-        : 'anthropic_api_key';
+  const kind = `${provider}_api_key` as const;
   const previousKind = useRef(kind);
   const [step, setStep] = useState<ApiKeyStep>('key');
   const [guideVisited, setGuideVisited] = useState(false);
@@ -247,8 +243,7 @@ export function useApiKeyConnect({
 
   const parsed = parseApiKeyPaste(keyValue);
   const defaultEndpoint = defaultEndpointFor(kind);
-  const isDefaultEndpoint =
-    baseUrl.trim().replace(/\/+$/, '') === defaultEndpoint;
+  const isDefaultEndpoint = isDefaultProviderEndpoint(kind, baseUrl);
   const endpointError =
     endpointOpen && baseUrl.trim() === ''
       ? 'Enter a custom endpoint before checking the key.'
@@ -1073,8 +1068,8 @@ function KeyProblemNotice({
         )
       ) : (
         <Notice role="alert">
-          {provider === 'openai' ? 'OpenAI' : 'Gemini'} rejected this key. Check
-          the key or endpoint, then try again.
+          {PROVIDER_LABELS[provider]} rejected this key. Check the key or
+          endpoint, then try again.
         </Notice>
       );
     case 'key_oat':
@@ -1091,7 +1086,7 @@ function KeyProblemNotice({
         <Notice tone="warning" role="alert">
           {provider === 'anthropic'
             ? "Valid key, but Anthropic won't let it count tokens. Save anyway → add it unverified."
-            : `Valid ${provider === 'openai' ? 'OpenAI' : 'Gemini'} key, but the provider denied the check. Save without checking → add it unverified.`}
+            : `Valid ${PROVIDER_LABELS[provider]} key, but the provider denied the check. Save without checking → add it unverified.`}
         </Notice>
       );
     case 'probe_unreachable':
@@ -1099,7 +1094,7 @@ function KeyProblemNotice({
         <Notice tone="warning" role="alert">
           {customEndpoint
             ? "Couldn't reach your endpoint."
-            : `Couldn't reach ${provider === 'anthropic' ? 'Anthropic' : provider === 'openai' ? 'OpenAI' : 'Gemini'}.`}{' '}
+            : `Couldn't reach ${PROVIDER_LABELS[provider]}.`}{' '}
           Try again → check the {checks}.
         </Notice>
       );
@@ -1226,7 +1221,7 @@ function FinishStep({
   const usageOk = final?.usage_report === 'ok';
   const replacing = name === null;
   if (provider !== 'anthropic') {
-    const label = provider === 'openai' ? 'OpenAI' : 'Gemini';
+    const label = PROVIDER_LABELS[provider];
     return (
       <div className="flex flex-col gap-4">
         {unverified ? (

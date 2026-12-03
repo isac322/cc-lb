@@ -270,6 +270,7 @@ const ROW_WINDOWS_BY_PROVIDER: Record<
     ['5h', '5h'],
     ['7d', '7d'],
   ],
+  xai: [],
   gemini: [
     ['gemini_5h', windowLabel('gemini_5h')],
     ['gemini_7d', windowLabel('gemini_7d')],
@@ -292,6 +293,7 @@ function visibleRowWindowsByProvider(
     anthropic: ROW_WINDOWS_BY_PROVIDER.anthropic,
     openai: ROW_WINDOWS_BY_PROVIDER.openai,
     gemini: ROW_WINDOWS_BY_PROVIDER.gemini,
+    xai: ROW_WINDOWS_BY_PROVIDER.xai,
   };
 
   for (const provider of PROVIDER_FAMILIES) {
@@ -1568,7 +1570,9 @@ export function DetailView({
         ? 'openai'
         : upstream.kind === 'gemini_api_key'
           ? 'gemini'
-          : null;
+          : upstream.kind === 'xai_api_key'
+            ? 'xai'
+            : null;
   /** Replace key, from the key notice or Access: one dialog for the pane. */
   const [replaceOpen, setReplaceOpen] = useState(false);
   const keyUsage =

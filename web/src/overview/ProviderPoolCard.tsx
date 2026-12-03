@@ -43,6 +43,7 @@ const PROVIDER_WINDOW_KEYS: Record<ProviderFamily, readonly PoolQuotaWindow[]> =
     anthropic: ['5h', '7d', '7d_fable'],
     openai: ['5h', '7d'],
     gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
+    xai: [],
   };
 
 /**

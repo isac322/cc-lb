@@ -80,7 +80,7 @@ export function mergePrincipalProviderUsage(
       providers: Partial<Record<ProviderFamily, PrincipalProviderMetric>>;
     }
   >();
-  for (const provider of ['anthropic', 'openai', 'gemini'] as const) {
+  for (const provider of ['anthropic', 'openai', 'gemini', 'xai'] as const) {
     for (const series of usageByProvider[provider]?.series ?? []) {
       if (!series.key) continue;
       const metric = metricsForSeries(series);

@@ -975,7 +975,12 @@ export const ApiKeyWorkspaceSchema = z.object({
 });
 export type ApiKeyWorkspace = z.infer<typeof ApiKeyWorkspaceSchema>;
 
-export const ApiKeyProviderSchema = z.enum(['anthropic', 'openai', 'gemini']);
+export const ApiKeyProviderSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'xai',
+]);
 export type ApiKeyProvider = z.infer<typeof ApiKeyProviderSchema>;
 export const ProviderReportStateSchema = z.enum([
   'reported',
@@ -1068,6 +1073,7 @@ export interface PreflightRequest {
     | 'anthropic_api_key'
     | 'openai_api_key'
     | 'gemini_api_key'
+    | 'xai_api_key'
     | 'vertex_api_key'
     | 'vertex_credential'
   >;
@@ -1366,6 +1372,8 @@ export const UpstreamKindSchema = z.enum([
   'openai_oauth',
   'gemini_api_key',
   'gemini_oauth',
+  'xai_api_key',
+  'xai_oauth',
   'vertex_api_key',
   'vertex_credential',
 ]);
@@ -1442,6 +1450,7 @@ export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
     case 'anthropic_api_key':
     case 'openai_api_key':
     case 'gemini_api_key':
+    case 'xai_api_key':
     case 'vertex_api_key':
     case 'vertex_credential':
       return upstream.api_key_access ?? API_KEY_ACCESS_NOT_CHECKED;
@@ -1831,7 +1840,7 @@ export interface PoolHistoryResponse {
   windows: PoolHistoryWindowResponse[];
   credits?: CreditPoolHistory;
 }
-export type OAuthProvider = 'anthropic' | 'openai' | 'gemini';
+export type OAuthProvider = ApiKeyProvider;
 export type OAuthFlow = 'paste_code' | 'device_code' | 'browser';
 export type OAuthStartFlow = 'device_code' | 'browser';
 

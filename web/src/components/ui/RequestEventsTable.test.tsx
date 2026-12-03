@@ -50,7 +50,7 @@ describe('RequestEventsTable', () => {
     > = {
       messages: 'anthropic',
       count_tokens: null,
-      openai_responses: 'openai',
+      openai_responses: null,
       gemini_generate_content: 'gemini',
       gemini_count_tokens: 'gemini',
       chat_completions: null,
@@ -100,6 +100,12 @@ describe('RequestEventsTable', () => {
         model: 'gemini-2.5-pro',
       } as RequestEventWithPhase),
     ).toBe('gemini');
+    expect(
+      providerForEvent({
+        event_kind: 'chat_completions',
+        model: 'grok-4',
+      } as RequestEventWithPhase),
+    ).toBe('xai');
 
     const { container } = render(
       <RequestEventsTable
@@ -128,6 +134,7 @@ describe('RequestEventsTable', () => {
     } as RequestEventWithPhase;
     expect(providerForEvent(event, undefined, 'openai')).toBe('openai');
     expect(providerForEvent(event, undefined, 'gemini')).toBe('gemini');
+    expect(providerForEvent(event, undefined, 'xai')).toBe('xai');
   });
   beforeEach(() => {
     vi.stubGlobal(

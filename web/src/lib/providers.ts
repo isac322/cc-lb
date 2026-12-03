@@ -7,12 +7,18 @@ import {
 } from './api';
 import { useUpstreams } from './queries';
 
-export const PROVIDER_FAMILIES = ['anthropic', 'openai', 'gemini'] as const;
+export const PROVIDER_FAMILIES = [
+  'anthropic',
+  'openai',
+  'gemini',
+  'xai',
+] as const;
 export type ProviderFamily = (typeof PROVIDER_FAMILIES)[number];
 export const PROVIDER_LABELS: Record<ProviderFamily, string> = {
   anthropic: 'Anthropic',
   openai: 'OpenAI',
   gemini: 'Gemini',
+  xai: 'xAI (Grok)',
 };
 
 /**
@@ -44,6 +50,7 @@ export const REQUEST_EVENT_KINDS_BY_PROVIDER: Record<
     'embeddings',
     'gemini_predict',
   ],
+  xai: ['openai_responses', 'chat_completions'],
 };
 
 export function requestEventKindsForProvider(
@@ -71,6 +78,8 @@ const UPSTREAM_AUTH_MODES: Record<
   openai_api_key: 'api_key',
   gemini_oauth: 'subscription',
   gemini_api_key: 'api_key',
+  xai_oauth: 'subscription',
+  xai_api_key: 'api_key',
   vertex_api_key: 'api_key',
   vertex_credential: 'google_credential',
 };
@@ -95,19 +104,21 @@ export function upstreamMatchesAuthFilter(
   );
 }
 
+const PROVIDER_BY_KIND: Record<UpstreamKind, ProviderFamily> = {
+  anthropic_oauth: 'anthropic',
+  anthropic_api_key: 'anthropic',
+  openai_oauth: 'openai',
+  openai_api_key: 'openai',
+  gemini_oauth: 'gemini',
+  gemini_api_key: 'gemini',
+  vertex_api_key: 'gemini',
+  vertex_credential: 'gemini',
+  xai_oauth: 'xai',
+  xai_api_key: 'xai',
+};
+
 export function providerOf(kind: UpstreamKind): ProviderFamily {
-  if (kind === 'openai_oauth' || kind === 'openai_api_key') {
-    return 'openai';
-  }
-  if (
-    kind === 'gemini_oauth' ||
-    kind === 'gemini_api_key' ||
-    kind === 'vertex_api_key' ||
-    kind === 'vertex_credential'
-  ) {
-    return 'gemini';
-  }
-  return 'anthropic';
+  return PROVIDER_BY_KIND[kind];
 }
 
 export function isOAuthUpstreamKind(kind: UpstreamKind): boolean {
@@ -194,6 +205,8 @@ export const PROVIDER_CAPABILITIES: Record<
     warmup: true,
   },
   gemini_api_key: NONE,
+  xai_oauth: NONE,
+  xai_api_key: NONE,
   vertex_api_key: NONE,
   vertex_credential: NONE,
 };
@@ -208,6 +221,7 @@ const PROVIDER_DEFAULT_ENDPOINTS: Record<ProviderFamily, string> = {
   anthropic: 'https://api.anthropic.com',
   openai: 'https://api.openai.com',
   gemini: 'https://generativelanguage.googleapis.com',
+  xai: 'https://api.x.ai/',
 };
 
 export function vertexHostFor(location: string | null | undefined): string {
@@ -237,7 +251,7 @@ export function isDefaultProviderEndpoint(
 ): boolean {
   return (
     value.trim().replace(/\/+$/, '') ===
-    defaultEndpointFor(kind, vertexLocation)
+    defaultEndpointFor(kind, vertexLocation).replace(/\/+$/, '')
   );
 }
 
@@ -249,6 +263,7 @@ export function defaultEndpointFor(
   if (kind === 'openai_oauth') return 'https://chatgpt.com/backend-api/codex';
   if (kind === 'gemini_oauth')
     return 'https://cloudcode-pa.googleapis.com/v1internal';
+  if (kind === 'xai_oauth') return 'https://cli-chat-proxy.grok.com/';
   if (kind === 'vertex_api_key' || kind === 'vertex_credential') {
     return `https://${vertexHostFor(vertexLocation)}`;
   }
@@ -312,6 +327,7 @@ export function installationFromUpstreams(
     anthropic: { configured: 0, enabled: 0, attention: 0 },
     openai: { configured: 0, enabled: 0, attention: 0 },
     gemini: { configured: 0, enabled: 0, attention: 0 },
+    xai: { configured: 0, enabled: 0, attention: 0 },
   };
   for (const upstream of upstreams ?? []) {
     const count = counts[providerOf(upstream.kind)];
