@@ -1151,16 +1151,16 @@ async fn complete_oauth_draft(
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
 
-        let version = storage
-            .get_compatibility_kv(CLAUDE_CODE_STABLE_VERSION_KEY)
-            .await
-            .map(|record| record.map(|record| record.value))
-            .unwrap_or(None)
-            .unwrap_or_else(|| CLAUDE_CODE_STABLE_VERSION_FALLBACK.to_owned());
-        let user_agent = claude_code_user_agent(&version);
-        let client = make_metadata_http_client();
-        let cancel = CancellationToken::new();
         let records = if provider == OAuthProvider::Anthropic {
+            let version = storage
+                .get_compatibility_kv(CLAUDE_CODE_STABLE_VERSION_KEY)
+                .await
+                .map(|record| record.map(|record| record.value))
+                .unwrap_or(None)
+                .unwrap_or_else(|| CLAUDE_CODE_STABLE_VERSION_FALLBACK.to_owned());
+            let user_agent = claude_code_user_agent(&version);
+            let client = make_metadata_http_client();
+            let cancel = CancellationToken::new();
             match tokio::time::timeout(
                 METADATA_REFRESH_TIMEOUT,
                 fetch_metadata_only(
@@ -1451,12 +1451,9 @@ async fn create_upstream_from_oauth_draft(
                     Ok(None) => return storage_error_response(&error),
                     Err(lookup_error) => return storage_error_response(&lookup_error),
                 }
-                Ok(None) => return storage_error_response(&error),
-                Err(lookup_error) => return storage_error_response(&lookup_error),
             }
-        }
-        Err(error) => return storage_error_response(&error),
-    };
+            Err(error) => return storage_error_response(&error),
+        };
         if let Err(error) = seed_oauth_bootstrap_tasks(&state, &created).await {
             return rollback_oauth_draft_creation(
                 &state,
