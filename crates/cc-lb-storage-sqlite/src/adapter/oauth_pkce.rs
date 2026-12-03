@@ -167,6 +167,14 @@ mod tests {
                 .unwrap()
         );
         assert_eq!(storage.get_pkce_flow(key, 150).await.unwrap(), None);
+
+        let restored = flow(key, b"complete", 100, 200);
+        assert!(storage.insert_pkce_flow_if_absent(&restored).await.unwrap());
+        assert!(!storage.insert_pkce_flow_if_absent(&initial).await.unwrap());
+        assert_eq!(
+            storage.get_pkce_flow(key, 150).await.unwrap(),
+            Some(restored)
+        );
     }
 
     #[tokio::test]

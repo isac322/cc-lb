@@ -46,6 +46,28 @@ impl OAuthPkceStore for PostgresStorage {
         tx.commit().await.map_err(map_sqlx_error)
     }
 
+    async fn insert_pkce_flow_if_absent(&self, flow: &StoredOAuthPkceFlow) -> StorageResult<bool> {
+        let result = sqlx::query(
+            "INSERT INTO oauth_pkce_flows_v1 \
+             (state_token, encrypted_payload, created_at_unix_secs, expires_at_unix_secs) \
+             VALUES ($1, $2, $3, $4) ON CONFLICT (state_token) DO NOTHING",
+        )
+        .bind(&flow.state_token)
+        .bind(flow.encrypted_payload.as_slice())
+        .bind(u64_to_i64(
+            flow.created_at_unix_secs,
+            "oauth pkce flow created_at_unix_secs",
+        )?)
+        .bind(u64_to_i64(
+            flow.expires_at_unix_secs,
+            "oauth pkce flow expires_at_unix_secs",
+        )?)
+        .execute(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        Ok(result.rows_affected() != 0)
+    }
+
     async fn get_pkce_flow(
         &self,
         state_token: &str,

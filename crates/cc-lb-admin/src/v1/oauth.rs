@@ -29,9 +29,10 @@ use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollCronJob;
 use cc_lb_scheduler::worker::{AdaptiveJob, CronJob, SchedulerPushTask};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamWarmupDialectPlugin};
 use cc_lb_storage_api::{
-    AuditActorFields, OAuthCredentials, OAuthTokensCreate, OrganizationMetadataRecord, Storage,
-    StorageError, StoredOAuthPkceFlow, UpstreamCreate, UpstreamRecord, UpstreamStore,
-    UpstreamSubscriptionMetadataRecord, WarmupLane, validate_identifier,
+    AuditActorFields, OAuthCredentials, OAuthPkceStore, OAuthTokensCreate,
+    OrganizationMetadataRecord, Storage, StorageError, StoredOAuthPkceFlow, UpstreamCreate,
+    UpstreamRecord, UpstreamStore, UpstreamSubscriptionMetadataRecord, WarmupLane,
+    validate_identifier,
 };
 use oauth2::{AuthUrl, ClientId, TokenUrl};
 use serde::{Deserialize, Serialize};
@@ -1322,7 +1323,12 @@ async fn create_upstream_from_oauth_draft(
     let draft = in_flight.and_then(|(flow, snapshot)| match flow.target {
         PkceTarget::PendingDraft {
             completed: Some(completion),
-        } => Some((flow.provider, *completion, flow.initiated_by.actor)),
+        } => Some((
+            flow.provider,
+            *completion,
+            flow.initiated_by.actor,
+            snapshot,
+        )),
         _ => None,
     });
     let Some((provider, completion, initiated_by, snapshot)) = draft else {
@@ -1380,48 +1386,70 @@ async fn create_upstream_from_oauth_draft(
             .await;
         }
     };
-    let created = match UpstreamStore::create(
-        storage.as_ref(),
-        UpstreamCreate {
-            id,
-            name: payload.name,
-            kind: match provider {
-                OAuthProvider::Anthropic => UpstreamKind::AnthropicOauth,
-                OAuthProvider::Openai => UpstreamKind::OpenaiOauth,
-                OAuthProvider::Gemini => UpstreamKind::GeminiOauth,
-                OAuthProvider::Xai => UpstreamKind::XaiOauth,
+    let storage = Arc::clone(storage);
+    let state_token = payload.state_token;
+    let post_commit_tracker = state.post_commit_tracker.clone();
+    match complete_after_commit(&post_commit_tracker, async move {
+        if provider == OAuthProvider::Xai
+            && let Err(response) =
+                consume_xai_pkce_flow(storage.as_ref(), &state_token, &snapshot.encrypted_payload)
+                    .await
+        {
+            return *response;
+        }
+        let result = UpstreamStore::create(
+            storage.as_ref(),
+            UpstreamCreate {
+                id,
+                name: payload.name,
+                kind: match provider {
+                    OAuthProvider::Anthropic => UpstreamKind::AnthropicOauth,
+                    OAuthProvider::Openai => UpstreamKind::OpenaiOauth,
+                    OAuthProvider::Gemini => UpstreamKind::GeminiOauth,
+                    OAuthProvider::Xai => UpstreamKind::XaiOauth,
+                },
+                base_url,
+                api_key_ciphertext: None,
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens,
+                    never_refresh: bundle.never_refresh,
+                }),
+                warmup_enabled: provider != OAuthProvider::Xai,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                api_key_access: None,
             },
-            base_url,
-            api_key_ciphertext: None,
-            oauth_tokens: Some(OAuthTokensCreate {
-                tokens,
-                never_refresh: bundle.never_refresh,
-            }),
-            warmup_enabled: provider != OAuthProvider::Xai,
-            warmup_dialect_plugin: None,
-            workspace_id: None,
-            vertex: None,
-            vertex_credential_type: None,
-            vertex_quota_project_id: None,
-            api_key_access: None,
-        },
-    )
-    .await
-    {
-        Ok(created) => created,
-        Err(error @ StorageError::Conflict { .. }) => {
-            match UpstreamStore::get_by_name(storage.as_ref(), &name).await {
-                Ok(Some(existing)) => {
-                    return (
-                        StatusCode::CONFLICT,
-                        Json(json!({
-                            "error": "upstream_name_conflict",
-                            "name": name,
-                            "existing_upstream_id": existing.id,
-                            "detail": "An active upstream already uses this name."
-                        })),
-                    )
-                        .into_response();
+        )
+        .await;
+        if result.is_err()
+            && provider == OAuthProvider::Xai
+            && snapshot.expires_at_unix_secs > cc_lb_clock::unix_secs(state.clock.now())
+            && let Err(error) = storage.insert_pkce_flow_if_absent(&snapshot).await
+        {
+            tracing::error!(%error, "failed to restore OAuth draft after upstream insert failed");
+            return storage_error_response(&error);
+        }
+        let created = match result {
+            Ok(created) => created,
+            Err(error @ StorageError::Conflict { .. }) => {
+                match UpstreamStore::get_by_name(storage.as_ref(), &name).await {
+                    Ok(Some(existing)) => {
+                        return (
+                            StatusCode::CONFLICT,
+                            Json(json!({
+                                "error": "upstream_name_conflict",
+                                "name": name,
+                                "existing_upstream_id": existing.id,
+                                "detail": "An active upstream already uses this name."
+                            })),
+                        )
+                            .into_response();
+                    }
+                    Ok(None) => return storage_error_response(&error),
+                    Err(lookup_error) => return storage_error_response(&lookup_error),
                 }
                 Ok(None) => return storage_error_response(&error),
                 Err(lookup_error) => return storage_error_response(&lookup_error),
@@ -2020,6 +2048,15 @@ async fn load_pkce_flow(
             invalid_state_response("stored PKCE handshake is corrupted — restart the OAuth flow")
         })?;
     Ok(Some((in_flight, flow)))
+}
+
+fn seal_pkce_payload(
+    aead: &AeadService,
+    state_token: &str,
+    flow: &InFlightPkce,
+) -> Option<Vec<u8>> {
+    let payload = serde_json::to_vec(flow).ok()?;
+    aead.encrypt(&payload, state_token.as_bytes()).ok()
 }
 
 #[allow(clippy::result_large_err)]
@@ -3167,9 +3204,12 @@ async fn complete_provider_oauth(
             match xai_reconnect_bundle(state, &current, upstream_id) {
                 Some(bundle) => Some(bundle),
                 None => {
-                    if let Err(response) =
-                        consume_xai_pkce_flow(storage, &payload.state_token, snapshot.ciphertext())
-                            .await
+                    if let Err(response) = consume_xai_pkce_flow(
+                        storage,
+                        &payload.state_token,
+                        &snapshot.encrypted_payload,
+                    )
+                    .await
                     {
                         return *response;
                     }
@@ -3382,9 +3422,12 @@ async fn complete_provider_oauth(
             Ok(account) => account.to_owned(),
             Err(response) => {
                 if provider == OAuthProvider::Xai
-                    && let Err(response) =
-                        consume_xai_pkce_flow(storage, &payload.state_token, snapshot.ciphertext())
-                            .await
+                    && let Err(response) = consume_xai_pkce_flow(
+                        storage,
+                        &payload.state_token,
+                        &snapshot.encrypted_payload,
+                    )
+                    .await
                 {
                     return *response;
                 }
@@ -3829,8 +3872,7 @@ async fn complete_xai_device(
                         .min(device.expires_at_unix_secs),
                 );
             }
-            replace_xai_pkce_flow(state, storage, state_token, snapshot.ciphertext(), &claimed)
-                .await?;
+            replace_xai_pkce_flow(&state.aead, storage, state_token, snapshot, &claimed).await?;
             Err(Box::new(xai_device_pending(interval)))
         }
         Err(PollError::Expired | PollError::Denied) => {
@@ -4223,6 +4265,56 @@ mod tests {
             identity.account_email.as_deref(),
             Some("fixture@example.test")
         );
+
+        clock.advance_secs(2);
+        let bundle = OAuthTokenBundle {
+            access_token: tokens.access_token,
+            refresh_token: tokens.refresh_token,
+            expires_at_unix_secs: tokens.expires_at,
+            refresh_token_expires_at_unix_secs: tokens.refresh_token_expires_at_unix_secs,
+            account_id: identity.account_id.clone(),
+            project_id: None,
+            oauth_profile: Default::default(),
+            scopes: tokens.scopes,
+            never_refresh: false,
+        };
+        let records = provider_metadata_records(Uuid::nil(), &identity, 142_000);
+        claimed.target = PkceTarget::PendingDraft {
+            completed: Some(Box::new(DraftCompletion {
+                encrypted_tokens: AeadEncryptedField::encrypt(
+                    &aead,
+                    &bundle,
+                    Uuid::nil().as_bytes(),
+                )
+                .expect("seal received credentials"),
+                subscription_metadata_record: records.subscription_metadata_record,
+                organization_metadata_record: records.organization_metadata_record,
+                fetched_at_unix_secs: 142,
+            })),
+        };
+        replace_xai_pkce_flow(&aead, &storage, state_token, &snapshot, &claimed)
+            .await
+            .expect("save after lease expiry when the claim has not been replaced");
+        let saved = storage
+            .get_pkce_flow(state_token, 142)
+            .await
+            .unwrap()
+            .expect("saved draft");
+        let draft = AeadEncryptedField::<InFlightPkce>::from_ciphertext(saved.encrypted_payload)
+            .decrypt(&aead, state_token.as_bytes())
+            .expect("open saved draft");
+        let PkceTarget::PendingDraft {
+            completed: Some(completion),
+        } = draft.target
+        else {
+            panic!("draft did not save the successful exchange");
+        };
+        let saved = completion
+            .encrypted_tokens
+            .decrypt(&aead, Uuid::nil().as_bytes())
+            .unwrap();
+        assert_eq!(saved.account_id.as_deref(), Some("fixture-sub"));
+        assert_eq!(saved.refresh_token, "fixture-refresh");
     }
 
     #[tokio::test]

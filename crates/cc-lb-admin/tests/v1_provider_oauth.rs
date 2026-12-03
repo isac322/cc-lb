@@ -372,6 +372,128 @@ async fn xai_device_expiry_does_not_delete_draft() {
     );
 }
 
+async fn store_completed_xai_draft(fixture: &Fixture) -> StoredOAuthPkceFlow {
+    let state_token = "fixture-completed-xai-draft";
+    let tokens = AeadEncryptedField::encrypt(
+        &fixture.aead,
+        &OAuthTokenBundle {
+            access_token: "fixture-xai-access".to_owned(),
+            refresh_token: "fixture-xai-refresh".to_owned(),
+            expires_at_unix_secs: NOW + 3600,
+            refresh_token_expires_at_unix_secs: None,
+            account_id: Some("fixture-xai-subject".to_owned()),
+            project_id: None,
+            oauth_profile: Default::default(),
+            scopes: Vec::new(),
+            never_refresh: false,
+        },
+        Uuid::nil().as_bytes(),
+    )
+    .expect("seal fixture credentials");
+    let payload = json!({
+        "provider": "xai",
+        "created_at_unix_secs": NOW,
+        "initiated_by": AuditActorFields::system("fixture"),
+        "target": {"PendingDraft": {"completed": {
+            "encrypted_tokens": tokens,
+            "subscription_metadata_record": {
+                "upstream_id": Uuid::nil(),
+                "observed_at_unix_millis": NOW * 1000
+            },
+            "organization_metadata_record": null,
+            "fetched_at_unix_secs": NOW
+        }}}
+    });
+    let flow = StoredOAuthPkceFlow {
+        state_token: state_token.to_owned(),
+        encrypted_payload: AeadEncryptedField::encrypt(
+            &fixture.aead,
+            &payload,
+            state_token.as_bytes(),
+        )
+        .expect("seal fixture draft")
+        .ciphertext()
+        .to_vec(),
+        created_at_unix_secs: NOW,
+        expires_at_unix_secs: NOW + 900,
+    };
+    fixture
+        .storage
+        .put_pkce_flow(&flow)
+        .await
+        .expect("store draft");
+    flow
+}
+
+#[tokio::test]
+async fn xai_completed_draft_creates_only_one_upstream() {
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let flow = store_completed_xai_draft(&fixture).await;
+    let route = "/admin/v1/upstreams/from-oauth-draft";
+    let (first, second) = tokio::join!(
+        fixture.post(
+            route,
+            json!({"state_token": flow.state_token, "name": "xai-first"})
+        ),
+        fixture.post(
+            route,
+            json!({"state_token": flow.state_token, "name": "xai-second"})
+        ),
+    );
+    let (winner, loser) = if first.0 == StatusCode::CREATED {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(winner.0, StatusCode::CREATED, "{winner:?}; {loser:?}");
+    assert_eq!(loser.0, StatusCode::BAD_REQUEST, "{loser:?}");
+    assert_eq!(loser.1["error"], "invalid_state");
+    let first = fixture.storage.get_by_name("xai-first").await.unwrap();
+    let second = fixture.storage.get_by_name("xai-second").await.unwrap();
+    assert_ne!(first.is_some(), second.is_some());
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(&flow.state_token, NOW)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn xai_completed_draft_can_retry_after_name_conflict() {
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let flow = store_completed_xai_draft(&fixture).await;
+    let existing = fixture
+        .existing(UpstreamKind::XaiOauth, "existing-subject")
+        .await;
+    let route = "/admin/v1/upstreams/from-oauth-draft";
+    let (status, body) = fixture
+        .post(
+            route,
+            json!({"state_token": flow.state_token, "name": existing.name}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "upstream_name_conflict");
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(&flow.state_token, NOW)
+            .await
+            .unwrap(),
+        Some(flow.clone())
+    );
+    let (status, body) = fixture
+        .post(
+            route,
+            json!({"state_token": flow.state_token, "name": "xai-retry"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
 async fn device_start(mock: &MockServer) {
     Mock::given(method("POST")).and(path("/device/usercode")).and(body_json(json!({"client_id": cc_lb_oauth_protocol::OPENAI_CODEX_CLIENT_ID}))).respond_with(ResponseTemplate::new(200).set_body_json(json!({"device_auth_id": "device-id", "user_code": "ABCD-EFGH", "interval": 5, "expires_in": 120}))).mount(mock).await;
 }
