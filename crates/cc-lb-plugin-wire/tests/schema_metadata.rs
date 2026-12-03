@@ -190,6 +190,7 @@ fn provider_entrypoints_cover_every_hook_without_changing_wire_sections() {
             schema::ProviderFamily::Anthropic,
             schema::ProviderFamily::Openai,
             schema::ProviderFamily::Gemini,
+            schema::ProviderFamily::Xai,
         ] {
             let key = format!("{}_{}", hook.as_str(), provider.as_str());
             assert_eq!(HookKind::parse_entrypoint(&key), Some((*hook, provider)));
@@ -203,6 +204,7 @@ fn provider_entrypoints_cover_every_hook_without_changing_wire_sections() {
         "filter",
         "shape",
         "shape_envelope_gemini_openai",
+        "shape_envelope_gemini_xai",
         "shape_unknown",
         "shape_openai_extra",
         "filter_OpenAI",

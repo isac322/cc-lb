@@ -83,7 +83,7 @@ fn upstream(provider: ProviderFamily) -> Upstream {
     let base_url = Some(Box::from("https://example.test"));
     match provider {
         ProviderFamily::Anthropic => Upstream::AnthropicDirect { base_url },
-        ProviderFamily::Openai => Upstream::OpenaiDirect { base_url },
+        ProviderFamily::Openai | ProviderFamily::Xai => Upstream::OpenaiDirect { base_url },
         ProviderFamily::Gemini => Upstream::GeminiDirect { base_url },
     }
 }
@@ -127,7 +127,9 @@ fn sample_response(provider: ProviderFamily) -> TransformResponseRequest {
         response_headers: Box::new([header("application/json")]),
         body: Box::from(match provider {
             ProviderFamily::Anthropic => &br#"{"content":[]}"#[..],
-            ProviderFamily::Openai => &br#"{"id":"resp_probe","output":[]}"#[..],
+            ProviderFamily::Openai | ProviderFamily::Xai => {
+                &br#"{"id":"resp_probe","output":[]}"#[..]
+            }
             ProviderFamily::Gemini => &br#"{"candidates":[]}"#[..],
         }),
     }
@@ -147,12 +149,12 @@ fn sample_sse(provider: ProviderFamily) -> TransformSseEventRequest {
         event: SseEvent {
             event: Box::from(match provider {
                 ProviderFamily::Anthropic => "content_block_start",
-                ProviderFamily::Openai => "response.created",
+                ProviderFamily::Openai | ProviderFamily::Xai => "response.created",
                 ProviderFamily::Gemini => "",
             }),
             data: Box::from(match provider {
                 ProviderFamily::Anthropic => &br#"{"type":"content_block_start"}"#[..],
-                ProviderFamily::Openai => {
+                ProviderFamily::Openai | ProviderFamily::Xai => {
                     &br#"{"type":"response.created","response":{"id":"resp_probe","output":[]}}"#[..]
                 }
                 ProviderFamily::Gemini => &br#"{"candidates":[]}"#[..],
@@ -168,9 +170,10 @@ fn sample_frame(provider: ProviderFamily) -> TransformRealtimeFrameRequest {
         upstream_identity: identity(provider),
         request_method: Box::from("GET"),
         request_path: Box::from(match provider {
-            ProviderFamily::Openai => "/v1/realtime",
+            ProviderFamily::Anthropic | ProviderFamily::Openai | ProviderFamily::Xai => {
+                "/v1/realtime"
+            }
             ProviderFamily::Gemini => "/v1beta.BidiGenerateContent",
-            ProviderFamily::Anthropic => "/v1/realtime",
         }),
         canonical_model_id: Box::from(sample_model(provider)),
         direction: Box::from("provider_to_client"),

@@ -102,7 +102,7 @@ impl Parse for HandlerArgs {
                     provider = Some(ProviderFamily::from_str(&value).ok_or_else(|| {
                         Error::new_spanned(
                             &nv.value,
-                            "expected `provider = \"anthropic\"|\"openai\"|\"gemini\"`",
+                            "expected `provider = \"anthropic\"|\"openai\"|\"gemini\"|\"xai\"`",
                         )
                     })?);
                 }
@@ -128,7 +128,7 @@ impl Parse for HandlerArgs {
                 other => {
                     return Err(Error::new_spanned(
                         other,
-                        "expected `<kind>`, `provider = \"anthropic\"|\"openai\"|\"gemini\"`, `wire = 2|3`, `description = \"...\"`, `usage = \"...\"`, `mode = \"active\"|\"noop\"`, or `view`",
+                        "expected `<kind>`, `provider = \"anthropic\"|\"openai\"|\"gemini\"|\"xai\"`, `wire = 2|3`, `description = \"...\"`, `usage = \"...\"`, `mode = \"active\"|\"noop\"`, or `view`",
                     ));
                 }
             }
@@ -139,7 +139,7 @@ impl Parse for HandlerArgs {
         let provider = provider.ok_or_else(|| {
             Error::new(
                 Span::call_site(),
-                "#[handler] missing required `provider = \"anthropic\"|\"openai\"|\"gemini\"`",
+                "#[handler] missing required `provider = \"anthropic\"|\"openai\"|\"gemini\"|\"xai\"`",
             )
         })?;
         if mode == HandlerMode::Noop && !kind.supports_noop_mode() {
@@ -180,6 +180,7 @@ pub(crate) enum ProviderFamily {
     Anthropic,
     Openai,
     Gemini,
+    Xai,
 }
 
 impl ProviderFamily {
@@ -188,6 +189,7 @@ impl ProviderFamily {
             "anthropic" => Some(Self::Anthropic),
             "openai" => Some(Self::Openai),
             "gemini" => Some(Self::Gemini),
+            "xai" => Some(Self::Xai),
             _ => None,
         }
     }
@@ -197,6 +199,7 @@ impl ProviderFamily {
             Self::Anthropic => "anthropic",
             Self::Openai => "openai",
             Self::Gemini => "gemini",
+            Self::Xai => "xai",
         }
     }
 }

@@ -28,7 +28,7 @@ selects the OpenAI request-shaping entrypoint.
 The provider selects exports such as `cc_lb_shape_openai`; the Rust function
 name remains author-controlled.
 
-Supported providers are `anthropic`, `openai`, and `gemini`. Duplicate
+Supported providers are `anthropic`, `openai`, `gemini`, and `xai`. Duplicate
 `(hook, provider)` entries are rejected.
 
 Supported hook kinds and wire versions:

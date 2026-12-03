@@ -519,7 +519,7 @@ mod tests {
 
     #[test]
     fn accepts_provider_qualified_filter_v3_plugin() {
-        for provider in ["anthropic", "openai", "gemini"] {
+        for provider in ["anthropic", "openai", "gemini", "xai"] {
             let wat = qualified_filter_v3_plugin_wat(provider);
             let hook_name = format!("filter_{provider}");
             let bytes = wat_with_custom_sections(

@@ -137,6 +137,7 @@ fn all_handler_exports_match_the_provider_contract() {
             ProviderFamily::Anthropic,
             ProviderFamily::Openai,
             ProviderFamily::Gemini,
+            ProviderFamily::Xai,
         ] {
             assert_eq!(
                 kind.export_name(provider),

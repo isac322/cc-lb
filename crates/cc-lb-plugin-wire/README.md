@@ -36,19 +36,22 @@ All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` use
 
 `HookKind` names the supported plugin hooks, which map via `ProviderFamily` to provider-qualified exports:
 
-- `Filter` -> `cc_lb_filter_{anthropic,openai,gemini}`
-- `Shape` -> `cc_lb_shape_{anthropic,openai,gemini}`
-- `TransformResponse` -> `cc_lb_transform_response_{anthropic,openai,gemini}`
-- `TransformSseEvent` -> `cc_lb_transform_sse_event_{anthropic,openai,gemini}`
-- `TransformRealtimeFrame` -> `cc_lb_transform_realtime_frame_{anthropic,openai,gemini}`
+- `Filter` -> `cc_lb_filter_{anthropic,openai,gemini,xai}`
+- `Shape` -> `cc_lb_shape_{anthropic,openai,gemini,xai}`
+- `TransformResponse` -> `cc_lb_transform_response_{anthropic,openai,gemini,xai}`
+- `TransformSseEvent` -> `cc_lb_transform_sse_event_{anthropic,openai,gemini,xai}`
+- `TransformRealtimeFrame` -> `cc_lb_transform_realtime_frame_{anthropic,openai,gemini,xai}`
 - `ShapeEnvelopeGemini` -> `cc_lb_shape_envelope_gemini`
 
 `ProviderFamily` names the supported provider selectors:
-`anthropic`, `openai`, and `gemini`. `HookKind::qualified_export_name` maps a
+`anthropic`, `openai`, `gemini`, and `xai`. `HookKind::qualified_export_name` maps a
 hook and provider to exports such as `cc_lb_shape_openai`.
 `HookKind::parse_entrypoint` parses qualified metadata keys such as
 `shape_openai` and the Gemini-only `shape_envelope_gemini`; unqualified keys
 such as `filter` or `shape` are rejected.
+
+For xAI, V2 uses `Upstream::OpenaiDirect` for the compatible HTTP shape;
+`UpstreamIdentity::provider` is `xai`. Wire versions and fingerprints are unchanged.
 
 `WireSchema` exposes a canonical descriptor and BLAKE3 fingerprint for a hook
 wire type. This crate's build script generates the impl for every wire type

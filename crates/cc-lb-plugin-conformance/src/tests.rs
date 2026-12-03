@@ -131,7 +131,7 @@ fn dual_slot_artifact_preserves_native_requests_and_independent_roles() {
 
     let wasm = std::fs::read(wasm_fixture_path("wasmtime_dual_slot.wasm"))
         .expect("runtime build script must produce the dual-slot fixture");
-    let cases: [(ProviderFamily, &str, &[u8]); 2] = [
+    let cases: [(ProviderFamily, &str, &[u8]); 3] = [
         (
             ProviderFamily::Openai,
             "/v1/responses",
@@ -141,6 +141,11 @@ fn dual_slot_artifact_preserves_native_requests_and_independent_roles() {
             ProviderFamily::Gemini,
             "/v1beta/models/gemini-2.5-flash:generateContent",
             br#"{"contents":[{"role":"user","parts":[{"text":"keep  two spaces"}]}],"generationConfig":{"temperature":0.25}}"#,
+        ),
+        (
+            ProviderFamily::Xai,
+            "/v1/responses",
+            br#"{"model":"grok-4","input":[{"role":"user","content":"keep  two spaces"}],"stream":false}"#,
         ),
     ];
 
@@ -276,6 +281,12 @@ fn provider_fixtures_use_native_upstreams_and_no_credentials() {
         Some("gemini_cli")
     );
     assert!(!String::from_utf8_lossy(&envelope.envelope_body).contains("token"));
+
+    let xai = fixtures::sample_shape_request_v2(ProviderFamily::Xai);
+    assert_eq!(xai.upstream_identity.provider.as_ref(), "xai");
+    assert_eq!(xai.path.as_ref(), "/v1/responses");
+    assert_eq!(xai.body.as_ref(), br#"{"model":"grok-4","input":"probe"}"#);
+    assert!(matches!(xai.upstream, v2::Upstream::OpenaiDirect { .. }));
 }
 
 #[test]
@@ -284,11 +295,18 @@ fn v3_filter_fixture_uses_provider_upstream_kind_and_service_tier() {
         (ProviderFamily::Anthropic, "anthropic_api_key"),
         (ProviderFamily::Openai, "openai_api_key"),
         (ProviderFamily::Gemini, "gemini_api_key"),
+        (ProviderFamily::Xai, "xai_api_key"),
     ] {
         let request = fixtures::sample_filter_request_v3(provider);
         assert_eq!(request.service_tier.as_deref(), Some("priority"));
         assert_eq!(request.candidates[0].kind.as_ref(), expected_kind);
     }
+    let xai = fixtures::sample_filter_request_v3(ProviderFamily::Xai);
+    assert_eq!(
+        xai.native_pricing.provider,
+        v3::NativeCachePricingProvider::Unknown
+    );
+    assert!(xai.native_pricing.rates.is_empty());
 }
 
 #[test]
@@ -300,6 +318,7 @@ fn v2_realtime_frame_fixture_uses_provider_native_identity_and_path() {
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent",
             "gemini-live",
         ),
+        (ProviderFamily::Xai, "/v1/realtime", "grok-4"),
     ] {
         let request = fixtures::sample_transform_realtime_frame_request_v2(provider);
         assert_eq!(request.request_path.as_ref(), expected_path);
@@ -356,15 +375,20 @@ fn frame_only_session_calls_each_typed_v2_result_variant() {
 }
 
 #[test]
-fn frame_only_run_selects_openai_and_gemini_provider_exports() {
+fn frame_only_run_selects_each_qualified_provider_export() {
     let wasm = frame_module(
-        &[ProviderFamily::Openai, ProviderFamily::Gemini],
+        &[
+            ProviderFamily::Openai,
+            ProviderFamily::Gemini,
+            ProviderFamily::Xai,
+        ],
         &cc_lb_plugin_wire::v2::TransformRealtimeFrameResult::Unchanged,
         None,
         true,
     );
     ConformanceSuite::for_shape_provider(&wasm, ProviderFamily::Openai).run();
     ConformanceSuite::for_shape_provider(&wasm, ProviderFamily::Gemini).run();
+    ConformanceSuite::for_shape_provider(&wasm, ProviderFamily::Xai).run();
 }
 
 #[test]

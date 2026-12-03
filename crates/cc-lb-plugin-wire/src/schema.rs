@@ -37,6 +37,7 @@ pub enum ProviderFamily {
     Anthropic,
     Openai,
     Gemini,
+    Xai,
 }
 impl ProviderFamily {
     pub const fn as_str(self) -> &'static str {
@@ -44,6 +45,7 @@ impl ProviderFamily {
             Self::Anthropic => "anthropic",
             Self::Openai => "openai",
             Self::Gemini => "gemini",
+            Self::Xai => "xai",
         }
     }
     pub fn parse(value: &str) -> Option<Self> {
@@ -51,6 +53,7 @@ impl ProviderFamily {
             "anthropic" => Some(Self::Anthropic),
             "openai" => Some(Self::Openai),
             "gemini" => Some(Self::Gemini),
+            "xai" => Some(Self::Xai),
             _ => None,
         }
     }
@@ -81,19 +84,23 @@ impl HookKind {
             (Self::Filter, ProviderFamily::Anthropic) => "cc_lb_filter_anthropic",
             (Self::Filter, ProviderFamily::Openai) => "cc_lb_filter_openai",
             (Self::Filter, ProviderFamily::Gemini) => "cc_lb_filter_gemini",
+            (Self::Filter, ProviderFamily::Xai) => "cc_lb_filter_xai",
             (Self::Shape, ProviderFamily::Anthropic) => "cc_lb_shape_anthropic",
             (Self::Shape, ProviderFamily::Openai) => "cc_lb_shape_openai",
             (Self::Shape, ProviderFamily::Gemini) => "cc_lb_shape_gemini",
+            (Self::Shape, ProviderFamily::Xai) => "cc_lb_shape_xai",
             (Self::TransformResponse, ProviderFamily::Anthropic) => {
                 "cc_lb_transform_response_anthropic"
             }
             (Self::TransformResponse, ProviderFamily::Openai) => "cc_lb_transform_response_openai",
             (Self::TransformResponse, ProviderFamily::Gemini) => "cc_lb_transform_response_gemini",
+            (Self::TransformResponse, ProviderFamily::Xai) => "cc_lb_transform_response_xai",
             (Self::TransformSseEvent, ProviderFamily::Anthropic) => {
                 "cc_lb_transform_sse_event_anthropic"
             }
             (Self::TransformSseEvent, ProviderFamily::Openai) => "cc_lb_transform_sse_event_openai",
             (Self::TransformSseEvent, ProviderFamily::Gemini) => "cc_lb_transform_sse_event_gemini",
+            (Self::TransformSseEvent, ProviderFamily::Xai) => "cc_lb_transform_sse_event_xai",
             (Self::TransformRealtimeFrame, ProviderFamily::Anthropic) => {
                 "cc_lb_transform_realtime_frame_anthropic"
             }
@@ -102,6 +109,9 @@ impl HookKind {
             }
             (Self::TransformRealtimeFrame, ProviderFamily::Gemini) => {
                 "cc_lb_transform_realtime_frame_gemini"
+            }
+            (Self::TransformRealtimeFrame, ProviderFamily::Xai) => {
+                "cc_lb_transform_realtime_frame_xai"
             }
             (Self::ShapeEnvelopeGemini, _) => "cc_lb_shape_envelope_gemini",
         }
