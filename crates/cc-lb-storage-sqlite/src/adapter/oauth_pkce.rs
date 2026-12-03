@@ -18,6 +18,15 @@ impl OAuthPkceStore for SqliteStorage {
         Ok(())
     }
 
+    async fn insert_pkce_flow_if_absent(&self, flow: &StoredOAuthPkceFlow) -> StorageResult<bool> {
+        let mut flows = lock_pkce_flows(self)?;
+        if flows.contains_key(&flow.state_token) {
+            return Ok(false);
+        }
+        flows.insert(flow.state_token.clone(), flow.clone());
+        Ok(true)
+    }
+
     async fn get_pkce_flow(
         &self,
         state_token: &str,

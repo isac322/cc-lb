@@ -10,7 +10,7 @@ use axum::{
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use cc_lb_aead::{AeadEncryptedField, EncryptedOAuthTokens, OAuthTokenBundle};
+use cc_lb_aead::{AeadEncryptedField, AeadService, EncryptedOAuthTokens, OAuthTokenBundle};
 use cc_lb_config::{AnthropicOAuthConfig, AntigravityOAuthConfig, OpenAiOAuthConfig};
 use cc_lb_control::anthropic_compat::{
     CLAUDE_CODE_STABLE_VERSION_FALLBACK, CLAUDE_CODE_STABLE_VERSION_KEY, claude_code_user_agent,
@@ -880,7 +880,7 @@ async fn complete_oauth_draft(
                 storage.as_ref(),
                 &payload.state_token,
                 &in_flight,
-                &mut snapshot,
+                &mut snapshot.encrypted_payload,
             )
             .await
             {
@@ -1220,26 +1220,30 @@ async fn complete_oauth_draft(
                 return invalid_state_response("state token is for an existing upstream");
             }
         }
-        let result = if provider == OAuthProvider::Xai {
-            replace_xai_pkce_flow(
-                &state,
-                storage.as_ref(),
-                &payload.state_token,
-                snapshot.ciphertext(),
-                &in_flight,
-            )
-            .await
-            .map_err(|response| *response)
-        } else {
-            persist_pkce_flow(&state, storage.as_ref(), &payload.state_token, &in_flight).await
-        };
-        if let Err(response) = result {
+        if provider != OAuthProvider::Xai
+            && let Err(response) =
+                persist_pkce_flow(&state, storage.as_ref(), &payload.state_token, &in_flight).await
+        {
             return response;
         }
-
         let state_token = payload.state_token;
         let post_commit_tracker = state.post_commit_tracker.clone();
         match complete_after_commit(&post_commit_tracker, async move {
+            // The claim's timestamp limits new polls, not its owner's right to save.
+            // The ciphertext CAS still fences us out if another poll replaced it.
+            if provider == OAuthProvider::Xai
+                && let Err(response) = replace_xai_pkce_flow(
+                    &state.aead,
+                    storage.as_ref(),
+                    &state_token,
+                    &snapshot.encrypted_payload,
+                    &in_flight,
+                )
+                .await
+            {
+                return *response;
+            }
+
             if let Err(error) = record_admin_audit(
                 &state,
                 AdminAuditEvent {
@@ -1315,13 +1319,13 @@ async fn create_upstream_from_oauth_draft(
         Ok(in_flight) => in_flight,
         Err(response) => return response,
     };
-    let draft = in_flight.and_then(|(flow, _)| match flow.target {
+    let draft = in_flight.and_then(|(flow, snapshot)| match flow.target {
         PkceTarget::PendingDraft {
             completed: Some(completion),
         } => Some((flow.provider, *completion, flow.initiated_by.actor)),
         _ => None,
     });
-    let Some((provider, completion, initiated_by)) = draft else {
+    let Some((provider, completion, initiated_by, snapshot)) = draft else {
         return invalid_state_response("OAuth draft is missing or incomplete");
     };
     let name = payload.name.clone();
@@ -1425,10 +1429,6 @@ async fn create_upstream_from_oauth_draft(
         }
         Err(error) => return storage_error_response(&error),
     };
-    let storage = Arc::clone(storage);
-    let state_token = payload.state_token;
-    let post_commit_tracker = state.post_commit_tracker.clone();
-    match complete_after_commit(&post_commit_tracker, async move {
         if let Err(error) = seed_oauth_bootstrap_tasks(&state, &created).await {
             return rollback_oauth_draft_creation(
                 &state,
@@ -1468,7 +1468,9 @@ async fn create_upstream_from_oauth_draft(
             .await;
         }
 
-        if let Err(response) = delete_pkce_flow(storage.as_ref(), &state_token).await {
+        if provider != OAuthProvider::Xai
+            && let Err(response) = delete_pkce_flow(storage.as_ref(), &state_token).await
+        {
             // The upstream and its metadata are committed even though PKCE
             // cleanup failed; keep routing in step before returning the error.
             rebuild_after_committed_failure(&state, "oauth draft pkce cleanup").await;
@@ -1979,12 +1981,11 @@ async fn persist_pkce_flow(
     state_token: &str,
     in_flight: &InFlightPkce,
 ) -> Result<(), Response> {
-    let encrypted =
-        AeadEncryptedField::<InFlightPkce>::encrypt(&state.aead, in_flight, state_token.as_bytes())
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
+    let encrypted_payload = seal_pkce_payload(&state.aead, state_token, in_flight)
+        .ok_or_else(|| StatusCode::INTERNAL_SERVER_ERROR.into_response())?;
     let flow = StoredOAuthPkceFlow {
         state_token: state_token.to_owned(),
-        encrypted_payload: encrypted.ciphertext().to_vec(),
+        encrypted_payload,
         created_at_unix_secs: in_flight.created_at_unix_secs,
         expires_at_unix_secs: in_flight
             .created_at_unix_secs
@@ -2001,7 +2002,7 @@ async fn load_pkce_flow(
     state: &AdminState,
     storage: &dyn Storage,
     state_token: &str,
-) -> Result<Option<(InFlightPkce, AeadEncryptedField<InFlightPkce>)>, Response> {
+) -> Result<Option<(InFlightPkce, StoredOAuthPkceFlow)>, Response> {
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let Some(flow) = storage
         .get_pkce_flow(state_token, now)
@@ -2010,13 +2011,15 @@ async fn load_pkce_flow(
     else {
         return Ok(None);
     };
-    let snapshot = AeadEncryptedField::<InFlightPkce>::from_ciphertext(flow.encrypted_payload);
-    let in_flight = snapshot
-        .decrypt(&state.aead, state_token.as_bytes())
-        .map_err(|_| {
+    let in_flight = state
+        .aead
+        .decrypt(&flow.encrypted_payload, state_token.as_bytes())
+        .ok()
+        .and_then(|payload| serde_json::from_slice(&payload).ok())
+        .ok_or_else(|| {
             invalid_state_response("stored PKCE handshake is corrupted — restart the OAuth flow")
         })?;
-    Ok(Some((in_flight, snapshot)))
+    Ok(Some((in_flight, flow)))
 }
 
 #[allow(clippy::result_large_err)]
@@ -2028,17 +2031,17 @@ async fn delete_pkce_flow(storage: &dyn Storage, state_token: &str) -> Result<()
 }
 
 async fn replace_xai_pkce_flow(
-    state: &AdminState,
-    storage: &dyn Storage,
+    aead: &AeadService,
+    storage: &dyn OAuthPkceStore,
     state_token: &str,
     snapshot: &[u8],
     flow: &InFlightPkce,
 ) -> Result<(), Box<Response>> {
-    let replacement = AeadEncryptedField::encrypt(&state.aead, flow, state_token.as_bytes())
-        .map_err(|_| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
+    let replacement = seal_pkce_payload(aead, state_token, flow)
+        .ok_or_else(|| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
     check_xai_pkce_mutation(
         storage
-            .replace_pkce_flow_if_current(state_token, snapshot, replacement.ciphertext())
+            .replace_pkce_flow_if_current(state_token, snapshot, &replacement)
             .await,
     )
 }
@@ -3131,7 +3134,7 @@ async fn complete_provider_oauth(
     identity: &AdminIdentity,
     upstream_id: Uuid,
     current: UpstreamRecord,
-    loaded: (InFlightPkce, AeadEncryptedField<InFlightPkce>),
+    loaded: (InFlightPkce, StoredOAuthPkceFlow),
     payload: CompleteRequest,
 ) -> Response {
     let (in_flight, mut snapshot) = loaded;
@@ -3182,7 +3185,7 @@ async fn complete_provider_oauth(
                 storage,
                 &payload.state_token,
                 &in_flight,
-                &mut snapshot,
+                &mut snapshot.encrypted_payload,
             )
             .await
             {
@@ -3409,7 +3412,7 @@ async fn complete_provider_oauth(
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
         let result = if provider == OAuthProvider::Xai {
-            consume_xai_pkce_flow(storage, &payload.state_token, snapshot.ciphertext())
+            consume_xai_pkce_flow(storage, &payload.state_token, &snapshot.encrypted_payload)
                 .await
                 .map_err(|response| *response)
         } else {
@@ -3757,7 +3760,7 @@ async fn complete_xai_device(
     storage: &dyn Storage,
     state_token: &str,
     flow: &InFlightPkce,
-    snapshot: &mut AeadEncryptedField<InFlightPkce>,
+    snapshot: &mut Vec<u8>,
 ) -> Result<(OAuthCredentials, OAuthAccountIdentity), Box<Response>> {
     use XaiDevicePollError as PollError;
     let Some(device) = flow.device.as_ref() else {
@@ -3791,10 +3794,10 @@ async fn complete_xai_device(
     if let Some(device) = &mut claimed.device {
         device.next_poll_at_unix_secs = Some(lease_deadline);
     }
-    let lease = AeadEncryptedField::encrypt(&state.aead, &claimed, state_token.as_bytes())
-        .map_err(|_| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
+    let lease = seal_pkce_payload(&state.aead, state_token, &claimed)
+        .ok_or_else(|| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
     let acquired = storage
-        .replace_pkce_flow_if_current(state_token, snapshot.ciphertext(), lease.ciphertext())
+        .replace_pkce_flow_if_current(state_token, snapshot, &lease)
         .await
         .map_err(|error| Box::new(storage_error_response(&error)))?;
     if !acquired {
@@ -3838,11 +3841,11 @@ async fn complete_xai_device(
                     device.expires_at_unix_secs = now;
                     device.next_poll_at_unix_secs = None;
                 }
-                replace_xai_pkce_flow(state, storage, state_token, snapshot.ciphertext(), &claimed)
+                replace_xai_pkce_flow(&state.aead, storage, state_token, snapshot, &claimed)
                     .await?;
                 "device_code_expired"
             } else {
-                consume_xai_pkce_flow(storage, state_token, snapshot.ciphertext()).await?;
+                consume_xai_pkce_flow(storage, state_token, snapshot).await?;
                 "access_denied"
             };
             Err(Box::new(provider_flow_error(
@@ -4182,6 +4185,33 @@ mod tests {
             poll_xai_device(&client, &endpoint, &device, 130).await,
             Err(XaiDevicePollError::Expired)
         ));
+        let state_token = "expiring-xai-claim";
+        let aead = AeadService::from_master_key([7; 32]);
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(140));
+        let storage = cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+            .await
+            .expect("open storage");
+        let mut claimed = InFlightPkce {
+            provider: OAuthProvider::Xai,
+            handshake: None,
+            created_at_unix_secs: 100,
+            initiated_by: AuditActorFields::system("fixture"),
+            target: PkceTarget::PendingDraft { completed: None },
+            device: Some(DeviceState {
+                next_poll_at_unix_secs: Some(141),
+                ..device.clone()
+            }),
+        };
+        let snapshot = seal_pkce_payload(&aead, state_token, &claimed).expect("seal claimed draft");
+        storage
+            .put_pkce_flow(&StoredOAuthPkceFlow {
+                state_token: state_token.to_owned(),
+                encrypted_payload: snapshot.clone(),
+                created_at_unix_secs: 100,
+                expires_at_unix_secs: 100 + PKCE_FLOW_TTL_SECS,
+            })
+            .await
+            .expect("store claimed draft");
         let Ok((tokens, identity)) = poll_xai_device(&client, &endpoint, &device, 140).await else {
             panic!("expected an authorized grant")
         };

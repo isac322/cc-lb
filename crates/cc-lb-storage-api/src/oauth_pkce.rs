@@ -22,6 +22,10 @@ pub trait OAuthPkceStore: Send + Sync + 'static {
     /// rows as a side effect.
     async fn put_pkce_flow(&self, flow: &StoredOAuthPkceFlow) -> StorageResult<()>;
 
+    /// Insert only when no row exists for this state token. An existing row is
+    /// left untouched and returns false.
+    async fn insert_pkce_flow_if_absent(&self, flow: &StoredOAuthPkceFlow) -> StorageResult<bool>;
+
     /// Return the handshake when it exists and `expires_at_unix_secs > now`.
     /// Expired rows MUST be treated as missing and SHOULD be deleted.
     async fn get_pkce_flow(

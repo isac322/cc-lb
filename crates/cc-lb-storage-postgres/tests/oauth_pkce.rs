@@ -64,6 +64,11 @@ async fn stale_poll_cannot_replace_or_delete_completed_or_consumed_flow() -> Res
                 .await?
         );
         ensure!(storage.get_pkce_flow(&key, 150).await?.is_none());
+        ensure!(storage.insert_pkce_flow_if_absent(&flow).await?);
+        let mut stale = flow.clone();
+        stale.encrypted_payload = b"pending again".to_vec();
+        ensure!(!storage.insert_pkce_flow_if_absent(&stale).await?);
+        ensure!(storage.get_pkce_flow(&key, 150).await?.as_ref() == Some(&flow));
         Ok(())
     }
     .await;
