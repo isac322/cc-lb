@@ -15,13 +15,16 @@ cc-lb is an operator-managed endpoint for Anthropic-compatible traffic. It keeps
 
 ## Supported scope
 
-The current public upstream contract supports eight upstream kinds across bounded consistency-safe generation and token-count operations:
+The supported upstream kinds are:
 
 - `anthropic_api_key` and `anthropic_oauth`: Anthropic API-key and OAuth upstreams.
 - `openai_api_key` and `openai_oauth`: OpenAI API-key and OAuth upstreams for Responses HTTP and WebSocket routing.
 - `gemini_api_key` and `gemini_oauth`: Gemini Developer API-key and OAuth upstreams.
 - `vertex_api_key`: Gemini through Vertex AI using an Express key or a regional project-bound API key.
 - `vertex_credential`: Gemini through regional Vertex AI using validated service-account, authorized-user, or impersonated-service-account credentials.
+- `xai_api_key` and `xai_oauth`: xAI API-key and Grok subscription upstreams.
+
+xAI uses scoped HTTP routes: `POST /xai/v1/responses`, `POST /xai/v1/responses/compact`, `POST /xai/v1/chat/completions`, `GET /xai/v1/models`, and `GET /xai/v1/models/{id}`. The selected xAI host determines which operations succeed. Unscoped `/v1/responses` and its WebSocket upgrade remain OpenAI-only. See the [xAI endpoint reference](./docs/runtime-management.md#xai-endpoint-reference).
 
 Vertex uses native Gemini-shaped ingress and supports generate, stream, and countTokens. Express and regional API-key targets support only generate, stream, and countTokens and have no cached-content, model-catalog, or Live support: Google rejects API keys for those operations. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live WebSocket routes through Vertex. The model catalog is a minimal projection of Vertex's publisher catalog, not an entitlement-aware availability list. Explicit cached-content billing remains Vertex-controlled; cc-lb does not promise cache discounts or expose a billing receipt. Use least-privilege service accounts for regional credential upstreams. Bedrock, AWS SigV4, ambient ADC/metadata-server credentials, external-account files, and account-bound provider-management APIs remain unsupported. Vertex is excluded from subscription quota, warmup, keepalive, embeddings, prediction, Files, and OpenAI-compatible routes. See [`docs/vertex-ai-qa.md`](./docs/vertex-ai-qa.md) for the evidence matrix.
 

@@ -164,6 +164,35 @@ New tunnel handshakes during server drain receive HTTP `503` without upgrading. 
 
 Not yet supported: cachedContents operations other than create, file upload/download, batches, operations, predictLongRunning, fileSearchStores, interactions, agents, auth_tokens, and OpenAI-compatible files/batches. Code Assist account controls are not proxy operations: loadCodeAssist, onboardUser, retrieveUserQuota*, listExperiments, metrics, admin controls, and user settings are excluded.
 
+#### xAI endpoint reference
+
+| Method | Proxy path |
+| --- | --- |
+| POST | `/xai/v1/responses` |
+| POST | `/xai/v1/responses/compact` |
+| POST | `/xai/v1/chat/completions` |
+| GET | `/xai/v1/models` |
+| GET | `/xai/v1/models/{id}` |
+
+These routes require proxy authentication and select only xAI upstreams. Requests pinned to the upstream that owns their state cannot fail over. Other authenticated `/xai/*` operations return an OpenAI-shaped `404 operation_not_supported` and produce one request event. Unscoped `/v1/responses` and its WebSocket upgrade remain OpenAI-only.
+
+| Upstream kind | Credential | Default `base_url` |
+| --- | --- | --- |
+| `xai_api_key` | xAI API key | `https://api.x.ai/` |
+| `xai_oauth` | Grok subscription sign-in or imported OAuth bundle | `https://cli-chat-proxy.grok.com/` |
+
+Both kinds attach the stored credential with `Authorization: Bearer` and forward the corresponding `/v1/...` path without rewriting the body. OAuth defaults to the Grok CLI subscription inference host. Override `base_url` to `https://api.x.ai/` if your OAuth account can use that host and needs its stateful operations. The billing pool used by each host is unverified.
+
+The Grok CLI proxy enforces zero data retention (ZDR): it treats `store: true` as `store: false`, so `previous_response_id`, response retrieval, and compaction do not work there. Clients can replay encrypted reasoning items with `store: false`. cc-lb does not expose response retrieval on either host. The scoped model-detail and compaction routes forward upstream, which can return `404`.
+
+For `xai_oauth`, cc-lb adds `x-grok-client-version: 1.0.100` only if the client omitted it. It adds no other Grok CLI identification headers. The proxy may return `426` for an outdated version; cc-lb relays it unchanged.
+
+A provider `401` counts as credential rejection. A `400` counts only when its top-level `code` is `"invalid-argument"` and its top-level string `error` starts with `Incorrect API key provided`. Other `400` responses pass through without failover or credential state changes. Rejected OAuth credentials are excluded from routing until reconnected.
+
+API-key preflight and recheck probe `/v1/models`, then send a minimal `/v1/responses` request with `store: false`. A spending-limit `403` or a `429` reporting zero requests per minute on `api.x.ai` means the key is not funded there.
+
+Metrics and dashboard filters label this provider `xai`. cc-lb records standard request and token rate-limit headers when present. Token-bearing requests are `Unpriced`: cc-lb has no xAI pricing catalog and does not convert `cost_in_usd_ticks`. Neither kind participates in subscription usage polling, quota scheduling, warm-up, cache keepalive, limit resets, or credits tracking.
+
 #### Unsupported operations and body limits
 
 An unsupported operation under a provider prefix returns HTTP **404**, with a provider-shaped `operation_not_supported` error and the message `<method> <canonical-path> is not supported by cc-lb yet`. It produces one terminal request event after authentication, without selecting an upstream. Scoped Gemini Live WebSocket handshakes follow the same rule. Unprefixed unsupported paths retain their previous rejection behavior.
@@ -891,7 +920,7 @@ The proxy listener's `/readyz` returns `200` once the server has started, at lea
 ### CLI/API OAuth bundle import
 
 The authenticated Admin v1 upstream create and update endpoints also accept a
-non-interactive OAuth token bundle for `openai_oauth` and `gemini_oauth`.
+non-interactive OAuth token bundle for `openai_oauth`, `gemini_oauth`, and `xai_oauth`.
 `oauth_tokens` is the canonical request field; `oauth_token_bundle` is accepted
 as an alias. This path is additive: it does not change the Admin Web flow or
 the Anthropic PKCE flow documented below.
@@ -1026,7 +1055,7 @@ proxy request path.
 
 #### Access-only OAuth
 
-For either `openai_oauth` or `gemini_oauth`, set `never_refresh: true` to import
+For `openai_oauth`, `gemini_oauth`, or `xai_oauth`, set `never_refresh: true` to import
 an access token without granting cc-lb refresh access. Use the same `oauth_tokens`
 body on create and update:
 
@@ -1079,7 +1108,7 @@ diagnostic output. The server does not return imported token values.
 
 ## OAuth Subscription Flow
 
-The OAuth subscription flow allows upstreams to authenticate dynamically using OAuth PKCE.
+The walkthrough below covers Anthropic PKCE. For Grok subscription sign-in, call `POST /admin/v1/oauth/draft/start` with `{"provider":"xai","flow":"device_code"}`. Open the returned `verification_url` and enter the `user_code` if prompted. Poll `POST /admin/v1/oauth/draft/complete` with the returned `state_token`, observing `poll_interval_secs` and `expires_at_unix_secs`. The completed draft creates an `xai_oauth` upstream through the normal draft-create endpoint. Reconnect through the upstream's `/oauth/start` and `/oauth/complete` endpoints. cc-lb saves rotated refresh tokens; terminal refresh failures require reconnecting.
 
 ### Step-by-Step Walkthrough
 

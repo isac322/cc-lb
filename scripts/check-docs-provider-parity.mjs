@@ -131,6 +131,8 @@ const KINDS = [
   'gemini_oauth',
   'vertex_api_key',
   'vertex_credential',
+  'xai_api_key',
+  'xai_oauth',
 ];
 
 // These pages carry the canonical public scope. The other overview pages only
@@ -461,6 +463,9 @@ if (genericZeroOutput.test(promptCache)) fail('prompt-cache page: rejects generi
 // the repository's public-scope and positioning references.
 const readme = readText('README.md');
 const positioning = readText('positioning.yml');
+requireAllKinds('README control', readme);
+requirePattern('README xAI routes', readme, /`POST \/xai\/v1\/responses`/);
+requirePattern('positioning xAI scope', positioning, /`xai_api_key`, `xai_oauth`[^\n]*`\/xai\/v1\/`/);
 requirePattern(
   'README control',
   readme,

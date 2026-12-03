@@ -1,10 +1,10 @@
 ---
 title: Upstreams
-description: Understand the eight Anthropic, OpenAI, Gemini, and Vertex upstream kinds, their credential paths, and OAuth warm-up.
+description: Compare Anthropic, OpenAI, Gemini, Vertex, and xAI upstream credentials, proxy routes, and warm-up eligibility.
 slug: docs/concepts/upstreams
 ---
 
-An upstream is a named destination in the database-backed runtime view. cc-lb supports eight upstream kinds:
+An upstream is a named destination in the database-backed runtime view. cc-lb supports these upstream kinds:
 
 | Kind | Credential path | Default warm-up |
 | --- | --- | --- |
@@ -16,8 +16,10 @@ An upstream is a named destination in the database-backed runtime view. cc-lb su
 | `gemini_oauth` | Antigravity subscription sign-in or imported Gemini OAuth token bundle; existing Gemini CLI enterprise grants retain their profile | Enabled; requires credentials before sending |
 | `vertex_api_key` | Express or regional project-bound Vertex API key | Disabled; Vertex warm-up is not applicable |
 | `vertex_credential` | Regional Vertex service-account, authorized-user, or impersonated-service-account JSON | Disabled; Vertex warm-up is not applicable |
+| `xai_api_key` | Operator-supplied xAI API key; defaults to `https://api.x.ai/` | Disabled |
+| `xai_oauth` | Grok subscription device sign-in or imported token bundle; defaults to `https://cli-chat-proxy.grok.com/` | Disabled |
 
-The pool can contain all eight kinds. The request path selects only enabled candidates compatible with the request's provider and operation that satisfy principal and routing constraints. OAuth warm-up starts eligible subscription quota windows; Vertex never joins subscription quota, warm-up, or keepalive. Express and regional API-key targets have no cached-content, model-catalog, or Live support because Google rejects API keys for those operations; regional credentials add approved cache, publisher catalog, and Live routes through Vertex. Operators can opt out per upstream. See the [warm-up reference](/docs/reference/source/upstream-warmup/) for provider-specific windows and limits.
+The pool can contain all supported kinds. cc-lb selects only enabled candidates compatible with the request's provider and operation that satisfy principal and routing constraints. OAuth warm-up starts eligible subscription quota windows; neither Vertex nor xAI participates in warm-up, subscription quota, or keepalive. Express and regional Vertex API-key targets have no cached-content, model-catalog, or Live support because Google rejects API keys for those operations; regional credentials add approved cache, publisher catalog, and Live routes. See the [warm-up reference](/docs/reference/source/upstream-warmup/) for provider-specific windows and limits.
 
 ## Native route families
 
@@ -28,6 +30,8 @@ The pool can contain all eight kinds. The request path selects only enabled cand
 | Gemini | `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, `POST /v1beta/models/{model}:countTokens` |
 
 Provider-prefixed routes use `/anthropic/v1/...`, `/openai/v1/...`, or `/gemini/v1beta/...` (plus Gemini model catalogs under `/gemini/v1/...`). The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists supported operations and credential restrictions.
+
+xAI uses `/xai/v1/` for Responses, Chat Completions, compaction, and model list/detail. The Grok subscription proxy does not store responses; see the [xAI endpoint reference](/docs/reference/source/runtime-management/#xai-endpoint-reference) for host limits and the `base_url` override. Unscoped `/v1/responses` stays OpenAI-only.
 
 cc-lb does not translate between providers or act as a universal multi-provider gateway. Vertex AI Gemini is supported through `vertex_api_key` and `vertex_credential`; Express and regional API-key targets support generate/stream/countTokens only because Google rejects API keys for cached-content create, publisher model-catalog list/get, and Live. Regional credential targets additionally support approved cached-content create/use, publisher model-catalog list/get, and Live routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; explicit cached-content billing remains Vertex-controlled, and regional credential deployments should use least-privilege service accounts. Bedrock remains unsupported; ambient ADC/metadata-server credentials, external-account files, and account-bound provider-management APIs remain outside scope.
 

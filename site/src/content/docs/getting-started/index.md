@@ -4,7 +4,7 @@ description: Build or run cc-lb, configure authenticated runtime state, and reac
 slug: docs/getting-started
 ---
 
-cc-lb puts an operator-managed endpoint in front of pooled Anthropic, OpenAI, and Gemini API-key and OAuth upstreams. Choose the binary path for a source build or the container path for the published image; both use the same admin and proxy contracts.
+cc-lb provides one operator-managed endpoint for pooled upstreams. Choose the binary path for a source build or the container path for the published image; both use the same admin and proxy contracts.
 
 ## Choose a runtime
 
@@ -14,7 +14,7 @@ cc-lb puts an operator-managed endpoint in front of pooled Anthropic, OpenAI, an
 | [Run the published container](#run-the-published-container) | You want the packaged server with no Rust checkout on the host. | `ghcr.io/isac322/cc-lb:1.0.1` |
 | [Split control-plane & data-plane](#split-control-plane-and-data-plane-deployment) | You scale proxy pods independently from a PostgreSQL-backed admin control plane. | `cc-lb-proxy` + `cc-lb-admin` (`--target proxy`, `--target admin`) |
 
-Both paths need an upstream, an admin token, a master key for encrypted credentials, and durable storage. The upstream may be Anthropic (`anthropic_api_key` or `anthropic_oauth`), OpenAI (`openai_api_key` or `openai_oauth`), Gemini (`gemini_api_key` or `gemini_oauth`), or Vertex (`vertex_api_key` or `vertex_credential`). See [upstream concepts](/docs/concepts/upstreams/) for credential paths and warm-up limits.
+Both paths need an upstream, an admin token, a master key for encrypted credentials, and durable storage. Choose Anthropic (`anthropic_api_key` or `anthropic_oauth`), OpenAI (`openai_api_key` or `openai_oauth`), Gemini (`gemini_api_key` or `gemini_oauth`), Vertex (`vertex_api_key` or `vertex_credential`), or xAI (`xai_api_key` or `xai_oauth`). See [upstream concepts](/docs/concepts/upstreams/) for credential paths and warm-up limits.
 
 Shared native routes cover Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`, OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket, and Gemini `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists supported provider-prefixed routes and credential restrictions.
 

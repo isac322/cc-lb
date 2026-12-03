@@ -1,10 +1,10 @@
 ---
 title: Operate and extend cc-lb
-description: Install, operate, and extend cc-lb with pooled Anthropic, OpenAI, and Gemini API-key and OAuth upstreams.
+description: Install and operate cc-lb with Anthropic, OpenAI, Gemini, Vertex, and xAI upstreams.
 slug: docs
 ---
 
-cc-lb is a self-hosted reverse proxy and load balancer for pooled Anthropic, OpenAI, and Gemini API-key and OAuth upstreams.
+cc-lb is a self-hosted reverse proxy and load balancer for pooled upstreams, including Anthropic, OpenAI, Gemini, Vertex, and xAI.
 
 Use the docs to:
 
@@ -17,14 +17,15 @@ Use the docs to:
 
 ## Supported scope
 
-The eight shipped upstream kinds are `anthropic_api_key`, `anthropic_oauth`, `openai_api_key`, `openai_oauth`, `gemini_api_key`, `gemini_oauth`, `vertex_api_key`, and `vertex_credential`.
+The supported upstream kinds are `anthropic_api_key`, `anthropic_oauth`, `openai_api_key`, `openai_oauth`, `gemini_api_key`, `gemini_oauth`, `vertex_api_key`, `vertex_credential`, `xai_api_key`, and `xai_oauth`.
 
-Shared routes preserve each provider's native request and response format:
+These routes preserve each provider's native request and response format:
 
-| Provider | Shared routes |
+| Provider | Example routes |
 | --- | --- |
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | OpenAI | `POST /v1/responses`, `GET /v1/responses` WebSocket |
+| xAI | Scoped [Responses, Chat Completions, compaction, and model routes](/docs/reference/source/runtime-management/#xai-endpoint-reference) under `/xai/v1/` |
 | Gemini | `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, `POST /v1beta/models/{model}:countTokens` |
 
 Provider-prefixed routes select a provider explicitly. See the [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) for supported operations and eligible credentials.
