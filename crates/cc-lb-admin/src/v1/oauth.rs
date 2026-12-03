@@ -30,8 +30,8 @@ use cc_lb_scheduler::worker::{AdaptiveJob, CronJob, SchedulerPushTask};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamWarmupDialectPlugin};
 use cc_lb_storage_api::{
     AuditActorFields, OAuthCredentials, OAuthPkceStore, OAuthTokensCreate,
-    OrganizationMetadataRecord, Storage, StorageError, StoredOAuthPkceFlow, UpstreamCreate,
-    UpstreamRecord, UpstreamStore, UpstreamSubscriptionMetadataRecord, WarmupLane,
+    OrganizationMetadataRecord, Storage, StorageError, StorageResult, StoredOAuthPkceFlow,
+    UpstreamCreate, UpstreamRecord, UpstreamStore, UpstreamSubscriptionMetadataRecord, WarmupLane,
     validate_identifier,
 };
 use oauth2::{AuthUrl, ClientId, TokenUrl};
@@ -1230,14 +1230,13 @@ async fn complete_oauth_draft(
         let state_token = payload.state_token;
         let post_commit_tracker = state.post_commit_tracker.clone();
         match complete_after_commit(&post_commit_tracker, async move {
-            // The claim's timestamp limits new polls, not its owner's right to save.
-            // The ciphertext CAS still fences us out if another poll replaced it.
             if provider == OAuthProvider::Xai
-                && let Err(response) = replace_xai_pkce_flow(
+                && let Err(response) = save_xai_draft_success(
                     &state.aead,
+                    state.clock.as_ref(),
                     storage.as_ref(),
                     &state_token,
-                    &snapshot.encrypted_payload,
+                    snapshot.encrypted_payload,
                     &in_flight,
                 )
                 .await
@@ -1424,14 +1423,18 @@ async fn create_upstream_from_oauth_draft(
             },
         )
         .await;
-        if result.is_err()
-            && provider == OAuthProvider::Xai
-            && snapshot.expires_at_unix_secs > cc_lb_clock::unix_secs(state.clock.now())
-            && let Err(error) = storage.insert_pkce_flow_if_absent(&snapshot).await
-        {
-            tracing::error!(%error, "failed to restore OAuth draft after upstream insert failed");
-            return storage_error_response(&error);
-        }
+        let result = if provider == OAuthProvider::Xai {
+            settle_xai_draft_insert(
+                storage.as_ref(),
+                state.clock.as_ref(),
+                &snapshot,
+                result,
+                || UpstreamStore::get_by_id(storage.as_ref(), id),
+            )
+            .await
+        } else {
+            result
+        };
         let created = match result {
             Ok(created) => created,
             Err(error @ StorageError::Conflict { .. }) => {
@@ -2036,15 +2039,41 @@ async fn load_pkce_flow(
     else {
         return Ok(None);
     };
-    let in_flight = state
-        .aead
-        .decrypt(&flow.encrypted_payload, state_token.as_bytes())
-        .ok()
-        .and_then(|payload| serde_json::from_slice(&payload).ok())
-        .ok_or_else(|| {
-            invalid_state_response("stored PKCE handshake is corrupted — restart the OAuth flow")
-        })?;
+    let in_flight = open_pkce_payload(&state.aead, &flow).ok_or_else(|| {
+        invalid_state_response("stored PKCE handshake is corrupted — restart the OAuth flow")
+    })?;
     Ok(Some((in_flight, flow)))
+}
+
+fn open_pkce_payload(aead: &AeadService, flow: &StoredOAuthPkceFlow) -> Option<InFlightPkce> {
+    let payload = aead
+        .decrypt(&flow.encrypted_payload, flow.state_token.as_bytes())
+        .ok()?;
+    serde_json::from_slice(&payload).ok()
+}
+
+async fn settle_xai_draft_insert<F>(
+    storage: &dyn OAuthPkceStore,
+    clock: &dyn cc_lb_clock::Clock,
+    snapshot: &StoredOAuthPkceFlow,
+    result: StorageResult<UpstreamRecord>,
+    lookup: impl FnOnce() -> F,
+) -> StorageResult<UpstreamRecord>
+where
+    F: Future<Output = StorageResult<Option<UpstreamRecord>>>,
+{
+    let Err(insert_error) = result else {
+        return result;
+    };
+    // A failed COMMIT response does not prove that the upstream was not created.
+    // A failed verification must also leave the draft consumed.
+    if let Some(created) = lookup().await? {
+        return Ok(created);
+    }
+    if snapshot.expires_at_unix_secs > cc_lb_clock::unix_secs(clock.now()) {
+        storage.insert_pkce_flow_if_absent(snapshot).await?;
+    }
+    Err(insert_error)
 }
 
 fn seal_pkce_payload(
@@ -2078,6 +2107,52 @@ async fn replace_xai_pkce_flow(
             .replace_pkce_flow_if_current(state_token, snapshot, &replacement)
             .await,
     )
+}
+
+async fn save_xai_draft_success(
+    aead: &AeadService,
+    clock: &dyn cc_lb_clock::Clock,
+    storage: &dyn OAuthPkceStore,
+    state_token: &str,
+    mut expected: Vec<u8>,
+    completed: &InFlightPkce,
+) -> Result<(), Box<Response>> {
+    const MAX_ATTEMPTS: usize = 4;
+    let replacement = seal_pkce_payload(aead, state_token, completed)
+        .ok_or_else(|| Box::new(StatusCode::INTERNAL_SERVER_ERROR.into_response()))?;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if storage
+            .replace_pkce_flow_if_current(state_token, &expected, &replacement)
+            .await
+            .map_err(|error| Box::new(storage_error_response(&error)))?
+        {
+            return Ok(());
+        }
+        if attempt == MAX_ATTEMPTS {
+            break;
+        }
+        // A successful exchange takes priority over another poll. Only another
+        // completion or removal of the draft blocks this save.
+        let Some(current) = storage
+            .get_pkce_flow(state_token, cc_lb_clock::unix_secs(clock.now()))
+            .await
+            .map_err(|error| Box::new(storage_error_response(&error)))?
+        else {
+            break;
+        };
+        if !matches!(
+            open_pkce_payload(aead, &current),
+            Some(InFlightPkce {
+                provider: OAuthProvider::Xai,
+                target: PkceTarget::PendingDraft { completed: None },
+                ..
+            })
+        ) {
+            break;
+        }
+        expected = current.encrypted_payload;
+    }
+    check_xai_pkce_mutation(Ok(false))
 }
 
 async fn consume_xai_pkce_flow(
@@ -4264,6 +4339,20 @@ mod tests {
         );
 
         clock.advance_secs(2);
+        let mut competing = claimed.clone();
+        competing
+            .device
+            .as_mut()
+            .expect("device")
+            .next_poll_at_unix_secs = Some(200);
+        replace_xai_pkce_flow(&aead, &storage, state_token, &snapshot, &competing)
+            .await
+            .expect("poller B takes over the elapsed claim");
+        let competing_snapshot = storage
+            .get_pkce_flow(state_token, 142)
+            .await
+            .unwrap()
+            .expect("competing claim");
         let bundle = OAuthTokenBundle {
             access_token: tokens.access_token,
             refresh_token: tokens.refresh_token,
@@ -4289,9 +4378,40 @@ mod tests {
                 fetched_at_unix_secs: 142,
             })),
         };
-        replace_xai_pkce_flow(&aead, &storage, state_token, &snapshot, &claimed)
+        save_xai_draft_success(
+            &aead,
+            clock.as_ref(),
+            &storage,
+            state_token,
+            snapshot,
+            &claimed,
+        )
+        .await
+        .expect("poller A's success supersedes poller B's claim");
+        competing
+            .device
+            .as_mut()
+            .expect("device")
+            .next_poll_at_unix_secs = Some(147);
+        assert!(
+            replace_xai_pkce_flow(
+                &aead,
+                &storage,
+                state_token,
+                &competing_snapshot.encrypted_payload,
+                &competing
+            )
             .await
-            .expect("save after lease expiry when the claim has not been replaced");
+            .is_err(),
+            "poller B must not overwrite the completed draft with pending state"
+        );
+        assert!(
+            !storage
+                .delete_pkce_flow_if_current(state_token, &competing_snapshot.encrypted_payload)
+                .await
+                .unwrap(),
+            "poller B must not delete the completed draft with a terminal result"
+        );
         let saved = storage
             .get_pkce_flow(state_token, 142)
             .await
@@ -4312,6 +4432,96 @@ mod tests {
             .unwrap();
         assert_eq!(saved.account_id.as_deref(), Some("fixture-sub"));
         assert_eq!(saved.refresh_token, "fixture-refresh");
+    }
+
+    #[tokio::test]
+    async fn xai_draft_is_not_restored_after_ambiguous_insert() {
+        use super::*;
+
+        async fn create_with_lost_ack(
+            storage: &dyn UpstreamStore,
+            create: UpstreamCreate,
+        ) -> StorageResult<UpstreamRecord> {
+            storage.create(create).await?;
+            Err(StorageError::Unavailable {
+                message: "test lost commit acknowledgement".to_owned(),
+            })
+        }
+
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(100));
+        let storage = cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+            .await
+            .expect("open storage");
+        cc_lb_storage_api::MetaStore::initialize(&storage)
+            .await
+            .expect("initialize storage");
+        let snapshot = StoredOAuthPkceFlow {
+            state_token: "already-consumed-draft".to_owned(),
+            encrypted_payload: b"fixture-ciphertext".to_vec(),
+            created_at_unix_secs: 100,
+            expires_at_unix_secs: 200,
+        };
+        let id = Uuid::new_v4();
+        let result = create_with_lost_ack(
+            &storage,
+            UpstreamCreate {
+                id,
+                name: "created-xai-upstream".to_owned(),
+                kind: UpstreamKind::XaiOauth,
+                base_url: None,
+                api_key_ciphertext: None,
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                api_key_access: None,
+            },
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(StorageError::Unavailable { message }) if message == "test lost commit acknowledgement")
+        );
+        let created = settle_xai_draft_insert(&storage, clock.as_ref(), &snapshot, result, || {
+            storage.get_by_id(id)
+        })
+        .await
+        .expect("recover the committed row");
+        assert_eq!(created.id, id);
+        assert_eq!(
+            storage
+                .get_pkce_flow(&snapshot.state_token, 100)
+                .await
+                .unwrap(),
+            None
+        );
+
+        let result = settle_xai_draft_insert(
+            &storage,
+            clock.as_ref(),
+            &snapshot,
+            Err(StorageError::Unavailable {
+                message: "unknown insert outcome".to_owned(),
+            }),
+            || async {
+                Err(StorageError::Unavailable {
+                    message: "lookup unavailable".to_owned(),
+                })
+            },
+        )
+        .await;
+        assert!(
+            matches!(result, Err(StorageError::Unavailable { message }) if message == "lookup unavailable")
+        );
+        assert_eq!(
+            storage
+                .get_pkce_flow(&snapshot.state_token, 100)
+                .await
+                .unwrap(),
+            None
+        );
     }
 
     #[tokio::test]
