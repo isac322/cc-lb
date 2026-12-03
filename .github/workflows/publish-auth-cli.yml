@@ -249,7 +249,7 @@ jobs:
                         [.[].jobs[]?] as $jobs |
                         ([$jobs[] | select(.name == "release-plz server release" and .conclusion == "success")] | length == 1) and
                         ([$jobs[] | select(.name == "publish cc-lb-auth binaries / validate release inputs" and .conclusion == "success")] | length == 1) and
-                        ([$jobs[] | select(.name == "publish cc-lb-auth binaries / checksum, installer test & release upload") | .steps[]? | select(.name == "Persist verified release bundle before upload" and .conclusion == "success")] | length == 1)
+                        ([$jobs[] | select(.name == "publish cc-lb-auth binaries / publish draft CLI assets") | .steps[]? | select(.name == "Persist verified release bundle before upload" and .conclusion == "success")] | length == 1)
                       ')
                       if [ "$authorized_run" = "true" ] && [ "$authorized_jobs" = "true" ]; then
                         persisted_artifact_id="$cand_id"
