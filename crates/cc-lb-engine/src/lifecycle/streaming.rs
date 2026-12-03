@@ -520,7 +520,8 @@ pub(super) fn is_semantic_content_frame(
                     .iter()
                     .any(|choice| non_empty_string(choice.get("text")))
             }),
-        crate::provider_capability::UsageShape::OpenaiResponses => {
+        crate::provider_capability::UsageShape::OpenaiResponses
+        | crate::provider_capability::UsageShape::XaiResponses => {
             matches!(
                 event.event_type(),
                 Some(
@@ -578,7 +579,8 @@ pub(crate) fn sse_event_completes_response(
                 .and_then(serde_json::Value::as_str)
                 == Some("message_stop")
         }
-        crate::provider_capability::UsageShape::OpenaiResponses => {
+        crate::provider_capability::UsageShape::OpenaiResponses
+        | crate::provider_capability::UsageShape::XaiResponses => {
             event.value().ok().flatten().is_some_and(|_| {
                 event.event_name() == Some(b"response.completed")
                     || event.event_name() == Some(b"response.incomplete")
@@ -684,7 +686,8 @@ pub(super) const fn semantic_terminal_event_type(
 ) -> Option<&'static str> {
     match capability.usage_shape() {
         crate::provider_capability::UsageShape::AnthropicMessages => Some("message_stop"),
-        crate::provider_capability::UsageShape::OpenaiResponses => Some("response.completed"),
+        crate::provider_capability::UsageShape::OpenaiResponses
+        | crate::provider_capability::UsageShape::XaiResponses => Some("response.completed"),
         crate::provider_capability::UsageShape::OpenaiChatCompletions
         | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions
@@ -710,29 +713,28 @@ pub(super) fn observe_sse_terminal_event(
     // Anthropic keeps the stricter JSON-type-only rule so a named
     // `message_stop` event cannot turn malformed payloads into completion.
     let parsed_value = event.value().ok().flatten();
-    let event_name_terminal = matches!(
+    let responses_wire = matches!(
         capability.usage_shape(),
         crate::provider_capability::UsageShape::OpenaiResponses
-    ) && (event.event_name() == Some(b"response.completed")
-        || event.event_name() == Some(b"response.incomplete"))
+            | crate::provider_capability::UsageShape::XaiResponses
+    );
+    let event_name_terminal = responses_wire
+        && (event.event_name() == Some(b"response.completed")
+            || event.event_name() == Some(b"response.incomplete"))
         && parsed_value.is_some();
     let semantic_event_type = parsed_value
         .and_then(|value| value.get("type"))
         .and_then(serde_json::Value::as_str);
-    let response_terminal_type = matches!(
-        capability.usage_shape(),
-        crate::provider_capability::UsageShape::OpenaiResponses
-    ) && semantic_event_type.is_some_and(|event_type| {
-        event_type == "response.completed" || event_type == "response.incomplete"
-    });
+    let response_terminal_type = responses_wire
+        && semantic_event_type.is_some_and(|event_type| {
+            event_type == "response.completed" || event_type == "response.incomplete"
+        });
     *semantic_message_stop_seen |= event_name_terminal
         || response_terminal_type
         || semantic_terminal_event_type(capability)
             .is_some_and(|terminal| semantic_event_type == Some(terminal));
-    let response_failed_stop = matches!(
-        capability.usage_shape(),
-        crate::provider_capability::UsageShape::OpenaiResponses
-    ) && parsed_value.is_some()
+    let response_failed_stop = responses_wire
+        && parsed_value.is_some()
         && (event.event_name() == Some(b"response.failed")
             || semantic_event_type == Some("response.failed"));
     let openai_chat_stop = matches!(
@@ -813,7 +815,8 @@ pub(super) fn observe_sse_lifecycle_markers(
         return;
     };
     match capability.usage_shape() {
-        crate::provider_capability::UsageShape::OpenaiResponses => match event.event_type() {
+        crate::provider_capability::UsageShape::OpenaiResponses
+        | crate::provider_capability::UsageShape::XaiResponses => match event.event_type() {
             Some("response.created" | "response.in_progress") if message_start_at.is_none() => {
                 *message_start_at = Some(now);
                 if let Some(guard) = downstream_drop_guard {
@@ -1179,6 +1182,7 @@ pub(super) fn is_sse_response(
             && matches!(
                 capability.usage_shape(),
                 crate::provider_capability::UsageShape::OpenaiResponses
+                    | crate::provider_capability::UsageShape::XaiResponses
             );
     }
     headers

@@ -48,6 +48,7 @@ pub(crate) enum ProviderCapability {
 pub(crate) enum UsageShape {
     AnthropicMessages,
     OpenaiResponses,
+    XaiResponses,
     OpenaiChatCompletions,
     XaiChatCompletions,
     OpenaiCompletions,
@@ -106,10 +107,8 @@ impl ProviderCapability {
     pub(crate) const fn usage_shape(self) -> UsageShape {
         match self {
             Self::AnthropicMessages => UsageShape::AnthropicMessages,
-            Self::OpenaiResponses
-            | Self::OpenaiResponsesCompact
-            | Self::XaiResponses
-            | Self::XaiResponsesCompact => UsageShape::OpenaiResponses,
+            Self::OpenaiResponses | Self::OpenaiResponsesCompact => UsageShape::OpenaiResponses,
+            Self::XaiResponses | Self::XaiResponsesCompact => UsageShape::XaiResponses,
             Self::OpenaiChatCompletions | Self::GeminiOpenaiChatCompletions => {
                 UsageShape::OpenaiChatCompletions
             }
