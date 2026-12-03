@@ -1254,6 +1254,109 @@ async fn openai_all_target_failure_relays_last_failure() {
 }
 
 #[tokio::test]
+async fn xai_generation_requires_output_caps_that_fit_the_configured_budget() {
+    let limit_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let fixture = Fixture::with_limits(
+        vec![TestUpstream::new(1, "xai", UpstreamKind::XaiApiKey)],
+        vec![Limit {
+            kind: LimitKind::OutputTokens,
+            window_secs: 60,
+            cap_micros: 10,
+        }],
+    )
+    .with_lifecycle(|lifecycle| {
+        crate::common::with_static_limit_subject(
+            lifecycle,
+            limit_engine,
+            PRINCIPAL.to_owned(),
+            LIMIT_KEY.to_owned(),
+            StoredApiKeyRecord {
+                key_hash_b64: LIMIT_KEY.to_owned(),
+                status: KeyStatus::Active,
+                ..Default::default()
+            },
+        )
+    });
+    for (path, body, expected_message) in [
+        (
+            "/v1/responses",
+            br#"{"model":"grok-4.7","input":"hi","max_output_tokens":11}"#.as_slice(),
+            Some("max_tokens 11 exceeds key output limit 10"),
+        ),
+        (
+            "/v1/responses",
+            br#"{"model":"grok-4.7","input":"hi"}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
+            "/v1/chat/completions",
+            br#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":6,"n":2}"#.as_slice(),
+            Some("max_tokens 12 exceeds key output limit 10"),
+        ),
+        (
+            "/v1/chat/completions",
+            br#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}]}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
+            "/v1/chat/completions",
+            br#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"n":2}"#.as_slice(),
+            None,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("x-api-key", managed_api_key())
+            .body(Bytes::from_static(body))
+            .expect("xAI generation request builds");
+        request
+            .extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        let (status, body) = fixture.send_request(request).await;
+        if let Some(message) = expected_message {
+            assert!(
+                fixture.hosts().is_empty(),
+                "rejected request to {path} reached an upstream: {status} {body:?}"
+            );
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body:?}");
+            let error: serde_json::Value = serde_json::from_slice(&body).expect("JSON error");
+            assert_eq!(error["error"]["message"], message, "{path}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
+            assert_eq!(fixture.hosts(), vec![host("xai")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn xai_large_validation_error_relays_original_response_without_failover() {
+    let body = Bytes::from(
+        serde_json::json!({"code": "invalid-argument", "error": "parameter ".repeat(1024)})
+            .to_string(),
+    );
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai-first", UpstreamKind::XaiApiKey).replies(vec![Reply::Body {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json",
+            body: body.clone(),
+        }]),
+        TestUpstream::new(2, "xai-second", UpstreamKind::XaiApiKey),
+    ]);
+    let mut request = openai_responses_request();
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+    let (status, relayed) = fixture.send_request(request).await;
+    assert_eq!(fixture.hosts(), vec![host("xai-first")]);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(relayed, body);
+}
+
+#[tokio::test]
 async fn xai_credential_errors_fail_over_only_within_xai() {
     for (status, body, credential_error) in [
         (

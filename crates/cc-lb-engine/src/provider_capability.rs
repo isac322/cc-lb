@@ -177,7 +177,11 @@ pub(crate) fn classify(
         Provider::Xai => match (method, path) {
             (&Method::POST, "/v1/responses/compact") => Some(C::XaiResponsesCompact),
             (&Method::POST, "/v1/chat/completions") => Some(C::XaiChatCompletions),
-            (&Method::GET, path) if model_catalog(path, "/v1/models", false) => Some(C::XaiModels),
+            (&Method::GET, path)
+                if model_catalog(path, "/v1/models", false) && safe_openai_resource_path(path) =>
+            {
+                Some(C::XaiModels)
+            }
             _ => None,
         },
         Provider::Anthropic => match (method, path) {
@@ -253,8 +257,8 @@ pub(crate) fn classify(
     }
 }
 
-/// Validates OpenAI resource paths before they participate in capability or
-/// affinity routing: every segment after the leading `/` is non-empty, not a
+/// Validates resource paths before they participate in capability or affinity
+/// routing: every segment after the leading `/` is non-empty, not a
 /// dot-segment, and limited to `[A-Za-z0-9_.:-]`, so URL normalization can never
 /// turn a classified path into a different operation.
 pub(crate) fn safe_openai_resource_path(path: &str) -> bool {
@@ -293,7 +297,12 @@ fn xai_scope_classifies_only_xai_native_operations() {
         ),
         (Method::POST, "/v1/chat/completions", C::XaiChatCompletions),
         (Method::GET, "/v1/models", C::XaiModels),
-        (Method::GET, "/v1/models/grok-model", C::XaiModels),
+        (
+            Method::GET,
+            "/v1/models/grok-4.20-0309-reasoning",
+            C::XaiModels,
+        ),
+        (Method::GET, "/v1/models/grok-4.7", C::XaiModels),
     ] {
         assert_eq!(classify(&method, path, Some(Provider::Xai)), Some(expected));
         assert_ne!(
@@ -311,6 +320,8 @@ fn xai_scope_classifies_only_xai_native_operations() {
         "/v1/responses/input_tokens"
     ));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/a/b"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/models/"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/models/grok@preview"));
     assert!(!is_xai_http_route(&Method::POST, "/v1/messages"));
 }
 
