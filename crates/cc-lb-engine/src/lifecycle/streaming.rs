@@ -492,7 +492,8 @@ pub(super) fn is_semantic_content_frame(
         crate::provider_capability::UsageShape::AnthropicMessages => {
             event.event_name() == Some(b"content_block_delta")
         }
-        crate::provider_capability::UsageShape::OpenaiChatCompletions => value
+        crate::provider_capability::UsageShape::OpenaiChatCompletions
+        | crate::provider_capability::UsageShape::XaiChatCompletions => value
             .and_then(|value| value.get("choices"))
             .and_then(Value::as_array)
             .is_some_and(|choices| {
@@ -592,6 +593,7 @@ pub(crate) fn sse_event_completes_response(
                 })
         }
         crate::provider_capability::UsageShape::OpenaiChatCompletions
+        | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions => {
             event.is_done() || event.has_finished_choices()
         }
@@ -644,6 +646,7 @@ pub(crate) fn keepalive_event_reaches_upstream_terminal(
     }
     match capability.usage_shape() {
         crate::provider_capability::UsageShape::OpenaiChatCompletions
+        | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions => event.is_done(),
         _ => sse_event_completes_response(capability, event),
     }
@@ -660,6 +663,7 @@ pub(super) fn keepalive_http_end_is_terminal(
         || (matches!(
             capability.usage_shape(),
             crate::provider_capability::UsageShape::OpenaiChatCompletions
+                | crate::provider_capability::UsageShape::XaiChatCompletions
                 | crate::provider_capability::UsageShape::OpenaiCompletions
         ) && finished_choices_seen)
         || matches!(
@@ -682,6 +686,7 @@ pub(super) const fn semantic_terminal_event_type(
         crate::provider_capability::UsageShape::AnthropicMessages => Some("message_stop"),
         crate::provider_capability::UsageShape::OpenaiResponses => Some("response.completed"),
         crate::provider_capability::UsageShape::OpenaiChatCompletions
+        | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions
         | crate::provider_capability::UsageShape::OpenaiEmbeddings
         | crate::provider_capability::UsageShape::OpenaiAudio
@@ -733,6 +738,7 @@ pub(super) fn observe_sse_terminal_event(
     let openai_chat_stop = matches!(
         capability.usage_shape(),
         crate::provider_capability::UsageShape::OpenaiChatCompletions
+            | crate::provider_capability::UsageShape::XaiChatCompletions
             | crate::provider_capability::UsageShape::OpenaiCompletions
     ) && (event.is_done()
         || parsed_value
@@ -822,6 +828,7 @@ pub(super) fn observe_sse_lifecycle_markers(
             _ => {}
         },
         crate::provider_capability::UsageShape::OpenaiChatCompletions
+        | crate::provider_capability::UsageShape::XaiChatCompletions
         | crate::provider_capability::UsageShape::OpenaiCompletions => {
             if let Some(choices) = value.get("choices").and_then(Value::as_array) {
                 if message_start_at.is_none() {
@@ -952,12 +959,12 @@ pub(super) async fn collect_xai_bad_request(
         Ok::<(), axum::Error>(())
     })
     .await;
-    if !matches!(inspected, Ok(Ok(()))) {
+    if matches!(inspected, Ok(Err(_))) {
         *response = failed_buffered_error_response(capability);
         return None;
     }
-    if len > ERROR_BODY_COLLECT_CAP_BYTES {
-        // Inspection is inconclusive; replay the prefix and leave the tail to the normal relay.
+    if inspected.is_err() || len > ERROR_BODY_COLLECT_CAP_BYTES {
+        // An inconclusive inspection must not replace the upstream response.
         let stream = async_stream::stream! {
             for frame in frames {
                 yield Ok(frame);
@@ -1221,6 +1228,35 @@ mod xai_bad_request_tests {
         tail_ready.store(true, Ordering::Relaxed);
         let relayed = response.into_body().collect().await.expect("relayed body");
         assert_eq!(relayed.to_bytes().as_ref(), expected);
+    }
+
+    #[tokio::test(flavor = "current_thread", start_paused = true)]
+    async fn xai_bad_request_replays_chunked_validation_errors_after_the_inspection_deadline() {
+        let (release_tail, wait_for_tail) = tokio::sync::oneshot::channel();
+        let stream = async_stream::stream! {
+            yield Ok::<Bytes, Infallible>(Bytes::from_static(br#"{"code":"invalid-argument","#));
+            wait_for_tail.await.expect("relay releases the tail");
+            yield Ok(Bytes::from_static(br#""error":"invalid parameter"}"#));
+        };
+        let mut response = Response::builder()
+            .status(StatusCode::BAD_REQUEST)
+            .header(CONTENT_TYPE, "application/json")
+            .body(Body::from_stream(stream))
+            .expect("validation response");
+
+        assert!(
+            collect_xai_bad_request(&mut response, ProviderCapability::XaiResponses)
+                .await
+                .is_none()
+        );
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.headers()[CONTENT_TYPE], "application/json");
+        release_tail.send(()).expect("tail was not dropped");
+        let relayed = response.into_body().collect().await.expect("relayed body");
+        assert_eq!(
+            relayed.to_bytes().as_ref(),
+            br#"{"code":"invalid-argument","error":"invalid parameter"}"#
+        );
     }
 
     #[tokio::test]

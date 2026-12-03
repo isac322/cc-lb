@@ -1302,6 +1302,16 @@ async fn xai_generation_requires_output_caps_that_fit_the_configured_budget() {
             Some("provider output limit is required for configured cap 10"),
         ),
         (
+            "/v1/responses/compact",
+            br#"{"model":"grok-4.7","input":"hi"}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
+            "/v1/responses/compact",
+            br#"{"model":"grok-4.7","input":"hi","max_output_tokens":5}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
             "/v1/chat/completions",
             br#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"n":2}"#.as_slice(),
             None,
@@ -1330,6 +1340,23 @@ async fn xai_generation_requires_output_caps_that_fit_the_configured_budget() {
             assert_eq!(fixture.hosts(), vec![host("xai")]);
         }
     }
+}
+
+#[tokio::test]
+async fn xai_compaction_without_an_output_token_limit_reaches_the_upstream() {
+    let fixture = Fixture::new(vec![TestUpstream::new(1, "xai", UpstreamKind::XaiApiKey)]);
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/v1/responses/compact")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::from_static(br#"{"model":"grok-4.7","input":"hi"}"#))
+        .expect("xAI compaction request builds");
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+    let (status, body) = fixture.send_request(request).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(fixture.hosts(), vec![host("xai")]);
 }
 
 #[tokio::test]
@@ -1403,6 +1430,76 @@ async fn xai_credential_errors_fail_over_only_within_xai() {
             assert_eq!(fixture.hosts(), vec![host("xai-first")]);
         }
     }
+}
+
+#[tokio::test]
+async fn xai_chat_json_settles_visible_and_reasoning_tokens() {
+    let body = Bytes::from_static(
+        br#"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":196,"completion_tokens":18,"completion_tokens_details":{"reasoning_tokens":571},"total_tokens":785}}"#,
+    );
+    assert_xai_chat_settlement("application/json", false, body, 589, 571).await;
+}
+
+#[tokio::test]
+async fn xai_chat_sse_settles_visible_and_reasoning_tokens() {
+    let body = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+        "data: {\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":196,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":489},\"total_tokens\":688}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let body = Bytes::from_static(body.as_bytes());
+    assert_xai_chat_settlement("text/event-stream", true, body, 492, 489).await;
+}
+
+async fn assert_xai_chat_settlement(
+    content_type: &'static str,
+    stream: bool,
+    body: Bytes,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+) {
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai", UpstreamKind::XaiApiKey).replies(vec![Reply::Body {
+            status: StatusCode::OK,
+            content_type,
+            body: body.clone(),
+        }]),
+    ])
+    .with_lifecycle(|lifecycle| lifecycle.with_event_bus(bus));
+    let request_body = serde_json::json!({
+        "model": "grok-4.20-0309-reasoning",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+    });
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::from(request_body.to_string()))
+        .expect("xAI Chat request builds");
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+    let (status, relayed) = fixture.send_request(request).await;
+    assert_eq!(status, StatusCode::OK, "{relayed:?}");
+    assert_eq!(relayed, body, "provider response bytes must stay unchanged");
+
+    let usage = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let LifecycleEvent::StreamCompleted { result, .. } =
+                events.recv().await.expect("lifecycle event")
+            {
+                break result.expect("successful Chat completion").usage;
+            }
+        }
+    })
+    .await
+    .expect("final Chat usage");
+    assert_eq!(usage.input_tokens, 196);
+    assert_eq!(usage.output_tokens, output_tokens);
+    assert_eq!(usage.thinking_tokens, reasoning_tokens);
 }
 
 #[tokio::test]

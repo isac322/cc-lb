@@ -120,6 +120,8 @@ impl LimitRequest {
                 .and_then(|v| v.get("generationConfig"))
                 .and_then(|config| config.get("maxOutputTokens"))
                 .and_then(Value::as_i64),
+            // xAI compaction generates output and has no request field to bound it.
+            Some(ProviderCapability::XaiResponsesCompact) => None,
             _ => Some(0),
         };
         let fanout_multiplier = match capability {

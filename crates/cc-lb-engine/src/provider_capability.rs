@@ -49,6 +49,7 @@ pub(crate) enum UsageShape {
     AnthropicMessages,
     OpenaiResponses,
     OpenaiChatCompletions,
+    XaiChatCompletions,
     OpenaiCompletions,
     OpenaiEmbeddings,
     OpenaiAudio,
@@ -109,9 +110,10 @@ impl ProviderCapability {
             | Self::OpenaiResponsesCompact
             | Self::XaiResponses
             | Self::XaiResponsesCompact => UsageShape::OpenaiResponses,
-            Self::OpenaiChatCompletions
-            | Self::GeminiOpenaiChatCompletions
-            | Self::XaiChatCompletions => UsageShape::OpenaiChatCompletions,
+            Self::OpenaiChatCompletions | Self::GeminiOpenaiChatCompletions => {
+                UsageShape::OpenaiChatCompletions
+            }
+            Self::XaiChatCompletions => UsageShape::XaiChatCompletions,
             Self::OpenaiCompletions => UsageShape::OpenaiCompletions,
             Self::OpenaiEmbeddings | Self::GeminiOpenaiEmbeddings => UsageShape::OpenaiEmbeddings,
             Self::OpenaiAudioTranscriptions | Self::OpenaiAudio => UsageShape::OpenaiAudio,

@@ -591,6 +591,7 @@ fn usage_value_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&Va
         Some(
             UsageShape::AnthropicMessages
             | UsageShape::OpenaiChatCompletions
+            | UsageShape::XaiChatCompletions
             | UsageShape::OpenaiCompletions
             | UsageShape::OpenaiEmbeddings,
         ) => value.get("usage").or_else(|| {
@@ -1029,18 +1030,37 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
         usage.gross_input_tokens = Some(input_tokens);
         usage.input_tokens = input_tokens;
     }
+    let reasoning_tokens = reported
+        .get("output_tokens_details")
+        .and_then(|details| details.get("reasoning_tokens"))
+        .or_else(|| {
+            reported
+                .get("completion_tokens_details")
+                .and_then(|details| details.get("reasoning_tokens"))
+        })
+        .or_else(|| reported.get("thoughtsTokenCount"))
+        .and_then(Value::as_u64);
+    if let Some(reasoning_tokens) = reasoning_tokens {
+        usage.thinking_tokens = reasoning_tokens;
+    }
     if let Some(output_tokens) = reported
         .get("output_tokens")
         .or_else(|| reported.get("completion_tokens"))
         .and_then(Value::as_u64)
     {
-        usage.output_tokens = output_tokens;
+        usage.output_tokens = if matches!(shape, Some(UsageShape::XaiChatCompletions)) {
+            // xAI Chat reports reasoning separately from completion_tokens.
+            output_tokens.saturating_add(reasoning_tokens.unwrap_or_default())
+        } else {
+            output_tokens
+        };
     }
     if matches!(
         shape,
         Some(
             UsageShape::OpenaiResponses
                 | UsageShape::OpenaiChatCompletions
+                | UsageShape::XaiChatCompletions
                 | UsageShape::OpenaiCompletions
                 | UsageShape::OpenaiImages
         )
@@ -1117,7 +1137,10 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
                 _ => invalidate_native_cache_write(usage),
             }
         }
-    } else if matches!(shape, Some(UsageShape::OpenaiChatCompletions)) {
+    } else if matches!(
+        shape,
+        Some(UsageShape::OpenaiChatCompletions | UsageShape::XaiChatCompletions)
+    ) {
         let details = reported
             .get("input_tokens_details")
             .or_else(|| reported.get("input_token_details"))
@@ -1148,19 +1171,6 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
             .saturating_sub(usage.cache_creation_input_tokens)
             .saturating_sub(usage.cache_write_input_tokens.unwrap_or_default());
     }
-    if let Some(reasoning_tokens) = reported
-        .get("output_tokens_details")
-        .and_then(|details| details.get("reasoning_tokens"))
-        .or_else(|| {
-            reported
-                .get("completion_tokens_details")
-                .and_then(|details| details.get("reasoning_tokens"))
-        })
-        .or_else(|| reported.get("thoughtsTokenCount"))
-        .and_then(Value::as_u64)
-    {
-        usage.thinking_tokens = reasoning_tokens;
-    }
     if let Some(tool_use_prompt_tokens) = reported
         .get("toolUsePromptTokenCount")
         .and_then(Value::as_u64)
@@ -1178,8 +1188,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
                 .and_then(Value::as_u64)
                 .is_some()
         {
-            // Gemini candidates exclude thoughts; other providers already
-            // include their reasoning/thinking subset in output_tokens.
+            // Gemini candidates also exclude thoughts.
             usage.output_tokens = usage
                 .last_candidates_tokens
                 .saturating_add(usage.thinking_tokens);
