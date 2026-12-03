@@ -161,6 +161,8 @@ async fn assert_provider_writes(storage: &SqliteStorage) -> TestResult {
         UpstreamKind::OpenaiOauth,
         UpstreamKind::GeminiApiKey,
         UpstreamKind::GeminiOauth,
+        UpstreamKind::XaiApiKey,
+        UpstreamKind::XaiOauth,
     ] {
         let id = Uuid::new_v4();
         let record = UpstreamStore::create(
@@ -262,6 +264,60 @@ async fn historical_database_initializes_and_preserves_upstreams() -> TestResult
     }
     assert_provider_writes(&storage).await?;
     assert_reinitialize_is_noop(&database_url, storage).await
+}
+
+#[tokio::test]
+async fn xai_kind_upgrade_preserves_owner_epoch_and_vertex_target() -> TestResult {
+    let storage = open("sqlite::memory:").await?;
+    let migration_catalog = sqlx::migrate!("./migrations");
+    let pre_xai = migration_catalog
+        .iter()
+        .filter(|migration| migration.version < 138)
+        .cloned()
+        .collect();
+    Migrator::with_migrations(pre_xai)
+        .run(storage.pool())
+        .await?;
+    let id = Uuid::from_u128(0x138).to_string();
+    sqlx::query(
+        "INSERT INTO upstream_spec_v1 (
+            id, name, kind, created_at, updated_at, workspace_id, owner_epoch,
+            vertex_project_id, vertex_location, vertex_api_version, vertex_express
+         ) VALUES (?, 'vertex-before-xai', 'vertex_api_key', 1000, 1000,
+                   'workspace-before-xai', 42, 'test-project', 'global', 'v1', 0)",
+    )
+    .bind(&id)
+    .execute(storage.pool())
+    .await?;
+
+    storage.initialize().await?;
+    let preserved: (i64, String, String, String, String, i64) = sqlx::query_as(
+        "SELECT owner_epoch, workspace_id, vertex_project_id, vertex_location,
+                vertex_api_version, vertex_express FROM upstream_spec_v1 WHERE id = ?",
+    )
+    .bind(&id)
+    .fetch_one(storage.pool())
+    .await?;
+    assert_eq!(
+        preserved,
+        (
+            42,
+            "workspace-before-xai".into(),
+            "test-project".into(),
+            "global".into(),
+            "v1".into(),
+            0
+        ),
+    );
+    assert!(
+        sqlx::query("UPDATE upstream_spec_v1 SET owner_epoch = -1 WHERE id = ?")
+            .bind(&id)
+            .execute(storage.pool())
+            .await
+            .is_err()
+    );
+    assert_provider_writes(&storage).await?;
+    assert_foreign_keys(&storage).await
 }
 
 #[tokio::test]

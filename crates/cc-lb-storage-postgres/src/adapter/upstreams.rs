@@ -1114,6 +1114,8 @@ fn parse_kind(value: String) -> StorageResult<UpstreamKind> {
         "gemini_oauth" => Ok(UpstreamKind::GeminiOauth),
         "vertex_api_key" => Ok(UpstreamKind::VertexApiKey),
         "vertex_credential" => Ok(UpstreamKind::VertexCredential),
+        "xai_api_key" => Ok(UpstreamKind::XaiApiKey),
+        "xai_oauth" => Ok(UpstreamKind::XaiOauth),
         other => Err(StorageError::Corrupted {
             message: format!("invalid upstream kind {other}"),
         }),

@@ -31,6 +31,7 @@ pub const fn pool_provider_kind(provider: PoolQuotaProvider) -> UpstreamKind {
         PoolQuotaProvider::Anthropic => UpstreamKind::AnthropicOauth,
         PoolQuotaProvider::Openai => UpstreamKind::OpenaiOauth,
         PoolQuotaProvider::Gemini => UpstreamKind::GeminiOauth,
+        PoolQuotaProvider::Xai => UpstreamKind::XaiOauth,
     }
 }
 
@@ -38,6 +39,7 @@ pub const fn pool_provider_weighting(provider: PoolQuotaProvider) -> &'static st
     match provider {
         PoolQuotaProvider::Anthropic => "plan",
         PoolQuotaProvider::Openai | PoolQuotaProvider::Gemini => "equal",
+        PoolQuotaProvider::Xai => "unsupported",
     }
 }
 
@@ -1950,7 +1952,13 @@ pub fn provider_quota_windows(kind: UpstreamKind) -> &'static [SubscriptionQuota
             SubscriptionQuotaWindow::ThirdPartyFiveHour,
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
-        _ => &[],
+        UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::XaiOauth => &[],
     }
 }
 

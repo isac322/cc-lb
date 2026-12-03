@@ -2497,6 +2497,82 @@ async fn websocket_pending_send_cancellation_releases_turn_once() {
 }
 
 #[tokio::test]
+async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_polling_body() {
+    let mut state = websocket_test_state(
+        Vec::new(),
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let lifecycle = Arc::try_unwrap(state.lifecycle)
+        .unwrap_or_else(|_| panic!("private fixture lifecycle must have one owner"));
+    state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+    let router = proxy_router(state, 30);
+
+    for (authenticated, method, path, expected_status, error_type) in [
+        (
+            false,
+            "POST",
+            "/xai/v1/responses",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "GET",
+            "/xai/nonexistent",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            true,
+            "POST",
+            "/xai/v1/embeddings",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+        (
+            true,
+            "GET",
+            "/xai/v1/responses",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+    ] {
+        let mut request = Request::builder().method(method).uri(path);
+        if authenticated {
+            request = request.header("x-api-key", TEST_KEY.plaintext.as_str());
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from_stream(stream::once(panic_when_polled())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{path}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("type").is_none(), "{path}");
+        assert_eq!(body["error"]["type"], error_type, "{path}");
+        let mut terminal_count = 0;
+        while let Ok(event) = events.try_recv() {
+            if let LifecycleEvent::RequestTerminated { .. } = event {
+                terminal_count += 1;
+            }
+        }
+        assert_eq!(terminal_count, 1, "{path}");
+    }
+}
+
+#[tokio::test]
 async fn websocket_pre_auth_drain_is_silent_and_never_authenticates_or_connects() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

@@ -202,6 +202,7 @@ impl SchedulerDispatch {
                 UpstreamKind::AnthropicOauth
                     | UpstreamKind::OpenaiOauth
                     | UpstreamKind::GeminiOauth
+                    | UpstreamKind::XaiOauth
             )
         {
             return Ok(());
@@ -381,7 +382,11 @@ impl SchedulerDispatch {
         traceparent: Option<String>,
     ) -> tokio::task::JoinHandle<SchedulerResult<JobOutcome>> {
         let dispatch = self.clone();
-        tokio::spawn(async move {
+        #[cfg(test)]
+        use super::http::spawn_with_xai_test_endpoint as spawn;
+        #[cfg(not(test))]
+        use tokio::spawn;
+        spawn(async move {
             let upstream_id = job.upstream_id;
             let active_lease = ActiveOAuthRefreshLease::start(
                 dispatch.storage.clone(),
@@ -622,7 +627,15 @@ impl SchedulerDispatch {
             }
             Err(RefreshRequestError::Other(error)) => return Err(error),
         };
-        let account_id = response.account_id.clone().or(bundle.account_id.clone());
+        let account_id = if upstream.kind == UpstreamKind::XaiOauth {
+            bundle.account_id.or_else(|| {
+                response.id_token.as_deref().and_then(|token| {
+                    cc_lb_oauth_protocol::xai_identity_from_token(token).account_id
+                })
+            })
+        } else {
+            response.account_id.clone().or(bundle.account_id)
+        };
         let refreshed = refreshed_token_parts(
             ExistingTokenParts {
                 refresh_token: bundle.refresh_token,

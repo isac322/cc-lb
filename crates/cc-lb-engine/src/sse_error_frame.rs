@@ -47,6 +47,8 @@ impl ResponsesSseErrorContext {
                     capability,
                     ProviderCapability::OpenaiResponses
                         | ProviderCapability::OpenaiResponsesCompact
+                        | ProviderCapability::XaiResponses
+                        | ProviderCapability::XaiResponsesCompact
                 );
                 output.emitted_error = output.emitted_error
                     || if is_responses {

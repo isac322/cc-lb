@@ -370,6 +370,9 @@ pub(super) fn upstream_for_record(record: &UpstreamRecord) -> Result<Upstream, S
         StorageUpstreamKind::GeminiApiKey | StorageUpstreamKind::GeminiOauth => {
             Ok(Upstream::GeminiDirect { base_url })
         }
+        StorageUpstreamKind::XaiApiKey | StorageUpstreamKind::XaiOauth => {
+            Ok(Upstream::XaiDirect { base_url })
+        }
         StorageUpstreamKind::VertexApiKey | StorageUpstreamKind::VertexCredential => {
             let Some(config) = record.vertex.as_ref() else {
                 return Err("Vertex upstream is missing its configuration".to_owned());
@@ -412,6 +415,8 @@ pub(super) fn upstream_kind_for_candidate(kind: StorageUpstreamKind) -> Candidat
         StorageUpstreamKind::GeminiOauth => CandidateUpstreamKind::GeminiOauth,
         StorageUpstreamKind::VertexApiKey => CandidateUpstreamKind::VertexApiKey,
         StorageUpstreamKind::VertexCredential => CandidateUpstreamKind::VertexCredential,
+        StorageUpstreamKind::XaiApiKey => CandidateUpstreamKind::XaiApiKey,
+        StorageUpstreamKind::XaiOauth => CandidateUpstreamKind::XaiOauth,
     }
 }
 
@@ -501,7 +506,11 @@ pub(super) fn route_for_record(
     cached: &PrincipalSpecCached,
 ) -> Result<(RouteDecision, Option<Url>), String> {
     let raw_passthrough_base_url = record.base_url.clone().or_else(|| {
-        (record.kind == StorageUpstreamKind::GeminiOauth).then(|| default_base_url(record.kind))
+        matches!(
+            record.kind,
+            StorageUpstreamKind::GeminiOauth | StorageUpstreamKind::XaiOauth
+        )
+        .then(|| default_base_url(record.kind))
     });
     if matches!(
         record.kind,

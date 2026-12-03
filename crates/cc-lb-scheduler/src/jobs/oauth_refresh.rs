@@ -225,8 +225,12 @@ where
 fn is_refreshable(upstream: &UpstreamRecord) -> bool {
     matches!(
         upstream.kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+        UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
     ) && upstream.deleted_at_unix_secs.is_none()
         && upstream.oauth_credentials.is_some()
+        && !upstream.oauth_never_refresh
         && !refresh_requires_reconnect(upstream.last_apply_error.as_deref())
 }

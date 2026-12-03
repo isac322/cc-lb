@@ -155,7 +155,14 @@ pub enum ProviderKeyKind {
     Openai,
     /// Sends `x-goog-api-key: <key>`.
     Gemini,
+    /// Sends an xAI API key as a bearer credential.
+    Xai,
+    /// Sends a Grok subscription token and supplies a default client version.
+    XaiOauth,
 }
+
+/// Default Grok CLI client version accepted by the subscription inference proxy.
+pub const XAI_GROK_CLIENT_VERSION: &str = "1.0.100";
 
 /// Signs requests for one native provider API-key upstream.
 ///
@@ -175,7 +182,9 @@ impl ProviderKeySigner {
     /// Builds a provider signer with a prebuilt, sensitive header value.
     pub fn new(kind: ProviderKeyKind, api_key: &str) -> Result<Self, SignerError> {
         let (header_name, value) = match kind {
-            ProviderKeyKind::Openai => ("authorization", format!("Bearer {api_key}")),
+            ProviderKeyKind::Openai | ProviderKeyKind::Xai | ProviderKeyKind::XaiOauth => {
+                ("authorization", format!("Bearer {api_key}"))
+            }
             ProviderKeyKind::Gemini => ("x-goog-api-key", api_key.to_owned()),
         };
         let mut header_value =
@@ -237,6 +246,11 @@ impl Signer for ProviderKeySigner {
             headers.insert("authorization", value.clone());
         } else {
             headers.insert(self.header_name, self.header_value.clone());
+        }
+        if self.kind == ProviderKeyKind::XaiOauth
+            && let http::header::Entry::Vacant(entry) = headers.entry("x-grok-client-version")
+        {
+            entry.insert(HeaderValue::from_static(XAI_GROK_CLIENT_VERSION));
         }
         Ok(SignedRequest::from_shaped(shaped, capability))
     }
@@ -302,6 +316,56 @@ fn check_access_token_expiry(
         });
     }
     Ok(())
+}
+
+/// Signs Grok subscription requests with an expiring bearer token.
+#[derive(Clone)]
+pub struct XaiSubscriptionSigner {
+    signer: ProviderKeySigner,
+    expires_at_unix_secs: u64,
+    never_refresh: bool,
+    clock: ClockHandle,
+}
+
+impl XaiSubscriptionSigner {
+    /// Builds a bearer signer for one xAI OAuth token generation.
+    pub fn new(
+        access_token: &str,
+        expires_at_unix_secs: u64,
+        never_refresh: bool,
+        clock: ClockHandle,
+    ) -> Result<Self, SignerError> {
+        Ok(Self {
+            signer: ProviderKeySigner::new(ProviderKeyKind::XaiOauth, access_token)?,
+            expires_at_unix_secs,
+            never_refresh,
+            clock,
+        })
+    }
+}
+
+#[async_trait]
+impl Signer for XaiSubscriptionSigner {
+    async fn sign(
+        &self,
+        shaped: ShapedRequest,
+        capability: &mut SigningCapability,
+    ) -> Result<SignedRequest, SignerError> {
+        check_access_token_expiry(
+            Some(self.expires_at_unix_secs),
+            self.never_refresh,
+            self.clock.as_ref(),
+        )?;
+        self.signer.sign(shaped, capability).await
+    }
+
+    async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+        RetryDecision::Fail
+    }
+
+    fn scrub_secrets<'a>(&self, text: &'a str) -> Cow<'a, str> {
+        self.signer.scrub_secrets(text)
+    }
 }
 
 /// Signs requests for an OpenAI ChatGPT subscription upstream.
@@ -1252,6 +1316,48 @@ mod tests {
         ] {
             assert!(!rendered.contains("SECRETVALUE"), "{rendered}");
             assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        }
+    }
+
+    #[tokio::test]
+    async fn xai_oauth_defaults_client_version_and_preserves_explicit_versions() {
+        for (kind, incoming, expected) in [
+            (ProviderKeyKind::Xai, None, None),
+            (ProviderKeyKind::Xai, Some("2.0.0"), Some("2.0.0")),
+            (
+                ProviderKeyKind::XaiOauth,
+                None,
+                Some(XAI_GROK_CLIENT_VERSION),
+            ),
+            (ProviderKeyKind::XaiOauth, Some("2.0.0"), Some("2.0.0")),
+        ] {
+            let mut shaped = shaped_request();
+            if let Some(version) = incoming {
+                shaped
+                    .headers_mut()
+                    .insert("x-grok-client-version", HeaderValue::from_static(version));
+            }
+            shaped
+                .headers_mut()
+                .insert("x-api-key", HeaderValue::from_static("downstream"));
+            let body = shaped.body().clone();
+            let signer = ProviderKeySigner::new(kind, "test-token").expect("valid signer");
+            let signed = sign_request(&signer, shaped).await.expect("valid request");
+            assert_eq!(signed.body(), &body);
+            assert_eq!(
+                signed.headers().get(AUTHORIZATION),
+                Some(&HeaderValue::from_static("Bearer test-token"))
+            );
+            assert!(!signed.headers().contains_key("x-api-key"));
+            assert_eq!(
+                signed
+                    .headers()
+                    .get("x-grok-client-version")
+                    .map(|v| v.to_str().unwrap()),
+                expected
+            );
+            assert!(!signed.headers().contains_key("x-grok-client-identifier"));
+            assert!(!signed.headers().contains_key("x-xai-token-auth"));
         }
     }
 

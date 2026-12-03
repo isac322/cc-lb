@@ -124,6 +124,7 @@ async fn captured_provider_costs_match_durable_rows() {
                 };
                 let raw = match provider {
                     Provider::Openai => OPENAI,
+                    Provider::Xai => unreachable!("fixture covers priced providers"),
                     Provider::Gemini => GEMINI,
                     _ => ANTHROPIC,
                 }
@@ -135,6 +136,7 @@ async fn captured_provider_costs_match_durable_rows() {
                         Provider::Openai => format!(
                             "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{raw}}}\n\n"
                         ),
+                        Provider::Xai => unreachable!("fixture covers priced providers"),
                         Provider::Gemini => format!("data: {raw}\n\n"),
                         _ => format!(
                             "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{raw}}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":7}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
@@ -219,6 +221,7 @@ async fn run_case(
     let authn = TestAuthn::new(TestState::default());
     let kind = kind_override.unwrap_or(match provider {
         Provider::Openai => UpstreamKind::OpenaiApiKey,
+        Provider::Xai => UpstreamKind::XaiApiKey,
         Provider::Gemini => UpstreamKind::GeminiApiKey,
         _ => UpstreamKind::AnthropicApiKey,
     });
@@ -273,6 +276,7 @@ async fn run_case(
             "/v1/responses".to_owned(),
             serde_json::json!({"model":model,"input":"Reply OK","stream":streaming}),
         ),
+        Provider::Xai => unreachable!("fixture covers priced providers"),
         Provider::Gemini => (
             format!(
                 "/v1beta/models/{model}:{}",

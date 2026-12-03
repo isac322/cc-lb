@@ -302,6 +302,7 @@ where
                 cc_lb_storage_api::Provider::Anthropic => 20,
                 cc_lb_storage_api::Provider::Openai => 18,
                 cc_lb_storage_api::Provider::Gemini => 19,
+                cc_lb_storage_api::Provider::Xai => unreachable!("xAI has no pool quota windows"),
             };
             for window in windows {
                 series_count += 1;

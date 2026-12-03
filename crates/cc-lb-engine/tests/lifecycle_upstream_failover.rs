@@ -1254,6 +1254,55 @@ async fn openai_all_target_failure_relays_last_failure() {
 }
 
 #[tokio::test]
+async fn xai_credential_errors_fail_over_only_within_xai() {
+    for (status, body, credential_error) in [
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":"Incorrect API key provided."}"#.as_slice(),
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":"Model grok does not support parameter reasoningEffort."}"#.as_slice(),
+            false,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"different-code","error":"Incorrect API key provided."}"#.as_slice(),
+            false,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":{"message":"Incorrect API key provided."}}"#.as_slice(),
+            false,
+        ),
+        (StatusCode::UNAUTHORIZED, b"{}".as_slice(), true),
+        (StatusCode::UPGRADE_REQUIRED, b"{}".as_slice(), false),
+    ] {
+        let fixture = Fixture::new(vec![
+            openai_api_key(1, "openai-key"),
+            TestUpstream::new(2, "xai-first", UpstreamKind::XaiApiKey).replies(vec![Reply::Body {
+                status,
+                content_type: "application/json",
+                body: Bytes::from_static(body),
+            }]),
+            TestUpstream::new(3, "xai-second", UpstreamKind::XaiApiKey),
+        ]);
+        let mut request = openai_responses_request();
+        request.extensions_mut().insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        let (actual_status, actual_body) = fixture.send_request(request).await;
+        if credential_error {
+            assert_eq!(actual_status, StatusCode::OK);
+            assert_eq!(fixture.hosts(), vec![host("xai-first"), host("xai-second")]);
+        } else {
+            assert_eq!(actual_status, status);
+            assert_eq!(actual_body, body);
+            assert_eq!(fixture.hosts(), vec![host("xai-first")]);
+        }
+    }
+}
+
+#[tokio::test]
 async fn openai_request_does_not_select_anthropic_api_key() {
     let fixture = Fixture::new(vec![
         openai_oauth(60, "openai-oauth"),

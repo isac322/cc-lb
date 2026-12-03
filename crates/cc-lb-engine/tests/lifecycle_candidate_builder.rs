@@ -175,9 +175,54 @@ fn build_candidates_excludes_reconnect_required_oauth() {
 }
 
 #[test]
+fn xai_and_openai_candidates_are_isolated() {
+    let xai_key = Uuid::from_u128(10);
+    let xai_oauth = Uuid::from_u128(11);
+    let openai = Uuid::from_u128(12);
+    let view = test_view(
+        vec![principal("all", Vec::new())],
+        vec![
+            upstream(xai_key, UpstreamKind::XaiApiKey, true, None),
+            upstream(xai_oauth, UpstreamKind::XaiOauth, true, None),
+            upstream(openai, UpstreamKind::OpenaiApiKey, true, None),
+        ],
+    );
+    for kind in [
+        RequestKind::XaiResponses,
+        RequestKind::XaiResponsesCompact,
+        RequestKind::XaiChatCompletions,
+        RequestKind::XaiModels,
+    ] {
+        assert_eq!(
+            candidate_ids(&build_candidates(
+                &view,
+                "all",
+                kind,
+                &[],
+                &HashMap::new(),
+                &cc_lb_clock::SystemClock,
+            )),
+            vec![xai_key, xai_oauth],
+        );
+    }
+    assert_eq!(
+        candidate_ids(&build_candidates(
+            &view,
+            "all",
+            RequestKind::OpenaiResponses,
+            &[],
+            &HashMap::new(),
+            &cc_lb_clock::SystemClock,
+        )),
+        vec![openai],
+    );
+}
+
+#[test]
 fn build_candidates_preserves_provider_specific_reconnect_latches() {
     for (kind, request_kind) in [
         (UpstreamKind::OpenaiOauth, RequestKind::OpenaiResponses),
+        (UpstreamKind::XaiOauth, RequestKind::XaiResponses),
         (
             UpstreamKind::GeminiOauth,
             RequestKind::GeminiGenerateContent,

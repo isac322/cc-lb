@@ -1428,6 +1428,7 @@ fn provider_label(provider: Provider) -> &'static str {
         Provider::Anthropic => "anthropic",
         Provider::Openai => "openai",
         Provider::Gemini => "gemini",
+        Provider::Xai => "xai",
     }
 }
 

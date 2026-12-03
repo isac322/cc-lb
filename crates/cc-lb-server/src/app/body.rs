@@ -297,6 +297,21 @@ pub(super) async fn lifecycle_handler(
             );
         }
     };
+    if parts.extensions.get::<ProviderScope>().map(|scope| scope.0)
+        == Some(cc_lb_domain::Provider::Xai)
+        && !cc_lb_engine::is_xai_http_route(&parts.method, parts.uri.path())
+    {
+        if let Some(observer) = observer.as_ref() {
+            state.lifecycle.record_local_auth_succeeded(&auth, observer);
+            observer.terminate_local(TerminalClassification::OPERATION_NOT_SUPPORTED);
+        }
+        return provider_scope_error_response(
+            cc_lb_domain::Provider::Xai,
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+            "requested operation is not supported",
+        );
+    }
     // Record the authenticated principal before the body is read: requests
     // that terminate on a body-read error or the size cap still carry their
     // real principal in metrics. The event is metrics-only; `Lifecycle::handle`
@@ -362,8 +377,20 @@ pub(super) async fn lifecycle_handler(
             if let Some(observer) = observer.as_ref() {
                 observer.set_request_body_timing(body_read_ms, None);
             }
-            let mut response = Response::new(Body::from(format!("body read failed: {source}")));
-            *response.status_mut() = StatusCode::BAD_REQUEST;
+            let mut response = if parts.extensions.get::<ProviderScope>().map(|scope| scope.0)
+                == Some(cc_lb_domain::Provider::Xai)
+            {
+                provider_scope_error_response(
+                    cc_lb_domain::Provider::Xai,
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    "request body could not be read",
+                )
+            } else {
+                let mut response = Response::new(Body::from(format!("body read failed: {source}")));
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                response
+            };
             response
                 .extensions_mut()
                 .insert(cc_lb_engine::InternalFailure::body_read_failed(
@@ -805,6 +832,7 @@ pub(super) async fn lifecycle_middleware(
             cc_lb_domain::Provider::Anthropic => "anthropic",
             cc_lb_domain::Provider::Openai => "openai",
             cc_lb_domain::Provider::Gemini => "gemini",
+            cc_lb_domain::Provider::Xai => "xai",
         };
         tracing::Span::current().record("cc_lb.provider_scope", provider);
     }

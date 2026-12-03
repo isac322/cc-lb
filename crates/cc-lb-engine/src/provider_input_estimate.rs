@@ -52,8 +52,12 @@ pub(crate) fn estimate_provider_input(
     let (contract, responses, chat, gemini) = match capability? {
         ProviderCapability::OpenaiResponses
         | ProviderCapability::OpenaiResponsesCompact
+        | ProviderCapability::XaiResponses
+        | ProviderCapability::XaiResponsesCompact
         | ProviderCapability::OpenaiResponsesInputTokens => (Contract::Openai, true, false, false),
-        ProviderCapability::OpenaiChatCompletions => (Contract::Openai, false, true, false),
+        ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => {
+            (Contract::Openai, false, true, false)
+        }
         ProviderCapability::GeminiOpenaiChatCompletions => (Contract::Gemini, false, true, false),
         ProviderCapability::GeminiGenerateContent
         | ProviderCapability::GeminiCountTokens

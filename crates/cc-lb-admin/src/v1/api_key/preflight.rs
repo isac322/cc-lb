@@ -32,7 +32,7 @@ use cc_lb_vertex_auth::{
     parse_credential,
 };
 use http_body_util::{BodyExt, Full, Limited};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use url::Url;
 
@@ -224,10 +224,7 @@ async fn preflight(
             reason: "Vertex fields are supported only for Vertex upstreams".to_owned(),
         });
     }
-    if !matches!(
-        kind,
-        UpstreamKind::AnthropicApiKey | UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey
-    ) {
+    if kind != UpstreamKind::AnthropicApiKey && !is_provider_native_kind(kind) {
         return Err(UpstreamError::NotApiKeyUpstream);
     }
     let key = normalize_key_input(body.api_key_value.as_deref())?;
@@ -249,10 +246,7 @@ async fn preflight(
     };
     let workspace_id = body.workspace_id.as_deref().filter(|id| !id.is_empty());
     let now_unix_secs = now_unix_secs(state);
-    let outcome = if matches!(
-        kind,
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey
-    ) {
+    let outcome = if is_provider_native_kind(kind) {
         provider_native_preflight(state, &key, &base_url, kind, None, now_unix_secs).await
     } else {
         run_preflight(
@@ -293,7 +287,27 @@ async fn finish_preflight_audit(
         StatusCode::OK,
     )
     .await?;
-    Ok(Json(wire).into_response())
+    Ok(preflight_wire_response(wire, &outcome.access))
+}
+
+pub(super) fn preflight_wire_response(
+    wire: PreflightWireResponse,
+    access: &ApiKeyAccessWrite,
+) -> Response {
+    #[derive(Serialize)]
+    struct WireWithDetail<'a> {
+        #[serde(flatten)]
+        result: PreflightWireResponse,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        detail: Option<&'a str>,
+    }
+    Json(WireWithDetail {
+        result: wire,
+        detail: (access.provider == Some(Provider::Xai))
+            .then_some(access.last_error.as_deref())
+            .flatten(),
+    })
+    .into_response()
 }
 
 pub(crate) fn vertex_config(
@@ -514,7 +528,7 @@ async fn vertex_probe(
         Some(json!({"contents": [{"role": "user", "parts": [{"text": "ping"}]}]})),
     )
     .await
-    .map(|(status, body)| vertex_status_result(status, &body))
+    .map(|(status, _, body)| vertex_status_result(status, &body))
     .unwrap_or_else(|error| error)
 }
 
@@ -527,7 +541,9 @@ pub(crate) async fn provider_native_preflight(
     now_unix_secs: u64,
 ) -> PreflightOutcome {
     let (header_name, header_value) = match kind {
-        UpstreamKind::OpenaiApiKey => ("authorization", format!("Bearer {}", key.as_str())),
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
+            ("authorization", format!("Bearer {}", key.as_str()))
+        }
         UpstreamKind::GeminiApiKey => ("x-goog-api-key", key.as_str().to_owned()),
         _ => {
             return provider_outcome(
@@ -558,7 +574,7 @@ pub(crate) async fn provider_native_preflight(
     // rejection is a useful provider-native authentication result and must not
     // be hidden by a follow-up inference request.
     let models_url = provider_probe_url(base_url, kind);
-    let (status, body) = match provider_request(
+    let (status, zero_rpm, body) = match provider_request(
         state,
         Method::GET,
         models_url,
@@ -571,7 +587,7 @@ pub(crate) async fn provider_native_preflight(
         Ok(response) => response,
         Err(result) => return provider_outcome(key, now_unix_secs, kind, project_id, result),
     };
-    if let Some(result) = provider_status_result(status) {
+    if let Some(result) = provider_probe_status(kind, status, zero_rpm, &body) {
         return provider_outcome(key, now_unix_secs, kind, project_id, result);
     }
     let models = provider_model_candidates(kind, &body);
@@ -588,7 +604,7 @@ pub(crate) async fn provider_native_preflight(
     let mut result = ProviderProbeResult::Unreachable { timed_out: false };
     for model in models {
         let candidate = match kind {
-            UpstreamKind::OpenaiApiKey => {
+            UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
                 let url = provider_inference_url(base_url, kind, &model, None);
                 match provider_request(
                     state,
@@ -596,16 +612,13 @@ pub(crate) async fn provider_native_preflight(
                     url,
                     header_name,
                     header_value.clone(),
-                    Some(provider_inference_payload(
-                        UpstreamKind::OpenaiApiKey,
-                        &model,
-                        None,
-                    )),
+                    Some(provider_inference_payload(kind, &model, None)),
                 )
                 .await
                 {
-                    Ok((status, _)) => {
-                        provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
+                    Ok((status, zero_rpm, body)) => {
+                        provider_probe_status(kind, status, zero_rpm, &body)
+                            .unwrap_or(ProviderProbeResult::Ok)
                     }
                     Err(result) => result,
                 }
@@ -624,7 +637,7 @@ pub(crate) async fn provider_native_preflight(
                     )),
                 )
                 .await
-                .map(|(status, _)| {
+                .map(|(status, _, _)| {
                     provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
                 })
                 .unwrap_or_else(|result| result);
@@ -641,7 +654,7 @@ pub(crate) async fn provider_native_preflight(
                     )),
                 )
                 .await
-                .map(|(status, _)| {
+                .map(|(status, _, _)| {
                     provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
                 })
                 .unwrap_or_else(|result| result);
@@ -651,12 +664,13 @@ pub(crate) async fn provider_native_preflight(
                 code: RemediationCode::KeyInvalid,
             },
         };
-        let try_next = matches!(
-            candidate,
-            ProviderProbeResult::Rejected {
-                code: RemediationCode::KeyInvalid
-            }
-        );
+        let try_next = kind != UpstreamKind::XaiApiKey
+            && matches!(
+                candidate,
+                ProviderProbeResult::Rejected {
+                    code: RemediationCode::KeyInvalid
+                }
+            );
         result = candidate;
         if !try_next || matches!(candidate, ProviderProbeResult::Ok) {
             break;
@@ -672,7 +686,7 @@ async fn provider_request(
     header_name: &'static str,
     header_value: HeaderValue,
     payload: Option<Value>,
-) -> Result<(StatusCode, Bytes), ProviderProbeResult> {
+) -> Result<(StatusCode, bool, Bytes), ProviderProbeResult> {
     let body = match payload {
         Some(payload) => serde_json::to_vec(&payload)
             .map(Bytes::from)
@@ -709,6 +723,10 @@ async fn provider_request(
                 ProviderProbeResult::Unreachable { timed_out: false }
             })?;
         let status = response.status();
+        let zero_rpm = response
+            .headers()
+            .get("x-ratelimit-limit-requests")
+            .is_some_and(|limit| limit == "0");
         let body = Limited::new(
             response.into_body(),
             state.anthropic_org_api.limits().max_body_bytes,
@@ -720,7 +738,7 @@ async fn provider_request(
             ProviderProbeResult::Unreachable { timed_out: false }
         })?
         .to_bytes();
-        Ok::<_, ProviderProbeResult>((status, body))
+        Ok::<_, ProviderProbeResult>((status, zero_rpm, body))
     };
     tokio::time::timeout(state.anthropic_org_api.limits().per_probe, exchange)
         .await
@@ -774,6 +792,55 @@ fn vertex_status_result(status: StatusCode, body: &[u8]) -> ProviderProbeResult 
         _ => ProviderProbeResult::Unverified,
     }
 }
+fn provider_probe_status(
+    kind: UpstreamKind,
+    status: StatusCode,
+    zero_rpm: bool,
+    body: &[u8],
+) -> Option<ProviderProbeResult> {
+    if kind == UpstreamKind::XaiApiKey
+        && matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+        )
+    {
+        let body = serde_json::from_slice::<Value>(body).ok();
+        let code = body
+            .as_ref()
+            .and_then(|body| body.get("code"))
+            .and_then(Value::as_str);
+        let error = body
+            .as_ref()
+            .and_then(|body| body.get("error"))
+            .and_then(Value::as_str);
+        if (status == StatusCode::FORBIDDEN
+            && matches!(
+                code,
+                Some("spending-limit" | "personal-team-blocked:spending-limit")
+            ))
+            || (status == StatusCode::TOO_MANY_REQUESTS
+                && (zero_rpm || error.is_some_and(xai_error_has_zero_rpm)))
+        {
+            return Some(ProviderProbeResult::NotFunded);
+        }
+        if status == StatusCode::BAD_REQUEST
+            && !(code == Some("invalid-argument")
+                && error.is_some_and(|error| error.starts_with("Incorrect API key provided")))
+        {
+            return Some(ProviderProbeResult::Unreachable { timed_out: false });
+        }
+    }
+    provider_status_result(status)
+}
+fn xai_error_has_zero_rpm(error: &str) -> bool {
+    error.lines().any(|line| {
+        line.trim()
+            .strip_prefix("Requests per Minute (actual/limit):")
+            .and_then(|counts| counts.split_once('/'))
+            .is_some_and(|(_, limit)| limit.trim() == "0")
+    })
+}
+
 fn provider_status_result(status: StatusCode) -> Option<ProviderProbeResult> {
     match status {
         status if status.is_success() => None,
@@ -801,7 +868,9 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> Vec<String> {
         Err(_) => return Vec::new(),
     };
     let models = match kind {
-        UpstreamKind::OpenaiApiKey => value.get("data").and_then(Value::as_array),
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
+            value.get("data").and_then(Value::as_array)
+        }
         UpstreamKind::GeminiApiKey => value.get("models").and_then(Value::as_array),
         _ => None,
     };
@@ -809,7 +878,7 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> Vec<String> {
         return Vec::new();
     };
     let field = match kind {
-        UpstreamKind::OpenaiApiKey => "id",
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => "id",
         UpstreamKind::GeminiApiKey => "name",
         _ => return Vec::new(),
     };
@@ -872,6 +941,7 @@ fn provider_inference_url(
 ) -> Url {
     let path = match kind {
         UpstreamKind::OpenaiApiKey => "/v1/chat/completions".to_owned(),
+        UpstreamKind::XaiApiKey => "/v1/responses".to_owned(),
         UpstreamKind::GeminiApiKey => {
             let model = model.strip_prefix("models/").unwrap_or(model);
             format!(
@@ -893,6 +963,12 @@ fn provider_inference_payload(kind: UpstreamKind, model: &str, operation: Option
             "messages": [{"role": "user", "content": "ping"}],
             "max_tokens": 1,
             "stream": false
+        }),
+        (UpstreamKind::XaiApiKey, _) => json!({
+            "model": model,
+            "input": "ping",
+            "max_output_tokens": 16,
+            "store": false
         }),
         (UpstreamKind::GeminiApiKey, Some("countTokens")) => json!({
             "contents": [{"parts": [{"text": "ping"}]}]
@@ -940,6 +1016,7 @@ fn combine_provider_results<const N: usize>(
 enum ProviderProbeResult {
     Ok,
     Rejected { code: RemediationCode },
+    NotFunded,
     Unverified,
     RateLimited,
     Unreachable { timed_out: bool },
@@ -947,7 +1024,7 @@ enum ProviderProbeResult {
 
 fn provider_probe_url(base_url: &Url, kind: UpstreamKind) -> Url {
     let probe_path = match kind {
-        UpstreamKind::OpenaiApiKey => "/v1/models",
+        UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => "/v1/models",
         UpstreamKind::GeminiApiKey => "/v1beta/models",
         _ => "/",
     };
@@ -959,6 +1036,7 @@ fn provider_probe_url(base_url: &Url, kind: UpstreamKind) -> Url {
 fn provider_for_kind(kind: UpstreamKind) -> Option<Provider> {
     match kind {
         UpstreamKind::OpenaiApiKey => Some(Provider::Openai),
+        UpstreamKind::XaiApiKey => Some(Provider::Xai),
         UpstreamKind::GeminiApiKey
         | UpstreamKind::VertexApiKey
         | UpstreamKind::VertexCredential => Some(Provider::Gemini),
@@ -1153,6 +1231,14 @@ fn provider_outcome(
             WireInference::Denied,
             vec![code],
             Some(operator_message_for_kind(kind, Some(code), false)),
+            true,
+            None,
+        ),
+        ProviderProbeResult::NotFunded => (
+            PreflightVerdict::Rejected,
+            WireInference::Denied,
+            vec![RemediationCode::KeyForbidden],
+            Some("API key is not funded on api.x.ai".to_owned()),
             true,
             None,
         ),
@@ -1559,10 +1645,10 @@ pub(crate) async fn prepare_api_key_update(
 
 /// Runs P0-P4 for a candidate and accepts only `ok`. `explicit_workspace`
 /// marks a workspace the operator sent, which a bound key refuses (D-Z4).
-fn is_provider_native_kind(kind: UpstreamKind) -> bool {
+pub(crate) fn is_provider_native_kind(kind: UpstreamKind) -> bool {
     matches!(
         kind,
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey
+        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey
     )
 }
 struct StrictProbeContext<'a> {
@@ -1624,7 +1710,10 @@ async fn probe_strict(
             Err(UpstreamError::Remediation {
                 status: http_status(code).unwrap_or(StatusCode::BAD_REQUEST),
                 code,
-                message: endpoint_operator_message(code, on_anthropic).to_owned(),
+                message: outcome
+                    .access
+                    .last_error
+                    .unwrap_or_else(|| endpoint_operator_message(code, on_anthropic).to_owned()),
             })
         }
         PreflightVerdict::Unreachable => Err(remediation_error(

@@ -592,6 +592,7 @@ fn parse_pool_history_windows(
             SubscriptionQuotaWindow::ThirdPartyFiveHour,
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
+        PoolQuotaProvider::Xai => Vec::new(),
     };
     let Some(value) = raw else {
         return Ok(default_windows);
@@ -1164,6 +1165,7 @@ fn parse_windows_or_provider_default(
             SubscriptionQuotaWindow::ThirdPartyFiveHour,
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
+        PoolQuotaProvider::Xai => Vec::new(),
     };
     let windows = match raw.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => parse_windows(value)?,

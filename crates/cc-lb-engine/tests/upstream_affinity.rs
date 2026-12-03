@@ -484,6 +484,82 @@ fn openai_upstream_record(
     record
 }
 
+#[tokio::test]
+async fn xai_responses_stream_learns_separate_affinity_and_never_fails_over_on_pin() {
+    let xai_owner = Uuid::from_u128(20);
+    let openai_owner = Uuid::from_u128(30);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let shared_id = "resp-cross-provider";
+    let openai_key = ws1296_openai_key(shared_id);
+    store.insert_binding(UpstreamAffinityBinding {
+        key: openai_key.clone(),
+        upstream_id: openai_owner,
+        owner_epoch: 0,
+        observed_at_unix_secs: TEST_NOW_UNIX_SECS,
+        expires_at_unix_secs: None,
+    });
+    let xai_record = |id, name| {
+        let mut record = upstream_record(id, name, true);
+        record.kind = UpstreamKind::XaiApiKey;
+        record
+    };
+    let frame = Bytes::from(format!(
+        "event: response.completed\ndata: {}\n\n",
+        json!({
+            "type": "response.completed",
+            "response": {
+                "id": shared_id, "object": "response", "status": "completed",
+                "usage": {"input_tokens": 8, "output_tokens": 2, "cost_in_usd_ticks": 100},
+            },
+        })
+    ));
+    let learn = lifecycle(
+        vec![xai_record(xai_owner, "xai-owner")],
+        RecordingDispatch::with_response(ResponseSpec::Sse(frame.clone())),
+        Some(store.clone()),
+    );
+    let xai_request = |body| provider_request(cc_lb_domain::Provider::Xai, "/v1/responses", body);
+    let result = handle_authenticated(
+        &learn,
+        xai_request(json!({"model":"grok-model","input":"test","stream":true})),
+    )
+    .await
+    .expect("xAI stream");
+    assert_eq!(result.status(), StatusCode::OK);
+    assert_eq!(
+        result.into_body().collect().await.unwrap().to_bytes(),
+        frame
+    );
+
+    let mut xai_key = openai_key.clone();
+    xai_key.provider = "xai".to_owned();
+    assert_eq!(store.upstream_for(&openai_key), Some(openai_owner));
+    assert_eq!(store.upstream_for(&xai_key), Some(xai_owner));
+
+    let dispatch = RecordingDispatch::with_response(ResponseSpec::Status(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"error":"Rate limit exceeded"}),
+    ));
+    let pinned = lifecycle(
+        vec![
+            xai_record(Uuid::from_u128(10), "xai-other"),
+            xai_record(xai_owner, "xai-owner"),
+            openai_upstream_record(openai_owner, "openai-owner", true),
+        ],
+        dispatch.clone(),
+        Some(store),
+    );
+    let request = json!({"model":"grok-model","previous_response_id":shared_id,"input":"next"});
+    let response = handle_authenticated(&pinned, xai_request(request.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        dispatch.captured_requests(),
+        vec![("http://xai-owner.local/v1/responses".to_owned(), request)],
+    );
+}
+
 fn gemini_upstream_record(
     id: Uuid,
     name: &str,
@@ -1428,6 +1504,7 @@ async fn provider_affinity_store_failures_use_native_503() -> Result<(), Box<dyn
                 assert!(body["error"].get("param").is_some());
                 assert!(body["error"].get("code").is_some());
             }
+            cc_lb_domain::Provider::Xai => unreachable!("fixture excludes xAI"),
             cc_lb_domain::Provider::Gemini => {
                 assert!(body.get("type").is_none());
                 assert_eq!(body["error"]["code"], 503);
@@ -1445,6 +1522,7 @@ async fn provider_affinity_store_failures_use_native_503() -> Result<(), Box<dyn
                     cc_lb_domain::Provider::Anthropic => "anthropic".to_owned(),
                     cc_lb_domain::Provider::Openai => "openai".to_owned(),
                     cc_lb_domain::Provider::Gemini => "gemini".to_owned(),
+                    cc_lb_domain::Provider::Xai => "xai".to_owned(),
                 },
                 kind,
                 value_sha256: Sha256::digest(raw_key.as_bytes()).into(),

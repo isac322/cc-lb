@@ -14,7 +14,7 @@ macro_rules! history_read {
                 "(SELECT 'anthropic'::text AS provider, history.* FROM pool_subscription_quota_history_v1 history)"
                 $(, $mode)?
             ),
-            Provider::Openai | Provider::Gemini => $query!(
+            Provider::Openai | Provider::Gemini | Provider::Xai => $query!(
                 "pool_subscription_quota_history_v2"
                 $(, $mode)?
             ),
@@ -220,5 +220,6 @@ pub(super) fn provider_key(provider: Provider) -> &'static str {
         Provider::Anthropic => "anthropic",
         Provider::Openai => "openai",
         Provider::Gemini => "gemini",
+        Provider::Xai => "xai",
     }
 }

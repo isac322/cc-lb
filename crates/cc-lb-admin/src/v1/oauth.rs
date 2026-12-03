@@ -18,8 +18,10 @@ use cc_lb_control::anthropic_compat::{
 use cc_lb_control::anthropic_metadata::make_metadata_http_client;
 use cc_lb_control::{AuditPayload, MetadataRefreshRecords, fetch_metadata_only};
 use cc_lb_oauth_protocol::{
-    OAuthAccountIdentity, gemini_identity_from_responses, gemini_identity_is_bound,
-    oauth_account_from_bootstrap, openai_identity_from_token,
+    OAuthAccountIdentity, XAI_OAUTH_CLIENT_ID, XAI_OAUTH_DEVICE_CODE_URL, XAI_OAUTH_DEVICE_GRANT,
+    XAI_OAUTH_SCOPE, XAI_OAUTH_TOKEN_URL, gemini_identity_from_responses, gemini_identity_is_bound,
+    oauth_account_from_bootstrap, openai_identity_from_token, parse_token_endpoint_response,
+    xai_identity_from_token,
 };
 use cc_lb_scheduler::error::SchedulerError;
 use cc_lb_scheduler::jobs::oauth_refresh::OAuthRefreshJob;
@@ -27,8 +29,8 @@ use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollCronJob;
 use cc_lb_scheduler::worker::{AdaptiveJob, CronJob, SchedulerPushTask};
 use cc_lb_storage_api::upstream::{UpstreamKind, UpstreamWarmupDialectPlugin};
 use cc_lb_storage_api::{
-    AuditActorFields, OAuthTokensCreate, OrganizationMetadataRecord, Storage, StorageError,
-    StoredOAuthPkceFlow, UpstreamCreate, UpstreamRecord, UpstreamStore,
+    AuditActorFields, OAuthCredentials, OAuthTokensCreate, OrganizationMetadataRecord, Storage,
+    StorageError, StoredOAuthPkceFlow, UpstreamCreate, UpstreamRecord, UpstreamStore,
     UpstreamSubscriptionMetadataRecord, WarmupLane, validate_identifier,
 };
 use oauth2::{AuthUrl, ClientId, TokenUrl};
@@ -97,6 +99,7 @@ enum OAuthProvider {
     Anthropic,
     Openai,
     Gemini,
+    Xai,
 }
 
 #[derive(Deserialize)]
@@ -230,13 +233,16 @@ struct DeviceState {
     user_code: String,
     poll_interval_secs: u64,
     expires_at_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    next_poll_at_unix_secs: Option<u64>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
 struct InFlightPkce {
     #[serde(default)]
     provider: OAuthProvider,
-    handshake: PkceHandshakeState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    handshake: Option<PkceHandshakeState>,
     created_at_unix_secs: u64,
     initiated_by: AuditActorFields,
     target: PkceTarget,
@@ -295,7 +301,10 @@ async fn start_oauth(
     };
     if !matches!(
         upstream.kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+        UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
     ) {
         return (
             StatusCode::BAD_REQUEST,
@@ -303,10 +312,17 @@ async fn start_oauth(
         )
             .into_response();
     }
-    if upstream.kind == UpstreamKind::OpenaiOauth {
+    if matches!(
+        upstream.kind,
+        UpstreamKind::OpenaiOauth | UpstreamKind::XaiOauth
+    ) {
         let flow = match parse_openai_flow(payload.flow.as_deref()) {
-            Ok(flow) => flow,
-            Err(()) => return unsupported_flow_response(),
+            Ok(flow)
+                if upstream.kind != UpstreamKind::XaiOauth || flow == OpenAiFlow::DeviceCode =>
+            {
+                flow
+            }
+            _ => return unsupported_flow_response(),
         };
         let storage = Arc::clone(storage);
         let post_commit_tracker = state.post_commit_tracker.clone();
@@ -391,7 +407,7 @@ async fn start_oauth(
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let in_flight = InFlightPkce {
         provider: OAuthProvider::Anthropic,
-        handshake: handshake_state.clone(),
+        handshake: Some(handshake_state.clone()),
         created_at_unix_secs: now,
         initiated_by: identity.audit_fields(),
         target: PkceTarget::ExistingUpstream {
@@ -473,6 +489,48 @@ async fn start_oauth_draft(
     let Some(storage) = state.storage.as_ref() else {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     };
+    if payload.provider == OAuthProvider::Xai {
+        if payload
+            .flow
+            .as_deref()
+            .is_some_and(|flow| flow != "device_code")
+        {
+            return unsupported_flow_response();
+        }
+        let now = cc_lb_clock::unix_secs(state.clock.now());
+        let Some((device, verification_url)) =
+            start_xai_device(&reqwest::Client::new(), XAI_OAUTH_DEVICE_CODE_URL, now).await
+        else {
+            return xai_device_unavailable("device_login_unavailable");
+        };
+        let Ok(state_token) = encode_state(Uuid::nil()) else {
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        };
+        let in_flight = InFlightPkce {
+            provider: OAuthProvider::Xai,
+            handshake: None,
+            created_at_unix_secs: now,
+            initiated_by: identity.audit_fields(),
+            target: PkceTarget::PendingDraft { completed: None },
+            device: Some(device.clone()),
+        };
+        if let Err(response) =
+            persist_pkce_flow(&state, storage.as_ref(), &state_token, &in_flight).await
+        {
+            return response;
+        }
+        return Json(DraftStartResponse {
+            authorize_url: None,
+            state_token,
+            provider: OAuthProvider::Xai,
+            flow: "device_code",
+            verification_url: Some(verification_url),
+            user_code: Some(device.user_code),
+            poll_interval_secs: Some(device.poll_interval_secs),
+            expires_at_unix_secs: Some(device.expires_at_unix_secs),
+        })
+        .into_response();
+    }
     if payload.provider == OAuthProvider::Openai {
         let flow = match parse_openai_flow(payload.flow.as_deref()) {
             Ok(flow) => flow,
@@ -517,7 +575,7 @@ async fn start_oauth_draft(
             let now = cc_lb_clock::unix_secs(state.clock.now());
             let in_flight = InFlightPkce {
                 provider: OAuthProvider::Openai,
-                handshake: handshake.clone(),
+                handshake: Some(handshake.clone()),
                 created_at_unix_secs: now,
                 initiated_by: identity.audit_fields(),
                 target: PkceTarget::PendingDraft { completed: None },
@@ -580,7 +638,7 @@ async fn start_oauth_draft(
         let now = cc_lb_clock::unix_secs(state.clock.now());
         let in_flight = InFlightPkce {
             provider: OAuthProvider::Openai,
-            handshake: handshake_state,
+            handshake: Some(handshake_state),
             created_at_unix_secs: now,
             initiated_by: identity.audit_fields(),
             target: PkceTarget::PendingDraft { completed: None },
@@ -658,7 +716,7 @@ async fn start_oauth_draft(
         let now = cc_lb_clock::unix_secs(state.clock.now());
         let in_flight = InFlightPkce {
             provider: OAuthProvider::Gemini,
-            handshake: handshake.clone(),
+            handshake: Some(handshake.clone()),
             created_at_unix_secs: now,
             initiated_by: identity.audit_fields(),
             target: PkceTarget::PendingDraft { completed: None },
@@ -716,7 +774,7 @@ async fn start_oauth_draft(
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let in_flight = InFlightPkce {
         provider: OAuthProvider::Anthropic,
-        handshake: handshake_state.clone(),
+        handshake: Some(handshake_state.clone()),
         created_at_unix_secs: now,
         initiated_by: identity.audit_fields(),
         target: PkceTarget::PendingDraft { completed: None },
@@ -816,7 +874,30 @@ async fn complete_oauth_draft(
             long_lived_fallback,
             fallback_reason,
             granted_expires_in_secs,
-        ) = if provider == OAuthProvider::Openai {
+        ) = if provider == OAuthProvider::Xai {
+            let (credentials, identity) = match complete_xai_device(
+                &state,
+                storage.as_ref(),
+                &payload.state_token,
+                &in_flight,
+            )
+            .await
+            {
+                Ok(value) => value,
+                Err(response) => return *response,
+            };
+            (
+                credentials,
+                identity,
+                OAuthTokenMode::Refreshing,
+                false,
+                None,
+                None,
+            )
+        } else if provider == OAuthProvider::Openai {
+            let Some(handshake) = in_flight.handshake.clone() else {
+                return invalid_state_response("missing PKCE handshake");
+            };
             let config = state.config.oauth.openai.clone().unwrap_or_default();
             let (handshake, authorization_code, redirect_uri) =
                 if let Some(device) = in_flight.device.clone() {
@@ -879,7 +960,7 @@ async fn complete_oauth_draft(
                         } => (authorization_code, code_verifier),
                     };
                     (
-                        in_flight.handshake.clone().with_verifier(code_verifier),
+                        handshake.with_verifier(code_verifier),
                         authorization_code,
                         config.device_redirect_uri.clone(),
                     )
@@ -902,7 +983,7 @@ async fn complete_oauth_draft(
                             }
                         };
                     (
-                        in_flight.handshake.clone(),
+                        handshake,
                         authorization_code,
                         config.browser_redirect_uri.clone(),
                     )
@@ -966,17 +1047,14 @@ async fn complete_oauth_draft(
                 }
                 Err(_) => return invalid_state_response("invalid authorization callback"),
             };
-            let (credentials, account_identity) = match complete_gemini_oauth(
-                in_flight.handshake.clone(),
-                code,
-                &config,
-                &*state.clock,
-            )
-            .await
-            {
-                Ok(value) => value,
-                Err(error) => return oauth_provider_error_response(provider, error),
+            let Some(handshake) = in_flight.handshake.clone() else {
+                return invalid_state_response("missing PKCE handshake");
             };
+            let (credentials, account_identity) =
+                match complete_gemini_oauth(handshake, code, &config, &*state.clock).await {
+                    Ok(value) => value,
+                    Err(error) => return oauth_provider_error_response(provider, error),
+                };
             (
                 credentials,
                 account_identity,
@@ -986,9 +1064,13 @@ async fn complete_oauth_draft(
                 None,
             )
         } else {
-            let handshake = match in_flight.handshake.clone().into_handshake() {
-                Ok(handshake) => handshake,
-                Err(_) => {
+            let handshake = match in_flight
+                .handshake
+                .clone()
+                .and_then(|handshake| handshake.into_handshake().ok())
+            {
+                Some(handshake) => handshake,
+                None => {
                     return invalid_state_response(
                         "stored PKCE handshake is corrupted — restart the OAuth flow",
                     );
@@ -1238,6 +1320,7 @@ async fn create_upstream_from_oauth_draft(
                 OAuthProvider::Anthropic => DEFAULT_OAUTH_UPSTREAM_BASE_URL,
                 OAuthProvider::Openai => "https://chatgpt.com/backend-api/codex",
                 OAuthProvider::Gemini => "https://daily-cloudcode-pa.googleapis.com",
+                OAuthProvider::Xai => "https://cli-chat-proxy.grok.com/",
             };
             match Url::parse(value) {
                 Ok(base_url) => Some(base_url),
@@ -1290,6 +1373,7 @@ async fn create_upstream_from_oauth_draft(
                 OAuthProvider::Anthropic => UpstreamKind::AnthropicOauth,
                 OAuthProvider::Openai => UpstreamKind::OpenaiOauth,
                 OAuthProvider::Gemini => UpstreamKind::GeminiOauth,
+                OAuthProvider::Xai => UpstreamKind::XaiOauth,
             },
             base_url,
             api_key_ciphertext: None,
@@ -1297,9 +1381,7 @@ async fn create_upstream_from_oauth_draft(
                 tokens,
                 never_refresh: bundle.never_refresh,
             }),
-            // All OAuth providers support scheduler-managed warmup; dialect
-            // plugins remain an explicit Anthropic-only option.
-            warmup_enabled: true,
+            warmup_enabled: provider != OAuthProvider::Xai,
             warmup_dialect_plugin: None,
             workspace_id: None,
             vertex: None,
@@ -1484,7 +1566,7 @@ async fn complete_oauth(
     };
     if matches!(
         current.kind,
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
     ) {
         let storage = Arc::clone(storage);
         let post_commit_tracker = state.post_commit_tracker.clone();
@@ -1517,9 +1599,12 @@ async fn complete_oauth(
             .into_response();
     }
 
-    let handshake = match in_flight.handshake.into_handshake() {
-        Ok(handshake) => handshake,
-        Err(_) => {
+    let handshake = match in_flight
+        .handshake
+        .and_then(|handshake| handshake.into_handshake().ok())
+    {
+        Some(handshake) => handshake,
+        None => {
             return invalid_state_response(
                 "stored PKCE handshake is corrupted — restart the OAuth flow",
             );
@@ -1698,7 +1783,10 @@ async fn get_oauth_status(
 
     if !matches!(
         upstream.kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+        UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
     ) {
         return Json(UpstreamOAuthStatusResponse {
             upstream_id: upstream.id.to_string(),
@@ -1840,6 +1928,12 @@ pub(super) async fn provider_account_identity(
                 identity.plan = identity.plan.or(claims.plan);
             }
             identity.account_id = account_id;
+        }
+        UpstreamKind::XaiOauth => {
+            if bundle.account_id.is_none() || identity.account_id != bundle.account_id {
+                identity = OAuthAccountIdentity::default();
+            }
+            identity.account_id.clone_from(&bundle.account_id);
         }
         UpstreamKind::GeminiOauth => {
             if !gemini_identity_is_bound(
@@ -2069,6 +2163,9 @@ async fn seed_oauth_usage_poll(
     upstream: &UpstreamRecord,
     seed_secs: u64,
 ) -> Result<(), SchedulerError> {
+    if upstream.kind == UpstreamKind::XaiOauth {
+        return Ok(());
+    }
     let Some(scheduler) = state.scheduler.as_ref() else {
         return Ok(());
     };
@@ -2417,6 +2514,7 @@ async fn request_openai_device_code(
         user_code,
         poll_interval_secs,
         expires_at_unix_secs,
+        next_poll_at_unix_secs: None,
     })
 }
 
@@ -2990,6 +3088,7 @@ async fn complete_provider_oauth(
             && in_flight.provider != OAuthProvider::Openai)
             || (current.kind == UpstreamKind::GeminiOauth
                 && in_flight.provider != OAuthProvider::Gemini)
+            || (current.kind == UpstreamKind::XaiOauth && provider != OAuthProvider::Xai)
         {
             return invalid_state_response("state token provider does not match this upstream");
         }
@@ -3008,7 +3107,15 @@ async fn complete_provider_oauth(
             )
                 .into_response();
         }
-        let (credentials, account_identity) = if current.kind == UpstreamKind::OpenaiOauth {
+        let (credentials, account_identity) = if provider == OAuthProvider::Xai {
+            match complete_xai_device(state, storage, &payload.state_token, &in_flight).await {
+                Ok(value) => value,
+                Err(response) => return *response,
+            }
+        } else if current.kind == UpstreamKind::OpenaiOauth {
+            let Some(handshake) = in_flight.handshake.clone() else {
+                return invalid_state_response("missing PKCE handshake");
+            };
             let config = state.config.oauth.openai.clone().unwrap_or_default();
             let (handshake, authorization_code, redirect_uri) = if let Some(device) =
                 in_flight.device.clone()
@@ -3069,7 +3176,7 @@ async fn complete_provider_oauth(
                     } => (authorization_code, code_verifier),
                 };
                 (
-                    in_flight.handshake.clone().with_verifier(code_verifier),
+                    handshake.with_verifier(code_verifier),
                     authorization_code,
                     config.device_redirect_uri.clone(),
                 )
@@ -3092,7 +3199,7 @@ async fn complete_provider_oauth(
                     }
                 };
                 (
-                    in_flight.handshake.clone(),
+                    handshake,
                     authorization_code,
                     config.browser_redirect_uri.clone(),
                 )
@@ -3134,8 +3241,11 @@ async fn complete_provider_oauth(
             let Some(code) = payload.code.as_deref() else {
                 return invalid_state_response("authorization code is required");
             };
+            let Some(handshake) = in_flight.handshake else {
+                return invalid_state_response("missing PKCE handshake");
+            };
             let (credentials, account_identity) = match complete_gemini_oauth(
-                in_flight.handshake,
+                handshake,
                 match parse_gemini_browser_code(code, &payload.state_token, &config.redirect_uri) {
                     Ok(code) => code,
                     Err("state_mismatch") => {
@@ -3179,6 +3289,8 @@ async fn complete_provider_oauth(
         {
             old_bundle.account_id = if current.kind == UpstreamKind::OpenaiOauth {
                 cc_lb_oauth_protocol::account_id_from_access_token(&old_bundle.access_token)
+            } else if current.kind == UpstreamKind::XaiOauth {
+                xai_identity_from_token(&old_bundle.access_token).account_id
             } else {
                 let config = state.config.oauth.antigravity.clone().unwrap_or_default();
                 gemini_account_identity(&reqwest::Client::new(), &config, &old_bundle.access_token)
@@ -3187,7 +3299,8 @@ async fn complete_provider_oauth(
                     .and_then(|identity| identity.account_email)
             };
         }
-        let Some(old_account) = old_bundle.account_id.as_deref() else {
+        let old_account = old_bundle.account_id.as_deref();
+        if old_account.is_none() && current.kind != UpstreamKind::XaiOauth {
             return provider_flow_error(
                 provider,
                 "missing_existing_identity",
@@ -3201,7 +3314,12 @@ async fn complete_provider_oauth(
                 StatusCode::BAD_REQUEST,
             );
         };
-        if current.kind == UpstreamKind::OpenaiOauth && new_account != old_account {
+        if current.kind == UpstreamKind::XaiOauth
+            && old_account.is_some_and(|old_account| old_account != new_account)
+        {
+            return provider_flow_error(provider, "account_mismatch", StatusCode::CONFLICT);
+        }
+        if current.kind == UpstreamKind::OpenaiOauth && Some(new_account.as_str()) != old_account {
             return (
                 StatusCode::CONFLICT,
                 Json(json!({
@@ -3214,7 +3332,7 @@ async fn complete_provider_oauth(
                 .into_response();
         }
         if current.kind == UpstreamKind::GeminiOauth
-            && !new_account.eq_ignore_ascii_case(old_account)
+            && !old_account.is_some_and(|old_account| new_account.eq_ignore_ascii_case(old_account))
         {
             return (
                 StatusCode::CONFLICT,
@@ -3336,6 +3454,225 @@ async fn complete_provider_oauth(
     .await;
     finish_provider_completion(provider, response)
 }
+#[derive(Deserialize)]
+struct XaiDeviceAuthorization {
+    device_code: String,
+    user_code: String,
+    verification_uri: Url,
+    verification_uri_complete: Option<Url>,
+    expires_in: u64,
+    interval: Option<u64>,
+}
+
+fn xai_device_request(
+    client: &reqwest::Client,
+    endpoint: &str,
+    fields: &[(&str, &str)],
+) -> reqwest::RequestBuilder {
+    let body = url::form_urlencoded::Serializer::new(String::new())
+        .extend_pairs(fields.iter().copied())
+        .finish();
+    client
+        .post(endpoint)
+        .timeout(METADATA_REFRESH_TIMEOUT)
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(body)
+}
+
+async fn start_xai_device(
+    client: &reqwest::Client,
+    endpoint: &str,
+    now: u64,
+) -> Option<(DeviceState, String)> {
+    let response = xai_device_request(
+        client,
+        endpoint,
+        &[
+            ("client_id", XAI_OAUTH_CLIENT_ID),
+            ("scope", XAI_OAUTH_SCOPE),
+        ],
+    )
+    .send()
+    .await
+    .and_then(reqwest::Response::error_for_status)
+    .ok()?;
+    let granted: XaiDeviceAuthorization = response.json().await.ok()?;
+    if granted.device_code.is_empty() || granted.user_code.is_empty() || granted.expires_in == 0 {
+        return None;
+    }
+    let verification_url = granted
+        .verification_uri_complete
+        .unwrap_or(granted.verification_uri);
+    if !matches!(verification_url.scheme(), "http" | "https") {
+        return None;
+    }
+    let interval = granted.interval.unwrap_or(5).max(5);
+    Some((
+        DeviceState {
+            device_auth_id: granted.device_code,
+            user_code: granted.user_code,
+            poll_interval_secs: interval,
+            expires_at_unix_secs: now.saturating_add(granted.expires_in.min(PKCE_FLOW_TTL_SECS)),
+            next_poll_at_unix_secs: Some(now.saturating_add(interval)),
+        },
+        verification_url.to_string(),
+    ))
+}
+
+enum XaiDevicePollError {
+    Pending,
+    SlowDown,
+    Expired,
+    Denied,
+    Unavailable,
+}
+
+async fn poll_xai_device(
+    client: &reqwest::Client,
+    endpoint: &str,
+    device: &DeviceState,
+    now: u64,
+) -> Result<(OAuthCredentials, OAuthAccountIdentity), XaiDevicePollError> {
+    use XaiDevicePollError as PollError;
+    if now >= device.expires_at_unix_secs {
+        return Err(PollError::Expired);
+    }
+    let response = xai_device_request(
+        client,
+        endpoint,
+        &[
+            ("grant_type", XAI_OAUTH_DEVICE_GRANT),
+            ("device_code", &device.device_auth_id),
+            ("client_id", XAI_OAUTH_CLIENT_ID),
+        ],
+    )
+    .send()
+    .await
+    .map_err(|_| PollError::Unavailable)?;
+    let status = response.status();
+    let body = response.bytes().await.map_err(|_| PollError::Unavailable)?;
+    if !status.is_success() {
+        let error: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| PollError::Unavailable)?;
+        return Err(
+            match error.get("error").and_then(serde_json::Value::as_str) {
+                Some("authorization_pending") => PollError::Pending,
+                Some("slow_down") => PollError::SlowDown,
+                Some("expired_token") => PollError::Expired,
+                Some("access_denied") => PollError::Denied,
+                _ => PollError::Unavailable,
+            },
+        );
+    }
+    let tokens = parse_token_endpoint_response(&body).map_err(|_| PollError::Unavailable)?;
+    let Some(refresh_token) = tokens
+        .refresh_token
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return Err(PollError::Unavailable);
+    };
+    if tokens.access_token.trim().is_empty() || tokens.expires_in == 0 {
+        return Err(PollError::Unavailable);
+    }
+    let identity = tokens
+        .id_token
+        .as_deref()
+        .map(xai_identity_from_token)
+        .unwrap_or_default();
+    Ok((
+        OAuthCredentials {
+            access_token: tokens.access_token,
+            refresh_token,
+            expires_at: now.saturating_add(tokens.expires_in),
+            refresh_token_expires_at_unix_secs: tokens
+                .refresh_token_expires_in
+                .map(|duration| now.saturating_add(duration)),
+            scopes: tokens
+                .scope
+                .as_deref()
+                .unwrap_or(XAI_OAUTH_SCOPE)
+                .split_whitespace()
+                .map(str::to_owned)
+                .collect(),
+        },
+        identity,
+    ))
+}
+
+async fn complete_xai_device(
+    state: &AdminState,
+    storage: &dyn Storage,
+    state_token: &str,
+    flow: &InFlightPkce,
+) -> Result<(OAuthCredentials, OAuthAccountIdentity), Box<Response>> {
+    use XaiDevicePollError as PollError;
+    let Some(device) = flow.device.as_ref() else {
+        return Err(Box::new(invalid_state_response(
+            "missing device authorization",
+        )));
+    };
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    if now < device.expires_at_unix_secs
+        && let Some(next_poll) = device
+            .next_poll_at_unix_secs
+            .filter(|next_poll| now < *next_poll)
+    {
+        return Err(Box::new(xai_device_pending(next_poll - now)));
+    }
+    let result = poll_xai_device(&reqwest::Client::new(), XAI_OAUTH_TOKEN_URL, device, now).await;
+    match result {
+        Ok(credentials) => Ok(credentials),
+        Err(PollError::Pending | PollError::SlowDown) => {
+            let mut flow = flow.clone();
+            let interval = if matches!(result, Err(PollError::SlowDown)) {
+                device.poll_interval_secs.saturating_add(5)
+            } else {
+                device.poll_interval_secs
+            };
+            if let Some(device) = &mut flow.device {
+                device.poll_interval_secs = interval;
+                let now = cc_lb_clock::unix_secs(state.clock.now());
+                device.next_poll_at_unix_secs = Some(now.saturating_add(interval));
+            }
+            persist_pkce_flow(state, storage, state_token, &flow)
+                .await
+                .map_err(Box::new)?;
+            Err(Box::new(xai_device_pending(interval)))
+        }
+        Err(PollError::Expired | PollError::Denied) => {
+            delete_pkce_flow(storage, state_token)
+                .await
+                .map_err(Box::new)?;
+            let error = if matches!(result, Err(PollError::Expired)) {
+                "device_code_expired"
+            } else {
+                "access_denied"
+            };
+            Err(Box::new(provider_flow_error(
+                OAuthProvider::Xai,
+                error,
+                StatusCode::BAD_REQUEST,
+            )))
+        }
+        Err(PollError::Unavailable) => Err(Box::new(xai_device_unavailable("device_poll_failed"))),
+    }
+}
+
+fn xai_device_unavailable(code: &'static str) -> Response {
+    provider_flow_error(OAuthProvider::Xai, code, StatusCode::BAD_GATEWAY)
+}
+
+fn xai_device_pending(interval: u64) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(json!({
+            "status": "pending",
+            "poll_interval_secs": interval
+        })),
+    )
+        .into_response()
+}
+
 async fn start_provider_oauth(
     state: &AdminState,
     storage: &dyn Storage,
@@ -3344,17 +3681,22 @@ async fn start_provider_oauth(
     upstream_id: Uuid,
     requested_flow: Option<OpenAiFlow>,
 ) -> Response {
-    let provider = if upstream.kind == UpstreamKind::OpenaiOauth {
-        OAuthProvider::Openai
-    } else {
-        OAuthProvider::Gemini
+    let provider = match upstream.kind {
+        UpstreamKind::OpenaiOauth => OAuthProvider::Openai,
+        UpstreamKind::XaiOauth => OAuthProvider::Xai,
+        _ => OAuthProvider::Gemini,
     };
     let state_token = match encode_state(upstream_id) {
         Ok(value) => value,
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
     let now = cc_lb_clock::unix_secs(state.clock.now());
-    let (handshake, device, verification_url) = if provider == OAuthProvider::Openai {
+    let (handshake, device, verification_url) = if provider == OAuthProvider::Xai {
+        match start_xai_device(&reqwest::Client::new(), XAI_OAUTH_DEVICE_CODE_URL, now).await {
+            Some((device, verification_url)) => (None, Some(device), Some(verification_url)),
+            None => return xai_device_unavailable("device_login_unavailable"),
+        }
+    } else if provider == OAuthProvider::Openai {
         let config = state.config.oauth.openai.clone().unwrap_or_default();
         if requested_flow == Some(OpenAiFlow::Browser) {
             let (Ok(auth), Ok(token)) = (
@@ -3385,7 +3727,7 @@ async fn start_provider_oauth(
                 .append_pair("id_token_add_organizations", "true")
                 .append_pair("codex_cli_simplified_flow", "true")
                 .append_pair("state", &state_token);
-            (handshake, None, None)
+            (Some(handshake), None, None)
         } else {
             let device = match request_openai_device_code(&config, now).await {
                 Ok(device) => device,
@@ -3408,14 +3750,16 @@ async fn start_provider_oauth(
                 return StatusCode::INTERNAL_SERVER_ERROR.into_response();
             };
             (
-                start_pkce_flow_without_code(
-                    ClientId::new(config.client_id),
-                    auth,
-                    token,
-                    Vec::new(),
-                    config.device_redirect_uri,
-                )
-                .into_state(),
+                Some(
+                    start_pkce_flow_without_code(
+                        ClientId::new(config.client_id),
+                        auth,
+                        token,
+                        Vec::new(),
+                        config.device_redirect_uri,
+                    )
+                    .into_state(),
+                ),
                 Some(device),
                 Some(config.device_verification_url.to_string()),
             )
@@ -3455,7 +3799,7 @@ async fn start_provider_oauth(
             .append_pair("access_type", "offline")
             .append_pair("prompt", "consent")
             .append_pair("state", &state_token);
-        (handshake, None, None)
+        (Some(handshake), None, None)
     };
     let in_flight = InFlightPkce {
         provider,
@@ -3502,9 +3846,10 @@ async fn start_provider_oauth(
             .into_response();
     }
     Json(StartResponse {
-        authorize_url: device
-            .is_none()
-            .then(|| handshake.authorize_url.to_string()),
+        authorize_url: handshake
+            .as_ref()
+            .filter(|_| device.is_none())
+            .map(|handshake| handshake.authorize_url.to_string()),
         state_token,
         revision: upstream.revision,
         provider,
@@ -3529,6 +3874,124 @@ mod tests {
     use uuid::Uuid;
 
     use super::{DraftCompletion, oauth_bootstrap_tasks, suggest_name};
+
+    #[tokio::test]
+    async fn xai_device_grant_uses_rfc8628_forms_and_extracts_identity() {
+        use super::*;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let calls = Arc::new(AtomicUsize::new(0));
+        let app = Router::new()
+            .route(
+                "/device",
+                post(|body: String| async move {
+                    let args: std::collections::HashMap<_, _> =
+                        url::form_urlencoded::parse(body.as_bytes()).collect();
+                    assert_eq!(
+                        args.get("client_id").map(AsRef::as_ref),
+                        Some(XAI_OAUTH_CLIENT_ID)
+                    );
+                    assert_eq!(args.get("scope").map(AsRef::as_ref), Some(XAI_OAUTH_SCOPE));
+                    Json(json!({
+                        "device_code": "fixture-auth-id",
+                        "user_code": "FIXTURE",
+                        "expires_in": 60,
+                        "interval": 1,
+                        "verification_uri": "https://example.test/device",
+                        "verification_uri_complete": "https://example.test/device?user_code=FIXTURE"
+                    }))
+                }),
+            )
+            .route(
+                "/token",
+                post(move |body: String| {
+                    let calls = Arc::clone(&calls);
+                    async move {
+                        let args: std::collections::HashMap<_, _> =
+                            url::form_urlencoded::parse(body.as_bytes()).collect();
+                        assert_eq!(
+                            args.get("client_id").map(AsRef::as_ref),
+                            Some(XAI_OAUTH_CLIENT_ID)
+                        );
+                        assert_eq!(
+                            args.get("grant_type").map(AsRef::as_ref),
+                            Some(XAI_OAUTH_DEVICE_GRANT)
+                        );
+                        assert_eq!(
+                            args.get("device_code").map(AsRef::as_ref),
+                            Some("fixture-auth-id")
+                        );
+                        let failure = match calls.fetch_add(1, Ordering::SeqCst) {
+                            0 => "authorization_pending",
+                            1 => "slow_down",
+                            2 => "access_denied",
+                            3 => "expired_token",
+                            _ => {
+                                let claims = URL_SAFE_NO_PAD.encode(
+                                    br#"{"sub":"fixture-sub","email":"fixture@example.test"}"#,
+                                );
+                                return (
+                                    StatusCode::OK,
+                                    Json(json!({
+                                        "access_token":"fixture-access",
+                                        "refresh_token":"fixture-refresh",
+                                        "expires_in":30,
+                                        "id_token":format!("e30.{claims}.")
+                                    })),
+                                );
+                            }
+                        };
+                        (StatusCode::BAD_REQUEST, Json(json!({"error": failure})))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address");
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.expect("serve");
+        });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::new();
+        let (device, verification_url) =
+            start_xai_device(&client, &format!("http://{addr}/device"), 100)
+                .await
+                .expect("start");
+        assert_eq!(
+            verification_url,
+            "https://example.test/device?user_code=FIXTURE"
+        );
+        assert_eq!(device.user_code, "FIXTURE");
+        assert_eq!(device.poll_interval_secs, 5);
+        let endpoint = format!("http://{addr}/token");
+        assert!(matches!(
+            poll_xai_device(&client, &endpoint, &device, 105).await,
+            Err(XaiDevicePollError::Pending)
+        ));
+        assert!(matches!(
+            poll_xai_device(&client, &endpoint, &device, 110).await,
+            Err(XaiDevicePollError::SlowDown)
+        ));
+        assert!(matches!(
+            poll_xai_device(&client, &endpoint, &device, 120).await,
+            Err(XaiDevicePollError::Denied)
+        ));
+        assert!(matches!(
+            poll_xai_device(&client, &endpoint, &device, 130).await,
+            Err(XaiDevicePollError::Expired)
+        ));
+        let Ok((tokens, identity)) = poll_xai_device(&client, &endpoint, &device, 140).await else {
+            panic!("expected an authorized grant")
+        };
+        server.abort();
+        assert_eq!(tokens.refresh_token, "fixture-refresh");
+        assert_eq!(tokens.expires_at, 170);
+        assert_eq!(identity.account_id.as_deref(), Some("fixture-sub"));
+        assert_eq!(
+            identity.account_email.as_deref(),
+            Some("fixture@example.test")
+        );
+    }
 
     #[test]
     fn draft_completion_preserves_fetched_at_unix_secs_for_rolling_upgrades() {

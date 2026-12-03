@@ -4018,19 +4018,21 @@ impl Lifecycle {
         };
         ctx.thread_id = cache_metadata.thread_id.clone();
         ctx.requested_service_tier = cache_metadata.requested_service_tier.clone();
-        ctx.cache_pricing = cache_pricing_summary_for_model_with_estimator(
-            cc_lb_pricing::global_catalog(),
-            &ctx.canonical_model_id,
-            ctx.requested_service_tier.as_deref(),
-            || {
-                estimate_routing_gross_prompt_tokens(
-                    body_view.value(),
-                    &ctx.canonical_model_id,
-                    Some(request_capability),
-                    &ctx.cache_breakpoints,
-                )
-            },
-        );
+        if request_capability.provider() != Provider::Xai {
+            ctx.cache_pricing = cache_pricing_summary_for_model_with_estimator(
+                cc_lb_pricing::global_catalog(),
+                &ctx.canonical_model_id,
+                ctx.requested_service_tier.as_deref(),
+                || {
+                    estimate_routing_gross_prompt_tokens(
+                        body_view.value(),
+                        &ctx.canonical_model_id,
+                        Some(request_capability),
+                        &ctx.cache_breakpoints,
+                    )
+                },
+            );
+        }
 
         // Authentication was already recorded before the body-dependent exits
         // above (413 / invalid-JSON 400), so no `AuthCompleted` event here.
@@ -4181,8 +4183,9 @@ impl Lifecycle {
                 return Ok(failure.response(request_capability));
             }
         };
-        let keepalive_response_enabled =
-            self.cache_keepalive.has_enqueuer() && cached.cache_keepalive().is_some();
+        let keepalive_response_enabled = request_capability.provider() != Provider::Xai
+            && self.cache_keepalive.has_enqueuer()
+            && cached.cache_keepalive().is_some();
         let track_keepalive_response = keepalive_response_enabled
             && (cache_metadata.cache_keepalive_surface.is_some()
                 || !cache_metadata.bundles.official.cache_breakpoints.is_empty()
@@ -5464,12 +5467,18 @@ impl Lifecycle {
                 }
             };
 
-            if response.status() == StatusCode::UNAUTHORIZED {
-                let unauthorized = collect_error_response(response)
-                    .instrument(tracing::info_span!("proxy.collect_upstream_error_body"))
-                    .await;
+            let xai_bad_request =
+                streaming::collect_xai_bad_request(&mut response, request_capability).await;
+            if response.status() == StatusCode::UNAUTHORIZED || xai_bad_request.is_some() {
+                let unauthorized = if let Some(collected) = xai_bad_request {
+                    collected
+                } else {
+                    collect_error_response(response)
+                        .instrument(tracing::info_span!("proxy.collect_upstream_error_body"))
+                        .await
+                };
                 let err = UpstreamError::Unauthorized {
-                    status: StatusCode::UNAUTHORIZED,
+                    status: unauthorized.status,
                     // Body-sensitive signers see the upstream body when it was
                     // fully read inside the collection bound; a stalled or
                     // oversized body surfaces as `None` instead of blocking
@@ -5481,19 +5490,23 @@ impl Lifecycle {
                     .instrument(tracing::info_span!("proxy.refresh_signer"))
                     .await
                 else {
-                    if try_http_failover(
-                        self,
-                        &mut failover,
-                        &mut routed,
-                        &mut ctx,
-                        &mut body_view,
-                        &mut request_affinity,
-                        &mut pending_request_keys,
-                        &mut unknown_reasoning_recovery,
-                        &mut single_unestablished_probe,
-                        &mut strip_openai_reasoning_on_owner_failover,
-                        FailoverReason::Unauthorized,
-                    ) {
+                    let terminal_xai_oauth = unauthorized.status == StatusCode::BAD_REQUEST
+                        && routed.record.kind == StorageUpstreamKind::XaiOauth;
+                    if !terminal_xai_oauth
+                        && try_http_failover(
+                            self,
+                            &mut failover,
+                            &mut routed,
+                            &mut ctx,
+                            &mut body_view,
+                            &mut request_affinity,
+                            &mut pending_request_keys,
+                            &mut unknown_reasoning_recovery,
+                            &mut single_unestablished_probe,
+                            &mut strip_openai_reasoning_on_owner_failover,
+                            FailoverReason::Unauthorized,
+                        )
+                    {
                         continue;
                     }
                     if unauthorized.body.is_none() {
@@ -5654,6 +5667,17 @@ impl Lifecycle {
                 // Everything the refreshed attempt returns is scrubbed with
                 // the signer that produced it.
                 signer = new_signer;
+                if let Some(collected) =
+                    streaming::collect_xai_bad_request(&mut response, request_capability).await
+                {
+                    signer
+                        .on_retry_unauthorized(&UpstreamError::Unauthorized {
+                            status: collected.status,
+                            body: None,
+                        })
+                        .await;
+                    response = response_from_collected(collected, request_capability);
+                }
                 if response.status() == StatusCode::UNAUTHORIZED {
                     let retry_err = UpstreamError::Unauthorized {
                         status: StatusCode::UNAUTHORIZED,
@@ -8896,16 +8920,18 @@ impl Lifecycle {
                                         && upstream_end_after_message_stop_is_acceptable(
                                             status,
                                             match response_affinity_context.capability {
-                                                ProviderCapability::OpenaiChatCompletions => chat_done_emitted,
+                                                ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => chat_done_emitted,
                                                 ProviderCapability::OpenaiResponses
-                                                | ProviderCapability::OpenaiResponsesCompact => semantic_completion_emitted,
+                                                | ProviderCapability::OpenaiResponsesCompact
+                                                | ProviderCapability::XaiResponses
+                                                | ProviderCapability::XaiResponsesCompact => semantic_completion_emitted,
                                                 _ => semantic_message_stop_seen,
                                             },
                                             stream_upstream_error.is_some()
                                                 || stream_transform_error.is_some()
                                                 || stream_affinity_error.is_some(),
                                             stream_provider_error_seen
-                                                || (response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions
+                                                || (response_affinity_context.capability.is_chat_completions_wire()
                                                     && stream_provider_error_forwarded),
                                             upstream_diagnostics.warning_recorded(),
                                             &buffer,
@@ -9075,6 +9101,8 @@ impl Lifecycle {
                                     response_affinity_context.capability,
                                     ProviderCapability::OpenaiResponses
                                         | ProviderCapability::OpenaiResponsesCompact
+                                        | ProviderCapability::XaiResponses
+                                        | ProviderCapability::XaiResponsesCompact
                                 ) {
                                     responses_error_context.observe(
                                         parsed_event.value().ok().flatten(),
@@ -9687,7 +9715,7 @@ impl Lifecycle {
                                         semantic_completion_emitted = true;
                                         downstream_drop_guard.mark_semantic_completion();
                                     }
-                                    if response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions {
+                                    if response_affinity_context.capability.is_chat_completions_wire() {
                                         chat_done_emitted |= outgoing_done;
                                     }
                                     if outgoing_provider_error && !outgoing.is_empty() {
@@ -9895,7 +9923,7 @@ impl Lifecycle {
                                         }
                                         debug_assert!(deferred_terminal_chunks.is_empty());
                                         deferred_terminal_chunks.push(data);
-                                        if response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions {
+                                        if response_affinity_context.capability.is_chat_completions_wire() {
                                             chat_done_emitted |= raw_chunk_done;
                                         }
                                         if provider_error_in_chunk {
@@ -9906,7 +9934,7 @@ impl Lifecycle {
                                             semantic_completion_emitted = true;
                                             downstream_drop_guard.mark_semantic_completion();
                                         }
-                                        if response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions {
+                                        if response_affinity_context.capability.is_chat_completions_wire() {
                                             chat_done_emitted |= raw_chunk_done;
                                         }
                                         if provider_error_in_chunk {
@@ -9956,16 +9984,18 @@ impl Lifecycle {
                             && upstream_end_after_message_stop_is_acceptable(
                                 status,
                                 match response_affinity_context.capability {
-                                    ProviderCapability::OpenaiChatCompletions => chat_done_emitted,
+                                    ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => chat_done_emitted,
                                     ProviderCapability::OpenaiResponses
-                                    | ProviderCapability::OpenaiResponsesCompact => semantic_completion_emitted,
+                                    | ProviderCapability::OpenaiResponsesCompact
+                                    | ProviderCapability::XaiResponses
+                                    | ProviderCapability::XaiResponsesCompact => semantic_completion_emitted,
                                     _ => semantic_message_stop_seen,
                                 },
                                 stream_upstream_error.is_some()
                                     || stream_transform_error.is_some()
                                     || stream_affinity_error.is_some(),
                                 stream_provider_error_seen
-                                    || (response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions
+                                    || (response_affinity_context.capability.is_chat_completions_wire()
                                         && stream_provider_error_forwarded),
                                 upstream_diagnostics.warning_recorded(),
                                 &buffer,
@@ -10064,6 +10094,8 @@ impl Lifecycle {
                                 response_affinity_context.capability,
                                 ProviderCapability::OpenaiResponses
                                     | ProviderCapability::OpenaiResponsesCompact
+                                    | ProviderCapability::XaiResponses
+                                    | ProviderCapability::XaiResponsesCompact
                             ) {
                                 responses_error_context
                                     .observe(parsed_event.value().ok().flatten());
@@ -10551,16 +10583,18 @@ impl Lifecycle {
                         && upstream_end_after_message_stop_is_acceptable(
                             status,
                             match response_affinity_context.capability {
-                                ProviderCapability::OpenaiChatCompletions => chat_done_emitted,
+                                ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => chat_done_emitted,
                                 ProviderCapability::OpenaiResponses
-                                | ProviderCapability::OpenaiResponsesCompact => semantic_completion_emitted,
+                                | ProviderCapability::OpenaiResponsesCompact
+                                | ProviderCapability::XaiResponses
+                                | ProviderCapability::XaiResponsesCompact => semantic_completion_emitted,
                                 _ => semantic_message_stop_seen,
                             },
                             stream_upstream_error.is_some()
                                 || stream_transform_error.is_some()
                                 || stream_affinity_error.is_some(),
                             stream_provider_error_seen
-                                || (response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions
+                                || (response_affinity_context.capability.is_chat_completions_wire()
                                     && stream_provider_error_forwarded),
                             false,
                             &buffer,
@@ -10787,7 +10821,7 @@ impl Lifecycle {
                 && parse_sse_events_active
                 && transform_decode_supported
                 && (semantic_terminal_event_type(response_affinity_context.capability).is_some()
-                    || response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions)
+                    || response_affinity_context.capability.is_chat_completions_wire())
                 && !semantic_completion_emitted
                 && sse_buffer_is_blank(&buffer)
                 && !downstream_drop_guard.has_abnormal_stop()
@@ -10803,7 +10837,7 @@ impl Lifecycle {
                     o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::UsageObserved {
                         event_id: o.event_id().to_owned(),
                         usage: to_usage_snapshot(&usage),
-                        source: if response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions {
+                        source: if response_affinity_context.capability.is_chat_completions_wire() {
                             cc_lb_lifecycle::UsageSource::Final
                         } else {
                             cc_lb_lifecycle::UsageSource::MessageDelta
@@ -10814,9 +10848,11 @@ impl Lifecycle {
                     response_affinity_context.capability,
                     ProviderCapability::OpenaiResponses
                         | ProviderCapability::OpenaiResponsesCompact
+                        | ProviderCapability::XaiResponses
+                        | ProviderCapability::XaiResponsesCompact
                 ) {
                     "upstream SSE response ended before a terminal Responses event"
-                } else if response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions {
+                } else if response_affinity_context.capability.is_chat_completions_wire() {
                     "upstream SSE response ended before a finished choice or [DONE]"
                 } else {
                     "upstream SSE response ended before message_stop"
@@ -10834,6 +10870,8 @@ impl Lifecycle {
                     response_affinity_context.capability,
                     ProviderCapability::OpenaiResponses
                         | ProviderCapability::OpenaiResponsesCompact
+                        | ProviderCapability::XaiResponses
+                        | ProviderCapability::XaiResponsesCompact
                 ) {
                     if let Some(o) = observer.as_ref() {
                         o.set_upstream_error(status, UpstreamErrorCode::StreamError);
@@ -10851,7 +10889,7 @@ impl Lifecycle {
                     }
                     yield Ok::<Bytes, Infallible>(frame);
                 }
-                if response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions
+                if response_affinity_context.capability.is_chat_completions_wire()
                     && (success_sse_affinity_gate || sse_transform_active || downstream_stream_is_identity)
                 {
                     let frame = make_stream_error_frame(
@@ -10996,7 +11034,7 @@ impl Lifecycle {
             let finalize_ms = if let Some(o) = observer.as_ref() {
                 if usage.has_billable_usage() {
                     o.set_usage_counts(&usage, message_stop_at.is_some());
-                    if response_affinity_context.capability == ProviderCapability::OpenaiChatCompletions
+                    if response_affinity_context.capability.is_chat_completions_wire()
                         && stream_provider_error_seen
                     {
                         // The provider error already completed the stream.
@@ -11043,7 +11081,7 @@ impl Lifecycle {
                             ..Default::default()
                         }),
                     });
-                } else if response_affinity_context.capability != ProviderCapability::OpenaiChatCompletions
+                } else if !response_affinity_context.capability.is_chat_completions_wire()
                     || !stream_provider_error_seen
                 {
                     o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::StreamCompleted {

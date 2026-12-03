@@ -47,6 +47,8 @@ pub enum PricingContext {
     /// dynamic catalog rates without OpenAI subscription overrides.
     #[default]
     Api,
+    /// No catalog or cost conversion is available for this provider.
+    Unpriced,
     /// OpenAI OAuth / ChatGPT subscription upstream (`openai_oauth`).
     OpenaiSubscription {
         /// Whether this turn drew from included plan quota or overage credits.
@@ -71,6 +73,8 @@ impl PricingContext {
     ) -> Self {
         match kind {
             cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
+            cc_lb_storage_api::UpstreamKind::XaiApiKey
+            | cc_lb_storage_api::UpstreamKind::XaiOauth => Self::Unpriced,
             _ => Self::Api,
         }
     }
@@ -79,6 +83,12 @@ impl PricingContext {
         match label {
             Some(kind) if kind.eq_ignore_ascii_case("openai_oauth") => {
                 Self::OpenaiSubscription { funding }
+            }
+            Some(kind)
+                if kind.eq_ignore_ascii_case("xai_api_key")
+                    || kind.eq_ignore_ascii_case("xai_oauth") =>
+            {
+                Self::Unpriced
             }
             _ => Self::Api,
         }

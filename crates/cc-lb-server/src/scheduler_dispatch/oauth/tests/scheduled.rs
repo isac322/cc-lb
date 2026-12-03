@@ -42,6 +42,74 @@ fn set_token_endpoint(fixture: &mut DispatchFixture, endpoint: Url) {
 }
 
 #[tokio::test]
+async fn xai_refresh_rotates_the_token_and_stops_on_invalid_grant() {
+    use crate::scheduler_dispatch::http::with_xai_test_token_endpoint;
+    use cc_lb_oauth_protocol::GeminiOAuthProfile;
+
+    let mut fixture = DispatchFixture::new().await;
+    fixture.dispatch.replica_id = Some(Uuid::new_v4());
+    let (endpoint, calls, server) = token_server(
+        StatusCode::OK,
+        r#"{"access_token":"new-xai-access","refresh_token":"new-xai-refresh","expires_in":3600}"#,
+    )
+    .await;
+    let upstream = create_usage_poll_upstream(
+        &fixture,
+        UpstreamKind::XaiOauth,
+        GeminiOAuthProfile::GeminiCli,
+        endpoint.clone(),
+        "old-xai-access",
+    )
+    .await;
+    let job =
+        OAuthRefreshJob::with_expected_generation(upstream.id, upstream.oauth_token_generation);
+    let result =
+        with_xai_test_token_endpoint(endpoint, fixture.dispatch.dispatch_oauth_refresh(job)).await;
+    assert_eq!(result.expect("refresh"), JobOutcome::Done);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+
+    let rotated = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+        .await
+        .expect("read credentials")
+        .expect("upstream");
+    assert_eq!(
+        rotated.oauth_token_generation,
+        upstream.oauth_token_generation + 1
+    );
+    let bundle = crate::scheduler_dispatch::http::decrypt_bundle(&rotated, fixture.aead.as_ref())
+        .expect("decrypt");
+    assert_eq!(bundle.access_token, "new-xai-access");
+    assert_eq!(bundle.refresh_token, "new-xai-refresh");
+
+    let (endpoint, calls, server) =
+        token_server(StatusCode::BAD_REQUEST, r#"{"error":"invalid_grant"}"#).await;
+    let job = OAuthRefreshJob::with_expected_generation(rotated.id, rotated.oauth_token_generation);
+    let result =
+        with_xai_test_token_endpoint(endpoint, fixture.dispatch.dispatch_oauth_refresh(job)).await;
+    assert_eq!(result.expect("terminal response"), JobOutcome::Skip);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+    let failed = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+        .await
+        .expect("read credentials")
+        .expect("upstream");
+    assert_eq!(failed.last_apply_error.as_deref(), Some("status_400"));
+    assert_eq!(
+        failed.oauth_token_generation,
+        rotated.oauth_token_generation
+    );
+    assert!(
+        !fixture
+            .dispatch
+            .list_oauth_refresh_watchdog_upstream_ids()
+            .await
+            .expect("watchdog candidates")
+            .contains(&upstream.id)
+    );
+}
+
+#[tokio::test]
 async fn terminal_refresh_stops_dispatch_watchdog_and_replacement_dispatch() {
     for (status, body, reason) in [
         (

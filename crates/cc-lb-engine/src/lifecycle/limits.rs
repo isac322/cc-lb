@@ -74,6 +74,7 @@ impl LimitRequest {
                     | ProviderCapability::OpenaiModels
                     | ProviderCapability::GeminiModels
                     | ProviderCapability::GeminiOpenaiModels
+                    | ProviderCapability::XaiModels
                     | ProviderCapability::OpenaiModerations
                     | ProviderCapability::OpenaiCodexAuxiliary
             )

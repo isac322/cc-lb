@@ -97,6 +97,7 @@ pub fn classify_billing_stop(
                 _ => None,
             }
         }
+        cc_lb_storage_api::Provider::Xai => None,
     }
 }
 

@@ -211,6 +211,8 @@ fn upstream_kind_label(kind: UpstreamKind) -> &'static str {
         UpstreamKind::GeminiOauth => "gemini_oauth",
         UpstreamKind::VertexApiKey => "vertex_key",
         UpstreamKind::VertexCredential => "vertex_credential",
+        UpstreamKind::XaiApiKey => "xai_api_key",
+        UpstreamKind::XaiOauth => "xai_oauth",
     }
 }
 

@@ -274,7 +274,10 @@ pub(super) fn make_stream_error_frame(
 ) -> Bytes {
     let frame = if matches!(
         capability,
-        ProviderCapability::OpenaiResponses | ProviderCapability::OpenaiResponsesCompact
+        ProviderCapability::OpenaiResponses
+            | ProviderCapability::OpenaiResponsesCompact
+            | ProviderCapability::XaiResponses
+            | ProviderCapability::XaiResponsesCompact
     ) {
         make_responses_failed_frame(context, error_type, message)
     } else {
@@ -627,6 +630,8 @@ pub(crate) fn keepalive_event_reaches_upstream_terminal(
                     capability,
                     ProviderCapability::OpenaiResponses
                         | ProviderCapability::OpenaiResponsesCompact
+                        | ProviderCapability::XaiResponses
+                        | ProviderCapability::XaiResponsesCompact
                 ) || (value.get("message").is_some_and(Value::is_string)
                     && value
                         .get("code")
@@ -901,6 +906,49 @@ pub(super) async fn collect_error_response(response: Response<Body>) -> Collecte
             headers
         },
         body: collect_terminal_error_body(body).await,
+    }
+}
+
+fn xai_incorrect_api_key(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Error<'a> {
+        #[serde(borrow)]
+        code: std::borrow::Cow<'a, str>,
+        #[serde(borrow)]
+        error: std::borrow::Cow<'a, str>,
+    }
+    sonic_rs::from_slice::<Error<'_>>(body).is_ok_and(|body| {
+        body.code == "invalid-argument" && body.error.starts_with("Incorrect API key provided")
+    })
+}
+
+pub(super) async fn collect_xai_bad_request(
+    response: &mut Response<Body>,
+    capability: ProviderCapability,
+) -> Option<CollectedResponse> {
+    if capability.provider() != cc_lb_domain::Provider::Xai
+        || response.status() != StatusCode::BAD_REQUEST
+    {
+        return None;
+    }
+    let collected =
+        collect_error_response(std::mem::replace(response, Response::new(Body::empty()))).await;
+    let rejected = collected.body.as_deref().is_some_and(|body| {
+        crate::usage_decoder::decode_full_body(
+            &collected.headers,
+            body,
+            ERROR_BODY_COLLECT_CAP_BYTES,
+        )
+        .ok()
+        .flatten()
+        .as_deref()
+        .is_some_and(xai_incorrect_api_key)
+    });
+    if rejected {
+        Some(collected)
+    } else {
+        *response = response_from_collected(collected, capability);
+        None
     }
 }
 

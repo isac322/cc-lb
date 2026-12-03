@@ -250,7 +250,9 @@ impl UpstreamDialect for ProviderDialect {
         builder: &mut ShapedRequestBuilder,
     ) -> Result<ShapedRequest, DialectError> {
         match upstream {
-            Upstream::OpenaiDirect { .. } | Upstream::GeminiDirect { .. } => {}
+            Upstream::OpenaiDirect { .. }
+            | Upstream::GeminiDirect { .. }
+            | Upstream::XaiDirect { .. } => {}
             Upstream::AnthropicDirect { .. } => {
                 return Err(DialectError::UnsupportedRequest {
                     reason: "provider-native test requires an OpenAI or Gemini upstream".to_owned(),

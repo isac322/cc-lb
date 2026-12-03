@@ -101,6 +101,7 @@ pub fn provider_scope_error_response(
         cc_lb_domain::Provider::Anthropic => ProviderCapability::AnthropicMessages,
         cc_lb_domain::Provider::Openai => ProviderCapability::OpenaiResponses,
         cc_lb_domain::Provider::Gemini => ProviderCapability::GeminiGenerateContent,
+        cc_lb_domain::Provider::Xai => ProviderCapability::XaiResponses,
     };
     provider_error_response(capability, status, error_type, message, None)
 }

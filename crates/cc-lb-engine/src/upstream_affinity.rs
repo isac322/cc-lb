@@ -42,6 +42,7 @@ pub(crate) const fn affinity_provider(capability: ProviderCapability) -> &'stati
         cc_lb_domain::Provider::Anthropic => ANTHROPIC_PROVIDER,
         cc_lb_domain::Provider::Openai => OPENAI_PROVIDER,
         cc_lb_domain::Provider::Gemini => GEMINI_PROVIDER,
+        cc_lb_domain::Provider::Xai => "xai",
     }
 }
 
@@ -75,7 +76,10 @@ pub(crate) fn request_observes_response_affinity(
         // send `store: false` and still pin the follow-up to the owning
         // account (encrypted reasoning items are account-scoped), so the id
         // is observed regardless of `store`.
-        ProviderCapability::OpenaiResponses | ProviderCapability::OpenaiResponsesCompact => true,
+        ProviderCapability::OpenaiResponses
+        | ProviderCapability::OpenaiResponsesCompact
+        | ProviderCapability::XaiResponses
+        | ProviderCapability::XaiResponsesCompact => true,
         ProviderCapability::GeminiCachedContentsCreate => true,
         _ => false,
     }
@@ -110,7 +114,9 @@ pub(crate) fn extract_request_affinity_keys_with_scope(
         }
         ProviderCapability::OpenaiResponses
         | ProviderCapability::OpenaiResponsesInputTokens
-        | ProviderCapability::OpenaiResponsesCompact => {
+        | ProviderCapability::OpenaiResponsesCompact
+        | ProviderCapability::XaiResponses
+        | ProviderCapability::XaiResponsesCompact => {
             if let Some(object) = value.as_object() {
                 collector.openai_response_reference(object.get("previous_response_id"))?;
                 collector.reference(
@@ -187,7 +193,10 @@ pub(crate) fn extract_response_affinity_keys(
     let mut collector = KeyCollector::new(capability, principal_id);
     match capability {
         ProviderCapability::AnthropicMessages => collector.anthropic_message(value)?,
-        ProviderCapability::OpenaiResponses | ProviderCapability::OpenaiResponsesCompact => {
+        ProviderCapability::OpenaiResponses
+        | ProviderCapability::OpenaiResponsesCompact
+        | ProviderCapability::XaiResponses
+        | ProviderCapability::XaiResponsesCompact => {
             collector.openai_response(value)?;
         }
         ProviderCapability::GeminiCachedContentsCreate => {
@@ -242,6 +251,8 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
         ProviderCapability::AnthropicMessages
             | ProviderCapability::OpenaiResponses
             | ProviderCapability::OpenaiResponsesCompact
+            | ProviderCapability::XaiResponses
+            | ProviderCapability::XaiResponsesCompact
     ) {
         return Ok(Vec::new());
     }
@@ -268,7 +279,10 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
             )?;
         }
         (
-            ProviderCapability::OpenaiResponses | ProviderCapability::OpenaiResponsesCompact,
+            ProviderCapability::OpenaiResponses
+            | ProviderCapability::OpenaiResponsesCompact
+            | ProviderCapability::XaiResponses
+            | ProviderCapability::XaiResponsesCompact,
             Some(event_type),
         ) if event_type.starts_with(OPENAI_RESPONSE_EVENT_PREFIX) => {
             if let Some(response) = value.get("response") {

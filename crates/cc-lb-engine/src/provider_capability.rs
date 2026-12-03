@@ -37,6 +37,10 @@ pub(crate) enum ProviderCapability {
     GeminiOpenaiEmbeddings,
     GeminiOpenaiImages,
     GeminiOpenaiModels,
+    XaiResponses,
+    XaiResponsesCompact,
+    XaiChatCompletions,
+    XaiModels,
 }
 
 /// Wire-level usage formats, independent of the credential used to dispatch.
@@ -87,16 +91,27 @@ impl ProviderCapability {
             | Self::GeminiOpenaiEmbeddings
             | Self::GeminiOpenaiImages
             | Self::GeminiOpenaiModels => Provider::Gemini,
+            Self::XaiResponses
+            | Self::XaiResponsesCompact
+            | Self::XaiChatCompletions
+            | Self::XaiModels => Provider::Xai,
         }
+    }
+
+    pub(crate) const fn is_chat_completions_wire(self) -> bool {
+        matches!(self, Self::OpenaiChatCompletions | Self::XaiChatCompletions)
     }
 
     pub(crate) const fn usage_shape(self) -> UsageShape {
         match self {
             Self::AnthropicMessages => UsageShape::AnthropicMessages,
-            Self::OpenaiResponses | Self::OpenaiResponsesCompact => UsageShape::OpenaiResponses,
-            Self::OpenaiChatCompletions | Self::GeminiOpenaiChatCompletions => {
-                UsageShape::OpenaiChatCompletions
-            }
+            Self::OpenaiResponses
+            | Self::OpenaiResponsesCompact
+            | Self::XaiResponses
+            | Self::XaiResponsesCompact => UsageShape::OpenaiResponses,
+            Self::OpenaiChatCompletions
+            | Self::GeminiOpenaiChatCompletions
+            | Self::XaiChatCompletions => UsageShape::OpenaiChatCompletions,
             Self::OpenaiCompletions => UsageShape::OpenaiCompletions,
             Self::OpenaiEmbeddings | Self::GeminiOpenaiEmbeddings => UsageShape::OpenaiEmbeddings,
             Self::OpenaiAudioTranscriptions | Self::OpenaiAudio => UsageShape::OpenaiAudio,
@@ -119,7 +134,8 @@ impl ProviderCapability {
             | Self::GeminiPredict
             | Self::GeminiModels
             | Self::GeminiOpenaiImages
-            | Self::GeminiOpenaiModels => UsageShape::None,
+            | Self::GeminiOpenaiModels
+            | Self::XaiModels => UsageShape::None,
         }
     }
 }
@@ -134,7 +150,11 @@ pub(crate) fn classify(
     use ProviderCapability as C;
     let legacy = if method == Method::POST {
         match path {
-            "/v1/responses" => Some(C::OpenaiResponses),
+            "/v1/responses" => Some(if scope == Some(Provider::Xai) {
+                C::XaiResponses
+            } else {
+                C::OpenaiResponses
+            }),
             "/v1/messages" => Some(C::AnthropicMessages),
             "/v1/messages/count_tokens" => Some(C::AnthropicCountTokens),
             path if legacy_gemini_action(path, "countTokens") => Some(C::GeminiCountTokens),
@@ -154,6 +174,12 @@ pub(crate) fn classify(
             .then_some(capability);
     }
     match scope? {
+        Provider::Xai => match (method, path) {
+            (&Method::POST, "/v1/responses/compact") => Some(C::XaiResponsesCompact),
+            (&Method::POST, "/v1/chat/completions") => Some(C::XaiChatCompletions),
+            (&Method::GET, path) if model_catalog(path, "/v1/models", false) => Some(C::XaiModels),
+            _ => None,
+        },
         Provider::Anthropic => match (method, path) {
             (&Method::GET, path) if model_catalog(path, "/v1/models", false) => {
                 Some(C::AnthropicModels)
@@ -247,6 +273,45 @@ pub(crate) fn safe_openai_resource_path(path: &str) -> bool {
 /// Returns whether an HTTP route supports Gemini without an explicit provider scope.
 pub fn is_unscoped_gemini_http_route(method: &Method, path: &str) -> bool {
     classify(method, path, None).is_some_and(|capability| capability.provider() == Provider::Gemini)
+}
+
+/// Returns whether a path relative to the `/xai` scope supports this method.
+pub fn is_xai_http_route(method: &Method, path: &str) -> bool {
+    classify(method, path, Some(Provider::Xai)).is_some()
+}
+
+#[cfg(test)]
+#[test]
+fn xai_scope_classifies_only_xai_native_operations() {
+    use ProviderCapability as C;
+    for (method, path, expected) in [
+        (Method::POST, "/v1/responses", C::XaiResponses),
+        (
+            Method::POST,
+            "/v1/responses/compact",
+            C::XaiResponsesCompact,
+        ),
+        (Method::POST, "/v1/chat/completions", C::XaiChatCompletions),
+        (Method::GET, "/v1/models", C::XaiModels),
+        (Method::GET, "/v1/models/grok-model", C::XaiModels),
+    ] {
+        assert_eq!(classify(&method, path, Some(Provider::Xai)), Some(expected));
+        assert_ne!(
+            classify(&method, path, Some(Provider::Openai)),
+            Some(expected)
+        );
+    }
+    assert_eq!(
+        classify(&Method::POST, "/v1/responses", None),
+        Some(C::OpenaiResponses)
+    );
+    assert!(!is_xai_http_route(&Method::GET, "/v1/responses"));
+    assert!(!is_xai_http_route(
+        &Method::POST,
+        "/v1/responses/input_tokens"
+    ));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/models/a/b"));
+    assert!(!is_xai_http_route(&Method::POST, "/v1/messages"));
 }
 
 fn openai_stored_or_account_owned(method: &Method, path: &str) -> bool {

@@ -155,7 +155,7 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
     };
     for slice in slices {
         let slice_context = match pricing_context {
-            PricingContext::Api => PricingContext::Api,
+            PricingContext::Api | PricingContext::Unpriced => pricing_context,
             PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
             },
@@ -1163,6 +1163,9 @@ fn resolve_admission_rates_for_context<T>(
     use_image_rates: bool,
     compute_gross_input: impl FnOnce(Option<&BTreeMap<u64, ThresholdBand>>) -> (T, u64),
 ) -> Option<ResolvedAdmissionRates<T>> {
+    if pricing_context == PricingContext::Unpriced {
+        return None;
+    }
     let normalized = normalize_model_id(model);
     let Some((model_key, base_pricing)) = snapshot
         .models

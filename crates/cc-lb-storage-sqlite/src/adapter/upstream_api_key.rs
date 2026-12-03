@@ -1073,6 +1073,7 @@ fn provider_as_str(provider: Provider) -> &'static str {
         Provider::Anthropic => "anthropic",
         Provider::Openai => "openai",
         Provider::Gemini => "gemini",
+        Provider::Xai => "xai",
     }
 }
 
@@ -1081,6 +1082,7 @@ fn parse_provider(value: &str) -> Option<Provider> {
         "anthropic" => Some(Provider::Anthropic),
         "openai" => Some(Provider::Openai),
         "gemini" => Some(Provider::Gemini),
+        "xai" => Some(Provider::Xai),
         _ => None,
     }
 }

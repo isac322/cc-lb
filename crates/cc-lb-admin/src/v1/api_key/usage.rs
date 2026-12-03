@@ -132,6 +132,12 @@ pub(crate) async fn get_upstream_usage(
                 .as_ref()
                 .and_then(|details| details.project_id.clone()),
         ),
+        UpstreamKind::XaiApiKey | UpstreamKind::XaiOauth => {
+            return Err(bad_request(
+                "usage_unsupported_kind",
+                "Provider usage reports are not available for xAI upstreams.",
+            ));
+        }
         UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => (
             Provenance::estimated(None),
             None,

@@ -26,6 +26,12 @@ pub enum Upstream {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_url: Option<Url>,
     },
+    /// Direct xAI endpoint.
+    XaiDirect {
+        /// Operator-configured base URL override for this upstream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_url: Option<Url>,
+    },
 }
 
 /// Provider implemented by an upstream.
@@ -38,6 +44,8 @@ pub enum Provider {
     Openai,
     /// Gemini API provider.
     Gemini,
+    /// xAI API provider.
+    Xai,
 }
 
 /// Reconciled identity bound to one selected upstream's plugin dialect.
@@ -93,6 +101,10 @@ pub enum UpstreamKind {
     VertexApiKey,
     /// Gemini Vertex AI credential upstream.
     VertexCredential,
+    /// xAI API-key upstream.
+    XaiApiKey,
+    /// xAI OAuth subscription upstream.
+    XaiOauth,
 }
 impl UpstreamKind {
     /// Returns the provider implemented by this upstream.
@@ -104,6 +116,7 @@ impl UpstreamKind {
             | Self::GeminiOauth
             | Self::VertexApiKey
             | Self::VertexCredential => Provider::Gemini,
+            Self::XaiApiKey | Self::XaiOauth => Provider::Xai,
         }
     }
 
@@ -113,9 +126,12 @@ impl UpstreamKind {
             Self::AnthropicApiKey
             | Self::OpenaiApiKey
             | Self::GeminiApiKey
+            | Self::XaiApiKey
             | Self::VertexApiKey
             | Self::VertexCredential => CredentialKind::ApiKey,
-            Self::AnthropicOauth | Self::OpenaiOauth | Self::GeminiOauth => CredentialKind::Oauth,
+            Self::AnthropicOauth | Self::OpenaiOauth | Self::GeminiOauth | Self::XaiOauth => {
+                CredentialKind::Oauth
+            }
         }
     }
 
@@ -130,6 +146,8 @@ impl UpstreamKind {
             Self::GeminiOauth => "gemini_oauth",
             Self::VertexApiKey => "vertex_api_key",
             Self::VertexCredential => "vertex_credential",
+            Self::XaiApiKey => "xai_api_key",
+            Self::XaiOauth => "xai_oauth",
         }
     }
 }

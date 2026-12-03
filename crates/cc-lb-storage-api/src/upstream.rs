@@ -18,9 +18,10 @@ pub fn credential_failure_is_terminal(kind: UpstreamKind, reason: Option<&str>) 
         UpstreamKind::VertexCredential => {
             cc_lb_domain::vertex_credential_requires_replacement(reason)
         }
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
-            cc_lb_oauth_protocol::refresh_requires_reconnect(reason)
-        }
+        UpstreamKind::AnthropicOauth
+        | UpstreamKind::OpenaiOauth
+        | UpstreamKind::GeminiOauth
+        | UpstreamKind::XaiOauth => cc_lb_oauth_protocol::refresh_requires_reconnect(reason),
         _ => false,
     }
 }

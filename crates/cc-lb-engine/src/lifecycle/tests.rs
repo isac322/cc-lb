@@ -6165,6 +6165,9 @@ async fn scoped_unsupported_operations_use_provider_errors_and_one_terminal_even
                 assert!(body["error"]["param"].is_null());
                 assert!(body.get("type").is_none());
             }
+            Provider::Xai => {
+                assert_eq!(body["error"]["type"], "operation_not_supported");
+            }
             Provider::Gemini => {
                 assert_eq!(body["error"]["code"], 404);
                 assert_eq!(body["error"]["status"], "NOT_FOUND");
