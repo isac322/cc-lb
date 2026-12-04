@@ -16,7 +16,6 @@ export type PoolQuotaChartRow = {
 /** Latest pool utilization per window (0-100 used), for legends. */
 export type PoolQuotaLatest = Record<PoolQuotaWindow, number | null>;
 export interface PoolQuotaObservation {
-  observedAtUnixSecs: number | null;
   stale: boolean;
 }
 
@@ -393,25 +392,17 @@ export function poolQuotaResponseLatest(
   return latest;
 }
 
-/** Current provider observation age, independent of historical aggregate lots. */
+/** Whether any visible window's current reading comes from a stale upstream. */
 export function poolQuotaResponseObservation(
   windows: readonly PoolHistoryWindowResponse[] | undefined,
   visibleWindows: readonly PoolQuotaWindow[],
 ): PoolQuotaObservation {
-  let observedAtUnixSecs: number | null = null;
-  let stale = false;
-  for (const entry of windows ?? []) {
-    if (!visibleWindows.includes(entry.window)) continue;
-    const current = entry.latest;
-    const oldest = current?.oldest_observed_at_unix_millis;
-    if (oldest != null) {
-      const secs = oldest / 1000;
-      observedAtUnixSecs =
-        observedAtUnixSecs == null ? secs : Math.min(observedAtUnixSecs, secs);
-    }
-    if ((current?.stale_upstreams ?? 0) > 0) stale = true;
-  }
-  return { observedAtUnixSecs, stale };
+  const stale = (windows ?? []).some(
+    (entry) =>
+      visibleWindows.includes(entry.window) &&
+      (entry.latest?.stale_upstreams ?? 0) > 0,
+  );
+  return { stale };
 }
 
 /**
@@ -466,13 +457,12 @@ export function missingCapacityUpstreams(
 }
 
 /**
- * Age of the provider data behind the pool: the oldest `observed_at` across
- * every pool-window lot, and whether any lot is stale (by state, or older
- * than the server's staleness limit).
+ * Whether the provider data behind the pool is stale: any lot stale by state,
+ * or the oldest lot older than the server's staleness limit.
  */
 export function oldestProviderObservation(
   aggregate: AggregateResponse | undefined,
-): { observedAtUnixSecs: number | null; stale: boolean } {
+): PoolQuotaObservation {
   let oldest: number | null = null;
   let stale = false;
   for (const window of aggregateWindowKeys(aggregate?.windows)) {
@@ -494,7 +484,7 @@ export function oldestProviderObservation(
   ) {
     stale = true;
   }
-  return { observedAtUnixSecs: oldest, stale };
+  return { stale };
 }
 
 /** "2d 4h" / "3h 12m" / "8m": the two largest units, rounded down, at least 1m. */
@@ -519,11 +509,4 @@ export function formatResetIn(
   if (secs <= 0) return compact ? 'Passed' : 'reset time passed';
   const duration = formatDuration(secs);
   return compact ? duration : `resets in ${duration}`;
-}
-
-/** "just now" under a minute, else "12m ago" / "1d 19h ago". */
-export function formatAgo(unixSecs: number, nowUnixSecs: number): string {
-  const secs = nowUnixSecs - unixSecs;
-  if (secs < 60) return 'just now';
-  return `${formatDuration(secs)} ago`;
 }

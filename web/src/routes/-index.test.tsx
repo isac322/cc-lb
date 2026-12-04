@@ -1324,7 +1324,6 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          expect(within(card).getByText('Provider data 2m ago')).toBeDefined();
           if (surface === 'compact') {
             expect(
               card.querySelector('[data-slot="provider-pool-headline"]')
@@ -1348,7 +1347,6 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          expect(within(card).getByText('Provider data 3m ago')).toBeDefined();
           expect(within(card).queryByText('Stale reading')).toBeNull();
           if (surface === 'compact') {
             expect(
@@ -1421,7 +1419,6 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          expect(within(card).getByText('Provider data 10m ago')).toBeDefined();
           expect(within(card).getByText('Stale reading')).toBeDefined();
           if (surface === 'full') {
             expect(card.textContent).toContain('1 snapshots ·');
@@ -1519,7 +1516,7 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="provider-pool-headline"]')?.textContent,
       ).toBe('23%used');
-      expect(within(card).getByText('Provider data just now')).toBeDefined();
+      expect(card.textContent).not.toContain('Provider data');
       expect(within(card).queryByText('Stale reading')).toBeNull();
       expect(
         within(card).getByText('No timeline data yet for this range'),
@@ -1565,7 +1562,6 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('31%');
-      expect(within(card).getByText('Provider data 10m ago')).toBeDefined();
       expect(within(card).getByText('Stale reading').className).toContain(
         'text-warn-text',
       );
@@ -1631,7 +1627,6 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('64%');
-      expect(within(card).getByText('Provider data just now')).toBeDefined();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
       ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
@@ -1652,7 +1647,6 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('23%');
-      expect(within(card).getByText('Provider data just now')).toBeDefined();
       expect(within(card).queryByText('Stale reading')).toBeNull();
       expect(
         within(card).getByText('No timeline data yet for this range'),
@@ -1671,7 +1665,6 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('31%');
-      expect(within(card).getByText('Provider data 10m ago')).toBeDefined();
       expect(within(card).getByText('Stale reading').className).toContain(
         'text-warn-text',
       );
@@ -1699,7 +1692,6 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('64%');
-      expect(within(card).getByText('Provider data just now')).toBeDefined();
       expect(within(card).queryByText('Stale reading')).toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),

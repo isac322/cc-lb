@@ -6,7 +6,6 @@ import type {
 } from '../lib/api';
 import {
   buildPoolQuotaChartData,
-  formatAgo,
   formatResetIn,
   freshProviderPoolQuotaChartData,
   latestPoolQuotaSnapshotUnix,
@@ -762,7 +761,7 @@ describe('missingCapacityUpstreams', () => {
 });
 
 describe('poolQuotaResponseObservation', () => {
-  it('uses the oldest eligible live observation, not the newest contributor or history', () => {
+  it('reports stale only when a visible window has a stale upstream', () => {
     const windows = [
       { window: 'gemini_5h', oldest: 900, stale: 0 },
       { window: 'third_party_7d', oldest: 300, stale: 1 },
@@ -783,22 +782,11 @@ describe('poolQuotaResponseObservation', () => {
     });
     expect(
       poolQuotaResponseObservation(windows, ['gemini_5h', 'third_party_7d']),
-    ).toEqual({ observedAtUnixSecs: 300, stale: true });
+    ).toEqual({ stale: true });
     expect(poolQuotaResponseObservation(windows, ['gemini_5h'])).toEqual({
-      observedAtUnixSecs: 900,
       stale: false,
     });
-  });
-
-  it('does not infer observation age from a latest snapshot timestamp', () => {
-    expect(
-      poolQuotaResponseObservation(
-        [historyWindow('5h', [[1_000, 40]])],
-        ['5h'],
-      ),
-    ).toEqual({ observedAtUnixSecs: null, stale: false });
     expect(poolQuotaResponseObservation(undefined, ['5h'])).toEqual({
-      observedAtUnixSecs: null,
       stale: false,
     });
   });
@@ -818,17 +806,16 @@ describe('oldestProviderObservation', () => {
     };
   }
 
-  it('reports the oldest observation across pool windows', () => {
+  it('stays fresh while every lot is within the staleness limit', () => {
     const result = oldestProviderObservation(
       aggregate({
         '5h': [observed('a', 900), observed('b', null)],
         '7d': [observed('a', 700)],
-        '7d_opus': [observed('c', 100)],
       }),
     );
-    expect(result).toEqual({ observedAtUnixSecs: 700, stale: false });
+    expect(result).toEqual({ stale: false });
   });
-  it('includes Gemini and third-party observations without letting a newer window hide an old one', () => {
+  it('lets an old Gemini or third-party lot mark the pool stale even when other windows are newer', () => {
     const result = oldestProviderObservation({
       ...aggregate({
         gemini_5h: [observed('a', 1000)],
@@ -839,7 +826,7 @@ describe('oldestProviderObservation', () => {
       now_unix_secs: 1000,
       max_staleness_secs: 300,
     });
-    expect(result).toEqual({ observedAtUnixSecs: 300, stale: true });
+    expect(result).toEqual({ stale: true });
   });
 
   it('marks the data stale by lot state or by the staleness limit', () => {
@@ -853,10 +840,7 @@ describe('oldestProviderObservation', () => {
       now_unix_secs: 1000,
       max_staleness_secs: 300,
     };
-    expect(oldestProviderObservation(old)).toEqual({
-      observedAtUnixSecs: 100,
-      stale: true,
-    });
+    expect(oldestProviderObservation(old)).toEqual({ stale: true });
   });
 });
 
@@ -883,13 +867,5 @@ describe('formatResetIn', () => {
     expect(formatResetIn(2 * 86400 + 4 * 3600 + 59 * 60, 0, compact)).toBe(
       '2d 4h',
     );
-  });
-});
-
-describe('formatAgo', () => {
-  it('says just now under a minute, then the two largest units', () => {
-    expect(formatAgo(100, 130)).toBe('just now');
-    expect(formatAgo(0, 12 * 60)).toBe('12m ago');
-    expect(formatAgo(0, 86400 + 19 * 3600 + 5)).toBe('1d 19h ago');
   });
 });

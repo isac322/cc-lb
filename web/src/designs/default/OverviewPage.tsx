@@ -92,7 +92,6 @@ import {
 import { categoricalColor, getWindowColor } from '../../lib/colors';
 import {
   type CreditPlotRow,
-  formatCreditAxisTick,
   hasCreditHistory,
   mergeCreditChartRows,
 } from '../../lib/creditHistory';
@@ -143,7 +142,6 @@ import { useRequestEventsFeed } from '../../lib/useRequestEventsFeed';
 import { PrincipalUsageRow } from '../../overview/PrincipalUsageRow';
 import {
   buildPoolQuotaChartData,
-  formatAgo,
   formatResetIn,
   freshProviderPoolQuotaChartData,
   latestPoolQuotaSnapshotUnix,
@@ -1428,24 +1426,7 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
                   {`Capacity unknown for ${formatCount(missingCapacity)} upstream${missingCapacity === 1 ? '' : 's'}`}
                 </span>
               ) : null}
-              {provider.observedAtUnixSecs != null && serverNow != null ? (
-                <span
-                  className="inline-flex items-center gap-1.5"
-                  title={formatMonthDayTime(
-                    provider.observedAtUnixSecs,
-                    timeZone,
-                  )}
-                >
-                  {`Provider data ${formatAgo(provider.observedAtUnixSecs, serverNow)}`}
-                  {provider.stale ? (
-                    <Badge tone="warn">Stale reading</Badge>
-                  ) : null}
-                </span>
-              ) : null}
-              {chart.observation?.stale &&
-              provider.observedAtUnixSecs == null ? (
-                <Badge tone="warn">Stale reading</Badge>
-              ) : null}
+              {provider.stale ? <Badge tone="warn">Stale reading</Badge> : null}
               {proof ? <span>{proof}</span> : null}
             </>
           )}
@@ -1509,7 +1490,7 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
         data={(creditData ?? seriesData) as CreditPlotRow[]}
         margin={{
           top: 16,
-          right: creditData ? 52 : 8,
+          right: 8,
           bottom: 0,
           left: 0,
         }}
@@ -1546,13 +1527,11 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
           includeHidden
         />
         {creditData ? (
+          // The card prints the live balance above the chart; an axis here
+          // would only narrow the plot. The tooltip carries the exact value.
           <YAxis
-            {...CHART_AXIS}
             yAxisId="credits"
-            orientation="right"
-            tickFormatter={formatCreditAxisTick}
-            width={44}
-            tickMargin={8}
+            hide
             domain={['auto', 'auto']}
             allowDataOverflow={false}
           />
