@@ -5,6 +5,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { FederationIssuer, FederationRule } from '../../lib/api';
 import { FederationSetupPanel } from './FederationSetupPanel';
@@ -62,31 +63,62 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-test('renders agent prompt by default and switches between manual commands and admin setup', async () => {
-  render(<FederationSetupPanel issuers={issuers} rules={rules} />);
+test('renders agent prompt, preserves explicit Any enabled issuer, resets Copied on text change, and exposes Proxy URL in Admin setup', async () => {
+  const user = userEvent.setup();
+  const writeText = vi
+    .spyOn(navigator.clipboard, 'writeText')
+    .mockResolvedValue(undefined);
+  const { rerender } = render(
+    <FederationSetupPanel issuers={issuers} rules={rules} />,
+  );
 
   expect(screen.getByText('Client & agent setup')).toBeDefined();
   expect(screen.getByText('Workstation onboarding prompt')).toBeDefined();
   expect(screen.getByText(/https:\/\/accounts\.google\.com/)).toBeDefined();
 
-  // Copy prompt works via navigator.clipboard.
+  // Copy button shows Copied for current prompt, then resets when prompt changes.
   fireEvent.click(screen.getByRole('button', { name: 'Copy' }));
   await waitFor(() => {
-    expect(navigator.clipboard.writeText).toHaveBeenCalledTimes(1);
+    expect(writeText).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: 'Copied' })).toBeDefined();
   });
 
-  // Switch to Manual commands tab.
+  // Switch to Admin setup and confirm Copied state does not carry over and Proxy URL is editable.
+  fireEvent.click(screen.getByRole('radio', { name: 'Admin setup' }));
+  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
+  expect(screen.getByRole('button', { name: 'Copy' })).toBeDefined();
+
+  const proxyInput = screen.getByLabelText('Proxy URL') as HTMLInputElement;
+  fireEvent.change(proxyInput, {
+    target: { value: 'https://proxy-split.example.com:8443' },
+  });
+  expect(
+    screen.getByText(
+      /https:\/\/proxy-split\.example\.com:8443\/v1\/oauth\/token/,
+    ),
+  ).toBeDefined();
+
+  // Switch to Manual commands tab under User onboarding and verify manual snippets.
+  fireEvent.click(screen.getByRole('radio', { name: 'User onboarding' }));
   fireEvent.click(screen.getByRole('tab', { name: 'Manual commands' }));
   expect(
-    screen.getByText('1. Install cc-lb-auth (macOS / Linux)'),
+    screen.getByText('1a. Install cc-lb-auth (macOS / Linux)'),
+  ).toBeDefined();
+  expect(
+    screen.getByText('2b. Configure cc-lb-auth (Windows PowerShell)'),
   ).toBeDefined();
   expect(
     screen.getByText('3a. Claude Code (~/.claude/settings.json)'),
   ).toBeDefined();
 
-  // Switch audience to Admin setup and switch back to Agent prompt.
-  fireEvent.click(screen.getByRole('radio', { name: 'Admin setup' }));
+  // Switching back to Agent prompt and selecting "Any enabled issuer" persists across rerenders.
   fireEvent.click(screen.getByRole('tab', { name: 'Agent prompt' }));
-  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
-  expect(screen.getByText(/\/admin\/v1\/federation\/issuers/)).toBeDefined();
+  await user.click(screen.getByLabelText('Setup issuer'));
+  await user.click(
+    await screen.findByRole('option', { name: 'Any enabled issuer' }),
+  );
+  rerender(<FederationSetupPanel issuers={[...issuers]} rules={rules} />);
+  expect(
+    screen.getByText(/Issuer: configured cc-lb federation issuer/),
+  ).toBeDefined();
 });

@@ -14,15 +14,17 @@ Choose an IdP and gather its issuer and audience settings before registering it 
 |---|---|---|---|---|
 | **Cloudflare Access** | `https://<team>.cloudflareaccess.com` | `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` | Access Application Audience (`AUD`) tag | `assertion_command` (`cloudflared`) |
 | **Google Workspace** | `https://accounts.google.com` | Discovery (none) | Desktop/Native OAuth client ID | `oidc` (`cc-lb-auth login`) |
-| **Okta** | `https://<tenant>.okta.com/oauth2/default` | Discovery (none) | Native OIDC app client ID / API audience | `oidc` (`cc-lb-auth login`) |
+| **Okta** | `https://<tenant>.okta.com/oauth2/default` | Discovery (none) | Native OIDC app client ID (matches ID token `aud` default) | `oidc` (`cc-lb-auth login`) |
 | **Microsoft Entra ID** | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Discovery (none) | App registration client ID (public client enabled) | `oidc` (`cc-lb-auth login`) |
 | **GitHub Actions (WIF)** | `https://token.actions.githubusercontent.com` | Discovery (none) | Your `cc-lb` audience string (e.g. proxy URL) | `assertion_file` / direct RFC 7523 POST |
-| **Kubernetes / GCP / AWS** | Cluster or cloud OIDC issuer URL | Discovery or `inline_jwks` | Projected audience string | `assertion_file` |
+| **Kubernetes / GCP / AWS** | Cluster or cloud OIDC issuer URL | Discovery or `inline_jwks` | Projected audience string | `assertion_command` (K8s symlink-safe) or regular rotated `assertion_file` |
 
-Notes:
-- For interactive OIDC (`oidc` profiles), create a **Public / Native Desktop client** with PKCE loopback redirect (`http://127.0.0.1`) or RFC 8628 Device Authorization enabled.
-- External identity uniqueness is keyed by `(issuer_url, sub)`. Claims matching `email` or `email_domain` require `email_verified == true` unless `allow_unverified_email = true` is explicitly set on the rule.
-- Public signing certificates from the IdP are fetched dynamically via OIDC Discovery (`jwks_uri`) or explicit `jwks_uri` / `inline_jwks`, and `cc-lb`'s Ed25519 token-signing keys are managed automatically on startup and via key rotation.
+Important notes:
+- **Interactive OIDC (`oidc` profiles)**: Create a **Public / Native Desktop client** with PKCE loopback redirect (`http://127.0.0.1`) or RFC 8628 Device Authorization enabled. By default, `cc-lb-auth` exchanges the OIDC ID token (for Okta and similar providers, set `audiences` on `cc-lb` to that native app's client ID).
+- **Identity key and verified email**: External identity uniqueness is keyed by `(issuer_url, sub)`. Claims matching `email` or `email_domain` require `email_verified == true` unless `allow_unverified_email = true` is explicitly set on the rule.
+  - **Cloudflare Access tokens**: Standard Cloudflare Access application JWTs include `sub` and `email`, but omit `email_verified`. Either match on `sub_exact` / `sub_prefix` or explicitly set `allow_unverified_email = true` when your Cloudflare Access policy enforces verified identity upstream.
+- **Kubernetes projected ServiceAccount tokens**: Standard Kubernetes projected token mounts use an `AtomicWriter` symlink (`..data`), and on Unix `cc-lb-auth` opens `assertion_file` with `O_NOFOLLOW`. Instead of pointing `assertion_file` at a symlinked projected mount, use `assertion_command` (for example reading the projected file via a trusted command) or copy rotated tokens into a non-symlink regular file.
+- **Signing keys lifecycle**: Public IdP keys are fetched dynamically via OIDC Discovery (`jwks_uri`), explicit `jwks_uri`, or `inline_jwks`. On a clean `cc-lb` deployment, the first active Ed25519 token-signing key is minted automatically on demand during the first successful token exchange (or proactively via `POST /admin/v1/federation/signing-keys/rotate`).
 
 ---
 
@@ -34,15 +36,20 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 
 1. Open **Federation** in the Admin Web UI and click **Add issuer**.
 2. Enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access).
-3. Click **Add rule**, choose `jit_human` (auto-provisions human principals on first exchange) or `explicit_principal` (binds to an existing principal), configure claim filters (for example `email_domain` or `groups_any`), and set `token_ttl_secs` (1–3600, default `900`).
+3. Click **Add rule**, choose `jit_human` (auto-provisions human principals on first exchange) or `explicit_principal` (binds to an existing principal), configure claim filters, and set `token_ttl_secs` (1–3600, default `900`).
 4. Use the **Client & agent setup** panel on the same page to copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
 
 ### Option B: Admin REST API (`curl`)
 
+Example using Cloudflare Access with explicit `allow_unverified_email: true` (or replace with `sub_exact`):
+
 ```bash
 export ADMIN_URL="https://admin.example.com"
-# Expects CC_LB_ADMIN_TOKEN in environment (do not print or commit secrets).
+export PROXY_URL="https://proxy.example.com"
+# Expects CC_LB_ADMIN_TOKEN in environment (never echo secrets).
 
+# Create an issuer (to update an existing issuer instead, call PATCH /admin/v1/federation/issuers/<id>
+# with If-Match: W/"<revision>").
 ISSUER_ID="$(
   curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/issuers" \
     -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
@@ -61,8 +68,11 @@ curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
   -H "content-type: application/json" \
   -d "{
     \"issuer_id\": \"$ISSUER_ID\",
-    \"name\": \"eng-jit-human\",
-    \"match_claims\": { \"email_domain\": \"example.com\" },
+    \"name\": \"cf-eng-jit\",
+    \"match_claims\": {
+      \"email_domain\": \"example.com\",
+      \"allow_unverified_email\": true
+    },
     \"mapping_mode\": \"jit_human\",
     \"jit_template\": {
       \"name_prefix\": \"fed-\",
@@ -73,6 +83,10 @@ curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
     \"token_ttl_secs\": 900,
     \"enabled\": true
   }"
+
+# Optional: mint the initial active signing key proactively instead of waiting for first exchange.
+curl -fsS -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
+  "$ADMIN_URL/admin/v1/federation/signing-keys/rotate" >/dev/null
 ```
 
 ### Option C: Declarative `cc-lb.toml` bootstrap
@@ -101,19 +115,21 @@ email_domain = "example.com"
 
 [federation.rules.jit_template]
 name_prefix = "fed-"
+allowed_models = []
+allowed_upstreams = []
 ```
 
-For loopback OIDC integration testing over `http://127.0.0.1`, set `allow_loopback_jwks_http = true` under `[federation]`.
+For `explicit_principal` rules in `cc-lb.toml`, set `target_principal_name = "<existing-principal-name>"` (or `target_principal_id = "<uuid>"`). For loopback OIDC integration testing over `http://127.0.0.1`, set `allow_loopback_jwks_http = true` under `[federation]`.
 
 ---
 
 ## 3. Install `cc-lb-auth` on workstations
 
-Prebuilt binaries with SHA-256 checksums (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-msvc`) are attached to each `cc-lb-v*` GitHub Release.
+Requires a `cc-lb` server build with federation support (`POST /v1/oauth/token`) and a `cc-lb-v*` release carrying prebuilt `cc-lb-auth-v*-SHA256SUMS.txt` assets. Note that `cc-lb-v2.2.1` and earlier releases predate federation and do not attach `cc-lb-auth` archives; use a newer release that ships `cc-lb-auth-v*-SHA256SUMS.txt` or build from source below.
 
 ### macOS / Linux
 
-Download the installer to a file, inspect if desired, then execute it:
+Download the installer to a temporary file, inspect if desired, run it (default install dir: `~/.local/bin`), and ensure `~/.local/bin` is on `PATH`:
 
 ```sh
 tmp_installer="$(mktemp)"
@@ -122,37 +138,38 @@ curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 \
   -o "$tmp_installer"
 sh "$tmp_installer"
 rm -f "$tmp_installer"
-cc-lb-auth --version
+
+export PATH="$HOME/.local/bin:$PATH"
+"$HOME/.local/bin/cc-lb-auth" --version
 ```
 
 ### Windows (PowerShell)
+
+Installs `cc-lb-auth.exe` into `$env:LOCALAPPDATA\cc-lb-auth\bin`:
 
 ```powershell
 $tmpInstaller = Join-Path $env:TEMP "cc-lb-install-auth.ps1"
 Invoke-WebRequest -Uri "https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.ps1" -OutFile $tmpInstaller
 & $tmpInstaller
 Remove-Item $tmpInstaller -Force
-cc-lb-auth --version
+
+$binDir = Join-Path $env:LOCALAPPDATA "cc-lb-auth\bin"
+$env:PATH = "$binDir;$env:PATH"
+& (Join-Path $binDir "cc-lb-auth.exe") --version
 ```
 
-### Build from source (fallback)
+### Build from source (fallback / pre-release)
 
 ```sh
 cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked
+cc-lb-auth --version
 ```
 
 ---
 
-## 4. Configure `~/.config/cc-lb-auth/config.toml`
+## 4. Configure `cc-lb-auth`
 
-`cc-lb-auth` refuses symlinks and group/world-writable config files (`chmod 600` required on Unix). Each profile must configure **exactly one** of `assertion_command`, `oidc`, or `assertion_file`.
-
-Create the file with private permissions:
-
-```sh
-mkdir -p ~/.config/cc-lb-auth
-umask 077
-```
+`cc-lb-auth` resolves its configuration from `--config`, `CC_LB_AUTH_CONFIG`, `$XDG_CONFIG_HOME/cc-lb-auth/config.toml`, or `$HOME/.config/cc-lb-auth/config.toml`. On Unix, it refuses symlinks (`O_NOFOLLOW`) and group/world-writable permissions (`chmod 600` required). Each profile must configure **exactly one** of `assertion_command`, `oidc`, or `assertion_file`.
 
 ### Mode A: Cloudflare Access (`assertion_command`)
 
@@ -185,7 +202,9 @@ Sign in once to store the OIDC refresh session in the OS keyring (`--device-code
 cc-lb-auth login
 ```
 
-### Mode C: Workload token file (`assertion_file`)
+### Mode C: Workload token (`assertion_file` / `assertion_command`)
+
+Use a regular non-symlink file path (for Kubernetes projected ServiceAccount mounts, use `assertion_command` instead because Kubernetes mounts projected files as symlinks):
 
 ```toml
 default_profile = "default"
@@ -195,11 +214,58 @@ proxy_url = "https://proxy.example.com"
 assertion_file = "/var/run/secrets/oidc/token"
 ```
 
-Verify token issuance from any mode:
+### Write config safely (preserving existing profiles)
+
+- **macOS / Linux**:
 
 ```sh
-cc-lb-auth token --format json
-cc-lb-auth status
+cfg="$HOME/.config/cc-lb-auth/config.toml"
+if [ -L "$cfg" ]; then
+  echo "Refusing symlink at $cfg" >&2; exit 1
+elif [ -e "$cfg" ]; then
+  echo "Existing $cfg preserved — merge the new [profiles.*] section manually."
+else
+  mkdir -p "$HOME/.config/cc-lb-auth" && chmod 700 "$HOME/.config/cc-lb-auth"
+  (umask 077 && cat > "$cfg" <<'EOF'
+default_profile = "default"
+
+[profiles.default]
+proxy_url = "https://proxy.example.com"
+assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
+EOF
+  )
+  chmod 600 "$cfg"
+fi
+```
+
+- **Windows (PowerShell)** (`HOME` is often unset on Windows, so persist `CC_LB_AUTH_CONFIG` for coding agents):
+
+```powershell
+$cfgDir = Join-Path $env:USERPROFILE ".config\cc-lb-auth"
+$cfgPath = Join-Path $cfgDir "config.toml"
+if ((Test-Path -LiteralPath $cfgPath) -and ((Get-Item -LiteralPath $cfgPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+  throw "Refusing reparse point / symlink at $cfgPath"
+}
+if (Test-Path -LiteralPath $cfgPath) {
+  Write-Host "Existing $cfgPath preserved — merge the new [profiles.*] section manually."
+} else {
+  New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+  [IO.File]::WriteAllText($cfgPath, @'
+default_profile = "default"
+
+[profiles.default]
+proxy_url = "https://proxy.example.com"
+assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
+'@, [Text.UTF8Encoding]::new($false))
+}
+[Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")
+$env:CC_LB_AUTH_CONFIG = $cfgPath
+```
+
+Verify token issuance without printing any raw token to terminal output:
+
+```sh
+cc-lb-auth token >/dev/null && cc-lb-auth status
 ```
 
 ---
@@ -217,14 +283,26 @@ cc-lb-auth status
 }
 ```
 
+*(If `~/.local/bin` is not in the non-interactive shell `PATH`, put the full path to `cc-lb-auth`—and `--config <path>` on Windows if `CC_LB_AUTH_CONFIG` is not inherited—in `apiKeyHelper`.)*
+
 ### oh-my-pi (`~/.omp/agent/models.yml`)
+
+oh-my-pi 19.4.0+ skips registering new custom providers that omit `models`. Either define `api` + `models`, or override an existing built-in provider:
 
 ```yaml
 providers:
   cc-lb:
+    api: "anthropic-messages"
     baseUrl: "https://proxy.example.com"
     apiKey: "!cc-lb-auth token"
     authHeader: true
+    models:
+      - id: "claude-sonnet-4-5-20250929"
+        name: "Claude Sonnet 4.5 (via cc-lb)"
+        reasoning: true
+        input: ["text", "image"]
+        contextWindow: 200000
+        maxTokens: 16384
 ```
 
 ### OpenCode, SDKs, and `curl`
@@ -232,7 +310,7 @@ providers:
 Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token)`:
 
 ```bash
-curl -sS https://proxy.example.com/v1/messages \
+curl -fsS https://proxy.example.com/v1/messages \
   -H "Authorization: Bearer $(cc-lb-auth token)" \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
@@ -243,7 +321,7 @@ curl -sS https://proxy.example.com/v1/messages \
 
 ## 6. Agent copy-paste prompts
 
-You can generate context-aware prompts directly from Admin Web (`/federation` → **Client & agent setup**), or copy these templates directly into a coding agent.
+You can generate context-aware prompts directly from Admin Web (`/federation` → **Client & agent setup**), or copy these templates into a coding agent.
 
 ### User onboarding prompt
 
@@ -256,11 +334,11 @@ Context:
 - Issuer / app or client ID: `<value-from-admin>`
 
 Steps:
-1. Install `cc-lb-auth` by downloading `https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.sh` (or `install-auth.ps1` on Windows) to a temporary file, verifying `cc-lb-auth --version`, and deleting the temporary installer.
-2. Create `~/.config/cc-lb-auth/config.toml` with `0600` permissions on Unix using the selected assertion mode.
-3. If using `oidc`, run `cc-lb-auth login` (or `--device-code` if headless); otherwise verify `cc-lb-auth token --format json` and `cc-lb-auth status` without printing raw tokens.
-4. Merge client configuration (`~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token"` and `env.ANTHROPIC_BASE_URL`, or `~/.omp/agent/models.yml` with `apiKey: "!cc-lb-auth token"` and `authHeader: true`) without clobbering existing settings.
-5. Report changed files and verification status.
+1. Ensure `cc-lb-auth` is installed and on `PATH` (download `install-auth.sh` / `install-auth.ps1` to a temporary file, or use `cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked` if no release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet), verify `--version`, and delete temporary installer files.
+2. Write the selected profile to `~/.config/cc-lb-auth/config.toml` (`chmod 600` on Unix; `$env:USERPROFILE\.config\cc-lb-auth\config.toml` + `CC_LB_AUTH_CONFIG` on Windows), refusing symlinks and preserving any existing `[profiles.*]`.
+3. If using `oidc`, run `cc-lb-auth login` (or `--device-code` if headless). Verify token exchange without printing any secret: run `cc-lb-auth token >/dev/null && cc-lb-auth status` (never pass `--format json` or echo raw tokens).
+4. Merge client configuration (`~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token"` and `env.ANTHROPIC_BASE_URL`, or `~/.omp/agent/models.yml` with `api: "anthropic-messages"`, `models`, `apiKey: "!cc-lb-auth token"`, and `authHeader: true`) without overwriting unrelated settings.
+5. Report changed files and `cc-lb-auth status`.
 ```
 
 ### Admin setup prompt
@@ -270,13 +348,14 @@ Configure proxy federation on cc-lb via the Admin REST API without printing secr
 
 Inputs (ask me if any value is missing before mutating state):
 - Admin API URL: `<your-cc-lb-admin-url>` (auth via `$CC_LB_ADMIN_TOKEN`)
+- Proxy URL: `<your-cc-lb-proxy-url>` (for token exchange verification and user handoff)
 - IdP issuer URL, audiences, and optional JWKS URI override
-- Claim matching criteria (`email_domain`, `groups_any`, `sub_prefix`, or `exact_claims`) and mapping mode (`jit_human` or `explicit_principal`)
+- Claim matching criteria (`email_domain`, `groups_any`, `sub_exact`, `sub_prefix`, or `exact_claims`, plus `allow_unverified_email: true` if needed for Cloudflare Access) and mapping mode (`jit_human` or `explicit_principal`)
 
 Steps:
-1. Inspect existing state (`GET /admin/v1/federation/issuers`, `/rules`, `/signing-keys`).
-2. Create the issuer (`POST /admin/v1/federation/issuers`) and mapping rule (`POST /admin/v1/federation/rules`).
-3. Verify the active signing key and rule state, then output the `proxy_url` and `User onboarding` config for teammates.
+1. Inspect existing state (`GET /admin/v1/federation/issuers`, `/rules`, `/signing-keys`). Note that on a fresh deployment the first active Ed25519 key is minted on demand on first token exchange or via explicit `POST /admin/v1/federation/signing-keys/rotate`.
+2. Create the issuer (`POST /admin/v1/federation/issuers`) or update an existing issuer (`PATCH /admin/v1/federation/issuers/{id}` with `If-Match`), then create the mapping rule (`POST /admin/v1/federation/rules`).
+3. Confirm an active signing key (rotate or perform a live `POST <proxy-url>/v1/oauth/token` check without echoing tokens), then share the `proxy_url` and `User onboarding` profile with teammates.
 ```
 
 ---
@@ -284,10 +363,9 @@ Steps:
 ## 7. Troubleshooting
 
 - **`refusing overly permissive file ... chmod 600 required`**: Fix permissions with `chmod 600 ~/.config/cc-lb-auth/config.toml`.
-- **`refusing symlink at path ...`**: Write `~/.config/cc-lb-auth/config.toml` (and any `assertion_file`) as a regular file, not a symlink.
+- **`refusing symlink at path ...`**: Write config and any `assertion_file` as regular non-symlink files (for Kubernetes projected mounts, use `assertion_command`).
 - **`proxy_url must use https://`**: Remote endpoints require HTTPS. Loopback testing (`127.0.0.1` / `localhost`) requires `allow_insecure_http = true` in the profile.
 - **`invalid_grant` / `access_denied` on `POST /v1/oauth/token`**:
-  - Verify the external token's `iss` and `aud` exactly match the issuer's `issuer_url` and `audiences`.
-  - For Cloudflare Access, ensure `jwks_uri` points to `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`.
-  - For email/domain rules where the IdP omits `email_verified`, explicitly enable `allow_unverified_email` on the rule only if your IdP enforces email verification before token issuance.
+  - Verify the external token's `iss` and `aud` match the issuer's `issuer_url` and `audiences` (Okta ID tokens use the native client ID as `aud`).
+  - For Cloudflare Access, set `jwks_uri` to `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, and remember Cloudflare Access tokens omit `email_verified` (use `sub_exact`/`sub_prefix` or explicitly set `allow_unverified_email: true`).
 - **Rotating Ed25519 signing keys without downtime**: Use **Rotate** on `/federation` (or `POST /admin/v1/federation/signing-keys/rotate`). The previous key moves to `verify_only` so existing tokens remain valid until expiry before you retire it.

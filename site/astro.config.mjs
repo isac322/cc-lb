@@ -109,6 +109,7 @@ export default defineConfig({
           items: [
             { label: 'Operator overview', slug: 'docs/operations' },
             { label: 'Runtime management', slug: 'docs/operations/runtime-management' },
+            { label: 'Federated auth (OIDC/WIF)', slug: 'docs/operations/federation' },
             { label: 'Scheduler and warm-up', slug: 'docs/operations/scheduler' },
             { label: 'Observability', slug: 'docs/operations/observability' },
           ],

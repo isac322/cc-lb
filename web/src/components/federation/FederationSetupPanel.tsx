@@ -1,5 +1,5 @@
 import { Check, Copy, Terminal } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type {
   FederationIssuer,
   FederationMappingMode,
@@ -66,6 +66,8 @@ function CodePanel({
   badge?: string;
 }) {
   const { copied, copy } = useCopyButton();
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const isCurrentCopied = copied && copiedCode === code;
 
   return (
     <div className="overflow-hidden rounded-sm border border-subtle bg-overlay-2">
@@ -83,15 +85,19 @@ function CodePanel({
           size="sm"
           variant="secondary"
           iconLeft={
-            copied ? (
+            isCurrentCopied ? (
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
             ) : (
               <Copy className="h-3.5 w-3.5" aria-hidden="true" />
             )
           }
-          onClick={() => void copy(code, copyNoun)}
+          onClick={() => {
+            void copy(code, copyNoun).then((ok) => {
+              if (ok) setCopiedCode(code);
+            });
+          }}
         >
-          {copied ? 'Copied' : 'Copy'}
+          {isCurrentCopied ? 'Copied' : 'Copy'}
         </Button>
       </div>
       <div className="p-3">
@@ -121,6 +127,7 @@ export function FederationSetupPanel({
   const [selectedIssuerId, setSelectedIssuerId] = useState<string>(
     () => issuers[0]?.id ?? '',
   );
+  const didAutoInitIssuerRef = useRef(issuers.length > 0);
   const [selectedRuleId, setSelectedRuleId] = useState<string>('');
   const [authModeOverride, setAuthModeOverride] = useState<UserAuthMode | null>(
     null,
@@ -141,17 +148,19 @@ export function FederationSetupPanel({
   const [customAudiences, setCustomAudiences] = useState('');
   const [matchHint, setMatchHint] = useState('');
 
-  // Keep selected issuer synchronized when list loads asynchronously.
+  // Auto-select the first issuer once on initial async load without overriding
+  // an explicit "Any enabled issuer" ("") selection afterward.
   useEffect(() => {
-    if (!selectedIssuerId && issuers.length > 0 && issuers[0]) {
+    if (!didAutoInitIssuerRef.current && issuers.length > 0 && issuers[0]) {
+      didAutoInitIssuerRef.current = true;
       setSelectedIssuerId(issuers[0].id);
-    } else if (
+      return;
+    }
+    if (
       selectedIssuerId &&
-      issuers.length > 0 &&
-      !issuers.some((i) => i.id === selectedIssuerId) &&
-      issuers[0]
+      !issuers.some((issuer) => issuer.id === selectedIssuerId)
     ) {
-      setSelectedIssuerId(issuers[0].id);
+      setSelectedIssuerId(issuers[0]?.id ?? '');
     }
   }, [issuers, selectedIssuerId]);
 
@@ -313,6 +322,7 @@ export function FederationSetupPanel({
                 }
                 options={issuerSelectOptions}
                 onChange={(next) => {
+                  didAutoInitIssuerRef.current = true;
                   setSelectedIssuerId(next);
                   setAuthModeOverride(null);
                 }}
@@ -373,7 +383,7 @@ export function FederationSetupPanel({
             ) : (
               <Field
                 label="Token file path"
-                hint="Path where CI or workload runtime writes the OIDC JWT."
+                hint="Path where CI or workload runtime writes a regular non-symlink OIDC JWT file."
               >
                 <input
                   type="text"
@@ -403,6 +413,19 @@ export function FederationSetupPanel({
                   value={adminUrl}
                   onChange={(e) => setAdminUrl(e.target.value)}
                   placeholder="https://admin.example.com"
+                  className={cx(INPUT_CLASS, 'font-mono text-data')}
+                />
+              </Field>
+
+              <Field
+                label="Proxy URL"
+                hint="Proxy listener URL for token exchange verification (may differ from Admin URL)."
+              >
+                <input
+                  type="url"
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                  placeholder="https://proxy.example.com"
                   className={cx(INPUT_CLASS, 'font-mono text-data')}
                 />
               </Field>

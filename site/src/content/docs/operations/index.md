@@ -9,6 +9,7 @@ Operators manage cc-lb through a database-backed runtime view. The server can ap
 ## Operating paths
 
 - [Runtime management](/docs/operations/runtime-management/) covers admin authentication, resource updates, revisions, and dynamic rebinding.
+- [Federated auth (OIDC/WIF)](/docs/operations/federation/) covers short-lived proxy tokens via `POST /v1/oauth/token` and the minimal `cc-lb-auth` CLI helper.
 - [Scheduler and warm-up](/docs/operations/scheduler/) covers durable jobs, OAuth warm-up, token refresh, and retry classes.
 - [Observability](/docs/operations/observability/) covers stream outcomes, metrics, logs, and failure triage.
 

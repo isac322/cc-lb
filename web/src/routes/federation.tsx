@@ -187,6 +187,7 @@ export function FederationPage() {
   const issuersQuery = useFederationIssuers();
   const [issuerFilter, setIssuerFilter] = useState('');
   const rulesQuery = useFederationRules(issuerFilter || undefined);
+  const setupRulesQuery = useFederationRules();
   const identitiesQuery = useFederationIdentities();
   const signingKeysQuery = useFederationSigningKeys();
   const principalsQuery = usePrincipals();
@@ -251,6 +252,7 @@ export function FederationPage() {
 
   const issuers = issuersQuery.data?.issuers ?? [];
   const rules = rulesQuery.data?.rules ?? [];
+  const setupRules = setupRulesQuery.data?.rules ?? rules;
   const identities = identitiesQuery.data?.identities ?? [];
   const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
   const principals = principalsQuery.data?.principals ?? [];
@@ -1207,7 +1209,7 @@ export function FederationPage() {
         )}
       </Section>
 
-      <FederationSetupPanel issuers={issuers} rules={rules} />
+      <FederationSetupPanel issuers={issuers} rules={setupRules} />
 
       <Section
         title="External Identities"
