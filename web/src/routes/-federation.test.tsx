@@ -650,3 +650,67 @@ test('distinguishes signing-key load failure from empty key list and disables ro
   fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   expect(refetchKeys).toHaveBeenCalledTimes(1);
 });
+
+test('renders Client & agent setup panel populated with current issuers and rules', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_cf',
+          name: 'cf-team',
+          issuer_url: 'https://team.cloudflareaccess.com',
+          jwks_uri: 'https://team.cloudflareaccess.com/cdn-cgi/access/certs',
+          inline_jwks: null,
+          audiences: ['cf-aud-123'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'fdrl_cf',
+          issuer_id: 'fdis_cf',
+          name: 'cf-jit',
+          match_claims: { email_domain: 'team.dev' },
+          mapping_mode: 'jit_human',
+          target_principal_id: null,
+          jit_template: {
+            name_prefix: 'fed-',
+            allowed_models: [],
+            allowed_upstreams: [],
+            default_limits: [],
+          },
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  expect(screen.getByText('Client & agent setup')).toBeDefined();
+  expect(screen.getByText('Workstation onboarding prompt')).toBeDefined();
+  expect(
+    screen.getByText(
+      /Issuer: cf-team \(https:\/\/team\.cloudflareaccess\.com\)/,
+    ),
+  ).toBeDefined();
+});

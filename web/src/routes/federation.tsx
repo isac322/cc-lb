@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { FederationSetupPanel } from '../components/federation/FederationSetupPanel';
 import {
   Badge,
   Button,
@@ -1205,6 +1206,8 @@ export function FederationPage() {
           </div>
         )}
       </Section>
+
+      <FederationSetupPanel issuers={issuers} rules={rules} />
 
       <Section
         title="External Identities"
