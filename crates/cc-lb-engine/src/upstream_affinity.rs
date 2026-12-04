@@ -495,7 +495,7 @@ fn anthropic_block_file_id<'v>(
     object.get("file_id").and_then(Value::as_str)
 }
 
-fn reference_id(value: Option<&Value>) -> Option<&str> {
+pub(crate) fn reference_id(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(|value| {
             value

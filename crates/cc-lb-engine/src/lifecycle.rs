@@ -232,8 +232,8 @@ use crate::upstream_affinity::{
     is_openai_codex_ws_previous_response_failover_eligible,
     is_openai_invalid_encrypted_content_http_error, is_openai_reasoning_owner_failover_eligible,
     is_openai_unknown_reasoning_only, openai_reasoning_digests_by_last_occurrence,
-    path_affinity_key, realtime_call_affinity_key, request_observes_response_affinity,
-    strip_openai_reasoning_encrypted_items,
+    path_affinity_key, realtime_call_affinity_key, reference_id,
+    request_observes_response_affinity, strip_openai_reasoning_encrypted_items,
 };
 use crate::usage_decoder::{UsageDecoder, decode_full_body};
 #[cfg(test)]
@@ -2347,6 +2347,20 @@ impl Lifecycle {
         let mut affinity = match self.resolve_request_affinities_detailed(&keys).await {
             Ok(RequestAffinityOutcome::None) => None,
             Ok(RequestAffinityOutcome::Single(resolved)) => {
+                // The collector emits the previous-response key first. A match
+                // on another reference does not establish ownership of that ID.
+                if !is_openai
+                    && reference_id(body.get("previous_response_id")).is_some()
+                    && keys
+                        .first()
+                        .is_some_and(|key| resolved.pending_keys.contains(key))
+                {
+                    return Err(WebSocketError::new(
+                        409,
+                        error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                        UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
+                    ));
+                }
                 if is_openai
                     && self.config.unknown_openai_reasoning
                         == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
@@ -2392,17 +2406,6 @@ impl Lifecycle {
                         MULTIPLE_UPSTREAMS_AFFINITY_MESSAGE,
                     ));
                 }
-            }
-            Err(failure)
-                if !is_openai
-                    && has_connection_owner
-                    && has_previous
-                    && keys.len() == 1
-                    && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE =>
-            {
-                // A live connection can send its own references, even if xAI
-                // did not persist them. A known different owner still fails closed.
-                None
             }
             Err(failure) => {
                 if !is_openai {

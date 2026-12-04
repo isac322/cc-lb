@@ -2605,7 +2605,7 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
     const CREATE: &str =
         r#"{ "type":"response.create", "model":"grok-4", "input":[], "store":true }"#;
     const CONTINUE: &str = r#"{ "type":"response.create", "model":"grok-4", "previous_response_id":"resp_xai_ws", "input":[], "store":true }"#;
-    const CREATED: &str = r#"{ "type":"response.created", "sequence_number":0, "response":{"id":"resp_xai_ws","store":true} }"#;
+    const CREATED: &str = r#"{ "type":"response.created", "sequence_number":0, "response":{"id":"resp_xai_ws","store":true,"conversation":"conv_xai_ws"} }"#;
     const NEXT_CREATED: &str = r#"{ "type":"response.created", "sequence_number":0, "response":{"id":"resp_xai_ws","previous_response_id":"resp_xai_ws","store":true} }"#;
     const DELTA: &str = r#"{ "type": "response.output_text.delta", "delta": "pong" }"#;
     const COMPLETED: &str = r#"{ "type":"response.completed", "response":{"id":"resp_xai_ws","store":true,"usage":{"input_tokens":12,"output_tokens":3,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":17}} }"#;
@@ -2704,6 +2704,18 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
             );
         }
         replace_websocket_upstreams(&state, vec![decoy, owner.clone()]);
+        // A socket pin is not proof of ownership, even when another
+        // reference in the request resolves to the pinned upstream.
+        for frame in [
+            r#"{"type":"response.create","model":"grok-4","previous_response_id":"resp_unknown","input":[]}"#,
+            r#"{"type":"response.create","model":"grok-4","previous_response_id":"resp_unknown","conversation":"conv_xai_ws","input":[]}"#,
+        ] {
+            client.send(UpstreamMessage::Text(frame.into())).await.unwrap();
+            let rejection = client.next().await.unwrap().unwrap();
+            let rejection: Value = serde_json::from_str(rejection.to_text().unwrap()).unwrap();
+            assert_eq!(rejection["status"], 409);
+            assert_eq!(rejection["error"]["code"], "upstream_affinity_unavailable");
+        }
         client
             .send(UpstreamMessage::Text(CONTINUE.into()))
             .await
@@ -2756,6 +2768,7 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
         }
         assert!(observed_usage);
         let mut continuation = None;
+        let mut rejected = 0;
         loop {
             match events.recv().await.unwrap() {
                 LifecycleEvent::StreamCompleted {
@@ -2766,6 +2779,10 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
                     assert_eq!(stream.usage.output_tokens, 4);
                     continuation = Some(event_id);
                 }
+                LifecycleEvent::RequestTerminated {
+                    reason: cc_lb_lifecycle::TerminationReason::ErrorCode(code),
+                    ..
+                } if code == "upstream_affinity_unavailable" => rejected += 1,
                 LifecycleEvent::RequestTerminated {
                     event_id,
                     reason,
@@ -2780,6 +2797,7 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
                 _ => {}
             }
         }
+        assert_eq!(rejected, 2);
 
         let (mut reconnect, _) = connect_async(xai_websocket_request(address)).await.unwrap();
         reconnect

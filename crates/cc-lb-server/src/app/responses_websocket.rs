@@ -2465,7 +2465,9 @@ async fn flush_pending_ws_dispatches(
     carried_budgets: &mut HashMap<u64, CarriedConnectBudget>,
     downstream_sink: &mut futures_util::stream::SplitSink<WebSocket, Message>,
 ) -> bool {
-    while let Some(dispatch) = dispatches.pop_front() {
+    while !gateway.pinned_upstream_lost()
+        && let Some(dispatch) = dispatches.pop_front()
+    {
         let carried = carried_budgets.remove(&dispatch.turn_id);
         let (ready, errors) = advance_one_dispatch(
             gateway,
@@ -2506,7 +2508,7 @@ async fn flush_pending_ws_dispatches(
             }
         }
     }
-    true
+    !gateway.pinned_upstream_lost()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3663,6 +3665,122 @@ mod tests {
         assert_eq!(errs[0].status, 503);
         assert_eq!(errs[0].code, "draining");
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn xai_websocket_write_failure_ends_the_pinned_relay() {
+        use crate::app::tests::{
+            FixtureKeyStore, TEST_KEY, WebSocketTestSignerFactory, websocket_test_state,
+            websocket_upstream,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let provider = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            assert!(matches!(
+                ws.next().await.unwrap().unwrap(),
+                UpstreamMessage::Close(_)
+            ));
+        });
+        let mut upstream = websocket_upstream(1, "xai", format!("http://{addr}/").parse().unwrap());
+        upstream.kind = cc_lb_storage_api::UpstreamKind::XaiApiKey;
+        let state = websocket_test_state(
+            vec![upstream.clone()],
+            cc_lb_domain::TerminalStrategy::FirstPick,
+            DrainController::new(),
+            Arc::new(WebSocketTestSignerFactory),
+            Arc::new(FixtureKeyStore),
+            vec!["*".to_owned()],
+        )
+        .await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            HeaderValue::from_str(TEST_KEY.plaintext.as_str()).unwrap(),
+        );
+        let auth = state.lifecycle.authenticate(&headers).await.unwrap();
+        let mut gateway =
+            ResponsesWebSocketGateway::new(state.lifecycle.clone(), &auth, headers, 8192, 8)
+                .with_provider(Some(cc_lb_domain::Provider::Xai));
+        let frame =
+            Bytes::from_static(br#"{"type":"response.create","model":"grok-4","input":[]}"#);
+        let seed = gateway
+            .client_message(auth, frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        gateway.assign_connection(seed.turn_id, 1, upstream.id, &upstream.name);
+        gateway
+            .fail_dispatch(
+                seed.turn_id,
+                &WebSocketError::new(400, "invalid_request_error", "seed"),
+            )
+            .await;
+        let auth = gateway.authenticate().await.unwrap();
+        let dispatch = gateway.client_message(auth, frame).await.unwrap().unwrap();
+        assert_eq!(dispatch.connection_id, Some(1));
+
+        let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/responses"))
+            .await
+            .unwrap();
+        // Locally close the sender before dispatch. Tungstenite will fail its
+        // next write even if the relay never receives a reader close event.
+        ws.close(None).await.unwrap();
+        let (sink, _stream) = ws.split();
+        let bulkhead = state
+            .websocket_bulkheads
+            .semaphore_only_bulkhead(
+                websocket_breaker_key(upstream.id),
+                state.websocket_bulkhead_config,
+            )
+            .acquire_owned()
+            .await
+            .unwrap();
+        let mut connections = HashMap::from([(
+            1,
+            WsProviderConnection {
+                upstream_id: upstream.id,
+                upstream_name: upstream.name,
+                sink,
+                task: None,
+                lane: None,
+                _bulkhead_guard: bulkhead,
+            },
+        )]);
+        let (mut downstream_sink, mut client, sink_server) = spawn_test_downstream_sink().await;
+        let (events, _event_rx) = tokio::sync::mpsc::channel(8);
+        let mut dispatches = VecDeque::from([dispatch]);
+        let keep_relay = flush_pending_ws_dispatches(
+            &mut gateway,
+            &state,
+            &mut connections,
+            &events,
+            &mut 2,
+            8,
+            &mut HashMap::new(),
+            &mut tokio::task::JoinSet::new(),
+            &mut VecDeque::new(),
+            &mut dispatches,
+            &mut HashMap::new(),
+            &mut downstream_sink,
+        )
+        .await;
+
+        assert!(
+            !keep_relay,
+            "a failed pinned write must exit the downstream relay"
+        );
+        let frame = tokio::time::timeout(Duration::from_secs(2), client.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let error: serde_json::Value = serde_json::from_str(frame.to_text().unwrap()).unwrap();
+        assert_eq!(error["error"]["code"], "upstream_connection_closed");
+        provider.await.unwrap();
+        sink_server.abort();
     }
 
     async fn spawn_test_downstream_sink() -> (

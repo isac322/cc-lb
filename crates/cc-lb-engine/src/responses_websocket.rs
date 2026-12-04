@@ -6173,6 +6173,12 @@ impl ResponsesWebSocketGateway {
             .is_some_and(|(id, _)| id == connection_id)
     }
 
+    /// Whether the relay has lost the provider connection that owns this session.
+    pub fn pinned_upstream_lost(&self) -> bool {
+        self.xai_connection
+            .is_some_and(|(id, _)| !self.connections.contains_key(&id))
+    }
+
     pub fn connection_closed(&mut self, connection_id: u64, reason: &str) -> WebSocketEventResult {
         self.connections.remove(&connection_id);
         self.connection_lanes.remove(&connection_id);
