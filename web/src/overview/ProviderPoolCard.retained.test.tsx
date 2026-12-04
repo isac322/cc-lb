@@ -239,7 +239,7 @@ function renderCard({
   return { legend };
 }
 
-describe('Gemini pool card notes on accounts retaining an earlier reading', () => {
+describe('Gemini pool card flags accounts retaining an earlier reading', () => {
   const lots = {
     gemini_5h: [lot('gemini_5h', 'a', T1), lot('gemini_5h', 'b', NOW)],
     gemini_7d: [lot('gemini_7d', 'a', NOW), lot('gemini_7d', 'b', NOW)],
@@ -253,8 +253,14 @@ describe('Gemini pool card notes on accounts retaining an earlier reading', () =
     gemini_5h: fiveHour,
     gemini_7d: [[NOW - 1800, 10]] as [number, number][],
   };
-  const notes = () =>
-    document.querySelector('[data-slot="pool-retention-notes"]');
+  /** The warning icon on a legend row carries its caveats in its label. */
+  const warning = (
+    legend: (window: string) => HTMLElement | undefined,
+    window: string,
+  ) =>
+    legend(window)
+      ?.querySelector('[data-slot="warn-hint"]')
+      ?.getAttribute('aria-label') ?? null;
 
   /** The pool figure presents `/pool-history` exactly as before retention. */
   function expectPoolUnchanged(
@@ -290,21 +296,24 @@ describe('Gemini pool card notes on accounts retaining an earlier reading', () =
         upstreamRow('c', [NOW, NOW]),
       ],
     });
-    expect(notes()?.textContent).toBe(
-      "Gemini 5h: 2 accounts' readings are from an earlier poll",
+    expect(warning(legend, 'gemini_5h')).toContain(
+      "2 accounts' readings are from an earlier poll",
     );
-    expect(notes()?.className).not.toMatch(/warn|danger/);
+    expect(warning(legend, 'gemini_7d')).toBeNull();
     expectPoolUnchanged(legend);
   });
 
   it('notes both windows when the later poll returned only raw meters', () => {
-    renderCard({ lots, history, rows: [upstreamRow('a', [T1, T1], NOW)] });
-    expect(
-      [...(notes()?.querySelectorAll('li') ?? [])].map((li) => li.textContent),
-    ).toEqual([
-      "Gemini 5h: 1 account's reading is from an earlier poll",
-      "Gemini 7d: 1 account's reading is from an earlier poll",
-    ]);
+    const { legend } = renderCard({
+      lots,
+      history,
+      rows: [upstreamRow('a', [T1, T1], NOW)],
+    });
+    for (const window of ['gemini_5h', 'gemini_7d']) {
+      expect(warning(legend, window)).toContain(
+        "1 account's reading is from an earlier poll",
+      );
+    }
   });
 
   it('healthy control: no note', () => {
@@ -313,7 +322,7 @@ describe('Gemini pool card notes on accounts retaining an earlier reading', () =
       history,
       rows: [upstreamRow('a', [NOW, NOW], NOW), upstreamRow('b', [NOW, NOW])],
     });
-    expect(notes()).toBeNull();
+    expect(document.querySelector('[data-slot="warn-hint"]')).toBeNull();
     expectPoolUnchanged(legend);
   });
 
@@ -324,9 +333,11 @@ describe('Gemini pool card notes on accounts retaining an earlier reading', () =
       rows: [upstreamRow('a', [T1, NOW])],
       error: true,
     });
-    const note = screen.getByText("Couldn't check for retained readings");
-    expect(note.className).toContain('text-text-muted');
-    expect(notes()).toBeNull();
+    for (const window of ['gemini_5h', 'gemini_7d']) {
+      expect(warning(legend, window)).toContain(
+        "Couldn't check for retained readings",
+      );
+    }
     expectPoolUnchanged(legend);
   });
 
@@ -337,10 +348,7 @@ describe('Gemini pool card notes on accounts retaining an earlier reading', () =
       rows: [upstreamRow('a', [T1, NOW])],
       pending: true,
     });
-    expect(notes()).toBeNull();
-    expect(
-      screen.queryByText("Couldn't check for retained readings"),
-    ).toBeNull();
+    expect(document.querySelector('[data-slot="warn-hint"]')).toBeNull();
     expectPoolUnchanged(legend);
   });
 });

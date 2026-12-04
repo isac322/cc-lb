@@ -47,4 +47,9 @@ describe('Sparkline primary cost gaps', () => {
     expect(captured.areas[0].connectNulls).toBe(false);
     expect(captured.areas[0].isAnimationActive).toBe(false);
   });
+  it('draws an all-zero series when the caller asks for a zero line', () => {
+    render(<Sparkline data={[0, 0, 0]} showZero />);
+    expect(captured.data.map((point) => point.value)).toEqual([0, 0, 0]);
+    expect(captured.areas).toHaveLength(1);
+  });
 });

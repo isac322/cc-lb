@@ -551,7 +551,9 @@ describe('D1: selected credit evidence in the actual upstream route', () => {
     };
     poll(capturedNow);
     const view = render(element());
-    expect(quotaSection().getByText('Available')).not.toBeNull();
+    expect(quotaSection().getByTestId('codex-credit-facts').textContent).toBe(
+      '12,500',
+    );
     expectCaption(false);
 
     // Advancing Date alone leaves the route's 60-second interval state at its
@@ -568,15 +570,12 @@ describe('D1: selected credit evidence in the actual upstream route', () => {
     (reversed) => {
       const windows = structuredClone(capturedWindows);
       const section = show(reversed ? windows.reverse() : windows);
-      const facts = within(section.getByTestId('codex-credit-facts'));
-      expect(facts.getByText('Available')).not.toBeNull();
-      expect(facts.getByText('12500.1234000000 credits')).not.toBeNull();
-      expect(facts.getByText('Status: Usage API')).not.toBeNull();
-      expect(facts.getByText('Balance: Usage API')).not.toBeNull();
+      const facts = section.getByTestId('codex-credit-facts');
+      expect(facts.textContent).toBe('12,500');
       expect(section.getByRole('meter').getAttribute('aria-valuenow')).toBe(
         '60',
       );
-      expect(facts.queryByRole('meter')).toBeNull();
+      expect(within(facts).queryByRole('meter')).toBeNull();
       const caption = expectCaption(false);
       expectCaptionTimestamp(caption, apiAt);
     },
@@ -617,24 +616,10 @@ describe('D1: selected credit evidence in the actual upstream route', () => {
           ? [rawMeter({ state: 'stale', observed_at_unix_millis: headerAt })]
           : [],
       );
-      expectCaption(true);
-      const facts = within(section.getByTestId('codex-credit-facts'));
-      expect(facts.getByText('12500.1234000000 credits')).not.toBeNull();
-      expect(facts.getByText('Balance: Usage API')).not.toBeNull();
-      if (restriction === 'limit' || restriction === 'fallback') {
-        expect(
-          facts.getByText(restriction === 'limit' ? 'Blocked' : 'Unavailable'),
-        ).not.toBeNull();
-        expect(
-          facts.getByText('Status: Response headers · stale'),
-        ).not.toBeNull();
-      }
-      if (restriction === 'availability') {
-        expect(facts.getByText('Stale')).not.toBeNull();
-        expect(
-          facts.getByText('Status: Response headers · stale'),
-        ).not.toBeNull();
-      }
+      expectCaptionTimestamp(expectCaption(true), headerAt);
+      expect(section.getByTestId('codex-credit-facts').textContent).toBe(
+        '12,500',
+      );
     },
   );
 
@@ -671,20 +656,19 @@ describe('D1: selected credit evidence in the actual upstream route', () => {
         },
       };
       const section = show(reversed ? windows.reverse() : windows);
-      const facts = within(section.getByTestId('codex-credit-facts'));
-      expect(facts.getByText('Available')).not.toBeNull();
-      expect(facts.getByText('12500.1234000000 credits')).not.toBeNull();
-      expect(facts.getByText('Balance: Usage API')).not.toBeNull();
+      expect(section.getByTestId('codex-credit-facts').textContent).toBe(
+        '12,500',
+      );
       expectCaption(false);
     },
   );
 
   it.each([
-    [1800, false, 'Available', 'Status: Usage API'],
-    [300, true, 'Stale', 'Status: Usage API · stale'],
+    [1800, false],
+    [300, true],
   ] as const)(
     'D1-03 uses field timestamp and actual max staleness %s',
-    (maxStaleness, stale, status, source) => {
+    (maxStaleness, stale) => {
       const windows = structuredClone(capturedWindows);
       const api = windows.find((window) => window.window === 'overage')!;
       api.credits!.observations = {
@@ -698,10 +682,9 @@ describe('D1: selected credit evidence in the actual upstream route', () => {
         },
       };
       const section = show(windows, maxStaleness);
-      const facts = within(section.getByTestId('codex-credit-facts'));
-      expect(facts.getByText(status)).not.toBeNull();
-      expect(facts.getByText(source)).not.toBeNull();
-      expect(facts.getByText('Balance: Usage API')).not.toBeNull();
+      expect(section.getByTestId('codex-credit-facts').textContent).toBe(
+        '12,500',
+      );
       expectCaptionTimestamp(expectCaption(stale), (capturedNow - 600) * 1000);
     },
   );
@@ -716,11 +699,7 @@ describe('D1: selected credit evidence in the actual upstream route', () => {
     windows.find((window) => window.window === 'unified')!.credits!.balance =
       null;
     const section = show(windows);
-    const facts = within(section.getByTestId('codex-credit-facts'));
-    expect(facts.getByText('Available')).not.toBeNull();
-    expect(facts.getByText('Status: Usage API')).not.toBeNull();
-    expect(facts.getByText('12500.1234000000 credits')).not.toBeNull();
-    expect(facts.getByText('Balance: Response headers · stale')).not.toBeNull();
+    expect(section.getByTestId('codex-credit-facts').textContent).toBe('Stale');
     expectCaptionTimestamp(expectCaption(true), headerAt);
   });
 
@@ -742,12 +721,10 @@ describe('D1: selected credit evidence in the actual upstream route', () => {
       header.credits!.unlimited = status === 'Unlimited' ? true : null;
       header.credits!.balance = null;
       const section = show(windows);
-      const facts = within(section.getByTestId('codex-credit-facts'));
-      expect(facts.getByText(status)).not.toBeNull();
-      expect(facts.getByText('12500.1234000000 credits')).not.toBeNull();
-      expect(facts.getByText('Balance: Usage API')).not.toBeNull();
+      expect(section.getByTestId('codex-credit-facts').textContent).toBe(
+        '12,500',
+      );
       expectCaptionTimestamp(expectCaption(false), (capturedNow - 100) * 1000);
-      expect(facts.getByText('Status: Response headers')).not.toBeNull();
     },
   );
 

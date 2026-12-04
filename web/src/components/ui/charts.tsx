@@ -58,7 +58,9 @@ export const SPARKLINE_SECONDARY_DASH = '3 2';
  * 1.25px line over a flat series-opacity fill, neutral by default (the
  * accent is reserved for pool quota). Renders nothing when every value is
  * zero (or there is no data): a flat line on the tile's bottom edge reads
- * as a second border, not as "no traffic".
+ * as a second border, not as "no traffic". `showZero` opts into drawing that
+ * flat zero line for surfaces where an all-zero series is the answer (the
+ * Overview's Traffic tiles over a range without requests).
  *
  * An optional `secondary` series draws as a 1.5px dashed line without fill
  * on its own scale: the pair shows shape, so the caller must name both
@@ -70,6 +72,7 @@ export function Sparkline({
   color = 'var(--color-text-muted)',
   secondary,
   ariaLabel,
+  showZero = false,
 }: {
   data: Array<number | null>;
   color?: string;
@@ -81,8 +84,10 @@ export function Sparkline({
   };
   /** Summary read by screen readers; omit when an ancestor already names the chart. */
   ariaLabel?: string;
+  showZero?: boolean;
 }) {
-  if (!data.some((value) => value != null && value !== 0)) return null;
+  const hasValue = data.some((value) => value != null && value !== 0);
+  if (!hasValue && !(showZero && data.length > 0)) return null;
   const chartData = data.map((value, i) => ({
     i,
     value,
@@ -101,7 +106,13 @@ export function Sparkline({
           margin={{ top: 1, right: 0, bottom: 1, left: 0 }}
           accessibilityLayer={false}
         >
-          <YAxis yAxisId="primary" hide />
+          <YAxis
+            yAxisId="primary"
+            hide
+            // An all-zero series keeps a non-degenerate scale so its line
+            // sits on the baseline instead of mid-plot.
+            domain={hasValue ? undefined : [0, 1]}
+          />
           <Area
             yAxisId="primary"
             type="monotone"

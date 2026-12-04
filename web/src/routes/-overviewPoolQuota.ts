@@ -15,9 +15,6 @@ export type PoolQuotaChartRow = {
 };
 /** Latest pool utilization per window (0-100 used), for legends. */
 export type PoolQuotaLatest = Record<PoolQuotaWindow, number | null>;
-export interface PoolQuotaObservation {
-  stale: boolean;
-}
 
 /**
  * The default call ignores unknown provider windows; provider-specific callers
@@ -392,17 +389,53 @@ export function poolQuotaResponseLatest(
   return latest;
 }
 
-/** Whether any visible window's current reading comes from a stale upstream. */
-export function poolQuotaResponseObservation(
-  windows: readonly PoolHistoryWindowResponse[] | undefined,
-  visibleWindows: readonly PoolQuotaWindow[],
-): PoolQuotaObservation {
-  const stale = (windows ?? []).some(
-    (entry) =>
-      visibleWindows.includes(entry.window) &&
-      (entry.latest?.stale_upstreams ?? 0) > 0,
-  );
-  return { stale };
+/** "1 account's reading is" / "3 accounts' readings are". */
+export function accountsReadingPhrase(count: number): string {
+  return count === 1
+    ? "1 account's reading is"
+    : `${count} accounts' readings are`;
+}
+
+/**
+ * Per pool window, a plain-language note when readings behind its figure are
+ * stale. Live provider pools read the current `/pool-history` reading;
+ * aggregate pools count lots that are stale by state or older than the
+ * server's staleness limit.
+ */
+export function poolWindowStaleNotes(
+  windows: readonly PoolQuotaWindow[],
+  source:
+    | {
+        kind: 'history';
+        history: readonly PoolHistoryWindowResponse[] | undefined;
+      }
+    | { kind: 'aggregate'; aggregate: AggregateResponse | undefined },
+): Partial<Record<PoolQuotaWindow, string>> {
+  const notes: Partial<Record<PoolQuotaWindow, string>> = {};
+  for (const window of windows) {
+    let count = 0;
+    if (source.kind === 'history') {
+      count =
+        source.history?.find((entry) => entry.window === window)?.latest
+          ?.stale_upstreams ?? 0;
+    } else {
+      const aggregate = source.aggregate;
+      const entry = aggregate?.windows.find(
+        (candidate) => candidate.window === window,
+      );
+      count = (entry?.provider_lots ?? []).filter(
+        (lot) =>
+          lot.state === 'stale' ||
+          (aggregate != null &&
+            lot.observed_at_unix_millis != null &&
+            aggregate.max_staleness_secs > 0 &&
+            aggregate.now_unix_secs - lot.observed_at_unix_millis / 1000 >
+              aggregate.max_staleness_secs),
+      ).length;
+    }
+    if (count > 0) notes[window] = `${accountsReadingPhrase(count)} stale`;
+  }
+  return notes;
 }
 
 /**
@@ -454,37 +487,6 @@ export function missingCapacityUpstreams(
     }
   }
   return missing;
-}
-
-/**
- * Whether the provider data behind the pool is stale: any lot stale by state,
- * or the oldest lot older than the server's staleness limit.
- */
-export function oldestProviderObservation(
-  aggregate: AggregateResponse | undefined,
-): PoolQuotaObservation {
-  let oldest: number | null = null;
-  let stale = false;
-  for (const window of aggregateWindowKeys(aggregate?.windows)) {
-    const entry = aggregate?.windows.find(
-      (candidate) => candidate.window === window,
-    );
-    for (const lot of entry?.provider_lots ?? []) {
-      if (lot.state === 'stale') stale = true;
-      if (lot.observed_at_unix_millis == null) continue;
-      const secs = lot.observed_at_unix_millis / 1000;
-      if (oldest == null || secs < oldest) oldest = secs;
-    }
-  }
-  if (
-    aggregate &&
-    oldest != null &&
-    aggregate.max_staleness_secs > 0 &&
-    aggregate.now_unix_secs - oldest > aggregate.max_staleness_secs
-  ) {
-    stale = true;
-  }
-  return { stale };
 }
 
 /** "2d 4h" / "3h 12m" / "8m": the two largest units, rounded down, at least 1m. */

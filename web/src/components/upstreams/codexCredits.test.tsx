@@ -10,7 +10,7 @@ import {
 } from '../../lib/api';
 import { formatCreditInteger } from '../../lib/creditHistory';
 import type { Upstream } from '../../lib/queries';
-import { selectCodexCredits } from './codexCredits';
+import { selectCodexCredits, serverClockOffsetMillis } from './codexCredits';
 import { QuotaWindowRow, QuotaWindowRows } from './QuotaWindowRows';
 import {
   selectQuotaCardSnapshots,
@@ -212,37 +212,37 @@ describe('Codex credit observations', () => {
     {
       name: 'available',
       credits: credit({ has_credits: true, balance: '62500.0000000000' }),
-      status: 'Available',
+      reading: '62,500',
     },
     {
       name: 'unavailable',
       credits: credit({ has_credits: false, balance: '0.0000000000' }),
-      status: 'Unavailable',
+      reading: '0',
     },
     {
       name: 'unlimited independent of has_credits',
       credits: credit({ has_credits: false, unlimited: true }),
-      status: 'Unlimited',
+      reading: 'Unlimited',
     },
     {
       name: 'blocked even when unlimited',
       credits: credit({ unlimited: true, limit_reached: true }),
-      status: 'Blocked',
+      reading: 'Blocked',
     },
     {
       name: 'unknown despite balance',
       credits: credit({ balance: '123.4500000000' }),
-      status: 'Unknown',
+      reading: '123',
     },
     {
       name: 'stale availability',
       credits: credit({ has_credits: true, balance: '123.4500000000' }),
-      status: 'Stale',
+      reading: 'Stale',
       state: 'stale' as const,
     },
   ])(
     'shows the same $name facts on overview and detail',
-    ({ credits, status, state }) => {
+    ({ credits, reading, state }) => {
       const surfaces = renderSurfaces([
         snapshot({ credits, state: state ?? 'fresh' }),
       ]);
@@ -258,12 +258,7 @@ describe('Codex credit observations', () => {
       );
       const facts = detail.getByTestId('codex-credit-facts');
       expect(detail.getAllByTestId('codex-credit-facts')).toHaveLength(1);
-      expect(within(facts).getByText(status, { exact: true })).not.toBeNull();
-      expect(facts.textContent).toContain(
-        credits.balance == null
-          ? 'No balance reported'
-          : `${credits.balance} credits`,
-      );
+      expect(facts.textContent).toBe(reading);
       expect(facts.textContent).not.toContain('$');
       expect(facts.textContent).not.toContain('%');
       expect(within(facts).queryByRole('meter')).toBeNull();
@@ -271,7 +266,7 @@ describe('Codex credit observations', () => {
     },
   );
 
-  it('keeps an API limit block over a newer available header and renders one fact set', () => {
+  it('displays the newer balance once without routing provenance', () => {
     const surfaces = renderSurfaces([
       snapshot({
         credits: credit({
@@ -287,17 +282,11 @@ describe('Codex credit observations', () => {
         credits: credit({ has_credits: true, balance: '11.0000000000' }),
       }),
     ]);
-    for (const surface of [surfaces[1]]) {
-      const facts = surface.getByTestId('codex-credit-facts');
-      expect(facts.textContent).toContain('Blocked');
-      expect(facts.textContent).not.toContain('Available');
-      expect(facts.textContent).toContain('Status: Usage API');
-      expect(facts.textContent).toContain('11.0000000000 credits');
-      expect(facts.textContent).toContain('Balance: Response headers');
-    }
+    const facts = surfaces[1].getByTestId('codex-credit-facts');
+    expect(facts.textContent).toBe('11');
   });
 
-  it('retains a stale unavailable header restriction after the API clears', () => {
+  it('keeps a fresh balance visible despite a separate stale restriction', () => {
     const surfaces = renderSurfaces([
       snapshot({
         credits: credit({ has_credits: true, balance: '99' }),
@@ -311,12 +300,26 @@ describe('Codex credit observations', () => {
         fallback_available: false,
       }),
     ]);
-    for (const surface of [surfaces[1]]) {
-      const facts = surface.getByTestId('codex-credit-facts');
-      expect(facts.textContent).toContain('Unavailable');
-      expect(facts.textContent).toContain('Status: Response headers · stale');
-      expect(facts.textContent).not.toContain('Available');
-    }
+    const facts = surfaces[1].getByTestId('codex-credit-facts');
+    expect(facts.textContent).toBe('99');
+  });
+
+  it('keeps a fresh restriction over an independently stale balance', () => {
+    const surfaces = renderSurfaces([
+      snapshot({
+        state: 'stale',
+        observed_at_unix_millis: (NOW - 600) * 1000,
+        credits: credit({ has_credits: true, balance: '12.5' }),
+      }),
+      snapshot({
+        window: 'unified',
+        source: 'header',
+        observed_at_unix_millis: NOW * 1000,
+        credits: credit({ limit_reached: true }),
+      }),
+    ]);
+    const facts = surfaces[1].getByTestId('codex-credit-facts');
+    expect(facts.textContent).toBe('Blocked');
   });
 
   it('lets newer explicit credit availability recover from a derived fallback restriction', () => {
@@ -369,6 +372,40 @@ describe('Codex credit observations', () => {
     );
     expect(facts?.status).toBe('Unlimited');
   });
+
+  it.each([
+    ['ten minutes behind', -600, '12.5', true],
+    ['ten minutes ahead', 600, '12.5', false],
+  ] as const)(
+    'ages the balance on the server clock with a browser %s',
+    (_name, browserSkewSecs, reported, stale) => {
+      // Server time is NOW; the balance was reported 6 minutes ago when the
+      // browser lags (stale), or 30 seconds ago when it runs ahead (fresh).
+      const observedAt = (NOW - (stale ? 360 : 30)) * 1000;
+      const browserNow = (NOW + browserSkewSecs) * 1000;
+      const offset = serverClockOffsetMillis(
+        { now_unix_secs: NOW },
+        browserNow,
+      );
+      const facts = selectCodexCredits(
+        [
+          snapshot({
+            window: 'unified',
+            observed_at_unix_millis: observedAt,
+            credits: credit({
+              balance: reported,
+              observations: {
+                balance: { source: 'api', observed_at_unix_millis: observedAt },
+              },
+            }),
+          }),
+        ],
+        300,
+        browserNow + offset,
+      );
+      expect(facts?.balanceStale).toBe(stale);
+    },
+  );
 
   it('uses comparable request order before snapshot timestamps', () => {
     const facts = selectCodexCredits(
@@ -569,12 +606,8 @@ describe('Codex credit observations', () => {
         credits: credit({ has_credits: true }),
       }),
     ]);
-    for (const surface of [surfaces[1]]) {
-      const facts = surface.getByTestId('codex-credit-facts');
-      expect(facts.textContent).toContain('Available');
-      expect(facts.textContent).toContain('Balance: Usage API · stale');
-      expect(facts.textContent).toContain('1.0000000000 credits');
-    }
+    const facts = surfaces[1].getByTestId('codex-credit-facts');
+    expect(facts.textContent).toBe('Stale');
   });
 
   it('never plots either credit observation, even with utilization and a budget', () => {

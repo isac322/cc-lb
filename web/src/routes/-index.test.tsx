@@ -1296,9 +1296,6 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          if (surface === 'full') {
-            expect(card.textContent).toContain('1 snapshots ·');
-          }
         },
       );
 
@@ -1329,8 +1326,6 @@ describe('Provider pool observation freshness', () => {
               card.querySelector('[data-slot="provider-pool-headline"]')
                 ?.textContent,
             ).toBe('40%used');
-          } else {
-            expect(card.textContent).toContain('1 snapshots ·');
           }
 
           mockProviderReading(window, 40, series, {
@@ -1347,14 +1342,12 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          expect(within(card).queryByText('Stale reading')).toBeNull();
+          expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
           if (surface === 'compact') {
             expect(
               card.querySelector('[data-slot="provider-pool-headline"]')
                 ?.textContent,
             ).toBe('40%used');
-          } else {
-            expect(card.textContent).toContain('1 snapshots ·');
           }
         },
       );
@@ -1393,7 +1386,7 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          expect(within(card).queryByText('Stale reading')).toBeNull();
+          expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
         },
       );
 
@@ -1419,10 +1412,7 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          expect(within(card).getByText('Stale reading')).toBeDefined();
-          if (surface === 'full') {
-            expect(card.textContent).toContain('1 snapshots ·');
-          }
+          expect(card.querySelector('[data-slot="warn-hint"]')).not.toBeNull();
         },
       );
 
@@ -1517,7 +1507,7 @@ describe('Provider pool observation freshness', () => {
         card.querySelector('[data-slot="provider-pool-headline"]')?.textContent,
       ).toBe('23%used');
       expect(card.textContent).not.toContain('Provider data');
-      expect(within(card).queryByText('Stale reading')).toBeNull();
+      expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
       expect(
         within(card).getByText('No timeline data yet for this range'),
       ).toBeDefined();
@@ -1562,9 +1552,9 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('31%');
-      expect(within(card).getByText('Stale reading').className).toContain(
-        'text-warn-text',
-      );
+      expect(
+        card.querySelector('[data-slot="warn-hint"]')?.className,
+      ).toContain('text-warn-text');
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
       ).toBe(`${POOL_HISTORY_NOW - 60}:88`);
@@ -1595,7 +1585,7 @@ describe('Provider pool observation freshness', () => {
         within(card).getByLabelText('Current pool usage unavailable')
           .textContent,
       ).toBe('—');
-      expect(within(card).getByText('Stale reading')).toBeDefined();
+      expect(card.querySelector('[data-slot="warn-hint"]')).not.toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
       ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
@@ -1612,7 +1602,7 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="provider-pool-headline"]')?.textContent,
       ).toBe('64%used');
-      expect(within(card).queryByText('Stale reading')).toBeNull();
+      expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
       ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
@@ -1647,7 +1637,7 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('23%');
-      expect(within(card).queryByText('Stale reading')).toBeNull();
+      expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
       expect(
         within(card).getByText('No timeline data yet for this range'),
       ).toBeDefined();
@@ -1665,9 +1655,9 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('31%');
-      expect(within(card).getByText('Stale reading').className).toContain(
-        'text-warn-text',
-      );
+      expect(
+        card.querySelector('[data-slot="warn-hint"]')?.className,
+      ).toContain('text-warn-text');
 
       mockProviderReading(window, null, series, { age: 600, stale: 2 });
       rerender(
@@ -1678,7 +1668,7 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('—');
-      expect(within(card).getByText('Stale reading')).toBeDefined();
+      expect(card.querySelector('[data-slot="warn-hint"]')).not.toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
       ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
@@ -1692,7 +1682,7 @@ describe('Provider pool observation freshness', () => {
       expect(
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('64%');
-      expect(within(card).queryByText('Stale reading')).toBeNull();
+      expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
       ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
@@ -1720,7 +1710,7 @@ describe('Provider pool observation freshness', () => {
     expect(
       card.querySelector('[data-slot="provider-pool-headline"]')?.textContent,
     ).toBe('38%used');
-    expect(within(card).queryByText('Stale reading')).toBeNull();
+    expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
     expect(
       within(card).getByTestId('pool-quota-area-7d_fable').getAttribute('d'),
     ).toBe(`${POOL_HISTORY_NOW - 60}:38|${POOL_HISTORY_NOW}:38`);
@@ -1802,10 +1792,15 @@ describe('Overview pool quota usage', () => {
       expect(slot.textContent).not.toMatch(/used|resets in/);
     }
 
-    const captions = screen.getByTestId('pool-quota-captions');
-    expect(captions.textContent).toContain('Plan-weighted across upstreams');
-    expect(captions.textContent).toContain('Capacity unknown for 2 upstreams');
-    expect(captions.textContent).toContain('Stale reading');
+    const quotaCard = screen.getByTestId('pool-quota-card');
+    expect(quotaCard.querySelector('[data-slot="warn-hint"]')).not.toBeNull();
+    fireEvent.focus(
+      within(quotaCard).getByRole('button', {
+        name: 'How the pool figure is weighted',
+      }),
+    );
+    expect(screen.getByText('Plan-weighted across upstreams')).toBeDefined();
+    expect(screen.getByText('Capacity unknown for 2 upstreams')).toBeDefined();
     expect(screen.getByTestId('pool-quota-card').textContent).not.toMatch(
       /left|headroom/i,
     );
@@ -1833,8 +1828,8 @@ describe('Overview pool quota usage', () => {
     expect(screen.getByTestId('pool-quota-area-5h').getAttribute('d')).toBe(
       `${snapshot}:24|${initialNow}:24`,
     );
-    expect(screen.getByTestId('pool-quota-captions').textContent).toContain(
-      '1 snapshots ·',
+    expect(screen.getByTestId('pool-quota-card').textContent).not.toMatch(
+      /snapshots ·|→|across upstreams/,
     );
     const refreshedAggregate = aggregateResponse(refreshedNow, 24);
     const refreshedHistory = poolHistoryResponse(
@@ -2426,7 +2421,7 @@ describe('Overview loading geometry', () => {
     const section = screen.getByRole('region', { name: 'Top principals' });
     expect(screen.getAllByTestId('top-principal-skeleton-row')).toHaveLength(5);
     expect(screen.queryByText(/Loading/)).toBeNull();
-    expect(screen.getByText('Ranked by virtual cost · last 24h')).toBeDefined();
+    expect(screen.queryByText(/Ranked by virtual cost/)).toBeNull();
 
     rerender(
       <TopPrincipalsSection
@@ -2739,14 +2734,12 @@ describe('Overview loading geometry', () => {
     expect(
       vi.mocked(queries.useSubscriptionQuotaPoolHistory),
     ).toHaveBeenLastCalledWith(expect.objectContaining({ rangeSecs: 3600 }));
-    // Every inner subtitle ends with the control's words.
-    for (const subtitle of [
-      'Used per window across the pool · last 1h',
-      'Requests, tokens, cost, latency and errors · last 1h',
-      'Ranked by virtual cost · last 1h',
-    ]) {
-      expect(screen.getByText(subtitle)).toBeDefined();
-    }
+    // The range control's words no longer repeat under each inner title.
+    expect(
+      screen.queryByText(
+        /Used per window across the pool|Requests, tokens, cost|Ranked by virtual cost/,
+      ),
+    ).toBeNull();
 
     const oneHourHistory = poolHistoryResponse(
       POOL_HISTORY_NOW + 60,
@@ -2771,9 +2764,6 @@ describe('Overview loading geometry', () => {
     } as never);
     rerender(<OverviewPage />);
 
-    expect(
-      screen.getByText('Used per window across the pool · last 1h'),
-    ).toBeDefined();
     const oneHourDomain = screen
       .getByTestId('pool-quota-x-axis')
       .getAttribute('data-domain');
@@ -2807,10 +2797,6 @@ describe('Overview loading geometry', () => {
     fireEvent.click(sevenDayOption);
 
     expect(sevenDayOption.getAttribute('aria-checked')).toBe('true');
-    expect(
-      screen.getByText('Used per window across the pool · last 7d'),
-    ).toBeDefined();
-    expect(screen.getByText('Ranked by virtual cost · last 7d')).toBeDefined();
     expect(chartSlot.firstElementChild).toBe(chartInstance);
     expect(
       screen.getByTestId('pool-quota-x-axis').getAttribute('data-domain'),
@@ -2845,9 +2831,6 @@ describe('Overview loading geometry', () => {
 
     rerender(<OverviewPage />);
 
-    expect(
-      screen.getByText('Used per window across the pool · last 7d'),
-    ).toBeDefined();
     expect(chartSlot.firstElementChild).toBe(chartInstance);
     expect(
       screen.getByTestId('pool-quota-x-axis').getAttribute('data-domain'),
@@ -3022,12 +3005,13 @@ describe('Overview loading geometry', () => {
     ]);
   });
 
-  it('collapses the traffic strip to one line when the range has no requests', () => {
+  it('charts zero traffic instead of collapsing the strip when the range has no requests', () => {
     mockResolvedKpiQueries();
     vi.mocked(queries.useSummary).mockReturnValue({
       data: {
         ...SUMMARY_FIXTURE,
         totals: { ...SUMMARY_FIXTURE.totals, request_count: 0 },
+        sparkline: { buckets: [] },
       },
       isPending: false,
     } as never);
@@ -3035,8 +3019,47 @@ describe('Overview loading geometry', () => {
     render(<OverviewPage />);
 
     const strip = screen.getByTestId('overview-kpi-strip');
-    expect(strip.textContent).toBe('No requests in the last 24h');
-    expect(strip.querySelector('[data-slot="kpi-tile"]')).toBeNull();
+    expect(strip.textContent).not.toContain('No requests in the');
+    expect(strip.querySelectorAll('[data-slot="kpi-tile"]')).toHaveLength(5);
+    // Cost, latency and error rate have no value without requests.
+    for (const chartId of ['cost', 'latency', 'error-rate']) {
+      const value = screen
+        .getByTestId(`overview-kpi-${chartId}`)
+        .querySelector('[data-slot="value"]');
+      expect(value?.textContent).toBe('—');
+    }
+  });
+
+  it('reads a missing value on hover over zero-request buckets', () => {
+    mockResolvedKpiQueries();
+    // The API returns zero-filled buckets for a range without requests.
+    vi.mocked(queries.useSummary).mockReturnValue({
+      data: {
+        ...SUMMARY_FIXTURE,
+        totals: { ...SUMMARY_FIXTURE.totals, request_count: 0 },
+        sparkline: {
+          buckets: KPI_TIMESTAMPS.map((timestamp) =>
+            usageBucket(timestamp, {}),
+          ),
+        },
+      },
+      isPending: false,
+    } as never);
+
+    render(<OverviewPage />);
+
+    for (const [chartId, label] of [
+      ['cost', 'Cost —'],
+      ['latency', 'Avg latency —'],
+      ['error-rate', 'Error rate —'],
+    ] as const) {
+      const chart = screen.getByTestId(`overview-kpi-chart-${chartId}`);
+      fireEvent.mouseMove(chart, { clientX: 0, clientY: 0 });
+      expect(tooltipRows(`overview-kpi-tooltip-${chartId}`)).toEqual([
+        kpiTooltipTimestamp(KPI_TIMESTAMPS[0]),
+        label,
+      ]);
+    }
   });
 
   it('requests only messages events and shows no other categories from mixed data', () => {
@@ -4127,9 +4150,8 @@ describe('Overview list-price completeness', () => {
       }),
     );
     render(<OverviewPage />);
-    expect(screen.queryByTestId('overview-kpi-cost')).toBeNull();
-    expect(screen.getByTestId('overview-kpi-strip').textContent).toBe(
-      'No requests in the last 24h',
+    expect(screen.getByTestId('overview-kpi-strip').textContent).not.toContain(
+      'No requests in the',
     );
   });
 

@@ -6,6 +6,7 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 import {
+  Coins,
   ExternalLink,
   KeyRound,
   Plus,
@@ -18,6 +19,8 @@ import {
   AreaChart,
   CartesianGrid,
   Label,
+  Line,
+  LineChart,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -83,8 +86,8 @@ import {
 } from '../components/upstreams/buildQuotaChartData';
 import { XaiCreditStrip } from '../components/upstreams/CreditStrip';
 import {
-  CodexCreditMini,
   selectCodexCredits,
+  serverClockOffsetMillis,
 } from '../components/upstreams/codexCredits';
 import {
   isAnthropicBaseUrl,
@@ -121,7 +124,6 @@ import {
 import { UpstreamPlanCaption } from '../components/upstreams/UpstreamPlanCaption';
 import {
   countReconnectNudges,
-  formatQuotaStamp,
   formatSpan,
   UPSTREAM_LATEST_WINDOWS_BY_PROVIDER,
   type UpstreamUsageRow,
@@ -144,8 +146,12 @@ import {
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
 import { getWindowColor } from '../lib/colors';
+import {
+  creditChartCoordinate,
+  creditMiniData,
+  formatCreditInteger,
+} from '../lib/creditHistory';
 import { fmtChartTooltipTs, formatCount } from '../lib/format';
-import { useTimezone } from '../lib/locale';
 import { isGenerationRequestKind } from '../lib/logRows';
 import {
   classifyOAuthReconnect,
@@ -176,6 +182,7 @@ import {
   type UpdateUpstreamWarmupSettingsRequest,
   type Upstream,
   upstreamSubscriptionMetadataQueryOptions,
+  useCreditHistory,
   useDeleteUpstream,
   usePrincipalNameMap,
   useRecheckApiKey,
@@ -482,7 +489,9 @@ function UpstreamsPage() {
   // Upstreams, the 5s /latest poll, runtime status, reconnect nudges and
   // 7-day spend in one place; the DetailView polls /latest with the same
   // key, so TanStack dedups it into one request.
-  const upstreamUsage = useUpstreamUsageData();
+  const upstreamUsage = useUpstreamUsageData(undefined, {
+    creditHistory: false,
+  });
   const rowWindowsByProvider = useMemo(
     () => visibleRowWindowsByProvider(upstreamUsage.rows),
     [upstreamUsage.rows],
@@ -725,6 +734,18 @@ function UpstreamsPage() {
           const peak =
             peakSnap?.utilization == null ? null : peakSnap.utilization * 100;
           const problem = rowProblem(row);
+          const credits =
+            upstream.enabled && upstream.kind === 'openai_oauth'
+              ? selectCodexCredits(
+                  row.windows,
+                  row.creditMaxStalenessSecs,
+                  Date.now() + (row.creditClockOffsetMillis ?? 0),
+                )
+              : null;
+          const creditValue = formatCreditInteger(
+            credits?.balanceStale ? null : credits?.balance,
+          );
+          const hasCreditValue = creditValue !== '—';
           const facts = oauth
             ? rowWindows.flatMap(([windowName]) => {
                 const snap = row.windows.find((s) => s.window === windowName);
@@ -798,13 +819,7 @@ function UpstreamsPage() {
             ]
               .filter(Boolean)
               .join('\n'),
-            trailing: !upstream.enabled ? null : provider === 'openai' &&
-              oauth ? (
-              <CodexCreditMini
-                data={row.creditHistory}
-                pending={upstreamUsage.creditHistoryPending}
-              />
-            ) : quotaPending ? (
+            trailing: !upstream.enabled ? null : quotaPending ? (
               <Skeleton as="span" className="inline-block h-4 w-8" />
             ) : peakSnap != null && peak != null ? (
               <>
@@ -844,14 +859,16 @@ function UpstreamsPage() {
               </>
             ),
             captionTrailingBelow:
-              upstream.enabled &&
-              (provider === 'gemini' || provider === 'xai') &&
-              oauth,
+              upstream.enabled && provider === 'gemini' && oauth,
             captionTrailing: !upstream.enabled ? null : quotaPending ? (
               <Skeleton as="span" className="inline-block h-3 w-24" />
-            ) : oauth && rowWindows.length > 0 ? (
+            ) : oauth && (rowWindows.length > 0 || hasCreditValue) ? (
               <span
-                className={ROW_FACTS_CLASS_BY_COUNT[rowWindows.length]}
+                className={
+                  ROW_FACTS_CLASS_BY_COUNT[
+                    rowWindows.length + (hasCreditValue ? 1 : 0)
+                  ]
+                }
                 data-testid="upstream-row-quota"
               >
                 {rowWindows.map(([windowName, label]) => {
@@ -943,6 +960,17 @@ function UpstreamsPage() {
                     </span>
                   );
                 })}
+                {hasCreditValue ? (
+                  <span
+                    className="inline-flex items-center gap-1 whitespace-nowrap text-text-muted"
+                    data-slot="upstream-row-credits"
+                    title={`Credits: ${creditValue}`}
+                  >
+                    <Coins aria-hidden="true" className="size-3 shrink-0" />
+                    <span className="sr-only">Credits: </span>
+                    {creditValue}
+                  </span>
+                ) : null}
               </span>
             ) : null,
           };
@@ -1014,10 +1042,10 @@ const QUOTA_CHART_HEIGHT = 280;
 
 /**
  * Windows that keep a gradient fill in the quota-history chart: the two
- * shared windows, Gemini's two model-family windows and Anthropic's Fable
- * window. Legacy model windows and Anthropic overage draw as bare strokes so
- * five-plus overlapping windows stay readable. Unified restrictions and
- * Codex credits never draw.
+ * shared windows, Gemini's model-family windows, xAI's subscription windows
+ * and Anthropic's Fable window. Legacy model windows and Anthropic overage
+ * draw as bare strokes so five-plus overlapping windows stay readable.
+ * Unified restrictions and Codex credits never draw.
  */
 const QUOTA_FILL_WINDOWS: Record<string, true> = {
   '5h': true,
@@ -1026,6 +1054,8 @@ const QUOTA_FILL_WINDOWS: Record<string, true> = {
   gemini_7d: true,
   third_party_5h: true,
   third_party_7d: true,
+  xai_weekly: true,
+  xai_monthly: true,
   '7d_fable': true,
 };
 
@@ -1330,7 +1360,6 @@ export function DetailView({
     }, 60_000);
     return () => clearInterval(interval);
   }, []);
-  const { effective: timeZone } = useTimezone();
   const rangeSecs = useMemo(() => {
     switch (range) {
       case '1h':
@@ -1419,8 +1448,11 @@ export function DetailView({
       };
     }, [selectedLatest, upstream.kind, nowUnixSecs]);
   // Poll responses can rerender between minute ticks. Credit fields and their
-  // caption must evaluate freshness against the same current render clock.
-  const creditNowUnixMillis = Date.now();
+  // caption evaluate freshness against the same render clock, read as the
+  // server's (`/latest` `now_unix_secs` advanced by time since receipt).
+  const creditNowUnixMillis =
+    Date.now() +
+    serverClockOffsetMillis(quotaLatest.data, quotaLatest.dataUpdatedAt);
   const quotaFreshnessObservations = useMemo(() => {
     const credits = selectCodexCredits(
       selectedLatest?.windows ?? [],
@@ -1516,6 +1548,66 @@ export function DetailView({
   const xDomain = useMemo<[number, number]>(
     () => [seriesSinceUnixSecs, seriesUntilUnixSecs],
     [seriesSinceUnixSecs, seriesUntilUnixSecs],
+  );
+  // Four ticks inset from the edges so the first and last labels never clip;
+  // the credit chart below shares them so both plots read as one timeline.
+  const historyTicks = [1, 3, 5, 7].map(
+    (i) =>
+      seriesSinceUnixSecs +
+      ((seriesUntilUnixSecs - seriesSinceUnixSecs) * i) / 8,
+  );
+  const historyTickFormatter = (val: number) => {
+    const d = new Date(Number(val) * 1000);
+    return range === '7d' || range === '24h'
+      ? `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+      : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+
+  // OpenAI credits are a balance, not a share of a window: they get their own
+  // small chart under the quota plot instead of a second axis on it.
+  const creditHistoryQ = useCreditHistory(
+    upstream.kind === 'openai_oauth' ? [upstream.id] : [],
+    rangeSecs,
+  );
+  // The credit response carries its own server-clock interval; the quota
+  // series bounds come from a separately timed request, so the credit plot
+  // uses its own interval and ticks rather than borrowing `xDomain`.
+  const creditHistory = useMemo(
+    () => creditMiniData(creditHistoryQ.data).get(upstream.id),
+    [creditHistoryQ.data, upstream.id],
+  );
+  const creditPoints = useMemo(() => {
+    const points = (creditHistory?.history.series ?? []).map((point) => ({
+      unix: point.at_unix_millis / 1000,
+      credits: creditChartCoordinate(point.balance),
+      raw: point.balance,
+      isolated: false,
+    }));
+    // A step line needs a numeric neighbour to draw anything; a reading
+    // between gaps would vanish without its own marker.
+    for (const [i, point] of points.entries()) {
+      point.isolated =
+        point.credits != null &&
+        points[i - 1]?.credits == null &&
+        points[i + 1]?.credits == null;
+    }
+    return points;
+  }, [creditHistory]);
+  const creditDomain: [number, number] = [
+    creditHistory?.start ?? seriesSinceUnixSecs,
+    creditHistory?.end ?? seriesUntilUnixSecs,
+  ];
+  // Mount the chart only when a mark lands inside the axis: a reading within
+  // the range, or a step carried into it from an earlier reading. A stale
+  // predecessor followed by a gap, both before the range, draws nothing.
+  const creditPlottable = creditPoints.some((point, i) => {
+    if (point.credits == null || point.unix > creditDomain[1]) return false;
+    if (point.unix >= creditDomain[0]) return true;
+    const next = creditPoints[i + 1];
+    return next?.credits != null && next.unix >= creditDomain[0];
+  });
+  const creditTicks = [1, 3, 5, 7].map(
+    (i) => creditDomain[0] + ((creditDomain[1] - creditDomain[0]) * i) / 8,
   );
 
   const upstreamProvider = providerOf(upstream.kind);
@@ -1948,20 +2040,9 @@ export function DetailView({
                   dataKey="unix"
                   type="number"
                   domain={xDomain}
-                  // Four ticks inset from the edges so the first and last
-                  // labels never clip.
-                  ticks={[1, 3, 5, 7].map(
-                    (i) =>
-                      seriesSinceUnixSecs +
-                      ((seriesUntilUnixSecs - seriesSinceUnixSecs) * i) / 8,
-                  )}
+                  ticks={historyTicks}
                   interval={0}
-                  tickFormatter={(val) => {
-                    const d = new Date(Number(val) * 1000);
-                    return range === '7d' || range === '24h'
-                      ? `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-                      : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                  }}
+                  tickFormatter={historyTickFormatter}
                 />
                 <YAxis
                   {...CHART_AXIS}
@@ -2189,12 +2270,89 @@ export function DetailView({
             </ResponsiveContainer>
           )}
         </div>
-        {quotaHistoryPending ? null : (
-          <p className="mt-3 text-caption text-text-muted">
-            {formatQuotaStamp(seriesSinceUnixSecs, timeZone)} →{' '}
-            {formatQuotaStamp(seriesUntilUnixSecs, timeZone)}
-          </p>
-        )}
+        {creditPlottable ? (
+          <div className="mt-4" data-testid="quota-history-credits">
+            <div className="mb-1 flex items-center gap-1.5 text-caption text-text-muted">
+              <Coins aria-hidden="true" className="size-3 shrink-0" />
+              Credits
+            </div>
+            <ResponsiveContainer width="100%" height={96}>
+              <LineChart
+                data={creditPoints}
+                margin={{ top: 8, right: 12, bottom: 0, left: 0 }}
+              >
+                <CartesianGrid {...CHART_GRID} />
+                <XAxis
+                  {...CHART_AXIS}
+                  dataKey="unix"
+                  type="number"
+                  domain={creditDomain}
+                  allowDataOverflow
+                  ticks={creditTicks}
+                  interval={0}
+                  tickFormatter={historyTickFormatter}
+                />
+                <YAxis
+                  {...CHART_AXIS}
+                  width={44}
+                  domain={['auto', 'auto']}
+                  allowDecimals={false}
+                  tickCount={3}
+                  tickFormatter={(val) =>
+                    formatCreditInteger(String(Math.trunc(Number(val))))
+                  }
+                />
+                <Tooltip
+                  cursor={CHART_CURSOR}
+                  content={({ active, payload, label }) =>
+                    active && payload?.length ? (
+                      <div className="glass-strong min-w-32 rounded-md px-3 py-2 text-body-sm text-text">
+                        <div className="mb-1 text-caption text-text-muted">
+                          {fmtChartTooltipTs(Number(label))}
+                        </div>
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="inline-flex items-center gap-1.5 text-text-muted">
+                            <Coins aria-hidden="true" className="size-3" />
+                            Credits
+                          </span>
+                          <span className="font-medium tabular-nums">
+                            {formatCreditInteger(payload[0].payload.raw)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : null
+                  }
+                />
+                <Line
+                  type="stepAfter"
+                  dataKey="credits"
+                  stroke="var(--color-text-muted)"
+                  strokeWidth={1.5}
+                  dot={(props: { cx?: number; cy?: number; index?: number }) =>
+                    props.index != null &&
+                    creditPoints[props.index]?.isolated &&
+                    props.cx != null &&
+                    props.cy != null ? (
+                      <circle
+                        key={`credit-dot-${props.index}`}
+                        cx={props.cx}
+                        cy={props.cy}
+                        r={2}
+                        fill="var(--color-text-muted)"
+                        data-slot="credit-isolated-dot"
+                      />
+                    ) : (
+                      <g key={`credit-dot-${props.index}`} />
+                    )
+                  }
+                  activeDot={false}
+                  connectNulls={false}
+                  isAnimationActive={false}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        ) : null}
       </div>
     </DetailSection>
   );

@@ -109,6 +109,7 @@
   --color-input-bg: var(--color-input-bg);
   --color-series-5h: var(--color-series-5h);
   --color-series-7d: var(--color-series-7d);
+  --color-series-1mo: var(--color-series-1mo);
   --color-series-fable: var(--color-series-fable);
   --color-series-sonnet: var(--color-series-sonnet);
   --color-series-opus: var(--color-series-opus);
@@ -227,6 +228,7 @@
     --color-series-cache-read: #24c27d;
     --color-series-5h: #63b1f9;
     --color-series-7d: #cd5cac;
+    --color-series-1mo: #a896eb;
     --color-series-fable: #bbe75f;
     --color-series-sonnet: #629092;
     --color-series-opus: #91745d;
@@ -294,6 +296,7 @@
     --color-series-cache-read: #278a47;
     --color-series-5h: #0c82bf;
     --color-series-7d: #8d1071;
+    --color-series-1mo: #54349c;
     --color-series-fable: #486a00;
     --color-series-sonnet: #39555c;
     --color-series-opus: #6a5647;
@@ -362,6 +365,7 @@
       --color-series-cache-read: #278a47;
       --color-series-5h: #0c82bf;
       --color-series-7d: #8d1071;
+      --color-series-1mo: #54349c;
       --color-series-fable: #486a00;
       --color-series-sonnet: #39555c;
       --color-series-opus: #6a5647;

@@ -1624,7 +1624,7 @@ export const WINDOW_LABELS: Record<SubscriptionQuotaWindow, string> = {
   '7d_sonnet': '7d (Sonnet)',
   '7d_opus': '7d (Opus)',
   '7d_fable': '7d (Fable)',
-  unified: 'Codex credits',
+  unified: 'Credits',
   overage: 'Extra usage',
 };
 
@@ -1633,6 +1633,8 @@ const WINDOW_SHORT_LABELS: Partial<Record<SubscriptionQuotaWindow, string>> = {
   gemini_7d: 'Gemini 7d',
   third_party_5h: 'Claude·OSS 5h',
   third_party_7d: 'Claude·OSS 7d',
+  xai_weekly: '7d',
+  xai_monthly: '1mo',
 };
 
 /**

@@ -144,7 +144,7 @@ for (const viewport of VIEWPORTS) {
       await page.goto('/');
       await expect(page.locator('html')).toHaveAttribute('data-theme', theme);
       const rows = page.getByTestId('upstream-usage-row');
-      await expect(rows).toHaveCount(4);
+      await expect(rows).toHaveCount(5);
       const claude = rows.filter({ hasText: 'Claude weekly plan' });
       await expect(claude.getByRole('meter', { name: '7d window used', exact: true })).toHaveAttribute('aria-valuenow', '20');
       await expect.poll(() => headerLabels(page)).toEqual(['Upstream', '5h', '7d', 'Coupons']);
@@ -165,6 +165,17 @@ for (const viewport of VIEWPORTS) {
       await expect(unread).toContainText('No reading');
       await expect(codex.getByRole('meter', { name: '5h window used', exact: true })).toHaveCount(0);
       await expect(codex.getByRole('meter', { name: '7d window used', exact: true })).toHaveAttribute('aria-valuenow', '30');
+
+      const grok = rows.filter({ hasText: 'Grok weekly plan' });
+      await expect.poll(() => slotWindows(grok)).toEqual(['5h', 'xai_weekly']);
+      const grokEmpty = grok.locator('[data-testid="usage-cell-status"][data-window="5h"]');
+      await expect(grokEmpty).toHaveAttribute('data-state', 'no-reading');
+      await expect(grokEmpty).toHaveText(await unread.innerText(), { useInnerText: true });
+      await expect(grok.getByRole('meter')).toHaveCount(1);
+      const grokMeter = grok.getByRole('meter', { name: 'Weekly limit window used', exact: true });
+      await expect(grokMeter).toHaveAttribute('aria-valuenow', '30');
+      await expect(grokMeter.locator('[data-slot="pace-marker"]')).toBeVisible();
+      await expect(grok.locator('[data-window="xai_weekly"]')).toContainText('resets in');
 
       // No Gemini group has a reading: both cells read "No reading".
       const gemini = rows.filter({ hasText: 'Gemini unread' });
@@ -284,7 +295,7 @@ for (const viewport of [VIEWPORTS[0], VIEWPORTS[2]]) {
       await expect.poll(() => slotWindows(row)).toEqual(['5h', '7d']);
       await expect(row.locator('.skeleton')).toHaveCount(6);
     }
-    await expect(page.getByText(/7d \(Fable\)|Codex credits/)).toHaveCount(0);
+    await expect(page.getByText(/7d \(Fable\)|Credits/)).toHaveCount(0);
     await expect(rows.getByRole('meter')).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
   });

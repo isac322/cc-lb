@@ -1,11 +1,10 @@
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
-import { ArrowDown, ArrowUp } from 'lucide-react';
+import { ArrowDown, ArrowUp, Coins } from 'lucide-react';
 import { memo, type ReactNode, useEffect, useMemo, useState } from 'react';
 import {
   Area,
   AreaChart,
   CartesianGrid,
-  Line,
   ReferenceLine,
   Tooltip as RTooltip,
   XAxis,
@@ -30,13 +29,12 @@ import {
   Sparkline,
   useChartId,
 } from '../../components/ui/charts';
+import { HelpIcon } from '../../components/ui/HelpIcon';
 import { MetricCell } from '../../components/ui/MetricCell';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import {
-  Badge,
   Button,
   cx,
-  Hint,
   INPUT_SM_CLASS,
   PageContainer,
   Section,
@@ -63,7 +61,6 @@ import {
   emptyCostComponents,
   sumCostMicros,
 } from '../../components/ui/usage/costCategories';
-import { CodexCreditTotal } from '../../components/upstreams/codexCredits';
 import {
   OAuthReconnectSummary,
   UpstreamApplyFailureSummary,
@@ -90,11 +87,7 @@ import {
   XAI_QUOTA_WINDOWS,
 } from '../../lib/api';
 import { categoricalColor, getWindowColor } from '../../lib/colors';
-import {
-  type CreditPlotRow,
-  hasCreditHistory,
-  mergeCreditChartRows,
-} from '../../lib/creditHistory';
+import { formatCreditInteger, hasCreditHistory } from '../../lib/creditHistory';
 import {
   cacheHitRatio,
   cacheMissRatio,
@@ -141,23 +134,21 @@ import { formatInTimezone } from '../../lib/timezone';
 import { useRequestEventsFeed } from '../../lib/useRequestEventsFeed';
 import { PrincipalUsageRow } from '../../overview/PrincipalUsageRow';
 import {
+  accountsReadingPhrase,
   buildPoolQuotaChartData,
   formatResetIn,
   freshProviderPoolQuotaChartData,
   latestPoolQuotaSnapshotUnix,
   missingCapacityUpstreams,
-  oldestProviderObservation,
   POOL_QUOTA_WINDOWS,
   type PoolQuotaChartRow,
   type PoolQuotaLatest,
-  type PoolQuotaObservation,
   type PoolQuotaWindow,
   poolQuotaResponseLatest,
-  poolQuotaResponseObservation,
   poolQuotaWindowsPresent,
   poolWindowPace,
   poolWindowResets,
-  recordedPoolQuotaChartData,
+  poolWindowStaleNotes,
   visiblePoolQuotaChartData,
 } from '../../routes/-overviewPoolQuota';
 
@@ -419,6 +410,7 @@ export function ValueTile({
       <Sparkline
         color={color}
         data={values}
+        showZero
         secondary={
           secondaryValues && secondaryColor
             ? {
@@ -1049,7 +1041,6 @@ export function TopPrincipalsSection({
         </Link>
       }
       bleed
-      subtitle={`Ranked by virtual cost · ${rangeWords}`}
       testId="overview-top-principals"
       title="Top principals"
     >
@@ -1139,23 +1130,22 @@ export function TopPrincipalsSection({
 }
 
 /**
- * One region inside the Usage group: an h3 title row with a subtitle that
- * ends in the group's range words, then the content. `bleed` drops the
- * horizontal inset so a table can run edge to edge inside the frame (its
- * cells keep the same inset); below `md`, where the group has no frame,
- * the content sits at the page inset and a bled table reaches the screen
- * edges.
+ * One region inside the Usage group: an h3 title row, then the content.
+ * `titleAddon` sits right after the title (e.g. a help icon). `bleed` drops
+ * the horizontal inset so a table can run edge to edge inside the frame (its
+ * cells keep the same inset); below `md`, where the group has no frame, the
+ * content sits at the page inset and a bled table reaches the screen edges.
  */
 function UsageBlock({
   title,
-  subtitle,
+  titleAddon,
   action,
   bleed = false,
   testId,
   children,
 }: {
   title: string;
-  subtitle: ReactNode;
+  titleAddon?: ReactNode;
   action?: ReactNode;
   bleed?: boolean;
   testId?: string;
@@ -1174,18 +1164,13 @@ function UsageBlock({
     >
       <header
         className={cx(
-          'flex flex-wrap items-baseline justify-between gap-x-4 gap-y-2',
+          'flex flex-wrap items-center justify-between gap-x-4 gap-y-2',
           bleed && 'px-4 md:px-6',
         )}
       >
-        <div className="min-w-0 flex-1">
+        <div className="flex min-w-0 flex-1 items-center gap-1.5">
           <h3 className="text-title-card text-text">{title}</h3>
-          <div
-            className="mt-0.5 min-h-4 text-body-sm text-text-muted"
-            data-slot="section-subtitle"
-          >
-            {subtitle}
-          </div>
+          {titleAddon}
         </div>
         {action ? <div className="flex-shrink-0">{action}</div> : null}
       </header>
@@ -1244,12 +1229,11 @@ function ProviderUsageAreas({ provider }: { provider?: ProviderFamily }) {
 
 type PoolQuotaChartProps = {
   data: PoolQuotaChartRow[];
-  creditData?: CreditPlotRow[];
-  snapshots?: PoolQuotaChartRow[];
   rangeStartUnix: number;
   rangeEndUnix: number;
   latest: PoolQuotaLatest;
-  observation?: PoolQuotaObservation;
+  /** Live provider pools: the current `/pool-history` reading per window. */
+  liveHistory?: readonly PoolHistoryWindowResponse[];
   windows?: readonly PoolQuotaWindow[];
 };
 
@@ -1305,71 +1289,144 @@ function LegendSwatch({
 
 const PLAN_WEIGHT_NOTE =
   "Each upstream's usage counts in proportion to its plan size relative to Claude Pro (Pro 1×, Max 5× counts 5×). Unknown plans count as Pro. Routing is not affected.";
+const EQUAL_WEIGHT_NOTE =
+  'Each upstream counts equally toward the pool figure. Routing is not affected.';
+
+/** Help text for a pool's weighting, plus any upstreams whose share is unknown. */
+export function PoolWeightingHelp({
+  weighting,
+  missingCapacity = 0,
+}: {
+  weighting: 'plan' | 'equal';
+  missingCapacity?: number;
+}) {
+  return (
+    <>
+      <span className="block font-medium">
+        {weighting === 'equal'
+          ? 'Equal-weighted across upstreams'
+          : 'Plan-weighted across upstreams'}
+      </span>
+      <span className="block">
+        {weighting === 'equal' ? EQUAL_WEIGHT_NOTE : PLAN_WEIGHT_NOTE}
+      </span>
+      {missingCapacity > 0 ? (
+        <span className="mt-1 block text-warn-text">
+          {`Capacity unknown for ${formatCount(missingCapacity)} upstream${missingCapacity === 1 ? '' : 's'}`}
+        </span>
+      ) : null}
+    </>
+  );
+}
+
+/**
+ * Per legend window, every caveat on its figure: stale readings and, for
+ * Gemini, accounts whose `/latest` reading comes from an earlier poll.
+ */
+export function poolWindowCaveats(
+  windows: readonly PoolQuotaWindow[],
+  stale: Partial<Record<PoolQuotaWindow, string>>,
+  retention: PoolRetentionSource | undefined,
+): Partial<Record<PoolQuotaWindow, string[]>> {
+  const counts =
+    retention && !retention.error ? poolRetainedAccounts(retention) : null;
+  const caveats: Partial<Record<PoolQuotaWindow, string[]>> = {};
+  for (const window of windows) {
+    const notes: string[] = [];
+    const staleNote = stale[window];
+    if (staleNote) notes.push(staleNote);
+    if (retention?.error) notes.push(POOL_RETENTION_UNAVAILABLE_TEXT);
+    const retained = counts?.get(window) ?? 0;
+    if (retained > 0)
+      notes.push(`${accountsReadingPhrase(retained)} from an earlier poll`);
+    if (notes.length > 0) caveats[window] = notes;
+  }
+  return caveats;
+}
 
 /**
  * The Overview's lead: how pool usage moved over the selected range, with
- * each window's current `N% used` and next reset in the legend and the
- * caveats that qualify the figures underneath.
+ * each window's current `N% used` and next reset in the legend. Weighting
+ * sits behind the title's help icon; stale or retained readings sit behind a
+ * warning icon on the affected legend row.
  */
 const PoolQuotaUsage = memo(function PoolQuotaUsage({
   chart,
   aggregate,
   loading,
-  rangeWords,
   windowLabels,
   windows,
   legendWindows,
   placeholders,
   retention,
   creditHistory,
+  provider,
 }: {
   chart: PoolQuotaChartProps;
   aggregate: AggregateResponse | undefined;
   loading: boolean;
-  /** The group range control's words ("last 24h"); the plot keeps its last response's range. */
-  rangeWords: string;
   windowLabels?: Partial<Record<PoolQuotaWindow, string>>;
   windows?: readonly PoolQuotaWindow[];
   /** Legend rows: the plotted windows plus Gemini group placeholders. */
   legendWindows?: readonly PoolQuotaWindow[];
   placeholders?: Partial<Record<PoolQuotaWindow, GeminiGroupPlaceholderState>>;
-  /** Gemini only: per-upstream `/latest` rows for `PoolRetentionNotes`. */
+  /** Gemini only: per-upstream `/latest` rows for retained-reading caveats. */
   retention?: PoolRetentionSource;
   creditHistory?: CreditPoolHistory;
+  /** Scoped provider: its weighting applies until `/aggregate` reports one. */
+  provider?: ProviderFamily;
 }) {
   const { effective: timeZone } = useTimezone();
   const resets = poolWindowResets(aggregate);
   const paces = poolWindowPace(aggregate);
-  const provider = chart.observation ?? oldestProviderObservation(aggregate);
   const missingCapacity = missingCapacityUpstreams(aggregate);
-  const serverNow = chart.observation
+  const serverNow = chart.liveHistory
     ? chart.rangeEndUnix
     : (aggregate?.now_unix_secs ?? null);
+  // Anthropic pools are plan-weighted, every other provider's equal-weighted;
+  // the aggregate states it once loaded.
+  const reportedWeighting =
+    aggregate && 'weighting' in aggregate ? aggregate.weighting : undefined;
   const weighting =
-    aggregate && 'weighting' in aggregate ? aggregate.weighting : 'plan';
+    reportedWeighting === 'equal' ||
+    (reportedWeighting == null &&
+      provider !== undefined &&
+      provider !== 'anthropic')
+      ? 'equal'
+      : 'plan';
   const scopedWindows = windows ?? chart.windows ?? POOL_QUOTA_WINDOWS;
-  const snapshots = chart.snapshots ?? chart.data;
-  const first = snapshots[0];
-  const last = snapshots.at(-1);
-  const proof =
-    first && last
-      ? `${formatCount(snapshots.length)} snapshots · ${formatMonthDayTime(first.unix, timeZone)} → ${formatMonthDayTime(last.unix, timeZone)}`
-      : null;
+  const rowWindows = legendWindows ?? scopedWindows;
+  const caveats = loading
+    ? {}
+    : poolWindowCaveats(
+        rowWindows,
+        poolWindowStaleNotes(
+          rowWindows,
+          chart.liveHistory
+            ? { kind: 'history', history: chart.liveHistory }
+            : { kind: 'aggregate', aggregate },
+        ),
+        retention,
+      );
   return (
     <div aria-busy={loading} className="min-w-0" data-testid="pool-quota-card">
       <UsageBlock
         title="Pool quota usage"
-        subtitle={`Used per window across the pool · ${rangeWords}`}
+        titleAddon={
+          <HelpIcon
+            label="How the pool figure is weighted"
+            text={
+              <PoolWeightingHelp
+                missingCapacity={missingCapacity}
+                weighting={weighting}
+              />
+            }
+          />
+        }
       >
-        {creditHistory ? (
-          <div
-            className="mb-3 flex justify-end"
-            data-testid="pool-credit-total-row"
-          >
-            <CodexCreditTotal history={creditHistory} />
-          </div>
-        ) : null}
         <PoolQuotaLegend
+          caveats={caveats}
+          credits={creditHistory}
           latest={chart.latest}
           resets={resets}
           paces={paces}
@@ -1378,7 +1435,7 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
           loading={loading}
           windowLabels={windowLabels}
           placeholders={placeholders}
-          windows={legendWindows ?? scopedWindows}
+          windows={rowWindows}
         />
         <div
           className="relative h-[200px] w-full min-w-0 md:h-[240px] lg:h-[320px]"
@@ -1388,7 +1445,6 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
             <Skeleton className="absolute inset-0 h-full w-full" />
           ) : (
             <PoolQuotaThemedChart
-              creditData={chart.creditData}
               seriesData={chart.data}
               rangeStartUnix={chart.rangeStartUnix}
               rangeEndUnix={chart.rangeEndUnix}
@@ -1397,47 +1453,6 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
             />
           )}
         </div>
-        <div
-          className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-caption tabular-nums text-text-muted"
-          data-testid="pool-quota-captions"
-        >
-          {loading ? (
-            <Skeleton as="span" className="inline-block h-3 w-48" />
-          ) : (
-            <>
-              <Hint
-                label={
-                  <span className="block max-w-72 whitespace-normal leading-5">
-                    {PLAN_WEIGHT_NOTE}
-                  </span>
-                }
-              >
-                <span
-                  tabIndex={0}
-                  className="cursor-help rounded-sm underline decoration-dotted decoration-border-strong underline-offset-4 hover:text-text"
-                >
-                  {weighting === 'equal'
-                    ? 'Equal-weighted across upstreams'
-                    : 'Plan-weighted across upstreams'}
-                </span>
-              </Hint>
-              {missingCapacity > 0 ? (
-                <span className="text-warn-text">
-                  {`Capacity unknown for ${formatCount(missingCapacity)} upstream${missingCapacity === 1 ? '' : 's'}`}
-                </span>
-              ) : null}
-              {provider.stale ? <Badge tone="warn">Stale reading</Badge> : null}
-              {proof ? <span>{proof}</span> : null}
-            </>
-          )}
-        </div>
-        {!loading && retention ? (
-          <PoolRetentionNotes
-            retention={retention}
-            windowLabels={windowLabels}
-            windows={legendWindows ?? scopedWindows}
-          />
-        ) : null}
       </UsageBlock>
     </div>
   );
@@ -1447,7 +1462,6 @@ const POOL_QUOTA_WINDOW_SET = new Set<string>(POOL_QUOTA_WINDOWS);
 
 export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
   seriesData,
-  creditData,
   rangeStartUnix,
   rangeEndUnix,
   windows: requestedWindows,
@@ -1455,7 +1469,6 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
 }: {
   /** Used rows (0-100). */
   seriesData: PoolQuotaChartRow[];
-  creditData?: CreditPlotRow[];
   rangeStartUnix: number;
   rangeEndUnix: number;
   windows?: readonly PoolQuotaWindow[];
@@ -1479,7 +1492,7 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
   ];
   return (
     <div className="absolute inset-0 min-h-0 min-w-0">
-      {!seriesData.length && !creditData?.length ? (
+      {!seriesData.length ? (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center text-body text-text-muted">
           No timeline data yet for this range
         </div>
@@ -1487,7 +1500,7 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
       <AreaChart
         responsive
         className="size-full"
-        data={(creditData ?? seriesData) as CreditPlotRow[]}
+        data={seriesData}
         margin={{
           top: 16,
           right: 8,
@@ -1526,19 +1539,6 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
           allowDataOverflow={false}
           includeHidden
         />
-        {creditData ? (
-          // The card prints the live balance above the chart; an axis here
-          // would only narrow the plot. The tooltip carries the exact value.
-          // Keep it on the right: a hidden second left axis pushes the
-          // percent ticks out of view.
-          <YAxis
-            yAxisId="credits"
-            orientation="right"
-            hide
-            domain={['auto', 'auto']}
-            allowDataOverflow={false}
-          />
-        ) : null}
         <ReferenceLine
           y={0}
           yAxisId="quota"
@@ -1551,25 +1551,9 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
           content={({ active, payload, label }) => {
             if (!active) return null;
             const labelUnix = Number(label);
-            const creditPoint =
-              creditData?.filter((point) => point.unix === labelUnix).at(-1) ??
-              creditData?.reduce<CreditPlotRow | undefined>(
-                (nearest, point) =>
-                  nearest == null ||
-                  Math.abs(point.unix - labelUnix) <=
-                    Math.abs(nearest.unix - labelUnix)
-                    ? point
-                    : nearest,
-                undefined,
-              );
-            const quotaPoint =
-              creditPoint ??
-              seriesData.find((point) => point.unix === labelUnix);
-            const creditRaw = creditPoint?.credit_balance;
-            const creditContributing = creditPoint?.credit_contributing ?? 0;
-            const creditEligible = creditPoint?.credit_eligible ?? 0;
-            const partialCredit =
-              creditRaw != null && creditContributing < creditEligible;
+            const quotaPoint = seriesData.find(
+              (point) => point.unix === labelUnix,
+            );
             return (
               <div className="glass-strong min-w-40 rounded-md px-3 py-2 text-caption text-text">
                 <div className="mb-1.5 tabular-nums text-text-muted">
@@ -1609,28 +1593,6 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
                     </div>
                   );
                 })}
-                {creditData ? (
-                  <div
-                    className="flex items-center justify-between gap-3 py-0.5"
-                    data-slot="pool-tooltip-row"
-                  >
-                    <span
-                      className="text-text-muted"
-                      title={
-                        partialCredit
-                          ? `${creditContributing} of ${creditEligible} eligible accounts reported`
-                          : 'Absolute credit balance'
-                      }
-                    >
-                      Credits
-                    </span>
-                    <span className="font-medium tabular-nums">
-                      {creditRaw == null
-                        ? '—'
-                        : `${creditRaw} credits${partialCredit ? ` · ${creditContributing}/${creditEligible}` : ''}`}
-                    </span>
-                  </div>
-                ) : null}
               </div>
             );
           }}
@@ -1665,20 +1627,6 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
             connectNulls={false}
           />
         ))}
-        {creditData ? (
-          <Line
-            data={creditData}
-            dataKey="credits"
-            yAxisId="credits"
-            type="stepAfter"
-            stroke="var(--color-text-muted)"
-            strokeWidth={1.5}
-            dot={false}
-            activeDot={false}
-            connectNulls={false}
-            isAnimationActive={false}
-          />
-        ) : null}
       </AreaChart>
     </div>
   );
@@ -1690,7 +1638,7 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
  * do not inherit the widest label from another provider.
  */
 const POOL_QUOTA_LEGEND_GRID_CLASS =
-  'grid grid-cols-[max-content_minmax(1rem,1fr)_4.5ch_8ch] items-center gap-x-2 gap-y-2 text-caption tabular-nums';
+  'grid grid-cols-[max-content_minmax(1rem,1fr)_fit-content(12ch)_8ch] items-center gap-x-2 gap-y-2 text-caption tabular-nums';
 const POOL_QUOTA_LEGEND_ROW_CLASS =
   'col-span-full grid grid-cols-subgrid items-center';
 
@@ -1704,6 +1652,8 @@ export function PoolQuotaLegend({
   loading = false,
   windowLabels,
   placeholders,
+  caveats,
+  credits,
 }: {
   latest?: PoolQuotaLatest;
   resets?: Record<string, number | null>;
@@ -1715,7 +1665,31 @@ export function PoolQuotaLegend({
   windows?: readonly PoolQuotaWindow[];
   /** Gemini group windows shown only as a neutral status beside a reported sibling. */
   placeholders?: Partial<Record<string, GeminiGroupPlaceholderState>>;
+  /** Per window: stale or retained-reading notes behind a warning icon. */
+  caveats?: Partial<Record<string, string[]>>;
+  /** OpenAI credit balance: a legend row with the current integer balance. */
+  credits?: CreditPoolHistory;
 }) {
+  const caveatIcon = (window: string, label: string) => {
+    const notes = caveats?.[window];
+    if (!notes?.length) return null;
+    return (
+      <HelpIcon
+        label={`${label}: ${notes.join('. ')}`}
+        text={notes.map((note) => (
+          <span className="block" key={note}>
+            {note}
+          </span>
+        ))}
+        tone="warn"
+      />
+    );
+  };
+  const creditPoint =
+    credits && hasCreditHistory(credits) ? credits.latest : null;
+  const creditPartial =
+    creditPoint != null &&
+    creditPoint.contributing_upstreams < creditPoint.eligible_upstreams;
   return (
     <div className="min-w-0" data-testid="pool-quota-legend">
       <div
@@ -1758,6 +1732,7 @@ export function PoolQuotaLegend({
                 <span className="inline-flex min-w-0 items-center gap-2 text-text-muted">
                   <WindowChip window={window} />
                   <span className="whitespace-nowrap">{shortLabel}</span>
+                  {caveatIcon(window, longLabel)}
                 </span>
                 <span
                   className="col-span-3 min-w-0 truncate text-text-muted"
@@ -1798,6 +1773,7 @@ export function PoolQuotaLegend({
               <span className="inline-flex min-w-0 items-center gap-2 text-text-muted">
                 <WindowChip window={window} />
                 <span className="whitespace-nowrap">{shortLabel}</span>
+                {caveatIcon(window, longLabel)}
               </span>
               <div aria-hidden="true" data-slot="pool-quota-legend-meter">
                 <UsageMeter
@@ -1837,57 +1813,37 @@ export function PoolQuotaLegend({
             </div>
           );
         })}
+        {creditPoint ? (
+          <div
+            aria-label={`Credits, ${formatCreditInteger(creditPoint.balance)}${creditPartial ? `, ${creditPoint.contributing_upstreams} of ${creditPoint.eligible_upstreams} accounts reported` : ''}`}
+            className={POOL_QUOTA_LEGEND_ROW_CLASS}
+            role="group"
+            data-testid="pool-quota-legend-credits"
+            data-slot="pool-quota-legend-credits"
+          >
+            <span className="inline-flex min-w-0 items-center gap-2 text-text-muted">
+              <Coins aria-hidden="true" className="size-3 shrink-0" />
+              <span className="whitespace-nowrap">Credits</span>
+              {creditPartial ? (
+                <HelpIcon
+                  label="Partial credit balance"
+                  text={`${creditPoint.contributing_upstreams} of ${creditPoint.eligible_upstreams} accounts reported. Balances belong to separate accounts and are not transferable.`}
+                  tone="warn"
+                />
+              ) : null}
+            </span>
+            <span aria-hidden="true" />
+            <span
+              className="min-w-[4.5ch] text-right break-all text-label text-text"
+              data-slot="pool-quota-legend-credits-value"
+            >
+              {formatCreditInteger(creditPoint.balance)}
+            </span>
+            <span aria-hidden="true" />
+          </div>
+        ) : null}
       </div>
     </div>
-  );
-}
-
-/**
- * Gemini pool card lines stating a `/latest` fact: per window, how many
- * accounts' readings come from an earlier poll (`poolRetainedAccounts`). They
- * describe the accounts, not the separately polled pool figure, which stays
- * as reported. A failed `/latest` says so; a pending one says nothing.
- */
-export function PoolRetentionNotes({
-  windows,
-  windowLabels,
-  retention,
-}: {
-  windows: readonly PoolQuotaWindow[];
-  windowLabels?: Partial<Record<string, string>>;
-  retention: PoolRetentionSource | undefined;
-}) {
-  if (retention?.error) {
-    return (
-      <p
-        className="mt-2 text-caption text-text-muted"
-        data-slot="pool-retention-unavailable"
-      >
-        {POOL_RETENTION_UNAVAILABLE_TEXT}
-      </p>
-    );
-  }
-  const counts = poolRetainedAccounts(retention);
-  const notes = windows.flatMap((window) => {
-    const count = counts.get(window) ?? 0;
-    if (count === 0) return [];
-    const label = windowLabels?.[window] ?? windowLabel(window);
-    return [
-      <li key={window} data-window={window}>
-        {count === 1
-          ? `${label}: 1 account's reading is from an earlier poll`
-          : `${label}: ${formatCount(count)} accounts' readings are from an earlier poll`}
-      </li>,
-    ];
-  });
-  if (notes.length === 0) return null;
-  return (
-    <ul
-      className="mt-2 space-y-0.5 text-caption text-text-muted"
-      data-slot="pool-retention-notes"
-    >
-      {notes}
-    </ul>
   );
 }
 
@@ -2092,21 +2048,50 @@ export function ProviderOverviewPage({
             : isIndeterminatePricing(pricing.pricing_completeness)
               ? null
               : b.virtual_cost_micros / 1_000_000,
-        valueLabel: isIndeterminatePricing(pricing.pricing_completeness)
-          ? pricingQualifier(pricing)
-          : pricing.pricing_completeness === 'partial'
-            ? `Cost ${fmtCostKpi(b.virtual_cost_micros)} (${pricingQualifier(pricing)})`
-            : undefined,
+        // A bucket with no requests has no cost, latency or error rate: the
+        // line stays flat at zero and its hover reads a missing value.
+        valueLabel:
+          b.request_count === 0
+            ? 'Cost —'
+            : isIndeterminatePricing(pricing.pricing_completeness)
+              ? pricingQualifier(pricing)
+              : pricing.pricing_completeness === 'partial'
+                ? `Cost ${fmtCostKpi(b.virtual_cost_micros)} (${pricingQualifier(pricing)})`
+                : undefined,
       });
       series.latency.push({
         timestamp,
         value: b.latency_ms_sum / Math.max(1, b.latency_count),
+        valueLabel: b.request_count === 0 ? 'Avg latency —' : undefined,
       });
       series.error.push({
         timestamp,
         value:
           b.request_count > 0 ? (b.error_count / b.request_count) * 100 : 0,
+        valueLabel: b.request_count === 0 ? 'Error rate —' : undefined,
       });
+    }
+    // No requests in the range: chart a flat zero line across it so the
+    // tiles still show what they measure. Cost, latency and error rate are
+    // undefined without requests, so their hover readouts say so.
+    if (series.rate.length === 0 && summary.data) {
+      const start =
+        Math.floor(summary.data.window_start_unix_secs / stepSecs) * stepSecs;
+      for (
+        let timestamp = start;
+        timestamp < summary.data.window_end_unix_secs;
+        timestamp += stepSecs
+      ) {
+        series.rate.push({ timestamp, value: 0 });
+        series.tokens.push({ timestamp, value: 0, secondaryValue: null });
+        series.cost.push({ timestamp, value: 0, valueLabel: 'Cost —' });
+        series.latency.push({
+          timestamp,
+          value: 0,
+          valueLabel: 'Avg latency —',
+        });
+        series.error.push({ timestamp, value: 0, valueLabel: 'Error rate —' });
+      }
     }
     return series;
   }, [summary.data]);
@@ -2192,27 +2177,6 @@ export function ProviderOverviewPage({
     () => buildPoolQuotaChartData(normalizedPoolHistoryWindows),
     [normalizedPoolHistoryWindows],
   );
-  const recordedChartData = useMemo(
-    () =>
-      recordedPoolQuotaChartData(
-        chartData,
-        poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
-        poolHistoryNowUnixSecs,
-        { anchorPredecessor: false },
-      ).map((row) => {
-        const sparseRow: PoolQuotaChartRow = { unix: row.unix };
-        for (const window of visiblePoolWindows) {
-          if (window in row) sparseRow[window] = row[window];
-        }
-        return sparseRow;
-      }),
-    [
-      chartData,
-      displayedPoolHistoryRangeSecs,
-      poolHistoryNowUnixSecs,
-      visiblePoolWindows,
-    ],
-  );
   const latestPoolQuotaSnapshotUnixSecs = useMemo(
     () => latestPoolQuotaSnapshotUnix(normalizedPoolHistoryWindows),
     [normalizedPoolHistoryWindows],
@@ -2250,18 +2214,6 @@ export function ProviderOverviewPage({
       visiblePoolWindows,
     ],
   );
-  const creditChartData = useMemo(
-    () =>
-      quotaPoolHistory.data?.credits &&
-      hasCreditHistory(quotaPoolHistory.data.credits)
-        ? mergeCreditChartRows(
-            visibleChartData,
-            quotaPoolHistory.data.credits.series,
-          )
-        : undefined,
-    [quotaPoolHistory.data?.credits, visibleChartData],
-  );
-
   const chartLatest = useMemo(
     () =>
       poolQuotaResponseLatest(normalizedPoolHistoryWindows, visibleChartData, {
@@ -2272,28 +2224,20 @@ export function ProviderOverviewPage({
   const poolQuotaChart = useMemo<PoolQuotaChartProps>(
     () => ({
       data: visibleChartData,
-      creditData: creditChartData,
-      snapshots: recordedChartData,
       rangeStartUnix: poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
       rangeEndUnix: poolHistoryNowUnixSecs,
       latest: chartLatest,
-      observation: liveProviderHistory
-        ? poolQuotaResponseObservation(
-            normalizedPoolHistoryWindows,
-            visiblePoolWindows,
-          )
+      liveHistory: liveProviderHistory
+        ? normalizedPoolHistoryWindows
         : undefined,
     }),
     [
       chartLatest,
-      creditChartData,
       displayedPoolHistoryRangeSecs,
       liveProviderHistory,
       normalizedPoolHistoryWindows,
       poolHistoryNowUnixSecs,
-      recordedChartData,
       visibleChartData,
-      visiblePoolWindows,
     ],
   );
 
@@ -2408,10 +2352,6 @@ export function ProviderOverviewPage({
                     'Usage'
                   )}
                 </h2>
-                <p className="mt-0.5 text-body-sm text-text-muted">
-                  Pool quota usage, traffic and top principals over the selected
-                  range
-                </p>
               </div>
               {/* Phones: the four presets share the full width as equal
               segments, one row under the title. */}
@@ -2429,121 +2369,109 @@ export function ProviderOverviewPage({
                   aggregate={normalizedPoolAggregate}
                   chart={poolQuotaChart}
                   loading={quotaLoading}
-                  rangeWords={rangeWords}
                   windowLabels={poolWindowLabels}
                   windows={visiblePoolWindows}
                   legendWindows={poolLegendWindows}
                   placeholders={poolPlaceholders}
                   retention={poolRetention}
                   creditHistory={quotaPoolHistory.data?.credits}
+                  provider={scopedProvider}
                 />
               ) : null}
 
-              <UsageBlock
-                subtitle={`Requests, tokens, cost, latency and errors · ${rangeWords}`}
-                testId="overview-traffic"
-                title="Traffic"
-              >
+              <UsageBlock testId="overview-traffic" title="Traffic">
                 <div className="min-w-0" data-testid="overview-kpi-strip">
-                  {/* A window without requests has nothing to chart: one line
-                  instead of five readouts of zeros and dashes. */}
-                  {!summary.isPending && noTraffic ? (
-                    <p className="text-body text-text-muted">
-                      {`No requests in the ${rangeWords}`}
-                    </p>
-                  ) : (
-                    <div className="grid grid-cols-2 gap-y-6 sm:grid-cols-3 xl:grid-cols-5">
-                      <ValueTile
-                        className={KPI_CELL_CLASS[0]}
-                        chartId="request-rate"
-                        label="Requests/s"
-                        loading={summary.isPending}
-                        value={kpiRate.value}
-                        valueExact={kpiRate.exact}
-                        sub={`${formatCount(totals?.request_count)} in ${range}`}
-                        spark={kpiPoints.rate}
-                        sparkColor={KPI_SERIES_COLOR}
-                        chartLabel="Req/s"
-                        formatChartValue={formatRate}
-                        activeIndex={activeKpiIndex}
-                        onActiveIndexChange={setActiveKpiIndex}
-                      />
-                      <ValueTile
-                        className={KPI_CELL_CLASS[1]}
-                        chartId="tokens"
-                        label="Tokens"
-                        loading={summary.isPending}
-                        value={fmtTokens(totalTokens)}
-                        valueExact={`${formatCount(totalTokens)} tokens`}
-                        legend={
-                          <TokensLegend
-                            cacheMissPct={
-                              cacheMissAvg == null ? null : cacheMissAvg * 100
-                            }
-                            total={totalTokens}
-                          />
-                        }
-                        spark={kpiPoints.tokens}
-                        sparkColor={KPI_SERIES_COLOR}
-                        formatChartValue={fmtTokensReadout}
-                        secondary={TOKENS_CACHE_MISS_SERIES}
-                        activeIndex={activeKpiIndex}
-                        onActiveIndexChange={setActiveKpiIndex}
-                      />
-                      <ValueTile
-                        className={KPI_CELL_CLASS[2]}
-                        chartId="cost"
-                        label="Cost at list price"
-                        loading={summary.isPending}
-                        value={costValue}
-                        valueSuffix={
-                          !costIndeterminate && costPartial ? '+' : undefined
-                        }
-                        valueExact={costExact}
-                        legend={
-                          !noTraffic && (costIndeterminate || costPartial) ? (
-                            <p className="text-caption text-text-faint">
-                              {costQualifier}
-                            </p>
-                          ) : undefined
-                        }
-                        chartLabel="Cost"
-                        spark={kpiPoints.cost}
-                        sparkColor={KPI_SERIES_COLOR}
-                        formatChartValue={(value) =>
-                          fmtCostKpi(value * 1_000_000)
-                        }
-                        activeIndex={activeKpiIndex}
-                        onActiveIndexChange={setActiveKpiIndex}
-                      />
-                      <ValueTile
-                        className={KPI_CELL_CLASS[3]}
-                        chartId="latency"
-                        label={latencyLabel}
-                        loading={summary.isPending}
-                        value={fmtMs(latency)}
-                        spark={kpiPoints.latency}
-                        sparkColor={KPI_SERIES_COLOR}
-                        formatChartValue={fmtMs}
-                        activeIndex={activeKpiIndex}
-                        onActiveIndexChange={setActiveKpiIndex}
-                      />
-                      <ValueTile
-                        className={KPI_CELL_CLASS[4]}
-                        chartId="error-rate"
-                        label="Error rate"
-                        loading={summary.isPending}
-                        value={fmtErrorPercent(errRate)}
-                        spark={kpiPoints.error}
-                        sparkColor={
-                          errRate > 0 ? 'var(--color-danger)' : KPI_SERIES_COLOR
-                        }
-                        formatChartValue={fmtErrorPercent}
-                        activeIndex={activeKpiIndex}
-                        onActiveIndexChange={setActiveKpiIndex}
-                      />
-                    </div>
-                  )}
+                  <div className="grid grid-cols-2 gap-y-6 sm:grid-cols-3 xl:grid-cols-5">
+                    <ValueTile
+                      className={KPI_CELL_CLASS[0]}
+                      chartId="request-rate"
+                      label="Requests/s"
+                      loading={summary.isPending}
+                      value={kpiRate.value}
+                      valueExact={kpiRate.exact}
+                      sub={`${formatCount(totals?.request_count)} in ${range}`}
+                      spark={kpiPoints.rate}
+                      sparkColor={KPI_SERIES_COLOR}
+                      chartLabel="Req/s"
+                      formatChartValue={formatRate}
+                      activeIndex={activeKpiIndex}
+                      onActiveIndexChange={setActiveKpiIndex}
+                    />
+                    <ValueTile
+                      className={KPI_CELL_CLASS[1]}
+                      chartId="tokens"
+                      label="Tokens"
+                      loading={summary.isPending}
+                      value={fmtTokens(totalTokens)}
+                      valueExact={`${formatCount(totalTokens)} tokens`}
+                      legend={
+                        <TokensLegend
+                          cacheMissPct={
+                            cacheMissAvg == null ? null : cacheMissAvg * 100
+                          }
+                          total={totalTokens}
+                        />
+                      }
+                      spark={kpiPoints.tokens}
+                      sparkColor={KPI_SERIES_COLOR}
+                      formatChartValue={fmtTokensReadout}
+                      secondary={TOKENS_CACHE_MISS_SERIES}
+                      activeIndex={activeKpiIndex}
+                      onActiveIndexChange={setActiveKpiIndex}
+                    />
+                    <ValueTile
+                      className={KPI_CELL_CLASS[2]}
+                      chartId="cost"
+                      label="Cost at list price"
+                      loading={summary.isPending}
+                      value={noTraffic ? '—' : costValue}
+                      valueSuffix={
+                        !costIndeterminate && costPartial ? '+' : undefined
+                      }
+                      valueExact={noTraffic ? undefined : costExact}
+                      legend={
+                        !noTraffic && (costIndeterminate || costPartial) ? (
+                          <p className="text-caption text-text-faint">
+                            {costQualifier}
+                          </p>
+                        ) : undefined
+                      }
+                      chartLabel="Cost"
+                      spark={kpiPoints.cost}
+                      sparkColor={KPI_SERIES_COLOR}
+                      formatChartValue={(value) =>
+                        fmtCostKpi(value * 1_000_000)
+                      }
+                      activeIndex={activeKpiIndex}
+                      onActiveIndexChange={setActiveKpiIndex}
+                    />
+                    <ValueTile
+                      className={KPI_CELL_CLASS[3]}
+                      chartId="latency"
+                      label={latencyLabel}
+                      loading={summary.isPending}
+                      value={noTraffic ? '—' : fmtMs(latency)}
+                      spark={kpiPoints.latency}
+                      sparkColor={KPI_SERIES_COLOR}
+                      formatChartValue={fmtMs}
+                      activeIndex={activeKpiIndex}
+                      onActiveIndexChange={setActiveKpiIndex}
+                    />
+                    <ValueTile
+                      className={KPI_CELL_CLASS[4]}
+                      chartId="error-rate"
+                      label="Error rate"
+                      loading={summary.isPending}
+                      value={noTraffic ? '—' : fmtErrorPercent(errRate)}
+                      spark={kpiPoints.error}
+                      sparkColor={
+                        errRate > 0 ? 'var(--color-danger)' : KPI_SERIES_COLOR
+                      }
+                      formatChartValue={fmtErrorPercent}
+                      activeIndex={activeKpiIndex}
+                      onActiveIndexChange={setActiveKpiIndex}
+                    />
+                  </div>
                 </div>
               </UsageBlock>
 

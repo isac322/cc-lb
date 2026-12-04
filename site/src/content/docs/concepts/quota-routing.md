@@ -18,9 +18,11 @@ For plans that report a five-hour window, the weekly pace gate suppresses five-h
 
 A provider-confirmed `Absent` five-hour window contributes no five-hour pressure and does not trigger the unusable-five-hour fallback. Weekly-only plans route on their reported weekly windows. `Unobserved` (no observation yet) and `Stale` (an outdated actual sample) remain distinct from `Absent` and retain conservative fallback behavior; missing response headers alone do not prove that a window is absent.
 
-## Codex credits
+## OpenAI subscription credits
 
 Codex OAuth usage polls read the `credits` object from the provider usage response. HTTP response headers provide availability, unlimited, and balance fields when a request completes, while Responses WebSocket `codex.rate_limits` events can also surface explicit `overage_limit_reached` flags and workspace credit depletion (`rate_limit_reached_type: "workspace_member_credits_depleted"`), normalized through `x-codex-credits-limit-reached` on the `unified` stream. The raw balance stays a decimal string in credits; it is not converted to dollars or a utilization percentage. Optional local and cloud message estimates remain informational and never establish capacity.
+
+The admin web labels the balance **Credits** and displays it as a whole number, truncating any decimals. This display does not change the stored balance or routing behavior.
 
 Availability follows explicit provider flags. `overage_limit_reached=true` (from usage polls or WebSocket `codex.rate_limits` events) or workspace credit depletion blocks credit routing even when the provider also reports credits or unlimited access. A balance without an availability flag is unknown. HTTP response header observations do not invent an overage-limit result, so a usage-poll or WebSocket restriction remains effective until newer explicit provider evidence reports that the limit is no longer reached.
 

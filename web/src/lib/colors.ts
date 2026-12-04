@@ -24,7 +24,7 @@ const WINDOW_SERIES_TOKEN: Record<string, string> = {
   third_party_5h: 'var(--color-series-sonnet)',
   third_party_7d: 'var(--color-series-opus)',
   xai_weekly: 'var(--color-series-7d)',
-  xai_monthly: 'var(--color-series-5h)',
+  xai_monthly: 'var(--color-series-1mo)',
   '7d_fable': 'var(--color-series-fable)',
   '7d_sonnet': 'var(--color-series-sonnet)',
   '7d_opus': 'var(--color-series-opus)',

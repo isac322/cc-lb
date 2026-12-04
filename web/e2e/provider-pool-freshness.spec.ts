@@ -217,7 +217,13 @@ for (const width of [390, 768, 1440]) {
           for (const column of columnEdges) {
             expect(column.cells).toEqual(column.cells.map(() => column.heading));
           }
-          await expect(card.getByText('Stale reading', { exact: true })).toHaveCount(staleProvider ? 1 : 0);
+          // Stale readings sit behind a warning icon on the affected legend rows.
+          if (staleProvider) {
+            await expect(card.locator('[data-slot="warn-hint"]').first()).toBeVisible();
+          } else {
+            await expect(card.locator('[data-slot="warn-hint"]')).toHaveCount(0);
+          }
+          await expect(card.getByText('Stale reading', { exact: true })).toHaveCount(0);
           await expect(card.getByText(/Provider data/)).toHaveCount(0);
           if (surface === 'overview' && provider !== 'anthropic' && state === 'stale') {
             await expect(card.getByLabel('Current pool usage unavailable')).toHaveText('—');
@@ -353,16 +359,42 @@ for (const width of [390, 768, 1440]) {
               state === 'recovered' ? '64%' : '40%',
             );
           }
-          await expect(card.getByText('Stale reading', { exact: true })).toHaveCount(
-            state === 'numeric-stale' ? 1 : 0,
-          );
+          if (state === 'numeric-stale') {
+            await expect(card.locator('[data-slot="warn-hint"]').first()).toBeVisible();
+            // Each visible warning icon must own the point at its centre, so a
+            // tap on one row never opens the next row's caveat.
+            const warnings = card.locator('[data-slot="warn-hint"]');
+            for (const warning of await warnings.all()) {
+              // Centre it: the fixed phone tab bar would cover a bottom edge.
+              await warning.evaluate((button) =>
+                button.scrollIntoView({ block: 'center' }),
+              );
+              const hit = await warning.evaluate((button) => {
+                const rect = button.getBoundingClientRect();
+                const target = document.elementFromPoint(
+                  rect.left + rect.width / 2,
+                  rect.top + rect.height / 2,
+                );
+                return target === button || button.contains(target)
+                  ? 'own'
+                  : `${target?.tagName ?? 'none'}.${target?.getAttribute('data-slot') ?? ''}.${target?.getAttribute('class') ?? ''}`;
+              });
+              expect(hit).toBe('own');
+            }
+            // A touch tap need not focus the button; activation alone opens
+            // the caveat. `dispatchEvent` clicks without moving focus.
+            const firstWarning = warnings.first();
+            await firstWarning.evaluate((button) =>
+              button.scrollIntoView({ block: 'center' }),
+            );
+            await firstWarning.dispatchEvent('click');
+            await expect(page.getByText(/reading (is|are) stale/).first()).toBeVisible();
+          } else {
+            await expect(card.locator('[data-slot="warn-hint"]')).toHaveCount(0);
+          }
           if (surface !== 'overview') {
-            const proof = state === 'gap-extended'
-              ? '3 snapshots · 11-11 11:05 → 11-11 11:15'
-              : state === 'recovered'
-                ? '2 snapshots · 11-11 11:58 → 11-11 11:59'
-                : '1 snapshots · 11-11 11:15 → 11-11 11:15';
-            await expect(card.getByTestId('pool-quota-captions')).toContainText(proof);
+            await expect(card.getByRole('button', { name: 'How the pool figure is weighted' })).toBeVisible();
+            await expect(card).not.toContainText(/across upstreams|snapshots ·|→/);
           }
           expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
         }

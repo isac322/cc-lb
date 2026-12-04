@@ -1,4 +1,4 @@
-import { HelpCircle, History, SlidersHorizontal } from 'lucide-react';
+import { History, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ApiError } from '../../../lib/api';
@@ -10,7 +10,8 @@ import {
 } from '../../../lib/queries';
 import { undoToast } from '../../../lib/undoToast';
 import { DetailSection } from '../../ui/DetailPane';
-import { Button, cx, Hint, Skeleton, ToggleSwitch } from '../../ui/primitives';
+import { HelpIcon } from '../../ui/HelpIcon';
+import { Button, cx, Skeleton, ToggleSwitch } from '../../ui/primitives';
 import { CacheKeepaliveSessionsDrawer } from './CacheKeepaliveSessionsDrawer';
 import { CacheKeepaliveSettingsDrawer } from './CacheKeepaliveSettingsDrawer';
 
@@ -22,33 +23,6 @@ declare global {
 
 if (typeof window !== 'undefined' && window.PAUSE_ANIMATIONS === undefined) {
   window.PAUSE_ANIMATIONS = false;
-}
-
-function HelpIcon({
-  label,
-  text,
-}: {
-  readonly label: string;
-  readonly text: string;
-}) {
-  return (
-    <Hint
-      label={
-        <span className="block max-w-72 whitespace-normal leading-5">
-          {text}
-        </span>
-      }
-      side="top"
-    >
-      <button
-        type="button"
-        aria-label={label}
-        className="relative inline-flex h-4 w-4 max-md:h-10 max-md:w-10 max-md:-my-3 cursor-help items-center justify-center rounded-sm text-text-faint transition-colors after:absolute after:-inset-3 after:content-[''] hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-      >
-        <HelpCircle className="h-3.5 w-3.5" />
-      </button>
-    </Hint>
-  );
 }
 
 function CacheKeepaliveHelpHover() {

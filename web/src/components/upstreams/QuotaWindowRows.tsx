@@ -3,6 +3,7 @@
 //   [label] [meter, flexible] [reset prefix] [reset value] [reset suffix]
 // Reset parts are content-sized so the meter absorbs the spare width.
 // The label can truncate on narrow viewports; reset values stay on one line.
+import { Coins } from 'lucide-react';
 import type { ReactNode } from 'react';
 import {
   type PeriodUnknownQuotaMeter,
@@ -71,12 +72,20 @@ function WindowName({
 }) {
   return (
     <span className={NAME_CELL_CLASS} title={longLabel}>
-      <span
-        aria-hidden="true"
-        data-slot="window-swatch"
-        className="size-2.5 shrink-0 rounded-xs"
-        style={{ backgroundColor: getWindowColor(window).stroke }}
-      />
+      {window === 'unified' ? (
+        <Coins
+          aria-hidden="true"
+          className="size-3 shrink-0 text-text-muted"
+          data-slot="window-swatch"
+        />
+      ) : (
+        <span
+          aria-hidden="true"
+          data-slot="window-swatch"
+          className="size-2.5 shrink-0 rounded-xs"
+          style={{ backgroundColor: getWindowColor(window).stroke }}
+        />
+      )}
       <span className="truncate text-title-card text-text">{label}</span>
     </span>
   );
@@ -460,8 +469,8 @@ function CodexCreditsRow({
     <div role="listitem" data-window="unified" className={ROW_CLASS}>
       <WindowName
         window="unified"
-        label={label ?? 'Codex credits'}
-        longLabel="Codex credits"
+        label={label ?? windowLabel('unified')}
+        longLabel={windowLabel('unified')}
       />
       <div className="col-start-2 col-span-4 ml-3 min-w-0 @[40rem]:ml-6">
         <CodexCreditSummary facts={facts} />

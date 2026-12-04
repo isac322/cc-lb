@@ -266,7 +266,7 @@ describe('QuotaWindowRow', () => {
         approx_local_messages: [10, 20],
         approx_cloud_messages: null,
       },
-      status: 'Available',
+      reading: '62,500',
     },
     {
       name: 'unlimited',
@@ -278,7 +278,7 @@ describe('QuotaWindowRow', () => {
         approx_local_messages: null,
         approx_cloud_messages: null,
       },
-      status: 'Unlimited',
+      reading: 'Unlimited',
     },
     {
       name: 'blocked',
@@ -290,7 +290,7 @@ describe('QuotaWindowRow', () => {
         approx_local_messages: null,
         approx_cloud_messages: null,
       },
-      status: 'Blocked',
+      reading: '62,500',
     },
     {
       name: 'unknown',
@@ -302,11 +302,11 @@ describe('QuotaWindowRow', () => {
         approx_local_messages: null,
         approx_cloud_messages: null,
       },
-      status: 'Unknown',
+      reading: '62,500',
     },
   ])(
-    'renders Codex credits as a status and raw balance ($name)',
-    ({ credits, status }) => {
+    'renders Credits as one current reading ($name)',
+    ({ credits, reading }) => {
       const row = renderRow(
         snap({
           window: 'unified',
@@ -315,21 +315,18 @@ describe('QuotaWindowRow', () => {
           credits,
         }),
       );
-      expect(row.textContent).toContain('Codex credits');
-      expect(row.textContent).toContain(status);
-      expect(row.textContent).toContain(
-        credits.balance != null
-          ? `${credits.balance} credits`
-          : 'No balance reported',
+      expect(row.textContent).toContain('Credits');
+      expect(screen.getByTestId('codex-credit-facts').textContent).toBe(
+        reading,
       );
       expect(screen.queryByRole('meter')).toBeNull();
     },
   );
 
   it.each([
-    [1_794_752_625_004, 300_000, 'Available'],
+    [1_794_752_625_004, 300_000, 'No reading'],
     [1_794_752_625_004, 300_001, 'Stale'],
-    [2_147_483_648_004, 300_000, 'Available'],
+    [2_147_483_648_004, 300_000, 'No reading'],
     [2_147_483_648_004, 300_001, 'Stale'],
   ] as const)(
     'keeps millisecond precision at the credit age boundary (%i, %i)',
@@ -364,7 +361,7 @@ describe('QuotaWindowRow', () => {
     },
   );
 
-  it('marks stale Codex credits without treating them as fresh availability', () => {
+  it('marks stale credits without displaying them as current', () => {
     const row = renderRow(
       snap({
         window: 'unified',

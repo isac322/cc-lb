@@ -539,6 +539,7 @@ export function Hint({
   side = 'top',
   stopClickPropagation = true,
   openOnFocus = true,
+  openOnActivate = false,
 }: {
   label: ReactNode;
   children: ReactNode;
@@ -546,6 +547,12 @@ export function Hint({
   stopClickPropagation?: boolean;
   /** When false, keyboard focus does not open the hint; click/Enter/Space does. */
   openOnFocus?: boolean;
+  /**
+   * Open on click/Enter/Space even when focus also opens it. For triggers
+   * whose only job is the hint: a touch tap need not focus a button, so focus
+   * alone cannot be the tap path. Action buttons leave this off.
+   */
+  openOnActivate?: boolean;
 }) {
   const [engaged, setEngaged] = useState(false);
   const [open, setOpen] = useState(false);
@@ -595,9 +602,7 @@ export function Hint({
         onClick: (e) => {
           if (stopClickPropagation) e.stopPropagation();
           childElement.props.onClick?.(e);
-          if (!openOnFocus) {
-            engage(e.currentTarget);
-          }
+          if (!openOnFocus || openOnActivate) engage(e.currentTarget);
         },
       });
     }
@@ -616,9 +621,7 @@ export function Hint({
         }}
         onClick={(e) => {
           if (stopClickPropagation) e.stopPropagation();
-          if (!openOnFocus) {
-            engage(e.currentTarget);
-          }
+          if (!openOnFocus || openOnActivate) engage(e.currentTarget);
         }}
       >
         {children}

@@ -69,6 +69,7 @@ import {
   type CodexCreditFacts,
   CodexCreditMini,
   selectCodexCredits,
+  serverClockOffsetMillis,
 } from './codexCredits';
 import {
   GEMINI_GROUP_PLACEHOLDER_TEXT,
@@ -153,6 +154,8 @@ export interface UpstreamUsageRow {
   usage7d: UpstreamUsage7d | null;
   /** Freshness limit used for field-specific Codex observations. */
   creditMaxStalenessSecs?: number;
+  /** Browser-to-server clock offset from `/latest`; see `serverClockOffsetMillis`. */
+  creditClockOffsetMillis?: number;
   /** Credit balance history for this OpenAI OAuth upstream. */
   creditHistory?: CreditMiniData;
 }
@@ -181,6 +184,7 @@ interface RuntimeStatusEntry {
 export function buildUpstreamUsageRows({
   upstreams,
   latest,
+  latestReceivedAtMillis = 0,
   status,
   nudges,
   usageByUpstreamId,
@@ -188,6 +192,8 @@ export function buildUpstreamUsageRows({
 }: {
   upstreams: readonly Upstream[];
   latest: LatestResponse | undefined;
+  /** When the browser received `latest` (TanStack `dataUpdatedAt`). */
+  latestReceivedAtMillis?: number;
   status: readonly RuntimeStatusEntry[] | undefined;
   nudges: ReadonlyMap<string, OAuthReconnectNudge>;
   usageByUpstreamId: ReadonlyMap<string, UpstreamUsage7d>;
@@ -208,6 +214,10 @@ export function buildUpstreamUsageRows({
       periodUnknownMeters: latestRow?.period_unknown_meters ?? [],
       usage7d: usageByUpstreamId.get(upstream.id) ?? null,
       creditMaxStalenessSecs: latest?.max_staleness_secs,
+      creditClockOffsetMillis: serverClockOffsetMillis(
+        latest,
+        latestReceivedAtMillis,
+      ),
       creditHistory: creditMiniData(creditHistory).get(upstream.id),
     };
   });
@@ -229,6 +239,12 @@ export function countReconnectNudges(
  */
 export function useUpstreamUsageData(
   provider?: ProviderFamily,
+  {
+    creditHistory = true,
+  }: {
+    /** Fleet credit history feeds the Overview credits column only. */
+    creditHistory?: boolean;
+  } = {},
 ): UpstreamUsageData {
   const upstreamsQ = useUpstreams();
   const upstreams = useMemo(
@@ -271,9 +287,11 @@ export function useUpstreamUsageData(
   const { nudges } = useOAuthReconnectNudges(upstreams);
   const { range } = useSharedTimeRange();
   const creditQ = useCreditHistory(
-    upstreams
-      .filter((upstream) => upstream.kind === 'openai_oauth')
-      .map((upstream) => upstream.id),
+    creditHistory
+      ? upstreams
+          .filter((upstream) => upstream.kind === 'openai_oauth')
+          .map((upstream) => upstream.id)
+      : [],
     TIME_PRESET_SECONDS[range],
   );
 
@@ -296,6 +314,7 @@ export function useUpstreamUsageData(
       buildUpstreamUsageRows({
         upstreams,
         latest: latestQ.data,
+        latestReceivedAtMillis: latestQ.dataUpdatedAt,
         status: statusQ.data?.upstreams,
         nudges,
         usageByUpstreamId,
@@ -304,6 +323,7 @@ export function useUpstreamUsageData(
     [
       upstreams,
       latestQ.data,
+      latestQ.dataUpdatedAt,
       statusQ.data,
       nudges,
       usageByUpstreamId,
@@ -557,10 +577,10 @@ function WindowCell({
     return (
       <div className="min-w-0" data-testid="usage-cell" data-window="unified">
         <span className="mb-1.5 block text-label text-text-muted @4xl:hidden">
-          Codex credits
+          {windowLabel(windowName)}
         </span>
         <CodexCreditMini
-          compact
+          balance={creditFacts?.balanceStale ? null : creditFacts?.balance}
           data={creditHistory}
           pending={creditHistoryPending}
         />
@@ -735,6 +755,13 @@ function isSharedUsageColumn(window: UsageWindow): window is SharedUsageColumn {
   return window === '5h' || window === '7d';
 }
 
+function sharedWindow(
+  provider: ProviderFamily,
+  column: SharedUsageColumn,
+): UsageWindow {
+  return provider === 'xai' && column === '7d' ? 'xai_weekly' : column;
+}
+
 /** Gemini's model groups, in the order both shared columns list them. */
 const GEMINI_GROUP_SLOTS: readonly {
   label: string;
@@ -811,7 +838,8 @@ function sharedColumnSlots(
     fable == null ||
     fable.state === 'absent'
   ) {
-    return hasUsageReading(row, column) ? [{ window: column }] : [];
+    const window = sharedWindow(provider, column);
+    return hasUsageReading(row, window) ? [{ window }] : [];
   }
   // Anthropic 7d with a model-specific Fable window: two separate slots.
   const allModels: SharedUsageSlot[] = hasUsageReading(row, '7d')
@@ -845,7 +873,8 @@ function sharedEmptyState(
           rawMeters: row.periodUnknownMeters,
           provider,
         }) === 'not-offered'
-      : row.windows.find((s) => s.window === column)?.state === 'absent';
+      : row.windows.find((s) => s.window === sharedWindow(provider, column))
+          ?.state === 'absent';
   return absent ? 'not-offered' : 'no-reading';
 }
 
@@ -949,7 +978,7 @@ function SharedColumnCell({
         pending
         snap={undefined}
         timeZone={timeZone}
-        windowName={column}
+        windowName={sharedWindow(providerOf(row.upstream.kind), column)}
       />
     );
   }
@@ -1055,11 +1084,7 @@ function RowBody({
       </div>
       {upstreamAuthMode(row.upstream.kind) === 'subscription' ? (
         windows.map((w) => {
-          if (
-            layout === 'shared' &&
-            provider !== 'xai' &&
-            isSharedUsageColumn(w)
-          ) {
+          if (layout === 'shared' && isSharedUsageColumn(w)) {
             return (
               <SharedColumnCell
                 key={w}
@@ -1127,7 +1152,11 @@ function RowBody({
               windowName={w}
               creditFacts={
                 w === 'unified'
-                  ? selectCodexCredits(row.windows, row.creditMaxStalenessSecs)
+                  ? selectCodexCredits(
+                      row.windows,
+                      row.creditMaxStalenessSecs,
+                      Date.now() + (row.creditClockOffsetMillis ?? 0),
+                    )
                   : null
               }
               creditHistory={w === 'unified' ? row.creditHistory : undefined}
@@ -1293,15 +1322,13 @@ function UpstreamUsageRows({
   const sameProvider =
     firstProvider !== undefined &&
     sorted.every((row) => providerOf(row.upstream.kind) === firstProvider);
-  // Shared: generic 5h/7d for every provider; the Codex credits column keeps
+  // Shared: generic 5h/7d for every provider; the Credits column keeps
   // its own rule (any OpenAI row while pending, a credit reading once loaded).
   const candidateWindows: readonly UsageWindow[] =
     layout === 'shared'
       ? [
           ...SHARED_USAGE_COLUMNS,
-          ...(sorted.some((row) => row.upstream.kind === 'xai_oauth')
-            ? XAI_QUOTA_WINDOWS
-            : []),
+          'xai_monthly',
           ...(sorted.some((row) => providerOf(row.upstream.kind) === 'openai')
             ? (['unified'] as const)
             : []),
