@@ -327,7 +327,7 @@ async fn quota_poll_rejects_changed_credentials_deleted_and_missing_upstreams() 
 }
 
 #[tokio::test]
-async fn xai_quota_import_accepts_first_reading_from_a_worker_behind_the_boundary() {
+async fn xai_quota_import_orders_replacement_readings_from_a_worker_behind_the_boundary() {
     let (_dir, storage) = quota_storage("xai-replacement-clock.sqlite").await;
     let fence = quota_poll_fence_for_kind(&storage, UpstreamKind::XaiOauth).await;
     let previous = SubscriptionQuotaSample {
@@ -414,6 +414,7 @@ async fn xai_quota_import_accepts_first_reading_from_a_worker_behind_the_boundar
     let stale = SubscriptionQuotaSample {
         sample_id: Uuid::new_v4(),
         observed_at_unix_millis: behind - 1,
+        utilization: Some(0.99),
         ..first.clone()
     };
     assert!(
@@ -427,20 +428,21 @@ async fn xai_quota_import_accepts_first_reading_from_a_worker_behind_the_boundar
             .list_latest_subscription_quota_for_upstreams(&[old.id])
             .await
             .unwrap(),
-        vec![first],
+        std::slice::from_ref(&first),
         "the import clock must not hide the first valid reading from the replacement"
     );
-    let history = storage
-        .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
-            upstream_ids: vec![old.id],
-            windows: vec![SubscriptionQuotaWindow::XaiWeekly],
-            sources: vec![SubscriptionQuotaSource::Api],
-            since_unix_millis: 0,
-            until_unix_millis: behind + 100,
-        })
+    let history = SubscriptionQuotaCheckpointRangeQuery {
+        upstream_ids: vec![old.id],
+        windows: vec![SubscriptionQuotaWindow::XaiWeekly],
+        sources: vec![SubscriptionQuotaSource::Api],
+        since_unix_millis: 0,
+        until_unix_millis: behind + 100,
+    };
+    let checkpoints = storage
+        .list_subscription_quota_slim_checkpoints(history.clone())
         .await
         .unwrap();
-    let points: Vec<_> = history
+    let points: Vec<_> = checkpoints
         .iter()
         .map(|sample| (sample.changed_at_unix_millis, sample.utilization))
         .collect();
@@ -452,6 +454,43 @@ async fn xai_quota_import_accepts_first_reading_from_a_worker_behind_the_boundar
             (behind + 51, Some(0.25)),
         ]
     );
+
+    let boundary = behind + 50;
+    let mut expected = points;
+    for (offset, utilization, ordered_at) in [(25, 0.5, boundary + 2), (40, 0.75, boundary + 3)] {
+        let next = SubscriptionQuotaSample {
+            sample_id: Uuid::new_v4(),
+            observed_at_unix_millis: behind + offset,
+            ingested_at_unix_millis: behind + offset,
+            utilization: Some(utilization),
+            ..first.clone()
+        };
+        assert!(
+            storage
+                .record_subscription_quota_poll(std::slice::from_ref(&next), &fence)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage
+                .list_latest_subscription_quota_for_upstreams(&[old.id])
+                .await
+                .unwrap(),
+            vec![next]
+        );
+        expected.push((ordered_at, Some(utilization)));
+        let actual: Vec<_> = storage
+            .list_subscription_quota_slim_checkpoints(history.clone())
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|sample| (sample.changed_at_unix_millis, sample.utilization))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "every accepted replacement reading must follow the boundary in history"
+        );
+    }
 }
 
 #[tokio::test]

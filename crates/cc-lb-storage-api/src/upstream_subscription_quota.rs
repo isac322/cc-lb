@@ -532,9 +532,9 @@ pub struct SubscriptionQuotaPollFence {
 pub trait UpstreamSubscriptionQuotaStore: Send + Sync {
     /// Atomically upserts the latest sidecar row and inserts change-only
     /// semantic checkpoints per `(upstream_id, window, source)` in one
-    /// transaction. The latest UPSERT is monotonic: rows whose
-    /// `observed_at_unix_millis` is less than the existing latest are SKIPPED
-    /// for the sidecar but still considered for checkpoint history.
+    /// transaction. Rows older than the sidecar can still contribute to
+    /// checkpoint history, except for xAI: its checkpoints are appended in
+    /// accepted observation order to preserve the OAuth account boundary.
     async fn record_subscription_quota_samples(
         &self,
         records: &[SubscriptionQuotaSample],

@@ -71,7 +71,8 @@ export function buildQuotaChartData(
           }
         }
         if (Number.isFinite(to) && marker.resume_utilization != null) {
-          chartRowAt(bucketsByTime, to, range)[windowName] =
+          // The bucket may already contain a later reading from this second.
+          chartRowAt(bucketsByTime, to, range)[windowName] ??=
             marker.resume_utilization * 100;
         }
         continue;

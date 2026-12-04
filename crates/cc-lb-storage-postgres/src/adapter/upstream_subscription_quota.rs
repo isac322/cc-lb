@@ -251,20 +251,22 @@ async fn record_samples_in_tx(
                 }
             }
         }
+        let is_xai = record.window.is_xai();
         let resumes_account = generation_fenced
-            && record.window.is_xai()
-            && record.source == SubscriptionQuotaSource::Api
+            && is_xai
             && record.sample_kind == SubscriptionQuotaSampleKind::Sample
             && record.utilization.is_some();
-        if record.sample_kind != SubscriptionQuotaSampleKind::Absent {
-            insert_checkpoint_if_changed(
-                conn,
-                &SubscriptionQuotaCheckpointRecord::from(&*record),
-                resumes_account,
-            )
-            .await?;
+        // Promote only accepted xAI observations into the monotonic history.
+        if is_xai && !upsert_latest(conn, &record, resumes_account).await? {
+            continue;
         }
-        upsert_latest(conn, &record, resumes_account).await?;
+        if record.sample_kind != SubscriptionQuotaSampleKind::Absent {
+            insert_checkpoint_if_changed(conn, &SubscriptionQuotaCheckpointRecord::from(&*record))
+                .await?;
+        }
+        if !is_xai {
+            upsert_latest(conn, &record, false).await?;
+        }
     }
     Ok(())
 }
@@ -297,7 +299,6 @@ async fn lock_credit_upstreams(
 async fn insert_checkpoint_if_changed(
     conn: &mut PgConnection,
     record: &SubscriptionQuotaCheckpointRecord,
-    resumes_account: bool,
 ) -> StorageResult<bool> {
     let credit_state = record.has_effective_credit_state();
     let mut prepared;
@@ -380,8 +381,8 @@ async fn insert_checkpoint_if_changed(
                   AND ($18::boolean OR (credits_json::jsonb - 'observations') IS NOT DISTINCT FROM ($16::jsonb - 'observations'))
                   AND (utilization IS NOT DISTINCT FROM $17::double precision
                        OR (utilization IS NOT NULL AND $17::double precision IS NOT NULL
-                           AND ABS(utilization - $17) < 0.001)) AS within_deadband
-                  , CASE WHEN sample_id = $19 THEN changed_at_unix_millis END
+                           AND ABS(utilization - $17) < 0.001)) AS within_deadband,
+                  CASE WHEN $19::boolean THEN changed_at_unix_millis END
            FROM upstream_subscription_quota_checkpoints_v1
            WHERE upstream_id = $1 AND "window" = $2 AND source = $3
            ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1"#,
@@ -409,20 +410,10 @@ async fn insert_checkpoint_if_changed(
     .bind(credits_json.as_deref())
     .bind(record.utilization)
     .bind(credit_state)
-    .bind(record.window.is_xai().then_some(
-        cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID,
-    ))
+    .bind(record.window.is_xai())
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_sqlx_error)?;
-    if latest
-        .as_ref()
-        .is_some_and(|(_, _, boundary)| boundary.is_some())
-        && !resumes_account
-    {
-        return Ok(false);
-    }
-
     if !credit_change
         && (latest
             .as_ref()
@@ -434,6 +425,12 @@ async fn insert_checkpoint_if_changed(
     {
         return Ok(false);
     }
+    // The account boundary is itself a checkpoint, so the tail also bounds it.
+    let next_xai_at = latest
+        .and_then(|(_, _, at)| at)
+        .map(|at| i64_to_u64(at, "previous xAI quota checkpoint timestamp"))
+        .transpose()?
+        .map_or(0, |at| at + 1);
     let result = sqlx::query(
         "INSERT INTO upstream_subscription_quota_checkpoints_v1 \
          (upstream_id, \"window\", source, changed_at_unix_millis, sample_id, semantic_fingerprint, \
@@ -448,9 +445,9 @@ async fn insert_checkpoint_if_changed(
     .bind(record.window.as_str())
     .bind(record.source.as_str())
     .bind(u64_to_i64(
-        record.changed_at_unix_millis,
+        record.changed_at_unix_millis.max(next_xai_at),
         "subscription quota checkpoint changed_at_unix_millis",
-    )?.max(latest.as_ref().and_then(|(_, _, boundary)| *boundary).map_or(0, |at| at.saturating_add(1))))
+    )?)
     .bind(record.sample_id)
     .bind(&record.semantic_fingerprint.as_bytes()[..])
     .bind(record.sample_kind.as_str())
@@ -488,10 +485,10 @@ async fn upsert_latest(
     conn: &mut PgConnection,
     record: &SubscriptionQuotaSample,
     resumes_account: bool,
-) -> StorageResult<()> {
+) -> StorageResult<bool> {
     let upgrade_paths_json = encode_upgrade_paths(record.upgrade_paths.as_ref())?;
     let credits_json = encode_credits(record.credits.as_ref())?;
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO upstream_subscription_quota_latest_v1 \
          (upstream_id, \"window\", source, sample_kind, observed_at_unix_millis, sample_id, \
            utilization, status, resets_at_unix_secs, surpassed_threshold, representative_claim, \
@@ -543,7 +540,7 @@ async fn upsert_latest(
     .execute(conn)
     .await
     .map_err(map_sqlx_error)?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 fn encode_upgrade_paths(value: Option<&Vec<String>>) -> StorageResult<Option<String>> {

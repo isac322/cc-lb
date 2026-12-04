@@ -836,6 +836,7 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
         let stale = SubscriptionQuotaSample {
             sample_id: Uuid::new_v4(),
             observed_at_unix_millis: 949,
+            utilization: Some(0.99),
             ..resumed.first().context("fixture reading")?.clone()
         };
         anyhow::ensure!(
@@ -879,6 +880,47 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
                         (1_001, Some(0.25), false)
                     ],
                 "window {window:?} must retain the boundary and equal reading: {points:?}"
+            );
+        }
+
+        let first = resumed.first().context("first replacement reading")?;
+        let mut expected = vec![(10, Some(0.25)), (1_000, None), (1_001, Some(0.25))];
+        let history = SubscriptionQuotaCheckpointRangeQuery {
+            upstream_ids: vec![upstream.id],
+            windows: vec![first.window],
+            sources: vec![SubscriptionQuotaSource::Api],
+            since_unix_millis: 0,
+            until_unix_millis: 1_050,
+        };
+        for (observed_at, utilization, ordered_at) in [(975, 0.5, 1_002), (990, 0.75, 1_003)] {
+            let next = SubscriptionQuotaSample {
+                sample_id: Uuid::new_v4(),
+                observed_at_unix_millis: observed_at,
+                ingested_at_unix_millis: observed_at,
+                utilization: Some(utilization),
+                ..first.clone()
+            };
+            anyhow::ensure!(
+                storage
+                    .record_subscription_quota_poll(std::slice::from_ref(&next), &replacement_fence)
+                    .await?
+            );
+            anyhow::ensure!(
+                storage
+                    .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+                    .await?
+                    .contains(&next)
+            );
+            expected.push((ordered_at, Some(utilization)));
+            let actual: Vec<_> = storage
+                .list_subscription_quota_slim_checkpoints(history.clone())
+                .await?
+                .into_iter()
+                .map(|sample| (sample.changed_at_unix_millis, sample.utilization))
+                .collect();
+            anyhow::ensure!(
+                actual == expected,
+                "every accepted replacement reading must follow the boundary: {actual:?}"
             );
         }
         Ok(())

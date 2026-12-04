@@ -138,6 +138,31 @@ describe('buildQuotaChartData', () => {
     ]);
   });
 
+  it('keeps the later xAI reading when recovery and its bucket share a second', () => {
+    const series: SeriesResponseItem = {
+      upstream_id: 'grok',
+      upstream_name: 'Grok',
+      window: 'xai_weekly',
+      buckets: [
+        { bucket_start_unix_secs: 100, utilization_last: 0.8 },
+        { bucket_start_unix_secs: 120, utilization_last: 0.6 },
+      ],
+      markers: [
+        {
+          kind: 'account_gap',
+          from_unix_secs: 120,
+          to_unix_secs: 120,
+          resume_utilization: 0.25,
+        },
+      ],
+    };
+    const { rows } = buildQuotaChartData([series], undefined, '1h');
+    expect(rows.map((row) => [row.unix, row.xai_weekly])).toEqual([
+      [100, 80],
+      [120, 60],
+    ]);
+  });
+
   it('should preserve reset markers and latest/source/freshness labels', () => {
     const seriesData: SeriesResponseItem[] = [
       {
