@@ -357,6 +357,7 @@ async fn update_split(
         let replaced_at =
             i64::try_from(cc_lb_clock::unix_millis(storage.clock().now())).unwrap_or(i64::MAX);
         let upstream_id = id.to_string();
+        let boundary_id = XAI_QUOTA_HISTORY_BOUNDARY_ID.to_string();
         // Use the ordinary checkpoint vocabulary with a reserved ID and no
         // utilization. This ends carry-forward even for a previously observed
         // period omitted by the latest billing payload.
@@ -381,20 +382,21 @@ async fn update_split(
         )
         .bind(&upstream_id)
         .bind(replaced_at)
-        .bind(XAI_QUOTA_HISTORY_BOUNDARY_ID.to_string())
+        .bind(&boundary_id)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
         sqlx::query(
             "UPDATE upstream_subscription_quota_latest_v1
              SET sample_kind = 'absent', utilization = NULL, status = NULL, resets_at_unix_secs = NULL,
-                 observed_at_unix_millis = MAX(observed_at_unix_millis, ?2)
-             WHERE upstream_id = ?1 AND source = 'api' AND sample_kind = 'sample'
+                 observed_at_unix_millis = MAX(observed_at_unix_millis, ?2), sample_id = ?3
+             WHERE upstream_id = ?1 AND source = 'api'
                AND window IN ('xai_weekly','xai_monthly','xai_weekly_grok_build','xai_monthly_grok_build')
                AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = ?1 AND kind = 'xai_oauth')",
         )
         .bind(upstream_id)
         .bind(replaced_at)
+        .bind(boundary_id)
         .execute(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;

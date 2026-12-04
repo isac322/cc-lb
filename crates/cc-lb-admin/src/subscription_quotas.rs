@@ -26,6 +26,7 @@ use cc_lb_control::subscription_quotas::{
 use cc_lb_domain::{
     SubscriptionQuotaCandidateSnapshot, SubscriptionQuotaCredits, SubscriptionQuotaDataState,
 };
+use cc_lb_storage_api::upstream_subscription_quota::SubscriptionQuotaAccountGap;
 use cc_lb_storage_api::{
     PoolQuotaChartPointRecord, PoolQuotaSnapshotSummaryRecord, Provider as PoolQuotaProvider,
     Storage, StorageError, SubscriptionQuotaBucket, SubscriptionQuotaSample,
@@ -962,7 +963,12 @@ async fn build_series_response(
             .is_some_and(|kind| provider_supports_window(*kind, series.window.as_str()))
     })
     .map(|series| {
-        let mut markers = build_markers(&series.buckets, bucket_secs, series.window.is_xai());
+        let mut markers = build_markers(
+            &series.buckets,
+            bucket_secs,
+            series.window.is_xai(),
+            &series.account_gaps,
+        );
         markers.extend(series.account_gaps.iter().map(|gap| SeriesMarkerResponse {
             kind: "account_gap".to_owned(),
             at_unix_secs: None,
@@ -1051,6 +1057,7 @@ fn build_markers(
     buckets: &[SubscriptionQuotaBucket],
     bucket_secs: u64,
     xai: bool,
+    account_gaps: &[SubscriptionQuotaAccountGap],
 ) -> Vec<SeriesMarkerResponse> {
     let observed = buckets
         .iter()
@@ -1062,6 +1069,20 @@ fn build_markers(
             continue;
         };
         if xai && (previous.utilization_last.is_none() || current.utilization_last.is_none()) {
+            continue;
+        }
+        // A bucket can contain both edges of an account gap, and sampling
+        // can also drop every null bucket. Compare the actual observations
+        // against the stored boundary, not the bucket timestamps.
+        if previous
+            .observed_at_unix_millis_last
+            .zip(current.observed_at_unix_millis_last)
+            .is_some_and(|(before, after)| {
+                account_gaps
+                    .iter()
+                    .any(|gap| before <= gap.from_unix_millis && gap.from_unix_millis <= after)
+            })
+        {
             continue;
         }
         if previous.resets_at_unix_secs_last != current.resets_at_unix_secs_last

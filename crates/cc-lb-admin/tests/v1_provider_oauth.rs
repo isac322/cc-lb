@@ -679,6 +679,99 @@ async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observa
 }
 
 #[tokio::test]
+async fn xai_quota_history_does_not_infer_resets_across_an_account_gap() {
+    use cc_lb_storage_api::{
+        SubscriptionQuotaSample, UpstreamSubscriptionQuotaStore, UpstreamUpdate,
+    };
+    for recovery_offset in [105, 165] {
+        let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+        let upstream = fixture.existing(UpstreamKind::XaiOauth, "before").await;
+        let id = upstream.id;
+        let start = NOW + 40; // Minute boundary.
+        let sample = |at, utilization, reset| -> SubscriptionQuotaSample {
+            serde_json::from_value(json!({
+                "upstream_id": id,
+                "window": "xai_weekly",
+                "source": "api",
+                "sample_kind": "sample",
+                "sample_id": Uuid::new_v4(),
+                "observed_at_unix_millis": (start + at) * 1000,
+                "ingested_at_unix_millis": (start + at) * 1000,
+                "utilization": utilization,
+                "resets_at_unix_secs": start + reset,
+            }))
+            .unwrap()
+        };
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[sample(30, 0.8, 700_000)],
+                &cc_lb_control::xai_subscription::xai_quota_fence(&upstream),
+            )
+            .await
+            .unwrap();
+        fixture.clock.advance_secs(115);
+        let mut bundle = fixture.bundle(&upstream);
+        bundle.account_id = Some("after".to_owned());
+        let replacement = fixture
+            .storage
+            .update(
+                id,
+                upstream.revision,
+                UpstreamUpdate {
+                    oauth_tokens: Some(OAuthTokensCreate {
+                        tokens: AeadEncryptedField::encrypt(&fixture.aead, &bundle, id.as_bytes())
+                            .unwrap(),
+                        never_refresh: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let fence = cc_lb_control::xai_subscription::xai_quota_fence(&replacement);
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[sample(recovery_offset, 0.1, 800_000)], &fence)
+            .await
+            .unwrap();
+        let (_, series) = fixture.get(&format!(
+            "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_weekly&source=api&since_unix_secs={start}&until_unix_secs={}&bucket_secs=60&max_points_per_series=2",
+            start + recovery_offset,
+        )).await.unwrap();
+        let series = &series["series"][0];
+        assert_eq!(series["buckets"][0]["utilization_last"], 0.8);
+        assert_eq!(series["buckets"][1]["utilization_last"], 0.1);
+        let markers = series["markers"].as_array().unwrap();
+        assert!(markers.iter().any(|marker| marker["kind"] == "account_gap"));
+        assert!(
+            markers.iter().all(|marker| marker["kind"] != "reset"),
+            "must not infer a reset between different accounts: {markers:?}"
+        );
+
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[sample(240, 0.8, 800_000), sample(300, 0.1, 800_000)],
+                &fence,
+            )
+            .await
+            .unwrap();
+        let (_, normal) = fixture.get(&format!(
+            "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_weekly&source=api&since_unix_secs={}&until_unix_secs={}&bucket_secs=60",
+            start + 240, start + 300,
+        )).await.unwrap();
+        assert!(
+            normal["series"][0]["markers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|marker| marker["kind"] == "reset" && marker["at_unix_secs"] == start + 300)
+        );
+    }
+}
+
+#[tokio::test]
 async fn xai_completed_draft_creates_only_one_upstream() {
     let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
     let flow = store_completed_xai_draft(&fixture).await;

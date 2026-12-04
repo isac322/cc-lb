@@ -794,16 +794,61 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
         let resumed: Vec<_> = readings
             .into_iter()
             .map(|reading| SubscriptionQuotaSample {
-                observed_at_unix_millis: 1_000,
-                ingested_at_unix_millis: 1_000,
+                observed_at_unix_millis: 950,
+                ingested_at_unix_millis: 950,
                 sample_id: Uuid::new_v4(),
                 ..reading
             })
             .collect();
+        let untrusted = SubscriptionQuotaSample {
+            sample_id: Uuid::new_v4(),
+            observed_at_unix_millis: 1_050,
+            utilization: Some(0.9),
+            ..resumed.first().context("fixture reading")?.clone()
+        };
+        storage
+            .record_subscription_quota_samples(std::slice::from_ref(&untrusted))
+            .await?;
+        let absent = SubscriptionQuotaSample {
+            sample_kind: SubscriptionQuotaSampleKind::Absent,
+            utilization: None,
+            status: None,
+            resets_at_unix_secs: None,
+            ..untrusted
+        };
+        anyhow::ensure!(
+            storage
+                .record_subscription_quota_poll(&[absent], &replacement_fence)
+                .await?
+        );
+        anyhow::ensure!(
+            storage
+                .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+                .await?
+                == latest,
+            "unfenced observations and fenced no-data polls must not consume the tombstone"
+        );
         anyhow::ensure!(
             storage
                 .record_subscription_quota_poll(&resumed, &replacement_fence)
                 .await?
+        );
+        let stale = SubscriptionQuotaSample {
+            sample_id: Uuid::new_v4(),
+            observed_at_unix_millis: 949,
+            ..resumed.first().context("fixture reading")?.clone()
+        };
+        anyhow::ensure!(
+            storage
+                .record_subscription_quota_poll(&[stale], &replacement_fence)
+                .await?
+        );
+        let latest = storage
+            .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+            .await?;
+        anyhow::ensure!(
+            resumed.iter().all(|reading| latest.contains(reading)),
+            "first readings from a worker 50ms behind must replace the import tombstones"
         );
         let history = storage
             .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
@@ -811,7 +856,7 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
                 windows: windows.to_vec(),
                 sources: vec![SubscriptionQuotaSource::Api],
                 since_unix_millis: 0,
-                until_unix_millis: 1_001,
+                until_unix_millis: 1_050,
             })
             .await?;
         for window in windows {

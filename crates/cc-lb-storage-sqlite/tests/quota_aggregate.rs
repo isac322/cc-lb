@@ -75,6 +75,13 @@ fn slim(checkpoint: SubscriptionQuotaCheckpointRecord) -> SubscriptionQuotaSlimC
 }
 
 async fn quota_poll_fence(storage: &SqliteStorage) -> SubscriptionQuotaPollFence {
+    quota_poll_fence_for_kind(storage, UpstreamKind::AnthropicOauth).await
+}
+
+async fn quota_poll_fence_for_kind(
+    storage: &SqliteStorage,
+    kind: UpstreamKind,
+) -> SubscriptionQuotaPollFence {
     let upstream_id = Uuid::new_v4();
     let upstream = storage
         .create(UpstreamCreate {
@@ -83,7 +90,7 @@ async fn quota_poll_fence(storage: &SqliteStorage) -> SubscriptionQuotaPollFence
             vertex_quota_project_id: None,
             id: upstream_id,
             name: format!("quota-poll-{upstream_id}"),
-            kind: UpstreamKind::AnthropicOauth,
+            kind,
             base_url: None,
             api_key_ciphertext: None,
             oauth_tokens: Some(OAuthTokensCreate {
@@ -317,6 +324,134 @@ async fn quota_poll_rejects_changed_credentials_deleted_and_missing_upstreams() 
             .expect("missing upstream must not match generation zero")
     );
     assert_quota_poll_records(&storage, missing_fence.upstream_id, &[], &[]).await;
+}
+
+#[tokio::test]
+async fn xai_quota_import_accepts_first_reading_from_a_worker_behind_the_boundary() {
+    let (_dir, storage) = quota_storage("xai-replacement-clock.sqlite").await;
+    let fence = quota_poll_fence_for_kind(&storage, UpstreamKind::XaiOauth).await;
+    let previous = SubscriptionQuotaSample {
+        window: SubscriptionQuotaWindow::XaiWeekly,
+        ..quota_poll_sample(fence.upstream_id, 100, 1, 0.25)
+    };
+    assert!(
+        storage
+            .record_subscription_quota_poll(std::slice::from_ref(&previous), &fence)
+            .await
+            .unwrap()
+    );
+    let old = storage.get_by_id(fence.upstream_id).await.unwrap().unwrap();
+    let replacement = storage
+        .update(
+            old.id,
+            old.revision,
+            cc_lb_storage_api::UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: EncryptedOAuthTokens::from_ciphertext(vec![2; 8]),
+                    never_refresh: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let pending = storage
+        .list_latest_subscription_quota_for_upstreams(&[old.id])
+        .await
+        .unwrap();
+    let [tombstone] = pending.as_slice() else {
+        panic!("expected one cleared quota row")
+    };
+    assert_eq!(tombstone.sample_kind, SubscriptionQuotaSampleKind::Absent);
+    let behind = tombstone.observed_at_unix_millis - 50;
+    let first = SubscriptionQuotaSample {
+        sample_id: Uuid::new_v4(),
+        observed_at_unix_millis: behind,
+        ingested_at_unix_millis: behind,
+        ..previous
+    };
+    let fence = SubscriptionQuotaPollFence {
+        oauth_token_generation: replacement.oauth_token_generation,
+        ..fence
+    };
+    let untrusted = SubscriptionQuotaSample {
+        sample_id: Uuid::new_v4(),
+        observed_at_unix_millis: behind + 100,
+        utilization: Some(0.9),
+        ..first.clone()
+    };
+    storage
+        .record_subscription_quota_samples(std::slice::from_ref(&untrusted))
+        .await
+        .unwrap();
+    let absent = SubscriptionQuotaSample {
+        sample_kind: SubscriptionQuotaSampleKind::Absent,
+        utilization: None,
+        status: None,
+        resets_at_unix_secs: None,
+        ..untrusted
+    };
+    assert!(
+        storage
+            .record_subscription_quota_poll(&[absent], &fence)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .list_latest_subscription_quota_for_upstreams(&[old.id])
+            .await
+            .unwrap(),
+        pending,
+        "unfenced observations and fenced no-data polls must not consume the tombstone",
+    );
+    assert!(
+        storage
+            .record_subscription_quota_poll(std::slice::from_ref(&first), &fence)
+            .await
+            .unwrap()
+    );
+    let stale = SubscriptionQuotaSample {
+        sample_id: Uuid::new_v4(),
+        observed_at_unix_millis: behind - 1,
+        ..first.clone()
+    };
+    assert!(
+        storage
+            .record_subscription_quota_poll(&[stale], &fence)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        storage
+            .list_latest_subscription_quota_for_upstreams(&[old.id])
+            .await
+            .unwrap(),
+        vec![first],
+        "the import clock must not hide the first valid reading from the replacement"
+    );
+    let history = storage
+        .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
+            upstream_ids: vec![old.id],
+            windows: vec![SubscriptionQuotaWindow::XaiWeekly],
+            sources: vec![SubscriptionQuotaSource::Api],
+            since_unix_millis: 0,
+            until_unix_millis: behind + 100,
+        })
+        .await
+        .unwrap();
+    let points: Vec<_> = history
+        .iter()
+        .map(|sample| (sample.changed_at_unix_millis, sample.utilization))
+        .collect();
+    assert_eq!(
+        points,
+        [
+            (100, Some(0.25)),
+            (behind + 50, None),
+            (behind + 51, Some(0.25)),
+        ]
+    );
 }
 
 #[tokio::test]

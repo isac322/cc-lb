@@ -61,7 +61,7 @@ impl UpstreamSubscriptionQuotaStore for SqliteStorage {
         records: &[SubscriptionQuotaSample],
     ) -> StorageResult<()> {
         let mut tx = self.begin_immediate().await?;
-        record_samples_in_tx(&mut tx, records).await?;
+        record_samples_in_tx(&mut tx, records, false).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -171,7 +171,7 @@ async fn record_subscription_quota_with_fence(
     if epoch != fence.epoch_value {
         return Ok(false);
     }
-    record_samples_in_tx(&mut tx, records).await?;
+    record_samples_in_tx(&mut tx, records, true).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(true)
 }
@@ -179,6 +179,7 @@ async fn record_subscription_quota_with_fence(
 async fn record_samples_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     records: &[SubscriptionQuotaSample],
+    generation_fenced: bool,
 ) -> StorageResult<()> {
     for incoming in records {
         let mut record = std::borrow::Cow::Borrowed(incoming);
@@ -226,11 +227,20 @@ async fn record_samples_in_tx(
                 }
             }
         }
+        let resumes_account = generation_fenced
+            && record.window.is_xai()
+            && record.source == SubscriptionQuotaSource::Api
+            && record.sample_kind == SubscriptionQuotaSampleKind::Sample
+            && record.utilization.is_some();
         if record.sample_kind != SubscriptionQuotaSampleKind::Absent {
-            insert_checkpoint_if_changed(tx, &SubscriptionQuotaCheckpointRecord::from(&*record))
-                .await?;
+            insert_checkpoint_if_changed(
+                tx,
+                &SubscriptionQuotaCheckpointRecord::from(&*record),
+                resumes_account,
+            )
+            .await?;
         }
-        upsert_latest(tx, &record).await?;
+        upsert_latest(tx, &record, resumes_account).await?;
     }
     Ok(())
 }
@@ -265,6 +275,7 @@ async fn list_latest_records_for_upstreams(
 pub(super) async fn insert_checkpoint_if_changed(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     record: &SubscriptionQuotaCheckpointRecord,
+    resumes_account: bool,
 ) -> StorageResult<bool> {
     let credit_state = record.has_effective_credit_state();
     let mut prepared;
@@ -374,6 +385,9 @@ pub(super) async fn insert_checkpoint_if_changed(
     .await
     .map_err(map_sqlx_error)?;
     let (unchanged, boundary_at) = latest.unwrap_or_default();
+    if boundary_at.is_some() && !resumes_account {
+        return Ok(false);
+    }
 
     if !credit_change
         && (unchanged || (credit_state && latest.is_none() && !record.has_quota_state()))
@@ -555,6 +569,7 @@ fn bind_checkpoint_filters<'q>(
 async fn upsert_latest(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     record: &SubscriptionQuotaSample,
+    resumes_account: bool,
 ) -> StorageResult<()> {
     let upgrade_paths_json = encode_upgrade_paths(record.upgrade_paths.as_ref())?;
     let credits_json = encode_credits(record.credits.as_ref())?;
@@ -578,7 +593,8 @@ async fn upsert_latest(
          extra_usage_enabled = excluded.extra_usage_enabled, extra_usage_monthly_limit = excluded.extra_usage_monthly_limit, \
          extra_usage_used_credits = excluded.extra_usage_used_credits, credits_json = excluded.credits_json, \
          ingested_at_unix_millis = excluded.ingested_at_unix_millis \
-         WHERE excluded.observed_at_unix_millis >= upstream_subscription_quota_latest_v1.observed_at_unix_millis",
+         WHERE CASE WHEN upstream_subscription_quota_latest_v1.sample_id = ?23 THEN ?24 \
+                    ELSE excluded.observed_at_unix_millis >= upstream_subscription_quota_latest_v1.observed_at_unix_millis END",
     )
     .bind(record.upstream_id.to_string())
     .bind(record.window.as_str())
@@ -602,6 +618,10 @@ async fn upsert_latest(
     .bind(record.extra_usage_used_credits)
     .bind(credits_json)
     .bind(u64_to_i64(record.ingested_at_unix_millis, "subscription quota ingested_at_unix_millis")?)
+    .bind(record.window.is_xai().then(|| {
+        cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID.to_string()
+    }))
+    .bind(resumes_account)
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
