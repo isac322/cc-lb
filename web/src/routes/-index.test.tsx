@@ -3030,6 +3030,38 @@ describe('Overview loading geometry', () => {
     }
   });
 
+  it('reads a missing value on hover over zero-request buckets', () => {
+    mockResolvedKpiQueries();
+    // The API returns zero-filled buckets for a range without requests.
+    vi.mocked(queries.useSummary).mockReturnValue({
+      data: {
+        ...SUMMARY_FIXTURE,
+        totals: { ...SUMMARY_FIXTURE.totals, request_count: 0 },
+        sparkline: {
+          buckets: KPI_TIMESTAMPS.map((timestamp) =>
+            usageBucket(timestamp, {}),
+          ),
+        },
+      },
+      isPending: false,
+    } as never);
+
+    render(<OverviewPage />);
+
+    for (const [chartId, label] of [
+      ['cost', 'Cost —'],
+      ['latency', 'Avg latency —'],
+      ['error-rate', 'Error rate —'],
+    ] as const) {
+      const chart = screen.getByTestId(`overview-kpi-chart-${chartId}`);
+      fireEvent.mouseMove(chart, { clientX: 0, clientY: 0 });
+      expect(tooltipRows(`overview-kpi-tooltip-${chartId}`)).toEqual([
+        kpiTooltipTimestamp(KPI_TIMESTAMPS[0]),
+        label,
+      ]);
+    }
+  });
+
   it('requests only messages events and shows no other categories from mixed data', () => {
     mockResolvedKpiQueries();
     const historical = {

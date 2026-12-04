@@ -186,6 +186,21 @@ function creditFreshnessObservation(
   };
 }
 
+/**
+ * Milliseconds to add to the browser clock to read `/latest`'s server clock:
+ * the response's `now_unix_secs` minus the moment the browser received it.
+ * Credit freshness is judged on that clock, so a skewed browser neither keeps
+ * an expired balance current nor hides a newly reported one.
+ */
+export function serverClockOffsetMillis(
+  latest: { now_unix_secs: number } | undefined,
+  receivedAtMillis: number,
+): number {
+  return latest == null || receivedAtMillis === 0
+    ? 0
+    : latest.now_unix_secs * 1000 - receivedAtMillis;
+}
+
 /** Keep each fact attached to its own observation; a fresh balance is not a fresh availability flag. */
 export function selectCodexCredits(
   windows: readonly QuotaSnapshot[],

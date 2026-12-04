@@ -10,7 +10,7 @@ import {
 } from '../../lib/api';
 import { formatCreditInteger } from '../../lib/creditHistory';
 import type { Upstream } from '../../lib/queries';
-import { selectCodexCredits } from './codexCredits';
+import { selectCodexCredits, serverClockOffsetMillis } from './codexCredits';
 import { QuotaWindowRow, QuotaWindowRows } from './QuotaWindowRows';
 import {
   selectQuotaCardSnapshots,
@@ -372,6 +372,40 @@ describe('Codex credit observations', () => {
     );
     expect(facts?.status).toBe('Unlimited');
   });
+
+  it.each([
+    ['ten minutes behind', -600, '12.5', true],
+    ['ten minutes ahead', 600, '12.5', false],
+  ] as const)(
+    'ages the balance on the server clock with a browser %s',
+    (_name, browserSkewSecs, reported, stale) => {
+      // Server time is NOW; the balance was reported 6 minutes ago when the
+      // browser lags (stale), or 30 seconds ago when it runs ahead (fresh).
+      const observedAt = (NOW - (stale ? 360 : 30)) * 1000;
+      const browserNow = (NOW + browserSkewSecs) * 1000;
+      const offset = serverClockOffsetMillis(
+        { now_unix_secs: NOW },
+        browserNow,
+      );
+      const facts = selectCodexCredits(
+        [
+          snapshot({
+            window: 'unified',
+            observed_at_unix_millis: observedAt,
+            credits: credit({
+              balance: reported,
+              observations: {
+                balance: { source: 'api', observed_at_unix_millis: observedAt },
+              },
+            }),
+          }),
+        ],
+        300,
+        browserNow + offset,
+      );
+      expect(facts?.balanceStale).toBe(stale);
+    },
+  );
 
   it('uses comparable request order before snapshot timestamps', () => {
     const facts = selectCodexCredits(

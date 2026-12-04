@@ -3,7 +3,8 @@ import type { ReactNode } from 'react';
 import { cx, Hint } from './primitives';
 
 /**
- * A small focusable icon that reveals supporting detail on hover or focus.
+ * A small focusable icon that reveals supporting detail on hover, focus or
+ * a tap.
  * `help` explains a figure; `warn` flags a caveat (stale or missing data)
  * without spending a caption line on it.
  */
@@ -25,6 +26,7 @@ export function HelpIcon({
         </span>
       }
       side="top"
+      openOnActivate
     >
       <button
         type="button"

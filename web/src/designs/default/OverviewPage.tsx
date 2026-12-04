@@ -2048,20 +2048,27 @@ export function ProviderOverviewPage({
             : isIndeterminatePricing(pricing.pricing_completeness)
               ? null
               : b.virtual_cost_micros / 1_000_000,
-        valueLabel: isIndeterminatePricing(pricing.pricing_completeness)
-          ? pricingQualifier(pricing)
-          : pricing.pricing_completeness === 'partial'
-            ? `Cost ${fmtCostKpi(b.virtual_cost_micros)} (${pricingQualifier(pricing)})`
-            : undefined,
+        // A bucket with no requests has no cost, latency or error rate: the
+        // line stays flat at zero and its hover reads a missing value.
+        valueLabel:
+          b.request_count === 0
+            ? 'Cost —'
+            : isIndeterminatePricing(pricing.pricing_completeness)
+              ? pricingQualifier(pricing)
+              : pricing.pricing_completeness === 'partial'
+                ? `Cost ${fmtCostKpi(b.virtual_cost_micros)} (${pricingQualifier(pricing)})`
+                : undefined,
       });
       series.latency.push({
         timestamp,
         value: b.latency_ms_sum / Math.max(1, b.latency_count),
+        valueLabel: b.request_count === 0 ? 'Avg latency —' : undefined,
       });
       series.error.push({
         timestamp,
         value:
           b.request_count > 0 ? (b.error_count / b.request_count) * 100 : 0,
+        valueLabel: b.request_count === 0 ? 'Error rate —' : undefined,
       });
     }
     // No requests in the range: chart a flat zero line across it so the

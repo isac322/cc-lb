@@ -69,6 +69,7 @@ import {
   type CodexCreditFacts,
   CodexCreditMini,
   selectCodexCredits,
+  serverClockOffsetMillis,
 } from './codexCredits';
 import {
   GEMINI_GROUP_PLACEHOLDER_TEXT,
@@ -153,6 +154,8 @@ export interface UpstreamUsageRow {
   usage7d: UpstreamUsage7d | null;
   /** Freshness limit used for field-specific Codex observations. */
   creditMaxStalenessSecs?: number;
+  /** Browser-to-server clock offset from `/latest`; see `serverClockOffsetMillis`. */
+  creditClockOffsetMillis?: number;
   /** Credit balance history for this OpenAI OAuth upstream. */
   creditHistory?: CreditMiniData;
 }
@@ -181,6 +184,7 @@ interface RuntimeStatusEntry {
 export function buildUpstreamUsageRows({
   upstreams,
   latest,
+  latestReceivedAtMillis = 0,
   status,
   nudges,
   usageByUpstreamId,
@@ -188,6 +192,8 @@ export function buildUpstreamUsageRows({
 }: {
   upstreams: readonly Upstream[];
   latest: LatestResponse | undefined;
+  /** When the browser received `latest` (TanStack `dataUpdatedAt`). */
+  latestReceivedAtMillis?: number;
   status: readonly RuntimeStatusEntry[] | undefined;
   nudges: ReadonlyMap<string, OAuthReconnectNudge>;
   usageByUpstreamId: ReadonlyMap<string, UpstreamUsage7d>;
@@ -208,6 +214,10 @@ export function buildUpstreamUsageRows({
       periodUnknownMeters: latestRow?.period_unknown_meters ?? [],
       usage7d: usageByUpstreamId.get(upstream.id) ?? null,
       creditMaxStalenessSecs: latest?.max_staleness_secs,
+      creditClockOffsetMillis: serverClockOffsetMillis(
+        latest,
+        latestReceivedAtMillis,
+      ),
       creditHistory: creditMiniData(creditHistory).get(upstream.id),
     };
   });
@@ -304,6 +314,7 @@ export function useUpstreamUsageData(
       buildUpstreamUsageRows({
         upstreams,
         latest: latestQ.data,
+        latestReceivedAtMillis: latestQ.dataUpdatedAt,
         status: statusQ.data?.upstreams,
         nudges,
         usageByUpstreamId,
@@ -312,6 +323,7 @@ export function useUpstreamUsageData(
     [
       upstreams,
       latestQ.data,
+      latestQ.dataUpdatedAt,
       statusQ.data,
       nudges,
       usageByUpstreamId,
@@ -1140,7 +1152,11 @@ function RowBody({
               windowName={w}
               creditFacts={
                 w === 'unified'
-                  ? selectCodexCredits(row.windows, row.creditMaxStalenessSecs)
+                  ? selectCodexCredits(
+                      row.windows,
+                      row.creditMaxStalenessSecs,
+                      Date.now() + (row.creditClockOffsetMillis ?? 0),
+                    )
                   : null
               }
               creditHistory={w === 'unified' ? row.creditHistory : undefined}

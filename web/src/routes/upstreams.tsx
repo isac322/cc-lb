@@ -85,7 +85,10 @@ import {
   type ChartMarker,
 } from '../components/upstreams/buildQuotaChartData';
 import { XaiCreditStrip } from '../components/upstreams/CreditStrip';
-import { selectCodexCredits } from '../components/upstreams/codexCredits';
+import {
+  selectCodexCredits,
+  serverClockOffsetMillis,
+} from '../components/upstreams/codexCredits';
 import {
   isAnthropicBaseUrl,
   usageFixLine,
@@ -733,7 +736,11 @@ function UpstreamsPage() {
           const problem = rowProblem(row);
           const credits =
             upstream.enabled && upstream.kind === 'openai_oauth'
-              ? selectCodexCredits(row.windows, row.creditMaxStalenessSecs)
+              ? selectCodexCredits(
+                  row.windows,
+                  row.creditMaxStalenessSecs,
+                  Date.now() + (row.creditClockOffsetMillis ?? 0),
+                )
               : null;
           const creditValue = formatCreditInteger(
             credits?.balanceStale ? null : credits?.balance,
@@ -1441,8 +1448,11 @@ export function DetailView({
       };
     }, [selectedLatest, upstream.kind, nowUnixSecs]);
   // Poll responses can rerender between minute ticks. Credit fields and their
-  // caption must evaluate freshness against the same current render clock.
-  const creditNowUnixMillis = Date.now();
+  // caption evaluate freshness against the same render clock, read as the
+  // server's (`/latest` `now_unix_secs` advanced by time since receipt).
+  const creditNowUnixMillis =
+    Date.now() +
+    serverClockOffsetMillis(quotaLatest.data, quotaLatest.dataUpdatedAt);
   const quotaFreshnessObservations = useMemo(() => {
     const credits = selectCodexCredits(
       selectedLatest?.windows ?? [],
@@ -1583,13 +1593,19 @@ export function DetailView({
     }
     return points;
   }, [creditHistory]);
-  const creditPointCount = creditPoints.filter(
-    (point) => point.credits != null,
-  ).length;
   const creditDomain: [number, number] = [
     creditHistory?.start ?? seriesSinceUnixSecs,
     creditHistory?.end ?? seriesUntilUnixSecs,
   ];
+  // Mount the chart only when a mark lands inside the axis: a reading within
+  // the range, or a step carried into it from an earlier reading. A stale
+  // predecessor followed by a gap, both before the range, draws nothing.
+  const creditPlottable = creditPoints.some((point, i) => {
+    if (point.credits == null || point.unix > creditDomain[1]) return false;
+    if (point.unix >= creditDomain[0]) return true;
+    const next = creditPoints[i + 1];
+    return next?.credits != null && next.unix >= creditDomain[0];
+  });
   const creditTicks = [1, 3, 5, 7].map(
     (i) => creditDomain[0] + ((creditDomain[1] - creditDomain[0]) * i) / 8,
   );
@@ -2254,7 +2270,7 @@ export function DetailView({
             </ResponsiveContainer>
           )}
         </div>
-        {creditPointCount > 0 ? (
+        {creditPlottable ? (
           <div className="mt-4" data-testid="quota-history-credits">
             <div className="mb-1 flex items-center gap-1.5 text-caption text-text-muted">
               <Coins aria-hidden="true" className="size-3 shrink-0" />

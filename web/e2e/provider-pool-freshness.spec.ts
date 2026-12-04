@@ -381,6 +381,14 @@ for (const width of [390, 768, 1440]) {
               });
               expect(hit).toBe('own');
             }
+            // A touch tap need not focus the button; activation alone opens
+            // the caveat. `dispatchEvent` clicks without moving focus.
+            const firstWarning = warnings.first();
+            await firstWarning.evaluate((button) =>
+              button.scrollIntoView({ block: 'center' }),
+            );
+            await firstWarning.dispatchEvent('click');
+            await expect(page.getByText(/reading (is|are) stale/).first()).toBeVisible();
           } else {
             await expect(card.locator('[data-slot="warn-hint"]')).toHaveCount(0);
           }
