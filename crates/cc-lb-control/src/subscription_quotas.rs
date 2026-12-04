@@ -38,8 +38,7 @@ pub const fn pool_provider_kind(provider: PoolQuotaProvider) -> UpstreamKind {
 pub const fn pool_provider_weighting(provider: PoolQuotaProvider) -> &'static str {
     match provider {
         PoolQuotaProvider::Anthropic => "plan",
-        PoolQuotaProvider::Openai | PoolQuotaProvider::Gemini => "equal",
-        PoolQuotaProvider::Xai => "unsupported",
+        PoolQuotaProvider::Openai | PoolQuotaProvider::Gemini | PoolQuotaProvider::Xai => "equal",
     }
 }
 
@@ -1082,7 +1081,9 @@ pub async fn record_provider_pool_quota_snapshots_now(
     let windows = provider_quota_windows(pool_provider_kind(provider))
         .iter()
         .copied()
-        .filter(|window| POOLED_HISTORY_WINDOWS.contains(window))
+        .filter(|window| {
+            provider == PoolQuotaProvider::Xai || POOLED_HISTORY_WINDOWS.contains(window)
+        })
         .collect::<Vec<_>>();
     let records =
         build_provider_pool_quota_snapshots(storage, dynamic_view, provider, &windows, clock)
@@ -1844,10 +1845,14 @@ fn window_secs(window: SubscriptionQuotaWindow) -> Option<u64> {
         SubscriptionQuotaWindow::GeminiFiveHour | SubscriptionQuotaWindow::ThirdPartyFiveHour => {
             Some(5 * 3_600)
         }
-        SubscriptionQuotaWindow::GeminiSevenDay | SubscriptionQuotaWindow::ThirdPartySevenDay => {
-            Some(7 * 24 * 3_600)
-        }
-        SubscriptionQuotaWindow::Overage | SubscriptionQuotaWindow::Unified => None,
+        SubscriptionQuotaWindow::GeminiSevenDay
+        | SubscriptionQuotaWindow::ThirdPartySevenDay
+        | SubscriptionQuotaWindow::XaiWeekly
+        | SubscriptionQuotaWindow::XaiWeeklyGrokBuild => Some(7 * 24 * 3_600),
+        SubscriptionQuotaWindow::Overage
+        | SubscriptionQuotaWindow::Unified
+        | SubscriptionQuotaWindow::XaiMonthly
+        | SubscriptionQuotaWindow::XaiMonthlyGrokBuild => None,
     }
 }
 
@@ -1952,13 +1957,13 @@ pub fn provider_quota_windows(kind: UpstreamKind) -> &'static [SubscriptionQuota
             SubscriptionQuotaWindow::ThirdPartyFiveHour,
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
+        UpstreamKind::XaiOauth => crate::xai_subscription::XAI_QUOTA_WINDOWS,
         UpstreamKind::AnthropicApiKey
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::VertexApiKey
         | UpstreamKind::VertexCredential
-        | UpstreamKind::XaiApiKey
-        | UpstreamKind::XaiOauth => &[],
+        | UpstreamKind::XaiApiKey => &[],
     }
 }
 
@@ -2195,14 +2200,17 @@ mod tests {
                     | SubscriptionQuotaWindow::ThirdPartyFiveHour
                     | SubscriptionQuotaWindow::ThirdPartySevenDay
             );
+            let xai = crate::xai_subscription::XAI_QUOTA_WINDOWS.contains(window);
             assert_eq!(
                 provider_supports_window(UpstreamKind::AnthropicOauth, id),
-                !gemini
+                !gemini && !xai
             );
             assert_eq!(
                 provider_supports_window(UpstreamKind::GeminiOauth, id),
                 gemini
             );
+            assert_eq!(provider_supports_window(UpstreamKind::XaiOauth, id), xai);
+            assert!(!provider_supports_window(UpstreamKind::XaiApiKey, id));
             assert_eq!(
                 provider_supports_window(UpstreamKind::OpenaiOauth, id),
                 matches!(

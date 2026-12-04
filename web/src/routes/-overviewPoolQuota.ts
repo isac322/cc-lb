@@ -1,4 +1,9 @@
-import type { AggregateResponse, PoolHistoryWindowResponse } from '../lib/api';
+import {
+  type AggregateResponse,
+  isXaiQuotaWindow,
+  type PoolHistoryWindowResponse,
+  XAI_QUOTA_WINDOWS,
+} from '../lib/api';
 
 export const POOL_QUOTA_WINDOWS = ['5h', '7d', '7d_fable'] as const;
 /** Window keys used by the pool quota chart and readout. */
@@ -32,14 +37,36 @@ export function poolQuotaWindowsPresent(
     const historyWindow = history?.find(
       (candidate) => candidate.window === window,
     );
+    const xai = isXaiQuotaWindow(window);
+    const latest = historyWindow?.latest;
     // Live provider history knows current eligibility; aggregate lots may
     // include an older, now superseded provider window.
-    if (historyWindow?.latest?.max_staleness_secs != null) {
-      return historyWindow.latest.eligible_upstreams > 0;
+    if (!xai && latest?.max_staleness_secs != null) {
+      return latest.eligible_upstreams > 0;
     }
     const aggregateWindow = aggregate?.windows.find(
       (candidate) => candidate.window === window,
     );
+    if (xai) {
+      if (
+        latest?.max_staleness_secs != null &&
+        latest.eligible_upstreams === 0
+      ) {
+        return false;
+      }
+      return (
+        (latest?.utilization_percent != null &&
+          Number.isFinite(latest.utilization_percent)) ||
+        (aggregateWindow?.utilization_percent != null &&
+          Number.isFinite(aggregateWindow.utilization_percent)) ||
+        ((latest == null || latest.stale_upstreams > 0) &&
+          historyWindow?.series.some(
+            (point) =>
+              point.utilization_percent != null &&
+              Number.isFinite(point.utilization_percent),
+          ) === true)
+      );
+    }
     const providerLots = aggregateWindow?.provider_lots ?? [];
     if (
       providerLots.length > 0 &&
@@ -74,6 +101,7 @@ const POOL_AGGREGATE_WINDOWS = new Set([
   'gemini_7d',
   'third_party_5h',
   'third_party_7d',
+  ...XAI_QUOTA_WINDOWS,
 ]);
 
 function aggregateWindowKeys(

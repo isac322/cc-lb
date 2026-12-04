@@ -29,6 +29,8 @@ pub const XAI_OAUTH_DEVICE_CODE_URL: &str = "https://auth.x.ai/oauth2/device/cod
 pub const XAI_OAUTH_TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
 pub const XAI_OAUTH_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
 pub const XAI_OAUTH_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// Default Grok CLI version used for subscription inference and auxiliary reads.
+pub const XAI_GROK_CLIENT_VERSION: &str = "1.0.100";
 
 /// Display metadata only; the token is not used to authenticate admin requests.
 pub fn xai_identity_from_token(token: &str) -> OAuthAccountIdentity {
@@ -113,6 +115,8 @@ pub struct OAuthAccountIdentity {
     pub account_name: Option<String>,
     #[serde(default)]
     pub plan_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_team_name: Option<String>,
 }
 
 pub fn openai_identity_from_token(token: &str) -> OAuthAccountIdentity {
@@ -145,6 +149,7 @@ pub fn openai_identity_from_token(token: &str) -> OAuthAccountIdentity {
         project_id: None,
         account_name: claim(claims.get("name")),
         plan_name: None,
+        account_team_name: None,
     }
 }
 
@@ -337,7 +342,7 @@ pub fn is_terminal_refresh_failure(status: u16, body: &[u8]) -> bool {
 pub fn refresh_requires_reconnect(reason: Option<&str>) -> bool {
     matches!(
         reason,
-        Some("status_400" | "status_401" | "refresh_token_expired")
+        Some("status_400" | "status_401" | "refresh_token_expired" | "xai_auxiliary_status_403")
     )
 }
 

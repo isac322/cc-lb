@@ -16,6 +16,7 @@ use cc_lb_control::anthropic_compat::{
     CLAUDE_CODE_STABLE_VERSION_FALLBACK, CLAUDE_CODE_STABLE_VERSION_KEY, claude_code_user_agent,
 };
 use cc_lb_control::anthropic_metadata::make_metadata_http_client;
+use cc_lb_control::xai_subscription::{XaiBootstrap, XaiSubscriptionObservation, xai_quota_fence};
 use cc_lb_control::{AuditPayload, MetadataRefreshRecords, fetch_metadata_only};
 use cc_lb_oauth_protocol::{
     OAuthAccountIdentity, XAI_OAUTH_CLIENT_ID, XAI_OAUTH_DEVICE_CODE_URL, XAI_OAUTH_DEVICE_GRANT,
@@ -272,6 +273,8 @@ struct DraftCompletion {
     // replicas whose DraftCompletion deserializer requires this field.
     #[serde(default)]
     fetched_at_unix_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    xai_quota_samples: Vec<cc_lb_storage_api::SubscriptionQuotaSample>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -1129,10 +1132,11 @@ async fn complete_oauth_draft(
             // lifetime is never substituted.
             expires_at_unix_secs: credentials.expires_at,
             refresh_token_expires_at_unix_secs: credentials.refresh_token_expires_at_unix_secs,
-            account_id: account_identity
-                .account_id
-                .clone()
-                .or(account_identity.account_email.clone()),
+            account_id: account_identity.account_id.clone().or_else(|| {
+                (provider != OAuthProvider::Xai)
+                    .then(|| account_identity.account_email.clone())
+                    .flatten()
+            }),
             project_id: account_identity.project_id.clone(),
             oauth_profile: if provider == OAuthProvider::Gemini {
                 cc_lb_aead::GeminiOAuthProfile::Antigravity
@@ -1150,6 +1154,8 @@ async fn complete_oauth_draft(
             Ok(encrypted) => encrypted,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
+        let mut account_identity = account_identity;
+        let mut xai_quota_samples = Vec::new();
 
         let records = if provider == OAuthProvider::Anthropic {
             let version = storage
@@ -1183,6 +1189,19 @@ async fn complete_oauth_draft(
                         .into_response();
                 }
             }
+        } else if provider == OAuthProvider::Xai {
+            // The draft has no chosen inference endpoint yet. An explicit
+            // custom origin is observed once the upstream is created.
+            let observation = XaiSubscriptionObservation::fetch(None, &bundle.access_token).await;
+            let observed_at = now_xai_observation_millis(&state);
+            xai_quota_samples = observation.quota_samples(Uuid::nil(), observed_at);
+            let (record, identity) =
+                observation.metadata_record(Uuid::nil(), 1, account_identity, None, observed_at);
+            account_identity = identity;
+            MetadataRefreshRecords {
+                subscription_metadata_record: record,
+                organization_metadata_record: None,
+            }
         } else {
             provider_metadata_records(
                 Uuid::nil(),
@@ -1207,6 +1226,7 @@ async fn complete_oauth_draft(
             subscription_metadata_record: records.subscription_metadata_record.clone(),
             organization_metadata_record: records.organization_metadata_record.clone(),
             fetched_at_unix_secs: cc_lb_clock::unix_secs(state.clock.now()),
+            xai_quota_samples,
         };
 
         let mut in_flight = in_flight;
@@ -1482,6 +1502,37 @@ async fn create_upstream_from_oauth_draft(
                 format!("subscription metadata storage failed: {error}"),
             )
             .await;
+        }
+        if provider == OAuthProvider::Xai {
+            let mut samples = completion.xai_quota_samples;
+            if let Some(base_url) = created.base_url.as_ref().filter(|url| {
+                !matches!(url.host_str(), Some("api.x.ai" | "cli-chat-proxy.grok.com"))
+            }) {
+                let observed_at = now_xai_observation_millis(&state);
+                let observation =
+                    XaiSubscriptionObservation::fetch(Some(base_url), &bundle.access_token).await;
+                let custom_samples = observation.quota_samples(created.id, observed_at);
+                if !custom_samples.is_empty() {
+                    samples = custom_samples;
+                }
+                let mut claims = xai_identity_from_token(&bundle.access_token);
+                claims.account_id.clone_from(&bundle.account_id);
+                let (record, _) = observation.metadata_record(
+                    created.id,
+                    created.oauth_token_generation,
+                    claims,
+                    Some(&subscription_record),
+                    observed_at,
+                );
+                store_xai_onboarding_metadata(
+                    storage.as_ref(),
+                    &created,
+                    &record,
+                    Some(&subscription_record),
+                )
+                .await;
+            }
+            publish_xai_onboarding_quota(storage.as_ref(), &created, &mut samples).await;
         }
         if let Some(organization_record) = completion.organization_metadata_record.as_ref()
             && let Err(error) = storage.put_organization_metadata(organization_record).await
@@ -1972,10 +2023,21 @@ pub(super) async fn provider_account_identity(
             identity.account_id = account_id;
         }
         UpstreamKind::XaiOauth => {
-            if bundle.account_id.is_none() || identity.account_id != bundle.account_id {
-                identity = OAuthAccountIdentity::default();
-            }
-            identity.account_id.clone_from(&bundle.account_id);
+            identity = metadata
+                .as_ref()
+                .and_then(|record| {
+                    XaiBootstrap::bound(
+                        record,
+                        bundle.account_id.as_deref(),
+                        upstream.oauth_token_generation,
+                    )
+                })
+                .map(|bootstrap| bootstrap.oauth_account)
+                .unwrap_or_else(|| {
+                    let mut claims = xai_identity_from_token(&bundle.access_token);
+                    claims.account_id.clone_from(&bundle.account_id);
+                    claims
+                });
         }
         UpstreamKind::GeminiOauth => {
             if !gemini_identity_is_bound(
@@ -2369,9 +2431,6 @@ async fn seed_oauth_usage_poll(
     upstream: &UpstreamRecord,
     seed_secs: u64,
 ) -> Result<(), SchedulerError> {
-    if upstream.kind == UpstreamKind::XaiOauth {
-        return Ok(());
-    }
     let Some(scheduler) = state.scheduler.as_ref() else {
         return Ok(());
     };
@@ -3583,17 +3642,48 @@ async fn complete_provider_oauth(
             Ok(updated) => updated,
             Err(response) => return *response,
         };
-        let records = provider_metadata_records(
-            upstream_id,
-            &account_identity,
-            cc_lb_clock::unix_millis(state.clock.now()),
-        );
-        if let Err(error) = storage
-            .put_upstream_subscription_metadata(&records.subscription_metadata_record)
-            .await
-        {
-            rebuild_after_committed_failure(state, "oauth reconnect identity persistence").await;
-            return storage_error_response(&error);
+        if provider == OAuthProvider::Xai {
+            let observed_at = now_xai_observation_millis(state);
+            let observation = XaiSubscriptionObservation::fetch(
+                updated.base_url.as_ref(),
+                &old_bundle.access_token,
+            )
+            .await;
+            match storage
+                .get_upstream_subscription_metadata(upstream_id)
+                .await
+            {
+                Ok(previous) => {
+                    let (record, _) = observation.metadata_record(
+                        upstream_id,
+                        updated.oauth_token_generation,
+                        account_identity,
+                        previous.as_ref(),
+                        observed_at,
+                    );
+                    store_xai_onboarding_metadata(storage, &updated, &record, previous.as_ref())
+                        .await;
+                }
+                Err(error) => {
+                    tracing::warn!(%upstream_id, %error, "xAI subscription metadata read failed")
+                }
+            }
+            let mut samples = observation.quota_samples(upstream_id, observed_at);
+            publish_xai_onboarding_quota(storage, &updated, &mut samples).await;
+        } else {
+            let records = provider_metadata_records(
+                upstream_id,
+                &account_identity,
+                cc_lb_clock::unix_millis(state.clock.now()),
+            );
+            if let Err(error) = storage
+                .put_upstream_subscription_metadata(&records.subscription_metadata_record)
+                .await
+            {
+                rebuild_after_committed_failure(state, "oauth reconnect identity persistence")
+                    .await;
+                return storage_error_response(&error);
+            }
         }
         if let Err(error) =
             seed_oauth_reconnect_tasks(state, &updated, old_bundle.expires_at_unix_secs).await
@@ -3649,6 +3739,52 @@ async fn complete_provider_oauth(
     }
     .await;
     finish_provider_completion(provider, response)
+}
+
+fn now_xai_observation_millis(state: &AdminState) -> u64 {
+    u64::try_from(cc_lb_clock::unix_millis(state.clock.now())).unwrap_or(u64::MAX)
+}
+
+async fn store_xai_onboarding_metadata(
+    storage: &dyn Storage,
+    upstream: &UpstreamRecord,
+    record: &UpstreamSubscriptionMetadataRecord,
+    previous: Option<&UpstreamSubscriptionMetadataRecord>,
+) {
+    if previous
+        .is_some_and(|stored| stored.observed_at_unix_millis > record.observed_at_unix_millis)
+    {
+        return;
+    }
+    if let Err(error) = storage
+        .compare_and_put_upstream_subscription_metadata(
+            record,
+            upstream.oauth_token_generation,
+            previous,
+        )
+        .await
+    {
+        tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription metadata write failed");
+    }
+}
+
+async fn publish_xai_onboarding_quota(
+    storage: &dyn Storage,
+    upstream: &UpstreamRecord,
+    samples: &mut [cc_lb_storage_api::SubscriptionQuotaSample],
+) {
+    if samples.is_empty() {
+        return;
+    }
+    for sample in &mut *samples {
+        sample.upstream_id = upstream.id;
+    }
+    if let Err(error) = storage
+        .record_subscription_quota_poll(samples, &xai_quota_fence(upstream))
+        .await
+    {
+        tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription quota write failed");
+    }
 }
 
 async fn persist_reconnect_grant(
@@ -3921,6 +4057,12 @@ async fn poll_xai_device(
         .as_deref()
         .map(xai_identity_from_token)
         .unwrap_or_default();
+    let claims = xai_identity_from_token(&tokens.access_token);
+    let identity = OAuthAccountIdentity {
+        account_id: identity.account_id.or(claims.account_id),
+        account_email: identity.account_email.or(claims.account_email),
+        ..identity
+    };
     Ok((
         OAuthCredentials {
             access_token: tokens.access_token,
@@ -4447,6 +4589,7 @@ mod tests {
                 subscription_metadata_record: records.subscription_metadata_record,
                 organization_metadata_record: records.organization_metadata_record,
                 fetched_at_unix_secs: 142,
+                xai_quota_samples: Vec::new(),
             })),
         };
         commit_xai_device_success(
@@ -4807,6 +4950,7 @@ mod tests {
             },
             organization_metadata_record: None,
             fetched_at_unix_secs: 1_700_000_000,
+            xai_quota_samples: Vec::new(),
         };
 
         let mut json = serde_json::to_value(&completion).expect("serialize DraftCompletion");

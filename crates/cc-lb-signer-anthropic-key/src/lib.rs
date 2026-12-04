@@ -161,8 +161,7 @@ pub enum ProviderKeyKind {
     XaiOauth,
 }
 
-/// Default Grok CLI client version accepted by the subscription inference proxy.
-pub const XAI_GROK_CLIENT_VERSION: &str = "1.0.100";
+pub use cc_lb_oauth_protocol::XAI_GROK_CLIENT_VERSION;
 
 /// Signs requests for one native provider API-key upstream.
 ///

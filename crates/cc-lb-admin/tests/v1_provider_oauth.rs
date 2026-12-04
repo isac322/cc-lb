@@ -426,6 +426,127 @@ async fn store_completed_xai_draft(fixture: &Fixture) -> StoredOAuthPkceFlow {
 }
 
 #[tokio::test]
+async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observations() {
+    let mock = MockServer::start().await;
+    for (path_name, query, body) in [
+        (
+            "/v1/settings",
+            None,
+            json!({"subscription_tier_display": "SuperGrok Plus"}),
+        ),
+        (
+            "/v1/user",
+            Some(("include", "subscription")),
+            json!({
+                "email": "operator@example.test", "firstName": "Avery", "lastName": "Lee",
+                "teamName": "Sample Team", "teamRole": "MEMBER", "subscriptionTier": "SuperGrokPlus",
+                "privateField": "do-not-return",
+            }),
+        ),
+        (
+            "/v1/billing",
+            Some(("format", "credits")),
+            json!({"config": {
+                "creditUsagePercent": 14.0,
+                "currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY", "end": "2026-12-04T22:32:08.993+00:00"},
+                "productUsage": [{"product": "GrokBuild", "usagePercent": 8}],
+                "prepaidBalance": {"val": -1234}, "onDemandUsed": {}, "onDemandCap": {"val": 5000},
+            }}),
+        ),
+    ] {
+        let request = Mock::given(method("GET"))
+            .and(path(path_name))
+            .and(header("authorization", "Bearer fixture-xai-access"))
+            .and(header(
+                "x-grok-client-version",
+                cc_lb_oauth_protocol::XAI_GROK_CLIENT_VERSION,
+            ))
+            .and(header("x-xai-token-auth", "xai-grok-cli"));
+        let request = match query {
+            Some((key, value)) => request.and(wiremock::matchers::query_param(key, value)),
+            None => request,
+        };
+        request
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
+    let fixture = Fixture::new(&mock).await;
+    let draft = store_completed_xai_draft(&fixture).await;
+    let (status, created) = fixture
+        .post(
+            "/admin/v1/upstreams/from-oauth-draft",
+            json!({"state_token": draft.state_token, "name": "Grok", "base_url": mock.uri() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("upstream id");
+    let (status, metadata) = fixture
+        .get(&format!("/admin/v1/upstreams/{id}/subscription-metadata"))
+        .await
+        .expect("metadata response");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metadata["account_id"], "fixture-xai-subject");
+    assert_eq!(metadata["account_email"], "operator@example.test");
+    assert_eq!(metadata["account_name"], "Avery Lee");
+    assert_eq!(metadata["account_team_name"], "Sample Team");
+    assert_eq!(metadata["plan"], "SuperGrokPlus");
+    assert_eq!(metadata["plan_name"], "SuperGrok Plus");
+    assert_eq!(
+        metadata["subscription_metadata"]["organization_role"],
+        "MEMBER"
+    );
+    assert_eq!(
+        metadata["xai_credit_balances"],
+        json!({
+            "prepaid_usd_cents": 1234, "on_demand_used_usd_cents": 0, "on_demand_cap_usd_cents": 5000
+        })
+    );
+    assert!(!metadata.to_string().contains("do-not-return"));
+    let (status, oauth) = fixture
+        .get(&format!("/admin/v1/upstreams/{id}/oauth/status"))
+        .await
+        .expect("OAuth status");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(oauth["plan_name"], "SuperGrok Plus");
+    assert_eq!(oauth["account_id"], "fixture-xai-subject");
+    let (status, quota) = fixture
+        .get(&format!(
+            "/admin/v1/subscription-quotas/latest?upstream_ids={id}&source=api"
+        ))
+        .await
+        .expect("latest quota");
+    assert_eq!(status, StatusCode::OK);
+    let windows = quota["upstreams"][0]["windows"]
+        .as_array()
+        .expect("quota windows");
+    for (window, fraction) in [("xai_monthly", 0.14), ("xai_monthly_grok_build", 0.08)] {
+        let reading = windows
+            .iter()
+            .find(|reading| reading["window"] == window)
+            .expect("quota");
+        assert_eq!(reading["utilization"], fraction);
+        assert_eq!(reading["resets_at_unix_secs"], 1_796_423_528_u64);
+    }
+    let (status, pool) = fixture
+        .get("/admin/v1/subscription-quotas/pool-history?provider=xai")
+        .await
+        .expect("pool history");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pool["weighting"], "equal");
+    let windows = pool["windows"].as_array().expect("pool windows");
+    let monthly = windows
+        .iter()
+        .find(|entry| entry["window"] == "xai_monthly")
+        .expect("monthly pool");
+    let used_percent = monthly["latest"]["utilization_percent"]
+        .as_f64()
+        .expect("real monthly pool reading");
+    assert!((used_percent - 14.0).abs() < 1e-9);
+}
+
+#[tokio::test]
 async fn xai_completed_draft_creates_only_one_upstream() {
     let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
     let flow = store_completed_xai_draft(&fixture).await;

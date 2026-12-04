@@ -83,9 +83,11 @@ import {
 import {
   type AggregateResponse,
   type CreditPoolHistory,
+  isXaiQuotaWindow,
   type PoolHistoryWindowResponse,
   type RequestEventKind,
   windowLabel,
+  XAI_QUOTA_WINDOWS,
 } from '../../lib/api';
 import { categoricalColor, getWindowColor } from '../../lib/colors';
 import {
@@ -189,6 +191,7 @@ const stepFor = (r: Range): 'hour' | 'minute' =>
 const providerPoolWindows = (provider: ProviderFamily | undefined): string => {
   if (provider === 'openai') return '5h,7d';
   if (provider === 'gemini') return GEMINI_POOL_CHART_WINDOWS.join(',');
+  if (provider === 'xai') return XAI_QUOTA_WINDOWS.join(',');
   return POOL_QUOTA_WINDOWS.join(',');
 };
 const OPENAI_POOL_CHART_WINDOWS = ['5h', '7d'] as const;
@@ -211,7 +214,7 @@ function presentPoolQuotaWindows(
   history: readonly PoolHistoryWindowResponse[] | undefined,
   loading: boolean,
 ): PoolQuotaWindow[] {
-  if (loading) return [...defaults];
+  if (loading && !defaults.some(isXaiQuotaWindow)) return [...defaults];
   return poolQuotaWindowsPresent(history, aggregate, defaults, true);
 }
 
@@ -1979,6 +1982,10 @@ export function ProviderOverviewPage({
   const principalNameMap = usePrincipalNameMap();
   const principalConfig = usePrincipals();
   const principalCount = principalConfig.data?.principals.length;
+  const poolUpstreamUsage = useUpstreamUsageData(scopedProvider);
+  const showPoolQuota =
+    scopedProvider !== 'xai' ||
+    poolUpstreamUsage.rows.some((row) => row.upstream.kind === 'xai_oauth');
   const poolWindows = providerPoolWindows(scopedProvider);
   const poolWindowLabels =
     scopedProvider === 'gemini' ? GEMINI_POOL_WINDOW_LABELS : undefined;
@@ -1987,13 +1994,15 @@ export function ProviderOverviewPage({
       ? POOL_QUOTA_WINDOWS
       : scopedProvider === 'gemini'
         ? GEMINI_POOL_CHART_WINDOWS
-        : OPENAI_POOL_CHART_WINDOWS;
+        : scopedProvider === 'xai'
+          ? XAI_QUOTA_WINDOWS
+          : OPENAI_POOL_CHART_WINDOWS;
 
   const quotaAggregate = useSubscriptionQuotaAggregate({
     windows: poolWindows,
     provider: scopedProvider,
     source: 'merged',
-    enabled: scopedProvider !== 'xai',
+    enabled: showPoolQuota,
   });
 
   const seriesRangeSecs = RANGE_SECONDS[range];
@@ -2003,7 +2012,7 @@ export function ProviderOverviewPage({
     rangeSecs: seriesRangeSecs,
     windowQuantumSecs: POOL_HISTORY_WINDOW_QUANTUM_SECS,
     maxPointsPerSeries: POOL_HISTORY_MAX_POINTS_PER_SERIES,
-    enabled: scopedProvider !== 'xai',
+    enabled: showPoolQuota,
   });
   const quotaLoading =
     (quotaAggregate.data === undefined && quotaAggregate.isPending) ||
@@ -2181,7 +2190,6 @@ export function ProviderOverviewPage({
   );
   // Gemini pool notes read per-upstream `/latest` rows from the Upstreams
   // section's query.
-  const poolUpstreamUsage = useUpstreamUsageData(scopedProvider);
   const poolRetention = useMemo(
     (): PoolRetentionSource | undefined =>
       scopedProvider === 'gemini'
@@ -2434,7 +2442,7 @@ export function ProviderOverviewPage({
               />
             </header>
             <div className="md:divide-y md:divide-subtle">
-              {scopedProvider !== 'xai' ? (
+              {showPoolQuota ? (
                 <PoolQuotaUsage
                   aggregate={normalizedPoolAggregate}
                   chart={poolQuotaChart}

@@ -1531,6 +1531,14 @@ export interface SubscriptionMetadataResponse {
   plan?: string | null;
   plan_name?: string | null;
   project_id?: string | null;
+  account_team_name?: string | null;
+  xai_credit_balances?: XaiCreditBalances;
+}
+
+export interface XaiCreditBalances {
+  prepaid_usd_cents?: number;
+  on_demand_used_usd_cents?: number;
+  on_demand_cap_usd_cents?: number;
 }
 
 export function triggerSubscriptionMetadataRefresh(
@@ -1579,11 +1587,28 @@ export type SubscriptionQuotaWindow =
   | 'gemini_7d'
   | 'third_party_5h'
   | 'third_party_7d'
+  | 'xai_weekly'
+  | 'xai_monthly'
+  | 'xai_weekly_grok_build'
+  | 'xai_monthly_grok_build'
   | '7d_sonnet'
   | '7d_opus'
   | '7d_fable'
   | 'overage'
   | 'unified';
+
+export const XAI_QUOTA_WINDOWS = [
+  'xai_weekly',
+  'xai_monthly',
+  'xai_weekly_grok_build',
+  'xai_monthly_grok_build',
+] as const satisfies readonly SubscriptionQuotaWindow[];
+
+export function isXaiQuotaWindow(
+  window: string,
+): window is (typeof XAI_QUOTA_WINDOWS)[number] {
+  return XAI_QUOTA_WINDOWS.some((candidate) => candidate === window);
+}
 
 export interface WindowLabelOptions {
   /** Use the complete model-family name for titles and accessible names. */
@@ -1598,6 +1623,10 @@ export const WINDOW_LABELS: Record<SubscriptionQuotaWindow, string> = {
   gemini_7d: 'Gemini models · weekly limit',
   third_party_5h: 'Claude and GPT-OSS models · 5-hour limit',
   third_party_7d: 'Claude and GPT-OSS models · weekly limit',
+  xai_weekly: 'Weekly limit',
+  xai_monthly: 'Monthly limit',
+  xai_weekly_grok_build: 'Grok Build · weekly limit',
+  xai_monthly_grok_build: 'Grok Build · monthly limit',
   '7d_sonnet': '7d (Sonnet)',
   '7d_opus': '7d (Opus)',
   '7d_fable': '7d (Fable)',

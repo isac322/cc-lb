@@ -584,6 +584,31 @@ function aggregate(
 }
 
 describe('poolQuotaWindowsPresent', () => {
+  it('includes only observed xAI pool windows, not merely eligible accounts', () => {
+    const weekly = historyWindow('xai_weekly', [[100, 73]]);
+    const unobserved = {
+      ...historyWindow('xai_monthly', [[100, null]]),
+      latest: {
+        ...weekly.latest!,
+        utilization: null,
+        utilization_percent: null,
+        max_staleness_secs: 300,
+        contributing_upstreams: 0,
+        eligible_upstreams: 1,
+        stale_upstreams: 0,
+        max_observed_at_unix_millis: null,
+      },
+    };
+    expect(
+      poolQuotaWindowsPresent(
+        [weekly, unobserved],
+        undefined,
+        ['xai_weekly', 'xai_monthly', 'xai_monthly_grok_build'],
+        true,
+      ),
+    ).toEqual(['xai_weekly']);
+  });
+
   it('unions sparse history and aggregate windows without inventing absent ones', () => {
     const history = [
       historyWindow('7d', [[100, 40]]),

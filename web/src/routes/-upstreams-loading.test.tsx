@@ -35,6 +35,9 @@ vi.mock('@tanstack/react-router', async () => {
   >;
   return {
     ...actual,
+    Link: ({ children }: { children: React.ReactNode }) => (
+      <a href="/">{children}</a>
+    ),
     useNavigate: () => navigateMock,
   };
 });
@@ -1047,6 +1050,124 @@ describe('/upstreams provider account metadata', () => {
       ).toBeNull();
     },
   );
+
+  test('shows the Grok plan, team, quota and reported subscription credits', () => {
+    const grok = {
+      ...upstream,
+      kind: 'xai_oauth' as const,
+      warmup_enabled: false,
+    };
+    vi.mocked(queries.useUpstreams).mockReturnValue(
+      queryResult({ upstreams: [grok] }),
+    );
+    vi.mocked(queries.useUpstreamSubscriptionMetadata).mockReturnValue(
+      queryResult({
+        upstream_id: grok.id,
+        organization_metadata: null,
+        subscription_metadata: {
+          upstream_id: grok.id,
+          organization_uuid: null,
+          organization_role: 'MEMBER',
+          workspace_role: null,
+          observed_at_unix_millis: 1,
+          last_error: null,
+          raw_roles: null,
+          raw_bootstrap: null,
+        },
+        account_name: 'Avery Lee',
+        account_email: 'operator@example.test',
+        account_team_name: 'Sample Team',
+        plan: 'SuperGrokPlus',
+        plan_name: 'SuperGrok Plus',
+        xai_credit_balances: {
+          prepaid_usd_cents: 1234,
+          on_demand_used_usd_cents: 0,
+          on_demand_cap_usd_cents: 5000,
+        },
+      }),
+    );
+    renderRoute();
+    const header = document.querySelector(
+      '[data-detail-header]',
+    ) as HTMLElement;
+    expect(within(header).getByText('SuperGrok Plus')).toBeDefined();
+    expect(within(header).getByText('operator@example.test')).toBeDefined();
+    expect(within(header).getByText('Team: Sample Team')).toBeDefined();
+    const metadata = screen.getByTestId('upstream-metadata-strip');
+    expect(within(metadata).getByText('Avery Lee')).toBeDefined();
+    expect(within(metadata).getByText('MEMBER')).toBeDefined();
+    expect(screen.getByText('Quota history')).toBeDefined();
+    expect(screen.getByText('$12.34')).toBeDefined();
+    expect(screen.getByText('$0.00 / $50.00')).toBeDefined();
+    expect(screen.queryByRole('button', { name: /reset limits/i })).toBeNull();
+  });
+
+  test('shows only reported Grok windows per row and gives the peak its pace color', () => {
+    const weekly = {
+      ...upstream,
+      id: 'grok-weekly',
+      name: 'Grok weekly',
+      kind: 'xai_oauth' as const,
+    };
+    const monthly = { ...weekly, id: 'grok-monthly', name: 'Grok monthly' };
+    vi.mocked(queries.useUpstreams).mockReturnValue(
+      queryResult({ upstreams: [weekly, monthly] }),
+    );
+    vi.mocked(queries.useSubscriptionQuotaLatest).mockReturnValue(
+      queryResult({
+        now_unix_secs: NOW_UNIX_SECS,
+        max_staleness_secs: 300,
+        upstreams: [
+          {
+            upstream_id: weekly.id,
+            upstream_name: weekly.name,
+            windows: [
+              {
+                ...quotaSnapshot('7d', 0.73),
+                window: 'xai_weekly' as const,
+                resets_at_unix_secs: NOW_UNIX_SECS + 3 * 86_400,
+              },
+              {
+                ...quotaSnapshot('7d', 0.25),
+                window: 'xai_weekly_grok_build' as const,
+              },
+              {
+                ...quotaSnapshot('7d', 0),
+                window: 'xai_monthly' as const,
+                state: 'absent' as const,
+                utilization: null,
+              },
+            ],
+          },
+          {
+            upstream_id: monthly.id,
+            upstream_name: monthly.name,
+            windows: [
+              { ...quotaSnapshot('7d', 0.56), window: 'xai_monthly' as const },
+              {
+                ...quotaSnapshot('7d', 0),
+                window: 'xai_weekly' as const,
+                state: 'absent' as const,
+                utilization: null,
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    renderRoute();
+    const weeklyRow = screen.getByRole('button', { name: /Grok weekly/ });
+    const monthlyRow = screen.getByRole('button', { name: /Grok monthly/ });
+    expect(within(weeklyRow).queryByText(/No Monthly limit window/)).toBeNull();
+    expect(within(monthlyRow).queryByText(/No Weekly limit window/)).toBeNull();
+    expect(within(weeklyRow).getAllByText('73%')).toHaveLength(2);
+    expect(
+      within(weeklyRow)
+        .getAllByText('73%')
+        .every((node) => node.classList.contains('text-warn-text')),
+    ).toBe(true);
+    expect(within(monthlyRow).getAllByText('56%')).toHaveLength(2);
+  });
 });
 
 describe('/upstreams Gemini list geometry', () => {

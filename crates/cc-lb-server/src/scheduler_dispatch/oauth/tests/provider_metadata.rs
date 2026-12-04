@@ -15,10 +15,10 @@ fn bundle(kind: UpstreamKind) -> OAuthTokenBundle {
         expires_at_unix_secs: 1_900_000_000,
         refresh_token_expires_at_unix_secs: None,
         account_id: Some(
-            if kind == UpstreamKind::OpenaiOauth {
-                "synthetic-workspace"
-            } else {
-                "member@example.test"
+            match kind {
+                UpstreamKind::OpenaiOauth => "synthetic-workspace",
+                UpstreamKind::XaiOauth => "synthetic-xai-subject",
+                _ => "member@example.test",
             }
             .to_owned(),
         ),
@@ -335,6 +335,181 @@ async fn openai_existing_poll_backfills_real_plan_and_preserves_name_and_quota()
         assert_eq!(pair[1], "/backend-api/wham/rate-limit-reset-credits");
     }
     drop(recorded);
+    assert_eq!(fixture.refresh_entry_calls.load(Ordering::SeqCst), 0);
+    server.abort();
+}
+
+#[tokio::test]
+async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_failure() {
+    use cc_lb_storage_api::{SubscriptionQuotaWindow, UpstreamSubscriptionQuotaStore};
+    use http::StatusCode;
+    let mode = Arc::new(AtomicUsize::new(0));
+    let reply_mode = mode.clone();
+    let app = axum::Router::new().fallback(move |request: axum::extract::Request| {
+        let mode = reply_mode.load(Ordering::SeqCst);
+        async move {
+            assert_eq!(request.method(), http::Method::GET);
+            assert_eq!(request.headers()["authorization"], "Bearer synthetic-display-token");
+            assert_eq!(request.headers()["x-grok-client-version"], cc_lb_oauth_protocol::XAI_GROK_CLIENT_VERSION);
+            assert_eq!(request.headers()["x-xai-token-auth"], "xai-grok-cli");
+            if mode != 0 {
+                let status = if mode == 1 { StatusCode::BAD_GATEWAY } else { StatusCode::FORBIDDEN };
+                return (status, axum::Json(Value::Null));
+            }
+            let body = match request.uri().path_and_query().expect("request target").as_str() {
+                "/v1/settings" => json!({"subscription_tier_display": "SuperGrok Plus"}),
+                "/v1/user?include=subscription" => json!({
+                    "email": "grok@example.test", "firstName": "Avery", "lastName": "Lee",
+                    "teamName": "Sample Team", "teamRole": "MEMBER", "subscriptionTier": "SuperGrokPlus",
+                    "unrelated": "secret-provider-response",
+                }),
+                "/v1/billing?format=credits" => json!({"config": {
+                    "creditUsagePercent": 14.0,
+                    "currentPeriod": {"type": "USAGE_PERIOD_TYPE_WEEKLY", "end": "2026-12-04T22:32:08.993+00:00"},
+                    "productUsage": [{"product": "GrokBuild", "usagePercent": 8.0}],
+                }}),
+                _ => return (StatusCode::NOT_FOUND, axum::Json(Value::Null)),
+            };
+            (StatusCode::OK, axum::Json(body))
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = Url::parse(&format!(
+        "http://{}/",
+        listener.local_addr().expect("address")
+    ))
+    .expect("URL");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    let fixture = DispatchFixture::new().await;
+    let upstream = create_provider(
+        &fixture,
+        UpstreamKind::XaiOauth,
+        base,
+        GeminiOAuthProfile::default(),
+    )
+    .await;
+    assert!(
+        fixture
+            .dispatch
+            .list_oauth_usage_poll_upstream_ids()
+            .await
+            .expect("poll targets")
+            .contains(&upstream.id)
+    );
+    assert!(matches!(
+        fixture
+            .dispatch
+            .poll_usage(upstream.id, None)
+            .await
+            .expect("poll"),
+        OAuthUsagePollObservation::Success {
+            affected_main_quota_published: false,
+            ..
+        }
+    ));
+    let account = read_identity(&fixture, upstream.id).await;
+    assert_eq!(account.account_id.as_deref(), Some("synthetic-xai-subject"));
+    assert_eq!(account.account_email.as_deref(), Some("grok@example.test"));
+    assert_eq!(account.account_name.as_deref(), Some("Avery Lee"));
+    assert_eq!(account.account_team_name.as_deref(), Some("Sample Team"));
+    assert_eq!(account.plan_name.as_deref(), Some("SuperGrok Plus"));
+    let readings = fixture
+        .storage
+        .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+        .await
+        .expect("durable quota");
+    for (window, fraction) in [
+        (SubscriptionQuotaWindow::XaiWeekly, 0.14),
+        (SubscriptionQuotaWindow::XaiWeeklyGrokBuild, 0.08),
+    ] {
+        let reading = readings
+            .iter()
+            .find(|sample| sample.window == window)
+            .expect("sample");
+        assert_eq!(reading.utilization, Some(fraction));
+        assert_eq!(reading.resets_at_unix_secs, Some(1_796_423_528));
+        assert_eq!(reading.status, None);
+    }
+    assert!(
+        !fixture
+            .dispatch
+            .subscription_quota_cache
+            .snapshot_for_upstream(upstream.id, 1_700_000_000_000, 60)
+            .iter()
+            .any(|snapshot| snapshot.window.starts_with("xai_"))
+    );
+    for (reply_mode, status, rejection) in
+        [(1, 502, None), (2, 403, Some("xai_auxiliary_status_403"))]
+    {
+        mode.store(reply_mode, Ordering::SeqCst);
+        assert!(matches!(
+            fixture.dispatch.poll_usage(upstream.id, None).await.expect("poll"),
+            OAuthUsagePollObservation::StatusFailure { status: received, .. } if received == status
+        ));
+        assert_eq!(read_identity(&fixture, upstream.id).await, account);
+        assert_eq!(
+            fixture
+                .storage
+                .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+                .await
+                .expect("durable quota"),
+            readings
+        );
+        let updated = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+            .await
+            .expect("storage")
+            .expect("upstream");
+        assert_eq!(updated.last_apply_error.as_deref(), rejection);
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn xai_poll_skips_expired_access_only_credentials_without_rejecting_them() {
+    let requests = Arc::new(AtomicUsize::new(0));
+    let app = axum::Router::new().fallback({
+        let requests = requests.clone();
+        move || {
+            requests.fetch_add(1, Ordering::SeqCst);
+            async { http::StatusCode::UNAUTHORIZED }
+        }
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = Url::parse(&format!(
+        "http://{}/",
+        listener.local_addr().expect("address")
+    ))
+    .expect("URL");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+    let fixture = DispatchFixture::new().await;
+    let upstream = create_provider(
+        &fixture,
+        UpstreamKind::XaiOauth,
+        base,
+        GeminiOAuthProfile::default(),
+    )
+    .await;
+    fixture.clock.advance_secs(200_000_000);
+    let outcome = fixture
+        .dispatch
+        .poll_usage(upstream.id, None)
+        .await
+        .expect("expired poll");
+    let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+        .await
+        .expect("storage")
+        .expect("upstream");
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        0,
+        "expired access-only token must never reach xAI"
+    );
+    assert!(matches!(outcome, OAuthUsagePollObservation::Skip));
+    assert_eq!(stored.last_apply_error, None);
     assert_eq!(fixture.refresh_entry_calls.load(Ordering::SeqCst), 0);
     server.abort();
 }

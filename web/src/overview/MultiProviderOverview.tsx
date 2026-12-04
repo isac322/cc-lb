@@ -196,6 +196,9 @@ export function MultiProviderOverview() {
         upstream.kind.startsWith(`${provider}_`) &&
         upstream.kind.endsWith('_oauth'),
     );
+  const poolProviders = providers.filter(
+    (provider) => provider !== 'xai' || hasSubscription(provider),
+  );
   const selectRange = (next: TimePreset) => {
     shared.setRange(next);
     void navigate({
@@ -205,9 +208,9 @@ export function MultiProviderOverview() {
     });
   };
   const poolGridClass =
-    providers.length === 1
+    poolProviders.length === 1
       ? 'grid min-w-0 gap-4'
-      : providers.length === 2
+      : poolProviders.length === 2
         ? 'grid min-w-0 gap-4 md:grid-cols-2'
         : 'grid min-w-0 gap-4 md:grid-cols-2 lg:grid-cols-3';
 
@@ -232,21 +235,19 @@ export function MultiProviderOverview() {
             onChange={selectRange}
           />
         </header>
-        {providers.some((provider) => provider !== 'xai') ? (
+        {poolProviders.length > 0 ? (
           <Section title="Pool quota usage">
             <div className={poolGridClass}>
-              {providers
-                .filter((provider) => provider !== 'xai')
-                .map((provider) => (
-                  <ProviderPoolCard
-                    compact
-                    hasSubscription={hasSubscription(provider)}
-                    key={provider}
-                    provider={provider}
-                    rangeSecs={TIME_PRESET_SECONDS[range]}
-                    retention={poolRetention}
-                  />
-                ))}
+              {poolProviders.map((provider) => (
+                <ProviderPoolCard
+                  compact
+                  hasSubscription={hasSubscription(provider)}
+                  key={provider}
+                  provider={provider}
+                  rangeSecs={TIME_PRESET_SECONDS[range]}
+                  retention={poolRetention}
+                />
+              ))}
             </div>
           </Section>
         ) : null}

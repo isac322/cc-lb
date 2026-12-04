@@ -251,7 +251,12 @@ impl SchedulerDispatch {
         use cc_lb_control::subscription_quotas::record_provider_pool_quota_snapshots_now;
         use cc_lb_storage_api::Provider;
 
-        for provider in [Provider::Anthropic, Provider::Openai, Provider::Gemini] {
+        for provider in [
+            Provider::Anthropic,
+            Provider::Openai,
+            Provider::Gemini,
+            Provider::Xai,
+        ] {
             if let Err(error) = record_provider_pool_quota_snapshots_now(
                 self.storage.as_ref(),
                 self.dynamic_view.as_ref(),

@@ -23,6 +23,7 @@ use cc_lb_control::anthropic_metadata::make_metadata_http_client;
 use cc_lb_control::subscription_metadata_hook::{
     fetch_metadata_only, store_organization_metadata, store_subscription_metadata,
 };
+use cc_lb_control::xai_subscription::{XaiBootstrap, XaiCreditBalances};
 use cc_lb_oauth_protocol::{OAuthAccountIdentity, account_id_from_access_token};
 use cc_lb_quota::{
     UnifiedQuotaObservation, build_subscription_quota_samples, parse_anthropic_unified_headers,
@@ -579,6 +580,8 @@ struct SubscriptionMetadataResponse {
     upstream_id: String,
     subscription_metadata: Option<UpstreamSubscriptionMetadataRecord>,
     organization_metadata: Option<OrganizationMetadataRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xai_credit_balances: Option<XaiCreditBalances>,
     #[serde(flatten)]
     account_identity: OAuthAccountIdentity,
 }
@@ -1611,15 +1614,37 @@ async fn get_upstream_subscription_metadata(
             detail: error.to_string(),
         })?;
     let mut response = subscription_metadata_response(storage, upstream_id).await?;
-    if let Some(upstream) = UpstreamStore::get_by_id(storage, upstream_id).await?
-        && matches!(
-            upstream.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
-        )
-        && let Ok(bundle) = decrypt_oauth_bundle(&state, &upstream)
-    {
-        response.account_identity =
-            super::oauth::provider_account_identity(storage, &upstream, &bundle).await;
+    if let Some(upstream) = UpstreamStore::get_by_id(storage, upstream_id).await? {
+        match upstream.kind {
+            UpstreamKind::XaiOauth => {
+                let bundle = decrypt_oauth_bundle(&state, &upstream).ok();
+                let bound = bundle.as_ref().and_then(|bundle| {
+                    XaiBootstrap::bound(
+                        response.subscription_metadata.as_ref()?,
+                        bundle.account_id.as_deref(),
+                        upstream.oauth_token_generation,
+                    )
+                });
+                if let Some(bound) = bound {
+                    response.account_identity = bound.oauth_account;
+                    response.xai_credit_balances = bound.xai_credit_balances;
+                } else {
+                    response.subscription_metadata = None;
+                    if let Some(bundle) = bundle {
+                        response.account_identity =
+                            cc_lb_oauth_protocol::xai_identity_from_token(&bundle.access_token);
+                        response.account_identity.account_id = bundle.account_id;
+                    }
+                }
+            }
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+                if let Ok(bundle) = decrypt_oauth_bundle(&state, &upstream) {
+                    response.account_identity =
+                        super::oauth::provider_account_identity(storage, &upstream, &bundle).await;
+                }
+            }
+            _ => {}
+        }
     }
     Ok(Json(response))
 }
@@ -3839,6 +3864,7 @@ async fn subscription_metadata_response(
         account_identity: OAuthAccountIdentity::default(),
         subscription_metadata,
         organization_metadata,
+        xai_credit_balances: None,
     })
 }
 

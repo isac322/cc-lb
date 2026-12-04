@@ -20,6 +20,7 @@ cc-lb-aead = { path = "../cc-lb-aead" }
 cc-lb-clock = { path = "../cc-lb-clock" }
 cc-lb-lifecycle = { workspace = true }
 cc-lb-oidc = { workspace = true, default-features = false }
+cc-lb-oauth-protocol = { path = "../cc-lb-oauth-protocol" }
 cc-lb-quota.workspace = true
 cc-lb-request-log.workspace = true
 cc-lb-domain.workspace = true
@@ -37,6 +38,7 @@ hyper-util = { workspace = true, features = ["client-legacy", "http1", "http2", 
 metrics.workspace = true
 parking_lot = "0.13"
 rand.workspace = true
+reqwest.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 sha2.workspace = true

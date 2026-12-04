@@ -30,6 +30,14 @@ pub enum SubscriptionQuotaWindow {
     Overage,
     #[serde(rename = "unified")]
     Unified,
+    #[serde(rename = "xai_weekly")]
+    XaiWeekly,
+    #[serde(rename = "xai_monthly")]
+    XaiMonthly,
+    #[serde(rename = "xai_weekly_grok_build")]
+    XaiWeeklyGrokBuild,
+    #[serde(rename = "xai_monthly_grok_build")]
+    XaiMonthlyGrokBuild,
 }
 
 impl SubscriptionQuotaWindow {
@@ -46,6 +54,10 @@ impl SubscriptionQuotaWindow {
             Self::ThirdPartySevenDay => "third_party_7d",
             Self::Overage => "overage",
             Self::Unified => "unified",
+            Self::XaiWeekly => "xai_weekly",
+            Self::XaiMonthly => "xai_monthly",
+            Self::XaiWeeklyGrokBuild => "xai_weekly_grok_build",
+            Self::XaiMonthlyGrokBuild => "xai_monthly_grok_build",
         }
     }
 
@@ -63,6 +75,10 @@ impl SubscriptionQuotaWindow {
             "third_party_7d" => Self::ThirdPartySevenDay,
             "overage" => Self::Overage,
             "unified" => Self::Unified,
+            "xai_weekly" => Self::XaiWeekly,
+            "xai_monthly" => Self::XaiMonthly,
+            "xai_weekly_grok_build" => Self::XaiWeeklyGrokBuild,
+            "xai_monthly_grok_build" => Self::XaiMonthlyGrokBuild,
             _ => return None,
         })
     }
@@ -80,6 +96,10 @@ impl SubscriptionQuotaWindow {
             Self::GeminiSevenDay => 9,
             Self::ThirdPartyFiveHour => 10,
             Self::ThirdPartySevenDay => 11,
+            Self::XaiWeekly => 12,
+            Self::XaiMonthly => 13,
+            Self::XaiWeeklyGrokBuild => 14,
+            Self::XaiMonthlyGrokBuild => 15,
         }
     }
 
@@ -96,6 +116,10 @@ impl SubscriptionQuotaWindow {
             9 => Self::GeminiSevenDay,
             10 => Self::ThirdPartyFiveHour,
             11 => Self::ThirdPartySevenDay,
+            12 => Self::XaiWeekly,
+            13 => Self::XaiMonthly,
+            14 => Self::XaiWeeklyGrokBuild,
+            15 => Self::XaiMonthlyGrokBuild,
             _ => return None,
         })
     }
@@ -109,6 +133,8 @@ impl SubscriptionQuotaWindow {
                 | Self::SevenDayFable
                 | Self::GeminiSevenDay
                 | Self::ThirdPartySevenDay
+                | Self::XaiWeekly
+                | Self::XaiWeeklyGrokBuild
         )
     }
 
@@ -125,6 +151,10 @@ impl SubscriptionQuotaWindow {
             Self::ThirdPartySevenDay,
             Self::Overage,
             Self::Unified,
+            Self::XaiWeekly,
+            Self::XaiMonthly,
+            Self::XaiWeeklyGrokBuild,
+            Self::XaiMonthlyGrokBuild,
         ]
     }
 }
@@ -193,6 +223,8 @@ mod subscription_quota_window_tests {
                         | SubscriptionQuotaWindow::SevenDayFable
                         | SubscriptionQuotaWindow::GeminiSevenDay
                         | SubscriptionQuotaWindow::ThirdPartySevenDay
+                        | SubscriptionQuotaWindow::XaiWeekly
+                        | SubscriptionQuotaWindow::XaiWeeklyGrokBuild
                 ),
                 "window={window:?}"
             );

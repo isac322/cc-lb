@@ -43,6 +43,7 @@ use cc_lb_control::anthropic_metadata::{
 use cc_lb_control::gemini_period_unknown_quota::{
     GeminiRawQuotaBinding, persist_gemini_quota_observation,
 };
+use cc_lb_control::xai_subscription::{FetchError, XaiSubscriptionObservation, xai_quota_fence};
 
 use crate::scheduler_dispatch::http::{
     RefreshRequestError, build_refresh_request, decrypt_bundle, fetch_gemini_account_metadata,
@@ -817,6 +818,9 @@ impl SchedulerDispatch {
         if !should_poll_oauth_usage(&upstream) {
             return Ok(OAuthUsagePollObservation::Skip);
         }
+        if upstream.kind == UpstreamKind::XaiOauth {
+            return self.poll_xai_subscription(upstream).await;
+        }
         let is_anthropic = upstream.kind == UpstreamKind::AnthropicOauth;
         let is_antigravity = upstream.kind == UpstreamKind::GeminiOauth
             && decrypt_bundle(&upstream, self.aead.as_ref())
@@ -997,6 +1001,131 @@ impl SchedulerDispatch {
             window_start_unix_millis: observed_at_unix_millis,
             window_end_unix_millis: observed_at_unix_millis,
             affected_main_quota_published: affected_main_published,
+        })
+    }
+
+    async fn poll_xai_subscription(
+        &self,
+        mut upstream: UpstreamRecord,
+    ) -> SchedulerResult<OAuthUsagePollObservation> {
+        use http::StatusCode;
+        let mut bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
+        let mut observed_at = now_unix_millis(&*self.clock);
+        let observed_at_unix_secs = observed_at / 1_000;
+        if bundle.expires_at_unix_secs <= observed_at_unix_secs {
+            return Ok(OAuthUsagePollObservation::Skip);
+        }
+        let mut observation =
+            XaiSubscriptionObservation::fetch(upstream.base_url.as_ref(), &bundle.access_token)
+                .await;
+        if observation.credential_rejected()
+            && matches!(
+                observation.billing_result(),
+                Err(FetchError::Status(StatusCode::UNAUTHORIZED))
+            )
+            && !bundle.never_refresh
+        {
+            let mut refreshed = upstream.clone();
+            match self.force_refresh_usage_token(&mut refreshed).await {
+                Ok(true) if should_poll_oauth_usage(&refreshed) => {
+                    upstream = refreshed;
+                    bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
+                    observed_at = now_unix_millis(&*self.clock);
+                    if bundle.expires_at_unix_secs <= observed_at / 1_000 {
+                        return Ok(OAuthUsagePollObservation::Skip);
+                    }
+                    observation = XaiSubscriptionObservation::fetch(
+                        upstream.base_url.as_ref(),
+                        &bundle.access_token,
+                    )
+                    .await;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription token refresh failed");
+                }
+            }
+        }
+        if let (true, Err(FetchError::Status(status))) = (
+            observation.credential_rejected(),
+            observation.billing_result(),
+        ) {
+            // A token can expire while the auxiliary requests are in flight.
+            // That is an expired sign-in, not a rejection of a usable grant.
+            if bundle.expires_at_unix_secs <= unix_secs(self.clock.now()) {
+                return Ok(OAuthUsagePollObservation::Skip);
+            }
+            let reason = if status == StatusCode::FORBIDDEN {
+                "xai_auxiliary_status_403"
+            } else {
+                "status_401"
+            };
+            self.record_reconnect_required(&upstream, reason).await?;
+            return Ok(OAuthUsagePollObservation::StatusFailure {
+                observed_at_unix_secs,
+                status: status.as_u16(),
+            });
+        }
+        let previous = self
+            .storage
+            .get_upstream_subscription_metadata(upstream.id)
+            .await
+            .map_err(storage_scheduler_error)?;
+        let mut claims = cc_lb_oauth_protocol::xai_identity_from_token(&bundle.access_token);
+        claims.account_id = bundle.account_id;
+        let (metadata, _) = observation.metadata_record(
+            upstream.id,
+            upstream.oauth_token_generation,
+            claims,
+            previous.as_ref(),
+            observed_at,
+        );
+        if previous.as_ref().is_none_or(|stored| {
+            stored.observed_at_unix_millis <= metadata.observed_at_unix_millis
+                && (stored.raw_bootstrap != metadata.raw_bootstrap
+                    || stored.organization_role != metadata.organization_role)
+        }) && let Err(error) = self
+            .storage
+            .compare_and_put_upstream_subscription_metadata(
+                &metadata,
+                upstream.oauth_token_generation,
+                previous.as_ref(),
+            )
+            .await
+        {
+            tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription metadata write failed");
+        }
+        match observation.billing_result() {
+            Ok(()) => {}
+            Err(FetchError::Status(StatusCode::TOO_MANY_REQUESTS)) => {
+                return Ok(OAuthUsagePollObservation::Throttled {
+                    observed_at_unix_secs,
+                });
+            }
+            Err(FetchError::Status(status)) => {
+                return Ok(OAuthUsagePollObservation::StatusFailure {
+                    observed_at_unix_secs,
+                    status: status.as_u16(),
+                });
+            }
+            Err(FetchError::Transport | FetchError::InvalidBody) => {
+                return Ok(OAuthUsagePollObservation::NetworkFailure {
+                    observed_at_unix_secs,
+                });
+            }
+        }
+        let samples = observation.quota_samples(upstream.id, observed_at);
+        if !samples.is_empty() {
+            self.storage
+                .record_subscription_quota_poll(&samples, &xai_quota_fence(&upstream))
+                .await
+                .map_err(storage_scheduler_error)?;
+        }
+        Ok(OAuthUsagePollObservation::Success {
+            observed_at_unix_secs,
+            window_start_unix_millis: observed_at,
+            window_end_unix_millis: observed_at,
+            affected_main_quota_published: false,
         })
     }
 
@@ -1619,7 +1748,10 @@ fn merge_gemini_account_metadata(
 pub(super) fn should_poll_oauth_usage(upstream: &UpstreamRecord) -> bool {
     matches!(
         upstream.kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+        UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth
     ) && upstream.deleted_at_unix_secs.is_none()
         && upstream.oauth_credentials.is_some()
         && !refresh_requires_reconnect(upstream.last_apply_error.as_deref())

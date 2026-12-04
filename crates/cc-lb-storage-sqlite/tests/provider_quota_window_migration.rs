@@ -140,6 +140,80 @@ async fn quota_window_migration_preserves_rows_and_accepts_provider_windows()
 }
 
 #[tokio::test]
+async fn xai_quota_migration_preserves_checkpoints_latest_credits_and_pool_history()
+-> Result<(), Box<dyn Error>> {
+    let mut connection = SqliteConnection::connect("sqlite::memory:").await?;
+    let migrator = Migrator::new(Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/migrations"
+    )))
+    .await?;
+    migrator
+        .run_direct(Some(138), &mut connection, false)
+        .await?;
+    sqlx::raw_sql(
+        "INSERT INTO upstream_subscription_quota_latest_v1 (
+            upstream_id, window, source, observed_at_unix_millis, sample_id,
+            utilization, ingested_at_unix_millis, credits_json
+         ) VALUES ('u', 'overage', 'api', 1, 's', 0.2, 1, '{\"balance\":\"17\"}');
+         INSERT INTO upstream_subscription_quota_checkpoints_v1 (
+            upstream_id, window, source, changed_at_unix_millis, sample_id, semantic_fingerprint,
+            utilization, ingested_at_unix_millis, credits_json
+         ) VALUES ('u', 'overage', 'api', 1, 's', zeroblob(32), 0.2, 1, '{\"balance\":\"17\"}');
+         INSERT INTO pool_subscription_quota_history_v1 (
+            provider, snapshot_at_unix_secs, quota_window, utilization, weighted_utilization_sum,
+            capacity_ratio_sum, eligible_upstreams, contributing_upstreams, stale_upstreams,
+            missing_observation_upstreams, missing_metadata_upstreams, header_contributing_upstreams,
+            api_contributing_upstreams, computed_at_unix_millis
+         ) VALUES ('openai', 1, '7d', 0.2, 0.2, 1, 1, 1, 0, 0, 0, 0, 1, 1);",
+    )
+    .execute(&mut connection)
+    .await?;
+    migrator.run_direct(None, &mut connection, false).await?;
+    for query in [
+        "SELECT utilization, credits_json FROM upstream_subscription_quota_latest_v1 WHERE upstream_id = 'u' AND window = 'overage'",
+        "SELECT utilization, credits_json FROM upstream_subscription_quota_checkpoints_v1 WHERE upstream_id = 'u' AND window = 'overage'",
+    ] {
+        let data: (f64, String) = sqlx::query_as(query).fetch_one(&mut connection).await?;
+        assert_eq!(data, (0.2, r#"{"balance":"17"}"#.to_owned()));
+    }
+    sqlx::raw_sql(
+        "INSERT INTO upstream_subscription_quota_latest_v1 (
+            upstream_id, window, source, observed_at_unix_millis, sample_id, utilization, ingested_at_unix_millis
+         ) VALUES ('x', 'xai_monthly', 'api', 2, 's2', 0.14, 2);
+         INSERT INTO upstream_subscription_quota_checkpoints_v1 (
+            upstream_id, window, source, changed_at_unix_millis, sample_id, semantic_fingerprint,
+            utilization, ingested_at_unix_millis
+         ) VALUES ('x', 'xai_monthly_grok_build', 'api', 2, 's2', zeroblob(32), 0.14, 2);
+         INSERT INTO pool_subscription_quota_history_v1 (
+            provider, snapshot_at_unix_secs, quota_window, utilization, weighted_utilization_sum,
+            capacity_ratio_sum, eligible_upstreams, contributing_upstreams, stale_upstreams,
+            missing_observation_upstreams, missing_metadata_upstreams, header_contributing_upstreams,
+            api_contributing_upstreams, computed_at_unix_millis
+         ) VALUES ('xai', 2, 'xai_weekly', 0.14, 0.14, 1, 1, 1, 0, 0, 0, 0, 1, 2);",
+    )
+    .execute(&mut connection)
+    .await?;
+    let history: Vec<(String, String, f64)> = sqlx::query_as(
+        "SELECT provider, quota_window, utilization FROM pool_subscription_quota_history_v1 ORDER BY snapshot_at_unix_secs",
+    )
+    .fetch_all(&mut connection)
+    .await?;
+    assert_eq!(
+        history,
+        [
+            ("openai".to_owned(), "7d".to_owned(), 0.2),
+            ("xai".to_owned(), "xai_weekly".to_owned(), 0.14),
+        ]
+    );
+    let integrity: String = sqlx::query_scalar("PRAGMA integrity_check")
+        .fetch_one(&mut connection)
+        .await?;
+    assert_eq!(integrity, "ok");
+    Ok(())
+}
+
+#[tokio::test]
 async fn pool_history_provider_migration_preserves_legacy_anthropic() -> Result<(), Box<dyn Error>>
 {
     use cc_lb_storage_api::{PoolQuotaHistoryStore, PoolQuotaSnapshotRecord, Provider};

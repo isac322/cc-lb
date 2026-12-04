@@ -24,7 +24,11 @@ import type {
   QuotaSnapshot,
   SubscriptionQuotaWindow,
 } from '../../lib/api';
-import { windowLabel } from '../../lib/api';
+import {
+  isXaiQuotaWindow,
+  windowLabel,
+  XAI_QUOTA_WINDOWS,
+} from '../../lib/api';
 import {
   type CouponInventory,
   useUpstreamCouponInventory,
@@ -88,7 +92,7 @@ const USAGE_WINDOWS_BY_PROVIDER: Record<
   anthropic: ['5h', '7d', '7d_fable'],
   openai: ['5h', '7d', 'unified'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
-  xai: [],
+  xai: XAI_QUOTA_WINDOWS,
 };
 type UsageWindow = SubscriptionQuotaWindow;
 
@@ -100,6 +104,10 @@ const PEAK_USAGE_WINDOWS: Record<string, true> = {
   gemini_7d: true,
   third_party_5h: true,
   third_party_7d: true,
+  xai_weekly: true,
+  xai_monthly: true,
+  xai_weekly_grok_build: true,
+  xai_monthly_grok_build: true,
   '7d_fable': true,
   '7d_sonnet': true,
   '7d_opus': true,
@@ -116,7 +124,7 @@ export const UPSTREAM_LATEST_WINDOWS_BY_PROVIDER: Record<
   anthropic: '5h,7d,7d_sonnet,7d_opus,7d_fable,overage',
   openai: '5h,7d,overage,unified',
   gemini: USAGE_WINDOWS_BY_PROVIDER.gemini.join(','),
-  xai: '',
+  xai: XAI_QUOTA_WINDOWS.join(','),
 };
 
 /**
@@ -237,7 +245,7 @@ export function useUpstreamUsageData(
   const upstreamIds = useMemo(
     () =>
       upstreams
-        .filter((u) => providerOf(u.kind) !== 'xai')
+        .filter((u) => u.kind !== 'xai_api_key')
         .map((u) => u.id)
         .join(','),
     [upstreams],
@@ -251,7 +259,7 @@ export function useUpstreamUsageData(
     windows: quotaWindows,
     source: 'merged',
     enabled:
-      provider !== 'xai' && (upstreamIds !== '' || upstreams.length === 0),
+      upstreamIds !== '' || (provider !== 'xai' && upstreams.length === 0),
     refetchInterval: 5_000,
   });
   const statusQ = useStatus();
@@ -1049,7 +1057,11 @@ function RowBody({
       </div>
       {upstreamAuthMode(row.upstream.kind) === 'subscription' ? (
         windows.map((w) => {
-          if (layout === 'shared' && isSharedUsageColumn(w)) {
+          if (
+            layout === 'shared' &&
+            provider !== 'xai' &&
+            isSharedUsageColumn(w)
+          ) {
             return (
               <SharedColumnCell
                 key={w}
@@ -1090,6 +1102,7 @@ function RowBody({
             );
           }
           return !USAGE_WINDOWS_BY_PROVIDER[provider].includes(w) ||
+            (provider === 'xai' && !hasReportedUsageWindow(row, w)) ||
             (snapshot?.state !== 'absent' &&
               provider !== 'anthropic' &&
               !pending &&
@@ -1288,6 +1301,9 @@ function UpstreamUsageRows({
     layout === 'shared'
       ? [
           ...SHARED_USAGE_COLUMNS,
+          ...(sorted.some((row) => row.upstream.kind === 'xai_oauth')
+            ? XAI_QUOTA_WINDOWS
+            : []),
           ...(sorted.some((row) => providerOf(row.upstream.kind) === 'openai')
             ? (['unified'] as const)
             : []),
@@ -1305,7 +1321,11 @@ function UpstreamUsageRows({
   // columns drop once loaded when no row reports them or holds a Gemini
   // group placeholder for them.
   const tableWindows = data.quotaPending
-    ? candidateWindows
+    ? candidateWindows.filter(
+        (window) =>
+          !isXaiQuotaWindow(window) ||
+          sorted.some((row) => hasReportedUsageWindow(row, window)),
+      )
     : candidateWindows.filter(
         (window) =>
           (layout === 'shared' && isSharedUsageColumn(window)) ||

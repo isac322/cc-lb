@@ -229,11 +229,19 @@ describe('provider capability and display truth', () => {
     ['xai_api_key', 'https://api.x.ai/'],
     ['xai_oauth', 'https://cli-chat-proxy.grok.com/'],
   ] as const)(
-    'uses the xAI endpoint and does not expose extras for %s',
+    'uses the xAI endpoint and limits subscription capabilities for %s',
     (kind, endpoint) => {
       expect(providerOf(kind)).toBe('xai');
       expect(defaultEndpointFor(kind)).toBe(endpoint);
-      expect(Object.values(capabilitiesOf(kind)).some(Boolean)).toBe(false);
+      expect(capabilitiesOf(kind)).toEqual({
+        subscriptionQuota: kind === 'xai_oauth',
+        quotaHistory: kind === 'xai_oauth',
+        limitReset: false,
+        warmup: false,
+        cacheKeepalive: false,
+        apiKeyUsageReport: false,
+        credits: false,
+      });
     },
   );
   test('exposes warmup for OAuth upstreams but not API keys', () => {

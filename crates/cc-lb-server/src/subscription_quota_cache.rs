@@ -23,6 +23,22 @@ use uuid::Uuid;
 
 use crate::dynamic_view_builder::Stores;
 
+// Only routing and warm-up windows belong here. Display-only xAI readings
+// must not add candidate allocations on every proxy request.
+const CACHE_WINDOWS: &[SubscriptionQuotaWindow] = &[
+    SubscriptionQuotaWindow::FiveHour,
+    SubscriptionQuotaWindow::SevenDay,
+    SubscriptionQuotaWindow::SevenDaySonnet,
+    SubscriptionQuotaWindow::SevenDayOpus,
+    SubscriptionQuotaWindow::SevenDayFable,
+    SubscriptionQuotaWindow::GeminiFiveHour,
+    SubscriptionQuotaWindow::GeminiSevenDay,
+    SubscriptionQuotaWindow::ThirdPartyFiveHour,
+    SubscriptionQuotaWindow::ThirdPartySevenDay,
+    SubscriptionQuotaWindow::Overage,
+    SubscriptionQuotaWindow::Unified,
+];
+
 /// One `(upstream, window)` entry: the per-source observations plus a
 /// per-slot version that every replacement of that slot bumps, whichever
 /// path installed it.
@@ -208,6 +224,9 @@ impl SubscriptionQuotaCache {
         record: &SubscriptionQuotaSample,
         tie: EqualObservedAt<'_>,
     ) {
+        if cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.contains(&record.window) {
+            return;
+        }
         let mut snapshot = MergedQuotaSnapshot::from_record(record);
         let mut guard = self.inner.write();
         let slots = guard
@@ -275,7 +294,7 @@ impl SubscriptionQuotaCache {
     ) -> Vec<SubscriptionQuotaCandidateSnapshot> {
         let guard = self.inner.read();
         let windows = guard.get(&upstream_id);
-        SubscriptionQuotaWindow::all()
+        CACHE_WINDOWS
             .iter()
             .copied()
             .map(

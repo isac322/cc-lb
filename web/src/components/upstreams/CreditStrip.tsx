@@ -12,8 +12,9 @@ import type {
   KeyBillingStopKind,
   KeyUsageMonth,
   KeyUsageProvenance,
+  XaiCreditBalances,
 } from '../../lib/api';
-import { fmtUsdCents, splitNum } from '../../lib/format';
+import { fmtUsdCents, formatUsdAmount, splitNum } from '../../lib/format';
 import {
   isIndeterminatePricing,
   pricingQualifier,
@@ -164,6 +165,36 @@ function Cell({
       <dd className="text-body font-medium tabular-nums text-text">{value}</dd>
       <dd className="text-caption text-text-muted">{sub}</dd>
     </div>
+  );
+}
+
+export function XaiCreditStrip({ balances }: { balances: XaiCreditBalances }) {
+  const prepaid = balances.prepaid_usd_cents;
+  const used = balances.on_demand_used_usd_cents;
+  const cap = balances.on_demand_cap_usd_cents;
+  const hasPrepaid = prepaid != null && prepaid > 0;
+  if (!hasPrepaid && used == null && cap == null) return null;
+  const dollars = (cents: number) => formatUsdAmount(cents / 100);
+  return (
+    <dl className="mt-4 flex flex-wrap gap-4 border-t border-subtle pt-4">
+      {hasPrepaid ? (
+        <Cell label="Prepaid balance" value={dollars(prepaid)} sub={null} />
+      ) : null}
+      {used != null || cap != null ? (
+        <Cell
+          className={hasPrepaid ? RULED_CELL_CLASS : undefined}
+          label="Pay-as-you-go"
+          value={
+            used != null
+              ? cap != null
+                ? `${dollars(used)} / ${dollars(cap)}`
+                : dollars(used)
+              : dollars(cap ?? 0)
+          }
+          sub={used != null ? (cap != null ? 'Used / cap' : 'Used') : 'Cap'}
+        />
+      ) : null}
+    </dl>
   );
 }
 

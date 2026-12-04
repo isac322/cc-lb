@@ -23,6 +23,7 @@ pub mod subscription_quotas;
 pub mod traits;
 pub mod upstream_validation;
 pub mod warmup_ports;
+pub mod xai_subscription;
 
 pub use audit_payload::AuditPayload;
 pub use audit_writer::{AuditDropped, AuditEntry, AuditWriterSink, spawn_audit_writer};

@@ -159,14 +159,7 @@ impl WatchdogUpstreamFilter {
                 ) && !upstream.oauth_never_refresh
                     && !refresh_requires_reconnect(upstream.last_apply_error.as_deref())
             }
-            Self::OAuthUsagePoll => {
-                matches!(
-                    upstream.kind,
-                    UpstreamKind::AnthropicOauth
-                        | UpstreamKind::OpenaiOauth
-                        | UpstreamKind::GeminiOauth
-                ) && !refresh_requires_reconnect(upstream.last_apply_error.as_deref())
-            }
+            Self::OAuthUsagePoll => super::oauth::should_poll_oauth_usage(upstream),
         }
     }
 }

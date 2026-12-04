@@ -654,7 +654,99 @@ async fn quota_poll_checkpoint_failure_rolls_back_latest() -> Result<()> {
     teardown
 }
 
+#[tokio::test]
+async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() -> Result<()> {
+    let Some(url) = std::env::var("CI_POSTGRES_URL").ok() else {
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    storage.initialize().await?;
+    let result: Result<()> = async {
+        let fence = poll_fence_for_kind(&storage, UpstreamKind::XaiOauth).await?;
+        let windows = [
+            SubscriptionQuotaWindow::XaiWeekly,
+            SubscriptionQuotaWindow::XaiMonthly,
+            SubscriptionQuotaWindow::XaiWeeklyGrokBuild,
+            SubscriptionQuotaWindow::XaiMonthlyGrokBuild,
+        ];
+        let readings: Vec<_> = windows
+            .into_iter()
+            .enumerate()
+            .map(|(index, window)| SubscriptionQuotaSample {
+                window,
+                ..api_sample(fence.upstream_id, 10, index as u128 + 1, 0.25)
+            })
+            .collect();
+        assert!(
+            storage
+                .record_subscription_quota_poll(&readings, &fence)
+                .await?
+        );
+        let latest = storage
+            .list_latest_subscription_quota_for_upstreams(&[fence.upstream_id])
+            .await?;
+        assert_eq!(latest.len(), readings.len());
+        for reading in &readings {
+            assert!(latest.contains(reading));
+        }
+        let checkpoints = storage
+            .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
+                upstream_ids: vec![fence.upstream_id],
+                windows: windows.to_vec(),
+                sources: vec![SubscriptionQuotaSource::Api],
+                since_unix_millis: 0,
+                until_unix_millis: 10,
+            })
+            .await?;
+        assert_eq!(checkpoints.len(), windows.len());
+        let history: Vec<_> = windows
+            .into_iter()
+            .map(|window| PoolQuotaSnapshotRecord {
+                provider: Provider::Xai,
+                window,
+                snapshot_at_unix_secs: 1,
+                utilization: Some(0.25),
+                weighted_utilization_sum: 0.25,
+                capacity_ratio_sum: 1.0,
+                eligible_upstreams: 1,
+                contributing_upstreams: 1,
+                stale_upstreams: 0,
+                missing_observation_upstreams: 0,
+                missing_metadata_upstreams: 0,
+                header_contributing_upstreams: 0,
+                api_contributing_upstreams: 1,
+                max_observed_at_unix_millis: Some(10),
+                computed_at_unix_millis: 1_000,
+                policy_version: 1,
+            })
+            .collect();
+        storage.record_pool_quota_snapshots(&history).await?;
+        let summaries = storage
+            .list_latest_pool_quota_snapshot_summaries(Provider::Xai, &windows)
+            .await?;
+        assert_eq!(summaries.len(), windows.len());
+        assert!(
+            summaries
+                .iter()
+                .all(|point| point.utilization == Some(0.25))
+        );
+        Ok(())
+    }
+    .await;
+    let teardown = fixture.drop_schema().await;
+    result?;
+    teardown
+}
+
 async fn poll_fence(storage: &PostgresStorage) -> Result<SubscriptionQuotaPollFence> {
+    poll_fence_for_kind(storage, UpstreamKind::AnthropicOauth).await
+}
+
+async fn poll_fence_for_kind(
+    storage: &PostgresStorage,
+    kind: UpstreamKind,
+) -> Result<SubscriptionQuotaPollFence> {
     let id = Uuid::new_v4();
     let upstream = UpstreamStore::create(
         storage,
@@ -664,7 +756,7 @@ async fn poll_fence(storage: &PostgresStorage) -> Result<SubscriptionQuotaPollFe
             vertex_quota_project_id: None,
             id,
             name: format!("quota-poll-{id}"),
-            kind: UpstreamKind::AnthropicOauth,
+            kind,
             base_url: None,
             api_key_ciphertext: None,
             oauth_tokens: Some(OAuthTokensCreate {

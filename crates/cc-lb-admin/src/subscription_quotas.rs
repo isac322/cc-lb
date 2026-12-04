@@ -201,6 +201,7 @@ fn parse_pool_quota_provider(raw: Option<&str>) -> Result<PoolQuotaProvider, Res
         None | Some("anthropic") => Ok(PoolQuotaProvider::Anthropic),
         Some("openai") => Ok(PoolQuotaProvider::Openai),
         Some("gemini") => Ok(PoolQuotaProvider::Gemini),
+        Some("xai") => Ok(PoolQuotaProvider::Xai),
         Some(value) => Err(bad_request(
             "invalid_provider",
             format!("unsupported provider: {value}"),
@@ -592,7 +593,7 @@ fn parse_pool_history_windows(
             SubscriptionQuotaWindow::ThirdPartyFiveHour,
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
-        PoolQuotaProvider::Xai => Vec::new(),
+        PoolQuotaProvider::Xai => cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.to_vec(),
     };
     let Some(value) = raw else {
         return Ok(default_windows);
@@ -693,7 +694,7 @@ async fn build_latest_response(
             .filter(|upstream| {
                 matches!(
                     upstream.kind,
-                    UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+                    UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
                 ) || (db_only_split && upstream.kind == UpstreamKind::AnthropicOauth)
             })
             .map(|upstream| upstream.id)
@@ -708,9 +709,11 @@ async fn build_latest_response(
                 .await
                 .map_err(storage_error)?
             {
-                dynamic_view
-                    .subscription_quota_cache
-                    .upsert_durable_if_newer(&sample);
+                if !cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.contains(&sample.window) {
+                    dynamic_view
+                        .subscription_quota_cache
+                        .upsert_durable_if_newer(&sample);
+                }
                 durable_latest_by_upstream
                     .entry(sample.upstream_id)
                     .or_default()
@@ -721,11 +724,16 @@ async fn build_latest_response(
     let mut response_upstreams = Vec::with_capacity(upstreams.len());
 
     for upstream in upstreams {
-        let mut snapshots = dynamic_view.subscription_quota_cache.snapshot_for_upstream(
-            upstream.id,
-            now_unix_millis,
-            max_staleness_secs,
-        );
+        let mut snapshots = if upstream.kind == UpstreamKind::XaiOauth {
+            // xAI is display-only; the proxy routing cache never holds these windows.
+            Vec::new()
+        } else {
+            dynamic_view.subscription_quota_cache.snapshot_for_upstream(
+                upstream.id,
+                now_unix_millis,
+                max_staleness_secs,
+            )
+        };
         let cache_has_no_observations = snapshots.is_empty()
             || (db_only_split
                 && snapshots
@@ -1165,7 +1173,7 @@ fn parse_windows_or_provider_default(
             SubscriptionQuotaWindow::ThirdPartyFiveHour,
             SubscriptionQuotaWindow::ThirdPartySevenDay,
         ],
-        PoolQuotaProvider::Xai => Vec::new(),
+        PoolQuotaProvider::Xai => cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.to_vec(),
     };
     let windows = match raw.map(str::trim).filter(|value| !value.is_empty()) {
         Some(value) => parse_windows(value)?,

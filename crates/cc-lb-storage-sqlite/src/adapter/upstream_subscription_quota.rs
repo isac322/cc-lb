@@ -994,10 +994,14 @@ const fn provider_lot_window_secs(window: SubscriptionQuotaWindow) -> Option<u64
         SubscriptionQuotaWindow::GeminiFiveHour | SubscriptionQuotaWindow::ThirdPartyFiveHour => {
             Some(5 * 3_600)
         }
-        SubscriptionQuotaWindow::GeminiSevenDay | SubscriptionQuotaWindow::ThirdPartySevenDay => {
-            Some(7 * 24 * 3_600)
-        }
-        SubscriptionQuotaWindow::Overage | SubscriptionQuotaWindow::Unified => None,
+        SubscriptionQuotaWindow::GeminiSevenDay
+        | SubscriptionQuotaWindow::ThirdPartySevenDay
+        | SubscriptionQuotaWindow::XaiWeekly
+        | SubscriptionQuotaWindow::XaiWeeklyGrokBuild => Some(7 * 24 * 3_600),
+        SubscriptionQuotaWindow::Overage
+        | SubscriptionQuotaWindow::Unified
+        | SubscriptionQuotaWindow::XaiMonthly
+        | SubscriptionQuotaWindow::XaiMonthlyGrokBuild => None,
     }
 }
 

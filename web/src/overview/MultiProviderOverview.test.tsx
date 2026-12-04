@@ -271,6 +271,22 @@ describe('actual Overview upstream coupon surface', () => {
     expect(queries.usePrincipals).not.toHaveBeenCalled();
   });
 
+  it('shows the xAI request-usage column when the provider is installed', () => {
+    overviewMocks.providers = ['anthropic', 'openai', 'gemini', 'xai'];
+    render(page());
+    expect(
+      screen.getByRole('columnheader', { name: 'xAI (Grok)' }),
+    ).toBeDefined();
+    expect(queries.useUsage).toHaveBeenCalledWith(
+      '24h',
+      'hour',
+      'principal',
+      undefined,
+      'totals',
+      { providers: ['xai'] },
+    );
+  });
+
   it.each(['pointer', 'Enter', 'Space'] as const)(
     'opens the shared current action with %s without navigating',
     async (interaction) => {

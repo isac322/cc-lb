@@ -199,7 +199,11 @@ Responses WebSocket handshakes follow the same policy as OpenAI WebSockets. cc-l
 
 API-key preflight and recheck probe `/v1/models`, then send a minimal `/v1/responses` request with `store: false`. A spending-limit `403` or a `429` reporting zero requests per minute on `api.x.ai` means the key is not funded there.
 
-Metrics and dashboard filters label this provider `xai`. cc-lb records standard request and token rate-limit headers when present. Token-bearing requests are `Unpriced`: cc-lb has no xAI pricing catalog and does not convert `cost_in_usd_ticks`. Neither kind participates in subscription usage polling, quota scheduling, warm-up, cache keepalive, limit resets, or credits tracking.
+Metrics and dashboard filters label this provider `xai`. cc-lb records standard request and token rate-limit headers when present. Token-bearing requests are `Unpriced`: cc-lb has no xAI pricing catalog and does not convert `cost_in_usd_ticks`.
+
+For `xai_oauth`, cc-lb reads the Grok subscription plan, account, team, and billing data when you connect or reconnect an account and on the OAuth usage poll schedule (every 60 seconds by default). These reads use the Grok CLI auxiliary host even when inference uses `api.x.ai`. An upstream with another custom host uses that host for the auxiliary reads. The requests run outside the proxy request path.
+
+The admin web displays the reported **Weekly limit** or **Monthly limit**, its next reset, and a separate **Grok Build** reading when supplied. Prepaid credit and pay-as-you-go amounts appear only when reported and relevant. Pool graphs average the reported percentages across contributing accounts; cc-lb does not use these meters to weight routing or infer whether requests will be rejected. Failed provider reads retain the last bound observation. `xai_api_key` has no subscription quota. Neither xAI credential kind supports warm-up, cache keepalive, or limit reset claims.
 
 Client compatibility, measured on 2026-12-04 with real coding-agent sessions through cc-lb:
 

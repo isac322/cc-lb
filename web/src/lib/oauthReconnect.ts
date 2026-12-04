@@ -176,7 +176,12 @@ export function classifyOAuthReconnect(
     };
   }
 
-  if (lastApplyError === 'status_400' || lastApplyError === 'status_401') {
+  if (
+    lastApplyError === 'status_400' ||
+    lastApplyError === 'status_401' ||
+    (status.kind === 'xai_oauth' &&
+      lastApplyError === 'xai_auxiliary_status_403')
+  ) {
     return {
       reason: 'renewal_rejected',
       tone: 'danger',
