@@ -1,5 +1,6 @@
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMemo } from 'react';
+import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   PageContainer,
   Section,
@@ -13,9 +14,11 @@ import {
   UpstreamUsageTable,
   useUpstreamUsageData,
 } from '../components/upstreams/UpstreamUsageTable';
+import { PoolWeightingHelp } from '../designs/default/OverviewPage';
 import type { DashboardUsageResponse } from '../lib/api';
 import { GENERATION_REQUEST_EVENT_KINDS } from '../lib/logRows';
 import {
+  PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
   useInstallation,
@@ -158,6 +161,36 @@ function PrincipalUsageSection({
   );
 }
 
+/** Anthropic pools are plan-weighted; the other providers count each upstream equally. */
+function PoolWeightingSummary({
+  providers,
+}: {
+  providers: readonly ProviderFamily[];
+}) {
+  const planned = providers.filter((provider) => provider === 'anthropic');
+  const equal = providers.filter((provider) => provider !== 'anthropic');
+  return (
+    <>
+      {planned.length > 0 ? (
+        <span className="block">
+          <span className="block text-text-muted">
+            {planned.map((provider) => PROVIDER_LABELS[provider]).join(', ')}
+          </span>
+          <PoolWeightingHelp weighting="plan" />
+        </span>
+      ) : null}
+      {equal.length > 0 ? (
+        <span className={planned.length > 0 ? 'mt-2 block' : 'block'}>
+          <span className="block text-text-muted">
+            {equal.map((provider) => PROVIDER_LABELS[provider]).join(', ')}
+          </span>
+          <PoolWeightingHelp weighting="equal" />
+        </span>
+      ) : null}
+    </>
+  );
+}
+
 export function MultiProviderOverview() {
   const installation = useInstallation();
   const upstreams = useUpstreams();
@@ -236,7 +269,17 @@ export function MultiProviderOverview() {
           />
         </header>
         {poolProviders.length > 0 ? (
-          <Section title="Pool quota usage">
+          <Section
+            title={
+              <span className="inline-flex items-center gap-1.5">
+                Pool quota usage
+                <HelpIcon
+                  label="How each pool figure is weighted"
+                  text={<PoolWeightingSummary providers={poolProviders} />}
+                />
+              </span>
+            }
+          >
             <div className={poolGridClass}>
               {poolProviders.map((provider) => (
                 <ProviderPoolCard

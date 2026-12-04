@@ -6,6 +6,7 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 import {
+  Coins,
   ExternalLink,
   KeyRound,
   Plus,
@@ -18,6 +19,8 @@ import {
   AreaChart,
   CartesianGrid,
   Label,
+  Line,
+  LineChart,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
@@ -140,7 +143,10 @@ import {
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
 import { getWindowColor } from '../lib/colors';
-import { formatCreditInteger } from '../lib/creditHistory';
+import {
+  creditChartCoordinate,
+  formatCreditInteger,
+} from '../lib/creditHistory';
 import { fmtChartTooltipTs, formatCount } from '../lib/format';
 import { isGenerationRequestKind } from '../lib/logRows';
 import {
@@ -172,6 +178,7 @@ import {
   type UpdateUpstreamWarmupSettingsRequest,
   type Upstream,
   upstreamSubscriptionMetadataQueryOptions,
+  useCreditHistory,
   useDeleteUpstream,
   usePrincipalNameMap,
   useRecheckApiKey,
@@ -945,11 +952,11 @@ function UpstreamsPage() {
                 })}
                 {hasCreditValue ? (
                   <span
-                    className="inline-flex items-baseline gap-1 whitespace-nowrap text-text-muted"
+                    className="inline-flex items-center gap-1 whitespace-nowrap text-text-muted"
                     data-slot="upstream-row-credits"
                     title={`Credits: ${creditValue}`}
                   >
-                    <span aria-hidden="true">🪙</span>
+                    <Coins aria-hidden="true" className="size-3 shrink-0" />
                     <span className="sr-only">Credits: </span>
                     {creditValue}
                   </span>
@@ -1529,6 +1536,42 @@ export function DetailView({
     () => [seriesSinceUnixSecs, seriesUntilUnixSecs],
     [seriesSinceUnixSecs, seriesUntilUnixSecs],
   );
+  // Four ticks inset from the edges so the first and last labels never clip;
+  // the credit chart below shares them so both plots read as one timeline.
+  const historyTicks = [1, 3, 5, 7].map(
+    (i) =>
+      seriesSinceUnixSecs +
+      ((seriesUntilUnixSecs - seriesSinceUnixSecs) * i) / 8,
+  );
+  const historyTickFormatter = (val: number) => {
+    const d = new Date(Number(val) * 1000);
+    return range === '7d' || range === '24h'
+      ? `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
+      : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+
+  // OpenAI credits are a balance, not a share of a window: they get their own
+  // small chart under the quota plot instead of a second axis on it.
+  const creditHistoryQ = useCreditHistory(
+    upstream.kind === 'openai_oauth' ? [upstream.id] : [],
+    rangeSecs,
+  );
+  const creditPoints = useMemo(
+    () =>
+      (
+        creditHistoryQ.data?.upstreams.find(
+          (entry) => entry.upstream_id === upstream.id,
+        )?.series ?? []
+      ).map((point) => ({
+        unix: point.at_unix_millis / 1000,
+        credits: creditChartCoordinate(point.balance),
+        raw: point.balance,
+      })),
+    [creditHistoryQ.data, upstream.id],
+  );
+  const creditPointCount = creditPoints.filter(
+    (point) => point.credits != null,
+  ).length;
 
   const upstreamProvider = providerOf(upstream.kind);
   const generationKinds = requestEventKindsForProvider(upstreamProvider).filter(
@@ -1960,20 +2003,9 @@ export function DetailView({
                   dataKey="unix"
                   type="number"
                   domain={xDomain}
-                  // Four ticks inset from the edges so the first and last
-                  // labels never clip.
-                  ticks={[1, 3, 5, 7].map(
-                    (i) =>
-                      seriesSinceUnixSecs +
-                      ((seriesUntilUnixSecs - seriesSinceUnixSecs) * i) / 8,
-                  )}
+                  ticks={historyTicks}
                   interval={0}
-                  tickFormatter={(val) => {
-                    const d = new Date(Number(val) * 1000);
-                    return range === '7d' || range === '24h'
-                      ? `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`
-                      : `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
-                  }}
+                  tickFormatter={historyTickFormatter}
                 />
                 <YAxis
                   {...CHART_AXIS}
@@ -2201,6 +2233,73 @@ export function DetailView({
             </ResponsiveContainer>
           )}
         </div>
+        {creditPointCount > 0 ? (
+          <div className="mt-4" data-testid="quota-history-credits">
+            <div className="mb-1 flex items-center gap-1.5 text-caption text-text-muted">
+              <Coins aria-hidden="true" className="size-3 shrink-0" />
+              Credits
+            </div>
+            <ResponsiveContainer width="100%" height={96}>
+              <LineChart
+                data={creditPoints}
+                margin={{ top: 8, right: 12, bottom: 0, left: 0 }}
+              >
+                <CartesianGrid {...CHART_GRID} />
+                <XAxis
+                  {...CHART_AXIS}
+                  dataKey="unix"
+                  type="number"
+                  domain={xDomain}
+                  allowDataOverflow
+                  ticks={historyTicks}
+                  interval={0}
+                  tickFormatter={historyTickFormatter}
+                />
+                <YAxis
+                  {...CHART_AXIS}
+                  width={44}
+                  domain={['auto', 'auto']}
+                  allowDecimals={false}
+                  tickCount={3}
+                  tickFormatter={(val) =>
+                    formatCreditInteger(String(Math.trunc(Number(val))))
+                  }
+                />
+                <Tooltip
+                  cursor={CHART_CURSOR}
+                  content={({ active, payload, label }) =>
+                    active && payload?.length ? (
+                      <div className="glass-strong min-w-32 rounded-md px-3 py-2 text-body-sm text-text">
+                        <div className="mb-1 text-caption text-text-muted">
+                          {fmtChartTooltipTs(Number(label))}
+                        </div>
+                        <div className="flex items-center justify-between gap-3">
+                          <span className="inline-flex items-center gap-1.5 text-text-muted">
+                            <Coins aria-hidden="true" className="size-3" />
+                            Credits
+                          </span>
+                          <span className="font-medium tabular-nums">
+                            {formatCreditInteger(payload[0].payload.raw)}
+                          </span>
+                        </div>
+                      </div>
+                    ) : null
+                  }
+                />
+                <Line
+                  type="stepAfter"
+                  dataKey="credits"
+                  stroke="var(--color-text-muted)"
+                  strokeWidth={1.5}
+                  dot={creditPointCount === 1 ? { r: 2 } : false}
+                  activeDot={false}
+                  connectNulls={false}
+                  isAnimationActive={false}
+                />
+              </LineChart>
+            </ResponsiveContainer>
+          </div>
+        ) : null}
       </div>
     </DetailSection>
   );

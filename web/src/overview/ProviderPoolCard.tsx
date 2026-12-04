@@ -1,8 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { memo, useMemo } from 'react';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
-import { Badge, cx, Skeleton } from '../components/ui/primitives';
-import { CodexCreditTotal } from '../components/upstreams/codexCredits';
+import { cx, Skeleton } from '../components/ui/primitives';
 import {
   type PoolRetentionSource,
   poolGroupPlaceholders,
@@ -10,7 +9,7 @@ import {
 import {
   PoolQuotaLegend,
   PoolQuotaThemedChart,
-  PoolRetentionNotes,
+  poolWindowCaveats,
 } from '../designs/default/OverviewPage';
 import {
   type AggregateResponse,
@@ -18,7 +17,6 @@ import {
   type PoolHistoryWindowResponse,
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
-import { hasCreditHistory, mergeCreditChartRows } from '../lib/creditHistory';
 import { useTimezone } from '../lib/locale';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
 import {
@@ -34,10 +32,10 @@ import {
   type PoolQuotaLatest,
   type PoolQuotaWindow,
   poolQuotaResponseLatest,
-  poolQuotaResponseObservation,
   poolQuotaWindowsPresent,
   poolWindowPace,
   poolWindowResets,
+  poolWindowStaleNotes,
   visiblePoolQuotaChartData,
 } from '../routes/-overviewPoolQuota';
 
@@ -196,15 +194,6 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
     rangeStartUnix,
     visibleWindows,
   ]);
-  const creditChartData = useMemo(
-    () =>
-      provider === 'openai' &&
-      history.data?.credits &&
-      hasCreditHistory(history.data.credits)
-        ? mergeCreditChartRows(visibleChartData, history.data.credits.series)
-        : undefined,
-    [history.data?.credits, provider, visibleChartData],
-  );
   const latest = useMemo(
     () =>
       poolQuotaResponseLatest(normalizedHistory, visibleChartData, {
@@ -219,18 +208,30 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
   const resets = poolWindowResets(normalizedAggregate);
   const paces = poolWindowPace(normalizedAggregate);
   const error = hasSubscription && (aggregate.isError || history.isError);
-  const weighting =
-    normalizedAggregate && 'weighting' in normalizedAggregate
-      ? normalizedAggregate.weighting
-      : undefined;
   const nowUnixSecs =
     normalizedAggregate?.now_unix_secs ?? Math.floor(Date.now() / 1000);
-  const observation = useMemo(
+  const caveats = useMemo(
     () =>
-      provider === 'anthropic'
-        ? { stale: false }
-        : poolQuotaResponseObservation(normalizedHistory, visibleWindows),
-    [normalizedHistory, provider, visibleWindows],
+      loading
+        ? {}
+        : poolWindowCaveats(
+            legendWindows,
+            poolWindowStaleNotes(
+              legendWindows,
+              provider === 'anthropic'
+                ? { kind: 'aggregate', aggregate: normalizedAggregate }
+                : { kind: 'history', history: normalizedHistory },
+            ),
+            provider === 'gemini' ? retention : undefined,
+          ),
+    [
+      legendWindows,
+      loading,
+      normalizedAggregate,
+      normalizedHistory,
+      provider,
+      retention,
+    ],
   );
   const showHeadline =
     compact &&
@@ -242,11 +243,6 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
     <article
       className="flex min-w-0 flex-col rounded-md border border-subtle bg-panel"
       data-testid={`provider-pool-${provider}`}
-      title={
-        weighting === 'equal'
-          ? 'Pool quota is equal-weighted across upstreams'
-          : undefined
-      }
     >
       <header className="flex items-start justify-between gap-3 border-b border-subtle px-4 py-3">
         <div className="min-w-0">
@@ -291,13 +287,12 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
           </p>
         ) : (
           <>
-            {provider === 'openai' && history.data?.credits ? (
-              <div className="mb-3 flex justify-end">
-                <CodexCreditTotal history={history.data.credits} />
-              </div>
-            ) : null}
             <div className="mb-3">
               <PoolQuotaLegend
+                caveats={caveats}
+                credits={
+                  provider === 'openai' ? history.data?.credits : undefined
+                }
                 latest={latest}
                 loading={loading}
                 nowUnixSecs={nowUnixSecs}
@@ -307,22 +302,6 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
                 placeholders={placeholders}
                 windows={legendWindows}
               />
-              {weighting === 'equal' ? (
-                <span className="sr-only">
-                  Pool quota is equal-weighted across upstreams.
-                </span>
-              ) : null}
-              {!loading && observation.stale ? (
-                <div className="mt-2">
-                  <Badge tone="warn">Stale reading</Badge>
-                </div>
-              ) : null}
-              {!loading && provider === 'gemini' ? (
-                <PoolRetentionNotes
-                  retention={retention}
-                  windows={legendWindows}
-                />
-              ) : null}
             </div>
             <div
               className={cx(
@@ -334,7 +313,6 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
                 <Skeleton className="size-full" />
               ) : (
                 <PoolQuotaThemedChart
-                  creditData={creditChartData}
                   rangeEndUnix={rangeEndUnix}
                   rangeStartUnix={rangeStartUnix}
                   seriesData={visibleChartData}

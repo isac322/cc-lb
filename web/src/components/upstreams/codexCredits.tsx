@@ -7,17 +7,16 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
-import type { CreditPoolHistory, QuotaSnapshot } from '../../lib/api';
+import type { QuotaSnapshot } from '../../lib/api';
 import {
   type CreditMiniData,
   creditChartCoordinate,
   formatCreditInteger,
-  hasCreditHistory,
 } from '../../lib/creditHistory';
 import { useTimezone } from '../../lib/locale';
 import { formatInTimezone } from '../../lib/timezone';
 import { CHART_CURSOR } from '../ui/charts';
-import { Hint, Skeleton, StatusBadge } from '../ui/primitives';
+import { Skeleton, StatusBadge } from '../ui/primitives';
 
 export interface CodexCreditFacts {
   status:
@@ -476,31 +475,3 @@ export const CodexCreditMini = memo(function CodexCreditMini({
     </span>
   );
 });
-
-/** One exact pool figure, with qualifications confined to the existing hint. */
-export function CodexCreditTotal({ history }: { history?: CreditPoolHistory }) {
-  if (!hasCreditHistory(history) || history == null) return null;
-  const point = history.latest;
-  const partial = point.contributing_upstreams < point.eligible_upstreams;
-  const hint = `${partial ? `Partial balance: ${point.contributing_upstreams} of ${point.eligible_upstreams} accounts. ` : ''}Balances belong to separate accounts and are not transferable.`;
-  return (
-    <Hint label={hint}>
-      <button
-        type="button"
-        className="inline-flex max-w-full items-baseline gap-1 text-body tabular-nums text-text focus-visible:outline-2 focus-visible:outline-accent"
-        data-testid="pool-credit-total"
-      >
-        {/* Names the chart's credit line, which has no axis of its own. */}
-        <span
-          aria-hidden="true"
-          className="h-0.5 w-3 shrink-0 self-center bg-text-muted"
-          data-slot="pool-credit-swatch"
-        />
-        <span className="min-w-0 break-all font-medium">
-          {formatCreditInteger(point.balance)}
-        </span>
-        <span className="shrink-0 text-caption text-text-muted">Credits</span>
-      </button>
-    </Hint>
-  );
-}

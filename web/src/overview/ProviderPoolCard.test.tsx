@@ -264,6 +264,34 @@ describe('provider pool quota legend', () => {
       row.querySelector('[data-slot="pool-quota-legend-reset"]')?.textContent,
     ).toBe('—');
   });
+
+  it('shows the pool credit balance as an integer legend row, flagging a partial balance', () => {
+    const point = {
+      at_unix_millis: NOW * 1000,
+      balance: '1284.75',
+      observed_at_unix_millis: NOW * 1000,
+      contributing_upstreams: 1,
+      eligible_upstreams: 2,
+    };
+    render(
+      <PoolQuotaLegend
+        credits={{ latest: point, series: [point] }}
+        latest={{ '7d': 73 }}
+        nowUnixSecs={NOW}
+        windows={['7d']}
+      />,
+    );
+
+    const row = screen.getByTestId('pool-quota-legend-credits');
+    expect(
+      row.querySelector('[data-slot="pool-quota-legend-credits-value"]')
+        ?.textContent,
+    ).toBe('1,284');
+    expect(row.getAttribute('aria-label')).toBe(
+      'Credits, 1,284, 1 of 2 accounts reported',
+    );
+    expect(row.querySelector('[data-slot="warn-hint"]')).not.toBeNull();
+  });
 });
 
 describe('Gemini group placeholder in the provider pool card', () => {

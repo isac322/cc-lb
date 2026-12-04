@@ -217,7 +217,13 @@ for (const width of [390, 768, 1440]) {
           for (const column of columnEdges) {
             expect(column.cells).toEqual(column.cells.map(() => column.heading));
           }
-          await expect(card.getByText('Stale reading', { exact: true })).toHaveCount(staleProvider ? 1 : 0);
+          // Stale readings sit behind a warning icon on the affected legend rows.
+          if (staleProvider) {
+            await expect(card.locator('[data-slot="warn-hint"]').first()).toBeVisible();
+          } else {
+            await expect(card.locator('[data-slot="warn-hint"]')).toHaveCount(0);
+          }
+          await expect(card.getByText('Stale reading', { exact: true })).toHaveCount(0);
           await expect(card.getByText(/Provider data/)).toHaveCount(0);
           if (surface === 'overview' && provider !== 'anthropic' && state === 'stale') {
             await expect(card.getByLabel('Current pool usage unavailable')).toHaveText('—');
@@ -353,13 +359,14 @@ for (const width of [390, 768, 1440]) {
               state === 'recovered' ? '64%' : '40%',
             );
           }
-          await expect(card.getByText('Stale reading', { exact: true })).toHaveCount(
-            state === 'numeric-stale' ? 1 : 0,
-          );
+          if (state === 'numeric-stale') {
+            await expect(card.locator('[data-slot="warn-hint"]').first()).toBeVisible();
+          } else {
+            await expect(card.locator('[data-slot="warn-hint"]')).toHaveCount(0);
+          }
           if (surface !== 'overview') {
-            const captions = card.getByTestId('pool-quota-captions');
-            await expect(captions).toContainText('Equal-weighted across upstreams');
-            await expect(captions).not.toContainText(/snapshots ·|→/);
+            await expect(card.getByRole('button', { name: 'How the pool figure is weighted' })).toBeVisible();
+            await expect(card).not.toContainText(/across upstreams|snapshots ·|→/);
           }
           expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
         }

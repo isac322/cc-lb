@@ -49,12 +49,13 @@ for (const theme of ['dark', 'light'] as const) {
               chartBox.y + chartBox.height * 0.5,
             );
           }
-          const tooltipCredits = poolCard.locator('[data-slot="pool-tooltip-row"]').filter({
-            hasText: 'Credits',
-          });
-          await expect(tooltipCredits).toBeVisible();
-          await expect(tooltipCredits).not.toContainText(/\d+\.\d+/);
-          await expect(page.getByTestId('pool-quota-captions')).not.toContainText(/snapshots ·|→/);
+          // Credits are a legend row now; the % chart carries no credit line.
+          const creditsRow = poolCard.getByTestId('pool-quota-legend-credits');
+          await expect(creditsRow).toBeVisible();
+          await expect(creditsRow).not.toContainText(/\d+\.\d+/);
+          await expect(poolCard.locator('path.recharts-line-curve')).toHaveCount(0);
+          await expect(poolCard.locator('[data-slot="pool-tooltip-row"]').filter({ hasText: 'Credits' })).toHaveCount(0);
+          await expect(poolCard).not.toContainText(/snapshots ·|→/);
           await page.screenshot({
             path: testInfo.outputPath('overview.png'),
             fullPage: true,
@@ -106,7 +107,8 @@ for (const theme of ['dark', 'light'] as const) {
           if (scenario.balance == null) {
             await expect(balance).toHaveCount(0);
           } else {
-            await expect(balance).toHaveText(`🪙Credits: ${scenario.balance}`);
+            await expect(balance).toHaveText(`Credits: ${scenario.balance}`);
+            await expect(balance.locator('svg')).toHaveCount(1);
             const week = caption.locator('[data-window="7d"]');
             await expect(week).toContainText('50%');
             const weekBox = await week.boundingBox();

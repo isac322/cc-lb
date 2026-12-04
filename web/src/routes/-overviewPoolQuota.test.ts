@@ -11,13 +11,12 @@ import {
   freshProviderPoolQuotaChartData,
   latestPoolQuotaSnapshotUnix,
   missingCapacityUpstreams,
-  oldestProviderObservation,
   POOL_QUOTA_HEARTBEAT_CARRY_SECS,
   poolQuotaResponseLatest,
-  poolQuotaResponseObservation,
   poolQuotaWindowsPresent,
   poolWindowPace,
   poolWindowResets,
+  poolWindowStaleNotes,
   recordedPoolQuotaChartData,
   visiblePoolQuotaChartData,
 } from './-overviewPoolQuota';
@@ -761,39 +760,7 @@ describe('missingCapacityUpstreams', () => {
   });
 });
 
-describe('poolQuotaResponseObservation', () => {
-  it('reports stale only when a visible window has a stale upstream', () => {
-    const windows = [
-      { window: 'gemini_5h', oldest: 900, stale: 0 },
-      { window: 'third_party_7d', oldest: 300, stale: 1 },
-      { window: 'unified', oldest: 100, stale: 1 },
-    ].map(({ window, oldest, stale }) => {
-      const entry = historyWindow(window, [[100, 70]], 20);
-      if (!entry.latest) throw new Error('Expected a fixture reading');
-      return {
-        ...entry,
-        latest: {
-          ...entry.latest,
-          max_observed_at_unix_millis: 1_000_000,
-          oldest_observed_at_unix_millis: oldest * 1000,
-          stale_upstreams: stale,
-          max_staleness_secs: 300,
-        },
-      };
-    });
-    expect(
-      poolQuotaResponseObservation(windows, ['gemini_5h', 'third_party_7d']),
-    ).toEqual({ stale: true });
-    expect(poolQuotaResponseObservation(windows, ['gemini_5h'])).toEqual({
-      stale: false,
-    });
-    expect(poolQuotaResponseObservation(undefined, ['5h'])).toEqual({
-      stale: false,
-    });
-  });
-});
-
-describe('oldestProviderObservation', () => {
+describe('poolWindowStaleNotes', () => {
   function observed(
     id: string,
     observedAtSecs: number | null,
@@ -807,41 +774,46 @@ describe('oldestProviderObservation', () => {
     };
   }
 
-  it('stays fresh while every lot is within the staleness limit', () => {
-    const result = oldestProviderObservation(
-      aggregate({
-        '5h': [observed('a', 900), observed('b', null)],
-        '7d': [observed('a', 700)],
-      }),
-    );
-    expect(result).toEqual({ stale: false });
-  });
-  it('lets an old Gemini or third-party lot mark the pool stale even when other windows are newer', () => {
-    const result = oldestProviderObservation({
-      ...aggregate({
-        gemini_5h: [observed('a', 1000)],
-        gemini_7d: [observed('a', 900)],
-        third_party_5h: [observed('a', 300)],
-        third_party_7d: [observed('a', 1000)],
-      }),
-      now_unix_secs: 1000,
-      max_staleness_secs: 300,
+  it('notes stale accounts only on the live windows that have them', () => {
+    const windows = [
+      { window: 'gemini_5h', stale: 0 },
+      { window: 'third_party_7d', stale: 2 },
+    ].map(({ window, stale }) => {
+      const entry = historyWindow(window, [[100, 70]], 20);
+      if (!entry.latest) throw new Error('Expected a fixture reading');
+      return { ...entry, latest: { ...entry.latest, stale_upstreams: stale } };
     });
-    expect(result).toEqual({ stale: true });
+    expect(
+      poolWindowStaleNotes(['gemini_5h', 'third_party_7d'], {
+        kind: 'history',
+        history: windows,
+      }),
+    ).toEqual({ third_party_7d: "2 accounts' readings are stale" });
+    expect(
+      poolWindowStaleNotes(['5h'], { kind: 'history', history: undefined }),
+    ).toEqual({});
   });
 
-  it('marks the data stale by lot state or by the staleness limit', () => {
+  it('counts aggregate lots stale by state or past the staleness limit, per window', () => {
     expect(
-      oldestProviderObservation(
-        aggregate({ '5h': [observed('a', 900, 'stale')] }),
-      ).stale,
-    ).toBe(true);
-    const old = {
-      ...aggregate({ '7d': [observed('a', 100)] }),
-      now_unix_secs: 1000,
-      max_staleness_secs: 300,
-    };
-    expect(oldestProviderObservation(old)).toEqual({ stale: true });
+      poolWindowStaleNotes(['5h', '7d'], {
+        kind: 'aggregate',
+        aggregate: {
+          ...aggregate({
+            '5h': [observed('a', 900), observed('b', null)],
+            '7d': [observed('a', 100), observed('c', 950, 'stale')],
+          }),
+          now_unix_secs: 1000,
+          max_staleness_secs: 300,
+        },
+      }),
+    ).toEqual({ '7d': "2 accounts' readings are stale" });
+    expect(
+      poolWindowStaleNotes(['5h'], {
+        kind: 'aggregate',
+        aggregate: aggregate({ '5h': [observed('a', 900, 'stale')] }),
+      }),
+    ).toEqual({ '5h': "1 account's reading is stale" });
   });
 });
 
