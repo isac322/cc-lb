@@ -33,6 +33,7 @@ colors:
   neutral: "#939495"
   series-5h: "#63b1f9"
   series-7d: "#cd5cac"
+  series-1mo: "#a896eb"
   series-fable: "#bbe75f"
   series-sonnet: "#629092"
   series-opus: "#91745d"
@@ -153,7 +154,7 @@ Graphite is the one scheme: a near-achromatic graphite ground, a near-monochrome
 | Backdrops | `--color-modal-backdrop` / `--color-drawer-backdrop` | `#060708` at 72% / 60% | ink at 40% / 32% | Behind dialogs and drawers |
 | Overlay shadow | `--color-overlay-shadow` | black at 50% | ink at 16% | The one elevation shadow |
 | Scrollbar | `--color-scrollbar` / `-hover` | `#2f3033` / `#6a6c6f` | `#cacccf` / `#7e8084` | WebKit scrollbar thumb |
-| Window series | `--color-series-{5h,7d,fable,sonnet,opus,overage}` | `#63b1f9` / `#cd5cac` / `#bbe75f` / `#629092` / `#91745d` / `#a3a5a8` | `#0c82bf` / `#8d1071` / `#486a00` / `#39555c` / `#6a5647` / `#616366` | Quota window series in charts, legends and window swatches |
+| Window series | `--color-series-{5h,7d,1mo,fable,sonnet,opus,overage}` | `#63b1f9` / `#cd5cac` / `#a896eb` / `#bbe75f` / `#629092` / `#91745d` / `#a3a5a8` | `#0c82bf` / `#8d1071` / `#54349c` / `#486a00` / `#39555c` / `#6a5647` / `#616366` | Quota window series in charts, legends and window swatches |
 | Token series | `--color-series-{cache-read,cache-create-5m,cache-create-1h,input,output}` | `#24c27d` / `#e48d28` / `#cc612e` / `#96a6bb` / `#997fde` | `#278a47` / `#cc8d16` / `#bf5b0d` / `#657689` / `#613ea6` | Token and cost slices, the Tokens KPI's cache-miss line |
 | Latency series | `--color-series-latency-{downstream,cclb,net,wait}` | `#c56f9b` / `#5d98f4` / `#6f9436` / `#6dd9d6` | `#6b2f57` / `#234f99` / `#547d2b` / `#279592` | Latency responsibility segments (`bg-series-latency-*`) |
 | Chart fill | `--chart-fill-opacity` | `0.12` | `0.10` | Sparkline area fill; quota gradients start at 2× this |
@@ -163,6 +164,8 @@ Contrast (WCAG) holds on every surface in both themes: text at least 13:1, muted
 **Token composition** (`components/ui/usage/sliceColors.ts#USAGE_CATEGORIES`) is the one category → color list for every token and cost bar, popover and breakdown: request-table cells, the request drawer, and the Overview principal cost popovers. Cache read is green, the good outcome (the prompt came from cache); cache create is amber (5m) and burnt orange (1h), the costly miss — conspicuous but never red, because it is not an error; both sit deeper than the `warn` amber so a cache write never reads as a warning. Uncached input is a quiet slate; output is violet. Segments always draw in that fixed order: cache read, cache create 5m, cache create 1h, input, output. Cache read leads so the green run from the left edge reads directly as the hit, and both cache outcomes sit side by side. A mostly green bar is a high cache hit; amber or orange is cache writes. Cost bars use the same categories, colors and order (`costCategories.ts`); cost no category accounts for is a neutral `Unattributed` slice.
 
 **Quota windows** (`lib/colors.ts#getWindowColor`, returned as `var()` references so charts follow the theme): the three live windows are 5h sky, 7d magenta and 7d (Fable) lime; the legacy 7d (Sonnet) and 7d (Opus) windows are muted teal-gray and brown-gray; `overage` (Extra usage) is a neutral gray, and unknown keys fall back to `--color-neutral`. The 5h sky sits bluer than before, away from the warm severity band. The live three must stay apart under protan, deutan and tritan simulation (target OKLab ΔE ≥ 0.12 pairwise) and clear of the warn and danger tokens, so a window line never reads as a threshold. `ApiUsageCard` reuses these tokens for model families (Opus → opus, Sonnet → sonnet, Haiku → 5h, Fable → fable). The backend's `unified` account-restriction envelope is requested alongside `overage` for Codex credit observations. Only its credit facts are listed, once per upstream; neither observation is plotted as credits, so `unified` has no series token. Routing restrictions from either observation take precedence, including stale restrictions; status and raw balance each name their source and freshness.
+
+xAI's weekly window uses the same `7d` swatch, legend, and shared Overview column as OpenAI. Its monthly window is labeled `1mo` and uses a separate violet series. xAI has no 5h meter.
 
 **Latency** responsibility segments (Downstream, cc-lb, Upstream net, Upstream wait; renewals use cc-lb) have their own `--color-series-latency-*` tokens, used only by latency bars and breakdowns: downstream magenta, cc-lb blue, upstream net lime, upstream wait teal. The four differ in lightness as well as hue, so any two stay at least OKLab ΔE 0.13 apart, and 0.1 under protan, deutan and tritan simulation. In the drawer's request timeline, internal stages take the cc-lb hue and upstream stages the upstream-wait hue; stages within one group step through a fixed lightness × hue offset table (`STAGE_SHADE_OFFSETS`) so chronological neighbours stay at least ΔE 0.13 apart.
 

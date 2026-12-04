@@ -735,6 +735,13 @@ function isSharedUsageColumn(window: UsageWindow): window is SharedUsageColumn {
   return window === '5h' || window === '7d';
 }
 
+function sharedWindow(
+  provider: ProviderFamily,
+  column: SharedUsageColumn,
+): UsageWindow {
+  return provider === 'xai' && column === '7d' ? 'xai_weekly' : column;
+}
+
 /** Gemini's model groups, in the order both shared columns list them. */
 const GEMINI_GROUP_SLOTS: readonly {
   label: string;
@@ -811,7 +818,8 @@ function sharedColumnSlots(
     fable == null ||
     fable.state === 'absent'
   ) {
-    return hasUsageReading(row, column) ? [{ window: column }] : [];
+    const window = sharedWindow(provider, column);
+    return hasUsageReading(row, window) ? [{ window }] : [];
   }
   // Anthropic 7d with a model-specific Fable window: two separate slots.
   const allModels: SharedUsageSlot[] = hasUsageReading(row, '7d')
@@ -845,7 +853,8 @@ function sharedEmptyState(
           rawMeters: row.periodUnknownMeters,
           provider,
         }) === 'not-offered'
-      : row.windows.find((s) => s.window === column)?.state === 'absent';
+      : row.windows.find((s) => s.window === sharedWindow(provider, column))
+          ?.state === 'absent';
   return absent ? 'not-offered' : 'no-reading';
 }
 
@@ -949,7 +958,7 @@ function SharedColumnCell({
         pending
         snap={undefined}
         timeZone={timeZone}
-        windowName={column}
+        windowName={sharedWindow(providerOf(row.upstream.kind), column)}
       />
     );
   }
@@ -1055,11 +1064,7 @@ function RowBody({
       </div>
       {upstreamAuthMode(row.upstream.kind) === 'subscription' ? (
         windows.map((w) => {
-          if (
-            layout === 'shared' &&
-            provider !== 'xai' &&
-            isSharedUsageColumn(w)
-          ) {
+          if (layout === 'shared' && isSharedUsageColumn(w)) {
             return (
               <SharedColumnCell
                 key={w}
@@ -1299,9 +1304,7 @@ function UpstreamUsageRows({
     layout === 'shared'
       ? [
           ...SHARED_USAGE_COLUMNS,
-          ...(sorted.some((row) => row.upstream.kind === 'xai_oauth')
-            ? XAI_QUOTA_WINDOWS
-            : []),
+          'xai_monthly',
           ...(sorted.some((row) => providerOf(row.upstream.kind) === 'openai')
             ? (['unified'] as const)
             : []),

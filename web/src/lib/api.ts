@@ -1633,6 +1633,8 @@ const WINDOW_SHORT_LABELS: Partial<Record<SubscriptionQuotaWindow, string>> = {
   gemini_7d: 'Gemini 7d',
   third_party_5h: 'Claude·OSS 5h',
   third_party_7d: 'Claude·OSS 7d',
+  xai_weekly: '7d',
+  xai_monthly: '1mo',
 };
 
 /**

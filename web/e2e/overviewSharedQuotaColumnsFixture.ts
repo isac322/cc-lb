@@ -9,6 +9,7 @@ type Kind =
   | 'anthropic_oauth'
   | 'openai_oauth'
   | 'gemini_oauth'
+  | 'xai_oauth'
   | 'anthropic_api_key';
 
 function upstream(id: string, name: string, kind: Kind) {
@@ -25,7 +26,7 @@ function snapshot(
   state: QuotaSnapshot['state'] = 'fresh',
 ): QuotaSnapshot {
   const reading = state === 'fresh' || state === 'stale';
-  const weekly = window.endsWith('7d') || window === '7d_fable';
+  const weekly = window.endsWith('7d') || window === '7d_fable' || window === 'xai_weekly';
   return {
     window, state, source: 'api', utilization, status: null,
     resets_at_unix_secs: reading ? NOW + (weekly ? 3 * 86400 : 2 * 3600) : null,
@@ -87,6 +88,10 @@ export const WEEKLY_ONLY_FLEET = [
       snapshot('gemini_5h', null, 'unobserved'), snapshot('gemini_7d', null, 'unobserved'),
       snapshot('third_party_5h', null, 'absent'), snapshot('third_party_7d', null, 'absent'),
     ],
+  },
+  {
+    upstream: upstream('grok-weekly', 'Grok weekly plan', 'xai_oauth'),
+    windows: [snapshot('xai_weekly', 0.3), snapshot('xai_monthly', null, 'absent')],
   },
   FLEET[4]!,
 ];

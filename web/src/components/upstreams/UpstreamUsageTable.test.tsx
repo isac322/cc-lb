@@ -436,8 +436,8 @@ describe('UpstreamUsageTable', () => {
   });
 
   it.each([
-    ['xai_weekly', 'Weekly limit'],
-    ['xai_monthly', 'Monthly limit'],
+    ['xai_weekly', '7d'],
+    ['xai_monthly', '1mo'],
   ] as const)('renders only the reported %s', (window, label) => {
     const providerData = data([
       ['grok', 'xai_oauth', true, 'active', null, null],

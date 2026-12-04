@@ -844,9 +844,7 @@ function UpstreamsPage() {
               </>
             ),
             captionTrailingBelow:
-              upstream.enabled &&
-              (provider === 'gemini' || provider === 'xai') &&
-              oauth,
+              upstream.enabled && provider === 'gemini' && oauth,
             captionTrailing: !upstream.enabled ? null : quotaPending ? (
               <Skeleton as="span" className="inline-block h-3 w-24" />
             ) : oauth && rowWindows.length > 0 ? (
@@ -1014,10 +1012,10 @@ const QUOTA_CHART_HEIGHT = 280;
 
 /**
  * Windows that keep a gradient fill in the quota-history chart: the two
- * shared windows, Gemini's two model-family windows and Anthropic's Fable
- * window. Legacy model windows and Anthropic overage draw as bare strokes so
- * five-plus overlapping windows stay readable. Unified restrictions and
- * Codex credits never draw.
+ * shared windows, Gemini's model-family windows, xAI's subscription windows
+ * and Anthropic's Fable window. Legacy model windows and Anthropic overage
+ * draw as bare strokes so five-plus overlapping windows stay readable.
+ * Unified restrictions and Codex credits never draw.
  */
 const QUOTA_FILL_WINDOWS: Record<string, true> = {
   '5h': true,
@@ -1026,6 +1024,8 @@ const QUOTA_FILL_WINDOWS: Record<string, true> = {
   gemini_7d: true,
   third_party_5h: true,
   third_party_7d: true,
+  xai_weekly: true,
+  xai_monthly: true,
   '7d_fable': true,
 };
 

@@ -1154,8 +1154,10 @@ describe('/upstreams provider account metadata', () => {
     renderRoute();
     const weeklyRow = screen.getByRole('button', { name: /Grok weekly/ });
     const monthlyRow = screen.getByRole('button', { name: /Grok monthly/ });
-    expect(within(weeklyRow).queryByText(/No Monthly limit window/)).toBeNull();
-    expect(within(monthlyRow).queryByText(/No Weekly limit window/)).toBeNull();
+    expect(within(weeklyRow).getByText('7d', { exact: true })).toBeDefined();
+    expect(within(monthlyRow).getByText('1mo', { exact: true })).toBeDefined();
+    expect(within(weeklyRow).queryByText(/1mo/)).toBeNull();
+    expect(within(monthlyRow).queryByText(/7d/)).toBeNull();
     expect(within(weeklyRow).getAllByText('73%')).toHaveLength(2);
     expect(
       within(weeklyRow)
