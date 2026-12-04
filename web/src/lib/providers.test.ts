@@ -102,6 +102,7 @@ describe('Vertex web contracts', () => {
       if (kind === 'vertex_api_key' || kind === 'vertex_credential') {
         expect(capabilitiesOf(kind)).toEqual({
           subscriptionQuota: false,
+          routingQuota: false,
           quotaHistory: false,
           limitReset: false,
           warmup: false,
@@ -235,6 +236,7 @@ describe('provider capability and display truth', () => {
       expect(defaultEndpointFor(kind)).toBe(endpoint);
       expect(capabilitiesOf(kind)).toEqual({
         subscriptionQuota: kind === 'xai_oauth',
+        routingQuota: false,
         quotaHistory: kind === 'xai_oauth',
         limitReset: false,
         warmup: false,

@@ -544,6 +544,66 @@ async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observa
         .as_f64()
         .expect("real monthly pool reading");
     assert!((used_percent - 14.0).abs() < 1e-9);
+
+    let upstream_id = id.parse().expect("upstream UUID");
+    let upstream = fixture
+        .storage
+        .get_by_id(upstream_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut replacement = fixture.bundle(&upstream);
+    replacement.account_id = Some("another-subject".to_owned());
+    replacement.access_token = "replacement-access".to_owned();
+    fixture
+        .storage
+        .update(
+            upstream_id,
+            upstream.revision,
+            cc_lb_storage_api::UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: AeadEncryptedField::encrypt(
+                        &fixture.aead,
+                        &replacement,
+                        upstream_id.as_bytes(),
+                    )
+                    .unwrap(),
+                    never_refresh: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("replace xAI credentials");
+    let (status, quota) = fixture
+        .get(&format!(
+            "/admin/v1/subscription-quotas/latest?upstream_ids={id}&source=api"
+        ))
+        .await
+        .expect("latest quota after replacing account");
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        quota["upstreams"][0]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reading| {
+                reading["utilization"].is_null() && reading["resets_at_unix_secs"].is_null()
+            }),
+        "replacement must not display previous account quota: {quota}"
+    );
+    let (_, pool) = fixture
+        .get("/admin/v1/subscription-quotas/pool-history?provider=xai")
+        .await
+        .expect("pool history after replacing account");
+    assert!(
+        pool["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["latest"]["utilization_percent"].is_null()),
+        "replacement must not add the previous account's quota to the current pool: {pool}"
+    );
 }
 
 #[tokio::test]

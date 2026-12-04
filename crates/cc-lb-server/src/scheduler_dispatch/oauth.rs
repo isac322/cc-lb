@@ -1006,66 +1006,20 @@ impl SchedulerDispatch {
 
     async fn poll_xai_subscription(
         &self,
-        mut upstream: UpstreamRecord,
+        upstream: UpstreamRecord,
     ) -> SchedulerResult<OAuthUsagePollObservation> {
         use http::StatusCode;
-        let mut bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
-        let mut observed_at = now_unix_millis(&*self.clock);
+        let bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
+        let observed_at = now_unix_millis(&*self.clock);
         let observed_at_unix_secs = observed_at / 1_000;
         if bundle.expires_at_unix_secs <= observed_at_unix_secs {
             return Ok(OAuthUsagePollObservation::Skip);
         }
-        let mut observation =
+        // Auxiliary endpoints and inference have different permissions.
+        // Their failures affect the poll cursor, never credential eligibility.
+        let observation =
             XaiSubscriptionObservation::fetch(upstream.base_url.as_ref(), &bundle.access_token)
                 .await;
-        if observation.credential_rejected()
-            && matches!(
-                observation.billing_result(),
-                Err(FetchError::Status(StatusCode::UNAUTHORIZED))
-            )
-            && !bundle.never_refresh
-        {
-            let mut refreshed = upstream.clone();
-            match self.force_refresh_usage_token(&mut refreshed).await {
-                Ok(true) if should_poll_oauth_usage(&refreshed) => {
-                    upstream = refreshed;
-                    bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
-                    observed_at = now_unix_millis(&*self.clock);
-                    if bundle.expires_at_unix_secs <= observed_at / 1_000 {
-                        return Ok(OAuthUsagePollObservation::Skip);
-                    }
-                    observation = XaiSubscriptionObservation::fetch(
-                        upstream.base_url.as_ref(),
-                        &bundle.access_token,
-                    )
-                    .await;
-                }
-                Ok(_) => {}
-                Err(error) => {
-                    tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription token refresh failed");
-                }
-            }
-        }
-        if let (true, Err(FetchError::Status(status))) = (
-            observation.credential_rejected(),
-            observation.billing_result(),
-        ) {
-            // A token can expire while the auxiliary requests are in flight.
-            // That is an expired sign-in, not a rejection of a usable grant.
-            if bundle.expires_at_unix_secs <= unix_secs(self.clock.now()) {
-                return Ok(OAuthUsagePollObservation::Skip);
-            }
-            let reason = if status == StatusCode::FORBIDDEN {
-                "xai_auxiliary_status_403"
-            } else {
-                "status_401"
-            };
-            self.record_reconnect_required(&upstream, reason).await?;
-            return Ok(OAuthUsagePollObservation::StatusFailure {
-                observed_at_unix_secs,
-                status: status.as_u16(),
-            });
-        }
         let previous = self
             .storage
             .get_upstream_subscription_metadata(upstream.id)

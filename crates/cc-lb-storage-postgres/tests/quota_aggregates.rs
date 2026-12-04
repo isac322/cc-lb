@@ -731,6 +731,61 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
                 .iter()
                 .all(|point| point.utilization == Some(0.25))
         );
+
+        let upstream = UpstreamStore::complete_refresh(
+            &storage,
+            fence.upstream_id,
+            Uuid::new_v4(),
+            EncryptedOAuthTokens::from_ciphertext(b"refresh-of-initial".to_vec()),
+        )
+        .await?;
+        assert_eq!(
+            storage
+                .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+                .await?,
+            latest
+        );
+        let fence = SubscriptionQuotaPollFence {
+            oauth_token_generation: upstream.oauth_token_generation,
+            ..fence
+        };
+        UpstreamStore::update(
+            &storage,
+            upstream.id,
+            upstream.revision,
+            cc_lb_storage_api::UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: EncryptedOAuthTokens::from_ciphertext(b"replacement".to_vec()),
+                    never_refresh: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let latest = storage
+            .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+            .await?;
+        assert_eq!(latest.len(), windows.len());
+        assert!(latest.iter().all(|reading| {
+            reading.sample_kind == SubscriptionQuotaSampleKind::Absent
+                && reading.utilization.is_none()
+                && reading.resets_at_unix_secs.is_none()
+        }));
+        assert!(
+            !storage
+                .record_subscription_quota_poll(&readings, &fence)
+                .await?
+        );
+        let historical = storage
+            .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
+                upstream_ids: vec![upstream.id],
+                windows: windows.to_vec(),
+                sources: vec![SubscriptionQuotaSource::Api],
+                since_unix_millis: 0,
+                until_unix_millis: 10,
+            })
+            .await?;
+        assert_eq!(historical, checkpoints);
         Ok(())
     }
     .await;

@@ -353,6 +353,20 @@ async fn update_split(
     }
     if let Some(oauth_tokens) = oauth_tokens {
         upsert_split_oauth_token_in_tx(&mut tx, id, &oauth_tokens).await?;
+        // Imported credentials can change accounts without changing upstream ID.
+        // Clear only current readings; this tombstone also prevents fallbacks
+        // to old checkpoints while the replacement has not reported quota.
+        sqlx::query(
+            "UPDATE upstream_subscription_quota_latest_v1
+             SET sample_kind = 'absent', utilization = NULL, status = NULL, resets_at_unix_secs = NULL
+             WHERE upstream_id = ?1 AND source = 'api' AND sample_kind = 'sample'
+               AND window IN ('xai_weekly','xai_monthly','xai_weekly_grok_build','xai_monthly_grok_build')
+               AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = ?1 AND kind = 'xai_oauth')",
+        )
+        .bind(id.to_string())
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
     }
     if let Some(generation) = oauth_token_generation {
         update_split_oauth_token_generation_in_tx(&mut tx, id, generation).await?;

@@ -155,6 +155,8 @@ export function parseProviders(
 
 export interface ProviderCapabilities {
   subscriptionQuota: boolean;
+  /** Whether subscription quota feeds the Router preference. */
+  routingQuota: boolean;
   quotaHistory: boolean;
   limitReset: boolean;
   warmup: boolean;
@@ -164,6 +166,7 @@ export interface ProviderCapabilities {
 }
 const NONE: ProviderCapabilities = {
   subscriptionQuota: false,
+  routingQuota: false,
   quotaHistory: false,
   limitReset: false,
   warmup: false,
@@ -182,6 +185,7 @@ export const PROVIDER_CAPABILITIES: Record<
   anthropic_oauth: {
     ...NONE,
     subscriptionQuota: true,
+    routingQuota: true,
     quotaHistory: true,
     limitReset: true,
     warmup: true,
@@ -192,6 +196,7 @@ export const PROVIDER_CAPABILITIES: Record<
   openai_oauth: {
     ...NONE,
     subscriptionQuota: true,
+    routingQuota: true,
     quotaHistory: true,
     limitReset: true,
     warmup: true,
@@ -201,6 +206,7 @@ export const PROVIDER_CAPABILITIES: Record<
   gemini_oauth: {
     ...NONE,
     subscriptionQuota: true,
+    routingQuota: true,
     quotaHistory: true,
     warmup: true,
   },

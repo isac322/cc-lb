@@ -353,7 +353,11 @@ async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_fa
             assert_eq!(request.headers()["x-grok-client-version"], cc_lb_oauth_protocol::XAI_GROK_CLIENT_VERSION);
             assert_eq!(request.headers()["x-xai-token-auth"], "xai-grok-cli");
             if mode != 0 {
-                let status = if mode == 1 { StatusCode::BAD_GATEWAY } else { StatusCode::FORBIDDEN };
+                let status = match mode {
+                    1 => StatusCode::BAD_GATEWAY,
+                    2 => StatusCode::FORBIDDEN,
+                    _ => StatusCode::UNAUTHORIZED,
+                };
                 return (status, axum::Json(Value::Null));
             }
             let body = match request.uri().path_and_query().expect("request target").as_str() {
@@ -440,9 +444,7 @@ async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_fa
             .iter()
             .any(|snapshot| snapshot.window.starts_with("xai_"))
     );
-    for (reply_mode, status, rejection) in
-        [(1, 502, None), (2, 403, Some("xai_auxiliary_status_403"))]
-    {
+    for (reply_mode, status) in [(1, 502), (2, 403), (3, 401)] {
         mode.store(reply_mode, Ordering::SeqCst);
         assert!(matches!(
             fixture.dispatch.poll_usage(upstream.id, None).await.expect("poll"),
@@ -461,7 +463,8 @@ async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_fa
             .await
             .expect("storage")
             .expect("upstream");
-        assert_eq!(updated.last_apply_error.as_deref(), rejection);
+        assert_eq!(updated.last_apply_error, None);
+        assert!(should_poll_oauth_usage(&updated));
     }
     server.abort();
 }

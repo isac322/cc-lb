@@ -258,20 +258,6 @@ impl XaiSubscriptionObservation {
         self.billing.as_ref().map(|_| ()).map_err(|error| *error)
     }
 
-    /// A successful auxiliary response proves the token works on this origin;
-    /// do not treat endpoint-specific access restrictions as credential loss.
-    pub fn credential_rejected(&self) -> bool {
-        let rejected = |error: FetchError| {
-            matches!(
-                error,
-                FetchError::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
-            )
-        };
-        self.settings.as_ref().is_err_and(|error| rejected(*error))
-            && self.user.as_ref().is_err_and(|error| rejected(*error))
-            && self.billing_result().is_err_and(rejected)
-    }
-
     pub fn quota_samples(
         &self,
         upstream_id: Uuid,
@@ -524,7 +510,6 @@ mod tests {
         };
         let (retained, current) =
             failure.metadata_record(Uuid::nil(), 1, claims, Some(&stored), 20);
-        assert!(!failure.credential_rejected());
         assert_eq!(current, identity);
         assert_eq!(retained, stored);
     }

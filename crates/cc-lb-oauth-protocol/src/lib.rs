@@ -342,7 +342,7 @@ pub fn is_terminal_refresh_failure(status: u16, body: &[u8]) -> bool {
 pub fn refresh_requires_reconnect(reason: Option<&str>) -> bool {
     matches!(
         reason,
-        Some("status_400" | "status_401" | "refresh_token_expired" | "xai_auxiliary_status_403")
+        Some("status_400" | "status_401" | "refresh_token_expired")
     )
 }
 

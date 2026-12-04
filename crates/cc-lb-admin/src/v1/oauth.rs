@@ -845,6 +845,16 @@ async fn complete_oauth_draft(
     Extension(identity): Extension<AdminIdentity>,
     Json(payload): Json<CompleteRequest>,
 ) -> Response {
+    complete_oauth_draft_at(state, identity, payload, XAI_OAUTH_TOKEN_URL, None).await
+}
+
+async fn complete_oauth_draft_at(
+    state: AdminState,
+    identity: AdminIdentity,
+    payload: CompleteRequest,
+    xai_token_endpoint: &str,
+    xai_auxiliary_base: Option<Url>,
+) -> Response {
     let Some(storage) = state.storage.as_ref() else {
         return StatusCode::NOT_IMPLEMENTED.into_response();
     };
@@ -885,6 +895,7 @@ async fn complete_oauth_draft(
                 &payload.state_token,
                 &in_flight,
                 &mut snapshot.encrypted_payload,
+                xai_token_endpoint,
             )
             .await
             {
@@ -1154,162 +1165,192 @@ async fn complete_oauth_draft(
             Ok(encrypted) => encrypted,
             Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
-        let mut account_identity = account_identity;
-        let mut xai_quota_samples = Vec::new();
+        // xAI has already consumed its one-use device code. Register the
+        // continuation before optional HTTP reads so a disconnect cannot lose
+        // the exchanged grant or interrupt its audit.
+        let exchange_tracker =
+            (provider == OAuthProvider::Xai).then(|| state.post_commit_tracker.clone());
+        let finish_exchange = async move {
+            let mut account_identity = account_identity;
+            let mut xai_quota_samples = Vec::new();
 
-        let records = if provider == OAuthProvider::Anthropic {
-            let version = storage
-                .get_compatibility_kv(CLAUDE_CODE_STABLE_VERSION_KEY)
+            let records = if provider == OAuthProvider::Anthropic {
+                let version = storage
+                    .get_compatibility_kv(CLAUDE_CODE_STABLE_VERSION_KEY)
+                    .await
+                    .map(|record| record.map(|record| record.value))
+                    .unwrap_or(None)
+                    .unwrap_or_else(|| CLAUDE_CODE_STABLE_VERSION_FALLBACK.to_owned());
+                let user_agent = claude_code_user_agent(&version);
+                let client = make_metadata_http_client();
+                let cancel = CancellationToken::new();
+                match tokio::time::timeout(
+                    METADATA_REFRESH_TIMEOUT,
+                    fetch_metadata_only(
+                        &client,
+                        Uuid::nil(),
+                        &bundle.access_token,
+                        &user_agent,
+                        &cancel,
+                        &*state.clock,
+                    ),
+                )
                 .await
-                .map(|record| record.map(|record| record.value))
-                .unwrap_or(None)
-                .unwrap_or_else(|| CLAUDE_CODE_STABLE_VERSION_FALLBACK.to_owned());
-            let user_agent = claude_code_user_agent(&version);
-            let client = make_metadata_http_client();
-            let cancel = CancellationToken::new();
-            match tokio::time::timeout(
-                METADATA_REFRESH_TIMEOUT,
-                fetch_metadata_only(
-                    &client,
-                    Uuid::nil(),
+                {
+                    Ok(records) => records,
+                    Err(_) => {
+                        return (
+                            StatusCode::GATEWAY_TIMEOUT,
+                            Json(json!({ "error": "metadata_refresh_timeout" })),
+                        )
+                            .into_response();
+                    }
+                }
+            } else if provider == OAuthProvider::Xai {
+                // The draft has no chosen inference endpoint yet. An explicit
+                // custom origin is observed once the upstream is created.
+                let observation = XaiSubscriptionObservation::fetch(
+                    xai_auxiliary_base.as_ref(),
                     &bundle.access_token,
-                    &user_agent,
-                    &cancel,
-                    &*state.clock,
-                ),
-            )
-            .await
+                )
+                .await;
+                let observed_at = now_xai_observation_millis(&state);
+                xai_quota_samples = observation.quota_samples(Uuid::nil(), observed_at);
+                let (record, identity) = observation.metadata_record(
+                    Uuid::nil(),
+                    1,
+                    account_identity,
+                    None,
+                    observed_at,
+                );
+                account_identity = identity;
+                MetadataRefreshRecords {
+                    subscription_metadata_record: record,
+                    organization_metadata_record: None,
+                }
+            } else {
+                provider_metadata_records(
+                    Uuid::nil(),
+                    &account_identity,
+                    cc_lb_clock::unix_millis(state.clock.now()),
+                )
+            };
+            let suggested_name = account_identity
+                .account_email
+                .as_deref()
+                .and_then(email_local_part)
+                .map(str::to_owned)
+                .unwrap_or_else(|| {
+                    records
+                        .organization_metadata_record
+                        .as_ref()
+                        .map(|record| suggest_name(record, record.account_email.as_deref()))
+                        .unwrap_or_else(|| "OAuth Upstream".to_owned())
+                });
+            let completion = DraftCompletion {
+                encrypted_tokens,
+                subscription_metadata_record: records.subscription_metadata_record.clone(),
+                organization_metadata_record: records.organization_metadata_record.clone(),
+                fetched_at_unix_secs: cc_lb_clock::unix_secs(state.clock.now()),
+                xai_quota_samples,
+            };
+
+            let mut in_flight = in_flight;
+            match &mut in_flight.target {
+                PkceTarget::PendingDraft { completed } if completed.is_none() => {
+                    *completed = Some(Box::new(completion));
+                }
+                PkceTarget::PendingDraft { .. } => {
+                    return invalid_state_response("OAuth draft has already been completed");
+                }
+                PkceTarget::ExistingUpstream { .. } => {
+                    return invalid_state_response("state token is for an existing upstream");
+                }
+            }
+            if provider != OAuthProvider::Xai
+                && let Err(response) =
+                    persist_pkce_flow(&state, storage.as_ref(), &payload.state_token, &in_flight)
+                        .await
             {
-                Ok(records) => records,
-                Err(_) => {
+                return response;
+            }
+            let state_token = payload.state_token;
+            let post_commit_tracker = state.post_commit_tracker.clone();
+            let save_and_reply = async move {
+                if provider == OAuthProvider::Xai
+                    && let Err(response) = commit_xai_device_success(
+                        &state.aead,
+                        state.clock.as_ref(),
+                        storage.as_ref(),
+                        &state_token,
+                        snapshot.encrypted_payload,
+                        XaiDeviceSuccess::Draft(&in_flight),
+                    )
+                    .await
+                {
+                    return *response;
+                }
+
+                if let Err(error) = record_admin_audit(
+                    &state,
+                    AdminAuditEvent {
+                        identity: Some(&identity),
+                        system_component: None,
+                        action: "upstream_oauth_draft_complete",
+                        route: "/admin/v1/oauth/draft/complete",
+                        target_principal_id: None,
+                        target_upstream: None,
+                        api_key_id: None,
+                        status: StatusCode::OK.as_u16(),
+                        payload: Some(json!({ "initiated_by": initiated_by })),
+                    },
+                )
+                .await
+                {
+                    tracing::error!(
+                        error = %error,
+                        action = "upstream_oauth_draft_complete",
+                        "admin audit write failed"
+                    );
                     return (
-                        StatusCode::GATEWAY_TIMEOUT,
-                        Json(json!({ "error": "metadata_refresh_timeout" })),
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(json!({ "error": "audit_write_failed" })),
                     )
                         .into_response();
                 }
-            }
-        } else if provider == OAuthProvider::Xai {
-            // The draft has no chosen inference endpoint yet. An explicit
-            // custom origin is observed once the upstream is created.
-            let observation = XaiSubscriptionObservation::fetch(None, &bundle.access_token).await;
-            let observed_at = now_xai_observation_millis(&state);
-            xai_quota_samples = observation.quota_samples(Uuid::nil(), observed_at);
-            let (record, identity) =
-                observation.metadata_record(Uuid::nil(), 1, account_identity, None, observed_at);
-            account_identity = identity;
-            MetadataRefreshRecords {
-                subscription_metadata_record: record,
-                organization_metadata_record: None,
-            }
-        } else {
-            provider_metadata_records(
-                Uuid::nil(),
-                &account_identity,
-                cc_lb_clock::unix_millis(state.clock.now()),
-            )
-        };
-        let suggested_name = account_identity
-            .account_email
-            .as_deref()
-            .and_then(email_local_part)
-            .map(str::to_owned)
-            .unwrap_or_else(|| {
-                records
-                    .organization_metadata_record
-                    .as_ref()
-                    .map(|record| suggest_name(record, record.account_email.as_deref()))
-                    .unwrap_or_else(|| "OAuth Upstream".to_owned())
-            });
-        let completion = DraftCompletion {
-            encrypted_tokens,
-            subscription_metadata_record: records.subscription_metadata_record.clone(),
-            organization_metadata_record: records.organization_metadata_record.clone(),
-            fetched_at_unix_secs: cc_lb_clock::unix_secs(state.clock.now()),
-            xai_quota_samples,
-        };
 
-        let mut in_flight = in_flight;
-        match &mut in_flight.target {
-            PkceTarget::PendingDraft { completed } if completed.is_none() => {
-                *completed = Some(Box::new(completion));
+                Json(DraftCompleteResponse {
+                    state_token,
+                    suggested_name,
+                    subscription_metadata: Some(records.subscription_metadata_record),
+                    organization_metadata: records.organization_metadata_record,
+                    mode,
+                    long_lived_fallback,
+                    fallback_reason,
+                    granted_expires_in_secs,
+                    provider: in_flight.provider,
+                    account_identity,
+                })
+                .into_response()
+            };
+            if provider == OAuthProvider::Xai {
+                save_and_reply.await
+            } else {
+                complete_after_commit(&post_commit_tracker, save_and_reply)
+                    .await
+                    .unwrap_or_else(|PostCommitAborted| {
+                        StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                    })
             }
-            PkceTarget::PendingDraft { .. } => {
-                return invalid_state_response("OAuth draft has already been completed");
-            }
-            PkceTarget::ExistingUpstream { .. } => {
-                return invalid_state_response("state token is for an existing upstream");
-            }
-        }
-        if provider != OAuthProvider::Xai
-            && let Err(response) =
-                persist_pkce_flow(&state, storage.as_ref(), &payload.state_token, &in_flight).await
-        {
-            return response;
-        }
-        let state_token = payload.state_token;
-        let post_commit_tracker = state.post_commit_tracker.clone();
-        match complete_after_commit(&post_commit_tracker, async move {
-            if provider == OAuthProvider::Xai
-                && let Err(response) = commit_xai_device_success(
-                    &state.aead,
-                    state.clock.as_ref(),
-                    storage.as_ref(),
-                    &state_token,
-                    snapshot.encrypted_payload,
-                    XaiDeviceSuccess::Draft(&in_flight),
-                )
+        };
+        if let Some(tracker) = exchange_tracker {
+            complete_after_commit(&tracker, finish_exchange)
                 .await
-            {
-                return *response;
-            }
-
-            if let Err(error) = record_admin_audit(
-                &state,
-                AdminAuditEvent {
-                    identity: Some(&identity),
-                    system_component: None,
-                    action: "upstream_oauth_draft_complete",
-                    route: "/admin/v1/oauth/draft/complete",
-                    target_principal_id: None,
-                    target_upstream: None,
-                    api_key_id: None,
-                    status: StatusCode::OK.as_u16(),
-                    payload: Some(json!({ "initiated_by": initiated_by })),
-                },
-            )
-            .await
-            {
-                tracing::error!(
-                    error = %error,
-                    action = "upstream_oauth_draft_complete",
-                    "admin audit write failed"
-                );
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": "audit_write_failed" })),
-                )
-                    .into_response();
-            }
-
-            Json(DraftCompleteResponse {
-                state_token,
-                suggested_name,
-                subscription_metadata: Some(records.subscription_metadata_record),
-                organization_metadata: records.organization_metadata_record,
-                mode,
-                long_lived_fallback,
-                fallback_reason,
-                granted_expires_in_secs,
-                provider: in_flight.provider,
-                account_identity,
-            })
-            .into_response()
-        })
-        .await
-        {
-            Ok(response) => response,
-            Err(PostCommitAborted) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+                .unwrap_or_else(|PostCommitAborted| {
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                })
+        } else {
+            finish_exchange.await
         }
     }
     .await;
@@ -3400,6 +3441,7 @@ async fn complete_provider_oauth(
                 &payload.state_token,
                 &in_flight,
                 &mut snapshot.encrypted_payload,
+                XAI_OAUTH_TOKEN_URL,
             )
             .await
             {
@@ -4089,6 +4131,7 @@ async fn complete_xai_device(
     state_token: &str,
     flow: &InFlightPkce,
     snapshot: &mut Vec<u8>,
+    endpoint: &str,
 ) -> Result<(OAuthCredentials, OAuthAccountIdentity), Box<Response>> {
     use XaiDevicePollError as PollError;
     let Some(device) = flow.device.as_ref() else {
@@ -4140,7 +4183,7 @@ async fn complete_xai_device(
             lease_deadline.saturating_sub(now).max(1),
         )));
     }
-    let result = poll_xai_device(&reqwest::Client::new(), XAI_OAUTH_TOKEN_URL, device, now).await;
+    let result = poll_xai_device(&reqwest::Client::new(), endpoint, device, now).await;
     match result {
         Ok(credentials) => Ok(credentials),
         Err(PollError::Pending | PollError::SlowDown) => {
@@ -4404,6 +4447,182 @@ mod tests {
     use cc_lb_aead::EncryptedOAuthTokens;
     use cc_lb_storage_api::{OrganizationMetadataRecord, UpstreamSubscriptionMetadataRecord};
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn xai_device_draft_saves_the_grant_when_client_disconnects_during_enrichment() {
+        use super::*;
+        use cc_lb_control::api_keys::principal_view::PrincipalView;
+        use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder};
+        use tokio::sync::Notify;
+
+        struct TestSigner;
+        impl cc_lb_upstream::ApiKeyAwareSignerFactory for TestSigner {
+            fn with_router_choice(&self, _: String) -> Arc<dyn cc_lb_upstream::SignerFactory> {
+                Arc::new(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl cc_lb_upstream::SignerFactory for TestSigner {
+            async fn build(
+                &self,
+                _: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn cc_lb_upstream::Signer>, cc_lb_upstream::SignerError> {
+                Err(cc_lb_upstream::SignerError::MissingCredentials {
+                    reason: "test does not sign proxy requests".to_owned(),
+                })
+            }
+        }
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let app = Router::new()
+            .route("/token", post(|| async { Json(json!({
+                "access_token": "fixture-access", "refresh_token": "fixture-refresh", "expires_in": 3600
+            })) }))
+            .route("/v1/settings", get({
+                let entered = entered.clone();
+                let release = release.clone();
+                move || async move {
+                    entered.notify_one();
+                    release.notified().await;
+                    Json(json!({"subscription_tier_display": "SuperGrok"}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let base: Url = format!("http://{}/", listener.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let endpoint = base.join("token").unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(140));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .unwrap(),
+        );
+        cc_lb_storage_api::MetaStore::initialize(storage.as_ref())
+            .await
+            .unwrap();
+        let aead = Arc::new(AeadService::from_master_key([7; 32]));
+        let state = AdminState {
+            config_path: None,
+            build: crate::AdminBuildInfo {
+                git_sha: "test",
+                rustc: "test",
+                profile: "test",
+                target: "test",
+            },
+            startup_config_overrides: Default::default(),
+            storage: Some(storage.clone()),
+            key_store: None,
+            aead: aead.clone(),
+            lifecycle: None,
+            lazy_refresher: None,
+            runtime: None,
+            data_dir: None,
+            warmup_dialect_dispatcher: None,
+            warmup_window_verifier: None,
+            limit_reset_usage_refresh: None,
+            dynamic_view: Arc::new(DynamicViewHolder::new(
+                DynamicViewBuilder::new(0)
+                    .signer_factory(Arc::new(TestSigner))
+                    .principal_view(Arc::new(PrincipalView::from_db(&[], Default::default())))
+                    .build(),
+            )),
+            config: Arc::new(cc_lb_config::Config::default()),
+            dynamic_view_rebinder: None,
+            scheduler: None,
+            admin_auth: Arc::new(crate::auth::AdminAuthenticator::new(Vec::new())),
+            start_time: std::time::Instant::now(),
+            event_bus: None,
+            storage_tail: crate::events::storage_tail_channel(),
+            clock,
+            anthropic_org_api: cc_lb_control::anthropic_api_key::AnthropicOrgApi::production()
+                .unwrap(),
+            post_commit_tracker: Default::default(),
+        };
+        let identity = AdminIdentity {
+            authority: "fixture".to_owned(),
+            subject: "fixture".to_owned(),
+            kind: crate::auth::AdminActorKind::Service,
+            provider_id: "fixture".to_owned(),
+            email: None,
+            display_name: None,
+            groups: Vec::new(),
+            expires_at_unix_secs: None,
+        };
+        let state_token = "xai-draft-disconnect";
+        let flow = InFlightPkce {
+            provider: OAuthProvider::Xai,
+            handshake: None,
+            created_at_unix_secs: 140,
+            initiated_by: identity.audit_fields(),
+            target: PkceTarget::PendingDraft { completed: None },
+            device: Some(DeviceState {
+                device_auth_id: "fixture-device".to_owned(),
+                poll_interval_secs: 5,
+                expires_at_unix_secs: 200,
+                ..Default::default()
+            }),
+        };
+        assert!(
+            persist_pkce_flow(&state, storage.as_ref(), state_token, &flow)
+                .await
+                .is_ok()
+        );
+        let tracker = state.post_commit_tracker.clone();
+        let request = tokio::spawn(async move {
+            complete_oauth_draft_at(
+                state,
+                identity,
+                CompleteRequest {
+                    state_token: state_token.to_owned(),
+                    code: None,
+                },
+                endpoint.as_str(),
+                Some(base),
+            )
+            .await
+        });
+        tokio::time::timeout(Duration::from_secs(3), entered.notified())
+            .await
+            .expect("request reached auxiliary enrichment after exchanging the token");
+        request.abort();
+        assert!(request.await.unwrap_err().is_cancelled());
+        release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), tracker.wait_idle())
+            .await
+            .unwrap();
+        let saved = storage
+            .get_pkce_flow(state_token, 140)
+            .await
+            .unwrap()
+            .unwrap();
+        let draft = open_pkce_payload(&aead, &saved).unwrap();
+        let PkceTarget::PendingDraft {
+            completed: Some(completion),
+        } = draft.target
+        else {
+            panic!("disconnect lost the exchanged device grant");
+        };
+        let bundle = completion
+            .encrypted_tokens
+            .decrypt(&aead, Uuid::nil().as_bytes())
+            .unwrap();
+        assert_eq!(bundle.refresh_token, "fixture-refresh");
+        assert!(
+            completion
+                .subscription_metadata_record
+                .raw_bootstrap
+                .as_deref()
+                .unwrap()
+                .contains("SuperGrok")
+        );
+        server.abort();
+    }
 
     use super::{DraftCompletion, oauth_bootstrap_tasks, suggest_name};
 
