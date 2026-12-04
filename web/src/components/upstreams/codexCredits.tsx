@@ -30,6 +30,7 @@ export interface CodexCreditFacts {
   tone: 'danger' | 'ok' | 'neutral';
   statusSource: string;
   balance: string | null;
+  balanceStale: boolean;
   balanceSource: string | null;
   freshnessObservations: readonly Pick<
     QuotaSnapshot,
@@ -316,16 +317,15 @@ export function selectCodexCredits(
       ),
     );
   }
-  if (balanceObservation != null) {
-    freshnessObservations.push(
-      creditFreshnessObservation(
+  const balanceFreshness = balanceObservation
+    ? creditFreshnessObservation(
         balanceObservation.snapshot,
         'balance',
         nowUnixMillis,
         maxStalenessSecs,
-      ),
-    );
-  }
+      )
+    : null;
+  if (balanceFreshness != null) freshnessObservations.push(balanceFreshness);
   return {
     status,
     tone:
@@ -337,6 +337,7 @@ export function selectCodexCredits(
     statusSource,
     freshnessObservations,
     balance: balanceObservation?.snapshot.credits?.balance ?? null,
+    balanceStale: balanceFreshness?.state === 'stale',
     balanceSource: balanceObservation
       ? fieldSourceLabel(
           balanceObservation.snapshot,
@@ -348,42 +349,42 @@ export function selectCodexCredits(
   };
 }
 
-/** Shared facts for Overview and upstream detail: no meter, conversion or inferred eligibility. */
+/** A current value needs no availability label or source caption. */
 export function CodexCreditSummary({ facts }: { facts: CodexCreditFacts }) {
+  const value = formatCreditInteger(facts.balance);
+  const reading = !facts.balanceStale && value !== '—';
+  const status = facts.balanceStale ? 'Stale' : facts.status;
   return (
-    <div
-      className="flex min-w-0 flex-col gap-1.5"
+    <span
+      className="break-all text-body tabular-nums"
       data-testid="codex-credit-facts"
     >
-      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-        <StatusBadge tone={facts.tone} label={facts.status} />
-        <span className="break-all text-body tabular-nums text-text-muted">
-          {facts.balance == null
-            ? 'No balance reported'
-            : `${facts.balance} credits`}
+      {reading ? (
+        value
+      ) : status !== 'Available' && status !== 'Unknown' ? (
+        <StatusBadge
+          tone={status === 'Stale' ? 'neutral' : facts.tone}
+          label={status}
+        />
+      ) : (
+        <span className="text-text-faint">
+          <span aria-hidden="true">—</span>
+          <span className="sr-only">No reading</span>
         </span>
-      </div>
-      <span className="text-caption text-text-muted">
-        Status: {facts.statusSource}
-      </span>
-      {facts.balanceSource != null ? (
-        <span className="text-caption text-text-muted">
-          Balance: {facts.balanceSource}
-        </span>
-      ) : null}
-    </div>
+      )}
+    </span>
   );
 }
 
-/** List-only presentation. The existing detailed credit summary stays intact. */
+/** History and the current balance for the Overview credits column. */
 export const CodexCreditMini = memo(function CodexCreditMini({
   data,
   pending = false,
-  compact = false,
+  balance = null,
 }: {
   data?: CreditMiniData;
   pending?: boolean;
-  compact?: boolean;
+  balance?: string | null;
 }) {
   const { effective: timeZone } = useTimezone();
   const points = useMemo(
@@ -397,13 +398,16 @@ export const CodexCreditMini = memo(function CodexCreditMini({
     [data],
   );
   const latest = data?.history?.latest;
-  const current = latest?.state === 'fresh' ? latest.balance : null;
+  const current =
+    latest == null ? balance : latest.state === 'fresh' ? latest.balance : null;
   const value = formatCreditInteger(current);
   const observed = latest?.observed_at_unix_millis;
   const title =
-    latest?.balance == null
-      ? 'No credit balance reading'
-      : `Recorded balance: ${latest.balance} credits${observed == null ? '' : ` · ${formatInTimezone(observed, timeZone)}`}`;
+    value !== '—'
+      ? `Credits: ${value}${observed == null ? '' : ` · ${formatInTimezone(observed, timeZone)}`}`
+      : latest?.state === 'stale'
+        ? 'Stale credit reading'
+        : 'No credit balance reading';
   const numericPoints = points.filter((point) => point.value != null).length;
   return (
     <span
@@ -411,13 +415,7 @@ export const CodexCreditMini = memo(function CodexCreditMini({
       data-testid="codex-credit-mini"
       title={title}
     >
-      <span
-        className={
-          compact
-            ? 'inline-block h-6 w-12 shrink-0'
-            : 'inline-block h-7 w-20 shrink-0'
-        }
-      >
+      <span className="inline-block h-6 w-12 shrink-0">
         {numericPoints > 0 ? (
           <ResponsiveContainer
             width="100%"
@@ -446,7 +444,7 @@ export const CodexCreditMini = memo(function CodexCreditMini({
                       <span className="block text-text-muted">
                         {formatInTimezone(Number(label) * 1000, timeZone)}
                       </span>
-                      {formatCreditInteger(payload[0].payload.raw)} credits
+                      Credits: {formatCreditInteger(payload[0].payload.raw)}
                     </span>
                   ) : null
                 }
@@ -465,12 +463,12 @@ export const CodexCreditMini = memo(function CodexCreditMini({
           </ResponsiveContainer>
         ) : null}
       </span>
-      {pending && data == null ? (
+      {pending && data == null && balance == null ? (
         <Skeleton as="span" className="inline-block h-3 w-8" />
       ) : (
         <span
           className="max-w-[10ch] truncate text-right"
-          aria-label={`${value} credits`}
+          aria-label={value === '—' ? title : `Credits: ${value}`}
         >
           {value}
         </span>
@@ -491,7 +489,6 @@ export function CodexCreditTotal({ history }: { history?: CreditPoolHistory }) {
         type="button"
         className="inline-flex max-w-full items-baseline gap-1 text-body tabular-nums text-text focus-visible:outline-2 focus-visible:outline-accent"
         data-testid="pool-credit-total"
-        title={point.balance ?? undefined}
       >
         {/* Names the chart's credit line, which has no axis of its own. */}
         <span
@@ -502,7 +499,7 @@ export function CodexCreditTotal({ history }: { history?: CreditPoolHistory }) {
         <span className="min-w-0 break-all font-medium">
           {formatCreditInteger(point.balance)}
         </span>
-        <span className="shrink-0 text-caption text-text-muted">credits</span>
+        <span className="shrink-0 text-caption text-text-muted">Credits</span>
       </button>
     </Hint>
   );

@@ -11,7 +11,7 @@ for (const theme of ['dark', 'light'] as const) {
   for (const width of [390, 768, 1440]) {
     for (const scenario of scenarios) {
       test(
-        `Codex credits: ${scenario.name} at ${width}px ${theme} theme`,
+        `Credits: ${scenario.name} at ${width}px ${theme} theme`,
         async ({ page }, testInfo) => {
           await page.setViewportSize({ width, height: 900 });
           const latestRequests = await installFixtures(
@@ -49,11 +49,12 @@ for (const theme of ['dark', 'light'] as const) {
               chartBox.y + chartBox.height * 0.5,
             );
           }
-          await expect(
-            poolCard.locator('[data-slot="pool-tooltip-row"]').filter({
-              hasText: 'Credits',
-            }),
-          ).toBeVisible();
+          const tooltipCredits = poolCard.locator('[data-slot="pool-tooltip-row"]').filter({
+            hasText: 'Credits',
+          });
+          await expect(tooltipCredits).toBeVisible();
+          await expect(tooltipCredits).not.toContainText(/\d+\.\d+/);
+          await expect(page.getByTestId('pool-quota-captions')).not.toContainText(/snapshots ·|→/);
           await page.screenshot({
             path: testInfo.outputPath('overview.png'),
             fullPage: true,
@@ -77,9 +78,7 @@ for (const theme of ['dark', 'light'] as const) {
           await expect(detail.getByRole('listitem')).toHaveCount(3);
           const facts = page.getByTestId('codex-credit-facts');
           await expect(facts).toHaveCount(1);
-          await expect(
-            facts.getByText(scenario.status, { exact: true }),
-          ).toBeVisible();
+          await expect(facts).toHaveText(scenario.reading);
           await expect(facts.getByRole('meter')).toHaveCount(0);
           await expect(detail.getByRole('meter')).toHaveCount(2);
           await expect(
@@ -89,10 +88,32 @@ for (const theme of ['dark', 'light'] as const) {
             detail.getByRole('meter', { name: '7d', exact: true }),
           ).toHaveAttribute('aria-valuenow', '50');
           await expectNoOverflow(page, 'codex-credit-facts');
+          const history = page.getByRole('region', { name: 'Quota history', exact: true });
+          await expect(history).toBeVisible();
+          await expect(history).not.toContainText('→');
           await page.screenshot({
             path: testInfo.outputPath('detail.png'),
             fullPage: true,
           });
+
+          await page.goto('/upstreams');
+          const row = page.getByRole('list', { name: 'Upstreams', exact: true })
+            .getByRole('button', { name: /Codex credit fixture/ });
+          await expect(row).toBeVisible();
+          await expect(row.getByTestId('codex-credit-mini')).toHaveCount(0);
+          const caption = row.getByTestId('upstream-row-quota');
+          const balance = caption.locator('[data-slot="upstream-row-credits"]');
+          if (scenario.balance == null) {
+            await expect(balance).toHaveCount(0);
+          } else {
+            await expect(balance).toHaveText(`🪙Credits: ${scenario.balance}`);
+            const week = caption.locator('[data-window="7d"]');
+            await expect(week).toContainText('50%');
+            const weekBox = await week.boundingBox();
+            const balanceBox = await balance.boundingBox();
+            expect(balanceBox?.y).toBe(weekBox?.y);
+            expect(balanceBox?.x ?? 0).toBeGreaterThan(weekBox?.x ?? 0);
+          }
         },
       );
     }

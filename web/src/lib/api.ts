@@ -1624,7 +1624,7 @@ export const WINDOW_LABELS: Record<SubscriptionQuotaWindow, string> = {
   '7d_sonnet': '7d (Sonnet)',
   '7d_opus': '7d (Opus)',
   '7d_fable': '7d (Fable)',
-  unified: 'Codex credits',
+  unified: 'Credits',
   overage: 'Extra usage',
 };
 

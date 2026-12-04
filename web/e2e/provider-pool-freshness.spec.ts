@@ -357,12 +357,9 @@ for (const width of [390, 768, 1440]) {
             state === 'numeric-stale' ? 1 : 0,
           );
           if (surface !== 'overview') {
-            const proof = state === 'gap-extended'
-              ? '3 snapshots · 11-11 11:05 → 11-11 11:15'
-              : state === 'recovered'
-                ? '2 snapshots · 11-11 11:58 → 11-11 11:59'
-                : '1 snapshots · 11-11 11:15 → 11-11 11:15';
-            await expect(card.getByTestId('pool-quota-captions')).toContainText(proof);
+            const captions = card.getByTestId('pool-quota-captions');
+            await expect(captions).toContainText('Equal-weighted across upstreams');
+            await expect(captions).not.toContainText(/snapshots ·|→/);
           }
           expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
         }

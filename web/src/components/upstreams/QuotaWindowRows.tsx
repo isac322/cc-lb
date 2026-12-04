@@ -460,8 +460,8 @@ function CodexCreditsRow({
     <div role="listitem" data-window="unified" className={ROW_CLASS}>
       <WindowName
         window="unified"
-        label={label ?? 'Codex credits'}
-        longLabel="Codex credits"
+        label={label ?? windowLabel('unified')}
+        longLabel={windowLabel('unified')}
       />
       <div className="col-start-2 col-span-4 ml-3 min-w-0 @[40rem]:ml-6">
         <CodexCreditSummary facts={facts} />

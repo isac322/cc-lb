@@ -28,18 +28,18 @@ function snapshot(overrides: Partial<QuotaSnapshot>): QuotaSnapshot {
 }
 
 export const scenarios = [
-  { name: 'available', status: 'Available', observations: [snapshot({ credits: credits({ has_credits: true, balance: '62500.0000000000' }) })] },
-  { name: 'unavailable', status: 'Unavailable', observations: [snapshot({ credits: credits({ has_credits: false, balance: '0.0000000000' }) })] },
-  { name: 'unlimited without has_credits', status: 'Unlimited', observations: [snapshot({ credits: credits({ has_credits: false, unlimited: true }) })] },
-  { name: 'fresh header conflicts with API block', status: 'Blocked', observations: [
+  { name: 'available', reading: '142', balance: '142', observations: [snapshot({ credits: credits({ has_credits: true, balance: '142.95' }) })] },
+  { name: 'unavailable', reading: '0', balance: '0', observations: [snapshot({ credits: credits({ has_credits: false, balance: '0.0000000000' }) })] },
+  { name: 'unlimited without has_credits', reading: 'Unlimited', observations: [snapshot({ credits: credits({ has_credits: false, unlimited: true }) })] },
+  { name: 'fresh header conflicts with API block', reading: '21', balance: '21', observations: [
     snapshot({ credits: credits({ limit_reached: true, balance: '20.0000000000' }) }),
     snapshot({ window: 'unified', source: 'header', observed_at_unix_millis: NOW * 1000 + 1000,
       credits: credits({ has_credits: true, balance: '21.0000000000' }) }),
   ] },
-  { name: 'unknown balance', status: 'Unknown', observations: [snapshot({ credits: credits({}) })] },
-  { name: 'stale balance and availability', status: 'Stale', observations: [snapshot({ state: 'stale', age_secs: 600,
+  { name: 'unknown balance', reading: '—No reading', observations: [snapshot({ credits: credits({}) })] },
+  { name: 'stale balance and availability', reading: 'Stale', observations: [snapshot({ state: 'stale', age_secs: 600,
     observed_at_unix_millis: (NOW - 600) * 1000, credits: credits({ has_credits: true, balance: '10.0000000000' }) })] },
-  { name: 'stale header restriction survives API clear', status: 'Unavailable', observations: [
+  { name: 'stale header restriction survives API clear', reading: '9', balance: '9', observations: [
     snapshot({ credits: credits({ has_credits: true, balance: '9.0000000000' }), fallback_available: true }),
     snapshot({ window: 'unified', state: 'stale', source: 'header', fallback_available: false,
       age_secs: 600, observed_at_unix_millis: (NOW - 600) * 1000 }),

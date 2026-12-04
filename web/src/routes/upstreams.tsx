@@ -82,10 +82,7 @@ import {
   type ChartMarker,
 } from '../components/upstreams/buildQuotaChartData';
 import { XaiCreditStrip } from '../components/upstreams/CreditStrip';
-import {
-  CodexCreditMini,
-  selectCodexCredits,
-} from '../components/upstreams/codexCredits';
+import { selectCodexCredits } from '../components/upstreams/codexCredits';
 import {
   isAnthropicBaseUrl,
   usageFixLine,
@@ -121,7 +118,6 @@ import {
 import { UpstreamPlanCaption } from '../components/upstreams/UpstreamPlanCaption';
 import {
   countReconnectNudges,
-  formatQuotaStamp,
   formatSpan,
   UPSTREAM_LATEST_WINDOWS_BY_PROVIDER,
   type UpstreamUsageRow,
@@ -144,8 +140,8 @@ import {
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
 import { getWindowColor } from '../lib/colors';
+import { formatCreditInteger } from '../lib/creditHistory';
 import { fmtChartTooltipTs, formatCount } from '../lib/format';
-import { useTimezone } from '../lib/locale';
 import { isGenerationRequestKind } from '../lib/logRows';
 import {
   classifyOAuthReconnect,
@@ -725,6 +721,14 @@ function UpstreamsPage() {
           const peak =
             peakSnap?.utilization == null ? null : peakSnap.utilization * 100;
           const problem = rowProblem(row);
+          const credits =
+            upstream.enabled && upstream.kind === 'openai_oauth'
+              ? selectCodexCredits(row.windows, row.creditMaxStalenessSecs)
+              : null;
+          const creditValue = formatCreditInteger(
+            credits?.balanceStale ? null : credits?.balance,
+          );
+          const hasCreditValue = creditValue !== '—';
           const facts = oauth
             ? rowWindows.flatMap(([windowName]) => {
                 const snap = row.windows.find((s) => s.window === windowName);
@@ -798,13 +802,7 @@ function UpstreamsPage() {
             ]
               .filter(Boolean)
               .join('\n'),
-            trailing: !upstream.enabled ? null : provider === 'openai' &&
-              oauth ? (
-              <CodexCreditMini
-                data={row.creditHistory}
-                pending={upstreamUsage.creditHistoryPending}
-              />
-            ) : quotaPending ? (
+            trailing: !upstream.enabled ? null : quotaPending ? (
               <Skeleton as="span" className="inline-block h-4 w-8" />
             ) : peakSnap != null && peak != null ? (
               <>
@@ -847,9 +845,13 @@ function UpstreamsPage() {
               upstream.enabled && provider === 'gemini' && oauth,
             captionTrailing: !upstream.enabled ? null : quotaPending ? (
               <Skeleton as="span" className="inline-block h-3 w-24" />
-            ) : oauth && rowWindows.length > 0 ? (
+            ) : oauth && (rowWindows.length > 0 || hasCreditValue) ? (
               <span
-                className={ROW_FACTS_CLASS_BY_COUNT[rowWindows.length]}
+                className={
+                  ROW_FACTS_CLASS_BY_COUNT[
+                    rowWindows.length + (hasCreditValue ? 1 : 0)
+                  ]
+                }
                 data-testid="upstream-row-quota"
               >
                 {rowWindows.map(([windowName, label]) => {
@@ -941,6 +943,17 @@ function UpstreamsPage() {
                     </span>
                   );
                 })}
+                {hasCreditValue ? (
+                  <span
+                    className="inline-flex items-baseline gap-1 whitespace-nowrap text-text-muted"
+                    data-slot="upstream-row-credits"
+                    title={`Credits: ${creditValue}`}
+                  >
+                    <span aria-hidden="true">🪙</span>
+                    <span className="sr-only">Credits: </span>
+                    {creditValue}
+                  </span>
+                ) : null}
               </span>
             ) : null,
           };
@@ -1330,7 +1343,6 @@ export function DetailView({
     }, 60_000);
     return () => clearInterval(interval);
   }, []);
-  const { effective: timeZone } = useTimezone();
   const rangeSecs = useMemo(() => {
     switch (range) {
       case '1h':
@@ -2189,12 +2201,6 @@ export function DetailView({
             </ResponsiveContainer>
           )}
         </div>
-        {quotaHistoryPending ? null : (
-          <p className="mt-3 text-caption text-text-muted">
-            {formatQuotaStamp(seriesSinceUnixSecs, timeZone)} →{' '}
-            {formatQuotaStamp(seriesUntilUnixSecs, timeZone)}
-          </p>
-        )}
       </div>
     </DetailSection>
   );

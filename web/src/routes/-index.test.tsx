@@ -1296,9 +1296,6 @@ describe('Provider pool observation freshness', () => {
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
           ).toBe('40%');
-          if (surface === 'full') {
-            expect(card.textContent).toContain('1 snapshots ·');
-          }
         },
       );
 
@@ -1329,8 +1326,6 @@ describe('Provider pool observation freshness', () => {
               card.querySelector('[data-slot="provider-pool-headline"]')
                 ?.textContent,
             ).toBe('40%used');
-          } else {
-            expect(card.textContent).toContain('1 snapshots ·');
           }
 
           mockProviderReading(window, 40, series, {
@@ -1353,8 +1348,6 @@ describe('Provider pool observation freshness', () => {
               card.querySelector('[data-slot="provider-pool-headline"]')
                 ?.textContent,
             ).toBe('40%used');
-          } else {
-            expect(card.textContent).toContain('1 snapshots ·');
           }
         },
       );
@@ -1420,9 +1413,6 @@ describe('Provider pool observation freshness', () => {
               ?.textContent,
           ).toBe('40%');
           expect(within(card).getByText('Stale reading')).toBeDefined();
-          if (surface === 'full') {
-            expect(card.textContent).toContain('1 snapshots ·');
-          }
         },
       );
 
@@ -1833,8 +1823,8 @@ describe('Overview pool quota usage', () => {
     expect(screen.getByTestId('pool-quota-area-5h').getAttribute('d')).toBe(
       `${snapshot}:24|${initialNow}:24`,
     );
-    expect(screen.getByTestId('pool-quota-captions').textContent).toContain(
-      '1 snapshots ·',
+    expect(screen.getByTestId('pool-quota-captions').textContent).not.toMatch(
+      /snapshots ·|→/,
     );
     const refreshedAggregate = aggregateResponse(refreshedNow, 24);
     const refreshedHistory = poolHistoryResponse(

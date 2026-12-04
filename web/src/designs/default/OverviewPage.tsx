@@ -92,6 +92,7 @@ import {
 import { categoricalColor, getWindowColor } from '../../lib/colors';
 import {
   type CreditPlotRow,
+  formatCreditInteger,
   hasCreditHistory,
   mergeCreditChartRows,
 } from '../../lib/creditHistory';
@@ -157,7 +158,6 @@ import {
   poolQuotaWindowsPresent,
   poolWindowPace,
   poolWindowResets,
-  recordedPoolQuotaChartData,
   visiblePoolQuotaChartData,
 } from '../../routes/-overviewPoolQuota';
 
@@ -1245,7 +1245,6 @@ function ProviderUsageAreas({ provider }: { provider?: ProviderFamily }) {
 type PoolQuotaChartProps = {
   data: PoolQuotaChartRow[];
   creditData?: CreditPlotRow[];
-  snapshots?: PoolQuotaChartRow[];
   rangeStartUnix: number;
   rangeEndUnix: number;
   latest: PoolQuotaLatest;
@@ -1348,13 +1347,6 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
   const weighting =
     aggregate && 'weighting' in aggregate ? aggregate.weighting : 'plan';
   const scopedWindows = windows ?? chart.windows ?? POOL_QUOTA_WINDOWS;
-  const snapshots = chart.snapshots ?? chart.data;
-  const first = snapshots[0];
-  const last = snapshots.at(-1);
-  const proof =
-    first && last
-      ? `${formatCount(snapshots.length)} snapshots · ${formatMonthDayTime(first.unix, timeZone)} → ${formatMonthDayTime(last.unix, timeZone)}`
-      : null;
   return (
     <div aria-busy={loading} className="min-w-0" data-testid="pool-quota-card">
       <UsageBlock
@@ -1427,7 +1419,6 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
                 </span>
               ) : null}
               {provider.stale ? <Badge tone="warn">Stale reading</Badge> : null}
-              {proof ? <span>{proof}</span> : null}
             </>
           )}
         </div>
@@ -1625,9 +1616,10 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
                       Credits
                     </span>
                     <span className="font-medium tabular-nums">
-                      {creditRaw == null
-                        ? '—'
-                        : `${creditRaw} credits${partialCredit ? ` · ${creditContributing}/${creditEligible}` : ''}`}
+                      {formatCreditInteger(creditRaw)}
+                      {partialCredit
+                        ? ` · ${creditContributing}/${creditEligible}`
+                        : ''}
                     </span>
                   </div>
                 ) : null}
@@ -2192,27 +2184,6 @@ export function ProviderOverviewPage({
     () => buildPoolQuotaChartData(normalizedPoolHistoryWindows),
     [normalizedPoolHistoryWindows],
   );
-  const recordedChartData = useMemo(
-    () =>
-      recordedPoolQuotaChartData(
-        chartData,
-        poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
-        poolHistoryNowUnixSecs,
-        { anchorPredecessor: false },
-      ).map((row) => {
-        const sparseRow: PoolQuotaChartRow = { unix: row.unix };
-        for (const window of visiblePoolWindows) {
-          if (window in row) sparseRow[window] = row[window];
-        }
-        return sparseRow;
-      }),
-    [
-      chartData,
-      displayedPoolHistoryRangeSecs,
-      poolHistoryNowUnixSecs,
-      visiblePoolWindows,
-    ],
-  );
   const latestPoolQuotaSnapshotUnixSecs = useMemo(
     () => latestPoolQuotaSnapshotUnix(normalizedPoolHistoryWindows),
     [normalizedPoolHistoryWindows],
@@ -2273,7 +2244,6 @@ export function ProviderOverviewPage({
     () => ({
       data: visibleChartData,
       creditData: creditChartData,
-      snapshots: recordedChartData,
       rangeStartUnix: poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
       rangeEndUnix: poolHistoryNowUnixSecs,
       latest: chartLatest,
@@ -2291,7 +2261,6 @@ export function ProviderOverviewPage({
       liveProviderHistory,
       normalizedPoolHistoryWindows,
       poolHistoryNowUnixSecs,
-      recordedChartData,
       visibleChartData,
       visiblePoolWindows,
     ],

@@ -557,10 +557,10 @@ function WindowCell({
     return (
       <div className="min-w-0" data-testid="usage-cell" data-window="unified">
         <span className="mb-1.5 block text-label text-text-muted @4xl:hidden">
-          Codex credits
+          {windowLabel(windowName)}
         </span>
         <CodexCreditMini
-          compact
+          balance={creditFacts?.balanceStale ? null : creditFacts?.balance}
           data={creditHistory}
           pending={creditHistoryPending}
         />
@@ -1298,7 +1298,7 @@ function UpstreamUsageRows({
   const sameProvider =
     firstProvider !== undefined &&
     sorted.every((row) => providerOf(row.upstream.kind) === firstProvider);
-  // Shared: generic 5h/7d for every provider; the Codex credits column keeps
+  // Shared: generic 5h/7d for every provider; the Credits column keeps
   // its own rule (any OpenAI row while pending, a credit reading once loaded).
   const candidateWindows: readonly UsageWindow[] =
     layout === 'shared'

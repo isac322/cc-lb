@@ -295,7 +295,7 @@ for (const viewport of [VIEWPORTS[0], VIEWPORTS[2]]) {
       await expect.poll(() => slotWindows(row)).toEqual(['5h', '7d']);
       await expect(row.locator('.skeleton')).toHaveCount(6);
     }
-    await expect(page.getByText(/7d \(Fable\)|Codex credits/)).toHaveCount(0);
+    await expect(page.getByText(/7d \(Fable\)|Credits/)).toHaveCount(0);
     await expect(rows.getByRole('meter')).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
   });

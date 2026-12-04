@@ -1121,7 +1121,7 @@ describe('UpstreamUsageTable shared layout', () => {
     ]);
   });
 
-  it('keeps the Codex credits column beside the shared columns', () => {
+  it('keeps the Credits column beside the shared columns', () => {
     const usageData = data([
       ['codex', 'openai_oauth', true, 'active', 0.4, 0.5],
     ]);
@@ -1139,7 +1139,7 @@ describe('UpstreamUsageTable shared layout', () => {
     const { container } = render(
       <UpstreamUsageTable data={usageData} layout="shared" />,
     );
-    expect(headerLabels(container)).toEqual(['5h', '7d', 'Codex credits']);
+    expect(headerLabels(container)).toEqual(['5h', '7d', 'Credits']);
     expect(screen.getByTestId('codex-credit-mini')).toBeTruthy();
   });
 
@@ -1163,7 +1163,7 @@ describe('UpstreamUsageTable shared layout', () => {
       ).toEqual(['5h', '7d']);
     }
     expect(screen.queryByText('7d (Fable)')).toBeNull();
-    expect(screen.queryByText('Codex credits')).toBeNull();
+    expect(screen.queryByText('Credits')).toBeNull();
     expect(screen.queryAllByRole('meter')).toHaveLength(0);
     // Three skeletons per cell: figure, caption, meter.
     expect(container.querySelectorAll('.skeleton')).toHaveLength(2 * 2 * 3);
