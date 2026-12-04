@@ -306,7 +306,7 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
             <div
               className={cx(
                 'relative mt-auto w-full min-w-0',
-                compact ? 'h-40' : 'h-56',
+                compact ? 'h-60' : 'h-56',
               )}
             >
               {loading ? (
