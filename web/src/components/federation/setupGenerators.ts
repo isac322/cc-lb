@@ -212,7 +212,7 @@ export function validateEndpointInput(
   if (/\s/.test(trimmed)) {
     return `${label} must not contain whitespace.`;
   }
-  if (!/^https?:\/\//i.test(trimmed) || trimmed.includes('\\')) {
+  if (!/^https?:\/\/[^/]/i.test(trimmed) || trimmed.includes('\\')) {
     return `${label} must start with https:// (or http:// for loopback hosts).`;
   }
   let parsed: URL;
@@ -639,6 +639,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
 
   const tokenCmd = `cc-lb-auth token --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
   const winTokenCmd = `cc-lb-auth token --config "${winCfg.cmdPath}" --profile "${profileName}"`;
+  const winOmpCmd = `cc-lb-auth token --config ${winCfg.bashExpr} --profile ${shellSingleQuote(profileName)}`;
   const loginCmd = `cc-lb-auth login --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
   const statusCmd = `cc-lb-auth status --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
 
@@ -683,7 +684,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     ...loginSteps,
     `${mergeStep}. Merge client configuration cleanly without deleting unrelated settings (always passing the verified \`--config\` and \`--profile\` flags after \`token\`):`,
     `   - For Claude Code on macOS/Linux, update \`~/.claude/settings.json\` so \`apiKeyHelper\` runs \`${JSON.stringify(tokenCmd)}\` (use full binary path if needed) and \`env.ANTHROPIC_BASE_URL\` is \`${JSON.stringify(proxyUrl)}\`. On Windows (\`%USERPROFILE%\\.claude\\settings.json\`), use \`cmd.exe\` quoting: \`${JSON.stringify(winTokenCmd)}\`.`,
-    `   - For oh-my-pi (19.4.0+), update \`~/.omp/agent/models.yml\` to declare \`api: "anthropic-messages"\` and a \`models\` list (or override an existing built-in provider) with \`apiKey: ${JSON.stringify(`!${tokenCmd}`)}\` (or \`${JSON.stringify(`!${winTokenCmd}`)}\` on Windows) and \`authHeader: true\`.`,
+    `   - For oh-my-pi (19.4.0+), update \`~/.omp/agent/models.yml\` to declare \`api: "anthropic-messages"\` and a \`models\` list (or override an existing built-in provider) with \`apiKey: ${JSON.stringify(`!${tokenCmd}`)}\` (or \`${JSON.stringify(`!${winOmpCmd}`)}\` in embedded Bash on Windows) and \`authHeader: true\`.`,
     `${verifyStep}. Verify end-to-end readiness with \`${statusCmd}\` and report which files were changed.`,
   ].join('\n');
 }
@@ -776,15 +777,21 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
 function resolveWindowsConfigPath(configPath: string): {
   psExpr: string;
   cmdPath: string;
+  bashExpr: string;
   displayPath: string;
 } {
-  const rel = configPath.startsWith('$HOME/')
-    ? configPath.slice('$HOME/'.length).replace(/\//g, '\\')
+  const relForward = configPath.startsWith('$HOME/')
+    ? configPath.slice('$HOME/'.length)
     : null;
-  if (rel && !/[`"$%]/.test(rel)) {
+  const rel = relForward ? relForward.replace(/\//g, '\\') : null;
+  if (rel && relForward && !/[`"$%]/.test(rel)) {
+    const bashExpr = /^[A-Za-z0-9._/-]+$/.test(relForward)
+      ? `"\${USERPROFILE:-$HOME}/${relForward}"`
+      : `"\${USERPROFILE:-$HOME}/"${shellSingleQuote(relForward)}`;
     return {
       psExpr: `Join-Path $env:USERPROFILE ${psSingleQuote(rel)}`,
       cmdPath: `%USERPROFILE%\\${rel}`,
+      bashExpr,
       displayPath: `$env:USERPROFILE\\${rel}`,
     };
   }
@@ -796,12 +803,14 @@ function resolveWindowsConfigPath(configPath: string): {
     return {
       psExpr: psSingleQuote(configPath),
       cmdPath: configPath,
+      bashExpr: shellSingleQuote(configPath),
       displayPath: configPath,
     };
   }
   return {
     psExpr: 'Join-Path $env:USERPROFILE ".config\\cc-lb-auth\\config.toml"',
     cmdPath: '%USERPROFILE%\\.config\\cc-lb-auth\\config.toml',
+    bashExpr: '"${USERPROFILE:-$HOME}/.config/cc-lb-auth/config.toml"',
     displayPath: '$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml',
   };
 }
@@ -861,6 +870,7 @@ export function buildUserManualSnippets(
 
   const explicitTokenCmd = `cc-lb-auth token --config ${cfgShellExpr} ${profFlag}`;
   const winExplicitTokenCmd = `cc-lb-auth token --config "${winCfg.cmdPath}" --profile "${profileName}"`;
+  const winExplicitOmpCmd = `cc-lb-auth token --config ${winCfg.bashExpr} ${profFlag}`;
 
   const claudeCodeJson = JSON.stringify(
     {
@@ -890,7 +900,7 @@ export function buildUserManualSnippets(
     '    api: "anthropic-messages"',
     `    baseUrl: ${tomlQuote(proxyUrl)}`,
     `    apiKey: ${tomlQuote(`!${explicitTokenCmd}`)}`,
-    `    # On native Windows without $HOME, use: apiKey: ${tomlQuote(`!${winExplicitTokenCmd}`)}`,
+    `    # On native Windows (oh-my-pi embedded Bash), use: apiKey: ${tomlQuote(`!${winExplicitOmpCmd}`)}`,
     '    authHeader: true',
     '    models:',
     '      - id: "claude-sonnet-4-5-20250929"',

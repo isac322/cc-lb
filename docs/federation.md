@@ -391,7 +391,7 @@ providers:
     api: "anthropic-messages"
     baseUrl: "https://proxy.example.com"
     apiKey: "!cc-lb-auth token --config \"$HOME/.config/cc-lb-auth/config.toml\" --profile 'default'"
-    # On native Windows without $HOME, use: apiKey: "!cc-lb-auth token --config \"%USERPROFILE%\\.config\\cc-lb-auth\\config.toml\" --profile \"default\""
+    # On native Windows (oh-my-pi embedded Bash), use: apiKey: "!cc-lb-auth token --config \"${USERPROFILE:-$HOME}/.config/cc-lb-auth/config.toml\" --profile 'default'"
     authHeader: true
     models:
       - id: "claude-sonnet-4-5-20250929"

@@ -136,6 +136,9 @@ describe('federation setupGenerators', () => {
       validateEndpointInput('https://proxy.example.com\\bad', 'Proxy URL'),
     ).toMatch(/must start with https:\/\//);
     expect(
+      validateEndpointInput('https:////proxy.example.com', 'Proxy URL'),
+    ).toMatch(/must start with https:\/\//);
+    expect(
       validateEndpointInput('https://proxy.example.com/[1-2]', 'Proxy URL'),
     ).toMatch(/brackets/);
     expect(
@@ -320,6 +323,9 @@ describe('federation setupGenerators', () => {
     const ompSnippet = userSnippets.find((s) => s.id === 'omp')?.code ?? '';
     expect(ompSnippet).toContain(
       '!cc-lb-auth token --config \\"$HOME/.config/cc-lb-auth/work.toml\\" --profile \'team-prod\'',
+    );
+    expect(ompSnippet).toContain(
+      '!cc-lb-auth token --config \\"${USERPROFILE:-$HOME}/.config/cc-lb-auth/work.toml\\" --profile \'team-prod\'',
     );
     const curlSnippet = userSnippets.find((s) => s.id === 'curl')?.code ?? '';
     expect(curlSnippet).toContain('curl -fsS --globoff');
