@@ -53,7 +53,7 @@ export PROXY_URL="https://proxy.example.com"
 # or create a new issuer (use PATCH /admin/v1/federation/issuers/<id> with If-Match W/"<rev>" to update).
 TARGET_URL="https://<team>.cloudflareaccess.com"
 TARGET_NAME="cloudflare-access"
-existing_json="$(curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" "$ADMIN_URL/admin/v1/federation/issuers")"
+existing_json="$(curl -fsS --globoff -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" "$ADMIN_URL/admin/v1/federation/issuers")"
 ISSUER_ID="$(printf '%s\n' "$existing_json" | jq -r --arg url "$TARGET_URL" '.issuers[]? | select(.issuer_url == $url) | .id' | head -n 1)"
 if [ -z "$ISSUER_ID" ]; then
   conflict_url="$(printf '%s\n' "$existing_json" | jq -r --arg name "$TARGET_NAME" --arg url "$TARGET_URL" '.issuers[]? | select(.name == $name and .issuer_url != $url) | .issuer_url' | head -n 1)"
@@ -62,7 +62,7 @@ if [ -z "$ISSUER_ID" ]; then
     exit 1
   fi
   create_resp="$(
-    curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/issuers" \
+    curl -fsS --globoff -X POST "$ADMIN_URL/admin/v1/federation/issuers" \
       -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
       -H "content-type: application/json" \
       -d '{
@@ -80,7 +80,7 @@ if [ -z "$ISSUER_ID" ]; then
   exit 1
 fi
 
-curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
+curl -fsS --globoff -X POST "$ADMIN_URL/admin/v1/federation/rules" \
   -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
   -H "content-type: application/json" \
   -d "{
@@ -101,14 +101,14 @@ curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
   }"
 
 # Inspect signing keys (first key mints automatically on first token exchange).
-curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
+curl -fsS --globoff -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
   "$ADMIN_URL/admin/v1/federation/signing-keys" | jq
 ```
 
 To intentionally rotate or pre-mint an active Ed25519 signing key in a separate step:
 
 ```bash
-curl -fsS -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
+curl -fsS --globoff -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
   "$ADMIN_URL/admin/v1/federation/signing-keys/rotate" | jq '{kid: .signing_key.kid, status: .signing_key.status}'
 ```
 
@@ -241,44 +241,65 @@ assertion_file = "/var/run/secrets/oidc/token"
 
 `cc-lb-auth` requires the subcommand (`login`, `token`, `status`) **before** `--config` and `--profile` flags (`cc-lb-auth <subcommand> --config <path> --profile <name>`).
 
-- **macOS / Linux** (preserves existing directory permissions, writes to a mode-`0600` staged temp file first, and publishes atomically via `set -o noclobber` `O_EXCL` without following symlinks or directories):
+- **macOS / Linux** (preserves existing files and directory permissions, writes to a mode-`0600` staged temp file first, publishes atomically via exact-path POSIX `link`, and separates publication failures from existing destinations):
 
 ```sh
 bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"
 cfg="$HOME/.config/cc-lb-auth/config.toml"
+case "$cfg" in -*) cfg="./$cfg" ;; esac
 cfg_dir="$(dirname "$cfg")"
+publish_atomic() {
+  if command -v link >/dev/null 2>&1; then
+    link "$1" "$2" 2>/dev/null
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c 'import os, sys; os.link(sys.argv[1], sys.argv[2])' "$1" "$2" 2>/dev/null
+  elif command -v perl >/dev/null 2>&1; then
+    perl -e 'link($ARGV[0], $ARGV[1]) or exit 1' "$1" "$2"
+  else
+    return 127
+  fi
+}
 if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then
   echo "Refusing symlink or non-regular path at $cfg" >&2
   exit 1
 fi
-if [ ! -d "$cfg_dir" ]; then
-  (umask 077 && mkdir -p "$cfg_dir")
-fi
-tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"
-if (cat > "$tmp_cfg" <<'EOF'
+if [ -e "$cfg" ]; then
+  echo "Existing $cfg preserved — merge a unique [profiles.<name>] section manually, then verify with: $bin token --config \"$cfg\" --profile <name> >/dev/null && $bin status --config \"$cfg\" --profile <name>"
+else
+  if [ ! -d "$cfg_dir" ]; then
+    (umask 077 && mkdir -p "$cfg_dir")
+  fi
+  tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"
+  if (cat > "$tmp_cfg" <<'EOF'
 default_profile = "default"
 
 [profiles.default]
 proxy_url = "https://proxy.example.com"
 assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
 EOF
-); then
-  chmod 600 "$tmp_cfg"
-  if [ -e "$cfg" ] || [ -L "$cfg" ]; then
-    rm -f "$tmp_cfg"
-    echo "Existing $cfg preserved — merge a unique [profiles.<name>] section manually, then verify with: $bin token --config \"$cfg\" --profile <name> >/dev/null && $bin status --config \"$cfg\" --profile <name>"
-  elif (set -o noclobber; umask 077; cat "$tmp_cfg" > "$cfg") 2>/dev/null; then
-    chmod 600 "$cfg"
-    rm -f "$tmp_cfg"
-    "$bin" token --config "$cfg" --profile default >/dev/null && "$bin" status --config "$cfg" --profile default
+  ); then
+    chmod 600 "$tmp_cfg"
+    if publish_atomic "$tmp_cfg" "$cfg"; then
+      rm -f "$tmp_cfg"
+      "$bin" token --config "$cfg" --profile default >/dev/null && "$bin" status --config "$cfg" --profile default
+    else
+      rc=$?
+      rm -f "$tmp_cfg"
+      if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then
+        echo "Refusing symlink or non-regular path at $cfg" >&2
+        exit 1
+      elif [ -e "$cfg" ]; then
+        echo "Existing $cfg preserved — skipped overwrite and verification."
+      else
+        echo "Failed to publish $cfg (exit $rc)" >&2
+        exit 1
+      fi
+    fi
   else
     rm -f "$tmp_cfg"
-    echo "Existing $cfg (or non-regular path) preserved — skipped overwrite and verification."
+    echo "Failed to stage $cfg" >&2
+    exit 1
   fi
-else
-  rm -f "$tmp_cfg"
-  echo "Failed to stage $cfg" >&2
-  exit 1
 fi
 ```
 
@@ -334,11 +355,24 @@ if ($created) {
 
 ## 5. Connect coding agents and clients
 
-### Claude Code (`~/.claude/settings.json`)
+### Claude Code
+
+- **macOS / Linux (`~/.claude/settings.json`)**:
 
 ```json
 {
-  "apiKeyHelper": "cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default",
+  "apiKeyHelper": "cc-lb-auth token --config \"$HOME/.config/cc-lb-auth/config.toml\" --profile 'default'",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://proxy.example.com"
+  }
+}
+```
+
+- **Windows (`%USERPROFILE%\.claude\settings.json`)** (`cmd.exe` environment expansion and double quoting):
+
+```json
+{
+  "apiKeyHelper": "cc-lb-auth token --config \"%USERPROFILE%\\.config\\cc-lb-auth\\config.toml\" --profile \"default\"",
   "env": {
     "ANTHROPIC_BASE_URL": "https://proxy.example.com"
   }
@@ -356,7 +390,8 @@ providers:
   cc-lb:
     api: "anthropic-messages"
     baseUrl: "https://proxy.example.com"
-    apiKey: "!cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default"
+    apiKey: "!cc-lb-auth token --config \"$HOME/.config/cc-lb-auth/config.toml\" --profile 'default'"
+    # On native Windows without $HOME, use: apiKey: "!cc-lb-auth token --config \"%USERPROFILE%\\.config\\cc-lb-auth\\config.toml\" --profile \"default\""
     authHeader: true
     models:
       - id: "claude-sonnet-4-5-20250929"
@@ -369,11 +404,12 @@ providers:
 
 ### OpenCode, SDKs, and `curl`
 
-Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default)`:
+Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')`:
 
 ```bash
-curl -fsS https://proxy.example.com/v1/messages \
-  -H "Authorization: Bearer $(cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default)" \
+tok="$(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')" && \
+  curl -fsS --globoff https://proxy.example.com/v1/messages \
+  -H "Authorization: Bearer $tok" \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}'

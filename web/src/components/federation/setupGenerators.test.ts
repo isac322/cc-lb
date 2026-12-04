@@ -135,6 +135,12 @@ describe('federation setupGenerators', () => {
     expect(
       validateEndpointInput('https://proxy.example.com\\bad', 'Proxy URL'),
     ).toMatch(/must start with https:\/\//);
+    expect(
+      validateEndpointInput('https://proxy.example.com/[1-2]', 'Proxy URL'),
+    ).toMatch(/brackets/);
+    expect(
+      validateEndpointInput('https://proxy.example.com/{a,b}', 'Proxy URL'),
+    ).toMatch(/brackets/);
   });
 
   test('parseAndValidateMatchClaims rejects unknown keys, malformed JSON, and empty matchers unless allowUnrestricted is checked', () => {
@@ -221,10 +227,13 @@ describe('federation setupGenerators', () => {
       issuer: googleIssuer,
       rule: sampleRule,
     });
-    expect(oidcPrompt).toContain('set -o noclobber');
+    expect(oidcPrompt).toContain('POSIX `link`');
     expect(oidcPrompt).toContain('[IO.File]::Move($tmpCfg, $cfgPath)');
     expect(oidcPrompt).toContain(
       '$env:USERPROFILE\\.config\\cc-lb-auth\\custom.toml',
+    );
+    expect(oidcPrompt).toContain(
+      '%USERPROFILE%\\\\.config\\\\cc-lb-auth\\\\custom.toml',
     );
     expect(oidcPrompt).toContain(
       'cc-lb-auth token --config "$HOME/.config/cc-lb-auth/custom.toml" --profile \'work\' >/dev/null',
@@ -265,9 +274,9 @@ describe('federation setupGenerators', () => {
     });
     const unixCfg = userSnippets.find((s) => s.id === 'config')?.code ?? '';
     expect(unixCfg).toContain('if [ ! -d "$cfg_dir" ]; then');
-    expect(unixCfg).toContain(
-      'elif (set -o noclobber; umask 077; cat "$tmp_cfg" > "$cfg") 2>/dev/null; then',
-    );
+    expect(unixCfg).toContain('if publish_atomic "$tmp_cfg" "$cfg"; then');
+    expect(unixCfg).toContain('link "$1" "$2"');
+    expect(unixCfg).toContain('Failed to publish $cfg');
     expect(unixCfg).toContain('skipped verification.');
     expect(unixCfg).toContain(
       '"$bin" token --config "$cfg" --profile \'team-prod\' >/dev/null',
@@ -303,11 +312,17 @@ describe('federation setupGenerators', () => {
     expect(claudeSnippet).toContain(
       'cc-lb-auth token --config \\"$HOME/.config/cc-lb-auth/work.toml\\" --profile \'team-prod\'',
     );
+    const claudeWinSnippet =
+      userSnippets.find((s) => s.id === 'claude-code-win')?.code ?? '';
+    expect(claudeWinSnippet).toContain(
+      'cc-lb-auth token --config \\"%USERPROFILE%\\\\.config\\\\cc-lb-auth\\\\work.toml\\" --profile \\"team-prod\\"',
+    );
     const ompSnippet = userSnippets.find((s) => s.id === 'omp')?.code ?? '';
     expect(ompSnippet).toContain(
       '!cc-lb-auth token --config \\"$HOME/.config/cc-lb-auth/work.toml\\" --profile \'team-prod\'',
     );
     const curlSnippet = userSnippets.find((s) => s.id === 'curl')?.code ?? '';
+    expect(curlSnippet).toContain('curl -fsS --globoff');
     expect(curlSnippet).toContain(
       'cc-lb-auth token --config "$HOME/.config/cc-lb-auth/work.toml" --profile \'team-prod\'',
     );
@@ -327,6 +342,7 @@ describe('federation setupGenerators', () => {
     ]);
     // Admin REST snippet guards against empty ISSUER_ID and checks exact issuer_url reuse
     expect(adminSnippets[0]?.code).toContain('set -euo pipefail');
+    expect(adminSnippets[0]?.code).toContain('curl -fsS --globoff');
     expect(adminSnippets[0]?.code).toContain('jq -er .id');
     expect(adminSnippets[0]?.code).toContain('select(.issuer_url == $url)');
     expect(adminSnippets[0]?.code).toContain(
@@ -334,9 +350,12 @@ describe('federation setupGenerators', () => {
     );
     // Verification snippet preserves curl exit code with && and excludes rotate POST
     expect(adminSnippets[2]?.code).not.toContain('/signing-keys/rotate');
-    expect(adminSnippets[2]?.code).toContain('resp="$(curl -fsS -X POST');
+    expect(adminSnippets[2]?.code).toContain(
+      'resp="$(curl -fsS --globoff -X POST',
+    );
     expect(adminSnippets[2]?.code).toContain(')" && \\');
     // Deliberate rotation lives in its own snippet
+    expect(adminSnippets[3]?.code).toContain('curl -fsS --globoff -X POST');
     expect(adminSnippets[3]?.code).toContain('/signing-keys/rotate');
   });
 });

@@ -232,6 +232,12 @@ export function validateEndpointInput(
   ) {
     return `${label} must not include a query string or fragment.`;
   }
+  const schemeSep = trimmed.indexOf('://');
+  const pathStart = schemeSep === -1 ? -1 : trimmed.indexOf('/', schemeSep + 3);
+  const rawPath = pathStart === -1 ? '' : trimmed.slice(pathStart);
+  if (/[[\]{}]/.test(rawPath) || /[[\]{}]/.test(parsed.pathname)) {
+    return `${label} path must not contain "[", "]", "{", or "}" brackets.`;
+  }
   if (parsed.protocol === 'https:') {
     return parsed.hostname ? null : `${label} URL is missing a hostname.`;
   }
@@ -622,9 +628,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
   const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.configPath);
   const cfgShellExpr = shellConfigPathExpr(configPath);
-  const winCfgDisplay = configPath.startsWith('$HOME/')
-    ? `$env:USERPROFILE\\${configPath.slice('$HOME/'.length).replace(/\//g, '\\')}`
-    : '$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml';
+  const winCfg = resolveWindowsConfigPath(configPath);
   const configToml = buildAuthCliConfigToml(input).trimEnd();
   const issuerSummary = input.issuer
     ? `${input.issuer.name} (${input.issuer.issuer_url})`
@@ -634,6 +638,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     : 'matching server rule (auto-selected on exchange if omitted)';
 
   const tokenCmd = `cc-lb-auth token --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
+  const winTokenCmd = `cc-lb-auth token --config "${winCfg.cmdPath}" --profile "${profileName}"`;
   const loginCmd = `cc-lb-auth login --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
   const statusCmd = `cc-lb-auth status --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
 
@@ -670,15 +675,15 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     '   - Download `https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.sh` (macOS/Linux, installs to `~/.local/bin`) or `install-auth.ps1` (Windows, installs to `$env:LOCALAPPDATA\\cc-lb-auth\\bin`) to a temporary file, run it, verify `--version`, and delete the temporary installer.',
     '   - If no published `cc-lb-v*` release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet, build from source instead (`cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked`) and confirm `cc-lb-auth --version`.',
     '3. Configure `cc-lb-auth` atomically without clobbering existing files or following symlinks:',
-    `   - Unix path: \`${configPath}\` (only apply \`umask 077\` when creating a missing directory; stage content in a mode-\`0600\` temp file first, then publish with \`set -o noclobber\` \`O_EXCL\` so existing files/symlinks/directories fail safely). Windows PowerShell path: \`${winCfgDisplay}\` (stage complete file and \`Flush($true)\` before atomic \`[IO.File]::Move($tmpCfg, $cfgPath)\`; set user \`CC_LB_AUTH_CONFIG\` or pass \`--config\`).`,
+    `   - Unix path: \`${configPath}\` (check existing path first; apply \`umask 077\` only when creating a missing directory; stage content in a mode-\`0600\` temp file first, then publish atomically with POSIX \`link\` (exact no-replace destination, or Python \`os.link\` / Perl \`link\` fallback) and distinguish publish errors from existing files). Windows PowerShell path: \`${winCfg.displayPath}\` (stage complete file and \`Flush($true)\` before atomic \`[IO.File]::Move($tmpCfg, $cfgPath)\`; set user \`CC_LB_AUTH_CONFIG\` or pass \`--config\`).`,
     `   - If the config file does not exist, create it atomically with the profile below. If it already exists, do NOT run step 4 yet—choose a unique \`--profile\` name if \`[profiles.${profileKey}]\` is already defined, merge that section without duplicating TOML keys, then verify that exact \`--config\` and \`--profile\`.`,
     '```toml',
     configToml,
     '```',
     ...loginSteps,
     `${mergeStep}. Merge client configuration cleanly without deleting unrelated settings (always passing the verified \`--config\` and \`--profile\` flags after \`token\`):`,
-    `   - For Claude Code, update \`~/.claude/settings.json\` so \`apiKeyHelper\` runs \`${JSON.stringify(tokenCmd)}\` (use full binary path if needed) and \`env.ANTHROPIC_BASE_URL\` is \`${JSON.stringify(proxyUrl)}\`.`,
-    `   - For oh-my-pi (19.4.0+), update \`~/.omp/agent/models.yml\` to declare \`api: "anthropic-messages"\` and a \`models\` list (or override an existing built-in provider) with \`apiKey: ${JSON.stringify(`!${tokenCmd}`)}\` and \`authHeader: true\`.`,
+    `   - For Claude Code on macOS/Linux, update \`~/.claude/settings.json\` so \`apiKeyHelper\` runs \`${JSON.stringify(tokenCmd)}\` (use full binary path if needed) and \`env.ANTHROPIC_BASE_URL\` is \`${JSON.stringify(proxyUrl)}\`. On Windows (\`%USERPROFILE%\\.claude\\settings.json\`), use \`cmd.exe\` quoting: \`${JSON.stringify(winTokenCmd)}\`.`,
+    `   - For oh-my-pi (19.4.0+), update \`~/.omp/agent/models.yml\` to declare \`api: "anthropic-messages"\` and a \`models\` list (or override an existing built-in provider) with \`apiKey: ${JSON.stringify(`!${tokenCmd}`)}\` (or \`${JSON.stringify(`!${winTokenCmd}`)}\` on Windows) and \`authHeader: true\`.`,
     `${verifyStep}. Verify end-to-end readiness with \`${statusCmd}\` and report which files were changed.`,
   ].join('\n');
 }
@@ -768,17 +773,37 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
   ].join('\n');
 }
 
-function psConfigPathExpr(configPath: string): string {
+function resolveWindowsConfigPath(configPath: string): {
+  psExpr: string;
+  cmdPath: string;
+  displayPath: string;
+} {
   const rel = configPath.startsWith('$HOME/')
     ? configPath.slice('$HOME/'.length).replace(/\//g, '\\')
     : null;
-  if (rel && !rel.includes('`') && !rel.includes('"') && !rel.includes('$')) {
-    return `Join-Path $env:USERPROFILE ${psSingleQuote(rel)}`;
+  if (rel && !/[`"$%]/.test(rel)) {
+    return {
+      psExpr: `Join-Path $env:USERPROFILE ${psSingleQuote(rel)}`,
+      cmdPath: `%USERPROFILE%\\${rel}`,
+      displayPath: `$env:USERPROFILE\\${rel}`,
+    };
   }
-  if (rel === null && /^[A-Za-z]:\\/.test(configPath)) {
-    return psSingleQuote(configPath);
+  if (
+    rel === null &&
+    /^[A-Za-z]:\\/.test(configPath) &&
+    !/[`"$%]/.test(configPath)
+  ) {
+    return {
+      psExpr: psSingleQuote(configPath),
+      cmdPath: configPath,
+      displayPath: configPath,
+    };
   }
-  return 'Join-Path $env:USERPROFILE ".config\\cc-lb-auth\\config.toml"';
+  return {
+    psExpr: 'Join-Path $env:USERPROFILE ".config\\cc-lb-auth\\config.toml"',
+    cmdPath: '%USERPROFILE%\\.config\\cc-lb-auth\\config.toml',
+    displayPath: '$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml',
+  };
 }
 
 export function buildUserManualSnippets(
@@ -792,7 +817,8 @@ export function buildUserManualSnippets(
   const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.configPath);
   const cfgShellExpr = shellConfigPathExpr(configPath);
-  const winCfgExpr = psConfigPathExpr(configPath);
+  const winCfg = resolveWindowsConfigPath(configPath);
+  const winCfgExpr = winCfg.psExpr;
   const install = buildInstallCommands();
   const configToml = buildAuthCliConfigToml(input).trimEnd();
   const namedProfileToml = configToml.replace(
@@ -834,10 +860,22 @@ export function buildUserManualSnippets(
         ].join('\n');
 
   const explicitTokenCmd = `cc-lb-auth token --config ${cfgShellExpr} ${profFlag}`;
+  const winExplicitTokenCmd = `cc-lb-auth token --config "${winCfg.cmdPath}" --profile "${profileName}"`;
 
   const claudeCodeJson = JSON.stringify(
     {
       apiKeyHelper: explicitTokenCmd,
+      env: {
+        ANTHROPIC_BASE_URL: proxyUrl,
+      },
+    },
+    null,
+    2,
+  );
+
+  const claudeCodeWinJson = JSON.stringify(
+    {
+      apiKeyHelper: winExplicitTokenCmd,
       env: {
         ANTHROPIC_BASE_URL: proxyUrl,
       },
@@ -852,6 +890,7 @@ export function buildUserManualSnippets(
     '    api: "anthropic-messages"',
     `    baseUrl: ${tomlQuote(proxyUrl)}`,
     `    apiKey: ${tomlQuote(`!${explicitTokenCmd}`)}`,
+    `    # On native Windows without $HOME, use: apiKey: ${tomlQuote(`!${winExplicitTokenCmd}`)}`,
     '    authHeader: true',
     '    models:',
     '      - id: "claude-sonnet-4-5-20250929"',
@@ -873,7 +912,7 @@ export function buildUserManualSnippets(
     '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}';
   const curlSnippet = [
     `tok="$(${explicitTokenCmd})" && \\`,
-    `  curl -fsS ${shellSingleQuote(`${proxyUrl}/v1/messages`)} \\`,
+    `  curl -fsS --globoff ${shellSingleQuote(`${proxyUrl}/v1/messages`)} \\`,
     '  -H "Authorization: Bearer $tok" \\',
     '  -H "anthropic-version: 2023-06-01" \\',
     '  -H "content-type: application/json" \\',
@@ -906,38 +945,57 @@ export function buildUserManualSnippets(
       id: 'config',
       title: '2a. Configure ~/.config/cc-lb-auth/config.toml (Unix)',
       subtitle:
-        'Preserves existing directory permissions, stages content with mode 0600, and creates the target only via O_EXCL (noclobber) without following symlinks or directories.',
+        'Preserves existing files and directory permissions, stages content at 0600, publishes atomically via exact-path POSIX link, and separates publication errors from existing files.',
       code: [
         'bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"',
         `cfg=${cfgShellExpr}`,
+        'case "$cfg" in -*) cfg="./$cfg" ;; esac',
         'cfg_dir="$(dirname "$cfg")"',
+        'publish_atomic() {',
+        '  if command -v link >/dev/null 2>&1; then',
+        '    link "$1" "$2" 2>/dev/null',
+        '  elif command -v python3 >/dev/null 2>&1; then',
+        '    python3 -c \'import os, sys; os.link(sys.argv[1], sys.argv[2])\' "$1" "$2" 2>/dev/null',
+        '  elif command -v perl >/dev/null 2>&1; then',
+        '    perl -e \'link($ARGV[0], $ARGV[1]) or exit 1\' "$1" "$2"',
+        '  else',
+        '    return 127',
+        '  fi',
+        '}',
         'if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
         '  echo "Refusing symlink or non-regular path at $cfg" >&2; exit 1',
         'fi',
-        'if [ ! -d "$cfg_dir" ]; then',
-        '  (umask 077 && mkdir -p "$cfg_dir")',
-        'fi',
-        'tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"',
-        'if (cat > "$tmp_cfg" <<\'EOF\'',
+        'if [ -e "$cfg" ]; then',
+        '  echo "Existing $cfg preserved — skipped verification."',
+        `  echo "If [profiles.${profileKey}] already exists, pick a new Profile name above before merging."`,
+        'else',
+        '  if [ ! -d "$cfg_dir" ]; then',
+        '    (umask 077 && mkdir -p "$cfg_dir")',
+        '  fi',
+        '  tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"',
+        '  if (cat > "$tmp_cfg" <<\'EOF\'',
         configToml,
         'EOF',
-        '); then',
-        '  chmod 600 "$tmp_cfg"',
-        '  if [ -e "$cfg" ] || [ -L "$cfg" ]; then',
-        '    rm -f "$tmp_cfg"',
-        '    echo "Existing $cfg preserved — skipped verification."',
-        `    echo "If [profiles.${profileKey}] already exists, pick a new Profile name above before merging."`,
-        '  elif (set -o noclobber; umask 077; cat "$tmp_cfg" > "$cfg") 2>/dev/null; then',
-        '    chmod 600 "$cfg"',
-        '    rm -f "$tmp_cfg"',
+        '  ); then',
+        '    chmod 600 "$tmp_cfg"',
+        '    if publish_atomic "$tmp_cfg" "$cfg"; then',
+        '      rm -f "$tmp_cfg"',
         unixVerifyCreated,
+        '    else',
+        '      rc=$?',
+        '      rm -f "$tmp_cfg"',
+        '      if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
+        '        echo "Refusing symlink or non-regular path at $cfg" >&2; exit 1',
+        '      elif [ -e "$cfg" ]; then',
+        '        echo "Existing $cfg preserved — skipped verification."',
+        '      else',
+        '        echo "Failed to publish $cfg (exit $rc)" >&2; exit 1',
+        '      fi',
+        '    fi',
         '  else',
         '    rm -f "$tmp_cfg"',
-        '    echo "Existing $cfg (or non-regular path) preserved — skipped verification."',
+        '    exit 1',
         '  fi',
-        'else',
-        '  rm -f "$tmp_cfg"',
-        '  exit 1',
         'fi',
         '',
         `# If merging into an existing config.toml, add [profiles.${profileKey}] (choose a unique Profile name above if needed):`,
@@ -995,21 +1053,28 @@ export function buildUserManualSnippets(
       id: 'claude-code',
       title: '3a. Claude Code (~/.claude/settings.json)',
       subtitle:
-        'Targets the selected --config and --profile explicitly via apiKeyHelper (on native Windows shells without $HOME, use the Windows %USERPROFILE% config path).',
+        'macOS / Linux snippet pinning --config and --profile explicitly via apiKeyHelper.',
       code: claudeCodeJson,
     },
     {
+      id: 'claude-code-win',
+      title: '3b. Claude Code (Windows %USERPROFILE%\\.claude\\settings.json)',
+      subtitle:
+        'Windows cmd.exe-compatible quoting with %USERPROFILE% and double-quoted flags matching step 2b.',
+      code: claudeCodeWinJson,
+    },
+    {
       id: 'omp',
-      title: '3b. oh-my-pi (~/.omp/agent/models.yml)',
+      title: '3c. oh-my-pi (~/.omp/agent/models.yml)',
       subtitle:
         'Declares api + models for fresh oh-my-pi 19.4.0+ installs and passes the exact selected --config and --profile.',
       code: ompYaml,
     },
     {
       id: 'curl',
-      title: '3c. Smoke check (curl / OpenCode)',
+      title: '3d. Smoke check (curl / OpenCode)',
       subtitle:
-        'Fetches a short-lived JWT for the selected --config and --profile, preserving CLI failure status before calling curl.',
+        'Fetches a short-lived JWT for the selected --config and --profile, preserving CLI failure status before calling curl (--globoff).',
       code: curlSnippet,
     },
   ];
@@ -1085,7 +1150,7 @@ export function buildAdminManualSnippets(
     `ISSUERS_URL=${shellSingleQuote(issuerEndpoint)}`,
     `TARGET_URL=${shellSingleQuote(issuerUrl)}`,
     `TARGET_NAME=${shellSingleQuote(issuerName)}`,
-    'existing_json="$(curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" "$ISSUERS_URL")"',
+    'existing_json="$(curl -fsS --globoff -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" "$ISSUERS_URL")"',
     'ISSUER_ID="$(printf \'%s\\n\' "$existing_json" | jq -r --arg url "$TARGET_URL" \'.issuers[]? | select(.issuer_url == $url) | .id\' | head -n 1)"',
     'if [ -z "$ISSUER_ID" ]; then',
     '  name_conflict="$(printf \'%s\\n\' "$existing_json" | jq -r --arg name "$TARGET_NAME" --arg url "$TARGET_URL" \'.issuers[]? | select(.name == $name and .issuer_url != $url) | .issuer_url\' | head -n 1)"',
@@ -1093,7 +1158,7 @@ export function buildAdminManualSnippets(
     '    echo "Issuer name $TARGET_NAME already points to $name_conflict; pick a distinct name or migrate explicitly." >&2',
     '    exit 1',
     '  fi',
-    '  create_resp="$(curl -fsS -X POST "$ISSUERS_URL" \\',
+    '  create_resp="$(curl -fsS --globoff -X POST "$ISSUERS_URL" \\',
     '    -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
     '    -H "content-type: application/json" \\',
     `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))})"`,
@@ -1106,7 +1171,7 @@ export function buildAdminManualSnippets(
     '',
     '# Create the mapping rule bound to verified $ISSUER_ID:',
     `rule_body="$(jq -nc --arg issuer_id "$ISSUER_ID" --argjson tpl ${shellSingleQuote(JSON.stringify(rulePayloadForShell))} '$tpl + {issuer_id: $issuer_id}')"`,
-    `curl -fsS -X POST ${shellSingleQuote(rulesEndpoint)} \\`,
+    `curl -fsS --globoff -X POST ${shellSingleQuote(rulesEndpoint)} \\`,
     '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
     '  -H "content-type: application/json" \\',
     '  -d "$rule_body"',
@@ -1151,10 +1216,10 @@ export function buildAdminManualSnippets(
 
   const verifyCurl = [
     '# Inspect signing keys (first key mints automatically on first exchange):',
-    `curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" ${shellSingleQuote(signingKeysEndpoint)} | jq`,
+    `curl -fsS --globoff -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" ${shellSingleQuote(signingKeysEndpoint)} | jq`,
     '',
     '# Exchange an external OIDC/CF JWT and preserve HTTP failure status before filtering:',
-    `resp="$(curl -fsS -X POST ${shellSingleQuote(exchangeEndpoint)} \\`,
+    `resp="$(curl -fsS --globoff -X POST ${shellSingleQuote(exchangeEndpoint)} \\`,
     '  -H "content-type: application/json" \\',
     '  -d \'{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"<external-oidc-jwt>"}\')" && \\',
     "  printf '%s\\n' \"$resp\" | jq '{token_type, expires_in}'",
@@ -1162,7 +1227,7 @@ export function buildAdminManualSnippets(
 
   const rotateCurl = [
     '# Deliberately mint a new active Ed25519 key (demotes previous active key to verify_only):',
-    `curl -fsS -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" ${shellSingleQuote(rotateEndpoint)} | jq '{kid: .signing_key.kid, status: .signing_key.status}'`,
+    `curl -fsS --globoff -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" ${shellSingleQuote(rotateEndpoint)} | jq '{kid: .signing_key.kid, status: .signing_key.status}'`,
   ].join('\n');
 
   return [
