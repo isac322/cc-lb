@@ -465,6 +465,7 @@ const readme = readText('README.md');
 const positioning = readText('positioning.yml');
 requireAllKinds('README control', readme);
 requirePattern('README xAI routes', readme, /`POST \/xai\/v1\/responses`/);
+requirePattern('README xAI WebSocket route', readme, /`GET \/xai\/v1\/responses`/);
 requirePattern('positioning xAI scope', positioning, /`xai_api_key`, `xai_oauth`[^\n]*`\/xai\/v1\/`/);
 requirePattern(
   'README control',

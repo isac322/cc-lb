@@ -1,4 +1,6 @@
 use super::*;
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
+use axum::response::IntoResponse;
 
 pub(super) async fn responses_websocket_handler(
     State(state): State<ProxyState>,
@@ -6,8 +8,16 @@ pub(super) async fn responses_websocket_handler(
     mut headers: HeaderMap,
     provider_scope: Option<Extension<ProviderScope>>,
     codex_backend: Option<Extension<cc_lb_engine::CodexBackendSurface>>,
-    websocket: WebSocketUpgrade,
+    websocket: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response<Body> {
+    let is_xai = provider_scope
+        .as_ref()
+        .is_some_and(|scope| scope.0.0 == cc_lb_domain::Provider::Xai);
+    let websocket = match websocket {
+        Err(rejection) if !is_xai => return rejection.into_response(),
+        other => other,
+    };
+    let upgrade_requested = is_xai && headers.contains_key(http::header::UPGRADE);
     // WebSocket routes intentionally bypass the normal drain middleware.
     // Rejecting before authentication keeps drain probes silent.
     let Some(guard) = state.drain_controller.try_track() else {
@@ -35,6 +45,32 @@ pub(super) async fn responses_websocket_handler(
                 );
         }
     };
+    let websocket = match websocket {
+        Ok(websocket) => websocket,
+        Err(_) if !upgrade_requested => {
+            if let Some(observer) = state.lifecycle.local_observer(uri.path()) {
+                observer.mark_authn_reached();
+                state
+                    .lifecycle
+                    .record_local_auth_succeeded(&auth, &observer);
+                observer.terminate_local(TerminalClassification::OPERATION_NOT_SUPPORTED);
+            }
+            return provider_scope_error_response(
+                cc_lb_domain::Provider::Xai,
+                StatusCode::NOT_FOUND,
+                "operation_not_supported",
+                "GET /v1/responses is not supported by cc-lb yet",
+            );
+        }
+        Err(rejection) => return rejection.into_response(),
+    };
+    if is_xai
+        && let Some(rejection) = state
+            .lifecycle
+            .xai_responses_websocket_upgrade_rejection(&auth)
+    {
+        return rejection;
+    }
     let slots: usize = state
         .websocket_bulkhead_config
         .semaphore_permits
@@ -2345,6 +2381,9 @@ async fn handle_ws_provider_event(
                             }
                         }
                     }
+                    if gateway.closes_with_upstream(connection_id) {
+                        return false;
+                    }
                     dispatches.extend(result.dispatches);
                 }
             }
@@ -2379,6 +2418,9 @@ async fn handle_ws_provider_event(
                         return false;
                     }
                 }
+                if gateway.closes_with_upstream(connection_id) {
+                    return false;
+                }
                 dispatches.extend(result.dispatches);
             }
         }
@@ -2398,6 +2440,9 @@ async fn handle_ws_provider_event(
                 {
                     return false;
                 }
+            }
+            if gateway.closes_with_upstream(connection_id) {
+                return false;
             }
             dispatches.extend(result.dispatches);
         }

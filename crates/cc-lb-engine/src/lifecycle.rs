@@ -49,7 +49,8 @@ pub(crate) use self::limits::{INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES
 use self::routing::{
     FailoverReason, FailoverRouter, FilterPipelineFailure, FilterPipelineResult, RoutedUpstream,
     announce_attempt, emit_route_completed, execute_filter_pipeline, filter_codex_models_catalog,
-    route_for_record, route_info_for_routed, terminal_candidates, upstream_for_record,
+    route_for_record, route_info_for_routed, storage_upstream_kind_label, terminal_candidates,
+    upstream_for_record, upstream_kind_for_candidate,
 };
 pub use self::routing::{native_route_dialect, observe_rate_limits};
 use self::streaming::{
@@ -1034,6 +1035,71 @@ impl Lifecycle {
         );
     }
 
+    /// Reject an xAI upgrade with no connection-eligible upstream. Model and
+    /// routing filters still run when each turn is admitted.
+    pub fn xai_responses_websocket_upgrade_rejection(
+        &self,
+        auth: &crate::Authenticated,
+    ) -> Option<Response<Body>> {
+        let view = self.dynamic_view.load();
+        let allowed = view.principal_view.allowed_upstreams(auth.principal_id());
+        if view.upstreams_snapshot().iter().any(|record| {
+            record.enabled
+                && record.deleted_at_unix_secs.is_none()
+                && allowed.is_some_and(|ids| ids.is_empty() || ids.contains(&record.id))
+                && Self::xai_responses_websocket_eligible(
+                    upstream_kind_for_candidate(record.kind),
+                    record.base_url.as_ref().and_then(Url::host_str),
+                )
+                && self::cache::upstream_credentials_routable(&view, record)
+        }) {
+            return None;
+        }
+        let code = error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER;
+        let message = "no upstream candidates remain after routing filters";
+        if let Some(observer) = self.local_observer("/xai/v1/responses") {
+            observer.mark_authn_reached();
+            observer.set_protocol(cc_lb_request_log::RequestProtocol::Websocket);
+            self.record_local_auth_succeeded(auth, &observer);
+            observer.terminate_failure(InternalFailure {
+                status: StatusCode::SERVICE_UNAVAILABLE,
+                error_code: code,
+                error: InternalError {
+                    stage: InternalErrorStage::Router,
+                    kind: InternalErrorKind::Unavailable,
+                    message: Some(message.to_owned()),
+                },
+            });
+        }
+        Some(provider_error_response(
+            ProviderCapability::XaiResponses,
+            StatusCode::SERVICE_UNAVAILABLE,
+            code,
+            message,
+            None,
+        ))
+    }
+
+    fn xai_responses_websocket_eligible(
+        kind: cc_lb_domain::UpstreamKind,
+        host: Option<&str>,
+    ) -> bool {
+        let host = host.map(|host| host.trim_end_matches('.'));
+        match kind {
+            cc_lb_domain::UpstreamKind::XaiApiKey => host != Some("cli-chat-proxy.grok.com"),
+            cc_lb_domain::UpstreamKind::XaiOauth => host == Some("api.x.ai"),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn xai_websocket_upstream_kind(&self, upstream_id: Uuid) -> Option<&'static str> {
+        let view = self.dynamic_view.load();
+        view.upstreams_snapshot()
+            .iter()
+            .find(|record| record.id == upstream_id && record.kind.provider() == Provider::Xai)
+            .map(|record| storage_upstream_kind_label(record.kind))
+    }
+
     #[allow(clippy::too_many_arguments)]
     /// Route and reserve one logical Responses WebSocket turn.
     ///
@@ -1058,6 +1124,7 @@ impl Lifecycle {
             observer,
             request_id,
             codex_backend,
+            ProviderCapability::OpenaiResponses,
             false,
             false,
             &empty_rate_limited,
@@ -1078,10 +1145,16 @@ impl Lifecycle {
         observer: Option<LifecycleContext>,
         request_id: &str,
         codex_backend: bool,
+        capability: ProviderCapability,
         session_unpinned: bool,
         other_turns_active: bool,
         session_rate_limited_upstreams: &HashSet<Uuid>,
     ) -> Result<PreparedWebSocketTurn, WebSocketError> {
+        let path = if capability == ProviderCapability::XaiResponses {
+            "/xai/v1/responses"
+        } else {
+            "/v1/responses"
+        };
         let span = tracing::info_span!(
             "proxy.responses_websocket.turn",
             cc_lb.request.id = request_id,
@@ -1093,7 +1166,7 @@ impl Lifecycle {
             gen_ai.request.model = tracing::field::Empty,
             gen_ai.request.stream = true,
             http.request.method = "GET",
-            url.path = "/v1/responses",
+            url.path = path,
         );
         let stream_span = tracing::info_span!(
             "proxy.response_stream",
@@ -1155,25 +1228,27 @@ impl Lifecycle {
                 ingress.headers,
                 Some(body.as_ref()),
                 None,
-                Some(ProviderCapability::OpenaiResponses),
+                Some(capability),
                 None,
             );
-            apply_thread_sticky_subagent_latch_async(
-                &self.thread_sticky_subagent_latch,
-                self.thread_sticky_subagent_store.as_deref(),
-                self.clock.as_ref(),
-                &principal.id,
-                Some(body.as_ref()),
-                &mut cache_metadata,
-            )
-            .await;
+            if capability != ProviderCapability::XaiResponses {
+                apply_thread_sticky_subagent_latch_async(
+                    &self.thread_sticky_subagent_latch,
+                    self.thread_sticky_subagent_store.as_deref(),
+                    self.clock.as_ref(),
+                    &principal.id,
+                    Some(body.as_ref()),
+                    &mut cache_metadata,
+                )
+                .await;
+            }
             if let Some(observer) = observer.as_ref() {
                 setup_timings.cache_structure_ms =
                     Some(cache_structure_started.elapsed().as_secs_f64() * 1_000.0);
                 observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::ParseCompleted {
                     event_id: observer.event_id().to_owned(),
                     result: Ok(cc_lb_lifecycle::ParseInfo {
-                        path: "/v1/responses".to_owned(),
+                        path: path.to_owned(),
                         method: "GET".to_owned(),
                         model: body.get("model").and_then(Value::as_str).map(str::to_owned),
                         stream: true,
@@ -1225,6 +1300,7 @@ impl Lifecycle {
                     owner,
                     request_id.to_owned(),
                     codex_backend,
+                    capability,
                     false,
                     session_unpinned,
                     other_turns_active,
@@ -1305,7 +1381,7 @@ impl Lifecycle {
                 &HashSet::new(),
                 None,
                 provider_cache::analyze(
-                    ProviderCapability::OpenaiResponses,
+                    capability,
                     effective_body.as_ref(),
                     &ctx.canonical_model_id,
                     ingress.headers,
@@ -1372,7 +1448,8 @@ impl Lifecycle {
                 upstream_id: selected_id,
                 upstream_name: record.name.clone(),
                 socket_per_lane: record.kind == StorageUpstreamKind::OpenaiOauth,
-                is_api_key: record.kind == StorageUpstreamKind::OpenaiApiKey,
+                is_api_key: upstream_kind_for_candidate(record.kind).credential_kind()
+                    == CredentialKind::ApiKey,
             });
             candidates.extend(
                 pipeline_result
@@ -1541,11 +1618,13 @@ impl Lifecycle {
             upstream_id,
             codex_backend,
             false,
+            ProviderCapability::OpenaiResponses,
         )
         .await
     }
 
     /// Recheck a retained or fallback candidate against the current view.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn validate_websocket_turn_with_policy(
         &self,
         auth: &crate::Authenticated,
@@ -1554,6 +1633,7 @@ impl Lifecycle {
         upstream_id: Uuid,
         codex_backend: bool,
         reject_exhausted_subscription: bool,
+        capability: ProviderCapability,
     ) -> Result<(), WebSocketError> {
         let view = self.dynamic_view.load();
         let empty_rate_limited = HashSet::new();
@@ -1565,6 +1645,7 @@ impl Lifecycle {
             WebSocketTurnOwner::Response(upstream_id),
             next_request_id(),
             codex_backend,
+            capability,
             reject_exhausted_subscription,
             false,
             false,
@@ -1580,17 +1661,14 @@ impl Lifecycle {
         model: &str,
         request_id: String,
         codex_backend: bool,
+        capability: ProviderCapability,
     ) -> (String, RequestContext, Option<String>) {
         let mut downstream_headers = ingress.headers.clone();
         strip_hop_by_hop(&mut downstream_headers);
         strip_ingress_proxy_headers(&mut downstream_headers);
-        let canonical_model = canonical_model_id(Provider::Openai, model).to_owned();
+        let canonical_model = canonical_model_id(capability.provider(), model).to_owned();
         let service_tier = body.get("service_tier").and_then(Value::as_str);
-        let identity = request_identity_metadata(
-            ingress.headers,
-            Some(body),
-            Some(ProviderCapability::OpenaiResponses),
-        );
+        let identity = request_identity_metadata(ingress.headers, Some(body), Some(capability));
         let observed_session_id = identity.observed_session_id;
         let cache_pricing = cache_pricing_summary_for_model_with_estimator(
             cc_lb_pricing::global_catalog(),
@@ -1600,7 +1678,7 @@ impl Lifecycle {
                 estimate_routing_gross_prompt_tokens(
                     Some(body),
                     &canonical_model,
-                    Some(ProviderCapability::OpenaiResponses),
+                    Some(capability),
                     &[],
                 )
             },
@@ -1786,8 +1864,14 @@ impl Lifecycle {
         {
             return false;
         }
-        let (canonical_model, ctx, _) =
-            Self::build_websocket_request_context(ingress, body, model, next_request_id(), true);
+        let (canonical_model, ctx, _) = Self::build_websocket_request_context(
+            ingress,
+            body,
+            model,
+            next_request_id(),
+            true,
+            ProviderCapability::OpenaiResponses,
+        );
         let principal = Principal {
             id: auth.principal_id().to_owned(),
             kind: PrincipalKind::InternalKey,
@@ -1888,6 +1972,7 @@ impl Lifecycle {
             model,
             next_request_id(),
             codex_backend,
+            ProviderCapability::OpenaiResponses,
         );
         let principal = Principal {
             id: auth.principal_id().to_owned(),
@@ -1986,6 +2071,11 @@ impl Lifecycle {
             parsed: Ok(Arc::clone(effective_body)),
             json_parse_ms: 0.0,
         };
+        let capability = if record.kind.provider() == Provider::Xai {
+            ProviderCapability::XaiResponses
+        } else {
+            ProviderCapability::OpenaiResponses
+        };
         let reserve_started = Instant::now();
         let mut active_limit = match self
             .reserve_limit(
@@ -1998,7 +2088,7 @@ impl Lifecycle {
                 || {
                     body_view.limit_request(
                         &ctx.canonical_model_id,
-                        Some(ProviderCapability::OpenaiResponses),
+                        Some(capability),
                         cache_breakpoints,
                         true,
                     )
@@ -2062,6 +2152,11 @@ impl Lifecycle {
                     "selected upstream is unavailable",
                 )
             })?;
+        let capability = if record.kind.provider() == Provider::Xai {
+            ProviderCapability::XaiResponses
+        } else {
+            ProviderCapability::OpenaiResponses
+        };
         let cache_context = prompt_cache_observation_context(
             &view,
             upstream_id,
@@ -2070,7 +2165,7 @@ impl Lifecycle {
             &HashSet::new(),
             None,
             provider_cache::analyze(
-                ProviderCapability::OpenaiResponses,
+                capability,
                 effective_body.as_ref(),
                 &deferred.ctx.canonical_model_id,
                 headers,
@@ -2108,7 +2203,7 @@ impl Lifecycle {
         };
         let limit_request = body_view.limit_request(
             &deferred.ctx.canonical_model_id,
-            Some(ProviderCapability::OpenaiResponses),
+            Some(capability),
             &deferred.cache_breakpoints,
             true,
         );
@@ -2161,6 +2256,7 @@ impl Lifecycle {
         owner: WebSocketTurnOwner,
         request_id: String,
         codex_backend: bool,
+        capability: ProviderCapability,
         reject_exhausted_subscription: bool,
         session_unpinned: bool,
         other_turns_active: bool,
@@ -2219,15 +2315,16 @@ impl Lifecycle {
                 "model is not allowed for this principal",
             ));
         }
+        let is_openai = capability == ProviderCapability::OpenaiResponses;
         let has_connection_owner = matches!(
             owner,
             WebSocketTurnOwner::Response(_) | WebSocketTurnOwner::PrewarmResponse(_)
         );
         let keys = extract_request_affinity_keys_with_scope(
-            ProviderCapability::OpenaiResponses,
+            capability,
             body,
             auth.principal_id(),
-            if has_connection_owner {
+            if is_openai && has_connection_owner {
                 OpenaiResponseReferenceScope::ConnectionLocal
             } else {
                 OpenaiResponseReferenceScope::Durable
@@ -2250,8 +2347,9 @@ impl Lifecycle {
         let mut affinity = match self.resolve_request_affinities_detailed(&keys).await {
             Ok(RequestAffinityOutcome::None) => None,
             Ok(RequestAffinityOutcome::Single(resolved)) => {
-                if self.config.unknown_openai_reasoning
-                    == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
+                if is_openai
+                    && self.config.unknown_openai_reasoning
+                        == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
                     && !has_previous
                 {
                     let pending_digests = collect_openai_pending_reasoning_digests(
@@ -2269,20 +2367,21 @@ impl Lifecycle {
                 Some(resolved)
             }
             Ok(RequestAffinityOutcome::MultipleOwners(multi)) => {
-                let reconcilable = (!has_connection_owner
-                    && !has_previous
-                    && self.is_multi_owner_openai_reasoning_reconcilable(
-                        ProviderCapability::OpenaiResponses,
-                        body,
-                        &multi.matched,
-                    ))
-                    || (codex_backend
-                        && matches!(owner, WebSocketTurnOwner::PrewarmResponse(_))
-                        && self.is_multi_owner_openai_prewarm_reasoning_reconcilable(
-                            ProviderCapability::OpenaiResponses,
+                let reconcilable = is_openai
+                    && ((!has_connection_owner
+                        && !has_previous
+                        && self.is_multi_owner_openai_reasoning_reconcilable(
+                            capability,
                             body,
                             &multi.matched,
-                        ));
+                        ))
+                        || (codex_backend
+                            && matches!(owner, WebSocketTurnOwner::PrewarmResponse(_))
+                            && self.is_multi_owner_openai_prewarm_reasoning_reconcilable(
+                                capability,
+                                body,
+                                &multi.matched,
+                            )));
                 if reconcilable {
                     multi_owner_reasoning = Some(multi);
                     None
@@ -2294,7 +2393,25 @@ impl Lifecycle {
                     ));
                 }
             }
+            Err(failure)
+                if !is_openai
+                    && has_connection_owner
+                    && has_previous
+                    && keys.len() == 1
+                    && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE =>
+            {
+                // A live connection can send its own references, even if xAI
+                // did not persist them. A known different owner still fails closed.
+                None
+            }
             Err(failure) => {
+                if !is_openai {
+                    return Err(WebSocketError::new(
+                        failure.status.as_u16(),
+                        error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                        failure.message,
+                    ));
+                }
                 let allowed_upstreams = view.principal_view.allowed_upstreams(auth.principal_id());
                 let mut has_openai_oauth = false;
                 let mut has_openai_api_key = false;
@@ -2386,22 +2503,25 @@ impl Lifecycle {
                 error,
             ));
         }
-        let (canonical_model, mut ctx, observed_session_id) =
-            Self::build_websocket_request_context(ingress, body, model, request_id, codex_backend);
+        let (canonical_model, mut ctx, observed_session_id) = Self::build_websocket_request_context(
+            ingress,
+            body,
+            model,
+            request_id,
+            codex_backend,
+            capability,
+        );
         let principal = Principal {
             id: auth.principal_id().to_owned(),
             kind: PrincipalKind::InternalKey,
         };
-        let native_cache = provider_cache::analyze(
-            ProviderCapability::OpenaiResponses,
-            body,
-            &canonical_model,
-            ingress.headers,
-        );
+        let native_cache =
+            provider_cache::analyze(capability, body, &canonical_model, ingress.headers);
+        let request_kind = RequestKind::from(capability);
         let native_cache_scores = fetch_provider_native_cache_scores(
             view,
             &principal.id,
-            RequestKind::OpenaiResponses,
+            request_kind,
             &canonical_model,
             native_cache.as_ref(),
             &*self.clock,
@@ -2410,7 +2530,7 @@ impl Lifecycle {
         let mut candidates = build_candidates_with_native_cache_for_bundles(
             view,
             auth.principal_id(),
-            RequestKind::OpenaiResponses,
+            request_kind,
             &[],
             &HashMap::new(),
             None,
@@ -2422,10 +2542,23 @@ impl Lifecycle {
             candidates
                 .retain(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth);
         }
-        let filters = pipeline.filters_for(cc_lb_domain::Provider::Openai);
-        let has_sub_pref = filters
-            .iter()
-            .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
+        if !is_openai {
+            candidates.retain(|candidate| {
+                let base_url = candidate
+                    .base_url
+                    .as_deref()
+                    .and_then(|url| Url::parse(url).ok());
+                Self::xai_responses_websocket_eligible(
+                    candidate.kind,
+                    base_url.as_ref().and_then(Url::host_str),
+                )
+            });
+        }
+        let filters = pipeline.filters_for(capability.provider());
+        let has_sub_pref = is_openai
+            && filters
+                .iter()
+                .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
@@ -2439,12 +2572,9 @@ impl Lifecycle {
                         now_unix_millis,
                     ))
         };
-        let compat_requires_api_key = !codex_backend
-            && !compat_request::api_key_only_features(
-                Some(body),
-                ProviderCapability::OpenaiResponses,
-            )
-            .is_empty();
+        let compat_requires_api_key = is_openai
+            && !codex_backend
+            && !compat_request::api_key_only_features(Some(body), capability).is_empty();
         let explicit_store_true = !codex_backend && request_has_explicit_store_true(Some(body));
         let websocket_filter_error = |failure: &self::routing::FilterPipelineFailure| {
             WebSocketError::new(
@@ -2923,7 +3053,8 @@ impl Lifecycle {
                 }
                 pool
             });
-        let owner_failover_pool = if !has_connection_owner
+        let owner_failover_pool = if is_openai
+            && !has_connection_owner
             && let Some(ref resolved_affinity) = affinity
             && self.config.unavailable_openai_reasoning_owner
                 == cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
@@ -2968,6 +3099,7 @@ impl Lifecycle {
             candidates.retain(|candidate| candidate.upstream_id == target);
         }
         let prewarm_hint_id = if precomputed_ws_result.is_none()
+            && is_openai
             && target.is_none()
             && is_openai_prewarm_request(active_body)
         {
@@ -3453,9 +3585,15 @@ impl Lifecycle {
         candidate: &WebSocketCandidate,
         query: Option<&str>,
     ) -> Result<(Url, HeaderMap), WebSocketError> {
-        self.sign_websocket_connection_with_signer(auth, headers, candidate, query)
-            .await
-            .map(|(url, headers, _, _, _)| (url, headers))
+        self.sign_websocket_connection_with_signer(
+            auth,
+            headers,
+            candidate,
+            query,
+            ProviderCapability::OpenaiResponses,
+        )
+        .await
+        .map(|(url, headers, _, _, _)| (url, headers))
     }
 
     pub(crate) async fn sign_websocket_connection_with_signer(
@@ -3464,6 +3602,7 @@ impl Lifecycle {
         headers: &HeaderMap,
         candidate: &WebSocketCandidate,
         query: Option<&str>,
+        capability: ProviderCapability,
     ) -> Result<(Url, HeaderMap, Arc<dyn Signer>, f64, u64), WebSocketError> {
         let view = self.dynamic_view.load();
         let record = view
@@ -3472,10 +3611,18 @@ impl Lifecycle {
             .find(|record| {
                 record.id == candidate.upstream_id
                     && record.enabled
-                    && matches!(
-                        record.kind,
-                        StorageUpstreamKind::OpenaiApiKey | StorageUpstreamKind::OpenaiOauth
-                    )
+                    && record.deleted_at_unix_secs.is_none()
+                    && if capability == ProviderCapability::XaiResponses {
+                        Self::xai_responses_websocket_eligible(
+                            upstream_kind_for_candidate(record.kind),
+                            record.base_url.as_ref().and_then(Url::host_str),
+                        )
+                    } else {
+                        matches!(
+                            record.kind,
+                            StorageUpstreamKind::OpenaiApiKey | StorageUpstreamKind::OpenaiOauth
+                        )
+                    }
             })
             .ok_or_else(|| {
                 WebSocketError::new(
@@ -3566,12 +3713,14 @@ impl Lifecycle {
             output_item,
             store,
             &[],
+            ProviderCapability::OpenaiResponses,
         )
         .await
     }
 
     /// Persist recognized state (plus any verbatim-accepted pending request keys)
     /// before the gateway exposes the response to another connection.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn bind_websocket_response_with_pending(
         &self,
         auth: &crate::Authenticated,
@@ -3580,12 +3729,14 @@ impl Lifecycle {
         output_item: Option<&Value>,
         store: bool,
         pending_request_keys: &[UpstreamAffinityKey],
+        capability: ProviderCapability,
     ) -> Result<(), WebSocketError> {
         let mut keys = extract_websocket_response_affinity_keys(
+            capability,
             response,
             output_item,
             auth.principal_id(),
-            if store {
+            if store || capability == ProviderCapability::XaiResponses {
                 OpenaiResponseReferenceScope::Durable
             } else {
                 OpenaiResponseReferenceScope::ConnectionLocal
@@ -3600,7 +3751,7 @@ impl Lifecycle {
         })?;
         keys.extend(pending_request_keys.iter().cloned());
         let context = ResponseAffinityContext {
-            capability: ProviderCapability::OpenaiResponses,
+            capability,
             usage_shape: None,
             precomputed_usage: None,
             openai_oauth_sent_service_tier: None,

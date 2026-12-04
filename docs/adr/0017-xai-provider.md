@@ -10,11 +10,15 @@ xAI uses OpenAI-shaped Responses, Chat Completions, and Models APIs, but has sep
 
 Direct probes on December 3, 2026 found that a Grok CLI access token could make Responses, streaming, and Chat Completions requests on both hosts. `api.x.ai` honored `store: true` and accepted response-ID continuation, retrieval, and compaction. `cli-chat-proxy.grok.com` advertised `x-zero-data-retention: true`, forced `store: false`, and rejected those stateful operations. Both hosts accepted replay of encrypted reasoning items. The CLI proxy required `x-grok-client-version`; probes observed a `1.0.13` floor and success with `1.0.100` without other CLI identity headers.
 
+On December 4, `wss://api.x.ai/v1/responses` accepted a Responses WebSocket upgrade and continued an earlier turn on the same socket with `store: true`. The Grok CLI subscription host rejected the upgrade with HTTP `405`.
+
 ## Decision
 
 Add `xai` as a separate provider with `xai_api_key` and `xai_oauth` upstream kinds. Expose authenticated HTTP routes under `/xai/v1/` for Responses, compaction, Chat Completions, and model list/detail. No cross-provider failover. Pin provider-owned state to its owning upstream. Preserve client bodies and relay upstream rejections without stripping state fields. Reuse OpenAI response shapes without applying OpenAI-specific signing or subscription behavior.
 
 Default API keys to `https://api.x.ai/` and OAuth to `https://cli-chat-proxy.grok.com/`, the Grok CLI subscription inference host. Operators can override OAuth `base_url` to `https://api.x.ai/` when the account has access and needs server-side state. OAuth adds `x-grok-client-version: 1.0.100` only when the client omitted it, and relays `426` unchanged.
+
+Expose authenticated Responses WebSocket upgrades at `GET /xai/v1/responses` for `api.x.ai`, not the Grok subscription host. Each connection sends turns serially and stays pinned to its first connected upstream. HTTP and WebSocket continuations share xAI response ownership.
 
 ## Consequences
 

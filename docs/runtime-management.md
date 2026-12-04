@@ -169,6 +169,7 @@ Not yet supported: cachedContents operations other than create, file upload/down
 | Method | Proxy path |
 | --- | --- |
 | POST | `/xai/v1/responses` |
+| GET (WebSocket upgrade) | `/xai/v1/responses` |
 | POST | `/xai/v1/responses/compact` |
 | POST | `/xai/v1/chat/completions` |
 | GET | `/xai/v1/models` |
@@ -185,6 +186,10 @@ Both kinds attach the stored credential with `Authorization: Bearer` and forward
 
 The Grok CLI proxy enforces zero data retention (ZDR): it treats `store: true` as `store: false`, so `previous_response_id`, response retrieval, and compaction do not work there. Clients can replay encrypted reasoning items with `store: false`. cc-lb does not expose response retrieval on either host. The scoped model-detail and compaction routes forward upstream, which can return `404`.
 
+WebSocket mode uses `api.x.ai` by default for `xai_api_key`. An API-key `base_url` override must support the same WebSocket protocol. For `xai_oauth`, set `base_url` to `https://api.x.ai/`. The Grok subscription host cannot upgrade. If the caller has no eligible upstream, cc-lb returns `503 route_no_upstream_after_filter` before upgrading.
+
+Send `response.create` text frames on the upgraded socket. cc-lb relays provider frames unchanged and sends one turn at a time on the same upstream connection. A first-turn `previous_response_id` routes to the upstream that owns it. In tests on 2026-12-04, `api.x.ai` rejected a same-socket `previous_response_id` continuation sent with `store: false`. It returned an untyped `{"error":{...}}` frame, which cc-lb relays unchanged. Use `store: true` to continue a response on the same socket, after reconnecting, or over HTTP.
+
 For `xai_oauth`, cc-lb adds `x-grok-client-version: 1.0.100` only if the client omitted it. It adds no other Grok CLI identification headers. The proxy may return `426` for an outdated version; cc-lb relays it unchanged.
 
 A provider `401` counts as credential rejection. A `400` counts only when its top-level `code` is `"invalid-argument"` and its top-level string `error` starts with `Incorrect API key provided`. Other `400` responses pass through without failover or credential state changes. Rejected OAuth credentials are excluded from routing until reconnected.
@@ -192,6 +197,11 @@ A provider `401` counts as credential rejection. A `400` counts only when its to
 API-key preflight and recheck probe `/v1/models`, then send a minimal `/v1/responses` request with `store: false`. A spending-limit `403` or a `429` reporting zero requests per minute on `api.x.ai` means the key is not funded there.
 
 Metrics and dashboard filters label this provider `xai`. cc-lb records standard request and token rate-limit headers when present. Token-bearing requests are `Unpriced`: cc-lb has no xAI pricing catalog and does not convert `cost_in_usd_ticks`. Neither kind participates in subscription usage polling, quota scheduling, warm-up, cache keepalive, limit resets, or credits tracking.
+
+Client compatibility, measured on 2026-12-04 with real coding-agent sessions through cc-lb:
+
+- OMP works over HTTP with `api: openai-responses` and `baseUrl` set to `<cc-lb>/xai/v1`, on both kinds. Multi-turn sessions with tool calls, subagents, context compaction, and encrypted reasoning replay completed. Over WebSocket (`openaiResponsesWebsockets` with `preferWebsockets`), OMP stalled waiting for the next event, both through cc-lb and directly against `api.x.ai`, so keep OMP on HTTP for xAI.
+- Codex CLI 0.172 is not usable with Grok reasoning models. `api.x.ai` rejects these Codex request shapes, including when cc-lb is not involved: reasoning input items with `content: null`, the `namespace` tool type (MCP servers and multi-agent), the `custom` tool type (`apply_patch`), `web_search.external_web_access`, and `tool_choice` without tools. cc-lb relays these rejections and does not rewrite request bodies.
 
 #### Unsupported operations and body limits
 

@@ -225,6 +225,33 @@ async fn websocket_handshake_responses_provider_401_and_429_preserve_status_and_
 }
 
 #[tokio::test]
+async fn xai_websocket_handshake_preserves_upstream_credential_rejection_status() {
+    for status in [401, 403] {
+        let (url, requests, provider_task) =
+            spawn_http_error_provider(status, r#"{"error":"provider-body-secret"}"#.to_owned())
+                .await;
+        let mut record = websocket_upstream(1, "xai", url);
+        record.kind = UpstreamKind::XaiApiKey;
+        let router = websocket_test_router(vec![record], TerminalStrategy::FirstPick).await;
+        let (address, proxy_task) = spawn_proxy_router(router).await;
+        let (mut client, _) = connect_async(xai_websocket_request(address)).await.unwrap();
+        client
+            .send(UpstreamMessage::Text(
+                r#"{"type":"response.create","model":"grok-4","input":[]}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let error = receive_error(&mut client).await;
+        assert_eq!(error["status"], status);
+        assert_eq!(error["error"]["code"], "upstream_unavailable");
+        assert!(!error.to_string().contains("provider-body-secret"));
+        assert_eq!(requests.load(Ordering::SeqCst), 1);
+        proxy_task.abort();
+        provider_task.abort();
+    }
+}
+
+#[tokio::test]
 async fn websocket_handshake_responses_candidate_loop_falls_back_after_provider_401_and_500() {
     for status in [401, 500] {
         let (first_url, first_requests, first_task) = spawn_http_error_provider(

@@ -287,7 +287,7 @@ cc-lb supports two plugin slot kinds. A wasm artifact may implement one or more 
 | `filter` (xAI) | `cc_lb_filter_xai` | `v3::FilterRequest` | `v2::FilterResponse` | Keep or reject xAI upstream candidates. |
 | `shape` | `cc_lb_{shape,transform_response,transform_sse_event,transform_realtime_frame}_{anthropic,openai,gemini}`<br>`cc_lb_shape_envelope_gemini` | `v2::ShapeRequest`<br>`v2::TransformResponseRequest`<br>`v2::TransformSseEventRequest`<br>`v2::TransformRealtimeFrameRequest`<br>`v2::ShapeEnvelopeGeminiRequest` | `v2::ShapeResponse`<br>`v2::TransformResponseResult`<br>`v2::TransformSseEventResult`<br>`v2::TransformRealtimeFrameResult`<br>`v2::ShapeEnvelopeGeminiResponse` | Provider-specific request, response, streaming, and frame processing. |
 
-Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the existing wire versions. The frame export does not imply that the proxy exposes an xAI WebSocket route.
+Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the existing wire versions. The Responses WebSocket route forwards native xAI frames unchanged and does not invoke these shape or transform hooks.
 
 Before encoding V3 filter (`v3::FilterRequest`) and V2 shape (`v2::ShapeRequest`)
 requests, the host removes:

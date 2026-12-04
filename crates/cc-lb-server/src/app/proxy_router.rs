@@ -26,6 +26,7 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         "/v1/messages" => Some("/v1/messages"),
         "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
         "/v1/responses" => Some("/v1/responses"),
+        "/xai/v1/responses" => Some("/xai/v1/responses"),
         "/v1/models" => Some("/v1/models"),
         "/v1/files" => Some("/v1/files"),
         _ if path.starts_with("/v1/models/") => Some("/v1/models/{id}"),
@@ -226,6 +227,12 @@ pub(super) fn proxy_router(state: ProxyState, timeout_secs: u64) -> Router {
                 .layer(Extension(ProviderScope(cc_lb_domain::Provider::Openai))),
         )
         .nest(
+            "/xai",
+            Router::new()
+                .route("/v1/responses", responses_ws_route())
+                .layer(Extension(ProviderScope(cc_lb_domain::Provider::Xai))),
+        )
+        .nest(
             "/gemini",
             Router::new()
                 .route(
@@ -319,6 +326,12 @@ fn scoped_proxy_routes(
     if provider == Some(cc_lb_domain::Provider::Xai) {
         let routes = Router::new()
             .route("/", any(lifecycle_handler))
+            .route(
+                "/v1/responses",
+                post(lifecycle_handler)
+                    .head(lifecycle_handler)
+                    .fallback(lifecycle_handler),
+            )
             .route("/{*path}", any(lifecycle_handler))
             .with_state(state.clone());
         return wrap_scoped_proxy_routes(routes, state, request_id_state, timeout_secs, provider);

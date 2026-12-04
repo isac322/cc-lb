@@ -216,12 +216,13 @@ pub(crate) fn extract_response_affinity_keys(
 }
 
 pub(crate) fn extract_websocket_response_affinity_keys(
+    capability: ProviderCapability,
     response: &Value,
     output_item: Option<&Value>,
     principal_id: &str,
     response_scope: OpenaiResponseReferenceScope,
 ) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
-    let mut collector = KeyCollector::new(ProviderCapability::OpenaiResponses, principal_id);
+    let mut collector = KeyCollector::new(capability, principal_id);
     collector.response_scope = response_scope;
     collector.openai_response(response)?;
     collector.openai_reasoning_tree(output_item)?;

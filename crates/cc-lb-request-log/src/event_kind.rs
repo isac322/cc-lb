@@ -89,9 +89,11 @@ impl RequestEventKind {
         match path {
             "/v1/messages" => Self::Messages,
             "/v1/messages/count_tokens" | "/v1/responses/input_tokens" => Self::CountTokens,
-            "/v1/responses" | "/v1/responses/compact" | "/v1/realtime" | "/v1/live" => {
-                Self::OpenaiResponses
-            }
+            "/v1/responses"
+            | "/xai/v1/responses"
+            | "/v1/responses/compact"
+            | "/v1/realtime"
+            | "/v1/live" => Self::OpenaiResponses,
             p if p.starts_with("/v1/live/") => Self::OpenaiResponses,
             "/v1/realtime/calls" => Self::Other,
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" => {

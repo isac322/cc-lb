@@ -8756,6 +8756,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
             oauth_ids[1],
             false,
             true,
+            ProviderCapability::OpenaiResponses,
         )
         .await
         .expect_err("unpinned fallback must reject freshly exhausted OAuth candidate");
@@ -8772,6 +8773,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
             oauth_ids[1],
             false,
             false,
+            ProviderCapability::OpenaiResponses,
         )
         .await
         .expect("pinned continuation must still be allowed on exhausted candidate");
