@@ -560,6 +560,74 @@ async fn xai_responses_stream_learns_separate_affinity_and_never_fails_over_on_p
     );
 }
 
+#[tokio::test]
+async fn xai_http_continuation_requires_the_principals_response_binding() {
+    let upstream_id = Uuid::from_u128(20);
+    let mut record = upstream_record(upstream_id, "xai-owner", true);
+    record.kind = UpstreamKind::XaiApiKey;
+    let store = Arc::new(MemoryAffinityStore::default());
+    let response_key = |id| UpstreamAffinityKey {
+        provider: "xai".to_owned(),
+        ..ws1296_openai_key(id)
+    };
+    let foreign_response = response_key("resp-foreign");
+    store.insert(
+        UpstreamAffinityKey {
+            principal_id: "another-principal".to_owned(),
+            ..foreign_response.clone()
+        },
+        upstream_id,
+    );
+    store.insert(
+        UpstreamAffinityKey {
+            kind: UpstreamAffinityKind::OpenaiConversationId,
+            ..response_key("conv-owned")
+        },
+        upstream_id,
+    );
+    store.insert(response_key("resp-owned"), upstream_id);
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Json(json!({"id": "resp-result", "status": "completed"})),
+        ResponseSpec::Json(json!({"id": "resp-compact", "status": "completed"})),
+    ]);
+    let proxy = lifecycle(vec![record], dispatch.clone(), Some(store.clone()));
+    let mut expected = Vec::new();
+    for path in ["/v1/responses", "/v1/responses/compact"] {
+        let mut body = json!({
+            "model": "grok-model",
+            "previous_response_id": "resp-foreign",
+            "conversation": "conv-owned",
+            "input": [],
+        });
+        let rejected = handle_authenticated(
+            &proxy,
+            provider_request(cc_lb_domain::Provider::Xai, path, body.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (
+                rejected.status(),
+                dispatch.call_count(),
+                store.upstream_for(&foreign_response)
+            ),
+            (StatusCode::CONFLICT, expected.len(), None),
+            "a foreign response must neither reach {path} upstream nor acquire a binding"
+        );
+
+        body["previous_response_id"] = json!("resp-owned");
+        let accepted = handle_authenticated(
+            &proxy,
+            provider_request(cc_lb_domain::Provider::Xai, path, body.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(accepted.status(), StatusCode::OK);
+        expected.push((format!("http://xai-owner.local{path}"), body));
+        assert_eq!(dispatch.captured_requests(), expected);
+    }
+}
+
 fn gemini_upstream_record(
     id: Uuid,
     name: &str,

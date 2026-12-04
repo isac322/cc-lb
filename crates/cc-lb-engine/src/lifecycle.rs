@@ -232,8 +232,8 @@ use crate::upstream_affinity::{
     is_openai_codex_ws_previous_response_failover_eligible,
     is_openai_invalid_encrypted_content_http_error, is_openai_reasoning_owner_failover_eligible,
     is_openai_unknown_reasoning_only, openai_reasoning_digests_by_last_occurrence,
-    path_affinity_key, realtime_call_affinity_key, reference_id,
-    request_observes_response_affinity, strip_openai_reasoning_encrypted_items,
+    path_affinity_key, realtime_call_affinity_key, request_observes_response_affinity,
+    required_xai_previous_response_key, strip_openai_reasoning_encrypted_items,
 };
 use crate::usage_decoder::{UsageDecoder, decode_full_body};
 #[cfg(test)]
@@ -748,6 +748,7 @@ impl Lifecycle {
     async fn resolve_request_affinities_detailed(
         &self,
         keys: &[UpstreamAffinityKey],
+        required_key: Option<&UpstreamAffinityKey>,
     ) -> Result<RequestAffinityOutcome, RequestAffinityFailure> {
         if keys.is_empty() {
             return Ok(RequestAffinityOutcome::None);
@@ -776,6 +777,14 @@ impl Lifecycle {
             .iter()
             .map(|binding| (&binding.key, binding))
             .collect();
+        let not_established = || RequestAffinityFailure {
+            status: StatusCode::CONFLICT,
+            error_type: "api_error",
+            message: UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
+        };
+        if required_key.is_some_and(|key| !by_key.contains_key(key)) {
+            return Err(not_established());
+        }
         let mut matched = Vec::with_capacity(bindings.len().min(keys.len()));
         let mut pending_keys = Vec::new();
         let mut first_upstream_id = None;
@@ -807,13 +816,7 @@ impl Lifecycle {
             }
             owner_epoch = Some(binding.owner_epoch);
         }
-        let Some(target_upstream_id) = first_upstream_id else {
-            return Err(RequestAffinityFailure {
-                status: StatusCode::CONFLICT,
-                error_type: "api_error",
-                message: UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
-            });
-        };
+        let target_upstream_id = first_upstream_id.ok_or_else(not_established)?;
         if multiple_owners {
             return Ok(RequestAffinityOutcome::MultipleOwners(
                 MultiOwnerAffinityMatch {
@@ -840,7 +843,7 @@ impl Lifecycle {
         &self,
         keys: &[UpstreamAffinityKey],
     ) -> Result<Option<RequestAffinityResolution>, RequestAffinityFailure> {
-        match self.resolve_request_affinities_detailed(keys).await? {
+        match self.resolve_request_affinities_detailed(keys, None).await? {
             RequestAffinityOutcome::None => Ok(None),
             RequestAffinityOutcome::Single(resolved) => Ok(Some(resolved)),
             RequestAffinityOutcome::MultipleOwners(_) => Err(RequestAffinityFailure {
@@ -2344,23 +2347,13 @@ impl Lifecycle {
         let mut recovery = WsUnknownReasoningRecovery::None;
         let mut multi_owner_reasoning: Option<MultiOwnerAffinityMatch> = None;
         let mut reconciled_body: Option<(Arc<Value>, Bytes)> = None;
-        let mut affinity = match self.resolve_request_affinities_detailed(&keys).await {
+        let required_key = required_xai_previous_response_key(capability, Some(body), &keys);
+        let mut affinity = match self
+            .resolve_request_affinities_detailed(&keys, required_key)
+            .await
+        {
             Ok(RequestAffinityOutcome::None) => None,
             Ok(RequestAffinityOutcome::Single(resolved)) => {
-                // The collector emits the previous-response key first. A match
-                // on another reference does not establish ownership of that ID.
-                if !is_openai
-                    && reference_id(body.get("previous_response_id")).is_some()
-                    && keys
-                        .first()
-                        .is_some_and(|key| resolved.pending_keys.contains(key))
-                {
-                    return Err(WebSocketError::new(
-                        409,
-                        error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
-                        UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
-                    ));
-                }
                 if is_openai
                     && self.config.unknown_openai_reasoning
                         == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
@@ -4239,7 +4232,14 @@ impl Lifecycle {
         let mut unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
         let mut multi_owner_reasoning: Option<MultiOwnerAffinityMatch> = None;
         let resolved_affinity_outcome = match self
-            .resolve_request_affinities_detailed(&request_affinity_keys)
+            .resolve_request_affinities_detailed(
+                &request_affinity_keys,
+                required_xai_previous_response_key(
+                    request_capability,
+                    body_view.value(),
+                    &request_affinity_keys,
+                ),
+            )
             .await
         {
             Ok(RequestAffinityOutcome::None) => Ok(None),

@@ -133,6 +133,24 @@ pub(crate) fn extract_request_affinity_keys_with_scope(
     }
     Ok(collector.keys)
 }
+
+/// xAI continuations must already own their previous response. Other
+/// references may establish affinity, but cannot authorize a continuation.
+pub(crate) fn required_xai_previous_response_key<'a>(
+    capability: ProviderCapability,
+    body: Option<&Value>,
+    keys: &'a [UpstreamAffinityKey],
+) -> Option<&'a UpstreamAffinityKey> {
+    if !matches!(
+        capability,
+        ProviderCapability::XaiResponses | ProviderCapability::XaiResponsesCompact
+    ) {
+        return None;
+    }
+    // The durable Responses collector emits this reference before any others.
+    reference_id(body?.get("previous_response_id"))?;
+    keys.first()
+}
 /// Build the affinity key for a realtime call `Location` header.
 pub(crate) fn realtime_call_affinity_key(
     principal_id: &str,
@@ -495,7 +513,7 @@ fn anthropic_block_file_id<'v>(
     object.get("file_id").and_then(Value::as_str)
 }
 
-pub(crate) fn reference_id(value: Option<&Value>) -> Option<&str> {
+fn reference_id(value: Option<&Value>) -> Option<&str> {
     value
         .and_then(|value| {
             value
