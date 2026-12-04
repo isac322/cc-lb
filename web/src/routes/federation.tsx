@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { FederationSetupPanel } from '../components/federation/FederationSetupPanel';
 import {
   Badge,
   Button,
@@ -186,6 +187,7 @@ export function FederationPage() {
   const issuersQuery = useFederationIssuers();
   const [issuerFilter, setIssuerFilter] = useState('');
   const rulesQuery = useFederationRules(issuerFilter || undefined);
+  const setupRulesQuery = useFederationRules();
   const identitiesQuery = useFederationIdentities();
   const signingKeysQuery = useFederationSigningKeys();
   const principalsQuery = usePrincipals();
@@ -250,6 +252,7 @@ export function FederationPage() {
 
   const issuers = issuersQuery.data?.issuers ?? [];
   const rules = rulesQuery.data?.rules ?? [];
+  const setupRules = setupRulesQuery.data?.rules ?? [];
   const identities = identitiesQuery.data?.identities ?? [];
   const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
   const principals = principalsQuery.data?.principals ?? [];
@@ -1205,6 +1208,8 @@ export function FederationPage() {
           </div>
         )}
       </Section>
+
+      <FederationSetupPanel issuers={issuers} rules={setupRules} />
 
       <Section
         title="External Identities"
