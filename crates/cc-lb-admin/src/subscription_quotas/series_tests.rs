@@ -538,6 +538,7 @@ fn reference_build_series(
                 window,
                 source: query.source_merge,
                 buckets,
+                account_gaps: Vec::new(),
             }
         })
         .collect()

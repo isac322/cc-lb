@@ -1742,6 +1742,8 @@ export interface SeriesMarkerResponse {
   at_unix_secs?: number;
   from_unix_secs?: number;
   to_unix_secs?: number;
+  /** First reading after an xAI account gap, as a 0–1 fraction. */
+  resume_utilization?: number;
 }
 
 export interface SeriesResponseItem {

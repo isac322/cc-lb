@@ -194,6 +194,8 @@ struct SeriesMarkerResponse {
     from_unix_secs: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     to_unix_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resume_utilization: Option<f64>,
 }
 
 fn parse_pool_quota_provider(raw: Option<&str>) -> Result<PoolQuotaProvider, Response> {
@@ -960,7 +962,14 @@ async fn build_series_response(
             .is_some_and(|kind| provider_supports_window(*kind, series.window.as_str()))
     })
     .map(|series| {
-        let markers = build_markers(&series.buckets, bucket_secs);
+        let mut markers = build_markers(&series.buckets, bucket_secs, series.window.is_xai());
+        markers.extend(series.account_gaps.iter().map(|gap| SeriesMarkerResponse {
+            kind: "account_gap".to_owned(),
+            at_unix_secs: None,
+            from_unix_secs: Some((gap.from_unix_millis / 1_000).max(query.since_unix_secs)),
+            to_unix_secs: gap.resume.map(|(at, _)| at / 1_000),
+            resume_utilization: gap.resume.map(|(_, utilization)| utilization),
+        }));
         SeriesResponseItem {
             upstream_id: series.upstream_id.to_string(),
             upstream_name: upstream_names
@@ -968,7 +977,27 @@ async fn build_series_response(
                 .cloned()
                 .unwrap_or_default(),
             window: series.window.as_str().to_owned(),
-            buckets: series.buckets.iter().map(series_bucket_response).collect(),
+            buckets: series
+                .buckets
+                .iter()
+                .map(|bucket| {
+                    let mut response = series_bucket_response(bucket);
+                    // A coarse bucket may contain both edges of an account gap.
+                    // Do not backdate its last sample to before either edge.
+                    let start = bucket.bucket_start_unix_secs.saturating_mul(1_000);
+                    if let Some(at) = bucket.observed_at_unix_millis_last
+                        && series.account_gaps.iter().any(|gap| {
+                            (start < gap.from_unix_millis && gap.from_unix_millis <= at)
+                                || gap
+                                    .resume
+                                    .is_some_and(|(resume, _)| start < resume && resume <= at)
+                        })
+                    {
+                        response.bucket_start_unix_secs = at / 1_000;
+                    }
+                    response
+                })
+                .collect(),
             markers,
         }
     })
@@ -1021,6 +1050,7 @@ async fn build_aggregate_response(
 fn build_markers(
     buckets: &[SubscriptionQuotaBucket],
     bucket_secs: u64,
+    xai: bool,
 ) -> Vec<SeriesMarkerResponse> {
     let observed = buckets
         .iter()
@@ -1031,6 +1061,9 @@ fn build_markers(
         let [previous, current] = pair else {
             continue;
         };
+        if xai && (previous.utilization_last.is_none() || current.utilization_last.is_none()) {
+            continue;
+        }
         if previous.resets_at_unix_secs_last != current.resets_at_unix_secs_last
             && let Some(reset) = previous.resets_at_unix_secs_last
         {
@@ -1039,6 +1072,7 @@ fn build_markers(
                 at_unix_secs: Some(reset),
                 from_unix_secs: None,
                 to_unix_secs: None,
+                resume_utilization: None,
             });
         }
         if let (Some(previous_utilization), Some(current_utilization)) =
@@ -1050,6 +1084,7 @@ fn build_markers(
                 at_unix_secs: Some(current.bucket_start_unix_secs),
                 from_unix_secs: None,
                 to_unix_secs: None,
+                resume_utilization: None,
             });
         }
         let expected_next = previous.bucket_start_unix_secs.saturating_add(bucket_secs);
@@ -1063,6 +1098,7 @@ fn build_markers(
                 at_unix_secs: None,
                 from_unix_secs: Some(expected_next),
                 to_unix_secs: Some(current.bucket_start_unix_secs),
+                resume_utilization: None,
             });
         }
     }

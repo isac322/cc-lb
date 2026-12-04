@@ -660,7 +660,8 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
         return Ok(());
     };
     let fixture = Fixture::create(&url).await?;
-    let storage = PostgresStorage::new(fixture.pool.clone(), Arc::new(SystemClock));
+    let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(1));
+    let storage = PostgresStorage::new(fixture.pool.clone(), clock);
     storage.initialize().await?;
     let result: Result<()> = async {
         let fence = poll_fence_for_kind(&storage, UpstreamKind::XaiOauth).await?;
@@ -749,7 +750,7 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
             oauth_token_generation: upstream.oauth_token_generation,
             ..fence
         };
-        UpstreamStore::update(
+        let replacement = UpstreamStore::update(
             &storage,
             upstream.id,
             upstream.revision,
@@ -786,6 +787,55 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
             })
             .await?;
         assert_eq!(historical, checkpoints);
+        let replacement_fence = SubscriptionQuotaPollFence {
+            oauth_token_generation: replacement.oauth_token_generation,
+            ..fence
+        };
+        let resumed: Vec<_> = readings
+            .into_iter()
+            .map(|reading| SubscriptionQuotaSample {
+                observed_at_unix_millis: 1_000,
+                ingested_at_unix_millis: 1_000,
+                sample_id: Uuid::new_v4(),
+                ..reading
+            })
+            .collect();
+        anyhow::ensure!(
+            storage
+                .record_subscription_quota_poll(&resumed, &replacement_fence)
+                .await?
+        );
+        let history = storage
+            .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
+                upstream_ids: vec![upstream.id],
+                windows: windows.to_vec(),
+                sources: vec![SubscriptionQuotaSource::Api],
+                since_unix_millis: 0,
+                until_unix_millis: 1_001,
+            })
+            .await?;
+        for window in windows {
+            let points: Vec<_> = history
+                .iter()
+                .filter(|sample| sample.window == window)
+                .map(|sample| {
+                    (
+                        sample.changed_at_unix_millis,
+                        sample.utilization,
+                        sample.is_xai_account_boundary(),
+                    )
+                })
+                .collect();
+            anyhow::ensure!(
+                points
+                    == [
+                        (10, Some(0.25), false),
+                        (1_000, None, true),
+                        (1_001, Some(0.25), false)
+                    ],
+                "window {window:?} must retain the boundary and equal reading: {points:?}"
+            );
+        }
         Ok(())
     }
     .await;

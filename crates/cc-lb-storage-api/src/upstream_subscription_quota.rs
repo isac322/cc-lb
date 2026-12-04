@@ -6,6 +6,10 @@ use uuid::Uuid;
 use crate::StorageResult;
 use crate::SubscriptionQuotaCheckpointRangeQuery;
 
+/// Reserved ID for a nullable xAI checkpoint that ends the previous account's history.
+/// Sorting after ordinary sample IDs makes the boundary win ties with old observations.
+pub const XAI_QUOTA_HISTORY_BOUNDARY_ID: Uuid = Uuid::from_u128(u128::MAX);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SubscriptionQuotaWindow {
     #[serde(rename = "5h")]
@@ -135,6 +139,16 @@ impl SubscriptionQuotaWindow {
                 | Self::ThirdPartySevenDay
                 | Self::XaiWeekly
                 | Self::XaiWeeklyGrokBuild
+        )
+    }
+
+    pub const fn is_xai(self) -> bool {
+        matches!(
+            self,
+            Self::XaiWeekly
+                | Self::XaiMonthly
+                | Self::XaiWeeklyGrokBuild
+                | Self::XaiMonthlyGrokBuild
         )
     }
 
@@ -439,6 +453,15 @@ pub struct SubscriptionQuotaSeries {
     pub window: SubscriptionQuotaWindow,
     pub source: SubscriptionQuotaSourceMerge,
     pub buckets: Vec<SubscriptionQuotaBucket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_gaps: Vec<SubscriptionQuotaAccountGap>,
+}
+
+/// Exact edges kept separately from sampled buckets, including the first recovery reading.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionQuotaAccountGap {
+    pub from_unix_millis: u64,
+    pub resume: Option<(u64, f64)>,
 }
 
 /// Allocation-light checkpoint row used to build quota series and aggregates.
@@ -461,6 +484,14 @@ pub struct SubscriptionQuotaSlimCheckpoint {
     pub sample_kind: SubscriptionQuotaSampleKind,
     /// Raw credit state and its field-specific observation evidence.
     pub credits: Option<SubscriptionQuotaCredits>,
+}
+
+impl SubscriptionQuotaSlimCheckpoint {
+    pub fn is_xai_account_boundary(&self) -> bool {
+        self.window.is_xai()
+            && self.source == SubscriptionQuotaSource::Api
+            && self.sample_id == XAI_QUOTA_HISTORY_BOUNDARY_ID
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

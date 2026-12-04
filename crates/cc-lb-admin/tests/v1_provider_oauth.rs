@@ -546,6 +546,15 @@ async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observa
     assert!((used_percent - 14.0).abs() < 1e-9);
 
     let upstream_id = id.parse().expect("upstream UUID");
+    use cc_lb_storage_api::UpstreamSubscriptionQuotaStore;
+    let old_monthly = fixture
+        .storage
+        .list_latest_subscription_quota_for_upstreams(&[upstream_id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sample| sample.window.as_str() == "xai_monthly")
+        .unwrap();
     let upstream = fixture
         .storage
         .get_by_id(upstream_id)
@@ -555,7 +564,9 @@ async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observa
     let mut replacement = fixture.bundle(&upstream);
     replacement.account_id = Some("another-subject".to_owned());
     replacement.access_token = "replacement-access".to_owned();
-    fixture
+    let boundary = NOW + 40;
+    fixture.clock.advance_secs(40);
+    let replacement = fixture
         .storage
         .update(
             upstream_id,
@@ -604,6 +615,67 @@ async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observa
             .all(|entry| entry["latest"]["utilization_percent"].is_null()),
         "replacement must not add the previous account's quota to the current pool: {pool}"
     );
+
+    let resumed = boundary + 120;
+    fixture.clock.advance_secs(120);
+    let reading = cc_lb_storage_api::SubscriptionQuotaSample {
+        sample_id: Uuid::new_v4(),
+        observed_at_unix_millis: resumed * 1_000,
+        ingested_at_unix_millis: resumed * 1_000,
+        ..old_monthly
+    };
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[reading],
+                &cc_lb_control::xai_subscription::xai_quota_fence(&replacement),
+            )
+            .await
+            .unwrap()
+    );
+    let (_, series) = fixture.get(&format!(
+        "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_monthly&source=api&since_unix_secs={}&until_unix_secs={resumed}&bucket_secs=60",
+        NOW - 20,
+    )).await.expect("read xAI quota history after the replacement reports");
+    let buckets = series["series"][0]["buckets"]
+        .as_array()
+        .expect("series buckets");
+    let points: Vec<_> = buckets
+        .iter()
+        .map(|bucket| {
+            (
+                bucket["bucket_start_unix_secs"].as_u64().unwrap(),
+                bucket["utilization_last"].as_f64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        points,
+        [
+            (NOW - 20, Some(0.14)),
+            (boundary, None),
+            (boundary + 60, None),
+            (resumed, Some(0.14)),
+        ],
+        "history must not carry old quota through the import gap or deduplicate the equal new reading"
+    );
+    for (bucket, points) in [(60, 2), (3_600, 2)] {
+        let (_, series) = fixture.get(&format!(
+            "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_monthly&source=api&since_unix_secs={}&until_unix_secs={resumed}&bucket_secs={bucket}&max_points_per_series={points}",
+            NOW - 20,
+        )).await.expect("read downsampled xAI quota history");
+        let item = &series["series"][0];
+        assert!(item["markers"].as_array().unwrap().contains(&json!({
+            "kind": "account_gap",
+            "from_unix_secs": boundary,
+            "to_unix_secs": resumed,
+            "resume_utilization": 0.14,
+        })));
+        if bucket == 3_600 {
+            assert_eq!(item["buckets"][0]["bucket_start_unix_secs"], resumed);
+        }
+    }
 }
 
 #[tokio::test]

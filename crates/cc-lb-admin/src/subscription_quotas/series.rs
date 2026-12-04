@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use cc_lb_storage_api::upstream_subscription_quota::SubscriptionQuotaAccountGap;
 use cc_lb_storage_api::{
     Storage, StorageResult, SubscriptionQuotaBucket, SubscriptionQuotaCheckpointRangeQuery,
     SubscriptionQuotaSeries, SubscriptionQuotaSeriesQuery, SubscriptionQuotaSlimCheckpoint,
@@ -82,6 +83,11 @@ fn build_series(
     groups
         .into_iter()
         .map(|((upstream_id, window), source_checkpoints)| {
+            let account_gaps = if window.is_xai() {
+                account_gaps(&source_checkpoints.api)
+            } else {
+                Vec::new()
+            };
             let buckets = sampled_buckets_from_checkpoints(
                 source_checkpoints,
                 query.bucket_secs.max(1),
@@ -94,9 +100,36 @@ fn build_series(
                 window,
                 source: query.source_merge,
                 buckets,
+                account_gaps,
             }
         })
         .collect()
+}
+
+fn account_gaps(
+    checkpoints: &[SubscriptionQuotaSlimCheckpoint],
+) -> Vec<SubscriptionQuotaAccountGap> {
+    let mut gaps = Vec::new();
+    let mut start = None;
+    for checkpoint in checkpoints {
+        if checkpoint.is_xai_account_boundary() {
+            start.get_or_insert(checkpoint.changed_at_unix_millis);
+        } else if let Some(utilization) = checkpoint.utilization
+            && let Some(from_unix_millis) = start.take()
+        {
+            gaps.push(SubscriptionQuotaAccountGap {
+                from_unix_millis,
+                resume: Some((checkpoint.changed_at_unix_millis, utilization)),
+            });
+        }
+    }
+    if let Some(from_unix_millis) = start {
+        gaps.push(SubscriptionQuotaAccountGap {
+            from_unix_millis,
+            resume: None,
+        });
+    }
+    gaps
 }
 
 struct CheckpointStream {

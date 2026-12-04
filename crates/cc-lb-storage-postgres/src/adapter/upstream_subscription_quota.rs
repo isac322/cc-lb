@@ -352,7 +352,7 @@ async fn insert_checkpoint_if_changed(
     };
     let upgrade_paths_json = encode_upgrade_paths(record.upgrade_paths.as_ref())?;
     let credits_json = encode_credits(record.credits.as_ref())?;
-    let latest = sqlx::query_as::<_, (Vec<u8>, bool)>(
+    let latest = sqlx::query_as::<_, (Vec<u8>, bool, Option<i64>)>(
         r#"SELECT semantic_fingerprint,
                   status IS NOT DISTINCT FROM $4::text
                   AND resets_at_unix_secs IS NOT DISTINCT FROM $5::bigint
@@ -370,6 +370,7 @@ async fn insert_checkpoint_if_changed(
                   AND (utilization IS NOT DISTINCT FROM $17::double precision
                        OR (utilization IS NOT NULL AND $17::double precision IS NOT NULL
                            AND ABS(utilization - $17) < 0.001)) AS within_deadband
+                  , CASE WHEN sample_id = $19 THEN changed_at_unix_millis END
            FROM upstream_subscription_quota_checkpoints_v1
            WHERE upstream_id = $1 AND "window" = $2 AND source = $3
            ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1"#,
@@ -397,6 +398,9 @@ async fn insert_checkpoint_if_changed(
     .bind(credits_json.as_deref())
     .bind(record.utilization)
     .bind(credit_state)
+    .bind(record.window.is_xai().then_some(
+        cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID,
+    ))
     .fetch_optional(&mut *conn)
     .await
     .map_err(map_sqlx_error)?;
@@ -404,7 +408,7 @@ async fn insert_checkpoint_if_changed(
     if !credit_change
         && (latest
             .as_ref()
-            .is_some_and(|(fingerprint, within_deadband)| {
+            .is_some_and(|(fingerprint, within_deadband, _)| {
                 fingerprint.as_slice() == &record.semantic_fingerprint.as_bytes()[..]
                     || *within_deadband
             })
@@ -428,7 +432,7 @@ async fn insert_checkpoint_if_changed(
     .bind(u64_to_i64(
         record.changed_at_unix_millis,
         "subscription quota checkpoint changed_at_unix_millis",
-    )?)
+    )?.max(latest.as_ref().and_then(|(_, _, boundary)| *boundary).map_or(0, |at| at.saturating_add(1))))
     .bind(record.sample_id)
     .bind(&record.semantic_fingerprint.as_bytes()[..])
     .bind(record.sample_kind.as_str())

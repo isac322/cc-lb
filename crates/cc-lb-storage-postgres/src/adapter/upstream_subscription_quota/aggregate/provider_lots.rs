@@ -137,6 +137,15 @@ fn lots_for_group(
         while let Some(checkpoint) = checkpoints.get(index)
             && quota_bucket_start(checkpoint.changed_at_unix_millis) == bucket_start
         {
+            if checkpoint.is_xai_account_boundary()
+                && let Some(completed) = cycle.take()
+            {
+                lots.push(lot_from_cycle(
+                    context,
+                    &completed,
+                    completed.last.bucket_start_unix_secs,
+                ));
+            }
             latest_by_source[source_index(checkpoint.source)] = Some(checkpoint);
             index += 1;
         }

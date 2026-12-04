@@ -95,13 +95,22 @@ export function seriesHasInRangeData(
   return series.some(
     (item) =>
       item.window === window &&
-      item.buckets.some(
+      (item.buckets.some(
         (bucket) =>
           bucket.bucket_start_unix_secs >= sinceUnixSecs &&
           (!requireUtilization ||
             (bucket.utilization_last != null &&
               Number.isFinite(bucket.utilization_last))),
-      ),
+      ) ||
+        (requireUtilization &&
+          item.markers.some(
+            (marker) =>
+              marker.kind === 'account_gap' &&
+              marker.to_unix_secs != null &&
+              marker.to_unix_secs >= sinceUnixSecs &&
+              marker.resume_utilization != null &&
+              Number.isFinite(marker.resume_utilization),
+          ))),
   );
 }
 
