@@ -239,6 +239,7 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
         provider,
     } = params;
     let weighting = pool_provider_weighting(provider);
+    let xai = provider == PoolQuotaProvider::Xai;
     let provider_kind = pool_provider_kind(provider);
     let now_unix_millis = now_unix_millis(clock);
     let now_unix_secs = now_unix_millis / 1_000;
@@ -255,12 +256,6 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
         .copied()
         .filter(|window| window_secs(*window).is_some())
         .collect::<Vec<_>>();
-    let query_start = duration_windows
-        .iter()
-        .filter_map(|window| window_secs(*window))
-        .map(|secs| cc_window_bounds(now_unix_secs, secs).0)
-        .min()
-        .unwrap_or(now_unix_secs);
     let upstream_by_id = upstreams
         .iter()
         .map(|upstream| (upstream.id, upstream))
@@ -281,9 +276,17 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let capacity_ratios =
         capacity_ratios_by_upstream(&subscription_metadata, &organization_metadata);
 
-    let provider_lots = if upstreams.is_empty() || duration_windows.is_empty() {
+    // xAI checkpoints have ordering timestamps, not the observation timestamps
+    // used to accept current readings. Its current lots come from durable latest.
+    let provider_lots = if xai || upstreams.is_empty() || duration_windows.is_empty() {
         Vec::new()
     } else {
+        let query_start = duration_windows
+            .iter()
+            .filter_map(|window| window_secs(*window))
+            .map(|secs| cc_window_bounds(now_unix_secs, secs).0)
+            .min()
+            .unwrap_or(now_unix_secs);
         storage
             .list_subscription_quota_provider_lots(SubscriptionQuotaProviderLotQuery {
                 upstream_ids: upstreams.iter().map(|upstream| upstream.id).collect(),
@@ -312,11 +315,15 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let mut current_observations = HashMap::new();
     let mut absent_windows = HashSet::new();
     for upstream in &upstreams {
-        let snapshots = dynamic_view.subscription_quota_cache.snapshot_for_upstream(
-            upstream.id,
-            now_unix_millis,
-            max_staleness_secs,
-        );
+        let snapshots = if xai {
+            Vec::new()
+        } else {
+            dynamic_view.subscription_quota_cache.snapshot_for_upstream(
+                upstream.id,
+                now_unix_millis,
+                max_staleness_secs,
+            )
+        };
         for window in &windows {
             let key = (upstream.id, *window);
             if let Some(observation) = current_quota_observation(
@@ -402,7 +409,8 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
             ));
     }
     for sample in &durable_latest {
-        if sample.sample_kind != SubscriptionQuotaSampleKind::Sample
+        if xai
+            || sample.sample_kind != SubscriptionQuotaSampleKind::Sample
             || !allowed_sources.contains(&sample.source)
             || !windows.contains(&sample.window)
         {
@@ -904,11 +912,15 @@ pub fn current_quota_observation(
             .get(&key)
             .into_iter()
             .flat_map(|samples| samples.iter().copied().flatten()),
-        snapshots.iter().find(|snapshot| {
-            snapshot.window == key.1.as_str()
-                && snapshot.state != SubscriptionQuotaDataState::Unobserved
-                && snapshot_matches_source(snapshot, source)
-        }),
+        if key.1.is_xai() {
+            None
+        } else {
+            snapshots.iter().find(|snapshot| {
+                snapshot.window == key.1.as_str()
+                    && snapshot.state != SubscriptionQuotaDataState::Unobserved
+                    && snapshot_matches_source(snapshot, source)
+            })
+        },
         now_unix_millis,
         max_staleness_secs,
     )
@@ -952,13 +964,8 @@ pub async fn build_provider_pool_quota_snapshots(
             .list_latest_subscription_quota_for_upstreams(&ids)
             .await?
     };
-    let mut durable_by_window = HashMap::with_capacity(durable.len());
-    for sample in &durable {
-        let slots = durable_by_window
-            .entry((sample.upstream_id, sample.window))
-            .or_insert([None; 2]);
-        slots[usize::from(sample.source == SubscriptionQuotaSource::Api)] = Some(sample);
-    }
+    let source = SubscriptionQuotaSourceMerge::Merged;
+    let durable_by_window = index_current_quota_samples(&durable, &sources_for_merge(source));
     let now = now_unix_millis(clock);
     let computed_at_unix_millis = i64::try_from(now).unwrap_or(i64::MAX);
     let view = dynamic_view.load();
@@ -989,21 +996,22 @@ pub async fn build_provider_pool_quota_snapshots(
         })
         .collect::<Vec<_>>();
     for upstream in upstreams {
-        let cached = view.subscription_quota_cache.snapshot_for_upstream(
-            upstream.id,
-            now,
-            max_staleness_secs,
-        );
+        let cached = if provider == PoolQuotaProvider::Xai {
+            Vec::new()
+        } else {
+            view.subscription_quota_cache.snapshot_for_upstream(
+                upstream.id,
+                now,
+                max_staleness_secs,
+            )
+        };
         for snapshot in &mut snapshots {
             let record = &mut snapshot.record;
-            let observation = provider_pool_observation(
-                durable_by_window
-                    .get(&(upstream.id, record.window))
-                    .into_iter()
-                    .flat_map(|samples| samples.iter().copied().flatten()),
-                cached
-                    .iter()
-                    .find(|candidate| candidate.window == record.window.as_str()),
+            let observation = current_quota_observation(
+                &durable_by_window,
+                (upstream.id, record.window),
+                &cached,
+                source,
                 now,
                 max_staleness_secs,
             );

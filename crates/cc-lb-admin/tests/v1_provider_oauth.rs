@@ -679,6 +679,126 @@ async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observa
 }
 
 #[tokio::test]
+async fn xai_current_pool_uses_the_accepted_latest_reading_not_checkpoint_time() {
+    use cc_lb_storage_api::{
+        SubscriptionQuotaSample, SubscriptionQuotaSampleKind, UpstreamSubscriptionQuotaStore,
+        UpstreamUpdate,
+    };
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let upstream = fixture.existing(UpstreamKind::XaiOauth, "Grok").await;
+    let id = upstream.id;
+    fixture.clock.advance(std::time::Duration::from_millis(800));
+    let boundary = NOW * 1_000 + 800;
+    let window = "xai_weekly_grok_build";
+    let sample = |at, utilization| -> SubscriptionQuotaSample {
+        serde_json::from_value(json!({
+            "upstream_id": id,
+            "window": window,
+            "source": "api",
+            "sample_kind": "sample",
+            "sample_id": Uuid::new_v4(),
+            "observed_at_unix_millis": at,
+            "ingested_at_unix_millis": at,
+            "utilization": utilization,
+            "resets_at_unix_secs": NOW + 7_200,
+        }))
+        .unwrap()
+    };
+    let fence = cc_lb_control::xai_subscription::xai_quota_fence(&upstream);
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[sample(boundary - 200, 0.2)], &fence)
+            .await
+            .unwrap()
+    );
+    let mut bundle = fixture.bundle(&upstream);
+    bundle.account_id = Some("replacement".to_owned());
+    let replacement = fixture
+        .storage
+        .update(
+            id,
+            upstream.revision,
+            UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: AeadEncryptedField::encrypt(&fixture.aead, &bundle, id.as_bytes())
+                        .unwrap(),
+                    never_refresh: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let fence = cc_lb_control::xai_subscription::xai_quota_fence(&replacement);
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[sample(boundary - 50, 0.25), sample(boundary - 40, 0.5)],
+                &fence,
+            )
+            .await
+            .unwrap()
+    );
+    fixture.clock.advance_secs(1);
+    let aggregate_url =
+        format!("/admin/v1/subscription-quotas/aggregate?provider=xai&windows={window}");
+    let latest_url = format!(
+        "/admin/v1/subscription-quotas/latest?upstream_ids={id}&windows={window}&source=api"
+    );
+    let history_url =
+        format!("/admin/v1/subscription-quotas/pool-history?provider=xai&windows={window}");
+    let (_, active) = fixture.get(&aggregate_url).await.unwrap();
+    assert_eq!(active["windows"][0]["utilization"], 0.5);
+
+    let absent = SubscriptionQuotaSample {
+        sample_kind: SubscriptionQuotaSampleKind::Absent,
+        utilization: None,
+        resets_at_unix_secs: None,
+        ..sample(boundary + 1, 0.0)
+    };
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[absent], &fence)
+            .await
+            .unwrap()
+    );
+    let (_, latest) = fixture.get(&latest_url).await.unwrap();
+    assert_eq!(
+        latest["upstreams"][0]["windows"][0]["state"], "absent",
+        "{latest}"
+    );
+    let (_, history) = fixture.get(&history_url).await.unwrap();
+    assert_eq!(
+        history["windows"][0]["latest"]["contributing_upstreams"], 0,
+        "{history}"
+    );
+    let (_, aggregate) = fixture.get(&aggregate_url).await.unwrap();
+    assert_eq!(aggregate["windows"], json!([]), "{aggregate}");
+
+    // This change is below the checkpoint deadband, but it is the current value.
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[sample(boundary + 2, 0.5005)], &fence)
+            .await
+            .unwrap()
+    );
+    let (_, aggregate) = fixture.get(&aggregate_url).await.unwrap();
+    assert_eq!(
+        aggregate["windows"][0]["utilization"], 0.5005,
+        "{aggregate}"
+    );
+    let (_, history) = fixture.get(&history_url).await.unwrap();
+    assert_eq!(
+        history["windows"][0]["latest"]["contributing_upstreams"], 1,
+        "{history}"
+    );
+}
+
+#[tokio::test]
 async fn xai_quota_history_does_not_infer_resets_across_an_account_gap() {
     use cc_lb_storage_api::{
         SubscriptionQuotaSample, UpstreamSubscriptionQuotaStore, UpstreamUpdate,

@@ -56,6 +56,7 @@ export function buildQuotaChartData(
         bucket.utilization_last == null ? null : bucket.utilization_last * 100;
     }
 
+    let markerRecoveryAt: number | undefined;
     for (const marker of series.markers) {
       if (
         isXaiQuotaWindow(windowName) &&
@@ -71,9 +72,13 @@ export function buildQuotaChartData(
           }
         }
         if (Number.isFinite(to) && marker.resume_utilization != null) {
-          // The bucket may already contain a later reading from this second.
-          chartRowAt(bucketsByTime, to, range)[windowName] ??=
-            marker.resume_utilization * 100;
+          const row = chartRowAt(bucketsByTime, to, range);
+          // Gaps arrive in chronological order. Replace only a recovery from
+          // an earlier gap, never a numeric bucket from the same second.
+          if (row[windowName] == null || markerRecoveryAt === to) {
+            row[windowName] = marker.resume_utilization * 100;
+            markerRecoveryAt = to;
+          }
         }
         continue;
       }
