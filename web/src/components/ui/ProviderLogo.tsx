@@ -24,19 +24,20 @@ const OPENAI_MARK =
 const GEMINI_MARK =
   'M20.616 10.835a14.147 14.147 0 01-4.45-3.001 14.111 14.111 0 01-3.678-6.452.503.503 0 00-.975 0 14.134 14.134 0 01-3.679 6.452 14.155 14.155 0 01-4.45 3.001c-.65.28-1.318.505-2.002.678a.502.502 0 000 .975c.684.172 1.35.397 2.002.677a14.147 14.147 0 014.45 3.001 14.112 14.112 0 013.679 6.453.502.502 0 00.975 0c.172-.685.397-1.351.677-2.003a14.145 14.145 0 013.001-4.45 14.113 14.113 0 016.453-3.678.503.503 0 000-.975 13.245 13.245 0 01-2.003-.678z';
 
-// Source: https://raw.githubusercontent.com/simple-icons/simple-icons/develop/icons/x.svg (CC0 1.0)
-const X_MARK =
-  'M14.234 10.162 22.977 0h-2.072l-7.591 8.824L7.251 0H.258l9.168 13.343L.258 24H2.33l8.016-9.318L16.749 24h6.993zm-2.837 3.299-.929-1.329L3.076 1.56h3.182l5.965 8.532.929 1.329 7.754 11.09h-3.182z';
+// Source: https://raw.githubusercontent.com/lobehub/lobe-icons/master/packages/static-svg/icons/xai.svg
+// License: MIT (Lobe Icons repository: https://github.com/lobehub/lobe-icons/blob/master/LICENSE)
+const XAI_MARK =
+  'M6.469 8.776L16.512 23h-4.464L2.005 8.776H6.47zm-.004 7.9l2.233 3.164L6.467 23H2l4.465-6.324zM22 2.582V23h-3.659V7.764L22 2.582zM22 1l-9.952 14.095-2.233-3.163L17.533 1H22z';
 
 function markPath(provider: ProviderFamily): string {
   if (provider === 'anthropic') return ANTHROPIC_MARK;
   if (provider === 'openai') return OPENAI_MARK;
-  if (provider === 'xai') return X_MARK;
+  if (provider === 'xai') return XAI_MARK;
   return GEMINI_MARK;
 }
 
 function markFillRule(provider: ProviderFamily): 'evenodd' | undefined {
-  return provider === 'gemini' ? 'evenodd' : undefined;
+  return provider === 'gemini' || provider === 'xai' ? 'evenodd' : undefined;
 }
 
 export function CredentialIcon({
