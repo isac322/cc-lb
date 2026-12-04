@@ -145,6 +145,7 @@ import {
 import { getWindowColor } from '../lib/colors';
 import {
   creditChartCoordinate,
+  creditMiniData,
   formatCreditInteger,
 } from '../lib/creditHistory';
 import { fmtChartTooltipTs, formatCount } from '../lib/format';
@@ -485,7 +486,9 @@ function UpstreamsPage() {
   // Upstreams, the 5s /latest poll, runtime status, reconnect nudges and
   // 7-day spend in one place; the DetailView polls /latest with the same
   // key, so TanStack dedups it into one request.
-  const upstreamUsage = useUpstreamUsageData();
+  const upstreamUsage = useUpstreamUsageData(undefined, {
+    creditHistory: false,
+  });
   const rowWindowsByProvider = useMemo(
     () => visibleRowWindowsByProvider(upstreamUsage.rows),
     [upstreamUsage.rows],
@@ -1556,22 +1559,40 @@ export function DetailView({
     upstream.kind === 'openai_oauth' ? [upstream.id] : [],
     rangeSecs,
   );
-  const creditPoints = useMemo(
-    () =>
-      (
-        creditHistoryQ.data?.upstreams.find(
-          (entry) => entry.upstream_id === upstream.id,
-        )?.series ?? []
-      ).map((point) => ({
-        unix: point.at_unix_millis / 1000,
-        credits: creditChartCoordinate(point.balance),
-        raw: point.balance,
-      })),
+  // The credit response carries its own server-clock interval; the quota
+  // series bounds come from a separately timed request, so the credit plot
+  // uses its own interval and ticks rather than borrowing `xDomain`.
+  const creditHistory = useMemo(
+    () => creditMiniData(creditHistoryQ.data).get(upstream.id),
     [creditHistoryQ.data, upstream.id],
   );
+  const creditPoints = useMemo(() => {
+    const points = (creditHistory?.history.series ?? []).map((point) => ({
+      unix: point.at_unix_millis / 1000,
+      credits: creditChartCoordinate(point.balance),
+      raw: point.balance,
+      isolated: false,
+    }));
+    // A step line needs a numeric neighbour to draw anything; a reading
+    // between gaps would vanish without its own marker.
+    for (const [i, point] of points.entries()) {
+      point.isolated =
+        point.credits != null &&
+        points[i - 1]?.credits == null &&
+        points[i + 1]?.credits == null;
+    }
+    return points;
+  }, [creditHistory]);
   const creditPointCount = creditPoints.filter(
     (point) => point.credits != null,
   ).length;
+  const creditDomain: [number, number] = [
+    creditHistory?.start ?? seriesSinceUnixSecs,
+    creditHistory?.end ?? seriesUntilUnixSecs,
+  ];
+  const creditTicks = [1, 3, 5, 7].map(
+    (i) => creditDomain[0] + ((creditDomain[1] - creditDomain[0]) * i) / 8,
+  );
 
   const upstreamProvider = providerOf(upstream.kind);
   const generationKinds = requestEventKindsForProvider(upstreamProvider).filter(
@@ -2249,9 +2270,9 @@ export function DetailView({
                   {...CHART_AXIS}
                   dataKey="unix"
                   type="number"
-                  domain={xDomain}
+                  domain={creditDomain}
                   allowDataOverflow
-                  ticks={historyTicks}
+                  ticks={creditTicks}
                   interval={0}
                   tickFormatter={historyTickFormatter}
                 />
@@ -2291,7 +2312,23 @@ export function DetailView({
                   dataKey="credits"
                   stroke="var(--color-text-muted)"
                   strokeWidth={1.5}
-                  dot={creditPointCount === 1 ? { r: 2 } : false}
+                  dot={(props: { cx?: number; cy?: number; index?: number }) =>
+                    props.index != null &&
+                    creditPoints[props.index]?.isolated &&
+                    props.cx != null &&
+                    props.cy != null ? (
+                      <circle
+                        key={`credit-dot-${props.index}`}
+                        cx={props.cx}
+                        cy={props.cy}
+                        r={2}
+                        fill="var(--color-text-muted)"
+                        data-slot="credit-isolated-dot"
+                      />
+                    ) : (
+                      <g key={`credit-dot-${props.index}`} />
+                    )
+                  }
                   activeDot={false}
                   connectNulls={false}
                   isAnimationActive={false}

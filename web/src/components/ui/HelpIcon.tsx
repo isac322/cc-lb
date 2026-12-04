@@ -30,7 +30,10 @@ export function HelpIcon({
         type="button"
         aria-label={label}
         className={cx(
-          "relative inline-flex h-4 w-4 max-md:h-10 max-md:w-10 max-md:-my-3 shrink-0 cursor-help items-center justify-center rounded-sm transition-colors after:absolute after:-inset-3 after:content-[''] hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1",
+          // 24px-tall targets (the WCAG 2.2 minimum) so icons on adjacent
+          // legend rows, about 26px apart, never cover each other; phones
+          // widen the target instead of growing it into the next row.
+          "relative inline-flex h-4 w-4 max-md:h-6 max-md:w-10 max-md:-my-1 shrink-0 cursor-help items-center justify-center rounded-sm transition-colors after:absolute after:-inset-1 max-md:after:inset-0 after:content-[''] hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1",
           tone === 'warn'
             ? 'text-warn-text'
             : 'text-text-faint hover:text-text',

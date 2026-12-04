@@ -1360,6 +1360,7 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
   placeholders,
   retention,
   creditHistory,
+  provider,
 }: {
   chart: PoolQuotaChartProps;
   aggregate: AggregateResponse | undefined;
@@ -1372,6 +1373,8 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
   /** Gemini only: per-upstream `/latest` rows for retained-reading caveats. */
   retention?: PoolRetentionSource;
   creditHistory?: CreditPoolHistory;
+  /** Scoped provider: its weighting applies until `/aggregate` reports one. */
+  provider?: ProviderFamily;
 }) {
   const { effective: timeZone } = useTimezone();
   const resets = poolWindowResets(aggregate);
@@ -1380,8 +1383,15 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
   const serverNow = chart.liveHistory
     ? chart.rangeEndUnix
     : (aggregate?.now_unix_secs ?? null);
+  // Anthropic pools are plan-weighted, every other provider's equal-weighted;
+  // the aggregate states it once loaded.
+  const reportedWeighting =
+    aggregate && 'weighting' in aggregate ? aggregate.weighting : undefined;
   const weighting =
-    aggregate && 'weighting' in aggregate && aggregate.weighting === 'equal'
+    reportedWeighting === 'equal' ||
+    (reportedWeighting == null &&
+      provider !== undefined &&
+      provider !== 'anthropic')
       ? 'equal'
       : 'plan';
   const scopedWindows = windows ?? chart.windows ?? POOL_QUOTA_WINDOWS;
@@ -1628,7 +1638,7 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
  * do not inherit the widest label from another provider.
  */
 const POOL_QUOTA_LEGEND_GRID_CLASS =
-  'grid grid-cols-[max-content_minmax(1rem,1fr)_minmax(4.5ch,max-content)_8ch] items-center gap-x-2 gap-y-2 text-caption tabular-nums';
+  'grid grid-cols-[max-content_minmax(1rem,1fr)_fit-content(12ch)_8ch] items-center gap-x-2 gap-y-2 text-caption tabular-nums';
 const POOL_QUOTA_LEGEND_ROW_CLASS =
   'col-span-full grid grid-cols-subgrid items-center';
 
@@ -1824,7 +1834,7 @@ export function PoolQuotaLegend({
             </span>
             <span aria-hidden="true" />
             <span
-              className="text-right whitespace-nowrap text-label text-text"
+              className="min-w-[4.5ch] text-right break-all text-label text-text"
               data-slot="pool-quota-legend-credits-value"
             >
               {formatCreditInteger(creditPoint.balance)}
@@ -2055,7 +2065,8 @@ export function ProviderOverviewPage({
       });
     }
     // No requests in the range: chart a flat zero line across it so the
-    // tiles still show what they measure.
+    // tiles still show what they measure. Cost, latency and error rate are
+    // undefined without requests, so their hover readouts say so.
     if (series.rate.length === 0 && summary.data) {
       const start =
         Math.floor(summary.data.window_start_unix_secs / stepSecs) * stepSecs;
@@ -2066,9 +2077,13 @@ export function ProviderOverviewPage({
       ) {
         series.rate.push({ timestamp, value: 0 });
         series.tokens.push({ timestamp, value: 0, secondaryValue: null });
-        series.cost.push({ timestamp, value: 0 });
-        series.latency.push({ timestamp, value: 0 });
-        series.error.push({ timestamp, value: 0 });
+        series.cost.push({ timestamp, value: 0, valueLabel: 'Cost —' });
+        series.latency.push({
+          timestamp,
+          value: 0,
+          valueLabel: 'Avg latency —',
+        });
+        series.error.push({ timestamp, value: 0, valueLabel: 'Error rate —' });
       }
     }
     return series;
@@ -2353,6 +2368,7 @@ export function ProviderOverviewPage({
                   placeholders={poolPlaceholders}
                   retention={poolRetention}
                   creditHistory={quotaPoolHistory.data?.credits}
+                  provider={scopedProvider}
                 />
               ) : null}
 
@@ -2401,11 +2417,11 @@ export function ProviderOverviewPage({
                       chartId="cost"
                       label="Cost at list price"
                       loading={summary.isPending}
-                      value={costValue}
+                      value={noTraffic ? '—' : costValue}
                       valueSuffix={
                         !costIndeterminate && costPartial ? '+' : undefined
                       }
-                      valueExact={costExact}
+                      valueExact={noTraffic ? undefined : costExact}
                       legend={
                         !noTraffic && (costIndeterminate || costPartial) ? (
                           <p className="text-caption text-text-faint">
@@ -2427,7 +2443,7 @@ export function ProviderOverviewPage({
                       chartId="latency"
                       label={latencyLabel}
                       loading={summary.isPending}
-                      value={fmtMs(latency)}
+                      value={noTraffic ? '—' : fmtMs(latency)}
                       spark={kpiPoints.latency}
                       sparkColor={KPI_SERIES_COLOR}
                       formatChartValue={fmtMs}
@@ -2439,7 +2455,7 @@ export function ProviderOverviewPage({
                       chartId="error-rate"
                       label="Error rate"
                       loading={summary.isPending}
-                      value={fmtErrorPercent(errRate)}
+                      value={noTraffic ? '—' : fmtErrorPercent(errRate)}
                       spark={kpiPoints.error}
                       sparkColor={
                         errRate > 0 ? 'var(--color-danger)' : KPI_SERIES_COLOR

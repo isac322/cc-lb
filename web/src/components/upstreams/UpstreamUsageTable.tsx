@@ -229,6 +229,12 @@ export function countReconnectNudges(
  */
 export function useUpstreamUsageData(
   provider?: ProviderFamily,
+  {
+    creditHistory = true,
+  }: {
+    /** Fleet credit history feeds the Overview credits column only. */
+    creditHistory?: boolean;
+  } = {},
 ): UpstreamUsageData {
   const upstreamsQ = useUpstreams();
   const upstreams = useMemo(
@@ -271,9 +277,11 @@ export function useUpstreamUsageData(
   const { nudges } = useOAuthReconnectNudges(upstreams);
   const { range } = useSharedTimeRange();
   const creditQ = useCreditHistory(
-    upstreams
-      .filter((upstream) => upstream.kind === 'openai_oauth')
-      .map((upstream) => upstream.id),
+    creditHistory
+      ? upstreams
+          .filter((upstream) => upstream.kind === 'openai_oauth')
+          .map((upstream) => upstream.id)
+      : [],
     TIME_PRESET_SECONDS[range],
   );
 

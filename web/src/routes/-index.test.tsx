@@ -3021,6 +3021,13 @@ describe('Overview loading geometry', () => {
     const strip = screen.getByTestId('overview-kpi-strip');
     expect(strip.textContent).not.toContain('No requests in the');
     expect(strip.querySelectorAll('[data-slot="kpi-tile"]')).toHaveLength(5);
+    // Cost, latency and error rate have no value without requests.
+    for (const chartId of ['cost', 'latency', 'error-rate']) {
+      const value = screen
+        .getByTestId(`overview-kpi-${chartId}`)
+        .querySelector('[data-slot="value"]');
+      expect(value?.textContent).toBe('—');
+    }
   });
 
   it('requests only messages events and shows no other categories from mixed data', () => {

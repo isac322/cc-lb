@@ -352,7 +352,14 @@ export function selectCodexCredits(
 export function CodexCreditSummary({ facts }: { facts: CodexCreditFacts }) {
   const value = formatCreditInteger(facts.balance);
   const reading = !facts.balanceStale && value !== '—';
-  const status = facts.balanceStale ? 'Stale' : facts.status;
+  // A reported restriction (Blocked, Unavailable, Unlimited, Stale state)
+  // outranks a stale balance; balance staleness only replaces the quiet
+  // Available / Unknown states.
+  const status =
+    facts.balanceStale &&
+    (facts.status === 'Available' || facts.status === 'Unknown')
+      ? 'Stale'
+      : facts.status;
   return (
     <span
       className="break-all text-body tabular-nums"

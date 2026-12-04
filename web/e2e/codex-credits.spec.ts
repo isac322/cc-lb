@@ -92,6 +92,23 @@ for (const theme of ['dark', 'light'] as const) {
           const history = page.getByRole('region', { name: 'Quota history', exact: true });
           await expect(history).toBeVisible();
           await expect(history).not.toContainText('→');
+          // The fixture's first balance sits alone before a null gap: it keeps
+          // its own marker, and the later step line starts after the gap.
+          const credits = page.getByTestId('quota-history-credits');
+          const dot = credits.locator('[data-slot="credit-isolated-dot"]');
+          await expect(dot).toHaveCount(1);
+          // A lone point is a zero-length `M…Z` subpath; the next numeric run
+          // must start its own subpath to the right of the marker.
+          const dotX = Number(await dot.getAttribute('cx'));
+          const path =
+            (await credits.locator('.recharts-line-curve').getAttribute('d')) ??
+            '';
+          const runStarts = [...path.matchAll(/M\s*([-\d.]+)/g)].map((m) =>
+            Number(m[1]),
+          );
+          expect(runStarts.length).toBeGreaterThanOrEqual(2);
+          expect(runStarts[0]).toBeCloseTo(dotX, 0);
+          expect(runStarts[1]).toBeGreaterThan(dotX);
           await page.screenshot({
             path: testInfo.outputPath('detail.png'),
             fullPage: true,

@@ -361,6 +361,26 @@ for (const width of [390, 768, 1440]) {
           }
           if (state === 'numeric-stale') {
             await expect(card.locator('[data-slot="warn-hint"]').first()).toBeVisible();
+            // Each visible warning icon must own the point at its centre, so a
+            // tap on one row never opens the next row's caveat.
+            const warnings = card.locator('[data-slot="warn-hint"]');
+            for (const warning of await warnings.all()) {
+              // Centre it: the fixed phone tab bar would cover a bottom edge.
+              await warning.evaluate((button) =>
+                button.scrollIntoView({ block: 'center' }),
+              );
+              const hit = await warning.evaluate((button) => {
+                const rect = button.getBoundingClientRect();
+                const target = document.elementFromPoint(
+                  rect.left + rect.width / 2,
+                  rect.top + rect.height / 2,
+                );
+                return target === button || button.contains(target)
+                  ? 'own'
+                  : `${target?.tagName ?? 'none'}.${target?.getAttribute('data-slot') ?? ''}.${target?.getAttribute('class') ?? ''}`;
+              });
+              expect(hit).toBe('own');
+            }
           } else {
             await expect(card.locator('[data-slot="warn-hint"]')).toHaveCount(0);
           }

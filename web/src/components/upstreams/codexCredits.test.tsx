@@ -304,6 +304,24 @@ describe('Codex credit observations', () => {
     expect(facts.textContent).toBe('99');
   });
 
+  it('keeps a fresh restriction over an independently stale balance', () => {
+    const surfaces = renderSurfaces([
+      snapshot({
+        state: 'stale',
+        observed_at_unix_millis: (NOW - 600) * 1000,
+        credits: credit({ has_credits: true, balance: '12.5' }),
+      }),
+      snapshot({
+        window: 'unified',
+        source: 'header',
+        observed_at_unix_millis: NOW * 1000,
+        credits: credit({ limit_reached: true }),
+      }),
+    ]);
+    const facts = surfaces[1].getByTestId('codex-credit-facts');
+    expect(facts.textContent).toBe('Blocked');
+  });
+
   it('lets newer explicit credit availability recover from a derived fallback restriction', () => {
     const facts = selectCodexCredits([
       snapshot({
