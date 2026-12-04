@@ -29,7 +29,9 @@ import {
   parseAndValidateMatchClaims,
   type SetupAudience,
   type UserAuthMode,
+  validateConfigPath,
   validateEndpointInput,
+  validateProfileName,
 } from './setupGenerators';
 
 type OutputTab = 'prompt' | 'manual';
@@ -60,14 +62,12 @@ function CodePanel({
   code,
   copyNoun,
   badge,
-  copyDisabled = false,
 }: {
   title: string;
   subtitle?: string;
   code: string;
   copyNoun: string;
   badge?: string;
-  copyDisabled?: boolean;
 }) {
   const { copied, copy } = useCopyButton();
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -88,7 +88,6 @@ function CodePanel({
         <Button
           size="sm"
           variant="secondary"
-          disabled={copyDisabled}
           iconLeft={
             isCurrentCopied ? (
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -97,7 +96,6 @@ function CodePanel({
             )
           }
           onClick={() => {
-            if (copyDisabled) return;
             void copy(code, copyNoun).then((ok) => {
               if (ok) setCopiedCode(code);
             });
@@ -139,6 +137,10 @@ export function FederationSetupPanel({
     null,
   );
   const [proxyUrl, setProxyUrl] = useState(defaultOrigin);
+  const [profileName, setProfileName] = useState('default');
+  const [configPath, setConfigPath] = useState(
+    '$HOME/.config/cc-lb-auth/config.toml',
+  );
   const [cfAppUrl, setCfAppUrl] = useState(defaultOrigin);
   const [oidcClientId, setOidcClientId] = useState('');
   const [assertionFilePath, setAssertionFilePath] = useState(
@@ -206,6 +208,10 @@ export function FederationSetupPanel({
     if (proxyErr) return proxyErr;
 
     if (audience === 'user') {
+      const profileErr = validateProfileName(profileName);
+      if (profileErr) return profileErr;
+      const configPathErr = validateConfigPath(configPath);
+      if (configPathErr) return configPathErr;
       if (effectiveAuthMode === 'cloudflare_access') {
         return validateEndpointInput(cfAppUrl, 'Access application URL');
       }
@@ -226,6 +232,8 @@ export function FederationSetupPanel({
   }, [
     proxyUrl,
     audience,
+    profileName,
+    configPath,
     effectiveAuthMode,
     cfAppUrl,
     adminUrl,
@@ -253,6 +261,8 @@ export function FederationSetupPanel({
     () => ({
       proxyUrl,
       authMode: effectiveAuthMode,
+      profileName,
+      configPath,
       issuer: selectedIssuer,
       rule: selectedRule,
       cfAppUrl,
@@ -262,6 +272,8 @@ export function FederationSetupPanel({
     [
       proxyUrl,
       effectiveAuthMode,
+      profileName,
+      configPath,
       selectedIssuer,
       selectedRule,
       cfAppUrl,
@@ -293,21 +305,19 @@ export function FederationSetupPanel({
     ],
   );
 
-  const promptText = useMemo(
-    () =>
-      audience === 'user'
-        ? buildUserOnboardingPrompt(userInput)
-        : buildAdminSetupPrompt(adminInput),
-    [audience, userInput, adminInput],
-  );
+  const promptText = useMemo(() => {
+    if (validationError) return '';
+    return audience === 'user'
+      ? buildUserOnboardingPrompt(userInput)
+      : buildAdminSetupPrompt(adminInput);
+  }, [validationError, audience, userInput, adminInput]);
 
-  const manualSnippets = useMemo(
-    () =>
-      audience === 'user'
-        ? buildUserManualSnippets(userInput)
-        : buildAdminManualSnippets(adminInput),
-    [audience, userInput, adminInput],
-  );
+  const manualSnippets = useMemo(() => {
+    if (validationError) return [];
+    return audience === 'user'
+      ? buildUserManualSnippets(userInput)
+      : buildAdminManualSnippets(adminInput);
+  }, [validationError, audience, userInput, adminInput]);
 
   const idPrefix = 'federation-setup';
 
@@ -437,6 +447,32 @@ export function FederationSetupPanel({
                 />
               </Field>
             )}
+
+            <Field
+              label="Profile name"
+              hint="Section name inside [profiles.<name>] and --profile argument."
+            >
+              <input
+                type="text"
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                placeholder="default"
+                className={cx(INPUT_CLASS, 'font-mono text-data')}
+              />
+            </Field>
+
+            <Field
+              label="Config path (Unix)"
+              hint="Target path passed to cc-lb-auth --config in prompts and shell snippets."
+            >
+              <input
+                type="text"
+                value={configPath}
+                onChange={(e) => setConfigPath(e.target.value)}
+                placeholder="$HOME/.config/cc-lb-auth/config.toml"
+                className={cx(INPUT_CLASS, 'font-mono text-data')}
+              />
+            </Field>
           </div>
         ) : (
           <div className="space-y-3">
@@ -566,31 +602,49 @@ export function FederationSetupPanel({
 
         {outputTab === 'prompt' ? (
           <div {...tabPanelProps(idPrefix, 'prompt')}>
-            <CodePanel
-              title={
-                audience === 'user'
-                  ? 'Workstation onboarding prompt'
-                  : 'Admin federation setup prompt'
-              }
-              subtitle="Paste directly into Claude Code, oh-my-pi, or another coding agent."
-              badge="Agent prompt"
-              copyNoun="Setup prompt"
-              copyDisabled={Boolean(validationError)}
-              code={promptText}
-            />
+            {validationError ? (
+              <Notice
+                tone="warning"
+                title="Generated output hidden until inputs are valid"
+              >
+                Resolve the input error above to render copyable prompts and
+                commands.
+              </Notice>
+            ) : (
+              <CodePanel
+                title={
+                  audience === 'user'
+                    ? 'Workstation onboarding prompt'
+                    : 'Admin federation setup prompt'
+                }
+                subtitle="Paste directly into Claude Code, oh-my-pi, or another coding agent."
+                badge="Agent prompt"
+                copyNoun="Setup prompt"
+                code={promptText}
+              />
+            )}
           </div>
         ) : (
           <div {...tabPanelProps(idPrefix, 'manual')} className="space-y-4">
-            {manualSnippets.map((snippet) => (
-              <CodePanel
-                key={snippet.id}
-                title={snippet.title}
-                subtitle={snippet.subtitle}
-                copyNoun={snippet.title}
-                copyDisabled={Boolean(validationError)}
-                code={snippet.code}
-              />
-            ))}
+            {validationError ? (
+              <Notice
+                tone="warning"
+                title="Generated output hidden until inputs are valid"
+              >
+                Resolve the input error above to render copyable prompts and
+                commands.
+              </Notice>
+            ) : (
+              manualSnippets.map((snippet) => (
+                <CodePanel
+                  key={snippet.id}
+                  title={snippet.title}
+                  subtitle={snippet.subtitle}
+                  copyNoun={snippet.title}
+                  code={snippet.code}
+                />
+              ))
+            )}
           </div>
         )}
       </div>

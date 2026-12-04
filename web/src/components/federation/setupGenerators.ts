@@ -17,6 +17,8 @@ export type AdminIdpPreset =
 export interface UserOnboardingInput {
   proxyUrl: string;
   authMode: UserAuthMode;
+  profileName?: string;
+  configPath?: string;
   issuer?: FederationIssuer | null;
   rule?: FederationRule | null;
   cfAppUrl?: string;
@@ -73,6 +75,8 @@ const STRING_MATCH_KEYS = [
   'email',
   'email_domain',
 ] as const;
+
+const PROFILE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
 
 export const IDP_PRESETS: Record<AdminIdpPreset, IdpPresetDefaults> = {
   cloudflare_access: {
@@ -195,7 +199,7 @@ export function validateEndpointInput(
   for (let i = 0; i < trimmed.length; i += 1) {
     const code = trimmed.charCodeAt(i);
     if (code < 0x20 || code === 0x7f) {
-      return `${label} must not contain whitespace or control characters.`;
+      return `${label} must not contain control characters.`;
     }
   }
   if (/\s/.test(trimmed)) {
@@ -210,6 +214,14 @@ export function validateEndpointInput(
   if (parsed.username || parsed.password) {
     return `${label} must not contain embedded URL credentials.`;
   }
+  if (
+    parsed.search ||
+    parsed.hash ||
+    trimmed.includes('?') ||
+    trimmed.includes('#')
+  ) {
+    return `${label} must not include a query string or fragment.`;
+  }
   if (parsed.protocol === 'https:') {
     return parsed.hostname ? null : `${label} URL is missing a hostname.`;
   }
@@ -220,6 +232,58 @@ export function validateEndpointInput(
     return null;
   }
   return `${label} must use https:// (or loopback http:// for local testing).`;
+}
+
+export function validateProfileName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return 'Profile name is required.';
+  if (!PROFILE_NAME_PATTERN.test(trimmed)) {
+    return 'Profile name may contain only ASCII letters, digits, ".", "_", and "-".';
+  }
+  return null;
+}
+
+export function validateConfigPath(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return 'Config path must not contain control characters.';
+    }
+  }
+  if (trimmed.includes('`')) {
+    return 'Config path must not contain backticks.';
+  }
+  return null;
+}
+
+export function normalizeProfileName(raw?: string): string {
+  const trimmed = raw?.trim() ?? '';
+  return trimmed && PROFILE_NAME_PATTERN.test(trimmed) ? trimmed : 'default';
+}
+
+export function normalizeUnixConfigPath(raw?: string): string {
+  const trimmed = raw?.trim() ?? '';
+  return trimmed || '$HOME/.config/cc-lb-auth/config.toml';
+}
+
+/**
+ * Formats a shell argument preserving leading `$HOME/` expansion if used so
+ * `/bin/sh -c` resolves the user's home directory, while quoting all other paths.
+ */
+function shellConfigPathExpr(configPath: string): string {
+  if (configPath === '$HOME/.config/cc-lb-auth/config.toml') {
+    return '"$HOME/.config/cc-lb-auth/config.toml"';
+  }
+  if (configPath.startsWith('$HOME/')) {
+    const rel = configPath.slice('$HOME/'.length);
+    if (/^[A-Za-z0-9._/-]+$/.test(rel)) {
+      return `"$HOME/${rel}"`;
+    }
+    return `"$HOME/"${shellSingleQuote(rel)}`;
+  }
+  return shellSingleQuote(configPath);
 }
 
 export function inferAuthModeForIssuer(
@@ -445,11 +509,12 @@ export function buildAuthCliConfigToml(input: UserOnboardingInput): string {
     input.proxyUrl,
     'https://<your-cc-lb-host>',
   );
+  const profileName = normalizeProfileName(input.profileName);
   const allowInsecure = isLoopbackHttpUrl(proxyUrl);
   const lines: string[] = [
-    'default_profile = "default"',
+    `default_profile = ${tomlQuote(profileName)}`,
     '',
-    '[profiles.default]',
+    `[profiles.${profileName}]`,
     `proxy_url = ${tomlQuote(proxyUrl)}`,
   ];
 
@@ -480,7 +545,7 @@ export function buildAuthCliConfigToml(input: UserOnboardingInput): string {
       input.oidcClientId?.trim() || firstAud || '<your-oidc-client-id>';
     lines.push(
       '',
-      '[profiles.default.oidc]',
+      `[profiles.${profileName}.oidc]`,
       `issuer_url = ${tomlQuote(issuerUrl)}`,
       `client_id = ${tomlQuote(clientId)}`,
     );
@@ -542,6 +607,9 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     input.proxyUrl,
     'https://<your-cc-lb-host>',
   );
+  const profileName = normalizeProfileName(input.profileName);
+  const configPath = normalizeUnixConfigPath(input.configPath);
+  const cfgShellExpr = shellConfigPathExpr(configPath);
   const configToml = buildAuthCliConfigToml(input).trimEnd();
   const issuerSummary = input.issuer
     ? `${input.issuer.name} (${input.issuer.issuer_url})`
@@ -550,18 +618,22 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     ? `${input.rule.name} (${input.rule.id}, mode: ${input.rule.mapping_mode}, ttl: ${input.rule.token_ttl_secs}s)`
     : 'matching server rule (auto-selected on exchange if omitted)';
 
+  const tokenCmd = `cc-lb-auth token --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
+  const loginCmd = `cc-lb-auth login --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
+  const statusCmd = `cc-lb-auth status --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
+
   const loginSteps =
     input.authMode === 'oidc'
       ? [
-          '4. After writing/merging the target profile, run `cc-lb-auth --config <cfg> --profile <name> login` once (or `--device-code` on headless hosts) so the user completes interactive OIDC sign-in.',
-          '5. Verify token exchange for that exact profile without printing any secret: run `cc-lb-auth --config <cfg> --profile <name> token >/dev/null && cc-lb-auth --config <cfg> --profile <name> status` (PowerShell: `$null = & $bin --config $cfg --profile $name token; if ($LASTEXITCODE -ne 0) { throw }; & $bin --config $cfg --profile $name status`). Never pass `--format json` or echo raw tokens.',
+          `4. After writing/merging \`[profiles.${profileName}]\`, run \`${loginCmd}\` once (or append \`--device-code\` on headless hosts) so the user completes interactive OIDC sign-in.`,
+          `5. Verify token exchange for that exact config and profile without printing any secret: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (PowerShell: \`$null = & $bin token --config $cfg --profile ${profileName}; if ($LASTEXITCODE -ne 0) { throw }; & $bin status --config $cfg --profile ${profileName}\`). Note that \`cc-lb-auth\` expects the subcommand before flags; never pass \`--format json\` or echo raw tokens.`,
         ]
       : input.authMode === 'cloudflare_access'
         ? [
-            '4. After writing/merging the target profile, verify Cloudflare Access session (`cloudflared access login` only if needed) and test that exact profile without printing secrets: run `cc-lb-auth --config <cfg> --profile <name> token >/dev/null && cc-lb-auth --config <cfg> --profile <name> status`. Never pass `--format json` or echo raw tokens.',
+            `4. After writing/merging \`[profiles.${profileName}]\`, verify Cloudflare Access session (\`cloudflared access login\` only if needed) and test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ]
         : [
-            '4. After writing/merging the target profile, confirm the assertion file is a non-symlink regular file, then test that exact profile without printing secrets: run `cc-lb-auth --config <cfg> --profile <name> token >/dev/null && cc-lb-auth --config <cfg> --profile <name> status`. Never pass `--format json` or echo raw tokens.',
+            `4. After writing/merging \`[profiles.${profileName}]\`, confirm the assertion file is a non-symlink regular file, then test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ];
 
   const mergeStep = 4 + loginSteps.length;
@@ -572,6 +644,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     '',
     'Target cc-lb federation context:',
     `- Proxy base URL: \`${proxyUrl}\``,
+    `- Config path (Unix default): \`${configPath}\` · Profile: \`${profileName}\``,
     `- Auth mode: \`${input.authMode}\``,
     `- Issuer: ${issuerSummary}`,
     `- Mapping rule: ${ruleSummary}`,
@@ -581,17 +654,17 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     '2. Ensure `cc-lb-auth` is installed and resolvable (`Get-Command cc-lb-auth` / `command -v cc-lb-auth`):',
     '   - Download `https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.sh` (macOS/Linux, installs to `~/.local/bin`) or `install-auth.ps1` (Windows, installs to `$env:LOCALAPPDATA\\cc-lb-auth\\bin`) to a temporary file, run it, verify `--version`, and delete the temporary installer.',
     '   - If no published `cc-lb-v*` release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet, build from source instead (`cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked`) and confirm `cc-lb-auth --version`.',
-    '3. Configure `cc-lb-auth` safely without clobbering existing files or following symlinks:',
-    '   - Unix path: `~/.config/cc-lb-auth/config.toml` (`set -o noclobber` + `umask 077` / `chmod 600`; refuse symlinks). Windows PowerShell path: `$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml` (`[IO.FileMode]::CreateNew` + user `CC_LB_AUTH_CONFIG` or `--config` when `HOME` is unset).',
-    '   - If the config file does not exist, create it atomically with the profile below. If it already exists, stop and merge only a distinct `[profiles.<name>]` block (avoiding duplicate `[profiles.default]` TOML keys) before running step 4.',
+    '3. Configure `cc-lb-auth` atomically without clobbering existing files or following symlinks:',
+    `   - Unix path: \`${configPath}\` (write staged temp file with \`chmod 600\` and publish with \`ln\` so symlinks/existing files fail cleanly). Windows PowerShell path: \`$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml\` (create via \`[IO.FileMode]::CreateNew\` separating open collisions from write errors; set user \`CC_LB_AUTH_CONFIG\` or pass \`--config\`).`,
+    `   - If the config file does not exist, create it atomically with the profile below. If it already exists, do NOT run step 4 yet—merge a distinct \`[profiles.${profileName}]\` section first (avoiding duplicate TOML section names), then verify that exact \`--config\` and \`--profile\`.`,
     '```toml',
     configToml,
     '```',
     ...loginSteps,
-    `${mergeStep}. Merge client configuration cleanly without deleting unrelated settings:`,
-    `   - For Claude Code, update \`~/.claude/settings.json\` so \`apiKeyHelper\` runs \`"cc-lb-auth token"\` (or \`"cc-lb-auth --profile <name> token"\` / full path if needed) and \`env.ANTHROPIC_BASE_URL\` is \`${JSON.stringify(proxyUrl)}\`.`,
-    '   - For oh-my-pi (19.4.0+), update `~/.omp/agent/models.yml` to declare `api: "anthropic-messages"` and a `models` list (or override an existing built-in provider) with `apiKey: "!cc-lb-auth token"` and `authHeader: true`.',
-    `${verifyStep}. Verify end-to-end readiness with \`cc-lb-auth --config <cfg> --profile <name> status\` and report which files were changed.`,
+    `${mergeStep}. Merge client configuration cleanly without deleting unrelated settings (always passing the verified \`--config\` and \`--profile\` flags after \`token\`):`,
+    `   - For Claude Code, update \`~/.claude/settings.json\` so \`apiKeyHelper\` runs \`${JSON.stringify(tokenCmd)}\` (use full binary path if needed) and \`env.ANTHROPIC_BASE_URL\` is \`${JSON.stringify(proxyUrl)}\`.`,
+    `   - For oh-my-pi (19.4.0+), update \`~/.omp/agent/models.yml\` to declare \`api: "anthropic-messages"\` and a \`models\` list (or override an existing built-in provider) with \`apiKey: ${JSON.stringify(`!${tokenCmd}`)}\` and \`authHeader: true\`.`,
+    `${verifyStep}. Verify end-to-end readiness with \`${statusCmd}\` and report which files were changed.`,
   ].join('\n');
 }
 
@@ -672,7 +745,7 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     '```json',
     JSON.stringify(issuerPayload, null, 2),
     '```',
-    `3. Create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision):`,
+    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision):`,
     '```json',
     JSON.stringify(mappingPayload, null, 2),
     '```',
@@ -687,47 +760,58 @@ export function buildUserManualSnippets(
     input.proxyUrl,
     'https://<your-cc-lb-host>',
   );
+  const profileName = normalizeProfileName(input.profileName);
+  const configPath = normalizeUnixConfigPath(input.configPath);
+  const cfgShellExpr = shellConfigPathExpr(configPath);
+  const mergeProfileName = profileName === 'default' ? 'work' : profileName;
   const install = buildInstallCommands();
   const configToml = buildAuthCliConfigToml(input).trimEnd();
   const namedProfileToml = configToml
-    .replace(/^default_profile = "default"\n\n/, '')
-    .replace('[profiles.default]', '[profiles.work]')
-    .replace('[profiles.default.oidc]', '[profiles.work.oidc]');
+    .replace(/^default_profile = [^\n]+\n\n/, '')
+    .replace(`[profiles.${profileName}]`, `[profiles.${mergeProfileName}]`)
+    .replace(
+      `[profiles.${profileName}.oidc]`,
+      `[profiles.${mergeProfileName}.oidc]`,
+    );
 
+  const profFlag = `--profile ${shellSingleQuote(profileName)}`;
+  const mergeProfFlag = `--profile ${shellSingleQuote(mergeProfileName)}`;
   const unixVerifyCreated =
     input.authMode === 'oidc'
       ? [
-          '  "$bin" --config "$cfg" --profile default login',
-          '  "$bin" --config "$cfg" --profile default token >/dev/null',
-          '  "$bin" --config "$cfg" --profile default status',
+          `    "$bin" login --config "$cfg" ${profFlag}`,
+          `    "$bin" token --config "$cfg" ${profFlag} >/dev/null`,
+          `    "$bin" status --config "$cfg" ${profFlag}`,
         ].join('\n')
       : [
-          '  "$bin" --config "$cfg" --profile default token >/dev/null',
-          '  "$bin" --config "$cfg" --profile default status',
+          `    "$bin" token --config "$cfg" ${profFlag} >/dev/null`,
+          `    "$bin" status --config "$cfg" ${profFlag}`,
         ].join('\n');
 
   const unixPostMergeCmd =
     input.authMode === 'oidc'
-      ? 'cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work login && cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work token >/dev/null && cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work status'
-      : 'cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work token >/dev/null && cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work status';
+      ? `cc-lb-auth login --config ${cfgShellExpr} ${mergeProfFlag} && cc-lb-auth token --config ${cfgShellExpr} ${mergeProfFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${mergeProfFlag}`
+      : `cc-lb-auth token --config ${cfgShellExpr} ${mergeProfFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${mergeProfFlag}`;
 
   const psVerifyCreated =
     input.authMode === 'oidc'
       ? [
-          '  & $bin --config $cfgPath --profile default login',
-          '  & $bin --config $cfgPath --profile default token | Out-Null',
+          `  & $bin login --config $cfgPath --profile ${psSingleQuote(profileName)}`,
+          `  & $bin token --config $cfgPath --profile ${psSingleQuote(profileName)} | Out-Null`,
           '  if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
-          '  & $bin --config $cfgPath --profile default status',
+          `  & $bin status --config $cfgPath --profile ${psSingleQuote(profileName)}`,
         ].join('\n')
       : [
-          '  & $bin --config $cfgPath --profile default token | Out-Null',
+          `  & $bin token --config $cfgPath --profile ${psSingleQuote(profileName)} | Out-Null`,
           '  if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
-          '  & $bin --config $cfgPath --profile default status',
+          `  & $bin status --config $cfgPath --profile ${psSingleQuote(profileName)}`,
         ].join('\n');
+
+  const explicitTokenCmd = `cc-lb-auth token --config ${cfgShellExpr} ${profFlag}`;
 
   const claudeCodeJson = JSON.stringify(
     {
-      apiKeyHelper: 'cc-lb-auth token',
+      apiKeyHelper: explicitTokenCmd,
       env: {
         ANTHROPIC_BASE_URL: proxyUrl,
       },
@@ -741,7 +825,7 @@ export function buildUserManualSnippets(
     '  cc-lb:',
     '    api: "anthropic-messages"',
     `    baseUrl: ${tomlQuote(proxyUrl)}`,
-    '    apiKey: "!cc-lb-auth token"',
+    `    apiKey: ${tomlQuote(`!${explicitTokenCmd}`)}`,
     '    authHeader: true',
     '    models:',
     '      - id: "claude-sonnet-4-5-20250929"',
@@ -755,15 +839,16 @@ export function buildUserManualSnippets(
     '# providers:',
     '#   anthropic:',
     `#     baseUrl: ${tomlQuote(proxyUrl)}`,
-    '#     apiKey: "!cc-lb-auth token"',
+    `#     apiKey: ${tomlQuote(`!${explicitTokenCmd}`)}`,
     '#     authHeader: true',
   ].join('\n');
 
   const pingPayload =
     '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}';
   const curlSnippet = [
-    `curl -fsS ${shellSingleQuote(`${proxyUrl}/v1/messages`)} \\`,
-    '  -H "Authorization: Bearer $(cc-lb-auth token)" \\',
+    `tok="$(${explicitTokenCmd})" && \\`,
+    `  curl -fsS ${shellSingleQuote(`${proxyUrl}/v1/messages`)} \\`,
+    '  -H "Authorization: Bearer $tok" \\',
     '  -H "anthropic-version: 2023-06-01" \\',
     '  -H "content-type: application/json" \\',
     `  -d ${shellSingleQuote(pingPayload)}`,
@@ -795,25 +880,37 @@ export function buildUserManualSnippets(
       id: 'config',
       title: '2a. Configure ~/.config/cc-lb-auth/config.toml (Unix)',
       subtitle:
-        'Uses atomic noclobber creation to refuse symlinks and concurrent overwrites; stops before verification if a file already exists.',
+        'Stages content with mode 0600 and publishes atomically via ln (never follows symlinks or overwrites existing files); stops before verification if a file exists.',
       code: [
         'bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"',
-        'cfg="$HOME/.config/cc-lb-auth/config.toml"',
-        'mkdir -p "$HOME/.config/cc-lb-auth" && chmod 700 "$HOME/.config/cc-lb-auth"',
-        'if (set -o noclobber; umask 077; cat > "$cfg" <<\'EOF\'',
+        `cfg=${cfgShellExpr}`,
+        'cfg_dir="$(dirname "$cfg")"',
+        'if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
+        '  echo "Refusing symlink or non-regular file at $cfg" >&2; exit 1',
+        'fi',
+        'mkdir -p "$cfg_dir" && chmod 700 "$cfg_dir"',
+        'tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"',
+        'if (cat > "$tmp_cfg" <<\'EOF\'',
         configToml,
         'EOF',
         '); then',
-        '  chmod 600 "$cfg"',
+        '  chmod 600 "$tmp_cfg"',
+        '  if ln "$tmp_cfg" "$cfg" 2>/dev/null; then',
+        '    rm -f "$tmp_cfg"',
         unixVerifyCreated,
+        '  else',
+        '    rm -f "$tmp_cfg"',
+        '    echo "Existing $cfg preserved — skipped verification."',
+        '    echo "Merge a named profile manually, then run the verification command below."',
+        '  fi',
         'else',
-        '  echo "Existing $cfg (or symlink) preserved — skipped verification."',
-        '  echo "Merge a named profile manually, then run the verification command below."',
+        '  rm -f "$tmp_cfg"',
+        '  exit 1',
         'fi',
         '',
         '# If merging into an existing config.toml, add a distinct profile section:',
         `# ${namedProfileToml.split('\n').join('\n# ')}`,
-        '# Then verify that profile after merging:',
+        '# Then verify that exact merged profile (note: if merging, update --profile in client snippets to match):',
         `# ${unixPostMergeCmd}`,
       ].join('\n'),
     },
@@ -821,7 +918,7 @@ export function buildUserManualSnippets(
       id: 'config-win',
       title: '2b. Configure cc-lb-auth (Windows PowerShell)',
       subtitle:
-        'Resolves cc-lb-auth from PATH or %LOCALAPPDATA%, uses atomic CreateNew, and avoids verifying before manual merge.',
+        'Resolves cc-lb-auth from PATH or %LOCALAPPDATA%, separates CreateNew collisions from write errors, and uses subcommand-first CLI syntax.',
       code: [
         '$cmd = Get-Command cc-lb-auth -ErrorAction SilentlyContinue',
         '$bin = if ($cmd) { $cmd.Source } else { Join-Path $env:LOCALAPPDATA "cc-lb-auth\\bin\\cc-lb-auth.exe" }',
@@ -835,16 +932,25 @@ export function buildUserManualSnippets(
         '  throw "Refusing reparse point / symlink at $cfgPath"',
         '}',
         'New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null',
+        '$bytes = [Text.UTF8Encoding]::new($false).GetBytes($newCfg)',
+        '$fs = $null',
         '$created = $false',
         'try {',
         '  $fs = [IO.File]::Open($cfgPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)',
-        '  try {',
-        '    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($newCfg)',
-        '    $fs.Write($bytes, 0, $bytes.Length)',
-        '  } finally { $fs.Dispose() }',
-        '  $created = $true',
         '} catch [IO.IOException] {',
-        '  Write-Host "Existing $cfgPath preserved — merge a named [profiles.<name>] section, then verify with --config $cfgPath --profile <name>."',
+        `  Write-Host "Existing $cfgPath preserved — merge [profiles.${mergeProfileName}] and verify with: cc-lb-auth token --config $cfgPath --profile ${mergeProfileName}"`,
+        '}',
+        'if ($fs) {',
+        '  try {',
+        '    $fs.Write($bytes, 0, $bytes.Length)',
+        '    $fs.Flush($true)',
+        '    $created = $true',
+        '  } catch {',
+        '    $fs.Dispose()',
+        '    Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue',
+        '    throw',
+        '  }',
+        '  $fs.Dispose()',
         '}',
         'if ($created) {',
         '  [Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")',
@@ -857,21 +963,21 @@ export function buildUserManualSnippets(
       id: 'claude-code',
       title: '3a. Claude Code (~/.claude/settings.json)',
       subtitle:
-        'Refreshes the short-lived bearer token automatically via apiKeyHelper (ensure cc-lb-auth is on PATH or use its full path).',
+        'Targets the selected --config and --profile explicitly via apiKeyHelper (on Windows, pass your Windows config path if HOME is unset).',
       code: claudeCodeJson,
     },
     {
       id: 'omp',
       title: '3b. oh-my-pi (~/.omp/agent/models.yml)',
       subtitle:
-        'Declares api + models for fresh oh-my-pi 19.4.0+ installs (or overrides the built-in anthropic provider).',
+        'Declares api + models for fresh oh-my-pi 19.4.0+ installs and passes the explicit --config and --profile.',
       code: ompYaml,
     },
     {
       id: 'curl',
       title: '3c. Smoke check (curl / OpenCode)',
       subtitle:
-        'Sends a single Messages API call using a short-lived federated JWT.',
+        'Fetches a short-lived JWT for the selected --config and --profile, preserving CLI failure status before calling curl.',
       code: curlSnippet,
     },
   ];
@@ -943,6 +1049,7 @@ export function buildAdminManualSnippets(
   const rulesEndpoint = `${adminUrl}/admin/v1/federation/rules`;
 
   const issuerCurl = [
+    'set -euo pipefail',
     `ISSUERS_URL=${shellSingleQuote(issuerEndpoint)}`,
     `TARGET_URL=${shellSingleQuote(issuerUrl)}`,
     `TARGET_NAME=${shellSingleQuote(issuerName)}`,
@@ -954,14 +1061,18 @@ export function buildAdminManualSnippets(
     '    echo "Issuer name $TARGET_NAME already points to $name_conflict; pick a distinct name or migrate explicitly." >&2',
     '    exit 1',
     '  fi',
-    '  ISSUER_ID="$(curl -fsS -X POST "$ISSUERS_URL" \\',
+    '  create_resp="$(curl -fsS -X POST "$ISSUERS_URL" \\',
     '    -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
     '    -H "content-type: application/json" \\',
-    `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))} \\`,
-    '    | jq -r .id)"',
+    `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))})"`,
+    '  ISSUER_ID="$(printf \'%s\\n\' "$create_resp" | jq -er .id)"',
+    'fi',
+    'if [ -z "$ISSUER_ID" ]; then',
+    '  echo "Failed to resolve ISSUER_ID; aborting before creating mapping rule." >&2',
+    '  exit 1',
     'fi',
     '',
-    '# Create the mapping rule bound to $ISSUER_ID:',
+    '# Create the mapping rule bound to verified $ISSUER_ID:',
     `rule_body="$(jq -nc --arg issuer_id "$ISSUER_ID" --argjson tpl ${shellSingleQuote(JSON.stringify(rulePayloadForShell))} '$tpl + {issuer_id: $issuer_id}')"`,
     `curl -fsS -X POST ${shellSingleQuote(rulesEndpoint)} \\`,
     '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
@@ -1013,8 +1124,8 @@ export function buildAdminManualSnippets(
     '# Exchange an external OIDC/CF JWT and preserve HTTP failure status before filtering:',
     `resp="$(curl -fsS -X POST ${shellSingleQuote(exchangeEndpoint)} \\`,
     '  -H "content-type: application/json" \\',
-    '  -d \'{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"<external-oidc-jwt>"}\')"',
-    "printf '%s\\n' \"$resp\" | jq '{token_type, expires_in}'",
+    '  -d \'{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"<external-oidc-jwt>"}\')" && \\',
+    "  printf '%s\\n' \"$resp\" | jq '{token_type, expires_in}'",
   ].join('\n');
 
   const rotateCurl = [

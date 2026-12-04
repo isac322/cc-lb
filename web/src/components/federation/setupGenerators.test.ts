@@ -10,6 +10,7 @@ import {
   parseAndValidateMatchClaims,
   shellSingleQuote,
   tomlQuote,
+  validateConfigPath,
   validateEndpointInput,
 } from './setupGenerators';
 
@@ -115,6 +116,19 @@ describe('federation setupGenerators', () => {
     expect(validateEndpointInput('not a url', 'Proxy URL')).toMatch(
       /whitespace|valid URL/,
     );
+    expect(
+      validateEndpointInput('https://proxy.example.com?foo=bar', 'Proxy URL'),
+    ).toMatch(/query string or fragment/);
+    expect(
+      validateEndpointInput('https://proxy.example.com#frag', 'Proxy URL'),
+    ).toMatch(/query string or fragment/);
+    expect(
+      validateConfigPath('$HOME/.config/cc-lb-auth/config.toml'),
+    ).toBeNull();
+    expect(validateConfigPath('$HOME/.config/bad\npath')).toMatch(
+      /control characters/,
+    );
+    expect(validateConfigPath('$HOME/.config/`id`.toml')).toMatch(/backticks/);
   });
 
   test('parseAndValidateMatchClaims rejects unknown keys, malformed JSON, and empty matchers unless allowUnrestricted is checked', () => {
@@ -190,17 +204,22 @@ describe('federation setupGenerators', () => {
     expect(fileToml).toContain('assertion_file = "C:\\\\secrets\\\\oidc.jwt"');
   });
 
-  test('buildUserOnboardingPrompt verifies merged profile explicitly and never exposes raw tokens', () => {
+  test('buildUserOnboardingPrompt verifies merged profile explicitly with subcommand before flags and never exposes raw tokens', () => {
     const oidcPrompt = buildUserOnboardingPrompt({
       proxyUrl: 'https://proxy.example.com',
       authMode: 'oidc',
+      profileName: 'work',
+      configPath: '$HOME/.config/cc-lb-auth/custom.toml',
       issuer: googleIssuer,
       rule: sampleRule,
     });
-    expect(oidcPrompt).toContain('set -o noclobber');
+    expect(oidcPrompt).toContain('publish with `ln`');
     expect(oidcPrompt).toContain('[IO.FileMode]::CreateNew');
     expect(oidcPrompt).toContain(
-      'cc-lb-auth --config <cfg> --profile <name> token >/dev/null',
+      'cc-lb-auth token --config "$HOME/.config/cc-lb-auth/custom.toml" --profile \'work\' >/dev/null',
+    );
+    expect(oidcPrompt).toContain(
+      'apiKey: "!cc-lb-auth token --config \\"$HOME/.config/cc-lb-auth/custom.toml\\" --profile \'work\'"',
     );
     expect(oidcPrompt).not.toContain('token --format json');
     expect(oidcPrompt).toContain('6. Merge client configuration');
@@ -224,25 +243,54 @@ describe('federation setupGenerators', () => {
     expect(cfPrompt).not.toMatch(/sk-ant-|Bearer\s+[A-Za-z0-9._-]{20,}/);
   });
 
-  test('manual snippets enforce atomic creation, non-fallthrough on existing config, PATH lookup on Windows, and separated key rotation', () => {
+  test('manual snippets enforce atomic hard-link creation, Windows split error cleanup, subcommand-first CLI, and guarded admin scripts', () => {
     const userSnippets = buildUserManualSnippets({
       proxyUrl: "https://proxy.example.com/team's",
       authMode: 'cloudflare_access',
+      profileName: 'team-prod',
+      configPath: '$HOME/.config/cc-lb-auth/work.toml',
       issuer: cfIssuer,
       cfAppUrl: 'https://proxy.example.com',
     });
     const unixCfg = userSnippets.find((s) => s.id === 'config')?.code ?? '';
-    expect(unixCfg).toContain('set -o noclobber');
+    expect(unixCfg).toContain('if ln "$tmp_cfg" "$cfg" 2>/dev/null; then');
     expect(unixCfg).toContain('skipped verification.');
     expect(unixCfg).toContain(
-      '"$bin" --config "$cfg" --profile default token >/dev/null',
+      '"$bin" token --config "$cfg" --profile \'team-prod\' >/dev/null',
     );
-    expect(unixCfg).toContain('[profiles.work]');
+    expect(unixCfg).toContain('[profiles.team-prod]');
+
+    const defaultProfileSnippets = buildUserManualSnippets({
+      proxyUrl: 'https://proxy.example.com',
+      authMode: 'cloudflare_access',
+      issuer: cfIssuer,
+      cfAppUrl: 'https://proxy.example.com',
+    });
+    expect(
+      defaultProfileSnippets.find((s) => s.id === 'config')?.code ?? '',
+    ).toContain('[profiles.work]');
 
     const winCfg = userSnippets.find((s) => s.id === 'config-win')?.code ?? '';
     expect(winCfg).toContain('Get-Command cc-lb-auth');
     expect(winCfg).toContain('[IO.FileMode]::CreateNew');
-    expect(winCfg).toContain('if ($created)');
+    expect(winCfg).toContain('$fs.Flush($true)');
+    expect(winCfg).toContain(
+      "& $bin token --config $cfgPath --profile 'team-prod' | Out-Null",
+    );
+
+    const claudeSnippet =
+      userSnippets.find((s) => s.id === 'claude-code')?.code ?? '';
+    expect(claudeSnippet).toContain(
+      'cc-lb-auth token --config \\"$HOME/.config/cc-lb-auth/work.toml\\" --profile \'team-prod\'',
+    );
+    const ompSnippet = userSnippets.find((s) => s.id === 'omp')?.code ?? '';
+    expect(ompSnippet).toContain(
+      '!cc-lb-auth token --config \\"$HOME/.config/cc-lb-auth/work.toml\\" --profile \'team-prod\'',
+    );
+    const curlSnippet = userSnippets.find((s) => s.id === 'curl')?.code ?? '';
+    expect(curlSnippet).toContain(
+      'cc-lb-auth token --config "$HOME/.config/cc-lb-auth/work.toml" --profile \'team-prod\'',
+    );
 
     const adminSnippets = buildAdminManualSnippets({
       adminUrl: 'https://admin.example.com',
@@ -257,14 +305,17 @@ describe('federation setupGenerators', () => {
       'verify-exchange',
       'rotate-key',
     ]);
-    // Admin REST snippet checks exact issuer_url reuse & stops on name conflict
+    // Admin REST snippet guards against empty ISSUER_ID and checks exact issuer_url reuse
+    expect(adminSnippets[0]?.code).toContain('set -euo pipefail');
+    expect(adminSnippets[0]?.code).toContain('jq -er .id');
     expect(adminSnippets[0]?.code).toContain('select(.issuer_url == $url)');
     expect(adminSnippets[0]?.code).toContain(
       'select(.name == $name and .issuer_url != $url)',
     );
-    // Verification snippet preserves curl exit code and excludes rotate POST
+    // Verification snippet preserves curl exit code with && and excludes rotate POST
     expect(adminSnippets[2]?.code).not.toContain('/signing-keys/rotate');
     expect(adminSnippets[2]?.code).toContain('resp="$(curl -fsS -X POST');
+    expect(adminSnippets[2]?.code).toContain(')" && \\');
     // Deliberate rotation lives in its own snippet
     expect(adminSnippets[3]?.code).toContain('/signing-keys/rotate');
   });

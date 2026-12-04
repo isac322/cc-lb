@@ -44,6 +44,7 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 Example using Cloudflare Access matching on `sub_exact` (or add `"allow_unverified_email": true` explicitly when using `email_domain` with Access-enforced verified identity):
 
 ```bash
+set -euo pipefail
 export ADMIN_URL="https://admin.example.com"
 export PROXY_URL="https://proxy.example.com"
 # Expects CC_LB_ADMIN_TOKEN in environment (never echo secrets).
@@ -60,7 +61,7 @@ if [ -z "$ISSUER_ID" ]; then
     echo "Issuer name $TARGET_NAME already points to $conflict_url" >&2
     exit 1
   fi
-  ISSUER_ID="$(
+  create_resp="$(
     curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/issuers" \
       -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
       -H "content-type: application/json" \
@@ -70,8 +71,13 @@ if [ -z "$ISSUER_ID" ]; then
         "jwks_uri": "https://<team>.cloudflareaccess.com/cdn-cgi/access/certs",
         "audiences": ["<cloudflare-access-aud-tag>"],
         "enabled": true
-      }' | jq -r .id
+      }'
   )"
+  ISSUER_ID="$(printf '%s\n' "$create_resp" | jq -er .id)"
+fi
+if [ -z "$ISSUER_ID" ]; then
+  echo "Failed to resolve ISSUER_ID" >&2
+  exit 1
 fi
 
 curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
@@ -233,28 +239,42 @@ assertion_file = "/var/run/secrets/oidc/token"
 
 ### Write config safely (preserving existing profiles)
 
-- **macOS / Linux** (`set -o noclobber` atomically prevents symlinks and concurrent overwrites):
+`cc-lb-auth` requires the subcommand (`login`, `token`, `status`) **before** `--config` and `--profile` flags (`cc-lb-auth <subcommand> --config <path> --profile <name>`).
+
+- **macOS / Linux** (atomic hard-link publish from a mode-`0600` temp file avoids following symlinks and preserves existing configs):
 
 ```sh
 bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"
 cfg="$HOME/.config/cc-lb-auth/config.toml"
-mkdir -p "$HOME/.config/cc-lb-auth" && chmod 700 "$HOME/.config/cc-lb-auth"
-if (set -o noclobber; umask 077; cat > "$cfg" <<'EOF'
+cfg_dir="$(dirname "$cfg")"
+if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then
+  echo "Refusing symlink or non-regular file at $cfg" >&2
+  exit 1
+fi
+mkdir -p "$cfg_dir" && chmod 700 "$cfg_dir"
+if [ -e "$cfg" ]; then
+  echo "Existing $cfg preserved — merge a named [profiles.<name>] section manually, then verify with: $bin token --config \"$cfg\" --profile <name> >/dev/null && $bin status --config \"$cfg\" --profile <name>"
+else
+  tmp_cfg="$(mktemp "$cfg_dir/.config.toml.XXXXXX")"
+  chmod 600 "$tmp_cfg"
+  cat > "$tmp_cfg" <<'EOF'
 default_profile = "default"
 
 [profiles.default]
 proxy_url = "https://proxy.example.com"
 assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
 EOF
-); then
-  chmod 600 "$cfg"
-  "$bin" --config "$cfg" --profile default token >/dev/null && "$bin" --config "$cfg" --profile default status
-else
-  echo "Existing $cfg (or symlink) preserved — merge a named [profiles.<name>] section manually, then verify with --config \"$cfg\" --profile <name>."
+  if ln "$tmp_cfg" "$cfg" 2>/dev/null; then
+    rm -f "$tmp_cfg"
+    "$bin" token --config "$cfg" --profile default >/dev/null && "$bin" status --config "$cfg" --profile default
+  else
+    rm -f "$tmp_cfg"
+    echo "Existing $cfg preserved — skipped overwrite and verification."
+  fi
 fi
 ```
 
-- **Windows (PowerShell)** (`Get-Command` finds PATH/Cargo installs first; `FileMode::CreateNew` writes atomically without following existing files):
+- **Windows (PowerShell)** (`Get-Command` finds PATH/Cargo installs first; `FileMode::CreateNew` writes atomically without overwriting existing files):
 
 ```powershell
 $cmd = Get-Command cc-lb-auth -ErrorAction SilentlyContinue
@@ -268,8 +288,14 @@ if ((Test-Path -LiteralPath $cfgPath) -and ((Get-Item -LiteralPath $cfgPath).Att
 }
 New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
 $created = $false
+$fs = $null
 try {
   $fs = [IO.File]::Open($cfgPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  $created = $true
+} catch [IO.IOException] {
+  Write-Host "Existing $cfgPath preserved — merge a named [profiles.<name>] section, then verify with: & \"$bin\" token --config \"$cfgPath\" --profile <name> | Out-Null; & \"$bin\" status --config \"$cfgPath\" --profile <name>"
+}
+if ($created) {
   try {
     $bytes = [Text.UTF8Encoding]::new($false).GetBytes(@'
 default_profile = "default"
@@ -279,17 +305,19 @@ proxy_url = "https://proxy.example.com"
 assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
 '@)
     $fs.Write($bytes, 0, $bytes.Length)
-  } finally { $fs.Dispose() }
-  $created = $true
-} catch [IO.IOException] {
-  Write-Host "Existing $cfgPath preserved — merge a named [profiles.<name>] section, then verify with --config $cfgPath --profile <name>."
-}
-if ($created) {
+    $fs.Flush()
+  } catch {
+    if ($null -ne $fs) { $fs.Dispose(); $fs = $null }
+    Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue
+    throw
+  } finally {
+    if ($null -ne $fs) { $fs.Dispose() }
+  }
   [Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")
   $env:CC_LB_AUTH_CONFIG = $cfgPath
-  & $bin --config $cfgPath --profile default token | Out-Null
+  & $bin token --config $cfgPath --profile default | Out-Null
   if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }
-  & $bin --config $cfgPath --profile default status
+  & $bin status --config $cfgPath --profile default
 }
 ```
 
@@ -301,14 +329,14 @@ if ($created) {
 
 ```json
 {
-  "apiKeyHelper": "cc-lb-auth token",
+  "apiKeyHelper": "cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default",
   "env": {
     "ANTHROPIC_BASE_URL": "https://proxy.example.com"
   }
 }
 ```
 
-*(If `~/.local/bin` is not in the non-interactive shell `PATH`, put the full path to `cc-lb-auth`—and `--config <path>` on Windows if `CC_LB_AUTH_CONFIG` is not inherited—in `apiKeyHelper`.)*
+*(If `~/.local/bin` is not in the non-interactive shell `PATH`, put the full path to `cc-lb-auth`, and place the subcommand `token` before `--config` / `--profile`. Replace `default` or `--config` if you merged a named profile or custom config path.)*
 
 ### oh-my-pi (`~/.omp/agent/models.yml`)
 
@@ -319,7 +347,7 @@ providers:
   cc-lb:
     api: "anthropic-messages"
     baseUrl: "https://proxy.example.com"
-    apiKey: "!cc-lb-auth token"
+    apiKey: "!cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default"
     authHeader: true
     models:
       - id: "claude-sonnet-4-5-20250929"
@@ -332,11 +360,11 @@ providers:
 
 ### OpenCode, SDKs, and `curl`
 
-Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token)`:
+Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default)`:
 
 ```bash
 curl -fsS https://proxy.example.com/v1/messages \
-  -H "Authorization: Bearer $(cc-lb-auth token)" \
+  -H "Authorization: Bearer $(cc-lb-auth token --config ~/.config/cc-lb-auth/config.toml --profile default)" \
   -H "anthropic-version: 2023-06-01" \
   -H "content-type: application/json" \
   -d '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}'
@@ -361,9 +389,9 @@ Context:
 Steps:
 1. Ensure `cc-lb-auth` is installed and on `PATH` (download `install-auth.sh` / `install-auth.ps1` to a temporary file, or use `cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked` if no release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet), verify `--version`, and delete temporary installer files.
 2. Write the selected profile to `~/.config/cc-lb-auth/config.toml` (`chmod 600` on Unix; `$env:USERPROFILE\.config\cc-lb-auth\config.toml` + `CC_LB_AUTH_CONFIG` on Windows), refusing symlinks and preserving any existing `[profiles.*]`.
-3. If using `oidc`, run `cc-lb-auth login` (or `--device-code` if headless). Verify token exchange without printing any secret: run `cc-lb-auth token >/dev/null && cc-lb-auth status` (never pass `--format json` or echo raw tokens).
-4. Merge client configuration (`~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token"` and `env.ANTHROPIC_BASE_URL`, or `~/.omp/agent/models.yml` with `api: "anthropic-messages"`, `models`, `apiKey: "!cc-lb-auth token"`, and `authHeader: true`) without overwriting unrelated settings.
-5. Report changed files and `cc-lb-auth status`.
+3. If using `oidc`, run `cc-lb-auth login --config "$cfg" --profile <name>` (or `--device-code` if headless). Verify token exchange without printing any secret: run `cc-lb-auth token --config "$cfg" --profile <name> >/dev/null && cc-lb-auth status --config "$cfg" --profile <name>` (always put subcommand before flags; never pass `--format json` or echo raw tokens).
+4. Merge client configuration (`~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token --config <cfg> --profile <name>"` and `env.ANTHROPIC_BASE_URL`, or `~/.omp/agent/models.yml` with `api: "anthropic-messages"`, `models`, `apiKey: "!cc-lb-auth token --config <cfg> --profile <name>"`, and `authHeader: true`) without overwriting unrelated settings.
+5. Report changed files and `cc-lb-auth status --config "$cfg" --profile <name>`.
 ```
 
 ### Admin setup prompt

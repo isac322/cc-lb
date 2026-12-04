@@ -122,7 +122,7 @@ test('renders agent prompt, preserves explicit Any enabled issuer, resets Copied
     screen.getByText(/Issuer: configured cc-lb federation issuer/),
   ).toBeDefined();
 
-  // Invalid claim filter key blocks Copy and displays an actionable error banner.
+  // Invalid claim filter key hides generated output and displays an actionable error banner.
   fireEvent.click(screen.getByRole('radio', { name: 'Admin setup' }));
   const claimInput = screen.getByLabelText('Claim match JSON (optional)');
   fireEvent.change(claimInput, {
@@ -132,8 +132,20 @@ test('renders agent prompt, preserves explicit Any enabled issuer, resets Copied
     screen.getByText(/Fix invalid setup inputs before copying/),
   ).toBeDefined();
   expect(screen.getByText(/Unknown claim filter key/)).toBeDefined();
-  const copyBtn = screen.getByRole('button', {
-    name: 'Copy',
-  }) as HTMLButtonElement;
-  expect(copyBtn.disabled).toBe(true);
+  expect(
+    screen.getByText(/Generated output hidden until inputs are valid/),
+  ).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
+  expect(screen.queryByText(/"enabled": true/)).toBeNull();
+
+  // Fix claim filter, then verify invalid Profile name under User onboarding also hides output.
+  fireEvent.change(claimInput, { target: { value: '' } });
+  expect(screen.getByRole('button', { name: 'Copy' })).toBeDefined();
+  fireEvent.click(screen.getByRole('radio', { name: 'User onboarding' }));
+  const profileInput = screen.getByLabelText('Profile name');
+  fireEvent.change(profileInput, { target: { value: 'bad profile!' } });
+  expect(
+    screen.getByText(/Profile name may contain only ASCII letters/),
+  ).toBeDefined();
+  expect(screen.queryByRole('button', { name: 'Copy' })).toBeNull();
 });

@@ -413,7 +413,7 @@ export const qk = {
     ] as const,
   federationIssuers: ['federation', 'issuers'] as const,
   federationRules: (issuerId?: string) =>
-    ['federation', 'rules', issuerId ?? 'all'] as const,
+    ['federation', 'rules', issuerId ?? null] as const,
   federationIdentities: (principalId?: string) =>
     ['federation', 'identities', principalId ?? 'all'] as const,
   federationSigningKeys: ['federation', 'signing-keys'] as const,
