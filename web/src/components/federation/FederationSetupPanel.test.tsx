@@ -121,4 +121,19 @@ test('renders agent prompt, preserves explicit Any enabled issuer, resets Copied
   expect(
     screen.getByText(/Issuer: configured cc-lb federation issuer/),
   ).toBeDefined();
+
+  // Invalid claim filter key blocks Copy and displays an actionable error banner.
+  fireEvent.click(screen.getByRole('radio', { name: 'Admin setup' }));
+  const claimInput = screen.getByLabelText('Claim match JSON (optional)');
+  fireEvent.change(claimInput, {
+    target: { value: '{"unknown_claim":"x"}' },
+  });
+  expect(
+    screen.getByText(/Fix invalid setup inputs before copying/),
+  ).toBeDefined();
+  expect(screen.getByText(/Unknown claim filter key/)).toBeDefined();
+  const copyBtn = screen.getByRole('button', {
+    name: 'Copy',
+  }) as HTMLButtonElement;
+  expect(copyBtn.disabled).toBe(true);
 });

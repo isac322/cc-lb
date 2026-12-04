@@ -252,7 +252,7 @@ export function FederationPage() {
 
   const issuers = issuersQuery.data?.issuers ?? [];
   const rules = rulesQuery.data?.rules ?? [];
-  const setupRules = setupRulesQuery.data?.rules ?? rules;
+  const setupRules = setupRulesQuery.data?.rules ?? [];
   const identities = identitiesQuery.data?.identities ?? [];
   const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
   const principals = principalsQuery.data?.principals ?? [];

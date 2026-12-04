@@ -748,3 +748,54 @@ test('renders Client & agent setup panel populated with current issuers and rule
     await screen.findByRole('option', { name: 'cf-jit (jit_human)' }),
   ).toBeDefined();
 });
+
+test('does not fall back to filtered table rules when unfiltered setup rules query has no data', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_cf',
+          name: 'cf-team',
+          issuer_url: 'https://team.cloudflareaccess.com',
+          jwks_uri: null,
+          inline_jwks: null,
+          audiences: ['aud-1'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  const fallbackRule = {
+    id: 'fdrl_cf',
+    issuer_id: 'fdis_cf',
+    name: 'cf-jit',
+    match_claims: { sub_exact: 'u1' },
+    mapping_mode: 'jit_human' as const,
+    target_principal_id: null,
+    jit_template: null,
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  };
+
+  vi.mocked(queries.useFederationRules).mockImplementation(((
+    issuerId?: string,
+  ) =>
+    issuerId
+      ? { data: { rules: [fallbackRule] }, isLoading: false, refetch: vi.fn() }
+      : { data: undefined, isLoading: true, refetch: vi.fn() }) as never);
+
+  renderPage();
+  expect(screen.queryByText(/cf-jit \(jit_human\)/)).toBeNull();
+});

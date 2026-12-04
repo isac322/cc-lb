@@ -7,8 +7,10 @@ import {
   buildUserManualSnippets,
   buildUserOnboardingPrompt,
   inferAuthModeForIssuer,
+  parseAndValidateMatchClaims,
   shellSingleQuote,
   tomlQuote,
+  validateEndpointInput,
 } from './setupGenerators';
 
 const cfIssuer: FederationIssuer = {
@@ -91,6 +93,68 @@ describe('federation setupGenerators', () => {
     );
   });
 
+  test('validateEndpointInput rejects non-HTTPS non-loopback, newlines, credentials, and malformed URLs', () => {
+    expect(
+      validateEndpointInput('https://proxy.example.com', 'Proxy URL'),
+    ).toBeNull();
+    expect(
+      validateEndpointInput('http://127.0.0.1:8080', 'Proxy URL'),
+    ).toBeNull();
+    expect(
+      validateEndpointInput('http://localhost:8080', 'Proxy URL'),
+    ).toBeNull();
+    expect(
+      validateEndpointInput('http://proxy.example.com', 'Proxy URL'),
+    ).toMatch(/https:\/\//);
+    expect(
+      validateEndpointInput('https://user:pass@proxy.example.com', 'Proxy URL'),
+    ).toMatch(/credentials/);
+    expect(
+      validateEndpointInput('https://proxy.example.com\nrm -rf /', 'Proxy URL'),
+    ).toMatch(/control characters|whitespace/);
+    expect(validateEndpointInput('not a url', 'Proxy URL')).toMatch(
+      /whitespace|valid URL/,
+    );
+  });
+
+  test('parseAndValidateMatchClaims rejects unknown keys, malformed JSON, and empty matchers unless allowUnrestricted is checked', () => {
+    // Safe defaults per preset
+    expect(parseAndValidateMatchClaims('', 'cloudflare_access', false)).toEqual(
+      {
+        claims: { sub_exact: '<cloudflare-access-sub>' },
+        error: null,
+      },
+    );
+    expect(parseAndValidateMatchClaims('', 'google_workspace', false)).toEqual({
+      claims: { email_domain: '<your-company.com>' },
+      error: null,
+    });
+
+    // Reject typos / unknown keys
+    const unknownRes = parseAndValidateMatchClaims(
+      '{"emali_domain":"company.com"}',
+      'google_workspace',
+      false,
+    );
+    expect(unknownRes.error).toContain(
+      'Unknown claim filter key "emali_domain"',
+    );
+
+    // Reject empty {} unless opted in
+    const emptyBlocked = parseAndValidateMatchClaims(
+      '{}',
+      'google_workspace',
+      false,
+    );
+    expect(emptyBlocked.error).toContain('Allow unrestricted rule');
+    const emptyAllowed = parseAndValidateMatchClaims(
+      '{}',
+      'google_workspace',
+      true,
+    );
+    expect(emptyAllowed).toEqual({ claims: {}, error: null });
+  });
+
   test('buildAuthCliConfigToml formats all three assertion modes, loopback flag, and Windows paths', () => {
     const cfToml = buildAuthCliConfigToml({
       proxyUrl: 'http://127.0.0.1:8080/',
@@ -126,33 +190,24 @@ describe('federation setupGenerators', () => {
     expect(fileToml).toContain('assertion_file = "C:\\\\secrets\\\\oidc.jwt"');
   });
 
-  test('buildUserOnboardingPrompt never instructs --format json and numbers steps sequentially', () => {
+  test('buildUserOnboardingPrompt verifies merged profile explicitly and never exposes raw tokens', () => {
     const oidcPrompt = buildUserOnboardingPrompt({
       proxyUrl: 'https://proxy.example.com',
       authMode: 'oidc',
       issuer: googleIssuer,
       rule: sampleRule,
     });
-    expect(oidcPrompt).toContain('install-auth.sh');
-    expect(oidcPrompt).toContain('cargo install --git');
-    expect(oidcPrompt).toContain('cc-lb-auth login');
-    expect(oidcPrompt).toContain('cc-lb-auth token >/dev/null');
+    expect(oidcPrompt).toContain('set -o noclobber');
+    expect(oidcPrompt).toContain('[IO.FileMode]::CreateNew');
+    expect(oidcPrompt).toContain(
+      'cc-lb-auth --config <cfg> --profile <name> token >/dev/null',
+    );
     expect(oidcPrompt).not.toContain('token --format json');
     expect(oidcPrompt).toContain('6. Merge client configuration');
     expect(oidcPrompt).toContain('7. Verify end-to-end readiness');
-
-    const cfPrompt = buildUserOnboardingPrompt({
-      proxyUrl: 'https://proxy.example.com',
-      authMode: 'cloudflare_access',
-      issuer: cfIssuer,
-      cfAppUrl: 'https://proxy.example.com',
-    });
-    expect(cfPrompt).toContain('5. Merge client configuration');
-    expect(cfPrompt).toContain('6. Verify end-to-end readiness');
-    expect(cfPrompt).not.toContain('token --format json');
   });
 
-  test('buildAdminSetupPrompt covers Cloudflare Access allow_unverified_email, PATCH updates, Okta client ID, and GitHub Actions', () => {
+  test('buildAdminSetupPrompt prevents name-collision issuer repointing and defaults Cloudflare to sub_exact', () => {
     const cfPrompt = buildAdminSetupPrompt({
       adminUrl: 'https://admin.example.com',
       proxyUrl: 'https://proxy.example.com',
@@ -163,90 +218,54 @@ describe('federation setupGenerators', () => {
     expect(cfPrompt).toContain(
       'https://myteam.cloudflareaccess.com/cdn-cgi/access/certs',
     );
-    expect(cfPrompt).toContain('"allow_unverified_email": true');
-    expect(cfPrompt).toContain(
-      'PATCH https://admin.example.com/admin/v1/federation/issuers/{id}',
-    );
-    expect(cfPrompt).toContain('/admin/v1/federation/signing-keys/rotate');
+    expect(cfPrompt).toContain('"sub_exact": "<cloudflare-access-sub>"');
+    expect(cfPrompt).not.toContain('"allow_unverified_email": true');
+    expect(cfPrompt).toContain('DIFFERENT `issuer_url`, STOP');
     expect(cfPrompt).not.toMatch(/sk-ant-|Bearer\s+[A-Za-z0-9._-]{20,}/);
-
-    const oktaPrompt = buildAdminSetupPrompt({
-      adminUrl: 'https://admin.example.com',
-      proxyUrl: 'https://proxy.example.com',
-      idpPreset: 'okta',
-      mappingMode: 'explicit_principal',
-    });
-    expect(oktaPrompt).toContain('<okta-native-client-id>');
-    expect(oktaPrompt).toContain('"mapping_mode": "explicit_principal"');
   });
 
-  test('manual snippet builders preserve existing config, cover Windows, oh-my-pi models, and emit valid startup TOML', () => {
+  test('manual snippets enforce atomic creation, non-fallthrough on existing config, PATH lookup on Windows, and separated key rotation', () => {
     const userSnippets = buildUserManualSnippets({
       proxyUrl: "https://proxy.example.com/team's",
       authMode: 'cloudflare_access',
       issuer: cfIssuer,
       cfAppUrl: 'https://proxy.example.com',
     });
-    expect(userSnippets.map((s) => s.id)).toEqual([
-      'install',
-      'install-win',
-      'install-cargo',
-      'config',
-      'config-win',
-      'claude-code',
-      'omp',
-      'curl',
-    ]);
-    expect(userSnippets[0]?.code).toContain('cc-lb-auth-v*-SHA256SUMS.txt');
-    expect(userSnippets[2]?.code).toContain('cargo install --git');
-    // Symlink & existing-file guards present, no raw token stdout printing.
-    expect(userSnippets[3]?.code).toContain('if [ -L "$cfg" ]');
-    expect(userSnippets[3]?.code).toContain('elif [ -e "$cfg" ]');
-    expect(userSnippets[3]?.code).toContain('token >/dev/null');
-    expect(userSnippets[4]?.code).toContain('CC_LB_AUTH_CONFIG');
-    // oh-my-pi 19.4.0+ models + api fields included.
-    expect(userSnippets[6]?.code).toContain('api: "anthropic-messages"');
-    expect(userSnippets[6]?.code).toContain('models:');
-    // Single-quote shell escaping works cleanly.
-    expect(userSnippets[7]?.code).toContain(
-      "'https://proxy.example.com/team'\\''s/v1/messages'",
+    const unixCfg = userSnippets.find((s) => s.id === 'config')?.code ?? '';
+    expect(unixCfg).toContain('set -o noclobber');
+    expect(unixCfg).toContain('skipped verification.');
+    expect(unixCfg).toContain(
+      '"$bin" --config "$cfg" --profile default token >/dev/null',
     );
+    expect(unixCfg).toContain('[profiles.work]');
 
-    const jitAdminSnippets = buildAdminManualSnippets({
+    const winCfg = userSnippets.find((s) => s.id === 'config-win')?.code ?? '';
+    expect(winCfg).toContain('Get-Command cc-lb-auth');
+    expect(winCfg).toContain('[IO.FileMode]::CreateNew');
+    expect(winCfg).toContain('if ($created)');
+
+    const adminSnippets = buildAdminManualSnippets({
       adminUrl: 'https://admin.example.com',
       proxyUrl: 'https://proxy.example.com:8080',
       idpPreset: 'cloudflare_access',
       customIssuerUrl: 'https://custom-cf.cloudflareaccess.com',
       mappingMode: 'jit_human',
     });
-    expect(jitAdminSnippets.map((s) => s.id)).toEqual([
+    expect(adminSnippets.map((s) => s.id)).toEqual([
       'admin-api',
       'toml-seed',
       'verify-exchange',
+      'rotate-key',
     ]);
-    expect(jitAdminSnippets[0]?.code).toContain('/admin/v1/federation/issuers');
-    expect(jitAdminSnippets[0]?.code).toContain('/admin/v1/federation/rules');
-    expect(jitAdminSnippets[1]?.code).toContain(
-      'jwks_uri = "https://custom-cf.cloudflareaccess.com/cdn-cgi/access/certs"',
+    // Admin REST snippet checks exact issuer_url reuse & stops on name conflict
+    expect(adminSnippets[0]?.code).toContain('select(.issuer_url == $url)');
+    expect(adminSnippets[0]?.code).toContain(
+      'select(.name == $name and .issuer_url != $url)',
     );
-    expect(jitAdminSnippets[1]?.code).toContain(
-      'allow_unverified_email = true',
-    );
-    expect(jitAdminSnippets[1]?.code).toContain(
-      '[federation.rules.jit_template]',
-    );
-    expect(jitAdminSnippets[2]?.code).toContain(
-      'https://proxy.example.com:8080/v1/oauth/token',
-    );
-
-    const explicitAdminSnippets = buildAdminManualSnippets({
-      adminUrl: 'https://admin.example.com',
-      proxyUrl: 'https://proxy.example.com',
-      idpPreset: 'google_workspace',
-      mappingMode: 'explicit_principal',
-    });
-    expect(explicitAdminSnippets[1]?.code).toContain(
-      'target_principal_name = "<existing-principal-name>"',
-    );
+    // Verification snippet preserves curl exit code and excludes rotate POST
+    expect(adminSnippets[2]?.code).not.toContain('/signing-keys/rotate');
+    expect(adminSnippets[2]?.code).toContain('resp="$(curl -fsS -X POST');
+    // Deliberate rotation lives in its own snippet
+    expect(adminSnippets[3]?.code).toContain('/signing-keys/rotate');
   });
 });

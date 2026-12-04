@@ -32,6 +32,7 @@ export interface AdminSetupInput {
   customIssuerUrl?: string;
   customAudiences?: string;
   matchHint?: string;
+  allowUnrestricted?: boolean;
 }
 
 export interface ManualSnippet {
@@ -51,6 +52,28 @@ export interface IdpPresetDefaults {
   notes: string;
 }
 
+export interface MatchClaimsValidationResult {
+  claims: Record<string, unknown>;
+  error: string | null;
+}
+
+const ALLOWED_MATCH_CLAIM_KEYS = new Set([
+  'sub_exact',
+  'sub_prefix',
+  'email',
+  'email_domain',
+  'groups_any',
+  'exact_claims',
+  'allow_unverified_email',
+]);
+
+const STRING_MATCH_KEYS = [
+  'sub_exact',
+  'sub_prefix',
+  'email',
+  'email_domain',
+] as const;
+
 export const IDP_PRESETS: Record<AdminIdpPreset, IdpPresetDefaults> = {
   cloudflare_access: {
     id: 'cloudflare_access',
@@ -60,7 +83,7 @@ export const IDP_PRESETS: Record<AdminIdpPreset, IdpPresetDefaults> = {
     audienceExample: '<cloudflare-access-aud-tag>',
     suggestedAuthMode: 'cloudflare_access',
     notes:
-      'Set jwks_uri to /cdn-cgi/access/certs and copy the Application Audience (AUD) tag. Standard Cloudflare Access JWTs omit email_verified, so match on sub_exact/sub_prefix or explicitly set allow_unverified_email when email identity is enforced by Access.',
+      'Set jwks_uri to /cdn-cgi/access/certs and copy the Application Audience (AUD) tag. Standard Cloudflare Access JWTs omit email_verified, so the default rule uses sub_exact; only use email/email_domain with allow_unverified_email: true when your Access policy enforces verified identity.',
   },
   google_workspace: {
     id: 'google_workspace',
@@ -142,19 +165,61 @@ export function psSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+export function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === '127.0.0.1' ||
+    hostname === 'localhost' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  );
+}
+
 export function isLoopbackHttpUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return (
-      parsed.protocol === 'http:' &&
-      (parsed.hostname === '127.0.0.1' ||
-        parsed.hostname === 'localhost' ||
-        parsed.hostname === '::1' ||
-        parsed.hostname === '[::1]')
-    );
+    return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
   } catch {
     return false;
   }
+}
+
+export function validateEndpointInput(
+  raw: string,
+  label: string,
+  { required = true }: { required?: boolean } = {},
+): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return required ? `${label} is required.` : null;
+  }
+  for (let i = 0; i < trimmed.length; i += 1) {
+    const code = trimmed.charCodeAt(i);
+    if (code < 0x20 || code === 0x7f) {
+      return `${label} must not contain whitespace or control characters.`;
+    }
+  }
+  if (/\s/.test(trimmed)) {
+    return `${label} must not contain whitespace.`;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return `${label} must be a valid URL (for example https://proxy.example.com).`;
+  }
+  if (parsed.username || parsed.password) {
+    return `${label} must not contain embedded URL credentials.`;
+  }
+  if (parsed.protocol === 'https:') {
+    return parsed.hostname ? null : `${label} URL is missing a hostname.`;
+  }
+  if (parsed.protocol === 'http:') {
+    if (!isLoopbackHostname(parsed.hostname)) {
+      return `${label} must use https:// (http:// is allowed only for loopback hosts).`;
+    }
+    return null;
+  }
+  return `${label} must use https:// (or loopback http:// for local testing).`;
 }
 
 export function inferAuthModeForIssuer(
@@ -186,31 +251,148 @@ export function resolveEffectiveJwksUri(
   return preset.jwksUriExample;
 }
 
-function defaultMatchClaimsObject(
+export function parseAndValidateMatchClaims(
+  rawMatchHint: string | undefined,
   idpPreset: AdminIdpPreset,
-  matchHint?: string,
-): Record<string, unknown> {
-  const raw = matchHint?.trim();
-  if (raw) {
-    try {
-      const parsed = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        return parsed as Record<string, unknown>;
-      }
-    } catch {
-      // Fall back to safe preset defaults while operator edits JSON.
+  allowUnrestricted = false,
+): MatchClaimsValidationResult {
+  const raw = rawMatchHint?.trim() ?? '';
+  if (!raw) {
+    if (allowUnrestricted) {
+      return { claims: {}, error: null };
     }
-  }
-  if (idpPreset === 'github_actions') {
-    return { exact_claims: { repository: '<owner>/<repo>' } };
-  }
-  if (idpPreset === 'cloudflare_access') {
+    if (idpPreset === 'github_actions') {
+      return {
+        claims: { exact_claims: { repository: '<owner>/<repo>' } },
+        error: null,
+      };
+    }
+    if (idpPreset === 'cloudflare_access') {
+      return {
+        claims: { sub_exact: '<cloudflare-access-sub>' },
+        error: null,
+      };
+    }
     return {
-      email_domain: '<your-company.com>',
-      allow_unverified_email: true,
+      claims: { email_domain: '<your-company.com>' },
+      error: null,
     };
   }
-  return { email_domain: '<your-company.com>' };
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {
+      claims: {},
+      error:
+        'Claim match JSON is not valid JSON. Example: {"email_domain":"company.com"}',
+    };
+  }
+
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return {
+      claims: {},
+      error: 'Claim match JSON must be a JSON object.',
+    };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  for (const key of Object.keys(obj)) {
+    if (!ALLOWED_MATCH_CLAIM_KEYS.has(key)) {
+      return {
+        claims: {},
+        error: `Unknown claim filter key "${key}". Allowed keys: sub_exact, sub_prefix, email, email_domain, groups_any, exact_claims, allow_unverified_email.`,
+      };
+    }
+  }
+
+  const normalized: Record<string, unknown> = {};
+  let hasConstraint = false;
+
+  for (const key of STRING_MATCH_KEYS) {
+    if (key in obj && obj[key] !== undefined && obj[key] !== null) {
+      if (typeof obj[key] !== 'string' || !obj[key].trim()) {
+        return {
+          claims: {},
+          error: `Claim filter "${key}" must be a non-empty string.`,
+        };
+      }
+      normalized[key] = obj[key].trim();
+      hasConstraint = true;
+    }
+  }
+
+  if ('groups_any' in obj && obj.groups_any !== undefined) {
+    if (
+      !Array.isArray(obj.groups_any) ||
+      obj.groups_any.some((g) => typeof g !== 'string' || !g.trim())
+    ) {
+      return {
+        claims: {},
+        error:
+          'Claim filter "groups_any" must be an array of non-empty strings.',
+      };
+    }
+    if (obj.groups_any.length > 0) {
+      normalized.groups_any = obj.groups_any.map((g) => (g as string).trim());
+      hasConstraint = true;
+    }
+  }
+
+  if ('exact_claims' in obj && obj.exact_claims !== undefined) {
+    if (
+      !obj.exact_claims ||
+      typeof obj.exact_claims !== 'object' ||
+      Array.isArray(obj.exact_claims)
+    ) {
+      return {
+        claims: {},
+        error:
+          'Claim filter "exact_claims" must be an object mapping claim names to non-empty strings.',
+      };
+    }
+    const exactOut: Record<string, string> = {};
+    for (const [k, v] of Object.entries(
+      obj.exact_claims as Record<string, unknown>,
+    )) {
+      if (!k.trim() || typeof v !== 'string' || !v.trim()) {
+        return {
+          claims: {},
+          error:
+            'Every entry in "exact_claims" must map a non-empty key to a non-empty string.',
+        };
+      }
+      exactOut[k.trim()] = v.trim();
+    }
+    if (Object.keys(exactOut).length > 0) {
+      normalized.exact_claims = exactOut;
+      hasConstraint = true;
+    }
+  }
+
+  if (
+    'allow_unverified_email' in obj &&
+    obj.allow_unverified_email !== undefined
+  ) {
+    if (typeof obj.allow_unverified_email !== 'boolean') {
+      return {
+        claims: {},
+        error: 'Claim filter "allow_unverified_email" must be true or false.',
+      };
+    }
+    normalized.allow_unverified_email = obj.allow_unverified_email;
+  }
+
+  if (!hasConstraint && !allowUnrestricted) {
+    return {
+      claims: {},
+      error:
+        'Claim filter has no active constraint (an empty matcher allows every valid token from the issuer). Add a filter or enable "Allow unrestricted rule".',
+    };
+  }
+
+  return { claims: normalized, error: null };
 }
 
 function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
@@ -371,15 +553,15 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
   const loginSteps =
     input.authMode === 'oidc'
       ? [
-          '4. Run `cc-lb-auth login` once (or `cc-lb-auth login --device-code` on headless hosts) so the user completes interactive OIDC sign-in.',
-          '5. Verify token exchange without printing any secret: run `cc-lb-auth token >/dev/null && cc-lb-auth status` (or `$null = cc-lb-auth token; cc-lb-auth status` in PowerShell). Never pass `--format json` or capture/print the raw token in stdout.',
+          '4. After writing/merging the target profile, run `cc-lb-auth --config <cfg> --profile <name> login` once (or `--device-code` on headless hosts) so the user completes interactive OIDC sign-in.',
+          '5. Verify token exchange for that exact profile without printing any secret: run `cc-lb-auth --config <cfg> --profile <name> token >/dev/null && cc-lb-auth --config <cfg> --profile <name> status` (PowerShell: `$null = & $bin --config $cfg --profile $name token; if ($LASTEXITCODE -ne 0) { throw }; & $bin --config $cfg --profile $name status`). Never pass `--format json` or echo raw tokens.',
         ]
       : input.authMode === 'cloudflare_access'
         ? [
-            '4. Verify Cloudflare Access session (`cloudflared access login` only if needed) and check token exchange without printing secrets: run `cc-lb-auth token >/dev/null && cc-lb-auth status`. Never pass `--format json` or echo raw tokens.',
+            '4. After writing/merging the target profile, verify Cloudflare Access session (`cloudflared access login` only if needed) and test that exact profile without printing secrets: run `cc-lb-auth --config <cfg> --profile <name> token >/dev/null && cc-lb-auth --config <cfg> --profile <name> status`. Never pass `--format json` or echo raw tokens.',
           ]
         : [
-            '4. Confirm the OIDC assertion file is a non-symlink regular file at the configured path, then check token exchange without printing secrets: run `cc-lb-auth token >/dev/null && cc-lb-auth status`. Never pass `--format json` or echo raw tokens.',
+            '4. After writing/merging the target profile, confirm the assertion file is a non-symlink regular file, then test that exact profile without printing secrets: run `cc-lb-auth --config <cfg> --profile <name> token >/dev/null && cc-lb-auth --config <cfg> --profile <name> status`. Never pass `--format json` or echo raw tokens.',
           ];
 
   const mergeStep = 4 + loginSteps.length;
@@ -396,20 +578,20 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     '',
     'Steps:',
     '1. Verify `proxy_url` above is the cc-lb proxy listener URL (not the admin-only URL/port if they are separate).',
-    '2. Ensure `cc-lb-auth` is installed and on `PATH`:',
+    '2. Ensure `cc-lb-auth` is installed and resolvable (`Get-Command cc-lb-auth` / `command -v cc-lb-auth`):',
     '   - Download `https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.sh` (macOS/Linux, installs to `~/.local/bin`) or `install-auth.ps1` (Windows, installs to `$env:LOCALAPPDATA\\cc-lb-auth\\bin`) to a temporary file, run it, verify `--version`, and delete the temporary installer.',
     '   - If no published `cc-lb-v*` release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet, build from source instead (`cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked`) and confirm `cc-lb-auth --version`.',
-    '3. Configure `cc-lb-auth` without clobbering existing profiles or following symlinks:',
-    '   - Unix path: `~/.config/cc-lb-auth/config.toml` (`umask 077` / `chmod 600`; refuse if it is a symlink). Windows PowerShell path: `$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml` (and set user `CC_LB_AUTH_CONFIG` or pass `--config` when `HOME` is unset).',
-    '   - If the config file does not exist, create it with the profile below. If it already exists, preserve existing `[profiles.*]` sections and add or update only the target profile.',
+    '3. Configure `cc-lb-auth` safely without clobbering existing files or following symlinks:',
+    '   - Unix path: `~/.config/cc-lb-auth/config.toml` (`set -o noclobber` + `umask 077` / `chmod 600`; refuse symlinks). Windows PowerShell path: `$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml` (`[IO.FileMode]::CreateNew` + user `CC_LB_AUTH_CONFIG` or `--config` when `HOME` is unset).',
+    '   - If the config file does not exist, create it atomically with the profile below. If it already exists, stop and merge only a distinct `[profiles.<name>]` block (avoiding duplicate `[profiles.default]` TOML keys) before running step 4.',
     '```toml',
     configToml,
     '```',
     ...loginSteps,
     `${mergeStep}. Merge client configuration cleanly without deleting unrelated settings:`,
-    `   - For Claude Code, update \`~/.claude/settings.json\` so \`apiKeyHelper\` runs \`"cc-lb-auth token"\` (or full binary path / \`--config\` if needed) and \`env.ANTHROPIC_BASE_URL\` is \`${JSON.stringify(proxyUrl)}\`.`,
+    `   - For Claude Code, update \`~/.claude/settings.json\` so \`apiKeyHelper\` runs \`"cc-lb-auth token"\` (or \`"cc-lb-auth --profile <name> token"\` / full path if needed) and \`env.ANTHROPIC_BASE_URL\` is \`${JSON.stringify(proxyUrl)}\`.`,
     '   - For oh-my-pi (19.4.0+), update `~/.omp/agent/models.yml` to declare `api: "anthropic-messages"` and a `models` list (or override an existing built-in provider) with `apiKey: "!cc-lb-auth token"` and `authHeader: true`.',
-    `${verifyStep}. Verify end-to-end readiness with \`cc-lb-auth status\` and report which files were changed.`,
+    `${verifyStep}. Verify end-to-end readiness with \`cc-lb-auth --config <cfg> --profile <name> status\` and report which files were changed.`,
   ].join('\n');
 }
 
@@ -441,9 +623,10 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     enabled: true,
   };
 
-  const matchClaims = defaultMatchClaimsObject(
-    input.idpPreset,
+  const { claims: matchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
+    input.idpPreset,
+    input.allowUnrestricted,
   );
   const mappingPayload =
     input.mappingMode === 'jit_human'
@@ -481,16 +664,19 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     `- IdP preset: ${preset.label} — ${preset.notes}`,
     '',
     'Steps:',
-    `1. Inspect current state with \`GET ${adminUrl}/admin/v1/federation/issuers\`, \`/rules\`, and \`/signing-keys\` (on a fresh deployment, the first active Ed25519 signing key is minted on demand during the first token exchange or via explicit \`POST /admin/v1/federation/signing-keys/rotate\`).`,
-    `2. Create the OIDC issuer with \`POST ${adminUrl}/admin/v1/federation/issuers\`, or—if an issuer with the target \`issuer_url\` or \`name\` already exists—update it with \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` passing \`If-Match: W/"<revision>"\` (or \`expected_revision\`):`,
+    `1. Inspect current state with \`GET ${adminUrl}/admin/v1/federation/issuers\`, \`/rules\`, and \`/signing-keys\` (on a fresh deployment, the first active Ed25519 key is minted on demand during the first token exchange or via explicit \`POST /admin/v1/federation/signing-keys/rotate\`).`,
+    `2. Resolve the OIDC issuer safely without repointing unrelated trust configurations:`,
+    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (or confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`).`,
+    `   - If the target \`name\` already belongs to a DIFFERENT \`issuer_url\`, STOP and ask the operator for a distinct issuer \`name\` or explicit migration rather than overwriting existing rules' issuer trust.`,
+    `   - Otherwise create the issuer with \`POST ${adminUrl}/admin/v1/federation/issuers\`:`,
     '```json',
     JSON.stringify(issuerPayload, null, 2),
     '```',
-    `3. Create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision):`,
+    `3. Create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision):`,
     '```json',
     JSON.stringify(mappingPayload, null, 2),
     '```',
-    `4. Confirm \`GET ${adminUrl}/admin/v1/federation/issuers\` and \`/rules\` show \`enabled: true\`, ensure an active signing key exists (rotate explicitly via \`POST ${adminUrl}/admin/v1/federation/signing-keys/rotate\` or perform a real \`POST ${proxyUrl}/v1/oauth/token\` exchange without printing raw tokens), and hand off the \`User onboarding\` configuration.`,
+    `4. Confirm \`GET ${adminUrl}/admin/v1/federation/issuers\` and \`/rules\` show \`enabled: true\`, verify signing keys via \`GET ${adminUrl}/admin/v1/federation/signing-keys\` (first key mints on first \`POST ${proxyUrl}/v1/oauth/token\` exchange unless explicitly rotated with \`POST /admin/v1/federation/signing-keys/rotate\`), and hand off the \`User onboarding\` configuration without printing raw tokens.`,
   ].join('\n');
 }
 
@@ -503,34 +689,40 @@ export function buildUserManualSnippets(
   );
   const install = buildInstallCommands();
   const configToml = buildAuthCliConfigToml(input).trimEnd();
-  const profileOnlyToml = configToml.replace(
-    /^default_profile = "default"\n\n/,
-    '',
-  );
-  const verifyCommands =
+  const namedProfileToml = configToml
+    .replace(/^default_profile = "default"\n\n/, '')
+    .replace('[profiles.default]', '[profiles.work]')
+    .replace('[profiles.default.oidc]', '[profiles.work.oidc]');
+
+  const unixVerifyCreated =
     input.authMode === 'oidc'
       ? [
-          '"${CC_LB_AUTH_BIN:-cc-lb-auth}" login    # opens browser PKCE (--device-code if headless)',
-          '"${CC_LB_AUTH_BIN:-cc-lb-auth}" token >/dev/null',
-          '"${CC_LB_AUTH_BIN:-cc-lb-auth}" status',
+          '  "$bin" --config "$cfg" --profile default login',
+          '  "$bin" --config "$cfg" --profile default token >/dev/null',
+          '  "$bin" --config "$cfg" --profile default status',
         ].join('\n')
       : [
-          '"${CC_LB_AUTH_BIN:-cc-lb-auth}" token >/dev/null',
-          '"${CC_LB_AUTH_BIN:-cc-lb-auth}" status',
+          '  "$bin" --config "$cfg" --profile default token >/dev/null',
+          '  "$bin" --config "$cfg" --profile default status',
         ].join('\n');
 
-  const verifyPsCommands =
+  const unixPostMergeCmd =
+    input.authMode === 'oidc'
+      ? 'cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work login && cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work token >/dev/null && cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work status'
+      : 'cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work token >/dev/null && cc-lb-auth --config "$HOME/.config/cc-lb-auth/config.toml" --profile work status';
+
+  const psVerifyCreated =
     input.authMode === 'oidc'
       ? [
-          '& $bin login --config $cfgPath',
-          '& $bin token --config $cfgPath | Out-Null',
-          'if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
-          '& $bin status --config $cfgPath',
+          '  & $bin --config $cfgPath --profile default login',
+          '  & $bin --config $cfgPath --profile default token | Out-Null',
+          '  if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
+          '  & $bin --config $cfgPath --profile default status',
         ].join('\n')
       : [
-          '& $bin token --config $cfgPath | Out-Null',
-          'if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
-          '& $bin status --config $cfgPath',
+          '  & $bin --config $cfgPath --profile default token | Out-Null',
+          '  if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
+          '  & $bin --config $cfgPath --profile default status',
         ].join('\n');
 
   const claudeCodeJson = JSON.stringify(
@@ -603,53 +795,62 @@ export function buildUserManualSnippets(
       id: 'config',
       title: '2a. Configure ~/.config/cc-lb-auth/config.toml (Unix)',
       subtitle:
-        'Only writes a new regular file (refuses symlinks and preserves existing config.toml files).',
+        'Uses atomic noclobber creation to refuse symlinks and concurrent overwrites; stops before verification if a file already exists.',
       code: [
+        'bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"',
         'cfg="$HOME/.config/cc-lb-auth/config.toml"',
-        'if [ -L "$cfg" ]; then',
-        '  echo "Refusing symlink at $cfg" >&2; exit 1',
-        'elif [ -e "$cfg" ]; then',
-        '  echo "Existing $cfg preserved — merge the [profiles.*] block manually."',
-        'else',
-        '  mkdir -p "$HOME/.config/cc-lb-auth" && chmod 700 "$HOME/.config/cc-lb-auth"',
-        '  (umask 077 && cat > "$cfg" <<\'EOF\'',
+        'mkdir -p "$HOME/.config/cc-lb-auth" && chmod 700 "$HOME/.config/cc-lb-auth"',
+        'if (set -o noclobber; umask 077; cat > "$cfg" <<\'EOF\'',
         configToml,
         'EOF',
-        '  )',
+        '); then',
         '  chmod 600 "$cfg"',
+        unixVerifyCreated,
+        'else',
+        '  echo "Existing $cfg (or symlink) preserved — skipped verification."',
+        '  echo "Merge a named profile manually, then run the verification command below."',
         'fi',
         '',
-        '# If merging into an existing file, append only:',
-        `# ${profileOnlyToml.split('\n').join('\n# ')}`,
-        '',
-        verifyCommands,
+        '# If merging into an existing config.toml, add a distinct profile section:',
+        `# ${namedProfileToml.split('\n').join('\n# ')}`,
+        '# Then verify that profile after merging:',
+        `# ${unixPostMergeCmd}`,
       ].join('\n'),
     },
     {
       id: 'config-win',
       title: '2b. Configure cc-lb-auth (Windows PowerShell)',
       subtitle:
-        'Writes a new config only when absent, sets user CC_LB_AUTH_CONFIG, and avoids printing tokens.',
+        'Resolves cc-lb-auth from PATH or %LOCALAPPDATA%, uses atomic CreateNew, and avoids verifying before manual merge.',
       code: [
+        '$cmd = Get-Command cc-lb-auth -ErrorAction SilentlyContinue',
+        '$bin = if ($cmd) { $cmd.Source } else { Join-Path $env:LOCALAPPDATA "cc-lb-auth\\bin\\cc-lb-auth.exe" }',
+        'if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "cc-lb-auth binary not found on PATH or at $bin" }',
         '$cfgDir = Join-Path $env:USERPROFILE ".config\\cc-lb-auth"',
         '$cfgPath = Join-Path $cfgDir "config.toml"',
-        '$bin = Join-Path $env:LOCALAPPDATA "cc-lb-auth\\bin\\cc-lb-auth.exe"',
         "$newCfg = @'",
         configToml,
         "'@",
         'if ((Test-Path -LiteralPath $cfgPath) -and ((Get-Item -LiteralPath $cfgPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) {',
         '  throw "Refusing reparse point / symlink at $cfgPath"',
         '}',
-        'if (Test-Path -LiteralPath $cfgPath) {',
-        '  Write-Host "Existing $cfgPath preserved — merge the [profiles.*] block manually."',
-        '} else {',
-        '  New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null',
-        '  [IO.File]::WriteAllText($cfgPath, $newCfg, [Text.UTF8Encoding]::new($false))',
+        'New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null',
+        '$created = $false',
+        'try {',
+        '  $fs = [IO.File]::Open($cfgPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)',
+        '  try {',
+        '    $bytes = [Text.UTF8Encoding]::new($false).GetBytes($newCfg)',
+        '    $fs.Write($bytes, 0, $bytes.Length)',
+        '  } finally { $fs.Dispose() }',
+        '  $created = $true',
+        '} catch [IO.IOException] {',
+        '  Write-Host "Existing $cfgPath preserved — merge a named [profiles.<name>] section, then verify with --config $cfgPath --profile <name>."',
         '}',
-        '[Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")',
-        '$env:CC_LB_AUTH_CONFIG = $cfgPath',
-        '',
-        verifyPsCommands,
+        'if ($created) {',
+        '  [Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")',
+        '  $env:CC_LB_AUTH_CONFIG = $cfgPath',
+        psVerifyCreated,
+        '}',
       ].join('\n'),
     },
     {
@@ -697,13 +898,15 @@ export function buildAdminManualSnippets(
     .filter(Boolean);
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
-  const matchClaims = defaultMatchClaimsObject(
-    input.idpPreset,
+  const { claims: matchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
+    input.idpPreset,
+    input.allowUnrestricted,
   );
 
+  const issuerName = `${preset.id}-default`;
   const issuerPayload = {
-    name: `${preset.id}-default`,
+    name: issuerName,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
     audiences,
@@ -740,12 +943,23 @@ export function buildAdminManualSnippets(
   const rulesEndpoint = `${adminUrl}/admin/v1/federation/rules`;
 
   const issuerCurl = [
-    '# Create a new issuer (or use PATCH /admin/v1/federation/issuers/<id> + If-Match W/"<rev>" to update):',
-    `ISSUER_ID="$(curl -fsS -X POST ${shellSingleQuote(issuerEndpoint)} \\`,
-    '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
-    '  -H "content-type: application/json" \\',
-    `  -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))} \\`,
-    '  | jq -r .id)"',
+    `ISSUERS_URL=${shellSingleQuote(issuerEndpoint)}`,
+    `TARGET_URL=${shellSingleQuote(issuerUrl)}`,
+    `TARGET_NAME=${shellSingleQuote(issuerName)}`,
+    'existing_json="$(curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" "$ISSUERS_URL")"',
+    'ISSUER_ID="$(printf \'%s\\n\' "$existing_json" | jq -r --arg url "$TARGET_URL" \'.issuers[]? | select(.issuer_url == $url) | .id\' | head -n 1)"',
+    'if [ -z "$ISSUER_ID" ]; then',
+    '  name_conflict="$(printf \'%s\\n\' "$existing_json" | jq -r --arg name "$TARGET_NAME" --arg url "$TARGET_URL" \'.issuers[]? | select(.name == $name and .issuer_url != $url) | .issuer_url\' | head -n 1)"',
+    '  if [ -n "$name_conflict" ]; then',
+    '    echo "Issuer name $TARGET_NAME already points to $name_conflict; pick a distinct name or migrate explicitly." >&2',
+    '    exit 1',
+    '  fi',
+    '  ISSUER_ID="$(curl -fsS -X POST "$ISSUERS_URL" \\',
+    '    -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+    '    -H "content-type: application/json" \\',
+    `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))} \\`,
+    '    | jq -r .id)"',
+    'fi',
     '',
     '# Create the mapping rule bound to $ISSUER_ID:',
     `rule_body="$(jq -nc --arg issuer_id "$ISSUER_ID" --argjson tpl ${shellSingleQuote(JSON.stringify(rulePayloadForShell))} '$tpl + {issuer_id: $issuer_id}')"`,
@@ -770,14 +984,14 @@ export function buildAdminManualSnippets(
     'enabled = true',
     '',
     '[[federation.issuers]]',
-    `name = ${tomlQuote(`${preset.id}-default`)}`,
+    `name = ${tomlQuote(issuerName)}`,
     `issuer_url = ${tomlQuote(issuerUrl)}`,
     ...(effectiveJwksUri ? [`jwks_uri = ${tomlQuote(effectiveJwksUri)}`] : []),
     `audiences = [${audiences.map((a) => tomlQuote(a)).join(', ')}]`,
     'enabled = true',
     '',
     '[[federation.rules]]',
-    `issuer_id = ${tomlQuote(`${preset.id}-default`)}`,
+    `issuer_id = ${tomlQuote(issuerName)}`,
     `name = ${tomlQuote(input.mappingMode === 'jit_human' ? 'default-human-jit' : 'default-explicit')}`,
     `mapping_mode = ${tomlQuote(input.mappingMode)}`,
     'token_ttl_secs = 900',
@@ -793,15 +1007,19 @@ export function buildAdminManualSnippets(
   const exchangeEndpoint = `${proxyUrl}/v1/oauth/token`;
 
   const verifyCurl = [
-    '# Optional: mint the first Ed25519 signing key proactively (otherwise created on first exchange):',
-    `curl -fsS -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" ${shellSingleQuote(rotateEndpoint)} >/dev/null`,
+    '# Inspect signing keys (first key mints automatically on first exchange):',
     `curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" ${shellSingleQuote(signingKeysEndpoint)} | jq`,
     '',
-    '# Exchange an external OIDC/CF JWT for a short-lived proxy token (pipe or inspect expires_in without echoing access_token):',
-    `curl -fsS -X POST ${shellSingleQuote(exchangeEndpoint)} \\`,
+    '# Exchange an external OIDC/CF JWT and preserve HTTP failure status before filtering:',
+    `resp="$(curl -fsS -X POST ${shellSingleQuote(exchangeEndpoint)} \\`,
     '  -H "content-type: application/json" \\',
-    '  -d \'{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"<external-oidc-jwt>"}\' \\',
-    "  | jq '{token_type, expires_in}'",
+    '  -d \'{"grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer","assertion":"<external-oidc-jwt>"}\')"',
+    "printf '%s\\n' \"$resp\" | jq '{token_type, expires_in}'",
+  ].join('\n');
+
+  const rotateCurl = [
+    '# Deliberately mint a new active Ed25519 key (demotes previous active key to verify_only):',
+    `curl -fsS -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" ${shellSingleQuote(rotateEndpoint)} | jq '{kid: .signing_key.kid, status: .signing_key.status}'`,
   ].join('\n');
 
   return [
@@ -820,10 +1038,17 @@ export function buildAdminManualSnippets(
     },
     {
       id: 'verify-exchange',
-      title: '3. Verify signing key and RFC 7523 exchange',
+      title: '3. Verify signing key status and RFC 7523 exchange',
       subtitle:
-        'Initializes or inspects the Ed25519 signing key and confirms token exchange metadata.',
+        'Inspects signing keys and tests token exchange without mutating keys or echoing tokens.',
       code: verifyCurl,
+    },
+    {
+      id: 'rotate-key',
+      title: '4. Rotate Ed25519 signing key (optional, deliberate action)',
+      subtitle:
+        'Use only when intentionally rotating active signing keys or minting an initial key ahead of first exchange.',
+      code: rotateCurl,
     },
   ];
 }

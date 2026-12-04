@@ -41,27 +41,38 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 
 ### Option B: Admin REST API (`curl`)
 
-Example using Cloudflare Access with explicit `allow_unverified_email: true` (or replace with `sub_exact`):
+Example using Cloudflare Access matching on `sub_exact` (or add `"allow_unverified_email": true` explicitly when using `email_domain` with Access-enforced verified identity):
 
 ```bash
 export ADMIN_URL="https://admin.example.com"
 export PROXY_URL="https://proxy.example.com"
 # Expects CC_LB_ADMIN_TOKEN in environment (never echo secrets).
 
-# Create an issuer (to update an existing issuer instead, call PATCH /admin/v1/federation/issuers/<id>
-# with If-Match: W/"<revision>").
-ISSUER_ID="$(
-  curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/issuers" \
-    -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
-    -H "content-type: application/json" \
-    -d '{
-      "name": "cloudflare-access",
-      "issuer_url": "https://<team>.cloudflareaccess.com",
-      "jwks_uri": "https://<team>.cloudflareaccess.com/cdn-cgi/access/certs",
-      "audiences": ["<cloudflare-access-aud-tag>"],
-      "enabled": true
-    }' | jq -r .id
-)"
+# Reuse an exact issuer_url match if present, refuse name collision across different issuer URLs,
+# or create a new issuer (use PATCH /admin/v1/federation/issuers/<id> with If-Match W/"<rev>" to update).
+TARGET_URL="https://<team>.cloudflareaccess.com"
+TARGET_NAME="cloudflare-access"
+existing_json="$(curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" "$ADMIN_URL/admin/v1/federation/issuers")"
+ISSUER_ID="$(printf '%s\n' "$existing_json" | jq -r --arg url "$TARGET_URL" '.issuers[]? | select(.issuer_url == $url) | .id' | head -n 1)"
+if [ -z "$ISSUER_ID" ]; then
+  conflict_url="$(printf '%s\n' "$existing_json" | jq -r --arg name "$TARGET_NAME" --arg url "$TARGET_URL" '.issuers[]? | select(.name == $name and .issuer_url != $url) | .issuer_url' | head -n 1)"
+  if [ -n "$conflict_url" ]; then
+    echo "Issuer name $TARGET_NAME already points to $conflict_url" >&2
+    exit 1
+  fi
+  ISSUER_ID="$(
+    curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/issuers" \
+      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
+      -H "content-type: application/json" \
+      -d '{
+        "name": "cloudflare-access",
+        "issuer_url": "https://<team>.cloudflareaccess.com",
+        "jwks_uri": "https://<team>.cloudflareaccess.com/cdn-cgi/access/certs",
+        "audiences": ["<cloudflare-access-aud-tag>"],
+        "enabled": true
+      }' | jq -r .id
+  )"
+fi
 
 curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
   -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
@@ -70,8 +81,7 @@ curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
     \"issuer_id\": \"$ISSUER_ID\",
     \"name\": \"cf-eng-jit\",
     \"match_claims\": {
-      \"email_domain\": \"example.com\",
-      \"allow_unverified_email\": true
+      \"sub_exact\": \"<cloudflare-access-sub>\"
     },
     \"mapping_mode\": \"jit_human\",
     \"jit_template\": {
@@ -84,9 +94,16 @@ curl -fsS -X POST "$ADMIN_URL/admin/v1/federation/rules" \
     \"enabled\": true
   }"
 
-# Optional: mint the initial active signing key proactively instead of waiting for first exchange.
+# Inspect signing keys (first key mints automatically on first token exchange).
+curl -fsS -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
+  "$ADMIN_URL/admin/v1/federation/signing-keys" | jq
+```
+
+To intentionally rotate or pre-mint an active Ed25519 signing key in a separate step:
+
+```bash
 curl -fsS -X POST -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
-  "$ADMIN_URL/admin/v1/federation/signing-keys/rotate" >/dev/null
+  "$ADMIN_URL/admin/v1/federation/signing-keys/rotate" | jq '{kid: .signing_key.kid, status: .signing_key.status}'
 ```
 
 ### Option C: Declarative `cc-lb.toml` bootstrap
@@ -216,56 +233,64 @@ assertion_file = "/var/run/secrets/oidc/token"
 
 ### Write config safely (preserving existing profiles)
 
-- **macOS / Linux**:
+- **macOS / Linux** (`set -o noclobber` atomically prevents symlinks and concurrent overwrites):
 
 ```sh
+bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"
 cfg="$HOME/.config/cc-lb-auth/config.toml"
-if [ -L "$cfg" ]; then
-  echo "Refusing symlink at $cfg" >&2; exit 1
-elif [ -e "$cfg" ]; then
-  echo "Existing $cfg preserved — merge the new [profiles.*] section manually."
-else
-  mkdir -p "$HOME/.config/cc-lb-auth" && chmod 700 "$HOME/.config/cc-lb-auth"
-  (umask 077 && cat > "$cfg" <<'EOF'
+mkdir -p "$HOME/.config/cc-lb-auth" && chmod 700 "$HOME/.config/cc-lb-auth"
+if (set -o noclobber; umask 077; cat > "$cfg" <<'EOF'
 default_profile = "default"
 
 [profiles.default]
 proxy_url = "https://proxy.example.com"
 assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
 EOF
-  )
+); then
   chmod 600 "$cfg"
+  "$bin" --config "$cfg" --profile default token >/dev/null && "$bin" --config "$cfg" --profile default status
+else
+  echo "Existing $cfg (or symlink) preserved — merge a named [profiles.<name>] section manually, then verify with --config \"$cfg\" --profile <name>."
 fi
 ```
 
-- **Windows (PowerShell)** (`HOME` is often unset on Windows, so persist `CC_LB_AUTH_CONFIG` for coding agents):
+- **Windows (PowerShell)** (`Get-Command` finds PATH/Cargo installs first; `FileMode::CreateNew` writes atomically without following existing files):
 
 ```powershell
+$cmd = Get-Command cc-lb-auth -ErrorAction SilentlyContinue
+$bin = if ($cmd) { $cmd.Source } else { Join-Path $env:LOCALAPPDATA "cc-lb-auth\bin\cc-lb-auth.exe" }
+if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "cc-lb-auth binary not found on PATH or at $bin" }
+
 $cfgDir = Join-Path $env:USERPROFILE ".config\cc-lb-auth"
 $cfgPath = Join-Path $cfgDir "config.toml"
 if ((Test-Path -LiteralPath $cfgPath) -and ((Get-Item -LiteralPath $cfgPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
   throw "Refusing reparse point / symlink at $cfgPath"
 }
-if (Test-Path -LiteralPath $cfgPath) {
-  Write-Host "Existing $cfgPath preserved — merge the new [profiles.*] section manually."
-} else {
-  New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-  [IO.File]::WriteAllText($cfgPath, @'
+New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
+$created = $false
+try {
+  $fs = [IO.File]::Open($cfgPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try {
+    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(@'
 default_profile = "default"
 
 [profiles.default]
 proxy_url = "https://proxy.example.com"
 assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
-'@, [Text.UTF8Encoding]::new($false))
+'@)
+    $fs.Write($bytes, 0, $bytes.Length)
+  } finally { $fs.Dispose() }
+  $created = $true
+} catch [IO.IOException] {
+  Write-Host "Existing $cfgPath preserved — merge a named [profiles.<name>] section, then verify with --config $cfgPath --profile <name>."
 }
-[Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")
-$env:CC_LB_AUTH_CONFIG = $cfgPath
-```
-
-Verify token issuance without printing any raw token to terminal output:
-
-```sh
-cc-lb-auth token >/dev/null && cc-lb-auth status
+if ($created) {
+  [Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")
+  $env:CC_LB_AUTH_CONFIG = $cfgPath
+  & $bin --config $cfgPath --profile default token | Out-Null
+  if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }
+  & $bin --config $cfgPath --profile default status
+}
 ```
 
 ---

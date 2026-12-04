@@ -26,8 +26,10 @@ import {
   buildUserOnboardingPrompt,
   IDP_PRESETS,
   inferAuthModeForIssuer,
+  parseAndValidateMatchClaims,
   type SetupAudience,
   type UserAuthMode,
+  validateEndpointInput,
 } from './setupGenerators';
 
 type OutputTab = 'prompt' | 'manual';
@@ -58,12 +60,14 @@ function CodePanel({
   code,
   copyNoun,
   badge,
+  copyDisabled = false,
 }: {
   title: string;
   subtitle?: string;
   code: string;
   copyNoun: string;
   badge?: string;
+  copyDisabled?: boolean;
 }) {
   const { copied, copy } = useCopyButton();
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -84,6 +88,7 @@ function CodePanel({
         <Button
           size="sm"
           variant="secondary"
+          disabled={copyDisabled}
           iconLeft={
             isCurrentCopied ? (
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -92,6 +97,7 @@ function CodePanel({
             )
           }
           onClick={() => {
+            if (copyDisabled) return;
             void copy(code, copyNoun).then((ok) => {
               if (ok) setCopiedCode(code);
             });
@@ -147,6 +153,7 @@ export function FederationSetupPanel({
   const [customIssuerUrl, setCustomIssuerUrl] = useState('');
   const [customAudiences, setCustomAudiences] = useState('');
   const [matchHint, setMatchHint] = useState('');
+  const [allowUnrestricted, setAllowUnrestricted] = useState(false);
 
   // Auto-select the first issuer once on initial async load without overriding
   // an explicit "Any enabled issuer" ("") selection afterward.
@@ -194,6 +201,40 @@ export function FederationSetupPanel({
   const effectiveAuthMode: UserAuthMode =
     authModeOverride ?? inferAuthModeForIssuer(selectedIssuer);
 
+  const validationError = useMemo(() => {
+    const proxyErr = validateEndpointInput(proxyUrl, 'Proxy URL');
+    if (proxyErr) return proxyErr;
+
+    if (audience === 'user') {
+      if (effectiveAuthMode === 'cloudflare_access') {
+        return validateEndpointInput(cfAppUrl, 'Access application URL');
+      }
+      return null;
+    }
+
+    const adminErr = validateEndpointInput(adminUrl, 'Admin URL');
+    if (adminErr) return adminErr;
+    const issuerErr = validateEndpointInput(
+      customIssuerUrl,
+      'Issuer URL override',
+      { required: false },
+    );
+    if (issuerErr) return issuerErr;
+
+    return parseAndValidateMatchClaims(matchHint, idpPreset, allowUnrestricted)
+      .error;
+  }, [
+    proxyUrl,
+    audience,
+    effectiveAuthMode,
+    cfAppUrl,
+    adminUrl,
+    customIssuerUrl,
+    matchHint,
+    idpPreset,
+    allowUnrestricted,
+  ]);
+
   const issuerSelectOptions = useMemo(
     () => issuers.map((i) => ({ value: i.id, label: i.name })),
     [issuers],
@@ -238,6 +279,7 @@ export function FederationSetupPanel({
       customIssuerUrl,
       customAudiences,
       matchHint,
+      allowUnrestricted,
     }),
     [
       adminUrl,
@@ -247,6 +289,7 @@ export function FederationSetupPanel({
       customIssuerUrl,
       customAudiences,
       matchHint,
+      allowUnrestricted,
     ],
   );
 
@@ -475,17 +518,40 @@ export function FederationSetupPanel({
                   type="text"
                   value={matchHint}
                   onChange={(e) => setMatchHint(e.target.value)}
-                  placeholder='{"email_domain":"<your-company.com>"}'
+                  placeholder={
+                    idpPreset === 'cloudflare_access'
+                      ? '{"sub_exact":"<cloudflare-access-sub>"}'
+                      : '{"email_domain":"<your-company.com>"}'
+                  }
                   className={cx(INPUT_CLASS, 'font-mono text-data')}
                 />
               </Field>
             </div>
+
+            <label className="inline-flex items-center gap-2 text-body-sm text-text-muted select-none">
+              <input
+                type="checkbox"
+                checked={allowUnrestricted}
+                onChange={(e) => setAllowUnrestricted(e.target.checked)}
+                className="h-4 w-4 rounded-xs border border-subtle-strong accent-accent"
+              />
+              <span>
+                Allow unrestricted rule (matches every valid token from this
+                issuer)
+              </span>
+            </label>
 
             <Notice tone="info" title={IDP_PRESETS[idpPreset].label}>
               {IDP_PRESETS[idpPreset].notes}
             </Notice>
           </div>
         )}
+
+        {validationError ? (
+          <Notice tone="danger" title="Fix invalid setup inputs before copying">
+            {validationError}
+          </Notice>
+        ) : null}
 
         <Tabs
           ariaLabel="Setup output format"
@@ -509,6 +575,7 @@ export function FederationSetupPanel({
               subtitle="Paste directly into Claude Code, oh-my-pi, or another coding agent."
               badge="Agent prompt"
               copyNoun="Setup prompt"
+              copyDisabled={Boolean(validationError)}
               code={promptText}
             />
           </div>
@@ -520,6 +587,7 @@ export function FederationSetupPanel({
                 title={snippet.title}
                 subtitle={snippet.subtitle}
                 copyNoun={snippet.title}
+                copyDisabled={Boolean(validationError)}
                 code={snippet.code}
               />
             ))}
