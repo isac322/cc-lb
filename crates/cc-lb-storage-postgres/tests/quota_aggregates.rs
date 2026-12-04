@@ -668,8 +668,6 @@ async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() 
         let windows = [
             SubscriptionQuotaWindow::XaiWeekly,
             SubscriptionQuotaWindow::XaiMonthly,
-            SubscriptionQuotaWindow::XaiWeeklyGrokBuild,
-            SubscriptionQuotaWindow::XaiMonthlyGrokBuild,
         ];
         let readings: Vec<_> = windows
             .into_iter()

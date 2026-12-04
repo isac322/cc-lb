@@ -1855,12 +1855,10 @@ fn window_secs(window: SubscriptionQuotaWindow) -> Option<u64> {
         }
         SubscriptionQuotaWindow::GeminiSevenDay
         | SubscriptionQuotaWindow::ThirdPartySevenDay
-        | SubscriptionQuotaWindow::XaiWeekly
-        | SubscriptionQuotaWindow::XaiWeeklyGrokBuild => Some(7 * 24 * 3_600),
+        | SubscriptionQuotaWindow::XaiWeekly => Some(7 * 24 * 3_600),
         SubscriptionQuotaWindow::Overage
         | SubscriptionQuotaWindow::Unified
-        | SubscriptionQuotaWindow::XaiMonthly
-        | SubscriptionQuotaWindow::XaiMonthlyGrokBuild => None,
+        | SubscriptionQuotaWindow::XaiMonthly => None,
     }
 }
 

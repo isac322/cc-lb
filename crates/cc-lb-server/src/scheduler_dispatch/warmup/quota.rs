@@ -318,9 +318,7 @@ fn quota_window_duration_secs(window: SubscriptionQuotaWindow) -> i64 {
         SubscriptionQuotaWindow::Overage
         | SubscriptionQuotaWindow::Unified
         | SubscriptionQuotaWindow::XaiWeekly
-        | SubscriptionQuotaWindow::XaiMonthly
-        | SubscriptionQuotaWindow::XaiWeeklyGrokBuild
-        | SubscriptionQuotaWindow::XaiMonthlyGrokBuild => {
+        | SubscriptionQuotaWindow::XaiMonthly => {
             unreachable!("unsupported warmup quota window: {window:?}")
         }
     }

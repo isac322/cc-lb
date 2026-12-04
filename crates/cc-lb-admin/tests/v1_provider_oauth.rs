@@ -521,14 +521,18 @@ async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observa
     let windows = quota["upstreams"][0]["windows"]
         .as_array()
         .expect("quota windows");
-    for (window, fraction) in [("xai_monthly", 0.14), ("xai_monthly_grok_build", 0.08)] {
-        let reading = windows
-            .iter()
-            .find(|reading| reading["window"] == window)
-            .expect("quota");
-        assert_eq!(reading["utilization"], fraction);
-        assert_eq!(reading["resets_at_unix_secs"], 1_796_423_528_u64);
-    }
+    assert_eq!(windows.len(), 2);
+    let monthly = windows
+        .iter()
+        .find(|reading| reading["window"] == "xai_monthly")
+        .expect("monthly quota");
+    assert_eq!(monthly["utilization"], 0.14);
+    assert_eq!(monthly["resets_at_unix_secs"], 1_796_423_528_u64);
+    let weekly = windows
+        .iter()
+        .find(|reading| reading["window"] == "xai_weekly")
+        .expect("weekly quota");
+    assert_eq!(weekly["state"], "absent");
     let (status, pool) = fixture
         .get("/admin/v1/subscription-quotas/pool-history?provider=xai")
         .await
@@ -689,7 +693,7 @@ async fn xai_current_pool_uses_the_accepted_latest_reading_not_checkpoint_time()
     let id = upstream.id;
     fixture.clock.advance(std::time::Duration::from_millis(800));
     let boundary = NOW * 1_000 + 800;
-    let window = "xai_weekly_grok_build";
+    let window = "xai_weekly";
     let sample = |at, utilization| -> SubscriptionQuotaSample {
         serde_json::from_value(json!({
             "upstream_id": id,

@@ -95,7 +95,7 @@ describe('buildQuotaChartData', () => {
       {
         upstream_id: 'grok',
         upstream_name: 'Grok',
-        window: 'xai_weekly_grok_build',
+        window: 'xai_monthly',
         buckets: [{ bucket_start_unix_secs: 150, utilization_last: 0.4 }],
         markers: [],
       },

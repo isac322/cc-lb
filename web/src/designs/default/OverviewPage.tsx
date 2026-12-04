@@ -1529,8 +1529,11 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
         {creditData ? (
           // The card prints the live balance above the chart; an axis here
           // would only narrow the plot. The tooltip carries the exact value.
+          // Keep it on the right: a hidden second left axis pushes the
+          // percent ticks out of view.
           <YAxis
             yAxisId="credits"
+            orientation="right"
             hide
             domain={['auto', 'auto']}
             allowDataOverflow={false}

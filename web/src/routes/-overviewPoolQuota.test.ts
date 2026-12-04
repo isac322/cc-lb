@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import type {
-  AggregateProviderLotResponse,
-  AggregateResponse,
-  PoolHistoryWindowResponse,
+import {
+  type AggregateProviderLotResponse,
+  type AggregateResponse,
+  type PoolHistoryWindowResponse,
+  XAI_QUOTA_WINDOWS,
 } from '../lib/api';
 import {
   buildPoolQuotaChartData,
@@ -602,7 +603,7 @@ describe('poolQuotaWindowsPresent', () => {
       poolQuotaWindowsPresent(
         [weekly, unobserved],
         undefined,
-        ['xai_weekly', 'xai_monthly', 'xai_monthly_grok_build'],
+        XAI_QUOTA_WINDOWS,
         true,
       ),
     ).toEqual(['xai_weekly']);

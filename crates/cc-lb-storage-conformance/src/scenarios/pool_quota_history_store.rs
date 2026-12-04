@@ -463,7 +463,7 @@ where
 fn provider_windows() -> [(cc_lb_storage_api::Provider, Vec<SubscriptionQuotaWindow>); 4] {
     use SubscriptionQuotaWindow::{
         FiveHour, GeminiFiveHour, GeminiSevenDay, SevenDay, ThirdPartyFiveHour, ThirdPartySevenDay,
-        XaiMonthly, XaiMonthlyGrokBuild, XaiWeekly, XaiWeeklyGrokBuild,
+        XaiMonthly, XaiWeekly,
     };
     use cc_lb_storage_api::Provider;
     [
@@ -478,15 +478,7 @@ fn provider_windows() -> [(cc_lb_storage_api::Provider, Vec<SubscriptionQuotaWin
                 ThirdPartySevenDay,
             ],
         ),
-        (
-            Provider::Xai,
-            vec![
-                XaiWeekly,
-                XaiMonthly,
-                XaiWeeklyGrokBuild,
-                XaiMonthlyGrokBuild,
-            ],
-        ),
+        (Provider::Xai, vec![XaiWeekly, XaiMonthly]),
     ]
 }
 

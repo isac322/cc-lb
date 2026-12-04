@@ -102,7 +102,6 @@ struct Billing {
 struct BillingConfig {
     credit_usage_percent: Option<f64>,
     current_period: Option<Period>,
-    product_usage: Option<Vec<ProductUsage>>,
     prepaid_balance: Option<Cents>,
     on_demand_used: Option<Cents>,
     on_demand_cap: Option<Cents>,
@@ -113,13 +112,6 @@ struct Period {
     #[serde(rename = "type")]
     kind: Option<String>,
     end: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ProductUsage {
-    product: Option<String>,
-    usage_percent: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -158,9 +150,9 @@ impl BillingConfig {
         let Some(period) = &self.current_period else {
             return Vec::new();
         };
-        let (main, build) = match period.kind.as_deref() {
-            Some("USAGE_PERIOD_TYPE_WEEKLY") => (Window::XaiWeekly, Window::XaiWeeklyGrokBuild),
-            Some("USAGE_PERIOD_TYPE_MONTHLY") => (Window::XaiMonthly, Window::XaiMonthlyGrokBuild),
+        let active_window = match period.kind.as_deref() {
+            Some("USAGE_PERIOD_TYPE_WEEKLY") => Window::XaiWeekly,
+            Some("USAGE_PERIOD_TYPE_MONTHLY") => Window::XaiMonthly,
             _ => return Vec::new(),
         };
         let Some(reset_at) = period
@@ -175,24 +167,11 @@ impl BillingConfig {
         let Some(total) = self.credit_usage_percent.and_then(fraction) else {
             return Vec::new();
         };
-        let build_usage = self.product_usage.as_deref().and_then(|products| {
-            products.iter().find_map(|product| {
-                (product.product.as_deref() == Some("GrokBuild"))
-                    .then(|| product.usage_percent.and_then(fraction))
-                    .flatten()
-            })
-        });
         XAI_QUOTA_WINDOWS
             .iter()
             .copied()
             .map(|window| {
-                let utilization = if window == main {
-                    Some(total)
-                } else if window == build {
-                    build_usage
-                } else {
-                    None
-                };
+                let utilization = (window == active_window).then_some(total);
                 SubscriptionQuotaSample {
                     upstream_id,
                     window,
@@ -230,8 +209,6 @@ impl BillingConfig {
 pub const XAI_QUOTA_WINDOWS: &[SubscriptionQuotaWindow] = &[
     SubscriptionQuotaWindow::XaiWeekly,
     SubscriptionQuotaWindow::XaiMonthly,
-    SubscriptionQuotaWindow::XaiWeeklyGrokBuild,
-    SubscriptionQuotaWindow::XaiMonthlyGrokBuild,
 ];
 
 pub struct XaiSubscriptionObservation {
@@ -439,18 +416,16 @@ mod tests {
     }
 
     #[test]
-    fn billing_keeps_period_and_product_separate_and_tombstones_the_previous_period() {
-        for (period, window, product, previous) in [
+    fn billing_ignores_product_usage_and_tombstones_the_previous_period() {
+        for (period, window, previous) in [
             (
                 "USAGE_PERIOD_TYPE_WEEKLY",
                 SubscriptionQuotaWindow::XaiWeekly,
-                SubscriptionQuotaWindow::XaiWeeklyGrokBuild,
                 SubscriptionQuotaWindow::XaiMonthly,
             ),
             (
                 "USAGE_PERIOD_TYPE_MONTHLY",
                 SubscriptionQuotaWindow::XaiMonthly,
-                SubscriptionQuotaWindow::XaiMonthlyGrokBuild,
                 SubscriptionQuotaWindow::XaiWeekly,
             ),
         ] {
@@ -468,12 +443,7 @@ mod tests {
                     .unwrap()
             };
             assert_eq!(find(window).utilization, Some(0.14));
-            assert_eq!(find(product).utilization, Some(0.08));
             assert_eq!(find(window).resets_at_unix_secs, Some(1_796_423_528));
-            assert_eq!(
-                find(product).resets_at_unix_secs,
-                find(window).resets_at_unix_secs
-            );
             assert_eq!(
                 find(previous).sample_kind,
                 SubscriptionQuotaSampleKind::Absent

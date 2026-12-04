@@ -436,38 +436,23 @@ describe('UpstreamUsageTable', () => {
   });
 
   it.each([
-    [
-      'xai_weekly',
-      'xai_weekly_grok_build',
-      'Weekly limit',
-      'Grok Build · weekly limit',
-    ],
-    [
-      'xai_monthly',
-      'xai_monthly_grok_build',
-      'Monthly limit',
-      'Grok Build · monthly limit',
-    ],
-  ] as const)(
-    'shows the reported %s and its product reading',
-    (main, product, label, productLabel) => {
-      const providerData = data([
-        ['grok', 'xai_oauth', true, 'active', null, null],
-      ]);
-      providerData.rows[0]!.windows = [snap(main, 0.14), snap(product, 0.08)];
-      render(<UpstreamUsageTable data={providerData} />);
-      const row = screen.getByTestId('upstream-usage-row');
-      expect(
-        row.querySelector(`[data-window="${main}"]`)?.textContent,
-      ).toContain('14%used');
-      expect(
-        row.querySelector(`[data-window="${product}"]`)?.textContent,
-      ).toContain('8%used');
-      expect(row.textContent).toContain(label);
-      expect(row.textContent).toContain(productLabel);
-      expect(row.textContent).not.toContain('No subscription quota');
-    },
-  );
+    ['xai_weekly', 'Weekly limit'],
+    ['xai_monthly', 'Monthly limit'],
+  ] as const)('renders only the reported %s', (window, label) => {
+    const providerData = data([
+      ['grok', 'xai_oauth', true, 'active', null, null],
+    ]);
+    providerData.rows[0]!.windows = [snap(window, 0.14)];
+    render(<UpstreamUsageTable data={providerData} />);
+    const row = screen.getByTestId('upstream-usage-row');
+    const cells = [...row.querySelectorAll('[data-window]')];
+    expect(cells.map((cell) => cell.getAttribute('data-window'))).toEqual([
+      window,
+    ]);
+    expect(cells[0]?.textContent).toContain('14%used');
+    expect(row.textContent).toContain(label);
+    expect(row.textContent).not.toContain('No subscription quota');
+  });
   it('omits an OpenAI window with no reported utilization', () => {
     const providerData = data([
       ['pro', 'openai_oauth', true, 'active', 0.0, 0.18],

@@ -106,8 +106,6 @@ const PEAK_USAGE_WINDOWS: Record<string, true> = {
   third_party_7d: true,
   xai_weekly: true,
   xai_monthly: true,
-  xai_weekly_grok_build: true,
-  xai_monthly_grok_build: true,
   '7d_fable': true,
   '7d_sonnet': true,
   '7d_opus': true,

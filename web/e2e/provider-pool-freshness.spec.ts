@@ -232,15 +232,27 @@ for (const width of [390, 768, 1440]) {
             page.getByTestId(`provider-pool-${provider}`).evaluate((card) => {
               const cardBox = card.getBoundingClientRect();
               const grid = card.querySelector('.recharts-cartesian-grid')?.getBoundingClientRect();
+              // Percent ticks the reader can see: rendered inside the card.
+              const ticks = [...card.querySelectorAll('.recharts-cartesian-axis-tick-value')]
+                .filter((tick) => /^\d+%$/.test(tick.textContent ?? ''))
+                .filter((tick) => {
+                  const box = tick.getBoundingClientRect();
+                  return box.width > 0 && box.left >= cardBox.left && box.right <= cardBox.right;
+                })
+                .map((tick) => tick.textContent);
               return {
                 top: Math.round(cardBox.top),
                 cardBottom: Math.round(cardBox.bottom),
                 plotBottom: Math.round(grid?.bottom ?? Number.NaN),
                 plotWidth: Math.round(grid?.width ?? Number.NaN),
+                ticks,
               };
             }),
           ));
           expect(plots.every((plot) => plot.plotWidth > 0)).toBe(true);
+          for (const plot of plots) {
+            expect(plot.ticks).toEqual(['0%', '25%', '50%', '75%', '100%']);
+          }
           for (const top of new Set(plots.map((plot) => plot.top))) {
             const row = plots.filter((plot) => plot.top === top);
             expect(new Set(row.map((plot) => plot.cardBottom - plot.plotBottom)).size).toBe(1);

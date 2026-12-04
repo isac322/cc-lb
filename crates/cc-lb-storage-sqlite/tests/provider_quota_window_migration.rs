@@ -184,7 +184,7 @@ async fn xai_quota_migration_preserves_checkpoints_latest_credits_and_pool_histo
          INSERT INTO upstream_subscription_quota_checkpoints_v1 (
             upstream_id, window, source, changed_at_unix_millis, sample_id, semantic_fingerprint,
             utilization, ingested_at_unix_millis
-         ) VALUES ('x', 'xai_monthly_grok_build', 'api', 2, 's2', zeroblob(32), 0.14, 2);
+         ) VALUES ('x', 'xai_monthly', 'api', 2, 's2', zeroblob(32), 0.14, 2);
          INSERT INTO pool_subscription_quota_history_v1 (
             provider, snapshot_at_unix_secs, quota_window, utilization, weighted_utilization_sum,
             capacity_ratio_sum, eligible_upstreams, contributing_upstreams, stale_upstreams,

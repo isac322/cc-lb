@@ -348,10 +348,7 @@ fn subscription_quota_window_order(window: SubscriptionQuotaWindow) -> u8 {
         SubscriptionQuotaWindow::ThirdPartyFiveHour => 8,
         SubscriptionQuotaWindow::ThirdPartySevenDay => 9,
         SubscriptionQuotaWindow::Overage => 10,
-        SubscriptionQuotaWindow::XaiWeekly
-        | SubscriptionQuotaWindow::XaiMonthly
-        | SubscriptionQuotaWindow::XaiWeeklyGrokBuild
-        | SubscriptionQuotaWindow::XaiMonthlyGrokBuild => window.code(),
+        SubscriptionQuotaWindow::XaiWeekly | SubscriptionQuotaWindow::XaiMonthly => window.code(),
     }
 }
 

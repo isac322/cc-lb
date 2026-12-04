@@ -1128,10 +1128,6 @@ describe('/upstreams provider account metadata', () => {
                 resets_at_unix_secs: NOW_UNIX_SECS + 3 * 86_400,
               },
               {
-                ...quotaSnapshot('7d', 0.25),
-                window: 'xai_weekly_grok_build' as const,
-              },
-              {
                 ...quotaSnapshot('7d', 0),
                 window: 'xai_monthly' as const,
                 state: 'absent' as const,

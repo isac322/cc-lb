@@ -5,7 +5,7 @@ CREATE TEMP TABLE xai_quota_row_counts (preserved INTEGER NOT NULL CHECK (preser
 
 CREATE TABLE upstream_subscription_quota_latest_v1_xai (
     upstream_id TEXT NOT NULL,
-    window TEXT NOT NULL CHECK (window IN ('5h','7d','7d_sonnet','7d_opus','7d_fable','gemini_5h','gemini_7d','third_party_5h','third_party_7d','overage','unified','xai_weekly','xai_monthly','xai_weekly_grok_build','xai_monthly_grok_build')),
+    window TEXT NOT NULL CHECK (window IN ('5h','7d','7d_sonnet','7d_opus','7d_fable','gemini_5h','gemini_7d','third_party_5h','third_party_7d','overage','unified','xai_weekly','xai_monthly')),
     source TEXT NOT NULL CHECK (source IN ('header','api')),
     sample_kind TEXT NOT NULL DEFAULT 'sample' CHECK (sample_kind IN ('sample','absent')),
     observed_at_unix_millis INTEGER NOT NULL CHECK (observed_at_unix_millis >= 0),
@@ -53,7 +53,7 @@ CREATE INDEX upstream_subscription_quota_latest_lookup_idx
 
 CREATE TABLE upstream_subscription_quota_checkpoints_v1_xai (
     upstream_id TEXT NOT NULL,
-    window TEXT NOT NULL CHECK (window IN ('5h','7d','7d_sonnet','7d_opus','7d_fable','gemini_5h','gemini_7d','third_party_5h','third_party_7d','overage','unified','xai_weekly','xai_monthly','xai_weekly_grok_build','xai_monthly_grok_build')),
+    window TEXT NOT NULL CHECK (window IN ('5h','7d','7d_sonnet','7d_opus','7d_fable','gemini_5h','gemini_7d','third_party_5h','third_party_7d','overage','unified','xai_weekly','xai_monthly')),
     source TEXT NOT NULL CHECK (source IN ('header','api')),
     changed_at_unix_millis INTEGER NOT NULL CHECK (changed_at_unix_millis >= 0),
     sample_id TEXT NOT NULL,
@@ -105,7 +105,7 @@ CREATE INDEX upstream_subscription_quota_checkpoints_slim_idx
 CREATE TABLE pool_subscription_quota_history_v1_xai (
     provider TEXT NOT NULL CHECK (provider IN ('anthropic','openai','gemini','xai')),
     snapshot_at_unix_secs INTEGER NOT NULL,
-    quota_window TEXT NOT NULL CHECK (quota_window IN ('5h','7d','7d_sonnet','7d_opus','7d_fable','gemini_5h','gemini_7d','third_party_5h','third_party_7d','overage','unified','xai_weekly','xai_monthly','xai_weekly_grok_build','xai_monthly_grok_build')),
+    quota_window TEXT NOT NULL CHECK (quota_window IN ('5h','7d','7d_sonnet','7d_opus','7d_fable','gemini_5h','gemini_7d','third_party_5h','third_party_7d','overage','unified','xai_weekly','xai_monthly')),
     utilization REAL,
     weighted_utilization_sum REAL NOT NULL,
     capacity_ratio_sum REAL NOT NULL,

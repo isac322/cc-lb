@@ -373,7 +373,7 @@ async fn update_split(
                     )), ?3, zeroblob(32), 'sample', ?2
              FROM upstream_subscription_quota_latest_v1 q
              WHERE q.upstream_id = ?1 AND q.source = 'api'
-               AND q.window IN ('xai_weekly','xai_monthly','xai_weekly_grok_build','xai_monthly_grok_build')
+               AND q.window IN ('xai_weekly','xai_monthly')
                AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = ?1 AND kind = 'xai_oauth')
                AND (SELECT c.sample_id FROM upstream_subscription_quota_checkpoints_v1 c
                     WHERE c.upstream_id = q.upstream_id AND c.window = q.window AND c.source = q.source
@@ -391,7 +391,7 @@ async fn update_split(
              SET sample_kind = 'absent', utilization = NULL, status = NULL, resets_at_unix_secs = NULL,
                  observed_at_unix_millis = MAX(observed_at_unix_millis, ?2), sample_id = ?3
              WHERE upstream_id = ?1 AND source = 'api'
-               AND window IN ('xai_weekly','xai_monthly','xai_weekly_grok_build','xai_monthly_grok_build')
+               AND window IN ('xai_weekly','xai_monthly')
                AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = ?1 AND kind = 'xai_oauth')",
         )
         .bind(upstream_id)

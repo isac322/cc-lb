@@ -341,7 +341,9 @@ async fn openai_existing_poll_backfills_real_plan_and_preserves_name_and_quota()
 
 #[tokio::test]
 async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_failure() {
-    use cc_lb_storage_api::{SubscriptionQuotaWindow, UpstreamSubscriptionQuotaStore};
+    use cc_lb_storage_api::{
+        SubscriptionQuotaSampleKind, SubscriptionQuotaWindow, UpstreamSubscriptionQuotaStore,
+    };
     use http::StatusCode;
     let mode = Arc::new(AtomicUsize::new(0));
     let reply_mode = mode.clone();
@@ -424,18 +426,19 @@ async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_fa
         .list_latest_subscription_quota_for_upstreams(&[upstream.id])
         .await
         .expect("durable quota");
-    for (window, fraction) in [
-        (SubscriptionQuotaWindow::XaiWeekly, 0.14),
-        (SubscriptionQuotaWindow::XaiWeeklyGrokBuild, 0.08),
-    ] {
-        let reading = readings
-            .iter()
-            .find(|sample| sample.window == window)
-            .expect("sample");
-        assert_eq!(reading.utilization, Some(fraction));
-        assert_eq!(reading.resets_at_unix_secs, Some(1_796_423_528));
-        assert_eq!(reading.status, None);
-    }
+    assert_eq!(readings.len(), 2);
+    let weekly = readings
+        .iter()
+        .find(|sample| sample.window == SubscriptionQuotaWindow::XaiWeekly)
+        .expect("weekly sample");
+    assert_eq!(weekly.utilization, Some(0.14));
+    assert_eq!(weekly.resets_at_unix_secs, Some(1_796_423_528));
+    assert_eq!(weekly.status, None);
+    let monthly = readings
+        .iter()
+        .find(|sample| sample.window == SubscriptionQuotaWindow::XaiMonthly)
+        .expect("monthly sample");
+    assert_eq!(monthly.sample_kind, SubscriptionQuotaSampleKind::Absent);
     assert!(
         !fixture
             .dispatch
