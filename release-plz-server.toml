@@ -30,4 +30,5 @@ git_release_body = """
 
 - Docker: `ghcr.io/isac322/cc-lb:{{ version }}`
 - Helm: `oci://ghcr.io/isac322/charts/cc-lb --version {{ version }}`
+- Auth CLI (`cc-lb-auth`): attached `cc-lb-auth-v{{ version }}-<target>` archives and `cc-lb-auth-v{{ version }}-SHA256SUMS.txt` (install via `curl -fsSL -o install-auth.sh https://raw.githubusercontent.com/isac322/cc-lb/cc-lb-v{{ version }}/scripts/install-auth.sh && sh install-auth.sh --version {{ version }}`)
 """

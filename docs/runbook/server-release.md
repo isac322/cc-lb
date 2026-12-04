@@ -20,7 +20,7 @@ Server source tags use `cc-lb-vX.Y.Z`. Docker and Helm use the plain `X.Y.Z` ver
 
 The release PR's `verify server release artifacts` check reuses the Garage-backed Buildx cache, smoke-tests the production image, packages and verifies the source-stamped chart, and actionlints the release workflows before merge.
 
-After merge, `release-server` verifies that the workspace version changed and invokes release-plz. Release-plz creates immutable tag `cc-lb-vX.Y.Z` and a draft GitHub Release. Separate GHA jobs then publish and verify Docker first, publish and verify Helm second, and finally publish the Release.
+After merge, `release-server` verifies that the workspace version changed and invokes release-plz. Release-plz creates immutable tag `cc-lb-vX.Y.Z` and a draft GitHub Release. Separate GHA jobs then run in parallel from that tag: `publish-docker` (followed by `publish-chart`) and `publish-auth-cli` (builds 5 platform archives + `SHA256SUMS.txt` and attaches them to the draft Release), and finally `publish-release` prepends the changelog and un-drafts the Release.
 
 Stable versions publish immutable Docker tag `X.Y.Z`. Moving tags `X.Y` and `X` update only if this is the newest published stable server release for that prefix. Prereleases publish only their exact tag.
 
@@ -48,7 +48,44 @@ The expected artifacts are:
 - source tag: `cc-lb-vX.Y.Z`
 - image: `ghcr.io/isac322/cc-lb:X.Y.Z`
 - chart: `oci://ghcr.io/isac322/charts/cc-lb --version X.Y.Z`
+- auth CLI binaries (`cc-lb-auth` attached to the Release):
+  - `cc-lb-auth-vX.Y.Z-aarch64-apple-darwin.tar.gz`
+  - `cc-lb-auth-vX.Y.Z-x86_64-apple-darwin.tar.gz`
+  - `cc-lb-auth-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz`
+  - `cc-lb-auth-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz`
+  - `cc-lb-auth-vX.Y.Z-x86_64-pc-windows-msvc.zip`
+  - `cc-lb-auth-vX.Y.Z-SHA256SUMS.txt`
 - GitHub Release: published, not draft
+
+Verify the `cc-lb-auth` Release assets and installers (download to a temporary file before executing):
+
+```bash
+# Unix (macOS / Linux)
+tmp_installer="$(mktemp)"
+rc=0
+if curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp_installer" \
+  "https://raw.githubusercontent.com/isac322/cc-lb/$TAG/scripts/install-auth.sh"; then
+  sh "$tmp_installer" --version "$VERSION" || rc=$?
+else
+  rc=$?
+fi
+rm -f "$tmp_installer"
+test "$rc" -eq 0
+```
+
+```powershell
+# Windows (PowerShell)
+$ErrorActionPreference = "Stop"
+$tmpInstaller = Join-Path ([System.IO.Path]::GetTempPath()) ("install-auth-" + [System.Guid]::NewGuid().ToString("N") + ".ps1")
+try {
+  Invoke-WebRequest -UseBasicParsing -Uri "https://raw.githubusercontent.com/isac322/cc-lb/cc-lb-vX.Y.Z/scripts/install-auth.ps1" -OutFile $tmpInstaller
+  & $tmpInstaller -Version "X.Y.Z"
+  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+}
+finally {
+  Remove-Item -LiteralPath $tmpInstaller -Force -ErrorAction SilentlyContinue
+}
+```
 
 Verify the packaged chart metadata from a temporary directory:
 
@@ -88,7 +125,7 @@ gh workflow run release-server.yml \
   -f target_sha="$TARGET_SHA"
 ```
 
-Resume fails unless the Release is still draft, the tag points to `target_sha`, and any existing exact image or chart carries the same source revision. A matching artifact is reused; an absent artifact is published.
+Resume fails unless the Release is still draft, the tag points to `target_sha`, and any existing exact image, chart, or draft `cc-lb-auth` Release asset matches the same source revision/SHA-256. Matching artifacts are reused; absent artifacts are published before `publish-release` un-drafts the Release.
 
 ## Recover a missed automatic run
 

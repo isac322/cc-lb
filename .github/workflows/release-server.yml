@@ -39,6 +39,7 @@ jobs:
       version: ${{ steps.released.outputs.version || steps.resumed.outputs.version }}
       tag: ${{ steps.released.outputs.tag || steps.resumed.outputs.tag }}
       target_sha: ${{ steps.target.outputs.target_sha }}
+      has_auth_cli: ${{ steps.target.outputs.has_auth_cli }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -80,8 +81,13 @@ jobs:
             operation=auto
           fi
 
-          printf 'operation=%s\nversion=%s\nparent_version=%s\nversion_changed=%s\ntag=cc-lb-v%s\ntarget_sha=%s\n' \
-            "$operation" "$version" "$parent_version" "$version_changed" "$version" "$target_sha" \
+          has_auth_cli=false
+          if [ -f "crates/cc-lb-auth-cli/Cargo.toml" ] && [ -f "scripts/test-install-auth.sh" ]; then
+            has_auth_cli=true
+          fi
+
+          printf 'operation=%s\nversion=%s\nparent_version=%s\nversion_changed=%s\ntag=cc-lb-v%s\ntarget_sha=%s\nhas_auth_cli=%s\n' \
+            "$operation" "$version" "$parent_version" "$version_changed" "$version" "$target_sha" "$has_auth_cli" \
             >> "$GITHUB_OUTPUT"
 
       - name: Attach release-plz branch
@@ -221,10 +227,24 @@ jobs:
       source_ref: ${{ needs.prepare.outputs.tag }}
     secrets: inherit
 
+  publish-auth-cli:
+    name: publish cc-lb-auth binaries
+    needs: prepare
+    if: (needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume') && needs.prepare.outputs.has_auth_cli == 'true'
+    uses: ./.github/workflows/publish-auth-cli.yml
+    permissions:
+      contents: write
+      actions: read
+    with:
+      version: ${{ needs.prepare.outputs.version }}
+      source_ref: ${{ needs.prepare.outputs.tag }}
+      dry_run: false
+    secrets: inherit
+
   publish-release:
     name: publish GitHub Release
-    needs: [prepare, publish-docker, publish-chart]
-    if: needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume'
+    needs: [prepare, publish-docker, publish-chart, publish-auth-cli]
+    if: ${{ !cancelled() && (needs.prepare.outputs.action == 'start' || needs.prepare.outputs.action == 'resume') && needs.publish-docker.result == 'success' && needs.publish-chart.result == 'success' && (needs.prepare.outputs.has_auth_cli != 'true' || needs.publish-auth-cli.result == 'success') }}
     runs-on: ubuntu-slim
     permissions:
       contents: write
@@ -294,7 +314,18 @@ jobs:
           # exactly the static "## Artifacts" block. Prepend the CHANGELOG.md section
           # instead of overwriting, so the Docker/Helm coordinates the template already
           # rendered are kept verbatim.
-          artifacts_body=$(gh release view "$TAG" --json body --jq .body)
+          raw_body=$(gh release view "$TAG" --json body --jq .body)
+          artifacts_body=$(RAW_BODY="$raw_body" python3 -I - <<'PY'
+          import os, re
+
+          cleaned = re.sub(
+              r"(?m)^[ \t]*<!--\s*cc-lb-auth-bundle:\{.*?\}\s*-->[ \t]*\n?",
+              "",
+              os.environ["RAW_BODY"],
+          ).rstrip("\n")
+          print(cleaned, end="")
+          PY
+          )
           if [ -z "$artifacts_body" ]; then
             echo "::error::draft Release $TAG has an empty body; expected the static Artifacts block from release-plz-server.toml"
             exit 1

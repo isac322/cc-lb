@@ -1,0 +1,931 @@
+name: publish-auth-cli
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: 'Semver to publish without a leading v'
+        required: true
+        type: string
+      source_ref:
+        description: 'Immutable cc-lb source tag to package (cc-lb-v<version>)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Build, verify, and package without uploading to GitHub Releases'
+        required: false
+        type: boolean
+        default: true
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Semver to package without a leading v (defaults to Cargo.toml)'
+        required: false
+        type: string
+      source_ref:
+        description: 'Git ref to build for dry-run verification'
+        required: false
+        type: string
+  pull_request:
+    paths:
+      - 'crates/cc-lb-auth-cli/**'
+      - '.github/workflows/publish-auth-cli.yml'
+      - 'scripts/install-auth.sh'
+      - 'scripts/install-auth.ps1'
+      - 'scripts/test-install-auth.sh'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+
+concurrency:
+  group: >-
+    publish-auth-cli-${{
+      github.event_name == 'pull_request'
+      && format('pr-{0}', github.event.pull_request.number)
+      || format('release-{0}', inputs.version || github.ref_name)
+    }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+jobs:
+  validate:
+    name: validate release inputs
+    runs-on: ubuntu-slim
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      source_sha: ${{ steps.meta.outputs.source_sha }}
+      source_epoch: ${{ steps.meta.outputs.source_epoch }}
+      rust_version: ${{ steps.meta.outputs.rust_version }}
+      publish_authorized: ${{ steps.pre.outputs.publish_authorized }}
+    steps:
+      - name: Determine initial checkout ref
+        id: pre
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          GITHUB_REF_VAL: ${{ github.ref }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          publish_authorized="false"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            checkout_ref="$GITHUB_SHA_VAL"
+          else
+            run_path=$(gh api "/repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID_VAL}" --jq '.path // empty')
+            if [ "$INPUT_DRY_RUN" = "false" ] && [ "$run_path" = ".github/workflows/release-server.yml" ]; then
+              if [[ ! "$INPUT_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+                echo "::error::invalid release version '$INPUT_VERSION'"
+                exit 1
+              fi
+              expected_tag="cc-lb-v$INPUT_VERSION"
+              if [ "$INPUT_SOURCE_REF" != "$expected_tag" ]; then
+                echo "::error::source_ref '$INPUT_SOURCE_REF' must equal '$expected_tag'"
+                exit 1
+              fi
+              publish_authorized="true"
+              # Fully qualify the tag ref so same-named branches cannot shadow it.
+              checkout_ref="refs/tags/$expected_tag"
+            else
+              checkout_ref="${INPUT_SOURCE_REF:-$GITHUB_REF_VAL}"
+            fi
+          fi
+          if [[ ! "$checkout_ref" =~ ^[^[:space:]]+$ ]]; then
+            echo "::error::invalid checkout_ref '$checkout_ref'"
+            exit 1
+          fi
+          printf 'publish_authorized=%s\ncheckout_ref=%s\n' "$publish_authorized" "$checkout_ref" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.pre.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - name: Resolve immutable source SHA and versions
+        id: meta
+        env:
+          PUBLISH_AUTHORIZED: ${{ steps.pre.outputs.publish_authorized }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse HEAD)
+          source_epoch=$(git log -1 --format=%ct HEAD)
+          actual_version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          rust_version=$(sed -n -E 's/^[[:space:]]*channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
+
+          if [ "$PUBLISH_AUTHORIZED" = "true" ]; then
+            version="$INPUT_VERSION"
+            if [ "$actual_version" != "$version" ]; then
+              echo "::error::checked-out workspace version '$actual_version' does not match requested '$version'"
+              exit 1
+            fi
+          else
+            version="${INPUT_VERSION:-$actual_version}"
+          fi
+
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::invalid resolved version '$version'"
+            exit 1
+          fi
+          if [[ ! "$source_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::invalid resolved source_sha '$source_sha'"
+            exit 1
+          fi
+          if [[ ! "$source_epoch" =~ ^[0-9]+$ ]]; then
+            echo "::error::invalid resolved source_epoch '$source_epoch'"
+            exit 1
+          fi
+          if [[ ! "$rust_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::invalid rust_version '$rust_version'"
+            exit 1
+          fi
+
+          printf 'version=%s\ntag=cc-lb-v%s\nsource_sha=%s\nsource_epoch=%s\nrust_version=%s\n' \
+            "$version" "$version" "$source_sha" "$source_epoch" "$rust_version" >> "$GITHUB_OUTPUT"
+
+  resolve_bundle:
+    name: resolve draft recovery bundle
+    needs: validate
+    if: github.event_name != 'pull_request' && needs.validate.outputs.publish_authorized == 'true'
+    runs-on: ubuntu-slim
+    permissions:
+      contents: write
+      actions: read
+    outputs:
+      persisted_artifact_id: ${{ steps.lookup.outputs.persisted_artifact_id }}
+      persisted_artifact_digest: ${{ steps.lookup.outputs.persisted_artifact_digest }}
+      use_persisted_bundle: ${{ steps.lookup.outputs.use_persisted_bundle }}
+    steps:
+      - name: Lookup draft-bound bundle provenance
+        id: lookup
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+          EXPECTED_TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          run_path=$(gh api "/repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID_VAL}" --jq '.path // empty')
+          if [ "$run_path" != ".github/workflows/release-server.yml" ]; then
+            echo "::error::unauthorized caller workflow path '$run_path'"
+            exit 1
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] \
+            || [ "$EXPECTED_TAG" != "cc-lb-v${VERSION}" ] \
+            || [[ ! "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::invalid validated release inputs"
+            exit 1
+          fi
+
+          persisted_artifact_id=""
+          persisted_artifact_digest=""
+          use_persisted_bundle="false"
+          bundle_name="verified-auth-cli-${EXPECTED_TAG}-${SOURCE_SHA}"
+
+          if releases_json=$(gh api --paginate "/repos/${GH_REPO}/releases?per_page=100" 2>/dev/null); then
+            draft_body=$(printf '%s' "$releases_json" |
+              jq -sr --arg tag "$EXPECTED_TAG" \
+                '(add // []) | map(select(.tag_name == $tag and .draft == true)) | if length == 1 then (.[0].body // "") else empty end' || true)
+            if [ -n "$draft_body" ]; then
+              marker_info=$(DRAFT_BODY="$draft_body" EXPECT_TAG="$EXPECTED_TAG" EXPECT_SHA="$SOURCE_SHA" EXPECT_VER="$VERSION" python3 -I - <<'PY' || true
+          import json, os, re
+
+          body = os.environ["DRAFT_BODY"]
+          matches = re.findall(r"(?m)^\s*<!--\s*cc-lb-auth-bundle:(\{.*?\})\s*-->\s*$", body)
+          if len(matches) != 1:
+              raise SystemExit(0)
+          meta = json.loads(matches[0])
+          if (
+              meta.get("tag") != os.environ["EXPECT_TAG"]
+              or meta.get("source_sha") != os.environ["EXPECT_SHA"]
+              or meta.get("version") != os.environ["EXPECT_VER"]
+          ):
+              raise SystemExit(0)
+          aid = str(meta.get("artifact_id", ""))
+          adig = str(meta.get("artifact_digest", ""))
+          if not re.fullmatch(r"[0-9]+", aid) or not re.fullmatch(r"sha256:[0-9a-f]{64}", adig):
+              raise SystemExit(0)
+          print(f"{aid}\t{adig}")
+          PY
+              )
+              if [ -n "$marker_info" ]; then
+                cand_id="${marker_info%%$'\t'*}"
+                cand_digest="${marker_info#*$'\t'}"
+                if cand=$(gh api "/repos/${GH_REPO}/actions/artifacts/${cand_id}" 2>/dev/null); then
+                  cand_valid=$(printf '%s' "$cand" | jq -r \
+                    --arg id "$cand_id" \
+                    --arg name "$bundle_name" \
+                    --arg digest "$cand_digest" '
+                    ((.id | tostring) == $id) and
+                    (.name == $name) and
+                    (.expired == false) and
+                    (.digest == $digest) and
+                    (.workflow_run.id != null) and
+                    (.workflow_run.repository_id == .workflow_run.head_repository_id)
+                  ')
+                  cand_run_id=$(printf '%s' "$cand" | jq -r '.workflow_run.id // empty')
+                  if [ "$cand_valid" = "true" ] && [ -n "$cand_run_id" ]; then
+                    if run_meta=$(gh api "/repos/${GH_REPO}/actions/runs/${cand_run_id}" 2>/dev/null) \
+                      && jobs_json=$(gh api --paginate "/repos/${GH_REPO}/actions/runs/${cand_run_id}/jobs?per_page=100" 2>/dev/null); then
+                      authorized_run=$(printf '%s' "$run_meta" | jq -r --arg repo "$GH_REPO" '
+                        (.repository.full_name == $repo) and
+                        (.head_repository.full_name == $repo) and
+                        (.head_branch == "master") and
+                        (.event == "push" or .event == "workflow_dispatch") and
+                        (.path == ".github/workflows/release-server.yml")
+                      ')
+                      authorized_jobs=$(printf '%s' "$jobs_json" | jq -sr '
+                        [.[].jobs[]?] as $jobs |
+                        ([$jobs[] | select(.name == "release-plz server release" and .conclusion == "success")] | length == 1) and
+                        ([$jobs[] | select(.name == "publish cc-lb-auth binaries / validate release inputs" and .conclusion == "success")] | length == 1) and
+                        ([$jobs[] | select(.name == "publish cc-lb-auth binaries / publish draft CLI assets") | .steps[]? | select(.name == "Persist verified release bundle before upload" and .conclusion == "success")] | length == 1)
+                      ')
+                      if [ "$authorized_run" = "true" ] && [ "$authorized_jobs" = "true" ]; then
+                        persisted_artifact_id="$cand_id"
+                        persisted_artifact_digest="$cand_digest"
+                        use_persisted_bundle="true"
+                        echo "Selected draft-bound release bundle artifact ${cand_id} from release-server run ${cand_run_id}."
+                      fi
+                    fi
+                  fi
+                fi
+              fi
+            fi
+          fi
+
+          printf 'persisted_artifact_id=%s\npersisted_artifact_digest=%s\nuse_persisted_bundle=%s\n' \
+            "$persisted_artifact_id" "$persisted_artifact_digest" "$use_persisted_bundle" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: [validate, resolve_bundle]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && (needs.resolve_bundle.result == 'skipped' || (needs.resolve_bundle.result == 'success' && needs.resolve_bundle.outputs.use_persisted_bundle != 'true')) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            runner: macos-15
+            os: macos
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            runner: macos-15-intel
+            os: macos
+            archive: tar.gz
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-26.04
+            os: linux
+            archive: tar.gz
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-26.04-arm
+            os: linux
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            runner: windows-2025
+            os: windows
+            archive: zip
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: ./.github/actions/setup-rustup-home
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ needs.validate.outputs.rust_version }}
+          targets: ${{ matrix.target }}
+
+      - name: Install musl C toolchain (Linux)
+        if: matrix.os == 'linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools file binutils
+
+      - name: Build cc-lb-auth (${{ matrix.target }})
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS_KIND: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          if [ "$OS_KIND" = "linux" ]; then
+            cc_env="CC_${TARGET//-/_}"
+            export "$cc_env=musl-gcc"
+            export RUSTFLAGS="-C target-feature=+crt-static"
+          fi
+          cargo build --release --locked -p cc-lb-auth-cli --target "$TARGET"
+
+      - name: Build cc-lb-auth (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static -C link-arg=/BREPRO"
+          cargo build --release --locked -p cc-lb-auth-cli --target "${{ matrix.target }}"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify dynamic-link hygiene and smoke run (Unix)
+        if: matrix.os != 'windows'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          OS_KIND: ${{ matrix.os }}
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          bin="target/${TARGET}/release/cc-lb-auth"
+          test -x "$bin"
+          file_desc=$(file "$bin")
+          echo "file: $file_desc"
+
+          if [ "$OS_KIND" = "linux" ]; then
+            if readelf -lW "$bin" | grep -Eq '^[[:space:]]*INTERP\b'; then
+              echo "::error::unexpected PT_INTERP in static musl binary:"
+              readelf -lW "$bin"
+              exit 1
+            fi
+            if readelf -d "$bin" 2>/dev/null | grep -Eq '\(NEEDED\)'; then
+              echo "::error::unexpected DT_NEEDED in static musl binary:"
+              readelf -d "$bin"
+              exit 1
+            fi
+            if [[ "$file_desc" != *"statically linked"* ]] && [[ "$file_desc" != *"static-pie linked"* ]]; then
+              echo "::error::expected static musl binary, got: $file_desc"
+              exit 1
+            fi
+          elif [ "$OS_KIND" = "macos" ]; then
+            expected_arch="arm64"
+            if [ "$TARGET" = "x86_64-apple-darwin" ]; then
+              expected_arch="x86_64"
+            fi
+            actual_arch=$(lipo -archs "$bin")
+            echo "lipo -archs: $actual_arch"
+            if [ "$actual_arch" != "$expected_arch" ]; then
+              echo "::error::expected Mach-O arch '$expected_arch', got '$actual_arch'"
+              exit 1
+            fi
+            echo "otool -L:"
+            otool -L "$bin"
+            while IFS= read -r line; do
+              dep=$(printf '%s' "$line" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+\(compatibility.*$//')
+              [ -n "$dep" ] || continue
+              case "$dep" in
+                /usr/lib/libSystem.B.dylib|\
+                /usr/lib/libiconv.2.dylib|\
+                /System/Library/Frameworks/Security.framework/*|\
+                /System/Library/Frameworks/CoreFoundation.framework/*)
+                  ;;
+                *)
+                  echo "::error::disallowed dynamic library dependency on macOS: $dep"
+                  exit 1
+                  ;;
+              esac
+            done < <(otool -L "$bin" | tail -n +2)
+          fi
+
+          ver_out=$("$bin" --version)
+          echo "--version: $ver_out"
+          if [[ "$ver_out" != *"cc-lb-auth"* ]] || [[ "$ver_out" != *"$EXPECTED_VERSION"* ]]; then
+            echo "::error::expected 'cc-lb-auth' and '$EXPECTED_VERSION' in --version output: $ver_out"
+            exit 1
+          fi
+          "$bin" --help >/dev/null
+
+      - name: Verify PE imports and smoke test cc-lb-auth (Windows)
+        if: matrix.os == 'windows'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          $bin = "target\$($env:TARGET)\release\cc-lb-auth.exe"
+          if (-not (Test-Path $bin)) { throw "Missing binary: $bin" }
+
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          if (-not (Test-Path $vswhere)) { throw "vswhere.exe not found at $vswhere" }
+          $vcRoot = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vcRoot) { throw "Visual Studio VC tools installation not found" }
+          $dumpbin = Get-ChildItem -Path (Join-Path $vcRoot "VC\Tools\MSVC") -Filter "dumpbin.exe" -Recurse |
+            Where-Object { $_.FullName -match "\\Hostx64\\x64\\dumpbin\.exe$" } |
+            Select-Object -First 1 -ExpandProperty FullName
+          if (-not $dumpbin) { throw "dumpbin.exe not found under $vcRoot" }
+
+          $depOut = & $dumpbin /nologo /dependents $bin
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $depOut | Write-Host
+
+          $dlls = @(
+            $depOut | ForEach-Object {
+              if ($_ -match "^\s*([A-Za-z0-9_.-]+\.dll)\s*$") { $Matches[1].ToUpperInvariant() }
+            }
+          )
+          if ($dlls.Count -eq 0) { throw "No DLL imports parsed from dumpbin output" }
+          $allowed = @(
+            "KERNEL32.DLL",
+            "WS2_32.DLL",
+            "BCRYPT.DLL",
+            "BCRYPTPRIMITIVES.DLL",
+            "ADVAPI32.DLL",
+            "CRYPT32.DLL",
+            "USER32.DLL",
+            "SHELL32.DLL",
+            "OLE32.DLL",
+            "NTDLL.DLL",
+            "USERENV.DLL",
+            "RPCRT4.DLL"
+          )
+          foreach ($dll in $dlls) {
+            if ($dll -notin $allowed -and $dll -notlike "API-MS-WIN-CORE-*.DLL") {
+              throw "Disallowed Windows DLL dependency (ensure +crt-static): $dll"
+            }
+          }
+
+          $ver = (& $bin --version)
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "--version: $ver"
+          if ($ver -notmatch "cc-lb-auth" -or $ver -notmatch [regex]::Escape($env:EXPECTED_VERSION)) {
+            throw "Expected cc-lb-auth and $($env:EXPECTED_VERSION) in output: $ver"
+          }
+          & $bin --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Unix tarball
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_EPOCH: ${{ needs.validate.outputs.source_epoch }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage-${TARGET}"
+          out_dir="$RUNNER_TEMP/out-${TARGET}"
+          mkdir -p "$stage" "$out_dir"
+          cp "target/${TARGET}/release/cc-lb-auth" "$stage/cc-lb-auth"
+          chmod 0755 "$stage/cc-lb-auth"
+          cp LICENSE "$stage/LICENSE"
+          archive="cc-lb-auth-v${VERSION}-${TARGET}.tar.gz"
+          OUT_PATH="${out_dir}/${archive}" STAGE="$stage" python3 -I - <<'PY'
+          import gzip
+          import os
+          import tarfile
+
+          epoch = int(os.environ["SOURCE_EPOCH"])
+          stage = os.environ["STAGE"]
+          out_path = os.environ["OUT_PATH"]
+
+          with open(out_path, "wb") as raw:
+              with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+                  with tarfile.open(fileobj=gz, mode="w", format=tarfile.USTAR_FORMAT) as tf:
+                      for name, mode in (("LICENSE", 0o644), ("cc-lb-auth", 0o755)):
+                          p = os.path.join(stage, name)
+                          ti = tf.gettarinfo(p, arcname=name)
+                          ti.mtime = epoch
+                          ti.uid = 0
+                          ti.gid = 0
+                          ti.uname = ""
+                          ti.gname = ""
+                          ti.mode = mode
+                          with open(p, "rb") as f:
+                              tf.addfile(ti, f)
+          PY
+          ls -lh "${out_dir}/${archive}"
+
+      - name: Package Windows zip
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          SOURCE_EPOCH: ${{ needs.validate.outputs.source_epoch }}
+        run: |
+          Add-Type -AssemblyName System.IO.Compression
+          $stage = Join-Path $env:RUNNER_TEMP "stage-$($env:TARGET)"
+          $outDir = Join-Path $env:RUNNER_TEMP "out-$($env:TARGET)"
+          New-Item -ItemType Directory -Force -Path $stage, $outDir | Out-Null
+          Copy-Item "target\$($env:TARGET)\release\cc-lb-auth.exe" (Join-Path $stage "cc-lb-auth.exe")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+          $archive = Join-Path $outDir "cc-lb-auth-v$($env:VERSION)-$($env:TARGET).zip"
+          if (Test-Path -LiteralPath $archive) { Remove-Item -LiteralPath $archive -Force }
+          $ts = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_EPOCH)
+          $fs = [System.IO.File]::Open($archive, [System.IO.FileMode]::CreateNew)
+          try {
+              $zip = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+              try {
+                  foreach ($name in @("LICENSE", "cc-lb-auth.exe")) {
+                      $src = Join-Path $stage $name
+                      $entry = $zip.CreateEntry($name, [System.IO.Compression.CompressionLevel]::Optimal)
+                      $entry.LastWriteTime = $ts
+                      $es = $entry.Open()
+                      try {
+                          $inf = [System.IO.File]::OpenRead($src)
+                          try { $inf.CopyTo($es) } finally { $inf.Dispose() }
+                      } finally { $es.Dispose() }
+                  }
+              } finally { $zip.Dispose() }
+          } finally { $fs.Dispose() }
+          Get-Item $archive | Select-Object Name, Length
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: auth-cli-${{ matrix.target }}
+          path: ${{ runner.temp }}/out-${{ matrix.target }}/cc-lb-auth-v${{ needs.validate.outputs.version }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+
+  verify:
+    name: checksum & installer verify
+    needs: [validate, build]
+    if: ${{ !cancelled() && needs.validate.result == 'success' && needs.validate.outputs.publish_authorized != 'true' && needs.build.result == 'success' }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: auth-cli-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archive set and SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "::error::missing expected release archive dist/$f"
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            LC_ALL=C sha256sum "${expected[@]}" > "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+            sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+          cat "dist/cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+
+      - name: Verify install-auth.sh against built Linux musl archive
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/test-install-auth.sh --archive-dir "$PWD/dist" --version "$VERSION"
+
+  publish:
+    name: publish draft CLI assets
+    needs: [validate, resolve_bundle, build]
+    if: ${{ !cancelled() && github.event_name != 'pull_request' && needs.validate.result == 'success' && needs.validate.outputs.publish_authorized == 'true' && needs.resolve_bundle.result == 'success' && (needs.resolve_bundle.outputs.use_persisted_bundle == 'true' || needs.build.result == 'success') }}
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - name: Verify authorized release caller
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          GITHUB_RUN_ID_VAL: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          run_path=$(gh api "/repos/${GH_REPO}/actions/runs/${GITHUB_RUN_ID_VAL}" --jq '.path // empty')
+          if [ "$run_path" != ".github/workflows/release-server.yml" ]; then
+            echo "::error::unauthorized caller workflow path '$run_path'"
+            exit 1
+          fi
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.source_sha }}
+          persist-credentials: false
+
+      - name: Restore previously verified bundle for resume
+        id: restore_bundle
+        if: needs.resolve_bundle.outputs.use_persisted_bundle == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          ARTIFACT_ID: ${{ needs.resolve_bundle.outputs.persisted_artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.resolve_bundle.outputs.persisted_artifact_digest }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ARTIFACT_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::missing or invalid persisted artifact digest '$ARTIFACT_DIGEST'"
+            exit 1
+          fi
+          mkdir -p dist
+          zip_path="$RUNNER_TEMP/verified-bundle.zip"
+          gh api "/repos/${GH_REPO}/actions/artifacts/${ARTIFACT_ID}/zip" > "$zip_path"
+          actual_zip_digest="sha256:$(sha256sum "$zip_path" | awk '{print $1}')"
+          if [ "$actual_zip_digest" != "$ARTIFACT_DIGEST" ]; then
+            echo "::error::persisted bundle zip digest mismatch: expected '$ARTIFACT_DIGEST', got '$actual_zip_digest'"
+            exit 1
+          fi
+          unzip -q -o "$zip_path" -d dist
+          if [ ! -s "dist/bundle-manifest.json" ]; then
+            echo "::error::persisted bundle artifact is missing bundle-manifest.json"
+            exit 1
+          fi
+          manifest_tag=$(jq -r '.tag // empty' dist/bundle-manifest.json)
+          manifest_sha=$(jq -r '.source_sha // empty' dist/bundle-manifest.json)
+          manifest_ver=$(jq -r '.version // empty' dist/bundle-manifest.json)
+          if [ "$manifest_tag" != "$TAG" ] || [ "$manifest_sha" != "$SOURCE_SHA" ] || [ "$manifest_ver" != "$VERSION" ]; then
+            echo "::error::persisted bundle manifest mismatch ($manifest_tag / $manifest_sha / $manifest_ver vs $TAG / $SOURCE_SHA / $VERSION)"
+            exit 1
+          fi
+          (
+            cd dist
+            sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+
+      - uses: actions/download-artifact@v7
+        if: needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
+        with:
+          pattern: auth-cli-*
+          merge-multiple: true
+          path: dist
+
+      - name: Verify archive set and generate SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          USE_PERSISTED: ${{ needs.resolve_bundle.outputs.use_persisted_bundle }}
+        run: |
+          set -euo pipefail
+          expected=(
+            "cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "cc-lb-auth-v${VERSION}-x86_64-pc-windows-msvc.zip"
+          )
+          for f in "${expected[@]}"; do
+            if [ ! -s "dist/$f" ]; then
+              echo "::error::missing expected release archive dist/$f"
+              exit 1
+            fi
+          done
+          (
+            cd dist
+            if [ "$USE_PERSISTED" != "true" ]; then
+              LC_ALL=C sha256sum "${expected[@]}" > "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+            fi
+            sha256sum -c "cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+          jq -n --arg tag "$TAG" --arg sha "$SOURCE_SHA" --arg ver "$VERSION" \
+            '{tag: $tag, source_sha: $sha, version: $ver}' > dist/bundle-manifest.json
+          cat "dist/cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+
+      - name: Verify install-auth.sh against built Linux musl archive
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/test-install-auth.sh --archive-dir "$PWD/dist" --version "$VERSION"
+
+      - name: Persist verified release bundle before upload
+        id: persist_bundle
+        if: needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: verified-auth-cli-${{ needs.validate.outputs.tag }}-${{ needs.validate.outputs.source_sha }}
+          path: |
+            dist/cc-lb-auth-v${{ needs.validate.outputs.version }}-*
+            dist/bundle-manifest.json
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Record persisted bundle provenance on draft Release
+        if: needs.resolve_bundle.outputs.use_persisted_bundle != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          SOURCE_SHA: ${{ needs.validate.outputs.source_sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          ARTIFACT_ID: ${{ steps.persist_bundle.outputs.artifact-id }}
+          RAW_ARTIFACT_DIGEST: ${{ steps.persist_bundle.outputs.artifact-digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::unexpected artifact-id from persist_bundle: '$ARTIFACT_ID'"
+            exit 1
+          fi
+          case "$RAW_ARTIFACT_DIGEST" in
+            sha256:*) artifact_digest="$RAW_ARTIFACT_DIGEST" ;;
+            *) artifact_digest="sha256:${RAW_ARTIFACT_DIGEST}" ;;
+          esac
+          if [[ ! "$artifact_digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::unexpected artifact-digest from persist_bundle: '$RAW_ARTIFACT_DIGEST'"
+            exit 1
+          fi
+
+          release_json=$(gh api --paginate "/repos/${GH_REPO}/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[] | select(.tag_name == $tag)]')
+          match_count=$(printf '%s' "$release_json" | jq 'length')
+          if [ "$match_count" != "1" ]; then
+            echo "::error::expected exactly one Release for tag '$TAG', found $match_count"
+            exit 1
+          fi
+          is_draft=$(printf '%s' "$release_json" | jq -r '.[0].draft')
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::Release '$TAG' is not a draft (refusing to record provenance)"
+            exit 1
+          fi
+
+          release_id=$(printf '%s' "$release_json" | jq -r '.[0].id')
+          old_body=$(printf '%s' "$release_json" | jq -r '.[0].body // ""')
+          new_body=$(OLD_BODY="$old_body" TAG="$TAG" SOURCE_SHA="$SOURCE_SHA" VERSION="$VERSION" ARTIFACT_ID="$ARTIFACT_ID" ARTIFACT_DIGEST="$artifact_digest" python3 -I - <<'PY'
+          import json, os, re
+
+          cleaned = re.sub(
+              r"(?m)^[ \t]*<!--\s*cc-lb-auth-bundle:\{.*?\}\s*-->[ \t]*\n?",
+              "",
+              os.environ["OLD_BODY"],
+          ).rstrip("\n")
+          marker = "<!-- cc-lb-auth-bundle:" + json.dumps(
+              {
+                  "tag": os.environ["TAG"],
+                  "source_sha": os.environ["SOURCE_SHA"],
+                  "version": os.environ["VERSION"],
+                  "artifact_id": os.environ["ARTIFACT_ID"],
+                  "artifact_digest": os.environ["ARTIFACT_DIGEST"],
+              },
+              separators=(",", ":"),
+          ) + " -->"
+          print((cleaned + "\n\n" + marker) if cleaned else marker, end="")
+          PY
+          )
+          jq -nc --arg tag "$TAG" --arg body "$new_body" '{tag_name: $tag, draft: true, body: $body}' |
+            gh api -X PATCH "/repos/${GH_REPO}/releases/${release_id}" --input - >/dev/null
+
+      - name: Upload cc-lb-auth assets to draft Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          release_json=$(gh api --paginate "/repos/${GH_REPO}/releases?per_page=100" |
+            jq -c --arg tag "$TAG" '[.[] | select(.tag_name == $tag)]')
+          match_count=$(printf '%s' "$release_json" | jq 'length')
+          if [ "$match_count" != "1" ]; then
+            echo "::error::expected exactly one Release for tag '$TAG', found $match_count"
+            exit 1
+          fi
+          is_draft=$(printf '%s' "$release_json" | jq -r '.[0].draft')
+          if [ "$is_draft" != "true" ]; then
+            echo "::error::Release '$TAG' is not a draft (refusing to modify published release)"
+            exit 1
+          fi
+
+          release_id=$(printf '%s' "$release_json" | jq -r '.[0].id')
+          assets_json=$(gh api --paginate "/repos/${GH_REPO}/releases/${release_id}/assets?per_page=100")
+
+          files=(
+            "dist/cc-lb-auth-v${VERSION}-aarch64-apple-darwin.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-x86_64-apple-darwin.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-aarch64-unknown-linux-musl.tar.gz"
+            "dist/cc-lb-auth-v${VERSION}-x86_64-pc-windows-msvc.zip"
+            "dist/cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          )
+
+          verify_tmp="$RUNNER_TEMP/verify-existing-assets"
+          mkdir -p "$verify_tmp"
+
+          # If all 6 draft assets already exist and satisfy the draft SHA256SUMS.txt,
+          # reuse the verified draft bundle directly even if a later runner rebuild differs.
+          sums_name="cc-lb-auth-v${VERSION}-SHA256SUMS.txt"
+          sums_asset=$(printf '%s' "$assets_json" | jq -c --arg name "$sums_name" 'map(select(.name == $name)) | .[0] // empty')
+          sums_state=$(printf '%s' "$sums_asset" | jq -r '.state // "uploaded"')
+          if [ -n "$sums_asset" ] && [ "$sums_state" = "uploaded" ]; then
+            sums_id=$(printf '%s' "$sums_asset" | jq -r '.id')
+            gh api "/repos/${GH_REPO}/releases/assets/${sums_id}" \
+              -H "Accept: application/octet-stream" > "${verify_tmp}/${sums_name}"
+            all_present=true
+            for path in "${files[@]}"; do
+              name=$(basename "$path")
+              if [ "$name" = "$sums_name" ]; then
+                continue
+              fi
+              existing=$(printf '%s' "$assets_json" | jq -c --arg name "$name" 'map(select(.name == $name)) | .[0] // empty')
+              if [ -z "$existing" ]; then
+                all_present=false
+                break
+              fi
+              existing_state=$(printf '%s' "$existing" | jq -r '.state // "uploaded"')
+              if [ "$existing_state" != "uploaded" ]; then
+                all_present=false
+                break
+              fi
+              expected_sha=$(awk -v f="$name" '($2 == f || $2 == "*" f) { print tolower($1); exit }' "${verify_tmp}/${sums_name}")
+              if [ -z "$expected_sha" ]; then
+                all_present=false
+                break
+              fi
+              existing_digest=$(printf '%s' "$existing" | jq -r '.digest // empty')
+              if [ -n "$existing_digest" ]; then
+                if [ "$existing_digest" != "sha256:${expected_sha}" ]; then
+                  echo "::error::existing draft asset '$name' digest ($existing_digest) mismatches draft ${sums_name}"
+                  exit 1
+                fi
+              else
+                asset_id=$(printf '%s' "$existing" | jq -r '.id')
+                gh api "/repos/${GH_REPO}/releases/assets/${asset_id}" \
+                  -H "Accept: application/octet-stream" > "${verify_tmp}/${name}"
+                actual_sha=$(sha256sum "${verify_tmp}/${name}" | awk '{print $1}')
+                if [ "$actual_sha" != "$expected_sha" ]; then
+                  echo "::error::existing draft asset '$name' sha256 ($actual_sha) mismatches draft ${sums_name}"
+                  exit 1
+                fi
+              fi
+            done
+            if [ "$all_present" = "true" ]; then
+              echo "Reusing verified complete cc-lb-auth draft bundle for ${TAG}."
+              exit 0
+            fi
+          fi
+
+          to_upload=()
+          for path in "${files[@]}"; do
+            name=$(basename "$path")
+            local_sha=$(sha256sum "$path" | awk '{print $1}')
+            local_size=$(wc -c < "$path" | tr -d '[:space:]')
+            existing=$(printf '%s' "$assets_json" | jq -c --arg name "$name" 'map(select(.name == $name)) | .[0] // empty')
+            if [ -z "$existing" ]; then
+              to_upload+=("$path")
+              continue
+            fi
+
+            existing_state=$(printf '%s' "$existing" | jq -r '.state // "uploaded"')
+            existing_size=$(printf '%s' "$existing" | jq -r '.size // 0')
+            if [ "$existing_state" = "starter" ] && [ "$existing_size" = "0" ]; then
+              asset_id=$(printf '%s' "$existing" | jq -r '.id')
+              echo "Clearing empty starter upload placeholder for '$name' (asset id $asset_id) on draft ${TAG}."
+              gh api -X DELETE "/repos/${GH_REPO}/releases/assets/${asset_id}"
+              to_upload+=("$path")
+              continue
+            fi
+
+            existing_digest=$(printf '%s' "$existing" | jq -r '.digest // empty')
+            if [ "$existing_size" = "$local_size" ] && [ "$existing_digest" = "sha256:${local_sha}" ]; then
+              echo "Reusing matching draft asset by digest: $name"
+              continue
+            fi
+
+            if [ "$existing_size" = "$local_size" ] && [ -z "$existing_digest" ]; then
+              asset_id=$(printf '%s' "$existing" | jq -r '.id')
+              gh api "/repos/${GH_REPO}/releases/assets/${asset_id}" \
+                -H "Accept: application/octet-stream" > "${verify_tmp}/${name}"
+              existing_sha=$(sha256sum "${verify_tmp}/${name}" | awk '{print $1}')
+              if [ "$existing_sha" = "$local_sha" ]; then
+                echo "Reusing matching draft asset by downloaded sha256: $name"
+                continue
+              fi
+            fi
+
+            echo "Existing draft asset '$name' differs from newly built artifact; failing closed to protect release consistency."
+            exit 1
+          done
+
+          if [ "${#to_upload[@]}" -gt 0 ]; then
+            gh release upload "$TAG" "${to_upload[@]}"
+          else
+            echo "All cc-lb-auth draft assets already match."
+          fi
