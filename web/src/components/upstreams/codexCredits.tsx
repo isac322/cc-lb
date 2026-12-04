@@ -493,6 +493,12 @@ export function CodexCreditTotal({ history }: { history?: CreditPoolHistory }) {
         data-testid="pool-credit-total"
         title={point.balance ?? undefined}
       >
+        {/* Names the chart's credit line, which has no axis of its own. */}
+        <span
+          aria-hidden="true"
+          className="h-0.5 w-3 shrink-0 self-center bg-text-muted"
+          data-slot="pool-credit-swatch"
+        />
         <span className="min-w-0 break-all font-medium">
           {formatCreditInteger(point.balance)}
         </span>

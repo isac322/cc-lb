@@ -156,8 +156,8 @@ impl SchedulerDispatch {
                         UpstreamKind::OpenaiOauth => {
                             cc_lb_quota::parse_openai_codex_quota_headers(&outcome.headers)
                         }
-                        UpstreamKind::GeminiOauth => Vec::new(),
-                        _ => parse_headers(&outcome.headers),
+                        UpstreamKind::AnthropicOauth => parse_headers(&outcome.headers),
+                        _ => Vec::new(),
                     },
                     error_detail: None,
                 },

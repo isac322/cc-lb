@@ -22,6 +22,7 @@ import {
   pricingQualifier,
   sumBucketPricing,
 } from '../../lib/pricingCompleteness';
+import type { ProviderFamily } from '../../lib/providers';
 import { TIME_PRESET_OPTIONS, type TimePreset } from '../../lib/timePresets';
 import {
   CHART_AXIS,
@@ -82,6 +83,7 @@ const REPORT_STATE_LABEL: Record<ProviderReportState, string> = {
 };
 
 type Props = {
+  provider: ProviderFamily;
   data: DashboardUsageResponse | undefined;
   isLoading: boolean;
   range: TimePreset;
@@ -115,6 +117,7 @@ type Props = {
 };
 
 export function ApiUsageCard({
+  provider,
   data,
   isLoading,
   range,
@@ -215,10 +218,12 @@ export function ApiUsageCard({
       ? 'OpenAI'
       : provenance?.provider === 'gemini'
         ? 'Gemini'
-        : provenance?.provider === 'anthropic' ||
-            provenance?.provider_report_state === undefined
-          ? 'Anthropic'
-          : 'the provider';
+        : provenance?.provider === 'xai'
+          ? 'xAI (Grok)'
+          : provenance?.provider === 'anthropic' ||
+              provenance?.provider_report_state === undefined
+            ? 'Anthropic'
+            : 'the provider';
   const reportState =
     provenance?.provider_report_state ??
     (provenance?.source !== 'reported' && provenance?.source !== 'estimated'
@@ -411,6 +416,7 @@ export function ApiUsageCard({
           </div>
         ) : (
           <CreditStrip
+            provider={provider}
             month={month}
             provenance={provenance}
             isLoading={monthLoading}

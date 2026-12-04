@@ -115,7 +115,9 @@ export function ApiKeyAccessSection({
       ? 'OpenAI'
       : vertex
         ? 'Gemini on Vertex AI'
-        : 'Gemini';
+        : upstream.kind === 'xai_api_key'
+          ? 'xAI (Grok)'
+          : 'Gemini';
   const recheck = useRecheckApiKey();
   const [ownEditing, setOwnEditing] = useState(false);
   const editing = workspaceEditing ?? ownEditing;
@@ -293,7 +295,9 @@ export function ApiKeyAccessSection({
             editing={editingEndpoint}
             onEditingChange={setEndpointEditing}
           />
-          {!anthropic ? (
+          {upstream.kind === 'xai_api_key' ? (
+            <DetailRow label="Provider">{providerLabel}</DetailRow>
+          ) : !anthropic ? (
             <ProviderAccessRows
               access={access}
               provider={

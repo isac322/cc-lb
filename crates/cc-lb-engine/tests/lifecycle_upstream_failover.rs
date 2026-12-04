@@ -1254,6 +1254,255 @@ async fn openai_all_target_failure_relays_last_failure() {
 }
 
 #[tokio::test]
+async fn xai_generation_requires_output_caps_that_fit_the_configured_budget() {
+    let limit_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let fixture = Fixture::with_limits(
+        vec![TestUpstream::new(1, "xai", UpstreamKind::XaiApiKey)],
+        vec![Limit {
+            kind: LimitKind::OutputTokens,
+            window_secs: 60,
+            cap_micros: 10,
+        }],
+    )
+    .with_lifecycle(|lifecycle| {
+        crate::common::with_static_limit_subject(
+            lifecycle,
+            limit_engine,
+            PRINCIPAL.to_owned(),
+            LIMIT_KEY.to_owned(),
+            StoredApiKeyRecord {
+                key_hash_b64: LIMIT_KEY.to_owned(),
+                status: KeyStatus::Active,
+                ..Default::default()
+            },
+        )
+    });
+    for (path, body, expected_message) in [
+        (
+            "/v1/responses",
+            br#"{"model":"grok-4.7","input":"hi","max_output_tokens":11}"#.as_slice(),
+            Some("max_tokens 11 exceeds key output limit 10"),
+        ),
+        (
+            "/v1/responses",
+            br#"{"model":"grok-4.7","input":"hi"}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
+            "/v1/chat/completions",
+            br#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}],"max_completion_tokens":6,"n":2}"#.as_slice(),
+            Some("max_tokens 12 exceeds key output limit 10"),
+        ),
+        (
+            "/v1/chat/completions",
+            br#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}]}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
+            "/v1/responses/compact",
+            br#"{"model":"grok-4.7","input":"hi"}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
+            "/v1/responses/compact",
+            br#"{"model":"grok-4.7","input":"hi","max_output_tokens":5}"#.as_slice(),
+            Some("provider output limit is required for configured cap 10"),
+        ),
+        (
+            "/v1/chat/completions",
+            br#"{"model":"grok-4.7","messages":[{"role":"user","content":"hi"}],"max_tokens":5,"n":2}"#.as_slice(),
+            None,
+        ),
+    ] {
+        let mut request = Request::builder()
+            .method("POST")
+            .uri(path)
+            .header("x-api-key", managed_api_key())
+            .body(Bytes::from_static(body))
+            .expect("xAI generation request builds");
+        request
+            .extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        let (status, body) = fixture.send_request(request).await;
+        if let Some(message) = expected_message {
+            assert!(
+                fixture.hosts().is_empty(),
+                "rejected request to {path} reached an upstream: {status} {body:?}"
+            );
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{path}: {body:?}");
+            let error: serde_json::Value = serde_json::from_slice(&body).expect("JSON error");
+            assert_eq!(error["error"]["message"], message, "{path}");
+        } else {
+            assert_eq!(status, StatusCode::OK, "{path}: {body:?}");
+            assert_eq!(fixture.hosts(), vec![host("xai")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn xai_compaction_without_an_output_token_limit_reaches_the_upstream() {
+    let fixture = Fixture::new(vec![TestUpstream::new(1, "xai", UpstreamKind::XaiApiKey)]);
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/v1/responses/compact")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::from_static(br#"{"model":"grok-4.7","input":"hi"}"#))
+        .expect("xAI compaction request builds");
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+    let (status, body) = fixture.send_request(request).await;
+    assert_eq!(status, StatusCode::OK, "{body:?}");
+    assert_eq!(fixture.hosts(), vec![host("xai")]);
+}
+
+#[tokio::test]
+async fn xai_large_validation_error_relays_original_response_without_failover() {
+    let body = Bytes::from(
+        serde_json::json!({"code": "invalid-argument", "error": "parameter ".repeat(1024)})
+            .to_string(),
+    );
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai-first", UpstreamKind::XaiApiKey).replies(vec![Reply::Body {
+            status: StatusCode::BAD_REQUEST,
+            content_type: "application/json",
+            body: body.clone(),
+        }]),
+        TestUpstream::new(2, "xai-second", UpstreamKind::XaiApiKey),
+    ]);
+    let mut request = openai_responses_request();
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+    let (status, relayed) = fixture.send_request(request).await;
+    assert_eq!(fixture.hosts(), vec![host("xai-first")]);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(relayed, body);
+}
+
+#[tokio::test]
+async fn xai_credential_errors_fail_over_only_within_xai() {
+    for (status, body, credential_error) in [
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":"Incorrect API key provided."}"#.as_slice(),
+            true,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":"Model grok does not support parameter reasoningEffort."}"#.as_slice(),
+            false,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"different-code","error":"Incorrect API key provided."}"#.as_slice(),
+            false,
+        ),
+        (
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":{"message":"Incorrect API key provided."}}"#.as_slice(),
+            false,
+        ),
+        (StatusCode::UNAUTHORIZED, b"{}".as_slice(), true),
+        (StatusCode::UPGRADE_REQUIRED, b"{}".as_slice(), false),
+    ] {
+        let fixture = Fixture::new(vec![
+            openai_api_key(1, "openai-key"),
+            TestUpstream::new(2, "xai-first", UpstreamKind::XaiApiKey).replies(vec![Reply::Body {
+                status,
+                content_type: "application/json",
+                body: Bytes::from_static(body),
+            }]),
+            TestUpstream::new(3, "xai-second", UpstreamKind::XaiApiKey),
+        ]);
+        let mut request = openai_responses_request();
+        request.extensions_mut().insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        let (actual_status, actual_body) = fixture.send_request(request).await;
+        if credential_error {
+            assert_eq!(actual_status, StatusCode::OK);
+            assert_eq!(fixture.hosts(), vec![host("xai-first"), host("xai-second")]);
+        } else {
+            assert_eq!(actual_status, status);
+            assert_eq!(actual_body, body);
+            assert_eq!(fixture.hosts(), vec![host("xai-first")]);
+        }
+    }
+}
+
+#[tokio::test]
+async fn xai_chat_json_settles_visible_and_reasoning_tokens() {
+    let body = Bytes::from_static(
+        br#"{"object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"done"},"finish_reason":"stop"}],"usage":{"prompt_tokens":196,"completion_tokens":18,"completion_tokens_details":{"reasoning_tokens":571},"total_tokens":785}}"#,
+    );
+    assert_xai_chat_settlement("application/json", false, body, 589, 571).await;
+}
+
+#[tokio::test]
+async fn xai_chat_sse_settles_visible_and_reasoning_tokens() {
+    let body = concat!(
+        "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":null}\n\n",
+        "data: {\"object\":\"chat.completion.chunk\",\"choices\":[],\"usage\":{\"prompt_tokens\":196,\"completion_tokens\":3,\"completion_tokens_details\":{\"reasoning_tokens\":489},\"total_tokens\":688}}\n\n",
+        "data: [DONE]\n\n",
+    );
+    let body = Bytes::from_static(body.as_bytes());
+    assert_xai_chat_settlement("text/event-stream", true, body, 492, 489).await;
+}
+
+async fn assert_xai_chat_settlement(
+    content_type: &'static str,
+    stream: bool,
+    body: Bytes,
+    output_tokens: u64,
+    reasoning_tokens: u64,
+) {
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai", UpstreamKind::XaiApiKey).replies(vec![Reply::Body {
+            status: StatusCode::OK,
+            content_type,
+            body: body.clone(),
+        }]),
+    ])
+    .with_lifecycle(|lifecycle| lifecycle.with_event_bus(bus));
+    let request_body = serde_json::json!({
+        "model": "grok-4.20-0309-reasoning",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stream": stream,
+    });
+    let mut request = Request::builder()
+        .method("POST")
+        .uri("/v1/chat/completions")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::from(request_body.to_string()))
+        .expect("xAI Chat request builds");
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+    let (status, relayed) = fixture.send_request(request).await;
+    assert_eq!(status, StatusCode::OK, "{relayed:?}");
+    assert_eq!(relayed, body, "provider response bytes must stay unchanged");
+
+    let usage = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let LifecycleEvent::StreamCompleted { result, .. } =
+                events.recv().await.expect("lifecycle event")
+            {
+                break result.expect("successful Chat completion").usage;
+            }
+        }
+    })
+    .await
+    .expect("final Chat usage");
+    assert_eq!(usage.input_tokens, 196);
+    assert_eq!(usage.output_tokens, output_tokens);
+    assert_eq!(usage.thinking_tokens, reasoning_tokens);
+}
+
+#[tokio::test]
 async fn openai_request_does_not_select_anthropic_api_key() {
     let fixture = Fixture::new(vec![
         openai_oauth(60, "openai-oauth"),

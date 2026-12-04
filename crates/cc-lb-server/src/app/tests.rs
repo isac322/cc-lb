@@ -2497,6 +2497,561 @@ async fn websocket_pending_send_cancellation_releases_turn_once() {
 }
 
 #[tokio::test]
+async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_polling_body() {
+    let mut state = websocket_test_state(
+        Vec::new(),
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let lifecycle = Arc::try_unwrap(state.lifecycle)
+        .unwrap_or_else(|_| panic!("private fixture lifecycle must have one owner"));
+    state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+    let router = proxy_router(state, 30);
+
+    for (authenticated, method, path, expected_status, error_type) in [
+        (
+            false,
+            "POST",
+            "/xai/v1/responses",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "GET",
+            "/xai/nonexistent",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            true,
+            "POST",
+            "/xai/v1/embeddings",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+        (
+            true,
+            "GET",
+            "/xai/v1/responses",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+    ] {
+        let mut request = Request::builder().method(method).uri(path);
+        if authenticated {
+            request = request.header("x-api-key", TEST_KEY.plaintext.as_str());
+        }
+        let response = router
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from_stream(stream::once(panic_when_polled())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_status, "{path}");
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(body.get("type").is_none(), "{path}");
+        assert_eq!(body["error"]["type"], error_type, "{path}");
+        let mut terminal_count = 0;
+        while let Ok(event) = events.try_recv() {
+            if let LifecycleEvent::RequestTerminated { .. } = event {
+                terminal_count += 1;
+            }
+        }
+        assert_eq!(terminal_count, 1, "{path}");
+    }
+}
+
+struct XaiWebSocketTestSigner(cc_lb_signer_anthropic_key::ProviderKeyKind);
+
+impl ApiKeyAwareSignerFactory for XaiWebSocketTestSigner {
+    fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+        Arc::new(Self(self.0))
+    }
+}
+
+#[async_trait]
+impl SignerFactory for XaiWebSocketTestSigner {
+    async fn build(
+        &self,
+        _upstream: &cc_lb_domain::Upstream,
+    ) -> Result<Arc<dyn Signer>, SignerError> {
+        Ok(Arc::new(
+            cc_lb_signer_anthropic_key::ProviderKeySigner::new(self.0, "loopback-xai-key")?,
+        ))
+    }
+}
+
+fn xai_websocket_request(address: SocketAddr) -> http::Request<()> {
+    let mut request = websocket_request(address);
+    *request.uri_mut() = format!("ws://{address}/xai/v1/responses").parse().unwrap();
+    request
+}
+
+#[tokio::test]
+async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+
+    const CREATE: &str =
+        r#"{ "type":"response.create", "model":"grok-4", "input":[], "store":true }"#;
+    const CONTINUE: &str = r#"{ "type":"response.create", "model":"grok-4", "previous_response_id":"resp_xai_ws", "input":[], "store":true }"#;
+    const CREATED: &str = r#"{ "type":"response.created", "sequence_number":0, "response":{"id":"resp_xai_ws","store":true,"conversation":"conv_xai_ws"} }"#;
+    const NEXT_CREATED: &str = r#"{ "type":"response.created", "sequence_number":0, "response":{"id":"resp_xai_ws","previous_response_id":"resp_xai_ws","store":true} }"#;
+    const DELTA: &str = r#"{ "type": "response.output_text.delta", "delta": "pong" }"#;
+    const COMPLETED: &str = r#"{ "type":"response.completed", "response":{"id":"resp_xai_ws","store":true,"usage":{"input_tokens":12,"output_tokens":3,"output_tokens_details":{"reasoning_tokens":2},"total_tokens":17}} }"#;
+    const CONTINUED: &str = r#"{ "type":"response.completed", "response":{"id":"resp_xai_ws","previous_response_id":"resp_xai_ws","store":true,"usage":{"input_tokens":17,"output_tokens":4}} }"#;
+
+    let sockets = Arc::new(AtomicU64::new(0));
+    let provider_router = Router::new().route(
+        "/v1/responses",
+        get({
+            let sockets = sockets.clone();
+            move |headers: HeaderMap, ws: WebSocketUpgrade| {
+                let sockets = sockets.clone();
+                async move {
+                    assert_eq!(headers["authorization"], "Bearer loopback-xai-key");
+                    assert!(!headers.contains_key("x-api-key"));
+                    let socket_number = sockets.fetch_add(1, Ordering::SeqCst);
+                    ws.on_upgrade(move |mut socket| async move {
+                        let script: &[(&str, &[&str])] = match socket_number {
+                            0 => &[
+                                (CREATE, &[CREATED, DELTA, COMPLETED]),
+                                (CONTINUE, &[NEXT_CREATED, CONTINUED]),
+                            ],
+                            1 => &[(CONTINUE, &[NEXT_CREATED, CONTINUED])],
+                            _ => panic!("a turn dialed a replacement connection"),
+                        };
+                        for (expected, output) in script {
+                            assert_eq!(
+                                socket.next().await.unwrap().unwrap(),
+                                Message::Text((*expected).into()),
+                            );
+                            for frame in *output {
+                                socket.send(Message::Text((*frame).into())).await.unwrap();
+                            }
+                        }
+                    })
+                }
+            }
+        })
+        .post(
+            |headers: HeaderMap, axum::Json(body): axum::Json<Value>| async move {
+                assert_eq!(headers["authorization"], "Bearer loopback-xai-key");
+                assert_eq!(body["previous_response_id"], "resp_xai_ws");
+                axum::Json(serde_json::json!({"id":"resp_xai_http", "status":"completed"}))
+            },
+        ),
+    );
+    let (provider_address, provider_task) = spawn_proxy_router(provider_router).await;
+    // The preferred competitor answers both transports with 418; a continuation
+    // falling through to normal routing cannot pass by accidentally using it.
+    let (decoy_address, decoy_task) =
+        spawn_proxy_router(Router::new().fallback(|| async { StatusCode::IM_A_TEAPOT })).await;
+    let mut owner = websocket_upstream(
+        2,
+        "owner",
+        format!("http://{provider_address}/").parse().unwrap(),
+    );
+    owner.kind = UpstreamKind::XaiApiKey;
+    let mut decoy = websocket_upstream(
+        1,
+        "preferred",
+        format!("http://{decoy_address}/").parse().unwrap(),
+    );
+    decoy.kind = UpstreamKind::XaiApiKey;
+    let mut state = websocket_test_state_with_affinity_store(
+        vec![decoy.clone(), owner.clone()],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(XaiWebSocketTestSigner(
+            cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
+        )),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+        Some("sqlite::memory:".to_owned()),
+    )
+    .await;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let lifecycle = Arc::try_unwrap(state.lifecycle)
+        .unwrap_or_else(|_| panic!("private fixture lifecycle must have one owner"));
+    state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+    replace_websocket_upstreams(&state, vec![owner.clone()]);
+    let router = proxy_router(state.clone(), 30);
+    let (address, proxy_task) = spawn_proxy_router(router.clone()).await;
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let (mut client, response) = connect_async(xai_websocket_request(address)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
+        client
+            .send(UpstreamMessage::Text(CREATE.into()))
+            .await
+            .unwrap();
+        for expected in [CREATED, DELTA, COMPLETED] {
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                UpstreamMessage::Text(expected.into())
+            );
+        }
+        replace_websocket_upstreams(&state, vec![decoy, owner.clone()]);
+        // A socket pin is not proof of ownership, even when another
+        // reference in the request resolves to the pinned upstream.
+        for frame in [
+            r#"{"type":"response.create","model":"grok-4","previous_response_id":"resp_unknown","input":[]}"#,
+            r#"{"type":"response.create","model":"grok-4","previous_response_id":"resp_unknown","conversation":"conv_xai_ws","input":[]}"#,
+        ] {
+            client.send(UpstreamMessage::Text(frame.into())).await.unwrap();
+            let rejection = client.next().await.unwrap().unwrap();
+            let rejection: Value = serde_json::from_str(rejection.to_text().unwrap()).unwrap();
+            assert_eq!(rejection["status"], 409);
+            assert_eq!(rejection["error"]["code"], "upstream_affinity_unavailable");
+        }
+        client
+            .send(UpstreamMessage::Text(CONTINUE.into()))
+            .await
+            .unwrap();
+        for expected in [NEXT_CREATED, CONTINUED] {
+            assert_eq!(
+                client.next().await.unwrap().unwrap(),
+                UpstreamMessage::Text(expected.into())
+            );
+        }
+        assert_eq!(sockets.load(Ordering::SeqCst), 1);
+        assert!(matches!(
+            client.next().await.unwrap().unwrap(),
+            UpstreamMessage::Close(_)
+        ));
+
+        let first_event = loop {
+            if let LifecycleEvent::RouteCompleted {
+                event_id,
+                result: Ok(route),
+                ..
+            } = events.recv().await.unwrap()
+            {
+                assert_eq!(route.upstream_id, owner.id);
+                assert_eq!(route.upstream_kind.as_deref(), Some("xai_api_key"));
+                break event_id;
+            }
+        };
+        let mut observed_usage = false;
+        loop {
+            match events.recv().await.unwrap() {
+                LifecycleEvent::UsageObserved {
+                    event_id, usage, ..
+                } if event_id == first_event => {
+                    assert_eq!(
+                        (
+                            usage.input_tokens,
+                            usage.output_tokens,
+                            usage.thinking_tokens
+                        ),
+                        (12, 5, 2)
+                    );
+                    observed_usage = true;
+                }
+                LifecycleEvent::RequestTerminated { event_id, .. } if event_id == first_event => {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(observed_usage);
+        let mut continuation = None;
+        let mut rejected = 0;
+        loop {
+            match events.recv().await.unwrap() {
+                LifecycleEvent::StreamCompleted {
+                    event_id,
+                    result: Ok(stream),
+                } if event_id != first_event => {
+                    assert_eq!(stream.usage.input_tokens, 17);
+                    assert_eq!(stream.usage.output_tokens, 4);
+                    continuation = Some(event_id);
+                }
+                LifecycleEvent::RequestTerminated {
+                    reason: cc_lb_lifecycle::TerminationReason::ErrorCode(code),
+                    ..
+                } if code == "upstream_affinity_unavailable" => rejected += 1,
+                LifecycleEvent::RequestTerminated {
+                    event_id,
+                    reason,
+                    connection_reused,
+                    ..
+                } if event_id != first_event => {
+                    assert_eq!(continuation.as_ref(), Some(&event_id));
+                    assert_eq!(reason, cc_lb_lifecycle::TerminationReason::Success);
+                    assert_eq!(connection_reused, Some(true));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(rejected, 2);
+
+        let (mut reconnect, _) = connect_async(xai_websocket_request(address)).await.unwrap();
+        reconnect
+            .send(UpstreamMessage::Text(CONTINUE.into()))
+            .await
+            .unwrap();
+        for expected in [NEXT_CREATED, CONTINUED] {
+            assert_eq!(
+                reconnect.next().await.unwrap().unwrap(),
+                UpstreamMessage::Text(expected.into())
+            );
+        }
+        assert_eq!(sockets.load(Ordering::SeqCst), 2);
+
+        let http = router
+            .oneshot(
+                Request::post("/xai/v1/responses")
+                    .header("x-api-key", TEST_KEY.plaintext.as_str())
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"grok-4","previous_response_id":"resp_xai_ws","input":[]}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(http.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&http.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["id"], "resp_xai_http");
+    })
+    .await
+    .expect("xAI WebSocket and HTTP continuations complete within the test deadline");
+
+    proxy_task.abort();
+    provider_task.abort();
+    decoy_task.abort();
+}
+
+#[tokio::test]
+async fn xai_websocket_relays_native_errors_and_accepts_the_next_turn() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+
+    const CREATE: &str = r#"{"type":"response.create","model":"grok-4","input":[],"store":false}"#;
+    const CONTINUE: &str = r#"{"type":"response.create","model":"grok-4","previous_response_id":"resp_xai_ephemeral","input":[],"store":false}"#;
+    const CREATED: &str =
+        r#"{"type":"response.created","response":{"id":"resp_xai_ephemeral","store":false}}"#;
+    const COMPLETED: &str =
+        r#"{"type":"response.completed","response":{"id":"resp_xai_ephemeral","store":false}}"#;
+    const RECOVERED: [&str; 2] = [
+        r#"{"type":"response.created","response":{"id":"resp_xai_recovered","store":false}}"#,
+        r#"{"type":"response.completed","response":{"id":"resp_xai_recovered","store":false}}"#,
+    ];
+
+    for native_error in [
+        r#"{ "message":"gRPC error: Response with id=resp_xai_ephemeral not found", "type":"api_error" }"#,
+        r#"{ "error": {"message":"gRPC error: Response with id=resp_xai_ephemeral not found","type":"api_error"} }"#,
+    ] {
+        let provider = Router::new().route(
+            "/v1/responses",
+            get(move |ws: WebSocketUpgrade| async move {
+                ws.on_upgrade(move |mut socket| async move {
+                    let script: &[(&str, &[&str])] = &[
+                        (CREATE, &[CREATED, COMPLETED]),
+                        (CONTINUE, &[native_error]),
+                        (CREATE, &RECOVERED),
+                    ];
+                    for (expected, frames) in script {
+                        assert_eq!(
+                            socket.next().await.unwrap().unwrap(),
+                            Message::Text((*expected).into()),
+                        );
+                        for frame in *frames {
+                            socket.send(Message::Text((*frame).into())).await.unwrap();
+                        }
+                    }
+                })
+            }),
+        );
+        let (upstream_address, upstream_task) = spawn_proxy_router(provider).await;
+        let mut record = websocket_upstream(
+            1,
+            "xai",
+            format!("http://{upstream_address}/").parse().unwrap(),
+        );
+        record.kind = UpstreamKind::XaiApiKey;
+        let mut state = websocket_test_state_with_affinity_store(
+            vec![record],
+            TerminalStrategy::FirstPick,
+            DrainController::new(),
+            Arc::new(WebSocketTestSignerFactory),
+            Arc::new(FixtureKeyStore),
+            vec!["*".to_owned()],
+            Some("sqlite::memory:".to_owned()),
+        )
+        .await;
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut events = bus.subscribe_lifecycle();
+        let lifecycle = Arc::try_unwrap(state.lifecycle)
+            .unwrap_or_else(|_| panic!("private fixture lifecycle must have one owner"));
+        state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+        let (address, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let (mut client, _) = connect_async(xai_websocket_request(address)).await.unwrap();
+            for (frame, expected_frames) in [
+                (CREATE, &[CREATED, COMPLETED][..]),
+                (CONTINUE, &[native_error][..]),
+                (CREATE, &RECOVERED[..]),
+            ] {
+                client
+                    .send(UpstreamMessage::Text(frame.into()))
+                    .await
+                    .unwrap();
+                for expected in expected_frames {
+                    assert_eq!(
+                        client.next().await.unwrap().unwrap(),
+                        UpstreamMessage::Text((*expected).into()),
+                    );
+                }
+            }
+            let mut statuses = Vec::new();
+            while statuses.len() < 3 {
+                if let LifecycleEvent::RequestTerminated {
+                    event_id, reason, ..
+                } = events.recv().await.unwrap()
+                {
+                    statuses.push((event_id, reason));
+                }
+            }
+            let [first, failed, recovered] = statuses.as_slice() else {
+                panic!("expected three per-turn request events");
+            };
+            assert_ne!(first.0, failed.0);
+            assert_ne!(failed.0, recovered.0);
+            assert_eq!(first.1, cc_lb_lifecycle::TerminationReason::Success);
+            assert_eq!(
+                failed.1,
+                cc_lb_lifecycle::TerminationReason::ErrorCode("upstream_stream_error".to_owned())
+            );
+            assert_eq!(recovered.1, cc_lb_lifecycle::TerminationReason::Success);
+        })
+        .await
+        .expect("native error and subsequent response arrive on the same connection");
+        proxy_task.abort();
+        upstream_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn xai_websocket_upgrade_rejects_unauthenticated_and_subscription_only() {
+    let mut subscription = websocket_upstream(
+        1,
+        "grok-subscription",
+        "https://cli-chat-proxy.grok.com/".parse().unwrap(),
+    );
+    subscription.kind = UpstreamKind::XaiOauth;
+    subscription.base_url = None;
+    let router = websocket_test_router(vec![subscription], TerminalStrategy::FirstPick).await;
+    let (address, task) = spawn_proxy_router(router).await;
+    for (authenticated, status, error_type) in [
+        (false, StatusCode::UNAUTHORIZED, "authentication_error"),
+        (
+            true,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "route_no_upstream_after_filter",
+        ),
+    ] {
+        let mut request = xai_websocket_request(address);
+        if !authenticated {
+            request.headers_mut().remove("x-api-key");
+        }
+        let error = tokio::time::timeout(Duration::from_secs(5), connect_async(request))
+            .await
+            .expect("upgrade is rejected without dialing")
+            .expect_err("proxy must reject before upgrading");
+        let tokio_tungstenite::tungstenite::Error::Http(response) = error else {
+            panic!("expected HTTP rejection, got {error}");
+        };
+        assert_eq!(response.status(), status);
+        let body: Value = serde_json::from_slice(response.body().as_deref().unwrap()).unwrap();
+        assert_eq!(body["error"]["type"], error_type);
+    }
+    task.abort();
+}
+
+#[tokio::test]
+async fn xai_websocket_oauth_uses_public_host_and_signs_client_version() {
+    use cc_lb_signer_anthropic_key::{ProviderKeyKind, XAI_GROK_CLIENT_VERSION};
+
+    let subscription = UpstreamRecord {
+        id: Uuid::from_u128(1),
+        name: "subscription".to_owned(),
+        kind: UpstreamKind::XaiOauth,
+        enabled: true,
+        ..UpstreamRecord::default()
+    };
+    let public = UpstreamRecord {
+        id: Uuid::from_u128(2),
+        name: "public".to_owned(),
+        base_url: Some("https://api.x.ai/".parse().unwrap()),
+        ..subscription.clone()
+    };
+    let state = websocket_test_state(
+        vec![subscription, public.clone()],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(XaiWebSocketTestSigner(ProviderKeyKind::XaiOauth)),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    for (incoming, expected) in [(None, XAI_GROK_CLIENT_VERSION), (Some("2.0.0"), "2.0.0")] {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-api-key",
+            HeaderValue::from_str(TEST_KEY.plaintext.as_str()).unwrap(),
+        );
+        if let Some(version) = incoming {
+            headers.insert("x-grok-client-version", HeaderValue::from_static(version));
+        }
+        let auth = state.lifecycle.authenticate(&headers).await.unwrap();
+        let mut gateway = ResponsesWebSocketGateway::new(
+            state.lifecycle.clone(),
+            &auth,
+            headers,
+            state.body_caps.messages,
+            2,
+        )
+        .with_provider(Some(cc_lb_domain::Provider::Xai));
+        let dispatch = gateway
+            .client_message(
+                auth,
+                Bytes::from_static(br#"{"type":"response.create","model":"grok-4","input":[]}"#),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let [candidate] = dispatch.candidates.as_slice() else {
+            panic!("only the public xAI host supports OAuth upgrades");
+        };
+        assert_eq!(candidate.upstream_id, public.id);
+        let (url, upstream_headers) = gateway
+            .prepare_connection(&dispatch, candidate)
+            .await
+            .unwrap();
+        assert_eq!(url.as_str(), "wss://api.x.ai/v1/responses");
+        assert_eq!(upstream_headers["authorization"], "Bearer loopback-xai-key");
+        assert_eq!(upstream_headers["x-grok-client-version"], expected);
+        assert!(!upstream_headers.contains_key("x-api-key"));
+    }
+}
+
+#[tokio::test]
 async fn websocket_pre_auth_drain_is_silent_and_never_authenticates_or_connects() {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await

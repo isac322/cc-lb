@@ -207,6 +207,9 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     service_tier: Option<&str>,
     pricing_context: PricingContext,
 ) -> Option<ComputedCostBreakdown> {
+    if pricing_context == PricingContext::Unpriced {
+        return None;
+    }
     let normalized = normalize_model_id(model);
     let Some((model_key, pricing)) = snapshot
         .models
@@ -575,6 +578,25 @@ mod tests {
             } else {
                 assert_eq!(cost, ComputedCostBreakdown::unknown());
             }
+        }
+        let usage = UsageSnapshot {
+            input_tokens: 1024,
+            output_tokens: 16,
+            ..UsageSnapshot::default()
+        };
+        for kind in [
+            cc_lb_storage_api::UpstreamKind::XaiApiKey,
+            cc_lb_storage_api::UpstreamKind::XaiOauth,
+        ] {
+            assert_eq!(
+                crate::compute_usage_snapshot_cost_with_context(
+                    "gpt-6.1-sol",
+                    &usage,
+                    true,
+                    PricingContext::from_upstream_kind_label(Some(kind.as_str()), None),
+                ),
+                ComputedCostBreakdown::unknown(),
+            );
         }
     }
     use crate::{

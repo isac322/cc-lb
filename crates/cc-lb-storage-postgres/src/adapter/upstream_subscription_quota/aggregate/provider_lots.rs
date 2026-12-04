@@ -137,6 +137,15 @@ fn lots_for_group(
         while let Some(checkpoint) = checkpoints.get(index)
             && quota_bucket_start(checkpoint.changed_at_unix_millis) == bucket_start
         {
+            if checkpoint.is_xai_account_boundary()
+                && let Some(completed) = cycle.take()
+            {
+                lots.push(lot_from_cycle(
+                    context,
+                    &completed,
+                    completed.last.bucket_start_unix_secs,
+                ));
+            }
             latest_by_source[source_index(checkpoint.source)] = Some(checkpoint);
             index += 1;
         }
@@ -258,10 +267,12 @@ const fn window_secs(window: SubscriptionQuotaWindow) -> Option<u64> {
         SubscriptionQuotaWindow::GeminiFiveHour | SubscriptionQuotaWindow::ThirdPartyFiveHour => {
             Some(5 * 3_600)
         }
-        SubscriptionQuotaWindow::GeminiSevenDay | SubscriptionQuotaWindow::ThirdPartySevenDay => {
-            Some(7 * 24 * 3_600)
-        }
-        SubscriptionQuotaWindow::Overage | SubscriptionQuotaWindow::Unified => None,
+        SubscriptionQuotaWindow::GeminiSevenDay
+        | SubscriptionQuotaWindow::ThirdPartySevenDay
+        | SubscriptionQuotaWindow::XaiWeekly => Some(7 * 24 * 3_600),
+        SubscriptionQuotaWindow::Overage
+        | SubscriptionQuotaWindow::Unified
+        | SubscriptionQuotaWindow::XaiMonthly => None,
     }
 }
 

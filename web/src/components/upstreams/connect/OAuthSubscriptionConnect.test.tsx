@@ -65,14 +65,17 @@ const upstream = (kind: Upstream['kind']): Upstream => ({
   },
 });
 
-function startResponse(provider: 'openai' | 'gemini') {
-  return provider === 'openai'
+function startResponse(provider: 'openai' | 'gemini' | 'xai') {
+  return provider !== 'gemini'
     ? {
         authorize_url: null,
         state_token: 'device-state',
         provider,
         flow: 'device_code',
-        verification_url: 'https://auth.openai.com/codex/device',
+        verification_url:
+          provider === 'xai'
+            ? 'https://auth.x.ai/device'
+            : 'https://auth.openai.com/codex/device',
         user_code: 'ABCD-EFGH',
         poll_interval_secs: 1,
         expires_at_unix_secs: Math.floor(Date.now() / 1000) + 900,
@@ -166,7 +169,7 @@ function reconnectOutcome(
 
 async function chooseSubscription(
   dialog: HTMLElement,
-  provider: 'OpenAI' | 'Gemini',
+  provider: 'OpenAI' | 'Gemini' | 'xAI',
 ) {
   await act(async () => {
     fireEvent.click(
@@ -337,67 +340,90 @@ describe('provider subscription OAuth flows', () => {
     },
   );
 
-  test('OpenAI device flow polls pending responses and reaches the name step', async () => {
-    vi.useFakeTimers();
-    let completeCalls = 0;
-    route = (path) => {
-      if (path === '/admin/v1/oauth/draft/start')
-        return { status: 200, body: startResponse('openai') };
-      if (path === '/admin/v1/oauth/draft/complete') {
-        completeCalls += 1;
-        return completeCalls <= 2
-          ? {
-              status: 202,
-              body: { status: 'pending', poll_interval_secs: 2 },
-            }
-          : {
-              status: 200,
-              body: {
-                ...success,
-                provider: 'openai',
-                suggested_name: 'operator',
-                account_email: 'operator@example.com',
-                plan: 'team',
-              },
-            };
+  test.each(['openai', 'xai'] as const)(
+    '%s device flow polls pending responses and reaches the name step',
+    async (provider) => {
+      vi.useFakeTimers();
+      let completeCalls = 0;
+      route = (path) => {
+        if (path === '/admin/v1/oauth/draft/start')
+          return { status: 200, body: startResponse(provider) };
+        if (path === '/admin/v1/oauth/draft/complete') {
+          completeCalls += 1;
+          return completeCalls <= 2
+            ? {
+                status: 202,
+                body: { status: 'pending', poll_interval_secs: 2 },
+              }
+            : {
+                status: 200,
+                body: {
+                  ...success,
+                  provider,
+                  suggested_name: 'operator',
+                  account_email: 'operator@example.com',
+                  plan: 'team',
+                },
+              };
+        }
+        return { status: 404, body: {} };
+      };
+      const rendered = renderDialog({ mode: 'create' });
+      await chooseSubscription(
+        rendered.dialog(),
+        provider === 'xai' ? 'xAI' : 'OpenAI',
+      );
+      if (provider === 'xai') {
+        expect(
+          calls.find((call) => call.path === '/admin/v1/oauth/draft/start')
+            ?.body,
+        ).toEqual({
+          provider: 'xai',
+          flow: 'device_code',
+        });
+        expect(
+          within(rendered.dialog()).getByText('Approve access in a Grok tab'),
+        ).toBeDefined();
+        expect(within(rendered.dialog()).getByText('ABCD-EFGH')).toBeDefined();
+        expect(
+          within(rendered.dialog())
+            .getByRole('link', { name: 'Sign in with Grok' })
+            .getAttribute('href'),
+        ).toBe('https://auth.x.ai/device');
       }
-      return { status: 404, body: {} };
-    };
-    const rendered = renderDialog({ mode: 'create' });
-    await chooseSubscription(rendered.dialog(), 'OpenAI');
-    expect(
-      within(rendered.dialog()).getByText('Approve access in a ChatGPT tab'),
-    ).toBeDefined();
-    await act(async () => {
-      await Promise.resolve();
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(completeCalls).toBeGreaterThanOrEqual(1);
-    expect(
-      within(rendered.dialog()).getByText('Waiting for sign-in…'),
-    ).toBeDefined();
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(2000);
-      await Promise.resolve();
-      await Promise.resolve();
-    });
-    expect(completeCalls).toBeGreaterThanOrEqual(3);
-    const name = within(rendered.dialog()).getByLabelText(
-      'Upstream name',
-    ) as HTMLInputElement;
-    expect(name.value).toBe('ChatGPT Team · operator');
-    expect(
-      within(rendered.dialog())
-        .getByRole('button', { name: 'Add upstream' })
-        .hasAttribute('disabled'),
-    ).toBe(false);
-  });
+      await act(async () => {
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(completeCalls).toBeGreaterThanOrEqual(1);
+      expect(
+        within(rendered.dialog()).getByText('Waiting for sign-in…'),
+      ).toBeDefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(2000);
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(completeCalls).toBeGreaterThanOrEqual(3);
+      const name = within(rendered.dialog()).getByLabelText(
+        'Upstream name',
+      ) as HTMLInputElement;
+      expect(name.value).toBe(
+        provider === 'xai' ? 'Team · operator' : 'ChatGPT Team · operator',
+      );
+      expect(
+        within(rendered.dialog())
+          .getByRole('button', { name: 'Add upstream' })
+          .hasAttribute('disabled'),
+      ).toBe(false);
+    },
+  );
   test('OpenAI device sign-in falls back to browser sign-in when unavailable', async () => {
     route = (path, body) => {
       if (path === '/admin/v1/oauth/draft/start') {
@@ -532,6 +558,66 @@ describe('provider subscription OAuth flows', () => {
     expect(completeCalls).toBe(0);
   });
 
+  test.each([
+    [
+      'missing_existing_identity',
+      409,
+      'The saved account identity could not be verified.',
+    ],
+    [
+      'missing_account_identity',
+      400,
+      'The provider did not return an account identity.',
+    ],
+    [
+      'account_mismatch',
+      409,
+      'Reconnect with the same xAI account as the saved upstream.',
+    ],
+    ['invalid_state', 400, 'OAuth device authorization changed or was used'],
+  ] as const)(
+    'xAI reconnect stops polling after %s and keeps the error visible',
+    async (error, status, detail) => {
+      vi.useFakeTimers();
+      let polls = 0;
+      let starts = 0;
+      route = (path) => {
+        if (path.endsWith('/oauth/start')) {
+          starts += 1;
+          return { status: 200, body: startResponse('xai') };
+        }
+        if (path.endsWith('/oauth/complete')) {
+          polls += 1;
+          if (polls === 2) return { status, body: { error, detail } };
+          return { status: 202, body: { status: 'pending' } };
+        }
+        return { status: 404, body: {} };
+      };
+      const rendered = renderDialog({
+        mode: 'reconnect',
+        upstream: upstream('xai_oauth'),
+      });
+      const dialog = within(rendered.dialog());
+      await act(async () => {});
+      expect(dialog.getByText('Waiting for sign-in…')).toBeDefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1000);
+      });
+      expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3000);
+      });
+      expect(polls).toBe(2);
+      expect(dialog.getByText((text) => text.includes(detail))).toBeDefined();
+      await act(async () => {
+        fireEvent.click(dialog.getByRole('button', { name: 'Get a new link' }));
+      });
+      expect(starts).toBe(2);
+      expect(polls).toBe(3);
+      expect(dialog.getByText('Waiting for sign-in…')).toBeDefined();
+    },
+  );
+
   test('expired OpenAI device flow can be restarted', async () => {
     vi.useFakeTimers();
     let starts = 0;
@@ -643,6 +729,7 @@ describe('provider subscription OAuth flows', () => {
   test.each([
     ['openai_oauth', 'openai'] as const,
     ['gemini_oauth', 'gemini'] as const,
+    ['xai_oauth', 'xai'] as const,
   ])(
     'reconnects %s through its provider OAuth flow',
     async (kind, provider) => {
@@ -668,6 +755,18 @@ describe('provider subscription OAuth flows', () => {
         expect(
           await within(dialog).findByText('Sign in with ChatGPT'),
         ).toBeDefined();
+      } else if (provider === 'xai') {
+        expect(
+          await within(dialog).findByRole('link', {
+            name: 'Sign in with Grok',
+          }),
+        ).toBeDefined();
+        expect(
+          calls.find((call) => call.path.endsWith('/oauth/start'))?.body,
+        ).toEqual({
+          provider: 'xai',
+          flow: 'device_code',
+        });
       } else {
         expect(
           await within(dialog).findByText('Sign in with Google'),

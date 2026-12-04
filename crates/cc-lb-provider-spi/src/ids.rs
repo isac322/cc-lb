@@ -18,6 +18,8 @@ impl ProviderId {
     pub const GEMINI: Self = Self::from_static("gemini");
     /// Google Cloud Vertex AI provider identifier.
     pub const VERTEX: Self = Self::from_static("vertex");
+    /// xAI Grok provider identifier.
+    pub const XAI: Self = Self::from_static("xai");
 
     /// Constructs a [`ProviderId`] from a static string slice.
     pub const fn from_static(id: &'static str) -> Self {
@@ -65,6 +67,7 @@ impl From<Provider> for ProviderId {
             Provider::Anthropic => Self::ANTHROPIC,
             Provider::Openai => Self::OPENAI,
             Provider::Gemini => Self::GEMINI,
+            Provider::Xai => Self::XAI,
         }
     }
 }
@@ -91,6 +94,10 @@ impl AuthKindId {
     pub const VERTEX_API_KEY: Self = Self::from_static("vertex_api_key");
     /// Vertex AI service-account / ADC credential authentication kind.
     pub const VERTEX_CREDENTIAL: Self = Self::from_static("vertex_credential");
+    /// xAI API-key authentication kind.
+    pub const XAI_API_KEY: Self = Self::from_static("xai_api_key");
+    /// xAI OAuth subscription authentication kind.
+    pub const XAI_OAUTH: Self = Self::from_static("xai_oauth");
 
     /// Constructs an [`AuthKindId`] from a static string slice.
     pub const fn from_static(id: &'static str) -> Self {
@@ -143,6 +150,8 @@ impl From<UpstreamKind> for AuthKindId {
             UpstreamKind::GeminiOauth => Self::GEMINI_OAUTH,
             UpstreamKind::VertexApiKey => Self::VERTEX_API_KEY,
             UpstreamKind::VertexCredential => Self::VERTEX_CREDENTIAL,
+            UpstreamKind::XaiApiKey => Self::XAI_API_KEY,
+            UpstreamKind::XaiOauth => Self::XAI_OAUTH,
         }
     }
 }

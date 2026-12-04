@@ -12,12 +12,14 @@ import type {
   KeyBillingStopKind,
   KeyUsageMonth,
   KeyUsageProvenance,
+  XaiCreditBalances,
 } from '../../lib/api';
-import { fmtUsdCents, splitNum } from '../../lib/format';
+import { fmtUsdCents, formatUsdAmount, splitNum } from '../../lib/format';
 import {
   isIndeterminatePricing,
   pricingQualifier,
 } from '../../lib/pricingCompleteness';
+import type { ProviderFamily } from '../../lib/providers';
 import { cx, Skeleton, StatusBadge } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import { CONSOLE_BILLING_URL } from './connect/apiKeyCopy';
@@ -166,6 +168,36 @@ function Cell({
   );
 }
 
+export function XaiCreditStrip({ balances }: { balances: XaiCreditBalances }) {
+  const prepaid = balances.prepaid_usd_cents;
+  const used = balances.on_demand_used_usd_cents;
+  const cap = balances.on_demand_cap_usd_cents;
+  const hasPrepaid = prepaid != null && prepaid > 0;
+  if (!hasPrepaid && used == null && cap == null) return null;
+  const dollars = (cents: number) => formatUsdAmount(cents / 100);
+  return (
+    <dl className="mt-4 flex flex-wrap gap-4 border-t border-subtle pt-4">
+      {hasPrepaid ? (
+        <Cell label="Prepaid balance" value={dollars(prepaid)} sub={null} />
+      ) : null}
+      {used != null || cap != null ? (
+        <Cell
+          className={hasPrepaid ? RULED_CELL_CLASS : undefined}
+          label="Pay-as-you-go"
+          value={
+            used != null
+              ? cap != null
+                ? `${dollars(used)} / ${dollars(cap)}`
+                : dollars(used)
+              : dollars(cap ?? 0)
+          }
+          sub={used != null ? (cap != null ? 'Used / cap' : 'Used') : 'Cap'}
+        />
+      ) : null}
+    </dl>
+  );
+}
+
 const NO_READING = (
   <span className="text-text-faint">
     <span aria-hidden="true">—</span>
@@ -174,11 +206,13 @@ const NO_READING = (
 );
 
 export function CreditStrip({
+  provider,
   month,
   provenance,
   isLoading,
   loadError = null,
 }: {
+  provider: ProviderFamily;
   month: KeyUsageMonth | undefined;
   provenance: KeyUsageProvenance | undefined;
   isLoading: boolean;
@@ -200,7 +234,10 @@ export function CreditStrip({
     ? `${fromFirst ? 'This month (UTC)' : `Since ${utcDay(month.start_unix_secs)} (UTC)`} · resets ${resets}`
     : 'This month (UTC)';
 
-  const billing = <ConsoleLink href={CONSOLE_BILLING_URL}>Billing</ConsoleLink>;
+  const billing =
+    provider === 'anthropic' ? (
+      <ConsoleLink href={CONSOLE_BILLING_URL}>Billing</ConsoleLink>
+    ) : null;
   const stop = month?.billing_stop ?? null;
   const stopKind = stop?.kind as string | undefined;
   const guidance = stopKind
@@ -308,15 +345,17 @@ export function CreditStrip({
                     />
                   </>
                 )}
-                {anthropicStop ? (
+                {anthropicStop && billing ? (
                   <>
                     {' · '}
                     {billing}
                   </>
                 ) : null}
               </>
-            ) : (
+            ) : billing ? (
               <>Not in API · {billing}</>
+            ) : (
+              'Not in API'
             )
           }
         />

@@ -16,6 +16,7 @@ pub(crate) enum ProviderFamily {
     Anthropic,
     Openai,
     Gemini,
+    Xai,
 }
 
 impl ProviderFamily {
@@ -24,6 +25,18 @@ impl ProviderFamily {
             Self::Anthropic => "anthropic",
             Self::Openai => "openai",
             Self::Gemini => "gemini",
+            Self::Xai => "xai",
+        }
+    }
+}
+
+impl From<Provider> for ProviderFamily {
+    fn from(provider: Provider) -> Self {
+        match provider {
+            Provider::Anthropic => Self::Anthropic,
+            Provider::Openai => Self::Openai,
+            Provider::Gemini => Self::Gemini,
+            Provider::Xai => Self::Xai,
         }
     }
 }
@@ -43,6 +56,7 @@ pub(crate) fn parse_provider_families(
             "anthropic" => ProviderFamily::Anthropic,
             "openai" => ProviderFamily::Openai,
             "gemini" => ProviderFamily::Gemini,
+            "xai" => ProviderFamily::Xai,
             _ => return Err(ParseProvidersError),
         };
         families.insert(family);
@@ -102,11 +116,7 @@ pub(crate) async fn resolve_provider_scope(
         if record.deleted_at_unix_secs.is_some() {
             continue;
         }
-        let family = match record.kind.provider() {
-            Provider::Anthropic => ProviderFamily::Anthropic,
-            Provider::Openai => ProviderFamily::Openai,
-            Provider::Gemini => ProviderFamily::Gemini,
-        };
+        let family = ProviderFamily::from(record.kind.provider());
         if requested
             .as_ref()
             .is_some_and(|requested| !requested.contains(&family))

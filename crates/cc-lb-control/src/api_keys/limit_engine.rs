@@ -1422,9 +1422,9 @@ impl LimitEngine {
                     headers.push((format!("{prefix}-limit"), limit.cap_micros.to_string()));
                     headers.push((format!("{prefix}-reset"), unix_to_iso8601(reset_sec)));
                 }
-                Provider::Openai | Provider::Gemini => {
+                Provider::Openai | Provider::Gemini | Provider::Xai => {
                     let prefix = match provider {
-                        Provider::Openai => "x-ratelimit",
+                        Provider::Openai | Provider::Xai => "x-ratelimit",
                         Provider::Gemini => "x-cc-lb-ratelimit",
                         Provider::Anthropic => unreachable!(),
                     };

@@ -110,7 +110,7 @@ fn copy_aligned(output: &[u8]) -> AlignedVec<16> {
 fn sample_path(provider: ProviderFamily) -> &'static str {
     match provider {
         ProviderFamily::Anthropic => "/v1/messages",
-        ProviderFamily::Openai => "/v1/responses",
+        ProviderFamily::Openai | ProviderFamily::Xai => "/v1/responses",
         ProviderFamily::Gemini => "/v1beta/models/gemini-2.5-flash:generateContent",
     }
 }
@@ -120,6 +120,7 @@ fn sample_model(provider: ProviderFamily) -> &'static str {
         ProviderFamily::Anthropic => "claude-3-haiku-20240307",
         ProviderFamily::Openai => "gpt-4.1",
         ProviderFamily::Gemini => "gemini-2.5-flash",
+        ProviderFamily::Xai => "grok-4",
     }
 }
 
@@ -128,5 +129,6 @@ fn sample_body(provider: ProviderFamily) -> &'static [u8] {
         ProviderFamily::Anthropic => br#"{"model":"claude-3-haiku-20240307","messages":[]}"#,
         ProviderFamily::Openai => br#"{"model":"gpt-4.1","input":"probe"}"#,
         ProviderFamily::Gemini => br#"{"contents":[{"role":"user","parts":[{"text":"probe"}]}]}"#,
+        ProviderFamily::Xai => br#"{"model":"grok-4","input":"probe"}"#,
     }
 }

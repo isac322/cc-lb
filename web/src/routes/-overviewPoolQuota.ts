@@ -1,4 +1,9 @@
-import type { AggregateResponse, PoolHistoryWindowResponse } from '../lib/api';
+import {
+  type AggregateResponse,
+  isXaiQuotaWindow,
+  type PoolHistoryWindowResponse,
+  XAI_QUOTA_WINDOWS,
+} from '../lib/api';
 
 export const POOL_QUOTA_WINDOWS = ['5h', '7d', '7d_fable'] as const;
 /** Window keys used by the pool quota chart and readout. */
@@ -11,7 +16,6 @@ export type PoolQuotaChartRow = {
 /** Latest pool utilization per window (0-100 used), for legends. */
 export type PoolQuotaLatest = Record<PoolQuotaWindow, number | null>;
 export interface PoolQuotaObservation {
-  observedAtUnixSecs: number | null;
   stale: boolean;
 }
 
@@ -32,14 +36,36 @@ export function poolQuotaWindowsPresent(
     const historyWindow = history?.find(
       (candidate) => candidate.window === window,
     );
+    const xai = isXaiQuotaWindow(window);
+    const latest = historyWindow?.latest;
     // Live provider history knows current eligibility; aggregate lots may
     // include an older, now superseded provider window.
-    if (historyWindow?.latest?.max_staleness_secs != null) {
-      return historyWindow.latest.eligible_upstreams > 0;
+    if (!xai && latest?.max_staleness_secs != null) {
+      return latest.eligible_upstreams > 0;
     }
     const aggregateWindow = aggregate?.windows.find(
       (candidate) => candidate.window === window,
     );
+    if (xai) {
+      if (
+        latest?.max_staleness_secs != null &&
+        latest.eligible_upstreams === 0
+      ) {
+        return false;
+      }
+      return (
+        (latest?.utilization_percent != null &&
+          Number.isFinite(latest.utilization_percent)) ||
+        (aggregateWindow?.utilization_percent != null &&
+          Number.isFinite(aggregateWindow.utilization_percent)) ||
+        ((latest == null || latest.stale_upstreams > 0) &&
+          historyWindow?.series.some(
+            (point) =>
+              point.utilization_percent != null &&
+              Number.isFinite(point.utilization_percent),
+          ) === true)
+      );
+    }
     const providerLots = aggregateWindow?.provider_lots ?? [];
     if (
       providerLots.length > 0 &&
@@ -74,6 +100,7 @@ const POOL_AGGREGATE_WINDOWS = new Set([
   'gemini_7d',
   'third_party_5h',
   'third_party_7d',
+  ...XAI_QUOTA_WINDOWS,
 ]);
 
 function aggregateWindowKeys(
@@ -365,25 +392,17 @@ export function poolQuotaResponseLatest(
   return latest;
 }
 
-/** Current provider observation age, independent of historical aggregate lots. */
+/** Whether any visible window's current reading comes from a stale upstream. */
 export function poolQuotaResponseObservation(
   windows: readonly PoolHistoryWindowResponse[] | undefined,
   visibleWindows: readonly PoolQuotaWindow[],
 ): PoolQuotaObservation {
-  let observedAtUnixSecs: number | null = null;
-  let stale = false;
-  for (const entry of windows ?? []) {
-    if (!visibleWindows.includes(entry.window)) continue;
-    const current = entry.latest;
-    const oldest = current?.oldest_observed_at_unix_millis;
-    if (oldest != null) {
-      const secs = oldest / 1000;
-      observedAtUnixSecs =
-        observedAtUnixSecs == null ? secs : Math.min(observedAtUnixSecs, secs);
-    }
-    if ((current?.stale_upstreams ?? 0) > 0) stale = true;
-  }
-  return { observedAtUnixSecs, stale };
+  const stale = (windows ?? []).some(
+    (entry) =>
+      visibleWindows.includes(entry.window) &&
+      (entry.latest?.stale_upstreams ?? 0) > 0,
+  );
+  return { stale };
 }
 
 /**
@@ -438,13 +457,12 @@ export function missingCapacityUpstreams(
 }
 
 /**
- * Age of the provider data behind the pool: the oldest `observed_at` across
- * every pool-window lot, and whether any lot is stale (by state, or older
- * than the server's staleness limit).
+ * Whether the provider data behind the pool is stale: any lot stale by state,
+ * or the oldest lot older than the server's staleness limit.
  */
 export function oldestProviderObservation(
   aggregate: AggregateResponse | undefined,
-): { observedAtUnixSecs: number | null; stale: boolean } {
+): PoolQuotaObservation {
   let oldest: number | null = null;
   let stale = false;
   for (const window of aggregateWindowKeys(aggregate?.windows)) {
@@ -466,7 +484,7 @@ export function oldestProviderObservation(
   ) {
     stale = true;
   }
-  return { observedAtUnixSecs: oldest, stale };
+  return { stale };
 }
 
 /** "2d 4h" / "3h 12m" / "8m": the two largest units, rounded down, at least 1m. */
@@ -491,11 +509,4 @@ export function formatResetIn(
   if (secs <= 0) return compact ? 'Passed' : 'reset time passed';
   const duration = formatDuration(secs);
   return compact ? duration : `resets in ${duration}`;
-}
-
-/** "just now" under a minute, else "12m ago" / "1d 19h ago". */
-export function formatAgo(unixSecs: number, nowUnixSecs: number): string {
-  const secs = nowUnixSecs - unixSecs;
-  if (secs < 60) return 'just now';
-  return `${formatDuration(secs)} ago`;
 }

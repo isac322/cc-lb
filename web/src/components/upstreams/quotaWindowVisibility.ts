@@ -5,6 +5,7 @@ import type {
   QuotaSnapshot,
   SeriesResponseItem,
 } from '../../lib/api';
+import { isXaiQuotaWindow, XAI_QUOTA_WINDOWS } from '../../lib/api';
 import type { ProviderFamily } from '../../lib/providers';
 import { quotaPacePct } from '../../lib/quotaSeverity';
 import { selectCodexCredits } from './codexCredits';
@@ -23,6 +24,7 @@ export const QUOTA_WINDOW_ORDER = [
   'gemini_7d',
   'third_party_5h',
   'third_party_7d',
+  ...XAI_QUOTA_WINDOWS,
   '7d_fable',
   '7d_sonnet',
   '7d_opus',
@@ -68,6 +70,16 @@ export function isObservedAtOrAfter(
   );
 }
 
+export function hasReportedXaiQuota(snap: QuotaSnapshot | undefined): boolean {
+  return (
+    snap != null &&
+    isXaiQuotaWindow(snap.window) &&
+    (snap.state === 'fresh' || snap.state === 'stale') &&
+    snap.utilization != null &&
+    Number.isFinite(snap.utilization)
+  );
+}
+
 /**
  * True when the series carries at least one bucket that actually starts inside
  * the selected range. A left-anchor bucket (before `sinceUnixSecs`) does not
@@ -77,14 +89,28 @@ export function seriesHasInRangeData(
   series: readonly SeriesResponseItem[] | undefined,
   window: string,
   sinceUnixSecs: number,
+  requireUtilization = false,
 ): boolean {
   if (!series) return false;
   return series.some(
     (item) =>
       item.window === window &&
-      item.buckets.some(
-        (bucket) => bucket.bucket_start_unix_secs >= sinceUnixSecs,
-      ),
+      (item.buckets.some(
+        (bucket) =>
+          bucket.bucket_start_unix_secs >= sinceUnixSecs &&
+          (!requireUtilization ||
+            (bucket.utilization_last != null &&
+              Number.isFinite(bucket.utilization_last))),
+      ) ||
+        (requireUtilization &&
+          item.markers.some(
+            (marker) =>
+              marker.kind === 'account_gap' &&
+              marker.to_unix_secs != null &&
+              marker.to_unix_secs >= sinceUnixSecs &&
+              marker.resume_utilization != null &&
+              Number.isFinite(marker.resume_utilization),
+          ))),
   );
 }
 
@@ -118,10 +144,12 @@ export function selectVisibleGraphWindows({
     if (window === 'unified') return false;
     if (snap.credits != null) return false;
     if (snap.state === 'absent' || snap.state === 'unobserved') return false;
+    const xai = isXaiQuotaWindow(window);
+    if (xai && !hasReportedXaiQuota(snap)) return false;
     if (!isObservedAtOrAfter(snap.observed_at_unix_millis, sinceUnixSecs)) {
       return false;
     }
-    if (!seriesHasInRangeData(series, window, sinceUnixSecs)) return false;
+    if (!seriesHasInRangeData(series, window, sinceUnixSecs, xai)) return false;
     if (window === 'overage') return isOverageActive(snap);
     return true;
   });
@@ -352,6 +380,7 @@ export function selectQuotaCardSnapshots({
     // rendered once below, with each fact retaining its source and freshness.
     if (window === 'unified' || snap.credits != null) continue;
     if (snap.state === 'absent') continue;
+    if (provider === 'xai' && !hasReportedXaiQuota(snap)) continue;
     if (provider !== undefined && provider !== 'anthropic') {
       if (snap.state === 'unobserved') continue;
       result.push(snap);
@@ -408,6 +437,7 @@ const CANONICAL_WINDOWS: Record<ProviderFamily, readonly string[]> = {
   anthropic: ['5h', '7d'],
   openai: ['5h', '7d'],
   gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
+  xai: XAI_QUOTA_WINDOWS,
 };
 
 export function selectQuotaDetailState({

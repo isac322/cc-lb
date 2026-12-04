@@ -12,7 +12,12 @@ import {
   PoolQuotaThemedChart,
   PoolRetentionNotes,
 } from '../designs/default/OverviewPage';
-import type { AggregateResponse, PoolHistoryWindowResponse } from '../lib/api';
+import {
+  type AggregateResponse,
+  isXaiQuotaWindow,
+  type PoolHistoryWindowResponse,
+  XAI_QUOTA_WINDOWS,
+} from '../lib/api';
 import { hasCreditHistory, mergeCreditChartRows } from '../lib/creditHistory';
 import { useTimezone } from '../lib/locale';
 import { PROVIDER_LABELS, type ProviderFamily } from '../lib/providers';
@@ -21,10 +26,8 @@ import {
   useSubscriptionQuotaPoolHistory,
 } from '../lib/queries';
 import { formatQuotaPercent } from '../lib/quotaSeverity';
-import { formatInTimezone } from '../lib/timezone';
 import {
   buildPoolQuotaChartData,
-  formatAgo,
   freshProviderPoolQuotaChartData,
   latestPoolQuotaSnapshotUnix,
   type PoolQuotaChartRow,
@@ -43,6 +46,7 @@ const PROVIDER_WINDOW_KEYS: Record<ProviderFamily, readonly PoolQuotaWindow[]> =
     anthropic: ['5h', '7d', '7d_fable'],
     openai: ['5h', '7d'],
     gemini: ['gemini_5h', 'gemini_7d', 'third_party_5h', 'third_party_7d'],
+    xai: XAI_QUOTA_WINDOWS,
   };
 
 /**
@@ -56,7 +60,7 @@ export function presentProviderWindows(
   history: readonly PoolHistoryWindowResponse[] | undefined,
   loading: boolean,
 ): PoolQuotaWindow[] {
-  if (loading) return [...defaults];
+  if (loading && !defaults.some(isXaiQuotaWindow)) return [...defaults];
   return poolQuotaWindowsPresent(history, aggregate, defaults, true);
 }
 
@@ -224,14 +228,10 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
   const observation = useMemo(
     () =>
       provider === 'anthropic'
-        ? { observedAtUnixSecs: null, stale: false }
+        ? { stale: false }
         : poolQuotaResponseObservation(normalizedHistory, visibleWindows),
     [normalizedHistory, provider, visibleWindows],
   );
-  const observationNow =
-    provider === 'anthropic'
-      ? nowUnixSecs
-      : (history.data?.now_unix_secs ?? nowUnixSecs);
   const showHeadline =
     compact &&
     (provider === 'anthropic'
@@ -240,7 +240,7 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
 
   return (
     <article
-      className="min-w-0 rounded-md border border-subtle bg-panel"
+      className="flex min-w-0 flex-col rounded-md border border-subtle bg-panel"
       data-testid={`provider-pool-${provider}`}
       title={
         weighting === 'equal'
@@ -280,7 +280,7 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
           </span>
         ) : null}
       </header>
-      <div className="p-4">
+      <div className="flex flex-1 flex-col p-4">
         {!hasSubscription ? (
           <p className="py-8 text-body-sm text-text-muted">
             No subscription quota - API keys only
@@ -312,10 +312,21 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
                   Pool quota is equal-weighted across upstreams.
                 </span>
               ) : null}
+              {!loading && observation.stale ? (
+                <div className="mt-2">
+                  <Badge tone="warn">Stale reading</Badge>
+                </div>
+              ) : null}
+              {!loading && provider === 'gemini' ? (
+                <PoolRetentionNotes
+                  retention={retention}
+                  windows={legendWindows}
+                />
+              ) : null}
             </div>
             <div
               className={cx(
-                'relative w-full min-w-0',
+                'relative mt-auto w-full min-w-0',
                 compact ? 'h-40' : 'h-56',
               )}
             >
@@ -331,30 +342,6 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
                 />
               )}
             </div>
-            {!loading &&
-            (observation.observedAtUnixSecs != null || observation.stale) ? (
-              <div className="mt-3 flex flex-wrap items-center gap-x-2 gap-y-1.5 text-caption tabular-nums text-text-muted">
-                {observation.observedAtUnixSecs != null ? (
-                  <span
-                    title={formatInTimezone(
-                      observation.observedAtUnixSecs * 1000,
-                      timeZone,
-                    )}
-                  >
-                    {`Provider data ${formatAgo(observation.observedAtUnixSecs, observationNow)}`}
-                  </span>
-                ) : null}
-                {observation.stale ? (
-                  <Badge tone="warn">Stale reading</Badge>
-                ) : null}
-              </div>
-            ) : null}
-            {!loading && provider === 'gemini' ? (
-              <PoolRetentionNotes
-                retention={retention}
-                windows={legendWindows}
-              />
-            ) : null}
           </>
         )}
       </div>

@@ -32,8 +32,8 @@ import { stateOfAuthorizeUrl } from './parseOAuthPaste';
 export const OAUTH_SESSION_TTL_MS = 900_000;
 
 export type OAuthConnectTarget =
-  | { mode: 'create'; provider?: OAuthProvider }
-  | { mode: 'reconnect'; upstreamId: string; provider?: OAuthProvider };
+  | { mode: 'create'; provider: OAuthProvider }
+  | { mode: 'reconnect'; upstreamId: string; provider: OAuthProvider };
 
 export type SessionPhase = 'starting' | 'ready' | 'expired' | 'start_failed';
 
@@ -172,7 +172,9 @@ export function oauthCompleteErrorMessage(
       ? 'Google'
       : provider === 'openai'
         ? 'ChatGPT'
-        : 'Anthropic';
+        : provider === 'xai'
+          ? 'Grok'
+          : 'Anthropic';
   if (provider === 'gemini' && error.code === 'missing_project_id') {
     return `This Google account has no Gemini Code Assist project${
       detail ? `: ${detail}` : ''
@@ -260,7 +262,7 @@ export function useOAuthConnectSession(
   const completeDraft = useCompleteOauthDraft();
   const startUpstream = useOAuthStart();
   const completeUpstream = useOAuthComplete();
-  const provider = target.provider ?? 'anthropic';
+  const { provider } = target;
   const upstreamId = target.mode === 'reconnect' ? target.upstreamId : null;
   const [session, setSession] = useState<Session | null>(null);
   const [phase, setPhase] = useState<SessionPhase>('starting');
@@ -309,7 +311,9 @@ export function useOAuthConnectSession(
         };
         let res: OAuthStartResponse;
         try {
-          res = await requestStart(requestedFlow);
+          res = await requestStart(
+            provider === 'xai' ? 'device_code' : requestedFlow,
+          );
         } catch (error) {
           if (
             provider !== 'openai' ||
@@ -447,8 +451,20 @@ export function useOAuthConnectSession(
         const message = oauthCompleteErrorMessage(error, provider);
         setCompleteError(message);
         setPolling(false);
-        if (/expired|already used|restart|denied/i.test(message))
+        const errorCode = error instanceof ApiError ? error.code : null;
+        const terminalDeviceError =
+          provider === 'xai' &&
+          (errorCode === 'missing_existing_identity' ||
+            errorCode === 'missing_account_identity' ||
+            errorCode === 'account_mismatch' ||
+            errorCode === 'invalid_state');
+        if (
+          terminalDeviceError ||
+          /expired|already used|restart|denied/i.test(message)
+        ) {
+          phaseRef.current = 'expired';
           setPhase('expired');
+        }
         return null;
       } finally {
         setCompleting(false);

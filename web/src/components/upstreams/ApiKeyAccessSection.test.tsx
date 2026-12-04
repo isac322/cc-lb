@@ -1154,6 +1154,7 @@ describe('ApiUsageCard provider reporting states', () => {
     };
     render(
       <ApiUsageCard
+        provider="openai"
         data={undefined}
         isLoading={false}
         range="24h"

@@ -99,6 +99,10 @@ pub enum RequestKind {
     GeminiOpenaiImages,
     GeminiOpenaiModels,
     OpenaiImageVariations,
+    XaiResponses,
+    XaiResponsesCompact,
+    XaiChatCompletions,
+    XaiModels,
 }
 
 impl RequestKind {
@@ -134,7 +138,7 @@ impl RequestKind {
             return false;
         }
         match kind {
-            K::AnthropicApiKey | K::GeminiApiKey => true,
+            K::AnthropicApiKey | K::GeminiApiKey | K::XaiApiKey | K::XaiOauth => true,
             K::OpenaiApiKey => self != Self::OpenaiCodexAuxiliary,
             K::AnthropicOauth => matches!(self, Self::AnthropicMessages | Self::AnthropicModels),
             K::OpenaiOauth => matches!(
@@ -190,6 +194,10 @@ impl RequestKind {
             Self::GeminiOpenaiImages => ProviderCapability::GeminiOpenaiImages,
             Self::GeminiOpenaiModels => ProviderCapability::GeminiOpenaiModels,
             Self::OpenaiImageVariations => ProviderCapability::OpenaiImages,
+            Self::XaiResponses => ProviderCapability::XaiResponses,
+            Self::XaiResponsesCompact => ProviderCapability::XaiResponsesCompact,
+            Self::XaiChatCompletions => ProviderCapability::XaiChatCompletions,
+            Self::XaiModels => ProviderCapability::XaiModels,
         }
     }
 
@@ -231,6 +239,10 @@ impl From<ProviderCapability> for RequestKind {
             ProviderCapability::GeminiOpenaiEmbeddings => Self::GeminiOpenaiEmbeddings,
             ProviderCapability::GeminiOpenaiImages => Self::GeminiOpenaiImages,
             ProviderCapability::GeminiOpenaiModels => Self::GeminiOpenaiModels,
+            ProviderCapability::XaiResponses => Self::XaiResponses,
+            ProviderCapability::XaiResponsesCompact => Self::XaiResponsesCompact,
+            ProviderCapability::XaiChatCompletions => Self::XaiChatCompletions,
+            ProviderCapability::XaiModels => Self::XaiModels,
         }
     }
 }
@@ -941,6 +953,7 @@ pub(super) fn raw_passthrough_request(
             }
         }
         Upstream::GeminiDirect { .. } => default_base_url(StorageUpstreamKind::GeminiApiKey),
+        Upstream::XaiDirect { .. } => default_base_url(StorageUpstreamKind::XaiApiKey),
     });
     let shape_context = ctx.dialect_shape_context();
     shape_request(
@@ -1277,10 +1290,12 @@ pub(super) fn header_snapshot_from(
 ) -> HeaderSnapshot {
     let mut anthropic_headers = std::collections::BTreeMap::new();
     let mut provider_headers = std::collections::BTreeMap::new();
-    let is_openai = matches!(
-        upstream_kind,
-        StorageUpstreamKind::OpenaiApiKey | StorageUpstreamKind::OpenaiOauth
-    );
+    let is_xai = upstream_kind.provider() == cc_lb_domain::Provider::Xai;
+    let uses_standard_headers = is_xai
+        || matches!(
+            upstream_kind,
+            StorageUpstreamKind::OpenaiApiKey | StorageUpstreamKind::OpenaiOauth
+        );
     let is_gemini = matches!(
         upstream_kind,
         StorageUpstreamKind::GeminiApiKey
@@ -1290,7 +1305,7 @@ pub(super) fn header_snapshot_from(
     );
     for (name, value) in headers.iter() {
         let name_lc = name.as_str();
-        let is_codex = name_lc.starts_with("x-codex-");
+        let is_codex = !is_xai && name_lc.starts_with("x-codex-");
         if is_codex {
             let next = value.to_str().ok();
             match provider_headers.entry(name_lc.to_owned()) {
@@ -1314,7 +1329,7 @@ pub(super) fn header_snapshot_from(
         let Ok(val) = value.to_str() else { continue };
         let is_anthropic = name_lc.starts_with("anthropic-ratelimit-")
             || cc_lb_domain::ANTHROPIC_IDENTITY_HEADERS.contains(&name_lc);
-        let is_openai_standard = is_openai && name_lc.starts_with("x-ratelimit-");
+        let is_standard = uses_standard_headers && name_lc.starts_with("x-ratelimit-");
         let is_common = matches!(
             name_lc,
             "ratelimit-limit" | "ratelimit-remaining" | "ratelimit-reset"
@@ -1322,7 +1337,7 @@ pub(super) fn header_snapshot_from(
         if is_anthropic || is_common {
             anthropic_headers.insert(name_lc.to_owned(), val.to_owned());
         }
-        if is_openai_standard || (is_gemini && name_lc == "x-goog-request-id") {
+        if is_standard || (is_gemini && name_lc == "x-goog-request-id") {
             provider_headers.insert(name_lc.to_owned(), val.to_owned());
         }
     }
@@ -1335,6 +1350,46 @@ pub(super) fn header_snapshot_from(
         retry_after: header_to_string(headers, "retry-after"),
         provider_headers,
         anthropic_headers,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn xai_rate_limit_snapshot_captures_standard_headers_without_codex_quota() {
+    let mut headers = HeaderMap::new();
+    for (name, value) in [
+        ("x-ratelimit-limit-requests", "1000"),
+        ("x-ratelimit-remaining-requests", "997"),
+        ("x-ratelimit-limit-tokens", "100000"),
+        ("x-ratelimit-remaining-tokens", "99990"),
+        ("x-codex-primary-used-percent", "13"),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    for kind in [
+        StorageUpstreamKind::XaiApiKey,
+        StorageUpstreamKind::XaiOauth,
+    ] {
+        let snapshot = header_snapshot_from(&headers, kind);
+        assert_eq!(snapshot.provider_headers.len(), 4);
+        let mut captured = HeaderMap::new();
+        for (name, value) in &snapshot.provider_headers {
+            captured.insert(
+                name.parse::<http::HeaderName>().unwrap(),
+                value.parse().unwrap(),
+            );
+        }
+        let limits = cc_lb_quota::parse_openai_rate_limit_headers(&captured);
+        assert_eq!(
+            limits
+                .iter()
+                .map(|limit| (limit.limit, limit.remaining, &limit.reset))
+                .collect::<Vec<_>>(),
+            [
+                (Some(1000), Some(997), &None),
+                (Some(100000), Some(99990), &None)
+            ],
+        );
     }
 }
 

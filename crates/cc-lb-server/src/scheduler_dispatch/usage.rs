@@ -321,6 +321,9 @@ pub(super) fn parse_provider_usage_body(
         profile,
         project_id,
     } = context;
+    if matches!(kind, UpstreamKind::XaiApiKey | UpstreamKind::XaiOauth) {
+        return Ok((Vec::new(), false, GeminiRawUpdates::default()));
+    }
     let value: serde_json::Value = sonic_rs::from_slice(body).map_err(|error| {
         SchedulerError::Job(format!("provider quota JSON parse failed: {error}"))
     })?;

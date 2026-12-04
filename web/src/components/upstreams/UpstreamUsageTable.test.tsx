@@ -434,6 +434,25 @@ describe('UpstreamUsageTable', () => {
     expect(row.textContent).toContain('7d');
     expect(row.textContent).not.toContain('No subscription quota');
   });
+
+  it.each([
+    ['xai_weekly', 'Weekly limit'],
+    ['xai_monthly', 'Monthly limit'],
+  ] as const)('renders only the reported %s', (window, label) => {
+    const providerData = data([
+      ['grok', 'xai_oauth', true, 'active', null, null],
+    ]);
+    providerData.rows[0]!.windows = [snap(window, 0.14)];
+    render(<UpstreamUsageTable data={providerData} />);
+    const row = screen.getByTestId('upstream-usage-row');
+    const cells = [...row.querySelectorAll('[data-window]')];
+    expect(cells.map((cell) => cell.getAttribute('data-window'))).toEqual([
+      window,
+    ]);
+    expect(cells[0]?.textContent).toContain('14%used');
+    expect(row.textContent).toContain(label);
+    expect(row.textContent).not.toContain('No subscription quota');
+  });
   it('omits an OpenAI window with no reported utilization', () => {
     const providerData = data([
       ['pro', 'openai_oauth', true, 'active', 0.0, 0.18],

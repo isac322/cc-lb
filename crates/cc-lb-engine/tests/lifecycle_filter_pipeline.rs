@@ -601,6 +601,7 @@ fn principal_view_with_provider_filters(
             anthropic: Vec::new(),
             openai,
             gemini,
+            xai: Vec::new(),
         }),
     });
     let mut chains = HashMap::new();

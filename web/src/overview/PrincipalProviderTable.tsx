@@ -16,23 +16,17 @@ import {
   pricingQualifier,
   sumPricingCounts,
 } from '../lib/pricingCompleteness';
-import type { ProviderFamily } from '../lib/providers';
+import {
+  PROVIDER_FAMILIES,
+  PROVIDER_LABELS,
+  type ProviderFamily,
+} from '../lib/providers';
 import { PrincipalUsageRow } from './PrincipalUsageRow';
 import type {
   MergedPrincipalUsage,
   PrincipalProviderMetric,
 } from './principalMerge';
 
-const PROVIDER_ORDER: readonly ProviderFamily[] = [
-  'anthropic',
-  'openai',
-  'gemini',
-];
-const providerLabel: Record<ProviderFamily, string> = {
-  anthropic: 'Anthropic',
-  openai: 'OpenAI',
-  gemini: 'Gemini',
-};
 // Inherit the row's opaque, transitioning fill so sticky and scrolling cells
 // paint the same surface at every point in the hover transition.
 const PRINCIPAL_BODY_CELL_CLASS = 'bg-inherit';
@@ -116,7 +110,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   const [descending, setDescending] = useState(true);
   const [filter, setFilter] = useState('');
   const activeProviders = useMemo(
-    () => PROVIDER_ORDER.filter((provider) => providers.includes(provider)),
+    () => PROVIDER_FAMILIES.filter((provider) => providers.includes(provider)),
     [providers],
   );
   const sortedRows = useMemo(() => {
@@ -230,7 +224,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
               </TableHeadCell>
               {activeProviders.map((provider) => (
                 <TableHeadCell key={provider}>
-                  {providerLabel[provider]}
+                  {PROVIDER_LABELS[provider]}
                 </TableHeadCell>
               ))}
             </tr>

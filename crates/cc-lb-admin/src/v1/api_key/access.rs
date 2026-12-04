@@ -48,6 +48,7 @@ pub(crate) fn api_key_access_response(
         UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {

@@ -69,21 +69,26 @@ fn sample_filter_request_v3(provider: ProviderFamily) -> FilterRequestV3 {
                 ProviderFamily::Anthropic => NativeCachePricingProvider::Anthropic,
                 ProviderFamily::Openai => NativeCachePricingProvider::OpenAi,
                 ProviderFamily::Gemini => NativeCachePricingProvider::Gemini,
+                ProviderFamily::Xai => NativeCachePricingProvider::Unknown,
             },
-            rates: Box::new([
-                NativeCachePricingRate {
-                    component: NativeCachePricingComponent::OrdinaryInput,
-                    lifetime: None,
-                    status: NativeCachePricingStatus::Known,
-                    micros_per_million: Some(2_000_000),
-                },
-                NativeCachePricingRate {
-                    component: NativeCachePricingComponent::TotalWrite,
-                    lifetime: Some(NativeCachePricingLifetime::ThirtyMinutes),
-                    status: NativeCachePricingStatus::Unknown,
-                    micros_per_million: None,
-                },
-            ]),
+            rates: if provider == ProviderFamily::Xai {
+                Box::new([])
+            } else {
+                Box::new([
+                    NativeCachePricingRate {
+                        component: NativeCachePricingComponent::OrdinaryInput,
+                        lifetime: None,
+                        status: NativeCachePricingStatus::Known,
+                        micros_per_million: Some(2_000_000),
+                    },
+                    NativeCachePricingRate {
+                        component: NativeCachePricingComponent::TotalWrite,
+                        lifetime: Some(NativeCachePricingLifetime::ThirtyMinutes),
+                        status: NativeCachePricingStatus::Unknown,
+                        micros_per_million: None,
+                    },
+                ])
+            },
         },
         method: Box::from("POST"),
         path: Box::from(sample_path(provider)),

@@ -5,10 +5,10 @@
 //! upstream from its path id and decrypting its key.
 
 use axum::{
-    Extension, Json,
+    Extension,
     extract::{Path, State},
     http::StatusCode,
-    response::{IntoResponse, Response},
+    response::Response,
 };
 use cc_lb_control::AuditPayload;
 use cc_lb_control::anthropic_api_key::{
@@ -27,8 +27,9 @@ use uuid::Uuid;
 
 use super::poll_enqueue::enqueue_usage_poll;
 use super::preflight::{
-    PreflightRequest, no_store, operator_message_for_kind, preserve_provider_metadata,
-    provider_native_preflight, verdict_label, vertex_preflight,
+    PreflightRequest, is_provider_native_kind, no_store, operator_message_for_kind,
+    preflight_wire_response, preserve_provider_metadata, provider_native_preflight, verdict_label,
+    vertex_preflight,
 };
 use crate::v1::post_commit::complete_after_commit;
 use crate::v1::upstreams::{UpstreamError, audit_upstream_action, storage, upstream_base_url};
@@ -67,6 +68,7 @@ pub(super) async fn load_api_key_or_provider_upstream(
         UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {
@@ -180,10 +182,7 @@ pub(crate) async fn recheck_upstream_api_key(
             record.kind,
         )
         .await?
-    } else if matches!(
-        record.kind,
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey
-    ) {
+    } else if is_provider_native_kind(record.kind) {
         provider_native_preflight(&state, &key, &base_url, record.kind, None, now_unix_secs).await
     } else {
         run_preflight(
@@ -204,6 +203,7 @@ pub(crate) async fn recheck_upstream_api_key(
         record.kind,
         UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {
@@ -301,7 +301,10 @@ pub(crate) async fn recheck_upstream_api_key(
         )
         .await?;
 
-        Ok(no_store(Json(outcome.wire).into_response()))
+        Ok(no_store(preflight_wire_response(
+            outcome.wire,
+            &outcome.access,
+        )))
     })
     .await?
 }

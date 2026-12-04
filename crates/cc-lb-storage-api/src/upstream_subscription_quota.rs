@@ -6,6 +6,10 @@ use uuid::Uuid;
 use crate::StorageResult;
 use crate::SubscriptionQuotaCheckpointRangeQuery;
 
+/// Reserved ID for a nullable xAI checkpoint that ends the previous account's history.
+/// Sorting after ordinary sample IDs makes the boundary win ties with old observations.
+pub const XAI_QUOTA_HISTORY_BOUNDARY_ID: Uuid = Uuid::from_u128(u128::MAX);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SubscriptionQuotaWindow {
     #[serde(rename = "5h")]
@@ -30,6 +34,10 @@ pub enum SubscriptionQuotaWindow {
     Overage,
     #[serde(rename = "unified")]
     Unified,
+    #[serde(rename = "xai_weekly")]
+    XaiWeekly,
+    #[serde(rename = "xai_monthly")]
+    XaiMonthly,
 }
 
 impl SubscriptionQuotaWindow {
@@ -46,6 +54,8 @@ impl SubscriptionQuotaWindow {
             Self::ThirdPartySevenDay => "third_party_7d",
             Self::Overage => "overage",
             Self::Unified => "unified",
+            Self::XaiWeekly => "xai_weekly",
+            Self::XaiMonthly => "xai_monthly",
         }
     }
 
@@ -63,6 +73,8 @@ impl SubscriptionQuotaWindow {
             "third_party_7d" => Self::ThirdPartySevenDay,
             "overage" => Self::Overage,
             "unified" => Self::Unified,
+            "xai_weekly" => Self::XaiWeekly,
+            "xai_monthly" => Self::XaiMonthly,
             _ => return None,
         })
     }
@@ -80,6 +92,8 @@ impl SubscriptionQuotaWindow {
             Self::GeminiSevenDay => 9,
             Self::ThirdPartyFiveHour => 10,
             Self::ThirdPartySevenDay => 11,
+            Self::XaiWeekly => 12,
+            Self::XaiMonthly => 13,
         }
     }
 
@@ -96,6 +110,8 @@ impl SubscriptionQuotaWindow {
             9 => Self::GeminiSevenDay,
             10 => Self::ThirdPartyFiveHour,
             11 => Self::ThirdPartySevenDay,
+            12 => Self::XaiWeekly,
+            13 => Self::XaiMonthly,
             _ => return None,
         })
     }
@@ -109,7 +125,12 @@ impl SubscriptionQuotaWindow {
                 | Self::SevenDayFable
                 | Self::GeminiSevenDay
                 | Self::ThirdPartySevenDay
+                | Self::XaiWeekly
         )
+    }
+
+    pub const fn is_xai(self) -> bool {
+        matches!(self, Self::XaiWeekly | Self::XaiMonthly)
     }
 
     pub const fn all() -> &'static [SubscriptionQuotaWindow] {
@@ -125,6 +146,8 @@ impl SubscriptionQuotaWindow {
             Self::ThirdPartySevenDay,
             Self::Overage,
             Self::Unified,
+            Self::XaiWeekly,
+            Self::XaiMonthly,
         ]
     }
 }
@@ -193,6 +216,7 @@ mod subscription_quota_window_tests {
                         | SubscriptionQuotaWindow::SevenDayFable
                         | SubscriptionQuotaWindow::GeminiSevenDay
                         | SubscriptionQuotaWindow::ThirdPartySevenDay
+                        | SubscriptionQuotaWindow::XaiWeekly
                 ),
                 "window={window:?}"
             );
@@ -407,6 +431,15 @@ pub struct SubscriptionQuotaSeries {
     pub window: SubscriptionQuotaWindow,
     pub source: SubscriptionQuotaSourceMerge,
     pub buckets: Vec<SubscriptionQuotaBucket>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub account_gaps: Vec<SubscriptionQuotaAccountGap>,
+}
+
+/// Exact edges kept separately from sampled buckets, including the first recovery reading.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SubscriptionQuotaAccountGap {
+    pub from_unix_millis: u64,
+    pub resume: Option<(u64, f64)>,
 }
 
 /// Allocation-light checkpoint row used to build quota series and aggregates.
@@ -429,6 +462,14 @@ pub struct SubscriptionQuotaSlimCheckpoint {
     pub sample_kind: SubscriptionQuotaSampleKind,
     /// Raw credit state and its field-specific observation evidence.
     pub credits: Option<SubscriptionQuotaCredits>,
+}
+
+impl SubscriptionQuotaSlimCheckpoint {
+    pub fn is_xai_account_boundary(&self) -> bool {
+        self.window.is_xai()
+            && self.source == SubscriptionQuotaSource::Api
+            && self.sample_id == XAI_QUOTA_HISTORY_BOUNDARY_ID
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -469,9 +510,9 @@ pub struct SubscriptionQuotaPollFence {
 pub trait UpstreamSubscriptionQuotaStore: Send + Sync {
     /// Atomically upserts the latest sidecar row and inserts change-only
     /// semantic checkpoints per `(upstream_id, window, source)` in one
-    /// transaction. The latest UPSERT is monotonic: rows whose
-    /// `observed_at_unix_millis` is less than the existing latest are SKIPPED
-    /// for the sidecar but still considered for checkpoint history.
+    /// transaction. Rows older than the sidecar can still contribute to
+    /// checkpoint history, except for xAI: its checkpoints are appended in
+    /// accepted observation order to preserve the OAuth account boundary.
     async fn record_subscription_quota_samples(
         &self,
         records: &[SubscriptionQuotaSample],

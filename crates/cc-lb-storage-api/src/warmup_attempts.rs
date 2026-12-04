@@ -54,7 +54,13 @@ impl WarmupLane {
         match kind {
             UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth => &[Self::Primary],
             UpstreamKind::GeminiOauth => &[Self::Primary, Self::ThirdParty],
-            _ => &[],
+            UpstreamKind::AnthropicApiKey
+            | UpstreamKind::OpenaiApiKey
+            | UpstreamKind::GeminiApiKey
+            | UpstreamKind::VertexApiKey
+            | UpstreamKind::VertexCredential
+            | UpstreamKind::XaiApiKey
+            | UpstreamKind::XaiOauth => &[],
         }
     }
 

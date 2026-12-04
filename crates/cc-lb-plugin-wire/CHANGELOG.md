@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Add `xai` to provider-qualified hook exports without changing wire versions or fingerprints.
 - Add `ProviderFamily`, provider-qualified hook export names, and metadata
   entrypoint parsing for `cc_lb.plugin.v2`. V1 layouts and fingerprints remain
   unchanged; bare legacy keys map to Anthropic only.

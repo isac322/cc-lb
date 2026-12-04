@@ -181,6 +181,11 @@ fn response_values(provider: ProviderFamily) -> (&'static str, &'static str, &'s
             "gemini-2.5-flash",
             br#"{"candidates":[]}"#,
         ),
+        ProviderFamily::Xai => (
+            "/v1/responses",
+            "grok-4",
+            br#"{"id":"resp_probe","output":[]}"#,
+        ),
     }
 }
 
@@ -206,6 +211,12 @@ fn sse_values(
             "",
             br#"{"candidates":[]}"#,
         ),
+        ProviderFamily::Xai => (
+            "/v1/responses",
+            "grok-4",
+            "response.created",
+            br#"{"type":"response.created","response":{"id":"resp_probe","output":[]}}"#,
+        ),
     }
 }
 
@@ -227,6 +238,11 @@ pub fn sample_filter_request_v3(provider: ProviderFamily) -> v3::FilterRequest {
             "gemini-2.5-flash",
             br#"{"contents":[{"role":"user","parts":[{"text":"probe"}]}]}"#.as_slice(),
         ),
+        ProviderFamily::Xai => (
+            "/v1/responses",
+            "grok-4",
+            br#"{"model":"grok-4","input":"probe"}"#.as_slice(),
+        ),
     };
     v3::FilterRequest {
         request_id: Box::from("conformance-req-1"),
@@ -240,33 +256,38 @@ pub fn sample_filter_request_v3(provider: ProviderFamily) -> v3::FilterRequest {
                 ProviderFamily::Anthropic => v3::NativeCachePricingProvider::Anthropic,
                 ProviderFamily::Openai => v3::NativeCachePricingProvider::OpenAi,
                 ProviderFamily::Gemini => v3::NativeCachePricingProvider::Gemini,
+                ProviderFamily::Xai => v3::NativeCachePricingProvider::Unknown,
             },
-            rates: Box::new([
-                v3::NativeCachePricingRate {
-                    component: v3::NativeCachePricingComponent::OrdinaryInput,
-                    lifetime: None,
-                    status: v3::NativeCachePricingStatus::Known,
-                    micros_per_million: Some(2_000_000),
-                },
-                v3::NativeCachePricingRate {
-                    component: v3::NativeCachePricingComponent::CachedInputRead,
-                    lifetime: None,
-                    status: v3::NativeCachePricingStatus::Known,
-                    micros_per_million: Some(100_000),
-                },
-                v3::NativeCachePricingRate {
-                    component: v3::NativeCachePricingComponent::TotalWrite,
-                    lifetime: Some(v3::NativeCachePricingLifetime::ThirtyMinutes),
-                    status: v3::NativeCachePricingStatus::Unknown,
-                    micros_per_million: None,
-                },
-                v3::NativeCachePricingRate {
-                    component: v3::NativeCachePricingComponent::ExplicitResourceStorage,
-                    lifetime: Some(v3::NativeCachePricingLifetime::ExplicitResourceTtl),
-                    status: v3::NativeCachePricingStatus::NotApplicable,
-                    micros_per_million: None,
-                },
-            ]),
+            rates: if provider == ProviderFamily::Xai {
+                Box::new([])
+            } else {
+                Box::new([
+                    v3::NativeCachePricingRate {
+                        component: v3::NativeCachePricingComponent::OrdinaryInput,
+                        lifetime: None,
+                        status: v3::NativeCachePricingStatus::Known,
+                        micros_per_million: Some(2_000_000),
+                    },
+                    v3::NativeCachePricingRate {
+                        component: v3::NativeCachePricingComponent::CachedInputRead,
+                        lifetime: None,
+                        status: v3::NativeCachePricingStatus::Known,
+                        micros_per_million: Some(100_000),
+                    },
+                    v3::NativeCachePricingRate {
+                        component: v3::NativeCachePricingComponent::TotalWrite,
+                        lifetime: Some(v3::NativeCachePricingLifetime::ThirtyMinutes),
+                        status: v3::NativeCachePricingStatus::Unknown,
+                        micros_per_million: None,
+                    },
+                    v3::NativeCachePricingRate {
+                        component: v3::NativeCachePricingComponent::ExplicitResourceStorage,
+                        lifetime: Some(v3::NativeCachePricingLifetime::ExplicitResourceTtl),
+                        status: v3::NativeCachePricingStatus::NotApplicable,
+                        micros_per_million: None,
+                    },
+                ])
+            },
         },
         method: Box::from("POST"),
         path: Box::from(path),
@@ -317,6 +338,11 @@ pub fn sample_shape_request_v2(provider: ProviderFamily) -> v2::ShapeRequest {
             "gemini-2.5-flash",
             br#"{"contents":[{"role":"user","parts":[{"text":"probe"}]}]}"#.as_slice(),
         ),
+        ProviderFamily::Xai => (
+            "/v1/responses",
+            "grok-4",
+            br#"{"model":"grok-4","input":"probe"}"#.as_slice(),
+        ),
     };
     v2::ShapeRequest {
         request_id: Box::from("conformance-req-1"),
@@ -336,8 +362,8 @@ pub fn sample_shape_request_v2(provider: ProviderFamily) -> v2::ShapeRequest {
 
 /// Provider-native V2 realtime-frame fixture.
 ///
-/// Anthropic uses a synthetic boundary payload because cc-lb currently has no
-/// Anthropic realtime transport; this does not imply transport support.
+/// Anthropic and xAI use synthetic payloads to exercise the wire boundary without
+/// implying a supported realtime transport.
 pub fn sample_transform_realtime_frame_request_v2(
     provider: ProviderFamily,
 ) -> v2::TransformRealtimeFrameRequest {
@@ -357,6 +383,7 @@ pub fn sample_transform_realtime_frame_request_v2(
             "gemini-live",
             br#"{"serverContent":{"turnComplete":true}}"#.as_slice(),
         ),
+        ProviderFamily::Xai => ("/v1/realtime", "grok-4", br#"{"type":"probe"}"#.as_slice()),
     };
     v2::TransformRealtimeFrameRequest {
         request_id: Box::from("conformance-req-1"),
@@ -461,7 +488,7 @@ fn v2_upstream_for(provider: ProviderFamily) -> v2::Upstream {
     let base_url = Some(Box::from("https://example.test"));
     match provider {
         ProviderFamily::Anthropic => v2::Upstream::AnthropicDirect { base_url },
-        ProviderFamily::Openai => v2::Upstream::OpenaiDirect { base_url },
+        ProviderFamily::Openai | ProviderFamily::Xai => v2::Upstream::OpenaiDirect { base_url },
         ProviderFamily::Gemini => v2::Upstream::GeminiDirect { base_url },
     }
 }
@@ -473,6 +500,7 @@ fn v2_candidate_kind(provider: ProviderFamily) -> &'static str {
         ProviderFamily::Anthropic => "anthropic_api_key",
         ProviderFamily::Openai => "openai_api_key",
         ProviderFamily::Gemini => "gemini_api_key",
+        ProviderFamily::Xai => "xai_api_key",
     }
 }
 

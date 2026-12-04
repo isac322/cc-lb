@@ -29,20 +29,6 @@ export function creditChartCoordinate(
   return Object.is(number, -0) ? 0 : number;
 }
 
-export function formatCreditAxisTick(value: number): string {
-  const normalized = Object.is(value, -0) ? 0 : value;
-  if (Math.abs(normalized) < 10) {
-    return normalized.toFixed(2).replace(/\.?0+$/, '');
-  }
-  if (Math.abs(normalized) < 1_000) {
-    return Math.round(normalized).toString();
-  }
-  return new Intl.NumberFormat('en-US', {
-    notation: 'compact',
-    maximumFractionDigits: 1,
-  }).format(normalized);
-}
-
 export interface CreditMiniData {
   history: CreditUpstreamHistory;
   start: number;

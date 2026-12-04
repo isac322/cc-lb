@@ -507,6 +507,25 @@ for (const provider of ['anthropic', 'openai', 'gemini'] as const) {
   );
 }
 
+test('xAI display quota does not expose the Router subscription preference', () => {
+  subscriptionChain(true);
+  mockProviderScope(['xai']);
+  vi.mocked(queries.useUpstreams).mockReturnValue(
+    successQuery({
+      upstreams: [
+        { ...keepaliveUpstream, kind: 'xai_oauth' },
+        { ...keepaliveUpstream, id: 'other-provider', kind: 'openai_oauth' },
+      ],
+    }),
+  );
+  renderPrincipalDetail();
+  expect(
+    cardNamed('Router').queryByRole('switch', {
+      name: 'Prefer subscription upstreams',
+    }),
+  ).toBeNull();
+});
+
 test.each<{
   scope: readonly ProviderFamily[] | undefined;
   allowed: string[];

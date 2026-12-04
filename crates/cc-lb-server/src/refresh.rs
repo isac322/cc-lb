@@ -2498,7 +2498,11 @@ async fn refresh_flow(
     .await;
     match token {
         Ok(response) => {
-            let account_id = response.account_id.clone().or(previous.account_id.clone());
+            let account_id = if upstream.kind == UpstreamKind::XaiOauth {
+                previous.account_id
+            } else {
+                response.account_id.clone().or(previous.account_id)
+            };
             let refreshed = refreshed_token_parts(
                 ExistingTokenParts {
                     refresh_token: previous.refresh_token,
@@ -2622,6 +2626,11 @@ async fn request_refresh(
             OPENAI_OAUTH_TOKEN_URL,
             "application/json",
             refresh_token_json_body(OPENAI_CODEX_CLIENT_ID, refresh_token),
+        ),
+        UpstreamKind::XaiOauth => (
+            cc_lb_oauth_protocol::XAI_OAUTH_TOKEN_URL,
+            "application/x-www-form-urlencoded",
+            cc_lb_oauth_protocol::xai_refresh_token_form_body(refresh_token),
         ),
         UpstreamKind::GeminiOauth => {
             let (client_id, client_secret, token_url) = match oauth_profile {

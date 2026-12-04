@@ -16,6 +16,7 @@ import { ApiUsageCard } from '../ApiUsageCard';
 afterEach(cleanup);
 
 const baseProps = {
+  provider: 'anthropic' as const,
   range: '24h' as const,
   onRangeChange: () => {},
   metric: 'tokens' as const,
@@ -110,6 +111,28 @@ describe('ApiUsageCard month strip and toolbar', () => {
     );
     expect(document.activeElement).toBe(target);
     target.remove();
+  });
+
+  test('xAI estimated usage shows an unavailable balance without a billing link', () => {
+    render(
+      <ApiUsageCard
+        data={data}
+        isLoading={false}
+        provenance={{
+          ...ESTIMATED,
+          provider: 'xai',
+          provider_report_state: 'not_applicable',
+          fix: null,
+        }}
+        month={MONTH}
+        {...baseProps}
+        provider="xai"
+      />,
+    );
+    const strip = within(screen.getByTestId('api-key-credits'));
+    expect(strip.getByText('Balance')).toBeDefined();
+    expect(strip.getByText('Not in API')).toBeDefined();
+    expect(strip.queryByRole('link')).toBeNull();
   });
 
   test('no pointer when Access has no Usage data row (rejected key)', () => {

@@ -116,10 +116,14 @@ function PrincipalUsageSection({
   const geminiUsage = useUsage(range, step, 'principal', undefined, 'totals', {
     providers: providers.includes('gemini') ? ['gemini'] : [],
   });
+  const xaiUsage = useUsage(range, step, 'principal', undefined, 'totals', {
+    providers: providers.includes('xai') ? ['xai'] : [],
+  });
   const usageQueries: Record<ProviderFamily, UsageResult> = {
     anthropic: anthropicUsage,
     openai: openaiUsage,
     gemini: geminiUsage,
+    xai: xaiUsage,
   };
   const usageByProvider = useMemo(
     () =>
@@ -127,8 +131,9 @@ function PrincipalUsageSection({
         anthropic: anthropicUsage.data,
         openai: openaiUsage.data,
         gemini: geminiUsage.data,
+        xai: xaiUsage.data,
       }) as Partial<Record<ProviderFamily, DashboardUsageResponse | undefined>>,
-    [anthropicUsage.data, openaiUsage.data, geminiUsage.data],
+    [anthropicUsage.data, openaiUsage.data, geminiUsage.data, xaiUsage.data],
   );
   const rows = useMemo(
     () => mergePrincipalProviderUsage(usageByProvider, principalNames),
@@ -191,6 +196,9 @@ export function MultiProviderOverview() {
         upstream.kind.startsWith(`${provider}_`) &&
         upstream.kind.endsWith('_oauth'),
     );
+  const poolProviders = providers.filter(
+    (provider) => provider !== 'xai' || hasSubscription(provider),
+  );
   const selectRange = (next: TimePreset) => {
     shared.setRange(next);
     void navigate({
@@ -200,9 +208,9 @@ export function MultiProviderOverview() {
     });
   };
   const poolGridClass =
-    providers.length === 1
+    poolProviders.length === 1
       ? 'grid min-w-0 gap-4'
-      : providers.length === 2
+      : poolProviders.length === 2
         ? 'grid min-w-0 gap-4 md:grid-cols-2'
         : 'grid min-w-0 gap-4 md:grid-cols-2 lg:grid-cols-3';
 
@@ -227,20 +235,22 @@ export function MultiProviderOverview() {
             onChange={selectRange}
           />
         </header>
-        <Section title="Pool quota usage">
-          <div className={poolGridClass}>
-            {providers.map((provider) => (
-              <ProviderPoolCard
-                compact
-                hasSubscription={hasSubscription(provider)}
-                key={provider}
-                provider={provider}
-                rangeSecs={TIME_PRESET_SECONDS[range]}
-                retention={poolRetention}
-              />
-            ))}
-          </div>
-        </Section>
+        {poolProviders.length > 0 ? (
+          <Section title="Pool quota usage">
+            <div className={poolGridClass}>
+              {poolProviders.map((provider) => (
+                <ProviderPoolCard
+                  compact
+                  hasSubscription={hasSubscription(provider)}
+                  key={provider}
+                  provider={provider}
+                  rangeSecs={TIME_PRESET_SECONDS[range]}
+                  retention={poolRetention}
+                />
+              ))}
+            </div>
+          </Section>
+        ) : null}
         <PrincipalUsageSection
           principalNames={principalNames}
           providers={providers}

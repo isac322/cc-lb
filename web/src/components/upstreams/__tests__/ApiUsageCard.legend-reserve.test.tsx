@@ -13,6 +13,7 @@ import { ApiUsageCard } from '../ApiUsageCard';
 afterEach(cleanup);
 
 const baseProps = {
+  provider: 'anthropic' as const,
   range: '24h' as const,
   onRangeChange: () => {},
   metric: 'tokens' as const,

@@ -954,15 +954,19 @@ async fn build_principal_chains_with_scope(
                             || principal.allowed_upstreams.contains(&upstream.id))
                 })
                 .collect();
-            let providers: Vec<Provider> =
-                [Provider::Anthropic, Provider::Openai, Provider::Gemini]
-                    .into_iter()
-                    .filter(|provider| {
-                        allowed_upstreams
-                            .iter()
-                            .any(|record| record.kind.provider() == *provider)
-                    })
-                    .collect();
+            let providers: Vec<Provider> = [
+                Provider::Anthropic,
+                Provider::Openai,
+                Provider::Gemini,
+                Provider::Xai,
+            ]
+            .into_iter()
+            .filter(|provider| {
+                allowed_upstreams
+                    .iter()
+                    .any(|record| record.kind.provider() == *provider)
+            })
+            .collect();
             let router_entries =
                 take_chain_entries(&mut chain_entries, principal.id, PluginSlotKind::Router);
             let shape_entries =
@@ -1143,6 +1147,7 @@ fn wire_provider(provider: Provider) -> cc_lb_plugin_wire::schema::ProviderFamil
         Provider::Anthropic => cc_lb_plugin_wire::schema::ProviderFamily::Anthropic,
         Provider::Openai => cc_lb_plugin_wire::schema::ProviderFamily::Openai,
         Provider::Gemini => cc_lb_plugin_wire::schema::ProviderFamily::Gemini,
+        Provider::Xai => cc_lb_plugin_wire::schema::ProviderFamily::Xai,
     }
 }
 
@@ -1151,6 +1156,7 @@ fn domain_provider(family: cc_lb_plugin_wire::schema::ProviderFamily) -> Provide
         cc_lb_plugin_wire::schema::ProviderFamily::Anthropic => Provider::Anthropic,
         cc_lb_plugin_wire::schema::ProviderFamily::Openai => Provider::Openai,
         cc_lb_plugin_wire::schema::ProviderFamily::Gemini => Provider::Gemini,
+        cc_lb_plugin_wire::schema::ProviderFamily::Xai => Provider::Xai,
     }
 }
 
@@ -1194,7 +1200,12 @@ fn declared_shape_providers(
     {
         return shape_providers_from_hook_metadata(&inspection.metadata.hooks);
     }
-    vec![Provider::Anthropic, Provider::Openai, Provider::Gemini]
+    vec![
+        Provider::Anthropic,
+        Provider::Openai,
+        Provider::Gemini,
+        Provider::Xai,
+    ]
 }
 
 fn take_chain_entries(
@@ -1425,6 +1436,7 @@ async fn apply_upstreams(
             UpstreamKind::AnthropicOauth
                 | UpstreamKind::OpenaiOauth
                 | UpstreamKind::GeminiOauth
+                | UpstreamKind::XaiOauth
                 | UpstreamKind::VertexCredential
         );
         let mut last_apply_error = if is_oauth {
@@ -1488,6 +1500,7 @@ async fn apply_upstreams(
                                     UpstreamKind::AnthropicOauth
                                         | UpstreamKind::OpenaiOauth
                                         | UpstreamKind::GeminiOauth
+                                        | UpstreamKind::XaiOauth
                                 )
                                 .then_some(upstream.oauth_token_generation),
                                 ..UpstreamStatusUpdate::default()
@@ -1654,6 +1667,7 @@ impl DbCompositeSignerFactory {
                 UpstreamKind::AnthropicApiKey
                 | UpstreamKind::OpenaiApiKey
                 | UpstreamKind::GeminiApiKey
+                | UpstreamKind::XaiApiKey
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential => {
                     if let Ok(signer) = build_static_signer_for_record(
@@ -1666,7 +1680,7 @@ impl DbCompositeSignerFactory {
                         prebuilt_static_signers.insert(record.id, signer);
                     }
                 }
-                UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+                UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
                     if let Some(encrypted) = record.oauth_credentials.as_ref()
                         && let Ok(tokens) = encrypted.decrypt(&aead, record.id.as_bytes())
                         && let Ok(signer) = build_subscription_signer_with_policy(
@@ -1683,7 +1697,7 @@ impl DbCompositeSignerFactory {
                             // state before view publication, so failed or superseded view builds
                             // cannot retarget live requests using the active view.
                             prebuilt_subscription_signers.insert(record.id, (tokens, signer));
-                        } else if tokens.never_refresh {
+                        } else if tokens.never_refresh || record.kind == UpstreamKind::XaiOauth {
                             prebuilt_static_signers.insert(
                                 record.id,
                                 Arc::new(PersistedAccessOnlySubscriptionSigner {
@@ -1807,14 +1821,10 @@ impl DbCompositeSignerFactory {
         record: &UpstreamRecord,
         refresh_handle: Arc<dyn cc_lb_signer_anthropic_oauth::LazyRefreshHandle>,
     ) -> Arc<dyn Signer> {
-        let attempted_access_token = RwLock::new(secrecy::SecretString::new(
-            state
-                .read()
-                .access_token
-                .expose_secret()
-                .to_owned()
-                .into_boxed_str(),
-        ));
+        let attempted_access_token = {
+            let state = state.read();
+            RwLock::new((state.access_token.clone(), state.oauth_token_generation))
+        };
         Arc::new(RefreshingSubscriptionSigner {
             state,
             attempted_access_token,
@@ -1885,11 +1895,12 @@ fn build_static_signer_for_record(
                 )?,
             ))
         }
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey => {
+        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey => {
             let api_key = resolve_api_key(aead, record).map_err(|reason| {
                 let provider = match record.kind {
                     UpstreamKind::OpenaiApiKey => "openai",
                     UpstreamKind::GeminiApiKey => "gemini",
+                    UpstreamKind::XaiApiKey => "xai",
                     _ => unreachable!("provider arm restricts upstream kind"),
                 };
                 SignerError::MissingCredentials {
@@ -1915,6 +1926,7 @@ fn build_static_signer_for_record(
             let kind = match record.kind {
                 UpstreamKind::OpenaiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Openai,
                 UpstreamKind::GeminiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Gemini,
+                UpstreamKind::XaiApiKey => cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
                 _ => unreachable!("provider arm restricts upstream kind"),
             };
             Ok(Arc::new(
@@ -1991,7 +2003,10 @@ fn build_static_signer_for_record(
                 VertexCredentialSource::Bearer(source),
             )))
         }
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::AnthropicOauth => {
+        UpstreamKind::OpenaiOauth
+        | UpstreamKind::GeminiOauth
+        | UpstreamKind::AnthropicOauth
+        | UpstreamKind::XaiOauth => {
             unreachable!("static signer builder called for oauth upstream")
         }
     }
@@ -2191,6 +2206,7 @@ impl SignerFactory for DbCompositeSignerFactory {
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential => build_static_signer_for_record(
                 record,
@@ -2199,7 +2215,7 @@ impl SignerFactory for DbCompositeSignerFactory {
                 &self.inner.token_registry,
                 &self.inner.vertex_status_sink,
             ),
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
                 if record.oauth_credentials.is_some()
                     && let Some(refresh_handle) = self.inner.lazy_refresher.clone()
                     && let Some(state) = self
@@ -2274,7 +2290,7 @@ impl SignerFactory for DbCompositeSignerFactory {
                         &self.inner.antigravity_config,
                     )?;
                     Ok(self.make_refreshing_subscription_signer(state, record, refresh_handle))
-                } else if tokens.never_refresh {
+                } else if tokens.never_refresh || record.kind == UpstreamKind::XaiOauth {
                     Ok(Arc::new(PersistedAccessOnlySubscriptionSigner {
                         signer,
                         store: self.inner.upstream_store.clone(),
@@ -2432,8 +2448,16 @@ fn build_subscription_signer_with_policy(
             let signer = signer.with_catalog_endpoint(catalog_target.endpoint());
             Ok(Arc::new(signer))
         }
+        UpstreamKind::XaiOauth => Ok(Arc::new(
+            cc_lb_signer_anthropic_key::XaiSubscriptionSigner::new(
+                tokens.access_token.as_str(),
+                tokens.expires_at_unix_secs,
+                tokens.never_refresh || !refreshing,
+                clock,
+            )?,
+        )),
         _ => Err(SignerError::SigningFailed {
-            reason: "subscription signer requires OpenAI or Gemini OAuth".to_owned(),
+            reason: "subscription signer requires OpenAI, Gemini, or xAI OAuth".to_owned(),
         }),
     }
 }
@@ -2593,7 +2617,7 @@ fn scrub_subscription_secrets<'a>(
 
 struct RefreshingSubscriptionSigner {
     state: Arc<RwLock<SubscriptionSignerState>>,
-    attempted_access_token: RwLock<secrecy::SecretString>,
+    attempted_access_token: RwLock<(secrecy::SecretString, u64)>,
     record: UpstreamRecord,
     store: Arc<dyn UpstreamStore>,
     aead: Arc<AeadService>,
@@ -2618,7 +2642,7 @@ impl RefreshingSubscriptionSigner {
             })?;
         if !matches!(
             record.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
         ) || record.deleted_at_unix_secs.is_some()
         {
             return Err(SignerError::MissingCredentials {
@@ -2762,9 +2786,11 @@ impl RefreshingSubscriptionSigner {
         Ok(signer)
     }
 
-    fn set_attempted_access_token(&self, access_token: &str) {
-        *self.attempted_access_token.write() =
-            secrecy::SecretString::new(access_token.to_owned().into_boxed_str());
+    fn set_attempted_access_token(&self, access_token: &str, generation: u64) {
+        *self.attempted_access_token.write() = (
+            secrecy::SecretString::new(access_token.to_owned().into_boxed_str()),
+            generation,
+        );
     }
 
     async fn refresh(&self, force: bool) -> Result<(Arc<dyn Signer>, Option<u64>), SignerError> {
@@ -2783,8 +2809,8 @@ impl RefreshingSubscriptionSigner {
         }
         let usable = tokens.expires_at_unix_secs > unix_secs(self.clock.now()).saturating_add(30);
         if usable {
-            let stored_token_is_newer =
-                tokens.access_token.as_str() != self.attempted_access_token.read().expose_secret();
+            let stored_token_is_newer = tokens.access_token.as_str()
+                != self.attempted_access_token.read().0.expose_secret();
             let (
                 state_matches_stored,
                 state_is_usable,
@@ -2805,7 +2831,10 @@ impl RefreshingSubscriptionSigner {
             };
             if stored_token_is_newer {
                 if state_matches_stored && state_target_matches {
-                    self.set_attempted_access_token(&tokens.access_token);
+                    self.set_attempted_access_token(
+                        &tokens.access_token,
+                        record.oauth_token_generation,
+                    );
                     let forced = state_forced_generation
                         .filter(|generation| *generation == record.oauth_token_generation);
                     return Ok((current_signer, forced));
@@ -2818,7 +2847,10 @@ impl RefreshingSubscriptionSigner {
                     Some(&self.antigravity_config),
                     true,
                 )?;
-                self.set_attempted_access_token(&tokens.access_token);
+                self.set_attempted_access_token(
+                    &tokens.access_token,
+                    record.oauth_token_generation,
+                );
                 return Ok((
                     self.update_state(
                         signer,
@@ -2832,7 +2864,10 @@ impl RefreshingSubscriptionSigner {
             }
             if !force && state_is_usable {
                 if state_target_matches {
-                    self.set_attempted_access_token(&tokens.access_token);
+                    self.set_attempted_access_token(
+                        &tokens.access_token,
+                        record.oauth_token_generation,
+                    );
                     return Ok((current_signer, None));
                 }
                 let signer = build_subscription_signer_with_policy(
@@ -2843,7 +2878,10 @@ impl RefreshingSubscriptionSigner {
                     Some(&self.antigravity_config),
                     true,
                 )?;
-                self.set_attempted_access_token(&tokens.access_token);
+                self.set_attempted_access_token(
+                    &tokens.access_token,
+                    record.oauth_token_generation,
+                );
                 return Ok((
                     self.update_state(
                         signer,
@@ -2877,7 +2915,7 @@ impl RefreshingSubscriptionSigner {
             true,
         )?;
         let forced_generation = force.then_some(record.oauth_token_generation);
-        self.set_attempted_access_token(&tokens.access_token);
+        self.set_attempted_access_token(&tokens.access_token, record.oauth_token_generation);
         Ok((
             self.update_state(
                 signer,
@@ -2899,14 +2937,14 @@ impl Signer for RefreshingSubscriptionSigner {
         capability: &mut SigningCapability,
     ) -> Result<SignedRequest, SignerError> {
         let retry_shape = shaped.clone();
-        let (signer, token) = {
+        let (signer, attempted) = {
             let state = self.state.read();
             (
-                state.signer.clone(),
-                state.access_token.expose_secret().to_owned(),
+                Arc::clone(&state.signer),
+                (state.access_token.clone(), state.oauth_token_generation),
             )
         };
-        self.set_attempted_access_token(&token);
+        *self.attempted_access_token.write() = attempted;
         match signer.sign(shaped, capability).await {
             Ok(signed) => Ok(signed),
             Err(SignerError::ExpiredToken { .. }) => {
@@ -2917,7 +2955,27 @@ impl Signer for RefreshingSubscriptionSigner {
         }
     }
 
-    async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+    async fn on_unauthorized(&self, err: &UpstreamError) -> RetryDecision {
+        let xai = self.record.kind == UpstreamKind::XaiOauth;
+        let attempted_generation = xai.then(|| self.attempted_access_token.read().1);
+        if let Some(generation) = attempted_generation
+            && matches!(
+                err,
+                UpstreamError::Unauthorized {
+                    status: http::StatusCode::BAD_REQUEST,
+                    ..
+                }
+            )
+        {
+            persist_subscription_unauthorized(
+                self.store.as_ref(),
+                self.record.id,
+                generation,
+                "xai_bad_request",
+            )
+            .await;
+            return RetryDecision::Fail;
+        }
         match self.refresh(true).await {
             Ok((signer, oauth_token_generation)) => RetryDecision::Refresh {
                 new_signer: Arc::new(PersistedRefreshedSubscriptionSigner {
@@ -2925,10 +2983,22 @@ impl Signer for RefreshingSubscriptionSigner {
                     state: self.state.clone(),
                     store: self.store.clone(),
                     upstream_id: self.record.id,
-                    oauth_token_generation,
+                    oauth_token_generation: oauth_token_generation
+                        .or_else(|| xai.then(|| self.attempted_access_token.read().1)),
                 }),
             },
-            Err(_) => RetryDecision::Fail,
+            Err(_) => {
+                if let Some(generation) = attempted_generation {
+                    persist_subscription_unauthorized(
+                        self.store.as_ref(),
+                        self.record.id,
+                        generation,
+                        "xai_unauthorized_refresh_failed",
+                    )
+                    .await;
+                }
+                RetryDecision::Fail
+            }
         }
     }
 
@@ -2936,6 +3006,7 @@ impl Signer for RefreshingSubscriptionSigner {
         let attempted = self
             .attempted_access_token
             .read()
+            .0
             .expose_secret()
             .to_owned();
         let state = self.state.read();
@@ -2975,6 +3046,9 @@ fn upstream_matches(record: &UpstreamRecord, upstream: &Upstream) -> bool {
                 | UpstreamKind::VertexApiKey
                 | UpstreamKind::VertexCredential,
             Upstream::GeminiDirect { .. }
+        ) | (
+            UpstreamKind::XaiApiKey | UpstreamKind::XaiOauth,
+            Upstream::XaiDirect { .. }
         )
     )
 }
@@ -3092,6 +3166,7 @@ mod tests {
         let provider_name = match provider {
             cc_lb_plugin_wire::schema::ProviderFamily::Openai => "openai",
             cc_lb_plugin_wire::schema::ProviderFamily::Gemini => "gemini",
+            cc_lb_plugin_wire::schema::ProviderFamily::Xai => "xai",
             cc_lb_plugin_wire::schema::ProviderFamily::Anthropic => "anthropic",
         };
         let plugin_name = if noop {
@@ -3837,6 +3912,7 @@ mod tests {
                     Provider::Anthropic => cc_lb_domain::UpstreamKind::AnthropicApiKey,
                     Provider::Openai => cc_lb_domain::UpstreamKind::OpenaiOauth,
                     Provider::Gemini => cc_lb_domain::UpstreamKind::GeminiApiKey,
+                    Provider::Xai => cc_lb_domain::UpstreamKind::XaiApiKey,
                 },
                 subscription_quotas: Vec::new(),
                 observed_at_unix_secs: 1,
@@ -5382,7 +5458,11 @@ mod tests {
         let (_dir, storage) = storage_fixture(26).await;
         let stored = create_upstream(&storage, "access-only-expiry").await;
         let aead = Arc::new(AeadService::from_master_key([19; 32]));
-        for kind in [UpstreamKind::OpenaiOauth, UpstreamKind::GeminiOauth] {
+        for kind in [
+            UpstreamKind::OpenaiOauth,
+            UpstreamKind::GeminiOauth,
+            UpstreamKind::XaiOauth,
+        ] {
             let clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
             let mut record = stored.clone();
             record.kind = kind;
@@ -5412,6 +5492,7 @@ mod tests {
             let upstream = match kind {
                 UpstreamKind::OpenaiOauth => Upstream::OpenaiDirect { base_url: None },
                 UpstreamKind::GeminiOauth => Upstream::GeminiDirect { base_url: None },
+                UpstreamKind::XaiOauth => Upstream::XaiDirect { base_url: None },
                 _ => return Err("unexpected provider kind".into()),
             };
             let signer = factory.build(&upstream).await?;
@@ -6479,6 +6560,86 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn xai_oauth_refreshes_before_signing_and_latches_retry_rejection_without_another_refresh()
+     {
+        let (_dir, storage) = storage_fixture(48).await;
+        let aead = Arc::new(AeadService::from_master_key([19; 32]));
+        let clock: cc_lb_clock::ClockHandle = Arc::new(TestClock::new_at_secs(1_700_000_000));
+        let record = oauth_record(
+            &storage,
+            &aead,
+            "xai-refresh-and-terminal-rejection",
+            UpstreamKind::XaiOauth,
+            expired_tokens(),
+            None,
+        )
+        .await;
+        let upstream_id = record.id;
+        let handle = Arc::new(DynamicRefreshHandle {
+            storage: storage.clone(),
+            aead: aead.clone(),
+            refreshed_access_token: "refreshed-test-token".to_owned(),
+            calls: AtomicUsize::new(0),
+            fail: false,
+            gate: None,
+        });
+        let signer = refreshing_factory(
+            record,
+            storage.clone(),
+            aead,
+            handle.clone(),
+            clock,
+            &cc_lb_config::Config::default(),
+        )
+        .build(&Upstream::XaiDirect { base_url: None })
+        .await
+        .expect("xAI signer");
+        let signed = cc_lb_upstream::sign_request(signer.as_ref(), shaped_request())
+            .await
+            .expect("xAI pre-expiry refresh and sign");
+        assert_eq!(
+            signed.headers()[http::header::AUTHORIZATION],
+            "Bearer refreshed-test-token"
+        );
+        assert_eq!(
+            signed.headers()["x-grok-client-version"],
+            cc_lb_signer_anthropic_key::XAI_GROK_CLIENT_VERSION
+        );
+        assert_eq!(handle.calls.load(Ordering::SeqCst), 1);
+
+        let RetryDecision::Refresh { new_signer } = signer
+            .on_unauthorized(&UpstreamError::Unauthorized {
+                status: http::StatusCode::UNAUTHORIZED,
+                body: None,
+            })
+            .await
+        else {
+            panic!("xAI 401 must refresh for one retry");
+        };
+        let retry = cc_lb_upstream::sign_request(new_signer.as_ref(), shaped_request())
+            .await
+            .unwrap();
+        assert_eq!(
+            retry.headers()[http::header::AUTHORIZATION],
+            "Bearer refreshed-test-token"
+        );
+        assert_eq!(handle.calls.load(Ordering::SeqCst), 2);
+        let credential_rejection = UpstreamError::Unauthorized {
+            status: http::StatusCode::BAD_REQUEST,
+            body: None,
+        };
+        new_signer
+            .on_retry_unauthorized(&credential_rejection)
+            .await;
+        assert_eq!(handle.calls.load(Ordering::SeqCst), 2);
+        let stored = UpstreamStore::get_by_id(storage.as_ref(), upstream_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.last_apply_error.as_deref(), Some("status_401"));
+    }
+
+    #[tokio::test]
     async fn dynamic_factory_pre_send_refresh_then_unauthorized_forces_second_refresh() {
         let (_dir, storage) = storage_fixture(48).await;
         let aead = Arc::new(AeadService::from_master_key([19; 32]));
@@ -7178,8 +7339,9 @@ mod tests {
             antigravity_config: Default::default(),
             refresh_handle: handle.clone(),
             refresh_locks: Arc::new(Default::default()),
-            attempted_access_token: RwLock::new(secrecy::SecretString::new(
-                "gemini-tok-gen1".to_owned().into_boxed_str(),
+            attempted_access_token: RwLock::new((
+                secrecy::SecretString::new("gemini-tok-gen1".to_owned().into_boxed_str()),
+                record_v1.oauth_token_generation,
             )),
         };
         let returned_signer = stale_refresh_handle
@@ -8471,7 +8633,12 @@ mod tests {
         );
         assert_eq!(
             declared_shape_providers(&empty_meta, b"corrupt-wasm"),
-            vec![Provider::Anthropic, Provider::Openai, Provider::Gemini],
+            vec![
+                Provider::Anthropic,
+                Provider::Openai,
+                Provider::Gemini,
+                Provider::Xai
+            ],
             "unknown metadata plus uninspectable bytes must still fail closed across all providers"
         );
     }

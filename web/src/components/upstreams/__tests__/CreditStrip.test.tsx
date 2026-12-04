@@ -41,6 +41,7 @@ describe('CreditStrip pricing availability', () => {
     (_name, priced, unpriced, unmetered, cost, figure, caption) => {
       const { container } = render(
         <CreditStrip
+          provider="anthropic"
           month={{
             ...month,
             tokens: 0,
@@ -71,6 +72,7 @@ describe('CreditStrip pricing availability', () => {
   ] as const)('shows %s without a false zero', (state, caption) => {
     const { container } = render(
       <CreditStrip
+        provider="anthropic"
         month={{ ...month, pricing_completeness: state }}
         provenance={provenance}
         isLoading={false}
@@ -85,6 +87,7 @@ describe('CreditStrip pricing availability', () => {
   it('qualifies partial month spend', () => {
     const { container } = render(
       <CreditStrip
+        provider="anthropic"
         month={{
           ...month,
           cost_usd_micros: 2_500_000,
@@ -104,6 +107,7 @@ describe('CreditStrip pricing availability', () => {
     (pricing_completeness) => {
       const { container } = render(
         <CreditStrip
+          provider="anthropic"
           month={{ ...month, pricing_completeness }}
           provenance={provenance}
           isLoading={false}
@@ -117,6 +121,7 @@ describe('CreditStrip pricing availability', () => {
   it('leaves provider-reported figures unchanged even if classification is supplied', () => {
     const { container } = render(
       <CreditStrip
+        provider="anthropic"
         month={{
           ...month,
           pricing_completeness: 'unpriced' as PricingCompleteness,

@@ -6,7 +6,7 @@ use cc_lb_aead::AeadService;
 use cc_lb_clock::ClockHandle;
 use cc_lb_control::{DynamicViewHolder, PromptCacheObservationSinkLike, UpstreamRateLimitCache};
 use cc_lb_runtime_wasmtime::WasmtimeRuntime;
-use cc_lb_storage_api::{PluginSlotKind, StorageResult, UpstreamRecord, upstream::UpstreamKind};
+use cc_lb_storage_api::{PluginSlotKind, StorageResult, UpstreamRecord};
 use parking_lot::{Mutex, RwLock};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -538,17 +538,10 @@ fn upstream_revision_material(record: &UpstreamRecord) -> (Uuid, u64) {
     // A runtime refresh failure that requires an operator reconnect is a
     // status write without NOTIFY; fold it in so the periodic reconcile
     // rebuilds the view and routing stops picking the dead OAuth account.
-    let reconnect_required = match record.kind {
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
-            cc_lb_oauth_protocol::refresh_requires_reconnect(record.last_apply_error.as_deref())
-        }
-        UpstreamKind::VertexCredential => {
-            cc_lb_domain::vertex::vertex_credential_requires_replacement(
-                record.last_apply_error.as_deref(),
-            )
-        }
-        _ => false,
-    };
+    let reconnect_required = cc_lb_storage_api::credential_failure_is_terminal(
+        record.kind,
+        record.last_apply_error.as_deref(),
+    );
     let material = if reconnect_required {
         xxh3_64_with_seed(&material.to_le_bytes(), RECONNECT_REQUIRED_SEED)
     } else {

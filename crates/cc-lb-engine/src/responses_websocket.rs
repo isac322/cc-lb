@@ -24,6 +24,7 @@ use crate::downstream_stream_drop_guard::record_stream_termination_metric;
 use crate::lifecycle::{
     AuthLimitSubject, Lifecycle, PromptCacheObservationContext, WebSocketTurnOwner,
 };
+use crate::provider_capability::{ProviderCapability, UsageShape};
 use crate::request_context::RequestContext;
 use cc_lb_domain::{CacheBreakpoint, Principal};
 
@@ -928,6 +929,7 @@ pub struct PreparedWsConnectJob {
     frame: Bytes,
     body: Arc<Value>,
     codex_backend: bool,
+    capability: ProviderCapability,
     reject_exhausted: bool,
     expected_principal_id: String,
     expected_key_id: String,
@@ -978,6 +980,7 @@ impl PreparedWsConnectJob {
                 self.candidate.upstream_id,
                 self.codex_backend,
                 self.reject_exhausted,
+                self.capability,
             )
             .await?;
         if let (Some(deferred_ctx), Some(reservation_id)) = (
@@ -1005,6 +1008,7 @@ impl PreparedWsConnectJob {
                 &self.sign_headers,
                 &self.candidate,
                 self.query.as_deref(),
+                self.capability,
             )
             .await?;
         Ok(SignedWsConnection {
@@ -1043,6 +1047,7 @@ pub struct ResponsesWebSocketGateway {
     connection_lanes: HashMap<u64, Option<String>>,
     session_upstream: Option<Uuid>,
     session_oauth: bool,
+    xai_connection: Option<(u64, Uuid)>,
     session_rate_limited_upstreams: HashSet<Uuid>,
     connection_signers: HashMap<u64, Arc<dyn Signer>>,
     successors: HashMap<String, u64>,
@@ -1077,6 +1082,7 @@ impl ResponsesWebSocketGateway {
             connection_lanes: HashMap::new(),
             session_upstream: None,
             session_oauth: false,
+            xai_connection: None,
             session_rate_limited_upstreams: HashSet::new(),
             connections: HashMap::new(),
             connection_oauth: HashMap::new(),
@@ -1108,6 +1114,26 @@ impl ResponsesWebSocketGateway {
         self.provider = provider;
         self
     }
+
+    fn is_xai(&self) -> bool {
+        self.provider == Some(cc_lb_domain::Provider::Xai)
+    }
+
+    fn capability(&self) -> ProviderCapability {
+        if self.is_xai() {
+            ProviderCapability::XaiResponses
+        } else {
+            ProviderCapability::OpenaiResponses
+        }
+    }
+
+    fn request_path(&self) -> &'static str {
+        if self.is_xai() {
+            "/xai/v1/responses"
+        } else {
+            "/v1/responses"
+        }
+    }
     pub fn with_codex_backend(mut self, codex_backend: bool) -> Self {
         self.codex_backend = codex_backend;
         self
@@ -1125,14 +1151,14 @@ impl ResponsesWebSocketGateway {
     }
 
     pub fn reject_authentication(&self, error: &BuiltinAuthError) -> WebSocketError {
-        let (observer, _) = self.lifecycle.websocket_observer("/v1/responses");
+        let (observer, _) = self.lifecycle.websocket_observer(self.request_path());
         if let Some(observer) = observer.as_ref() {
             observer.mark_authn_reached();
         }
         let _ = crate::authn_rail::reject_unauthenticated_for_route(
             error,
             &http::Method::GET,
-            "/v1/responses",
+            self.request_path(),
             self.provider,
             observer.as_ref(),
         );
@@ -1144,7 +1170,7 @@ impl ResponsesWebSocketGateway {
     }
 
     pub fn reject_protocol(&self, error: &WebSocketError) {
-        let (observer, _) = self.lifecycle.websocket_observer("/v1/responses");
+        let (observer, _) = self.lifecycle.websocket_observer(self.request_path());
         if let Some(observer) = observer.as_ref() {
             observer.mark_authn_reached();
             observer.set_protocol(cc_lb_request_log::RequestProtocol::Websocket);
@@ -1165,15 +1191,16 @@ impl ResponsesWebSocketGateway {
             .as_ref()
             .ok()
             .and_then(|body| body.get("type").and_then(Value::as_str));
-        let repeated_steer = kind_str == Some("response.steer")
+        let repeated_steer = !self.is_xai()
+            && kind_str == Some("response.steer")
             && body.as_ref().ok().is_some_and(|body| {
                 body.get("previous_response_id")
                     .and_then(Value::as_str)
                     .is_some_and(|parent| self.successor_for_parent(parent).is_some())
             });
-        let is_interrupt = kind_str == Some("response.interrupt");
+        let is_interrupt = !self.is_xai() && kind_str == Some("response.interrupt");
         let control_without_turn = repeated_steer || is_interrupt;
-        let (observer, request_id) = self.lifecycle.websocket_observer("/v1/responses");
+        let (observer, request_id) = self.lifecycle.websocket_observer(self.request_path());
         let mut auth_info = observer
             .as_ref()
             .map(|_| self.lifecycle.websocket_auth_info(&auth));
@@ -1232,7 +1259,7 @@ impl ResponsesWebSocketGateway {
                 "WebSocket client message requires a type",
             )
         })?;
-        if kind == "response.steer" {
+        if !self.is_xai() && kind == "response.steer" {
             return self
                 .admit_steer(
                     auth,
@@ -1245,7 +1272,7 @@ impl ResponsesWebSocketGateway {
                 )
                 .await;
         }
-        if kind == "response.interrupt" {
+        if !self.is_xai() && kind == "response.interrupt" {
             return self.admit_interrupt(auth, frame, body);
         }
         if kind != "response.create" {
@@ -1257,7 +1284,13 @@ impl ResponsesWebSocketGateway {
             };
             return Err(WebSocketError::new(400, "invalid_request_error", message));
         }
-        let lane = stream_id(&body)?;
+        // xAI handles one turn at a time on a single socket. A client field
+        // named stream_id does not create another lane or alter its wire bytes.
+        let lane = if self.is_xai() {
+            None
+        } else {
+            stream_id(&body)?
+        };
         let previous = body
             .get("previous_response_id")
             .and_then(Value::as_str)
@@ -1360,10 +1393,13 @@ impl ResponsesWebSocketGateway {
         }
         let body = Arc::new(body);
         let routing_owner = match owner.as_ref() {
-            Some(owner) if is_prewarm_body(&owner.body) => {
+            Some(owner) if !self.is_xai() && is_prewarm_body(&owner.body) => {
                 WebSocketTurnOwner::PrewarmResponse(owner.upstream_id)
             }
             Some(owner) => WebSocketTurnOwner::Response(owner.upstream_id),
+            None if let Some((_, upstream_id)) = self.xai_connection => {
+                WebSocketTurnOwner::Response(upstream_id)
+            }
             None => self
                 .session_oauth
                 .then_some(self.session_upstream)
@@ -1386,6 +1422,7 @@ impl ResponsesWebSocketGateway {
                 observer,
                 request_id,
                 self.codex_backend,
+                self.capability(),
                 session_unpinned,
                 other_turns_active,
                 &self.session_rate_limited_upstreams,
@@ -2128,6 +2165,25 @@ impl ResponsesWebSocketGateway {
         turn_id: u64,
         fail_on_budget: bool,
     ) -> Result<Option<WebSocketDispatch>, WebSocketError> {
+        if let Some((connection_id, upstream_id)) = self.xai_connection
+            && let Some(turn) = self.turns.get_mut(&turn_id)
+        {
+            // Turns queued before the first upstream handshake must also use the
+            // original socket. Revalidation checks their request against its owner.
+            turn.pinned = Some((connection_id, upstream_id));
+            turn.connection_id = Some(connection_id);
+            return Ok(Some(WebSocketDispatch {
+                turn_id,
+                frame: turn.frame.clone(),
+                connection_id: Some(connection_id),
+                has_explicit_affinity: true,
+                candidates: Vec::new(),
+                stream_id: None,
+                control: false,
+                prefer_api_key_on_final_attempt: false,
+                is_failover_recovery: false,
+            }));
+        }
         let Some((should_reapply_pin, turn_lane, has_explicit_affinity)) =
             self.turns.get(&turn_id).map(|turn| {
                 (
@@ -2307,6 +2363,7 @@ impl ResponsesWebSocketGateway {
                 candidate.upstream_id,
                 self.codex_backend,
                 reject_exhausted,
+                self.capability(),
             )
             .await
     }
@@ -2453,6 +2510,7 @@ impl ResponsesWebSocketGateway {
             frame: turn_frame,
             body: turn_body,
             codex_backend: self.codex_backend,
+            capability: self.capability(),
             reject_exhausted,
             expected_principal_id,
             expected_key_id,
@@ -2502,6 +2560,9 @@ impl ResponsesWebSocketGateway {
         turn_id: u64,
         upstream_id: Uuid,
     ) -> Result<(), WebSocketError> {
+        if self.is_xai() {
+            return Ok(());
+        }
         let (auth, frame, request_id, observer, turn_body_tier, old_charge) = {
             let turn = self.turns.get(&turn_id).ok_or_else(|| {
                 WebSocketError::new(
@@ -2675,6 +2736,11 @@ impl ResponsesWebSocketGateway {
             self.session_oauth = true;
         }
         self.connections.entry(connection_id).or_insert(upstream_id);
+        let is_xai = self.is_xai();
+        if is_xai {
+            self.xai_connection
+                .get_or_insert((connection_id, upstream_id));
+        }
         if let Some(turn) = self.turns.get_mut(&turn_id) {
             turn.prepared.oauth_transport = is_oauth;
             turn.prepared.store = turn.prepared.explicit_store.unwrap_or(!is_oauth);
@@ -2698,14 +2764,14 @@ impl ResponsesWebSocketGateway {
                 turn.prepared.route_info.upstream_id = upstream_id;
                 turn.prepared.route_info.upstream_name = upstream_name.to_owned();
                 turn.prepared.route_info.routing_trace = None;
-                turn.prepared.route_info.upstream_kind = Some(
-                    if is_oauth {
-                        "openai_oauth"
-                    } else {
-                        "openai_api_key"
-                    }
-                    .to_owned(),
-                );
+                let upstream_kind = if is_xai {
+                    self.lifecycle.xai_websocket_upstream_kind(upstream_id)
+                } else if is_oauth {
+                    Some("openai_oauth")
+                } else {
+                    Some("openai_api_key")
+                };
+                turn.prepared.route_info.upstream_kind = upstream_kind.map(str::to_owned);
                 turn.prepared.route_info.route_ms = None;
                 turn.prepared.route_info.predicted_cache_read_tokens = None;
                 turn.prepared.route_info.matched_v3_cache_key = None;
@@ -2781,6 +2847,16 @@ impl ResponsesWebSocketGateway {
             .with_stream(turn.lane.clone())
             .with_turn_id(turn_id));
         }
+        if self.is_xai()
+            && turn.prepared.has_explicit_affinity
+            && turn.initial_selected_upstream_id != Some(upstream_id)
+        {
+            return Err(WebSocketError::new(
+                409,
+                "upstream_affinity_unavailable",
+                "provider state belongs to a different upstream",
+            ));
+        }
         if turn.pinned.is_some_and(|(connection, upstream)| {
             existing_connection_id.is_some_and(|conn| conn != connection) || upstream_id != upstream
         }) {
@@ -2819,6 +2895,7 @@ impl ResponsesWebSocketGateway {
                         owner,
                         self.codex_backend,
                         true,
+                        self.capability(),
                     )
                     .await
                     .is_ok()
@@ -2855,6 +2932,7 @@ impl ResponsesWebSocketGateway {
                 upstream_id,
                 self.codex_backend,
                 reject_exhausted,
+                self.capability(),
             )
             .await
             .map_err(|error| error.with_stream(turn.lane.clone()))?;
@@ -3185,6 +3263,16 @@ impl ResponsesWebSocketGateway {
         }
     }
 
+    fn sent_xai_turn(&self, connection_id: u64) -> Option<u64> {
+        // xAI can reuse a response ID across continuations. Attribute frames
+        // to the serial turn already sent on this connection.
+        let turn_id = self.lanes.get(&None)?.active?;
+        self.turns
+            .get(&turn_id)
+            .is_some_and(|turn| turn.connection_id == Some(connection_id) && turn.sent)
+            .then_some(turn_id)
+    }
+
     fn resolve_provider_turn_id(
         &self,
         connection_id: u64,
@@ -3232,46 +3320,52 @@ impl ResponsesWebSocketGateway {
     }
 
     fn observe_provider_metrics(&mut self, connection_id: u64, frame: &Bytes) -> Option<u64> {
-        let bounded = |value: Option<sonic_rs::LazyValue<'_>>, max_len| {
-            value.and_then(|value| {
-                let value = value.as_str()?;
-                (!value.is_empty() && value.len() <= max_len).then(|| value.to_owned())
-            })
-        };
-        let lane = bounded(sonic_rs::get_from_slice(frame, &["stream_id"]).ok(), 256);
-        let response_id = bounded(
-            sonic_rs::get_from_slice(frame, &["response", "id"]).ok(),
-            512,
-        )
-        .or_else(|| bounded(sonic_rs::get_from_slice(frame, &["response_id"]).ok(), 512));
-        let parent_response_id = bounded(
-            sonic_rs::get_from_slice(frame, &["response", "previous_response_id"]).ok(),
-            512,
-        )
-        .or_else(|| {
-            bounded(
-                sonic_rs::get_from_slice(frame, &["steer", "previous_response_id"]).ok(),
+        let (turn_id, lane, response_id) = if self.is_xai() {
+            (self.sent_xai_turn(connection_id)?, None, None)
+        } else {
+            let bounded = |value: Option<sonic_rs::LazyValue<'_>>, max_len| {
+                value.and_then(|value| {
+                    let value = value.as_str()?;
+                    (!value.is_empty() && value.len() <= max_len).then(|| value.to_owned())
+                })
+            };
+            let lane = bounded(sonic_rs::get_from_slice(frame, &["stream_id"]).ok(), 256);
+            let response_id = bounded(
+                sonic_rs::get_from_slice(frame, &["response", "id"]).ok(),
                 512,
             )
-        });
-        let is_error = sonic_rs::get_from_slice(frame, &["type"])
-            .is_ok_and(|value| value.as_str() == Some("error"));
-        if let Some(id) = response_id.as_deref()
-            && !self.pending_error_terminals.contains_key(id)
-            && !self.turns.values().any(|turn| {
-                turn.connection_id == Some(connection_id) && turn.response_id.as_deref() == Some(id)
-            })
-            && self.is_retired_terminal(connection_id, &lane, id)
-        {
-            return None;
-        }
-        let turn_id = self.resolve_provider_turn_id(
-            connection_id,
-            response_id.as_deref(),
-            parent_response_id.as_deref(),
-            lane.as_deref(),
-            is_error,
-        )?;
+            .or_else(|| bounded(sonic_rs::get_from_slice(frame, &["response_id"]).ok(), 512));
+            let parent_response_id = bounded(
+                sonic_rs::get_from_slice(frame, &["response", "previous_response_id"]).ok(),
+                512,
+            )
+            .or_else(|| {
+                bounded(
+                    sonic_rs::get_from_slice(frame, &["steer", "previous_response_id"]).ok(),
+                    512,
+                )
+            });
+            let is_error = sonic_rs::get_from_slice(frame, &["type"])
+                .is_ok_and(|value| value.as_str() == Some("error"));
+            if let Some(id) = response_id.as_deref()
+                && !self.pending_error_terminals.contains_key(id)
+                && !self.turns.values().any(|turn| {
+                    turn.connection_id == Some(connection_id)
+                        && turn.response_id.as_deref() == Some(id)
+                })
+                && self.is_retired_terminal(connection_id, &lane, id)
+            {
+                return None;
+            }
+            let turn_id = self.resolve_provider_turn_id(
+                connection_id,
+                response_id.as_deref(),
+                parent_response_id.as_deref(),
+                lane.as_deref(),
+                is_error,
+            )?;
+            (turn_id, lane, response_id)
+        };
         if let Some(turn) = self.turns.get_mut(&turn_id)
             && turn.connection_id == Some(connection_id)
             && turn.sent
@@ -3397,17 +3491,28 @@ impl ResponsesWebSocketGateway {
         text: bool,
         relay_pool: &WsRelayPoolSnapshot,
     ) -> Result<WebSocketEventResult, WebSocketError> {
-        let public_frame = self.oauth_public_frame(connection_id, frame);
-        let processing_frame = if self.codex_backend {
-            self.native_observation_frame(connection_id, frame)
+        let is_xai = self.is_xai();
+        let public_frame = if is_xai {
+            None
         } else {
-            public_frame.clone().unwrap_or_else(|| frame.clone())
+            self.oauth_public_frame(connection_id, frame)
         };
-        let quota_turn = self.observe_provider_metrics(connection_id, &processing_frame);
+        let native_frame = self
+            .codex_backend
+            .then(|| self.native_observation_frame(connection_id, frame));
+        let processing_frame = native_frame
+            .as_ref()
+            .or(public_frame.as_ref())
+            .unwrap_or(frame);
+        let quota_turn = self.observe_provider_metrics(connection_id, processing_frame);
         if public_frame.as_ref().is_some_and(Bytes::is_empty) {
             return Ok(WebSocketEventResult::default());
         }
-        let transformed = self.transform_provider_frame(connection_id, &processing_frame);
+        let transformed = if is_xai {
+            Ok((None, None))
+        } else {
+            self.transform_provider_frame(connection_id, processing_frame)
+        };
         let transformed_frames = transformed
             .as_ref()
             .ok()
@@ -3415,7 +3520,7 @@ impl ResponsesWebSocketGateway {
         let mut result = self
             .observe_provider_message(
                 connection_id,
-                &processing_frame,
+                processing_frame,
                 frame,
                 text,
                 public_frame.as_ref(),
@@ -3688,15 +3793,11 @@ impl ResponsesWebSocketGateway {
     ) -> Result<WebSocketEventResult, WebSocketError> {
         // A borrowed lazy discriminator is the only work for deltas. It does
         // not construct a Value, copy payload bytes, or record observations.
+        let is_xai = self.is_xai();
+        let capability = self.capability();
         let kind = {
-            let event_type = sonic_rs::get_from_slice(frame, &["type"]).map_err(|_| {
-                WebSocketError::new(
-                    502,
-                    "invalid_upstream_response",
-                    "Upstream WebSocket event has no valid type",
-                )
-            })?;
-            match event_type.as_str() {
+            let event_type = sonic_rs::get_from_slice(frame, &["type"]);
+            match event_type.as_ref().ok().and_then(|value| value.as_str()) {
                 Some("response.created") => "response.created",
                 Some("response.queued") => "response.queued",
                 Some("response.in_progress") => "response.in_progress",
@@ -3705,6 +3806,11 @@ impl ResponsesWebSocketGateway {
                 Some("response.incomplete") => "response.incomplete",
                 Some("response.output_item.done") => "response.output_item.done",
                 Some("error") => "error",
+                Some(
+                    "api_error"
+                    | "websocket_connection_limit_reached"
+                    | "previous_response_not_found",
+                ) if is_xai => "error",
                 Some("response.steer.accepted") => "response.steer.accepted",
                 Some("response.steer.pending") => "response.steer.pending",
                 Some("response.steer.failed") => "response.steer.failed",
@@ -3795,11 +3901,23 @@ impl ResponsesWebSocketGateway {
                         ..Default::default()
                     });
                 }
+                None if is_xai
+                    && sonic_rs::get_from_slice(frame, &["error"])
+                        .is_ok_and(|error| error.is_object()) =>
+                {
+                    // Use the regular turn error path for xAI's nested
+                    // error envelope without changing its wire bytes.
+                    "error"
+                }
                 None => {
                     return Err(WebSocketError::new(
                         502,
                         "invalid_upstream_response",
-                        "Upstream event type is not a string",
+                        if event_type.is_err() {
+                            "Upstream WebSocket event has no valid type"
+                        } else {
+                            "Upstream event type is not a string"
+                        },
                     ));
                 }
             }
@@ -3818,16 +3936,25 @@ impl ResponsesWebSocketGateway {
                 "Upstream control is not valid JSON",
             )
         })?;
-        let lane = stream_id(&value).map_err(|_| {
-            WebSocketError::new(
-                502,
-                "invalid_upstream_response",
-                "Upstream control carries an invalid stream_id",
-            )
-        })?;
+        let lane = if is_xai {
+            None
+        } else {
+            stream_id(&value).map_err(|_| {
+                WebSocketError::new(
+                    502,
+                    "invalid_upstream_response",
+                    "Upstream control carries an invalid stream_id",
+                )
+            })?
+        };
         if kind == "error"
-            && value.pointer("/error/code").and_then(Value::as_str)
+            && (value.pointer("/error/code").and_then(Value::as_str)
                 == Some("websocket_connection_limit_reached")
+                || (is_xai
+                    && ["type", "code"].iter().any(|key| {
+                        value.get(*key).and_then(Value::as_str)
+                            == Some("websocket_connection_limit_reached")
+                    })))
         {
             return Err(WebSocketError::new(
                 400,
@@ -3842,10 +3969,14 @@ impl ResponsesWebSocketGateway {
             return self.steering_event(connection_id, kind, &value, lane);
         }
         let response = value.get("response");
-        let response_id = response
-            .and_then(|response| response.get("id"))
-            .and_then(Value::as_str)
-            .or_else(|| value.get("response_id").and_then(Value::as_str));
+        let response_id = if is_xai && kind == "error" {
+            None
+        } else {
+            response
+                .and_then(|response| response.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| value.get("response_id").and_then(Value::as_str))
+        };
         let terminal = matches!(
             kind,
             "response.completed" | "response.failed" | "response.incomplete" | "error"
@@ -3858,7 +3989,8 @@ impl ResponsesWebSocketGateway {
             )
             .with_stream(lane));
         }
-        if terminal
+        if !is_xai
+            && terminal
             && let Some(id) = response_id
             && !self.pending_error_terminals.contains_key(id)
             && !self.turns.values().any(|turn| {
@@ -3868,16 +4000,20 @@ impl ResponsesWebSocketGateway {
         {
             return Ok(WebSocketEventResult::default());
         }
-        let parent_response_id = response
-            .and_then(|response| response.get("previous_response_id"))
-            .and_then(Value::as_str);
-        let turn_id = self.resolve_provider_turn_id(
-            connection_id,
-            response_id,
-            parent_response_id,
-            lane.as_deref(),
-            kind == "error",
-        );
+        let turn_id = if is_xai {
+            self.sent_xai_turn(connection_id)
+        } else {
+            let parent_response_id = response
+                .and_then(|response| response.get("previous_response_id"))
+                .and_then(Value::as_str);
+            self.resolve_provider_turn_id(
+                connection_id,
+                response_id,
+                parent_response_id,
+                lane.as_deref(),
+                kind == "error",
+            )
+        };
         let turn = turn_id.and_then(|id| self.turns.get(&id));
         if turn.is_none()
             && terminal
@@ -3995,6 +4131,7 @@ impl ResponsesWebSocketGateway {
                             None,
                             stored,
                             &[],
+                            capability,
                         )
                         .await
                     {
@@ -4044,6 +4181,12 @@ impl ResponsesWebSocketGateway {
                 turn.connection_id == Some(connection_id) && turn.lane == lane && turn.sent
             })
         {
+            if is_xai {
+                return Ok(WebSocketEventResult {
+                    forward: true,
+                    ..Default::default()
+                });
+            }
             return Err(WebSocketError::new(
                 502,
                 "unattributed_upstream_error",
@@ -4183,7 +4326,8 @@ impl ResponsesWebSocketGateway {
                 }
             }
         }
-        let rate_limited_upstream = (kind == "error"
+        let rate_limited_upstream = (!is_xai
+            && kind == "error"
             && transform_error.is_none()
             && turn.response_id.is_none()
             && !turn.response_created
@@ -4319,37 +4463,51 @@ impl ResponsesWebSocketGateway {
                         "Response identity has no response object",
                     )
                 })?;
-                let principal_id = turn.auth.principal_id().to_owned();
-                let body = turn.body.clone();
-                let oauth_transport = turn.prepared.oauth_transport;
-                let oauth_compat = turn.prepared.oauth_compat;
-                let echo_metadata = turn.echo_metadata.clone();
-                let previous = turn.previous_response_id.clone();
-                if let Some(turn) = self.turns.get_mut(&turn_id) {
-                    turn.previous_response_id = None;
+                if !is_xai {
+                    let principal_id = turn.auth.principal_id().to_owned();
+                    let body = turn.body.clone();
+                    let oauth_transport = turn.prepared.oauth_transport;
+                    let oauth_compat = turn.prepared.oauth_compat;
+                    let echo_metadata = turn.echo_metadata.clone();
+                    let previous = turn.previous_response_id.clone();
+                    if let Some(turn) = self.turns.get_mut(&turn_id) {
+                        turn.previous_response_id = None;
+                    }
+                    self.collect_owner(previous.as_deref());
+                    self.bind_owner(
+                        id,
+                        ResponseOwner {
+                            connection_id,
+                            upstream_id,
+                            turn_id,
+                            principal_id,
+                            body,
+                            lane: lane.clone(),
+                            oauth_transport,
+                            oauth_compat,
+                            echo_metadata,
+                            terminal_delivery: TerminalDelivery::None,
+                            evicted_for_continuation: false,
+                        },
+                        &lane,
+                    )?;
                 }
-                self.collect_owner(previous.as_deref());
-                self.bind_owner(
-                    id,
-                    ResponseOwner {
-                        connection_id,
-                        upstream_id,
-                        turn_id,
-                        principal_id,
-                        body,
-                        lane: lane.clone(),
-                        oauth_transport,
-                        oauth_compat,
-                        echo_metadata,
-                        terminal_delivery: TerminalDelivery::None,
-                        evicted_for_continuation: false,
-                    },
-                    &lane,
-                )?;
                 let turn = self
                     .turns
                     .get_mut(&turn_id)
                     .expect("admitted turn remains owned during binding");
+                if is_xai {
+                    if id.len() > self.byte_cap.saturating_sub(self.used_bytes) {
+                        return Err(WebSocketError::new(
+                            503,
+                            "overloaded_error",
+                            "WebSocket session buffer capacity exceeded",
+                        )
+                        .with_turn_id(turn_id));
+                    }
+                    self.used_bytes += id.len();
+                    turn.charged_bytes += id.len();
+                }
                 turn.response_id = Some(id.to_owned());
                 if kind == "response.created" {
                     turn.response_created = true;
@@ -4376,7 +4534,8 @@ impl ResponsesWebSocketGateway {
             ServiceTierMergePolicy::Standard
         };
         if let Some(response) = response
-            && let Some((mut usage, complete)) = observed_response_usage(response, tier_policy)
+            && let Some((mut usage, complete)) =
+                observed_response_usage_for_shape(response, tier_policy, capability.usage_shape())
         {
             let byte_cap = self.byte_cap;
             let (usage_overflow, usage_lane, usage_response_id) = {
@@ -4421,7 +4580,9 @@ impl ResponsesWebSocketGateway {
         }
         // Later snapshots and item.done can introduce reusable reasoning even
         // when the response id itself belongs only to this live connection.
-        if response.is_some() || kind == "response.output_item.done" {
+        if !(is_xai && kind == "error")
+            && (response.is_some() || kind == "response.output_item.done")
+        {
             let (auth, upstream_id, stored, pending_keys) = {
                 let turn = self.turns.get_mut(&turn_id).expect("admitted turn exists");
                 let upstream_id = turn.upstream_id.ok_or_else(|| {
@@ -4464,6 +4625,7 @@ impl ResponsesWebSocketGateway {
                         .flatten(),
                     stored,
                     &pending_keys,
+                    capability,
                 )
                 .await
                 .map_err(|error| error.with_stream(lane.clone()).with_turn_id(turn_id))?;
@@ -4494,14 +4656,15 @@ impl ResponsesWebSocketGateway {
             if let Some(resp_id) = bound_response_id.as_deref()
                 && let Some(owner) = self.owners.get_mut(resp_id)
             {
-                if kind == "error" && transform_error.is_none() {
+                if !is_xai && kind == "error" && transform_error.is_none() {
                     owner.terminal_delivery =
                         TerminalDelivery::ErrorAwaitingResponseFailed { missing_status };
                 } else {
                     owner.terminal_delivery = TerminalDelivery::ResponseTerminalDelivered;
                 }
             }
-            if kind == "error"
+            if !is_xai
+                && kind == "error"
                 && transform_error.is_none()
                 && let Some(resp_id) = bound_response_id
             {
@@ -4517,9 +4680,18 @@ impl ResponsesWebSocketGateway {
                 self.finish_turn(turn_id, Some(error));
             } else {
                 let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
-                let (failure, incomplete_reason) =
-                    classify_terminal_frame(kind, &value, &lane, signer);
-                if failure.is_none()
+                let (failure, incomplete_reason) = classify_terminal_frame(
+                    if is_xai && kind == "error" {
+                        value.get("type").and_then(Value::as_str).unwrap_or(kind)
+                    } else {
+                        kind
+                    },
+                    &value,
+                    &lane,
+                    signer,
+                );
+                if !is_xai
+                    && failure.is_none()
                     && matches!(kind, "response.completed" | "response.incomplete")
                     && let Some(turn) = self.turns.get(&turn_id)
                     && let Some(upstream_id) = turn.upstream_id
@@ -5024,6 +5196,8 @@ impl ResponsesWebSocketGateway {
                     .then_some(turn.matched_funding)
                     .flatten();
                     cc_lb_pricing::PricingContext::openai_subscription(matched_funding)
+                } else if self.is_xai() {
+                    cc_lb_pricing::PricingContext::Unpriced
                 } else {
                     cc_lb_pricing::PricingContext::Api
                 };
@@ -5054,13 +5228,15 @@ impl ResponsesWebSocketGateway {
                 );
             }
         }
-        self.collect_owner(turn.previous_response_id.as_deref());
-        self.collect_owner(turn.response_id.as_deref());
-        if let (Some(connection_id), Some(response_id)) =
-            (turn.connection_id, turn.response_id.take())
-            && self.connections.contains_key(&connection_id)
-        {
-            self.record_retired_terminal(connection_id, turn.lane.clone(), response_id);
+        if !self.is_xai() {
+            self.collect_owner(turn.previous_response_id.as_deref());
+            self.collect_owner(turn.response_id.as_deref());
+            if let (Some(connection_id), Some(response_id)) =
+                (turn.connection_id, turn.response_id.take())
+                && self.connections.contains_key(&connection_id)
+            {
+                self.record_retired_terminal(connection_id, turn.lane.clone(), response_id);
+            }
         }
         // Retain only bounded, connection-local most-recent control metadata.
         // Other stored ids resolve through the existing durable affinity store.
@@ -5991,16 +6167,31 @@ impl ResponsesWebSocketGateway {
         emitted
     }
 
+    /// xAI connection-owned state cannot move to a replacement socket.
+    pub fn closes_with_upstream(&self, connection_id: u64) -> bool {
+        self.xai_connection
+            .is_some_and(|(id, _)| id == connection_id)
+    }
+
+    /// Whether the relay has lost the provider connection that owns this session.
+    pub fn pinned_upstream_lost(&self) -> bool {
+        self.xai_connection
+            .is_some_and(|(id, _)| !self.connections.contains_key(&id))
+    }
+
     pub fn connection_closed(&mut self, connection_id: u64, reason: &str) -> WebSocketEventResult {
         self.connections.remove(&connection_id);
         self.connection_lanes.remove(&connection_id);
         self.connection_oauth.remove(&connection_id);
         self.retired_terminals
             .retain(|(conn, _, _)| *conn != connection_id);
+        let closes_session = self.closes_with_upstream(connection_id);
         let turn_ids: Vec<_> = self
             .turns
             .iter()
-            .filter_map(|(id, turn)| (turn.connection_id == Some(connection_id)).then_some(*id))
+            .filter_map(|(id, turn)| {
+                (closes_session || turn.connection_id == Some(connection_id)).then_some(*id)
+            })
             .collect();
         let mut result = WebSocketEventResult::default();
         for id in turn_ids {
@@ -6121,6 +6312,7 @@ impl ResponsesWebSocketGateway {
         self.connection_oauth.clear();
         self.connection_signers.clear();
         self.session_upstream = None;
+        self.xai_connection = None;
         self.session_oauth = false;
         self.session_rate_limited_upstreams.clear();
         self.successors.clear();
@@ -6531,6 +6723,14 @@ fn observed_response_usage(
     response: &Value,
     policy: ServiceTierMergePolicy,
 ) -> Option<(UsageCounts, bool)> {
+    observed_response_usage_for_shape(response, policy, UsageShape::OpenaiResponses)
+}
+
+fn observed_response_usage_for_shape(
+    response: &Value,
+    policy: ServiceTierMergePolicy,
+    shape: UsageShape,
+) -> Option<(UsageCounts, bool)> {
     let reported = response
         .get("usage")
         .or_else(|| {
@@ -6544,12 +6744,8 @@ fn observed_response_usage(
     if input.is_none() && output.is_none() {
         return None;
     }
-    let mut usage = observe_non_stream_json_value_for_shape_with_policy(
-        response,
-        crate::provider_capability::UsageShape::OpenaiResponses,
-        policy,
-    )
-    .usage;
+    let mut usage =
+        observe_non_stream_json_value_for_shape_with_policy(response, shape, policy).usage;
     if policy == ServiceTierMergePolicy::Standard
         && let Some(tier) = response
             .get("service_tier")

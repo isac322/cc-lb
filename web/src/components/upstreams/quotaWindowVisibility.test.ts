@@ -109,6 +109,43 @@ describe('selectVisibleGraphWindows', () => {
     expect(result).toEqual(['5h']);
   });
 
+  it('shows only xAI windows with readings in quota rows and history', () => {
+    const weekly = snap({
+      window: 'xai_weekly',
+      utilization: 0,
+      observed_at_unix_millis: 1_500_000,
+    });
+    const monthWithoutReading = snap({
+      window: 'xai_monthly',
+      utilization: null,
+      observed_at_unix_millis: 1_500_000,
+    });
+    const latestWindows = [weekly, monthWithoutReading];
+    expect(
+      selectQuotaCardSnapshots({ latestWindows, provider: 'xai' }),
+    ).toEqual([weekly]);
+    const weeklySeries = series(weekly.window, [1200]);
+    expect(
+      selectVisibleGraphWindows({
+        latestWindows,
+        series: [weeklySeries, series(monthWithoutReading.window, [1200])],
+        sinceUnixSecs,
+      }),
+    ).toEqual([weekly.window]);
+    expect(
+      selectVisibleGraphWindows({
+        latestWindows,
+        series: [
+          {
+            ...weeklySeries,
+            buckets: [{ bucket_start_unix_secs: 1200, utilization_last: null }],
+          },
+        ],
+        sinceUnixSecs,
+      }),
+    ).toEqual([]);
+  });
+
   it('hides a window whose latest observation predates since', () => {
     const result = selectVisibleGraphWindows({
       latestWindows: [snap({ window: '5h', observed_at_unix_millis: 900_000 })],

@@ -19,6 +19,10 @@ The [consistency contract](/docs/reference/source/consistency-contract/) lists w
 | Status | `GET /admin/v1/status`, `GET /admin/v1/export` |
 
 
+### xAI upstream kinds
+
+Create or update `xai_api_key` with `api_key_value`; it defaults to `https://api.x.ai/`. Create `xai_oauth` through the Grok device sign-in flow below or provide `oauth_tokens` on create or update. OAuth defaults to `https://cli-chat-proxy.grok.com/` and accepts a per-upstream `base_url` override. Filter upstreams by `providers=xai`. Neither kind supports warm-up. See the [xAI endpoint reference](/docs/reference/source/runtime-management/#xai-endpoint-reference) for host and credential behavior.
+
 ### Upstream Vertex fields
 
 `POST /admin/v1/upstreams` accepts `UpstreamCreateBody`. `PUT
@@ -62,7 +66,9 @@ Every mutating request should use the current ETag or revision when the endpoint
 
 ## OAuth flow
 
-OAuth draft start accepts `{ "provider": "anthropic" | "openai" | "gemini", "flow": "device_code" | "browser" }`. Omitting `provider` keeps Anthropic compatibility; omitting `flow` uses OpenAI's device-code flow. The browser flow is supported for OpenAI and Gemini. Paste-code providers return `flow: "paste_code"` and an `authorize_url`. OpenAI device start returns `flow: "device_code"`, a verification URL, one-time user code, polling interval, and expiry. OpenAI browser start returns `flow: "paste_code"`, `provider: "openai"`, `authorize_url`, and `state_token`; Gemini browser start returns `flow: "browser"`, `provider: "gemini"`, `authorize_url`, and `state_token`.
+OAuth draft start accepts `provider` values `anthropic`, `openai`, `gemini`, or `xai`. Omitting `provider` keeps Anthropic compatibility. OpenAI defaults to `device_code`; OpenAI and Gemini also support `browser`. Paste-code providers return `flow: "paste_code"` and an `authorize_url`. OpenAI browser start returns `flow: "paste_code"`, `provider: "openai"`, `authorize_url`, and `state_token`; Gemini browser start returns `flow: "browser"`, `provider: "gemini"`, `authorize_url`, and `state_token`.
+
+For xAI, `POST /admin/v1/oauth/draft/start` accepts `{"provider":"xai","flow":"device_code"}`. xAI supports device code only; it does not support browser callbacks. The response includes `flow: "device_code"`, `state_token`, `verification_url`, `user_code`, `poll_interval_secs`, and `expires_at_unix_secs`. Open the verification URL, enter the user code if prompted, and poll the draft completion endpoint with `state_token` until authorized.
 
 Complete accepts `{ "state_token", "code" }` for paste flows. For OpenAI browser flow, `code` may be the full `http://localhost:1455/auth/callback?...` address copied from the browser or a bare authorization code. For Gemini browser flow, `code` may be the full `http://localhost:51121/oauth-callback?...` address or a bare authorization code. A callback URL with a different `state` returns `400 { "error": "state_mismatch" }`. OpenAI device completion may return `202` with `{ "status": "pending", "poll_interval_secs" }` until the account is authorized, then returns the credential metadata used by `from-oauth-draft`.
 

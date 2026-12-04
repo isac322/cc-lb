@@ -6,8 +6,8 @@ use cc_lb_aead::{AeadService, OAuthTokenBundle};
 use cc_lb_config::AnthropicOAuthConfig;
 use cc_lb_oauth_protocol::{
     ANTIGRAVITY_OAUTH_USER_AGENT, GeminiOAuthOperation, GeminiOAuthProfile, TokenEndpointResponse,
-    parse_token_endpoint_response, refresh_token_form_body, refresh_token_json_body,
-    resolve_gemini_oauth_target,
+    XAI_OAUTH_TOKEN_URL, parse_token_endpoint_response, refresh_token_form_body,
+    refresh_token_json_body, resolve_gemini_oauth_target, xai_refresh_token_form_body,
 };
 use cc_lb_scheduler::error::{Result as SchedulerResult, SchedulerError};
 use cc_lb_storage_api::UpstreamRecord;
@@ -42,6 +42,7 @@ pub(super) type JsonHttpClient = Client<hyper_rustls::HttpsConnector<HttpConnect
 #[cfg(test)]
 tokio::task_local! {
     static DENIED_TOKEN_REFRESH_CALLS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+    static XAI_TEST_TOKEN_ENDPOINT: url::Url;
 }
 
 #[cfg(test)]
@@ -50,6 +51,23 @@ pub(super) async fn with_denied_token_refresh<F: Future>(
     future: F,
 ) -> F::Output {
     DENIED_TOKEN_REFRESH_CALLS.scope(calls, future).await
+}
+
+#[cfg(test)]
+pub(super) async fn with_xai_test_token_endpoint<F: Future>(endpoint: Url, future: F) -> F::Output {
+    XAI_TEST_TOKEN_ENDPOINT.scope(endpoint, future).await
+}
+
+#[cfg(test)]
+pub(super) fn spawn_with_xai_test_endpoint<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    match XAI_TEST_TOKEN_ENDPOINT.try_with(Clone::clone) {
+        Ok(url) => tokio::spawn(XAI_TEST_TOKEN_ENDPOINT.scope(url, future)),
+        Err(_) => tokio::spawn(future),
+    }
 }
 
 pub(super) struct UsageFetchResponse {
@@ -144,6 +162,11 @@ pub(super) fn build_refresh_request(
             "application/json",
             refresh_token_json_body(OPENAI_CODEX_CLIENT_ID, refresh_token),
         ),
+        cc_lb_storage_api::upstream::UpstreamKind::XaiOauth => (
+            XAI_OAUTH_TOKEN_URL,
+            "application/x-www-form-urlencoded",
+            xai_refresh_token_form_body(refresh_token),
+        ),
         cc_lb_storage_api::upstream::UpstreamKind::GeminiOauth => {
             let (client_id, client_secret, token_url) = match oauth_profile {
                 cc_lb_oauth_protocol::GeminiOAuthProfile::Antigravity => {
@@ -180,6 +203,12 @@ pub(super) fn build_refresh_request(
             ));
         }
     };
+    #[cfg(test)]
+    let override_url = (token_url == XAI_OAUTH_TOKEN_URL)
+        .then(|| XAI_TEST_TOKEN_ENDPOINT.try_with(Clone::clone).ok())
+        .flatten();
+    #[cfg(test)]
+    let token_url = override_url.as_ref().map_or(token_url, Url::as_str);
     Request::post(token_url)
         .header(http::header::CONTENT_TYPE, content_type)
         .header(http::header::CONTENT_LENGTH, body.len().to_string())
@@ -662,6 +691,14 @@ pub(super) fn upstream_base_url(upstream: &UpstreamRecord) -> SchedulerResult<Ur
             )
             .map(|target| target.base)
             .map_err(|error| SchedulerError::Job(error.to_string()));
+        }
+        cc_lb_storage_api::upstream::UpstreamKind::XaiApiKey
+        | cc_lb_storage_api::upstream::UpstreamKind::XaiOauth => {
+            return cc_lb_providers::builtin_provider_registry()
+                .auth_kind_for_upstream_kind(upstream.kind)
+                .ok_or_else(|| SchedulerError::Job("missing xAI auth kind".to_owned()))?
+                .default_base_url_parsed()
+                .map_err(|error| SchedulerError::Job(error.to_string()));
         }
         cc_lb_storage_api::upstream::UpstreamKind::GeminiApiKey
         | cc_lb_storage_api::upstream::UpstreamKind::VertexApiKey

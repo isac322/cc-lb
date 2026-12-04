@@ -460,7 +460,7 @@ async fn realtime_and_live_reject_authentication_before_upgrade_or_connect() {
                 assert!(body["error"]["code"].is_u64());
                 assert!(body["error"]["status"].is_string());
             }
-            cc_lb_domain::Provider::Anthropic => unreachable!("fixture covers both routes"),
+            cc_lb_domain::Provider::Anthropic | cc_lb_domain::Provider::Xai => unreachable!("fixture covers both routes"),
         }
         assert!(
             listener.accept().now_or_never().is_none(),

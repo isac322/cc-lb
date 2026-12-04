@@ -338,6 +338,50 @@ async fn update_split(
     }
     if let Some(oauth_tokens) = oauth_tokens {
         upsert_split_oauth_token_in_tx(&mut tx, id, &oauth_tokens).await?;
+        let replaced_at =
+            i64::try_from(cc_lb_clock::unix_millis(storage.clock.now())).unwrap_or(i64::MAX);
+        // Use the ordinary checkpoint vocabulary with a reserved ID and no
+        // utilization. This ends carry-forward even for an earlier period.
+        sqlx::query(
+            "INSERT INTO upstream_subscription_quota_checkpoints_v1
+                (upstream_id, \"window\", source, changed_at_unix_millis, sample_id,
+                 semantic_fingerprint, sample_kind, ingested_at_unix_millis)
+             SELECT q.upstream_id, q.\"window\", q.source,
+                    GREATEST($2, q.observed_at_unix_millis, (
+                        SELECT MAX(c.changed_at_unix_millis)
+                        FROM upstream_subscription_quota_checkpoints_v1 c
+                        WHERE c.upstream_id = q.upstream_id AND c.\"window\" = q.\"window\" AND c.source = q.source
+                    )), $3, $4, 'sample', $2
+             FROM upstream_subscription_quota_latest_v1 q
+             WHERE q.upstream_id = $1 AND q.source = 'api'
+               AND q.\"window\" IN ('xai_weekly','xai_monthly')
+               AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = $1 AND kind = 'xai_oauth')
+               AND (SELECT c.sample_id FROM upstream_subscription_quota_checkpoints_v1 c
+                    WHERE c.upstream_id = q.upstream_id AND c.\"window\" = q.\"window\" AND c.source = q.source
+                    ORDER BY c.changed_at_unix_millis DESC, c.sample_id DESC LIMIT 1) <> $3
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(id)
+        .bind(replaced_at)
+        .bind(cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID)
+        .bind(&[0_u8; 32][..])
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        sqlx::query(
+            "UPDATE upstream_subscription_quota_latest_v1
+             SET sample_kind = 'absent', utilization = NULL, status = NULL, resets_at_unix_secs = NULL,
+                 observed_at_unix_millis = GREATEST(observed_at_unix_millis, $2), sample_id = $3
+             WHERE upstream_id = $1 AND source = 'api'
+               AND \"window\" IN ('xai_weekly','xai_monthly')
+               AND EXISTS (SELECT 1 FROM upstream_spec_v1 WHERE id = $1 AND kind = 'xai_oauth')",
+        )
+        .bind(id)
+        .bind(replaced_at)
+        .bind(cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID)
+        .execute(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
         changed = true;
     }
     if let Some(generation) = oauth_token_generation {
@@ -1114,6 +1158,8 @@ fn parse_kind(value: String) -> StorageResult<UpstreamKind> {
         "gemini_oauth" => Ok(UpstreamKind::GeminiOauth),
         "vertex_api_key" => Ok(UpstreamKind::VertexApiKey),
         "vertex_credential" => Ok(UpstreamKind::VertexCredential),
+        "xai_api_key" => Ok(UpstreamKind::XaiApiKey),
+        "xai_oauth" => Ok(UpstreamKind::XaiOauth),
         other => Err(StorageError::Corrupted {
             message: format!("invalid upstream kind {other}"),
         }),

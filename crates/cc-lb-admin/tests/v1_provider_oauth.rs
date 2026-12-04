@@ -13,8 +13,8 @@ use cc_lb_aead::{AeadEncryptedField, AeadService, OAuthTokenBundle};
 use cc_lb_clock::{ClockHandle, TestClock};
 use cc_lb_config::{AntigravityOAuthConfig, Config, GeminiOAuthConfig, OpenAiOAuthConfig};
 use cc_lb_storage_api::{
-    OAuthTokensCreate, UpstreamCreate, UpstreamKind, UpstreamRecord, UpstreamStore,
-    UpstreamSubscriptionMetadataStore,
+    AuditActorFields, OAuthPkceStore, OAuthTokensCreate, StoredOAuthPkceFlow, UpstreamCreate,
+    UpstreamKind, UpstreamRecord, UpstreamStore, UpstreamSubscriptionMetadataStore,
 };
 use cc_lb_storage_sqlite::SqliteStorage;
 use http_body_util::BodyExt;
@@ -301,6 +301,667 @@ async fn openai_device_local_expiry_does_not_poll_provider() {
             .iter()
             .all(|request| request.url.path() != "/device/token")
     );
+}
+
+#[tokio::test]
+async fn xai_device_expiry_does_not_delete_draft() {
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let state_token = "fixture-xai-draft";
+    let payload = json!({
+        "provider": "xai",
+        "created_at_unix_secs": NOW,
+        "initiated_by": AuditActorFields::system("fixture"),
+        "target": {"PendingDraft": {"completed": null}},
+        "device": {
+            "device_auth_id": "fixture-device",
+            "user_code": "FIXTURE",
+            "poll_interval_secs": 5,
+            "expires_at_unix_secs": NOW + 60,
+            "next_poll_at_unix_secs": NOW + 64
+        }
+    });
+    let flow = StoredOAuthPkceFlow {
+        state_token: state_token.to_owned(),
+        encrypted_payload: AeadEncryptedField::encrypt(
+            &fixture.aead,
+            &payload,
+            state_token.as_bytes(),
+        )
+        .expect("seal fixture draft")
+        .ciphertext()
+        .to_vec(),
+        created_at_unix_secs: NOW,
+        expires_at_unix_secs: NOW + 900,
+    };
+    fixture
+        .storage
+        .put_pkce_flow(&flow)
+        .await
+        .expect("store draft");
+    fixture.clock.advance_secs(60);
+
+    let (status, body) = fixture
+        .complete(&json!({"state_token": state_token}), None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["poll_interval_secs"], 4);
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(state_token, NOW + 60)
+            .await
+            .expect("read claimed draft"),
+        Some(flow.clone()),
+        "local expiry must not interrupt an active poll"
+    );
+    fixture.clock.advance_secs(4);
+
+    let (status, body) = fixture
+        .complete(&json!({"state_token": state_token}), None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "device_code_expired");
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(state_token, NOW + 64)
+            .await
+            .expect("read draft"),
+        Some(flow),
+        "terminal poll must leave the stored draft untouched"
+    );
+}
+
+async fn store_completed_xai_draft(fixture: &Fixture) -> StoredOAuthPkceFlow {
+    let state_token = "fixture-completed-xai-draft";
+    let tokens = AeadEncryptedField::encrypt(
+        &fixture.aead,
+        &OAuthTokenBundle {
+            access_token: "fixture-xai-access".to_owned(),
+            refresh_token: "fixture-xai-refresh".to_owned(),
+            expires_at_unix_secs: NOW + 3600,
+            refresh_token_expires_at_unix_secs: None,
+            account_id: Some("fixture-xai-subject".to_owned()),
+            project_id: None,
+            oauth_profile: Default::default(),
+            scopes: Vec::new(),
+            never_refresh: false,
+        },
+        Uuid::nil().as_bytes(),
+    )
+    .expect("seal fixture credentials");
+    let payload = json!({
+        "provider": "xai",
+        "created_at_unix_secs": NOW,
+        "initiated_by": AuditActorFields::system("fixture"),
+        "target": {"PendingDraft": {"completed": {
+            "encrypted_tokens": tokens,
+            "subscription_metadata_record": {
+                "upstream_id": Uuid::nil(),
+                "observed_at_unix_millis": NOW * 1000
+            },
+            "organization_metadata_record": null,
+            "fetched_at_unix_secs": NOW
+        }}}
+    });
+    let flow = StoredOAuthPkceFlow {
+        state_token: state_token.to_owned(),
+        encrypted_payload: AeadEncryptedField::encrypt(
+            &fixture.aead,
+            &payload,
+            state_token.as_bytes(),
+        )
+        .expect("seal fixture draft")
+        .ciphertext()
+        .to_vec(),
+        created_at_unix_secs: NOW,
+        expires_at_unix_secs: NOW + 900,
+    };
+    fixture
+        .storage
+        .put_pkce_flow(&flow)
+        .await
+        .expect("store draft");
+    flow
+}
+
+#[tokio::test]
+async fn xai_created_draft_exposes_provider_plan_team_and_monthly_credit_observations() {
+    let mock = MockServer::start().await;
+    for (path_name, query, body) in [
+        (
+            "/v1/settings",
+            None,
+            json!({"subscription_tier_display": "SuperGrok Plus"}),
+        ),
+        (
+            "/v1/user",
+            Some(("include", "subscription")),
+            json!({
+                "email": "operator@example.test", "firstName": "Avery", "lastName": "Lee",
+                "teamName": "Sample Team", "teamRole": "MEMBER", "subscriptionTier": "SuperGrokPlus",
+                "privateField": "do-not-return",
+            }),
+        ),
+        (
+            "/v1/billing",
+            Some(("format", "credits")),
+            json!({"config": {
+                "creditUsagePercent": 14.0,
+                "currentPeriod": {"type": "USAGE_PERIOD_TYPE_MONTHLY", "end": "2026-12-04T22:32:08.993+00:00"},
+                "productUsage": [{"product": "GrokBuild", "usagePercent": 8}],
+                "prepaidBalance": {"val": -1234}, "onDemandUsed": {}, "onDemandCap": {"val": 5000},
+            }}),
+        ),
+    ] {
+        let request = Mock::given(method("GET"))
+            .and(path(path_name))
+            .and(header("authorization", "Bearer fixture-xai-access"))
+            .and(header(
+                "x-grok-client-version",
+                cc_lb_oauth_protocol::XAI_GROK_CLIENT_VERSION,
+            ))
+            .and(header("x-xai-token-auth", "xai-grok-cli"));
+        let request = match query {
+            Some((key, value)) => request.and(wiremock::matchers::query_param(key, value)),
+            None => request,
+        };
+        request
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .expect(1)
+            .mount(&mock)
+            .await;
+    }
+    let fixture = Fixture::new(&mock).await;
+    let draft = store_completed_xai_draft(&fixture).await;
+    let (status, created) = fixture
+        .post(
+            "/admin/v1/upstreams/from-oauth-draft",
+            json!({"state_token": draft.state_token, "name": "Grok", "base_url": mock.uri() }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().expect("upstream id");
+    let (status, metadata) = fixture
+        .get(&format!("/admin/v1/upstreams/{id}/subscription-metadata"))
+        .await
+        .expect("metadata response");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(metadata["account_id"], "fixture-xai-subject");
+    assert_eq!(metadata["account_email"], "operator@example.test");
+    assert_eq!(metadata["account_name"], "Avery Lee");
+    assert_eq!(metadata["account_team_name"], "Sample Team");
+    assert_eq!(metadata["plan"], "SuperGrokPlus");
+    assert_eq!(metadata["plan_name"], "SuperGrok Plus");
+    assert_eq!(
+        metadata["subscription_metadata"]["organization_role"],
+        "MEMBER"
+    );
+    assert_eq!(
+        metadata["xai_credit_balances"],
+        json!({
+            "prepaid_usd_cents": 1234, "on_demand_used_usd_cents": 0, "on_demand_cap_usd_cents": 5000
+        })
+    );
+    assert!(!metadata.to_string().contains("do-not-return"));
+    let (status, oauth) = fixture
+        .get(&format!("/admin/v1/upstreams/{id}/oauth/status"))
+        .await
+        .expect("OAuth status");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(oauth["plan_name"], "SuperGrok Plus");
+    assert_eq!(oauth["account_id"], "fixture-xai-subject");
+    let (status, quota) = fixture
+        .get(&format!(
+            "/admin/v1/subscription-quotas/latest?upstream_ids={id}&source=api"
+        ))
+        .await
+        .expect("latest quota");
+    assert_eq!(status, StatusCode::OK);
+    let windows = quota["upstreams"][0]["windows"]
+        .as_array()
+        .expect("quota windows");
+    assert_eq!(windows.len(), 2);
+    let monthly = windows
+        .iter()
+        .find(|reading| reading["window"] == "xai_monthly")
+        .expect("monthly quota");
+    assert_eq!(monthly["utilization"], 0.14);
+    assert_eq!(monthly["resets_at_unix_secs"], 1_796_423_528_u64);
+    let weekly = windows
+        .iter()
+        .find(|reading| reading["window"] == "xai_weekly")
+        .expect("weekly quota");
+    assert_eq!(weekly["state"], "absent");
+    let (status, pool) = fixture
+        .get("/admin/v1/subscription-quotas/pool-history?provider=xai")
+        .await
+        .expect("pool history");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pool["weighting"], "equal");
+    let windows = pool["windows"].as_array().expect("pool windows");
+    let monthly = windows
+        .iter()
+        .find(|entry| entry["window"] == "xai_monthly")
+        .expect("monthly pool");
+    let used_percent = monthly["latest"]["utilization_percent"]
+        .as_f64()
+        .expect("real monthly pool reading");
+    assert!((used_percent - 14.0).abs() < 1e-9);
+
+    let upstream_id = id.parse().expect("upstream UUID");
+    use cc_lb_storage_api::UpstreamSubscriptionQuotaStore;
+    let old_monthly = fixture
+        .storage
+        .list_latest_subscription_quota_for_upstreams(&[upstream_id])
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|sample| sample.window.as_str() == "xai_monthly")
+        .unwrap();
+    let upstream = fixture
+        .storage
+        .get_by_id(upstream_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut replacement = fixture.bundle(&upstream);
+    replacement.account_id = Some("another-subject".to_owned());
+    replacement.access_token = "replacement-access".to_owned();
+    let boundary = NOW + 40;
+    fixture.clock.advance_secs(40);
+    let replacement = fixture
+        .storage
+        .update(
+            upstream_id,
+            upstream.revision,
+            cc_lb_storage_api::UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: AeadEncryptedField::encrypt(
+                        &fixture.aead,
+                        &replacement,
+                        upstream_id.as_bytes(),
+                    )
+                    .unwrap(),
+                    never_refresh: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("replace xAI credentials");
+    let (status, quota) = fixture
+        .get(&format!(
+            "/admin/v1/subscription-quotas/latest?upstream_ids={id}&source=api"
+        ))
+        .await
+        .expect("latest quota after replacing account");
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        quota["upstreams"][0]["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|reading| {
+                reading["utilization"].is_null() && reading["resets_at_unix_secs"].is_null()
+            }),
+        "replacement must not display previous account quota: {quota}"
+    );
+    let (_, pool) = fixture
+        .get("/admin/v1/subscription-quotas/pool-history?provider=xai")
+        .await
+        .expect("pool history after replacing account");
+    assert!(
+        pool["windows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["latest"]["utilization_percent"].is_null()),
+        "replacement must not add the previous account's quota to the current pool: {pool}"
+    );
+
+    let resumed = boundary + 120;
+    fixture.clock.advance_secs(120);
+    let reading = cc_lb_storage_api::SubscriptionQuotaSample {
+        sample_id: Uuid::new_v4(),
+        observed_at_unix_millis: resumed * 1_000,
+        ingested_at_unix_millis: resumed * 1_000,
+        ..old_monthly
+    };
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[reading],
+                &cc_lb_control::xai_subscription::xai_quota_fence(&replacement),
+            )
+            .await
+            .unwrap()
+    );
+    let (_, series) = fixture.get(&format!(
+        "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_monthly&source=api&since_unix_secs={}&until_unix_secs={resumed}&bucket_secs=60",
+        NOW - 20,
+    )).await.expect("read xAI quota history after the replacement reports");
+    let buckets = series["series"][0]["buckets"]
+        .as_array()
+        .expect("series buckets");
+    let points: Vec<_> = buckets
+        .iter()
+        .map(|bucket| {
+            (
+                bucket["bucket_start_unix_secs"].as_u64().unwrap(),
+                bucket["utilization_last"].as_f64(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        points,
+        [
+            (NOW - 20, Some(0.14)),
+            (boundary, None),
+            (boundary + 60, None),
+            (resumed, Some(0.14)),
+        ],
+        "history must not carry old quota through the import gap or deduplicate the equal new reading"
+    );
+    for (bucket, points) in [(60, 2), (3_600, 2)] {
+        let (_, series) = fixture.get(&format!(
+            "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_monthly&source=api&since_unix_secs={}&until_unix_secs={resumed}&bucket_secs={bucket}&max_points_per_series={points}",
+            NOW - 20,
+        )).await.expect("read downsampled xAI quota history");
+        let item = &series["series"][0];
+        assert!(item["markers"].as_array().unwrap().contains(&json!({
+            "kind": "account_gap",
+            "from_unix_secs": boundary,
+            "to_unix_secs": resumed,
+            "resume_utilization": 0.14,
+        })));
+        if bucket == 3_600 {
+            assert_eq!(item["buckets"][0]["bucket_start_unix_secs"], resumed);
+        }
+    }
+}
+
+#[tokio::test]
+async fn xai_current_pool_uses_the_accepted_latest_reading_not_checkpoint_time() {
+    use cc_lb_storage_api::{
+        SubscriptionQuotaSample, SubscriptionQuotaSampleKind, UpstreamSubscriptionQuotaStore,
+        UpstreamUpdate,
+    };
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let upstream = fixture.existing(UpstreamKind::XaiOauth, "Grok").await;
+    let id = upstream.id;
+    fixture.clock.advance(std::time::Duration::from_millis(800));
+    let boundary = NOW * 1_000 + 800;
+    let window = "xai_weekly";
+    let sample = |at, utilization| -> SubscriptionQuotaSample {
+        serde_json::from_value(json!({
+            "upstream_id": id,
+            "window": window,
+            "source": "api",
+            "sample_kind": "sample",
+            "sample_id": Uuid::new_v4(),
+            "observed_at_unix_millis": at,
+            "ingested_at_unix_millis": at,
+            "utilization": utilization,
+            "resets_at_unix_secs": NOW + 7_200,
+        }))
+        .unwrap()
+    };
+    let fence = cc_lb_control::xai_subscription::xai_quota_fence(&upstream);
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[sample(boundary - 200, 0.2)], &fence)
+            .await
+            .unwrap()
+    );
+    let mut bundle = fixture.bundle(&upstream);
+    bundle.account_id = Some("replacement".to_owned());
+    let replacement = fixture
+        .storage
+        .update(
+            id,
+            upstream.revision,
+            UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: AeadEncryptedField::encrypt(&fixture.aead, &bundle, id.as_bytes())
+                        .unwrap(),
+                    never_refresh: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let fence = cc_lb_control::xai_subscription::xai_quota_fence(&replacement);
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[sample(boundary - 50, 0.25), sample(boundary - 40, 0.5)],
+                &fence,
+            )
+            .await
+            .unwrap()
+    );
+    fixture.clock.advance_secs(1);
+    let aggregate_url =
+        format!("/admin/v1/subscription-quotas/aggregate?provider=xai&windows={window}");
+    let latest_url = format!(
+        "/admin/v1/subscription-quotas/latest?upstream_ids={id}&windows={window}&source=api"
+    );
+    let history_url =
+        format!("/admin/v1/subscription-quotas/pool-history?provider=xai&windows={window}");
+    let (_, active) = fixture.get(&aggregate_url).await.unwrap();
+    assert_eq!(active["windows"][0]["utilization"], 0.5);
+
+    let absent = SubscriptionQuotaSample {
+        sample_kind: SubscriptionQuotaSampleKind::Absent,
+        utilization: None,
+        resets_at_unix_secs: None,
+        ..sample(boundary + 1, 0.0)
+    };
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[absent], &fence)
+            .await
+            .unwrap()
+    );
+    let (_, latest) = fixture.get(&latest_url).await.unwrap();
+    assert_eq!(
+        latest["upstreams"][0]["windows"][0]["state"], "absent",
+        "{latest}"
+    );
+    let (_, history) = fixture.get(&history_url).await.unwrap();
+    assert_eq!(
+        history["windows"][0]["latest"]["contributing_upstreams"], 0,
+        "{history}"
+    );
+    let (_, aggregate) = fixture.get(&aggregate_url).await.unwrap();
+    assert_eq!(aggregate["windows"], json!([]), "{aggregate}");
+
+    // This change is below the checkpoint deadband, but it is the current value.
+    assert!(
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[sample(boundary + 2, 0.5005)], &fence)
+            .await
+            .unwrap()
+    );
+    let (_, aggregate) = fixture.get(&aggregate_url).await.unwrap();
+    assert_eq!(
+        aggregate["windows"][0]["utilization"], 0.5005,
+        "{aggregate}"
+    );
+    let (_, history) = fixture.get(&history_url).await.unwrap();
+    assert_eq!(
+        history["windows"][0]["latest"]["contributing_upstreams"], 1,
+        "{history}"
+    );
+}
+
+#[tokio::test]
+async fn xai_quota_history_does_not_infer_resets_across_an_account_gap() {
+    use cc_lb_storage_api::{
+        SubscriptionQuotaSample, UpstreamSubscriptionQuotaStore, UpstreamUpdate,
+    };
+    for recovery_offset in [105, 165] {
+        let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+        let upstream = fixture.existing(UpstreamKind::XaiOauth, "before").await;
+        let id = upstream.id;
+        let start = NOW + 40; // Minute boundary.
+        let sample = |at, utilization, reset| -> SubscriptionQuotaSample {
+            serde_json::from_value(json!({
+                "upstream_id": id,
+                "window": "xai_weekly",
+                "source": "api",
+                "sample_kind": "sample",
+                "sample_id": Uuid::new_v4(),
+                "observed_at_unix_millis": (start + at) * 1000,
+                "ingested_at_unix_millis": (start + at) * 1000,
+                "utilization": utilization,
+                "resets_at_unix_secs": start + reset,
+            }))
+            .unwrap()
+        };
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[sample(30, 0.8, 700_000)],
+                &cc_lb_control::xai_subscription::xai_quota_fence(&upstream),
+            )
+            .await
+            .unwrap();
+        fixture.clock.advance_secs(115);
+        let mut bundle = fixture.bundle(&upstream);
+        bundle.account_id = Some("after".to_owned());
+        let replacement = fixture
+            .storage
+            .update(
+                id,
+                upstream.revision,
+                UpstreamUpdate {
+                    oauth_tokens: Some(OAuthTokensCreate {
+                        tokens: AeadEncryptedField::encrypt(&fixture.aead, &bundle, id.as_bytes())
+                            .unwrap(),
+                        never_refresh: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let fence = cc_lb_control::xai_subscription::xai_quota_fence(&replacement);
+        fixture
+            .storage
+            .record_subscription_quota_poll(&[sample(recovery_offset, 0.1, 800_000)], &fence)
+            .await
+            .unwrap();
+        let (_, series) = fixture.get(&format!(
+            "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_weekly&source=api&since_unix_secs={start}&until_unix_secs={}&bucket_secs=60&max_points_per_series=2",
+            start + recovery_offset,
+        )).await.unwrap();
+        let series = &series["series"][0];
+        assert_eq!(series["buckets"][0]["utilization_last"], 0.8);
+        assert_eq!(series["buckets"][1]["utilization_last"], 0.1);
+        let markers = series["markers"].as_array().unwrap();
+        assert!(markers.iter().any(|marker| marker["kind"] == "account_gap"));
+        assert!(
+            markers.iter().all(|marker| marker["kind"] != "reset"),
+            "must not infer a reset between different accounts: {markers:?}"
+        );
+
+        fixture
+            .storage
+            .record_subscription_quota_poll(
+                &[sample(240, 0.8, 800_000), sample(300, 0.1, 800_000)],
+                &fence,
+            )
+            .await
+            .unwrap();
+        let (_, normal) = fixture.get(&format!(
+            "/admin/v1/subscription-quotas/series?upstream_ids={id}&windows=xai_weekly&source=api&since_unix_secs={}&until_unix_secs={}&bucket_secs=60",
+            start + 240, start + 300,
+        )).await.unwrap();
+        assert!(
+            normal["series"][0]["markers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|marker| marker["kind"] == "reset" && marker["at_unix_secs"] == start + 300)
+        );
+    }
+}
+
+#[tokio::test]
+async fn xai_completed_draft_creates_only_one_upstream() {
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let flow = store_completed_xai_draft(&fixture).await;
+    let route = "/admin/v1/upstreams/from-oauth-draft";
+    let (first, second) = tokio::join!(
+        fixture.post(
+            route,
+            json!({"state_token": flow.state_token, "name": "xai-first"})
+        ),
+        fixture.post(
+            route,
+            json!({"state_token": flow.state_token, "name": "xai-second"})
+        ),
+    );
+    let (winner, loser) = if first.0 == StatusCode::CREATED {
+        (first, second)
+    } else {
+        (second, first)
+    };
+    assert_eq!(winner.0, StatusCode::CREATED, "{winner:?}; {loser:?}");
+    assert_eq!(loser.0, StatusCode::BAD_REQUEST, "{loser:?}");
+    assert_eq!(loser.1["error"], "invalid_state");
+    let first = fixture.storage.get_by_name("xai-first").await.unwrap();
+    let second = fixture.storage.get_by_name("xai-second").await.unwrap();
+    assert_ne!(first.is_some(), second.is_some());
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(&flow.state_token, NOW)
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn xai_completed_draft_can_retry_after_name_conflict() {
+    let fixture = Fixture::with_base_url("http://127.0.0.1:1").await;
+    let flow = store_completed_xai_draft(&fixture).await;
+    let existing = fixture
+        .existing(UpstreamKind::XaiOauth, "existing-subject")
+        .await;
+    let route = "/admin/v1/upstreams/from-oauth-draft";
+    let (status, body) = fixture
+        .post(
+            route,
+            json!({"state_token": flow.state_token, "name": existing.name}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "upstream_name_conflict");
+    assert_eq!(
+        fixture
+            .storage
+            .get_pkce_flow(&flow.state_token, NOW)
+            .await
+            .unwrap(),
+        Some(flow.clone())
+    );
+    let (status, body) = fixture
+        .post(
+            route,
+            json!({"state_token": flow.state_token, "name": "xai-retry"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }
 
 async fn device_start(mock: &MockServer) {

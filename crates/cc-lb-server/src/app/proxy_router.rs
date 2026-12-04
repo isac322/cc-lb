@@ -26,6 +26,7 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         "/v1/messages" => Some("/v1/messages"),
         "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
         "/v1/responses" => Some("/v1/responses"),
+        "/xai/v1/responses" => Some("/xai/v1/responses"),
         "/v1/models" => Some("/v1/models"),
         "/v1/files" => Some("/v1/files"),
         _ if path.starts_with("/v1/models/") => Some("/v1/models/{id}"),
@@ -226,6 +227,12 @@ pub(super) fn proxy_router(state: ProxyState, timeout_secs: u64) -> Router {
                 .layer(Extension(ProviderScope(cc_lb_domain::Provider::Openai))),
         )
         .nest(
+            "/xai",
+            Router::new()
+                .route("/v1/responses", responses_ws_route())
+                .layer(Extension(ProviderScope(cc_lb_domain::Provider::Xai))),
+        )
+        .nest(
             "/gemini",
             Router::new()
                 .route(
@@ -270,6 +277,16 @@ pub(super) fn proxy_router(state: ProxyState, timeout_secs: u64) -> Router {
             ),
         )
         .nest(
+            "/xai",
+            scoped_proxy_routes(
+                state.clone(),
+                request_id_state.clone(),
+                timeout_secs,
+                Some(cc_lb_domain::Provider::Xai),
+                false,
+            ),
+        )
+        .nest(
             "/openai/backend-api/codex",
             codex_backend_http_routes(state.clone(), request_id_state.clone(), timeout_secs),
         )
@@ -306,6 +323,19 @@ fn scoped_proxy_routes(
     provider: Option<cc_lb_domain::Provider>,
     include_oauth_usage: bool,
 ) -> Router {
+    if provider == Some(cc_lb_domain::Provider::Xai) {
+        let routes = Router::new()
+            .route("/", any(lifecycle_handler))
+            .route(
+                "/v1/responses",
+                post(lifecycle_handler)
+                    .head(lifecycle_handler)
+                    .fallback(lifecycle_handler),
+            )
+            .route("/{*path}", any(lifecycle_handler))
+            .with_state(state.clone());
+        return wrap_scoped_proxy_routes(routes, state, request_id_state, timeout_secs, provider);
+    }
     let mut routes = Router::new()
         .route("/v1/messages", post(lifecycle_handler))
         .route("/v1/messages/count_tokens", post(lifecycle_handler))
@@ -524,6 +554,7 @@ pub(crate) fn compute_upstream_readiness_summary(
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
             | UpstreamKind::VertexApiKey => {
                 if applied {
                     has_usable_upstream = true;
@@ -531,7 +562,8 @@ pub(crate) fn compute_upstream_readiness_summary(
             }
             UpstreamKind::AnthropicOauth
             | UpstreamKind::OpenaiOauth
-            | UpstreamKind::GeminiOauth => {
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth => {
                 let decryptable = oauth_credentials_decryptable(aead, upstream);
                 if !decryptable {
                     oauth_credentials_broken = true;
@@ -583,17 +615,23 @@ pub(super) async fn proxy_timeout_middleware(
     request: Request<Body>,
     next: Next,
 ) -> Response<Body> {
-    let is_gemini_http = match timeout_state.provider {
-        Some(cc_lb_domain::Provider::Gemini) => true,
-        Some(_) => false,
-        None => cc_lb_engine::is_unscoped_gemini_http_route(request.method(), request.uri().path()),
+    let native_error_provider = match timeout_state.provider {
+        provider @ Some(cc_lb_domain::Provider::Gemini | cc_lb_domain::Provider::Xai) => provider,
+        None if cc_lb_engine::is_unscoped_gemini_http_route(
+            request.method(),
+            request.uri().path(),
+        ) =>
+        {
+            Some(cc_lb_domain::Provider::Gemini)
+        }
+        _ => None,
     };
     match tokio::time::timeout(timeout_state.timeout, next.run(request)).await {
         Ok(response) => response,
         Err(_) => {
-            let mut response = if is_gemini_http {
+            let mut response = if let Some(provider) = native_error_provider {
                 provider_scope_error_response(
-                    cc_lb_domain::Provider::Gemini,
+                    provider,
                     StatusCode::GATEWAY_TIMEOUT,
                     "timeout_error",
                     "request timed out",

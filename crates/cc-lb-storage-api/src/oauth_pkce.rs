@@ -22,6 +22,10 @@ pub trait OAuthPkceStore: Send + Sync + 'static {
     /// rows as a side effect.
     async fn put_pkce_flow(&self, flow: &StoredOAuthPkceFlow) -> StorageResult<()>;
 
+    /// Insert only when no row exists for this state token. An existing row is
+    /// left untouched and returns false.
+    async fn insert_pkce_flow_if_absent(&self, flow: &StoredOAuthPkceFlow) -> StorageResult<bool>;
+
     /// Return the handshake when it exists and `expires_at_unix_secs > now`.
     /// Expired rows MUST be treated as missing and SHOULD be deleted.
     async fn get_pkce_flow(
@@ -32,4 +36,20 @@ pub trait OAuthPkceStore: Send + Sync + 'static {
 
     /// Delete the handshake. Missing keys are success.
     async fn delete_pkce_flow(&self, state_token: &str) -> StorageResult<()>;
+
+    /// Replace only the matching ciphertext, preserving the row's lifetime.
+    /// A missing or changed row returns false and is never inserted.
+    async fn replace_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+        replacement: &[u8],
+    ) -> StorageResult<bool>;
+
+    /// Delete only the matching ciphertext. A missing or changed row returns false.
+    async fn delete_pkce_flow_if_current(
+        &self,
+        state_token: &str,
+        expected: &[u8],
+    ) -> StorageResult<bool>;
 }

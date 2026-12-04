@@ -609,7 +609,9 @@ export function IdentityVerdictNotice({
       ? 'ChatGPT'
       : outcome.provider === 'gemini'
         ? 'Google'
-        : 'Claude';
+        : outcome.provider === 'xai'
+          ? 'Grok'
+          : 'Claude';
   if (outcome.verdict === 'same') {
     return (
       <div className="flex items-center gap-2 text-body-sm text-traffic-success-text">
@@ -661,7 +663,7 @@ export function IdentityVerdictNotice({
 // ─── Token lifetime explainer ────────────────────────────────────────────────
 // Calm, outcome-first copy: a fallback is still a working connection.
 export function TokenLifetimeNote({ outcome }: { outcome: ConnectOutcome }) {
-  if (outcome.longLivedFallback) {
+  if (outcome.provider === 'anthropic' && outcome.longLivedFallback) {
     return (
       <div
         data-testid="oauth-long-lived-fallback-notice"
@@ -687,6 +689,7 @@ export function TokenLifetimeNote({ outcome }: { outcome: ConnectOutcome }) {
       </div>
     );
   }
+  if (outcome.provider === 'xai') return null;
   const days =
     outcome.grantedExpiresInSecs === null
       ? null

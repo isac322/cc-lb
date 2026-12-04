@@ -132,7 +132,17 @@ pub(crate) async fn get_upstream_usage(
                 .as_ref()
                 .and_then(|details| details.project_id.clone()),
         ),
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => (
+        // xAI exposes no usage-report API; the card shows cc-lb's own estimate.
+        UpstreamKind::XaiApiKey => (
+            Provenance::estimated(None),
+            Some(Provider::Xai),
+            Some(ProviderReportState::NotApplicable),
+            None,
+        ),
+        UpstreamKind::AnthropicOauth
+        | UpstreamKind::OpenaiOauth
+        | UpstreamKind::GeminiOauth
+        | UpstreamKind::XaiOauth => (
             Provenance::estimated(None),
             None,
             Some(ProviderReportState::NotApplicable),

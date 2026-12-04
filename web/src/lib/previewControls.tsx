@@ -170,6 +170,7 @@ const SUBSETS = [
   { value: 'anthropic', label: 'Anthropic only' },
   { value: 'openai', label: 'OpenAI only' },
   { value: 'gemini', label: 'Gemini only' },
+  { value: 'xai', label: 'xAI only' },
   { value: 'anthropic,openai', label: 'Anthropic + OpenAI' },
 ] as const;
 const SELECT_CLASS =

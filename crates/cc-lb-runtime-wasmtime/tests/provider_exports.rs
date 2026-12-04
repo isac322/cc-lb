@@ -175,6 +175,7 @@ fn anthropic_shape_is_anthropic_only() {
     assert!(dispatch.for_provider(ProviderFamily::Anthropic).is_some());
     assert!(dispatch.for_provider(ProviderFamily::Openai).is_none());
     assert!(dispatch.for_provider(ProviderFamily::Gemini).is_none());
+    assert!(dispatch.for_provider(ProviderFamily::Xai).is_none());
 }
 
 #[test]
@@ -182,6 +183,7 @@ fn openai_only_shape_is_optional_for_other_families_and_calls_qualified_export()
     let dispatch = dispatch(&shape_module(&["shape_openai"], 2));
     assert!(dispatch.for_provider(ProviderFamily::Anthropic).is_none());
     assert!(dispatch.for_provider(ProviderFamily::Gemini).is_none());
+    assert!(dispatch.for_provider(ProviderFamily::Xai).is_none());
     let openai = dispatch
         .for_provider(ProviderFamily::Openai)
         .expect("OpenAI hook");
@@ -191,6 +193,23 @@ fn openai_only_shape_is_optional_for_other_families_and_calls_qualified_export()
     assert!(!output.is_empty());
     assert!(!openai.has_response_transform());
     assert!(!openai.has_sse_event_transform());
+}
+
+#[test]
+fn xai_only_shape_calls_qualified_export_without_falling_back_to_openai() {
+    let dispatch = dispatch(&shape_module(&["shape_xai"], 2));
+    assert!(dispatch.for_provider(ProviderFamily::Anthropic).is_none());
+    assert!(dispatch.for_provider(ProviderFamily::Openai).is_none());
+    assert!(dispatch.for_provider(ProviderFamily::Gemini).is_none());
+    let xai = dispatch
+        .for_provider(ProviderFamily::Xai)
+        .expect("xAI hook");
+    let output = xai
+        .call_shape_scoped(&[], <[u8]>::to_vec)
+        .expect("qualified export called");
+    let response =
+        rkyv::from_bytes::<ShapeResponse, RkyvError>(&output).expect("decode xAI shape response");
+    assert_eq!(response.body.as_ref(), b"qualified");
 }
 
 #[test]
@@ -223,6 +242,7 @@ fn gemini_frame_only_shape_selects_gemini_and_is_provider_isolated() {
     let dispatch = dispatch(&shape_module(&["transform_realtime_frame_gemini"], 2));
     assert!(dispatch.for_provider(ProviderFamily::Anthropic).is_none());
     assert!(dispatch.for_provider(ProviderFamily::Openai).is_none());
+    assert!(dispatch.for_provider(ProviderFamily::Xai).is_none());
     let gemini = dispatch
         .for_provider(ProviderFamily::Gemini)
         .expect("Gemini realtime frame hook");

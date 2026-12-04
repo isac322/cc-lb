@@ -1,4 +1,8 @@
-import type { QuotaSnapshot, SeriesResponseItem } from '../../lib/api';
+import {
+  isXaiQuotaWindow,
+  type QuotaSnapshot,
+  type SeriesResponseItem,
+} from '../../lib/api';
 import { WINDOW_DURATION_SECS } from '../../lib/colors';
 
 export type ChartRow = { ts: string; unix: number } & Record<
@@ -6,6 +10,24 @@ export type ChartRow = { ts: string; unix: number } & Record<
   number | null | string
 >;
 export type ChartMarker = { ts: number; kind: string; window: string };
+
+function chartRowAt(
+  bucketsByTime: Map<number, ChartRow>,
+  unix: number,
+  range: '1h' | '6h' | '24h' | '7d',
+): ChartRow {
+  let row = bucketsByTime.get(unix);
+  if (!row) {
+    const date = new Date(unix * 1000);
+    const ts =
+      range === '7d' || range === '24h'
+        ? `${date.getMonth() + 1}/${date.getDate()} ${date.getHours()}h`
+        : date.toTimeString().slice(0, 5);
+    row = { ts, unix };
+    bucketsByTime.set(unix, row);
+  }
+  return row;
+}
 
 export function buildQuotaChartData(
   seriesData: readonly SeriesResponseItem[] | undefined,
@@ -28,25 +50,38 @@ export function buildQuotaChartData(
   for (const series of seriesData) {
     const windowName = series.window;
     for (const bucket of series.buckets) {
-      const ts = bucket.bucket_start_unix_secs;
-      if (!bucketsByTime.has(ts)) {
-        const date = new Date(ts * 1000);
-        const label =
-          range === '7d' || range === '24h'
-            ? `${date.getMonth() + 1}/${date.getDate()} ${date.getHours()}h`
-            : date.toTimeString().slice(0, 5);
-        bucketsByTime.set(ts, { ts: label, unix: ts });
-      }
-      const row = bucketsByTime.get(ts);
-      if (row) {
-        row[windowName] =
-          bucket.utilization_last != null
-            ? bucket.utilization_last * 100
-            : null;
-      }
+      chartRowAt(bucketsByTime, bucket.bucket_start_unix_secs, range)[
+        windowName
+      ] =
+        bucket.utilization_last == null ? null : bucket.utilization_last * 100;
     }
 
+    let markerRecoveryAt: number | undefined;
     for (const marker of series.markers) {
+      if (
+        isXaiQuotaWindow(windowName) &&
+        marker.kind === 'account_gap' &&
+        marker.from_unix_secs != null
+      ) {
+        const from = marker.from_unix_secs;
+        const to = marker.to_unix_secs ?? Infinity;
+        if (from < to) {
+          chartRowAt(bucketsByTime, from, range)[windowName] = null;
+          for (const [unix, row] of bucketsByTime) {
+            if (from <= unix && unix < to) row[windowName] = null;
+          }
+        }
+        if (Number.isFinite(to) && marker.resume_utilization != null) {
+          const row = chartRowAt(bucketsByTime, to, range);
+          // Gaps arrive in chronological order. Replace only a recovery from
+          // an earlier gap, never a numeric bucket from the same second.
+          if (row[windowName] == null || markerRecoveryAt === to) {
+            row[windowName] = marker.resume_utilization * 100;
+            markerRecoveryAt = to;
+          }
+        }
+        continue;
+      }
       if (marker.at_unix_secs) {
         markers.push({
           ts: marker.at_unix_secs,
@@ -85,8 +120,12 @@ export function buildQuotaChartData(
   for (const row of rows) {
     for (const s of safeSeriesData) {
       const windowName = s.window;
-      if (row[windowName] !== undefined && row[windowName] !== null) {
-        lastKnownValues[windowName] = row[windowName] as number;
+      const value = row[windowName];
+      if (
+        typeof value === 'number' ||
+        (value === null && isXaiQuotaWindow(windowName))
+      ) {
+        lastKnownValues[windowName] = value;
       } else if (lastKnownValues[windowName] !== undefined) {
         row[windowName] = lastKnownValues[windowName];
       }

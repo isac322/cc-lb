@@ -36,11 +36,12 @@ pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Resul
                 });
             }
         }
-        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey => {
+        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey | UpstreamKind::XaiApiKey => {
             if let Err(reason) = resolve_api_key(aead, upstream) {
                 let provider = match upstream.kind {
                     UpstreamKind::OpenaiApiKey => "openai",
                     UpstreamKind::GeminiApiKey => "gemini",
+                    UpstreamKind::XaiApiKey => "xai",
                     _ => unreachable!("provider arm restricts upstream kind"),
                 };
                 return Err(match reason {
@@ -66,11 +67,15 @@ pub fn validate_upstream(upstream: &UpstreamRecord, aead: &AeadService) -> Resul
                 });
             }
         }
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+        UpstreamKind::AnthropicOauth
+        | UpstreamKind::OpenaiOauth
+        | UpstreamKind::GeminiOauth
+        | UpstreamKind::XaiOauth => {
             let provider = match upstream.kind {
                 UpstreamKind::AnthropicOauth => "anthropic",
                 UpstreamKind::OpenaiOauth => "openai",
                 UpstreamKind::GeminiOauth => "gemini",
+                UpstreamKind::XaiOauth => "xai",
                 _ => unreachable!("oauth arm restricts upstream kind"),
             };
             let ciphertext = upstream

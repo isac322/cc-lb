@@ -314,17 +314,15 @@ function ConnectDialogBody({
   const needsDiscardConfirm =
     isCreate && step === 'finish' && outcome !== null && !draftExpired;
 
-  const steps: Exclude<StepId, 'apikey' | 'vertex'>[] = isCreate
-    ? provider === 'openai'
-      ? session.flow === 'paste_code'
-        ? ['provider', 'kind', 'signin', 'paste', 'finish']
-        : ['provider', 'kind', 'signin', 'finish']
-      : ['provider', 'kind', 'signin', 'paste', 'finish']
-    : provider === 'openai'
-      ? session.flow === 'paste_code'
-        ? ['signin', 'paste', 'finish']
-        : ['signin', 'finish']
-      : ['signin', 'paste', 'finish'];
+  const usesPaste =
+    provider !== 'xai' &&
+    (provider !== 'openai' || session.flow === 'paste_code');
+  const steps: Exclude<StepId, 'apikey' | 'vertex'>[] = [
+    ...(isCreate ? (['provider', 'kind'] as const) : []),
+    'signin',
+    ...(usesPaste ? (['paste'] as const) : []),
+    'finish',
+  ];
   const rail = inVertexFlow
     ? [
         stepMeta('provider', true, provider),
@@ -430,7 +428,7 @@ function ConnectDialogBody({
               ? 'Nothing is saved until you confirm the account.'
               : firstConnect
                 ? `Sign in with the ${PROVIDER_LABELS[provider]} account this upstream should use.`
-                : provider === 'openai' && session.flow !== 'paste_code'
+                : !usesPaste
                   ? 'The current connection keeps working until you finish signing in.'
                   : 'The current connection keeps working until you paste the new code.';
 
@@ -568,7 +566,9 @@ function ConnectDialogBody({
                         ? 'Sign in with ChatGPT'
                         : provider === 'gemini'
                           ? 'Sign in with Google'
-                          : 'Sign in with Claude'
+                          : provider === 'xai'
+                            ? 'Sign in with Grok'
+                            : 'Sign in with Claude'
                     }
                     subtitle={
                       provider === 'openai'
@@ -611,6 +611,17 @@ function ConnectDialogBody({
                         <DeviceCodePanel session={session} />
                       </>
                     )
+                  ) : provider === 'xai' ? (
+                    <>
+                      <p className="text-body-sm text-text-muted">
+                        Open the verification page and enter the one-time code
+                        below to connect your Grok subscription.
+                      </p>
+                      <DeviceCodePanel
+                        session={session}
+                        label="Sign in with Grok"
+                      />
+                    </>
                   ) : provider === 'gemini' ? (
                     <>
                       <p className="text-body-sm text-text-muted">
@@ -819,7 +830,9 @@ function stepMeta(
             ? 'ChatGPT'
             : provider === 'gemini'
               ? 'Google'
-              : 'Claude'
+              : provider === 'xai'
+                ? 'Grok'
+                : 'Claude'
         } tab`,
       };
     case 'paste':
@@ -904,6 +917,11 @@ function KindStep({
       apiKey: 'Google AI Studio',
       googleCloud:
         'Vertex AI with a project, service account or credential file',
+    },
+    xai: {
+      subscription: 'Grok subscription sign-in',
+      apiKey: 'xAI Console',
+      googleCloud: 'Not available for xAI',
     },
   };
   return (

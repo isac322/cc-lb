@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Accept `provider = "xai"` on provider-qualified handlers.
 - Add provider-qualified handler exports and V2 metadata through
   `provider = "anthropic"`, `"openai"`, or `"gemini"`. Reject duplicate
   `(hook, provider)` entrypoints and emit shared wire fingerprints once.

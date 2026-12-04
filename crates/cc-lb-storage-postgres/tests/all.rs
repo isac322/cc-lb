@@ -20,6 +20,8 @@ mod drop_redundant_indexes;
 mod hook_metadata_mode_backfill;
 #[path = "migration_versions.rs"]
 mod migration_versions;
+#[path = "oauth_pkce.rs"]
+mod oauth_pkce;
 #[path = "overview_error_attribution_migration.rs"]
 mod overview_error_attribution_migration;
 #[path = "pg_test_support.rs"]

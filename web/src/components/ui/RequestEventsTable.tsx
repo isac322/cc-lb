@@ -405,6 +405,7 @@ function inferProviderFromModel(
   ) {
     return 'gemini';
   }
+  if (normalized.startsWith('grok-')) return 'xai';
   return null;
 }
 

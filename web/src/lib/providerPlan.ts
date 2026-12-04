@@ -65,7 +65,7 @@ export function providerPlanLabel(
   }
 
   const plan = metadata?.plan?.trim();
-  if (provider === 'gemini') {
+  if (provider === 'gemini' || provider === 'xai') {
     return metadata?.plan_name?.trim() || (plan ? readablePlan(plan) : null);
   }
   if (!plan) return null;

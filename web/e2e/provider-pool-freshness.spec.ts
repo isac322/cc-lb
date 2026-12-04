@@ -4,8 +4,6 @@ import { TIME_PRESET_SECONDS, type TimePreset } from '../src/lib/timePresets';
 import { installFixtures, NOW } from './codexCreditsFixture';
 
 const providers = ['anthropic', 'openai', 'gemini'] as const;
-const RECENT_PROVIDER_READING = /^Provider data just now/;
-const STALE_PROVIDER_READING = /^Provider data 10m ago/;
 const windows = {
   anthropic: ['5h', '7d', '7d_fable'],
   openai: ['5h', '7d'],
@@ -141,6 +139,28 @@ async function installPoolFixtures(page: Page, state: PoolState) {
           { snapshot_at_unix_secs: NOW - 60, utilization_percent: anthropic ? 25 : null },
         ],
       })),
+      // OpenAI's credit balance shares the plot; keep it off the states the
+      // stroke-geometry tests reuse so they still count one stroke per window.
+      ...(provider === 'openai' && !tail && state !== 'recovered' ? {
+        credits: {
+          latest: {
+            at_unix_millis: NOW * 1000,
+            balance: '142',
+            observed_at_unix_millis: NOW * 1000,
+            contributing_upstreams: 1,
+            eligible_upstreams: 1,
+          },
+          series: [
+            {
+              at_unix_millis: (NOW - 120) * 1000,
+              balance: '144',
+              observed_at_unix_millis: (NOW - 120) * 1000,
+              contributing_upstreams: 1,
+              eligible_upstreams: 1,
+            },
+          ],
+        },
+      } : {}),
     };
     return route.fulfill({ json: response });
   });
@@ -198,16 +218,46 @@ for (const width of [390, 768, 1440]) {
             expect(column.cells).toEqual(column.cells.map(() => column.heading));
           }
           await expect(card.getByText('Stale reading', { exact: true })).toHaveCount(staleProvider ? 1 : 0);
-          if (surface !== 'overview') {
-            await expect(card.getByText(staleProvider ? STALE_PROVIDER_READING : RECENT_PROVIDER_READING)).toBeVisible();
-          } else if (provider !== 'anthropic') {
-            await expect(card.getByText(staleProvider ? 'Provider data 10m ago' : 'Provider data just now', { exact: true })).toBeVisible();
-          }
+          await expect(card.getByText(/Provider data/)).toHaveCount(0);
           if (surface === 'overview' && provider !== 'anthropic' && state === 'stale') {
             await expect(card.getByLabel('Current pool usage unavailable')).toHaveText('—');
             await expect(card.locator('[data-slot="provider-pool-headline"]')).not.toContainText('used');
           }
           expect(await card.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
+        }
+        if (surface === 'overview') {
+          // Charts close every card at the same baseline and plot width, so a
+          // provider with a credit balance (OpenAI) does not shift its plot.
+          const plots = await Promise.all(providers.map((provider) =>
+            page.getByTestId(`provider-pool-${provider}`).evaluate((card) => {
+              const cardBox = card.getBoundingClientRect();
+              const grid = card.querySelector('.recharts-cartesian-grid')?.getBoundingClientRect();
+              // Percent ticks the reader can see: rendered inside the card.
+              const ticks = [...card.querySelectorAll('.recharts-cartesian-axis-tick-value')]
+                .filter((tick) => /^\d+%$/.test(tick.textContent ?? ''))
+                .filter((tick) => {
+                  const box = tick.getBoundingClientRect();
+                  return box.width > 0 && box.left >= cardBox.left && box.right <= cardBox.right;
+                })
+                .map((tick) => tick.textContent);
+              return {
+                top: Math.round(cardBox.top),
+                cardBottom: Math.round(cardBox.bottom),
+                plotBottom: Math.round(grid?.bottom ?? Number.NaN),
+                plotWidth: Math.round(grid?.width ?? Number.NaN),
+                ticks,
+              };
+            }),
+          ));
+          expect(plots.every((plot) => plot.plotWidth > 0)).toBe(true);
+          for (const plot of plots) {
+            expect(plot.ticks).toEqual(['0%', '25%', '50%', '75%', '100%']);
+          }
+          for (const top of new Set(plots.map((plot) => plot.top))) {
+            const row = plots.filter((plot) => plot.top === top);
+            expect(new Set(row.map((plot) => plot.cardBottom - plot.plotBottom)).size).toBe(1);
+            expect(new Set(row.map((plot) => plot.plotWidth)).size).toBe(1);
+          }
         }
         expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
         await page.evaluate(() => document.fonts.ready);

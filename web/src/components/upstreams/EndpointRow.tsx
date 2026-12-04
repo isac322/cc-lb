@@ -27,6 +27,8 @@ const DEFAULT_LABELS = {
   openai_oauth: 'OpenAI',
   gemini_api_key: 'Gemini',
   gemini_oauth: 'Gemini',
+  xai_api_key: 'xAI (Grok)',
+  xai_oauth: 'xAI (Grok)',
 } satisfies Record<
   Exclude<Upstream['kind'], 'vertex_api_key' | 'vertex_credential'>,
   string

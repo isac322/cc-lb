@@ -98,7 +98,7 @@ fn plugin_passes_boundary_smoke() {
 
 All hooks in `cc_lb.plugin.v2` are provider-qualified. Select
 `ProviderFamily::Anthropic` (the default for `for_filter`/`for_shape`),
-`ProviderFamily::Openai`, or `ProviderFamily::Gemini` on the suite builder
+`ProviderFamily::Openai`, `ProviderFamily::Gemini`, or `ProviderFamily::Xai` on the suite builder
 before running the admission check and boundary smoke. The selected provider
 resolves only its qualified exports.
 
@@ -144,6 +144,9 @@ Provider fixtures are network-free and use synthetic identities:
   shapes, including a representative `response.created` event.
 - Gemini covers native `generateContent` and `streamGenerateContent` request,
   response, and streaming shapes.
+- xAI covers Grok Responses HTTP request, response, and SSE shapes. Its
+  realtime fixture exercises the wire boundary only; it does not imply a
+  supported realtime transport.
 
 For a Gemini OAuth Code Assist shape plugin, the optional
 `shape_envelope_gemini` export is exercised with a `ShapeEnvelopeGeminiRequest`

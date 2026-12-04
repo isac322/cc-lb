@@ -81,6 +81,7 @@ import {
   buildQuotaChartData,
   type ChartMarker,
 } from '../components/upstreams/buildQuotaChartData';
+import { XaiCreditStrip } from '../components/upstreams/CreditStrip';
 import {
   CodexCreditMini,
   selectCodexCredits,
@@ -112,6 +113,7 @@ import {
   geminiGroupPlaceholderState,
   geminiRetainedReading,
   hasQuotaCardPace,
+  hasReportedXaiQuota,
   selectQuotaCardSnapshots,
   selectQuotaDetailState,
   selectVisibleGraphWindows,
@@ -139,6 +141,7 @@ import {
   type SubscriptionMetadataResponse,
   type UpstreamOAuthStatusResponse,
   windowLabel,
+  XAI_QUOTA_WINDOWS,
 } from '../lib/api';
 import { getWindowColor } from '../lib/colors';
 import { fmtChartTooltipTs, formatCount } from '../lib/format';
@@ -270,6 +273,7 @@ const ROW_WINDOWS_BY_PROVIDER: Record<
     ['5h', '5h'],
     ['7d', '7d'],
   ],
+  xai: XAI_QUOTA_WINDOWS.map((window) => [window, windowLabel(window)]),
   gemini: [
     ['gemini_5h', windowLabel('gemini_5h')],
     ['gemini_7d', windowLabel('gemini_7d')],
@@ -292,9 +296,11 @@ function visibleRowWindowsByProvider(
     anthropic: ROW_WINDOWS_BY_PROVIDER.anthropic,
     openai: ROW_WINDOWS_BY_PROVIDER.openai,
     gemini: ROW_WINDOWS_BY_PROVIDER.gemini,
+    xai: ROW_WINDOWS_BY_PROVIDER.xai,
   };
 
   for (const provider of PROVIDER_FAMILIES) {
+    if (provider === 'xai') continue;
     const oauthRows = rows.filter(
       (row) =>
         providerOf(row.upstream.kind) === provider &&
@@ -333,6 +339,7 @@ const PEAK_WINDOWS: ReadonlySet<string> = new Set([
   '7d_sonnet',
   '7d_opus',
   '7d_fable',
+  ...XAI_QUOTA_WINDOWS,
 ]);
 
 type RowSnapshot = UpstreamUsageRow['windows'][number];
@@ -703,7 +710,15 @@ function UpstreamsPage() {
         renderRow={(row) => {
           const { upstream } = row;
           const provider = providerOf(upstream.kind);
-          const rowWindows = rowWindowsByProvider[provider];
+          const rowWindows =
+            provider === 'xai'
+              ? ROW_WINDOWS_BY_PROVIDER.xai.filter(([window]) =>
+                  row.windows.some(
+                    (snap) =>
+                      snap.window === window && hasReportedXaiQuota(snap),
+                  ),
+                )
+              : rowWindowsByProvider[provider];
           const oauth = upstream.kind.endsWith('_oauth');
           const quotaPending = oauth && upstreamUsage.quotaPending;
           const peakSnap = oauth ? peakSnapshot(row) : null;
@@ -829,7 +844,9 @@ function UpstreamsPage() {
               </>
             ),
             captionTrailingBelow:
-              upstream.enabled && provider === 'gemini' && oauth,
+              upstream.enabled &&
+              (provider === 'gemini' || provider === 'xai') &&
+              oauth,
             captionTrailing: !upstream.enabled ? null : quotaPending ? (
               <Skeleton as="span" className="inline-block h-3 w-24" />
             ) : oauth && rowWindows.length > 0 ? (
@@ -1568,7 +1585,9 @@ export function DetailView({
         ? 'openai'
         : upstream.kind === 'gemini_api_key'
           ? 'gemini'
-          : null;
+          : upstream.kind === 'xai_api_key'
+            ? 'xai'
+            : null;
   /** Replace key, from the key notice or Access: one dialog for the pane. */
   const [replaceOpen, setReplaceOpen] = useState(false);
   const keyUsage =
@@ -1615,6 +1634,10 @@ export function DetailView({
   const accountName =
     orgMeta?.account_display_name || subscriptionMetadataQ.data?.account_name;
   const accountIdentity = accountEmail || accountName;
+  const teamName =
+    upstreamProvider === 'xai'
+      ? subscriptionMetadataQ.data?.account_team_name
+      : null;
   const workspaceId =
     upstreamProvider === 'openai'
       ? subscriptionMetadataQ.data?.account_id
@@ -1628,6 +1651,7 @@ export function DetailView({
       [
         accountIdentity,
         orgMeta?.organization_name,
+        teamName,
         workspaceId,
         projectId,
       ].filter((value): value is string => Boolean(value)),
@@ -1643,7 +1667,9 @@ export function DetailView({
               ? `Workspace: ${value}`
               : value === projectId
                 ? `Project: ${value}`
-                : value}
+                : value === teamName
+                  ? `Team: ${value}`
+                  : value}
           </span>
         ));
 
@@ -1810,6 +1836,12 @@ export function DetailView({
           ))}
         </QuotaWindowRows>
       )}
+      {upstreamProvider === 'xai' &&
+      subscriptionMetadataQ.data?.xai_credit_balances ? (
+        <XaiCreditStrip
+          balances={subscriptionMetadataQ.data.xai_credit_balances}
+        />
+      ) : null}
     </DetailSection>
   );
 
@@ -2352,6 +2384,7 @@ export function DetailView({
             </>
           ) : isApiKey ? (
             <ApiUsageCard
+              provider={providerOf(upstream.kind)}
               data={apiUsageQ.data}
               isLoading={apiUsageQ.data === undefined && apiUsageQ.isPending}
               range={range}

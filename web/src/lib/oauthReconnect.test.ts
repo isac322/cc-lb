@@ -310,7 +310,7 @@ describe('classifyOAuthReconnect — refreshing credentials', () => {
 });
 
 describe('classifyOAuthReconnect — provider-specific renewal', () => {
-  it.each(['openai_oauth', 'gemini_oauth'])(
+  it.each(['openai_oauth', 'gemini_oauth', 'xai_oauth'])(
     'does not apply the Anthropic yearly deadline to %s',
     (kind) => {
       expect(
@@ -363,7 +363,7 @@ describe('classifyOAuthReconnect — provider-specific renewal', () => {
       ).toBeNull();
     },
   );
-  it.each(['openai_oauth', 'gemini_oauth'] as const)(
+  it.each(['openai_oauth', 'gemini_oauth', 'xai_oauth'] as const)(
     'keeps terminal reconnect markers visible for %s',
     (kind) => {
       expect(
@@ -392,7 +392,7 @@ describe('classifyOAuthReconnect — provider-specific renewal', () => {
 });
 
 describe('classifyOAuthReconnect — access-only provider imports', () => {
-  it.each(['openai_oauth', 'gemini_oauth'])(
+  it.each(['openai_oauth', 'gemini_oauth', 'xai_oauth'])(
     '%s stays quiet while an intentionally non-refreshing token is valid',
     (kind) => {
       expect(
@@ -432,7 +432,7 @@ describe('classifyOAuthReconnect — access-only provider imports', () => {
     },
   );
 
-  it.each(['openai_oauth', 'gemini_oauth'])(
+  it.each(['openai_oauth', 'gemini_oauth', 'xai_oauth'])(
     '%s requires reconnect once an access-only token reaches its deadline',
     (kind) => {
       for (const expiresAt of [NOW, NOW - DAY]) {

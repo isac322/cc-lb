@@ -6165,6 +6165,9 @@ async fn scoped_unsupported_operations_use_provider_errors_and_one_terminal_even
                 assert!(body["error"]["param"].is_null());
                 assert!(body.get("type").is_none());
             }
+            Provider::Xai => {
+                assert_eq!(body["error"]["type"], "operation_not_supported");
+            }
             Provider::Gemini => {
                 assert_eq!(body["error"]["code"], 404);
                 assert_eq!(body["error"]["status"], "NOT_FOUND");
@@ -8753,6 +8756,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
             oauth_ids[1],
             false,
             true,
+            ProviderCapability::OpenaiResponses,
         )
         .await
         .expect_err("unpinned fallback must reject freshly exhausted OAuth candidate");
@@ -8769,6 +8773,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
             oauth_ids[1],
             false,
             false,
+            ProviderCapability::OpenaiResponses,
         )
         .await
         .expect("pinned continuation must still be allowed on exhausted candidate");

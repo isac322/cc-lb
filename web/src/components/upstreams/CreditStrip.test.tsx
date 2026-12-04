@@ -44,6 +44,7 @@ function renderStrip(
 ) {
   render(
     <CreditStrip
+      provider={provenance?.provider ?? 'anthropic'}
       month={month}
       provenance={provenance}
       isLoading={opts.isLoading ?? false}

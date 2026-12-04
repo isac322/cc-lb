@@ -155,17 +155,11 @@ impl WatchdogUpstreamFilter {
                     UpstreamKind::AnthropicOauth
                         | UpstreamKind::OpenaiOauth
                         | UpstreamKind::GeminiOauth
+                        | UpstreamKind::XaiOauth
                 ) && !upstream.oauth_never_refresh
                     && !refresh_requires_reconnect(upstream.last_apply_error.as_deref())
             }
-            Self::OAuthUsagePoll => {
-                matches!(
-                    upstream.kind,
-                    UpstreamKind::AnthropicOauth
-                        | UpstreamKind::OpenaiOauth
-                        | UpstreamKind::GeminiOauth
-                ) && !refresh_requires_reconnect(upstream.last_apply_error.as_deref())
-            }
+            Self::OAuthUsagePoll => super::oauth::should_poll_oauth_usage(upstream),
         }
     }
 }
@@ -206,8 +200,12 @@ mod tests {
     }
 
     #[test]
-    fn oauth_filter_includes_openai_and_gemini_oauth_upstreams() {
-        for kind in [UpstreamKind::OpenaiOauth, UpstreamKind::GeminiOauth] {
+    fn oauth_filter_includes_openai_gemini_and_xai_oauth_upstreams() {
+        for kind in [
+            UpstreamKind::OpenaiOauth,
+            UpstreamKind::GeminiOauth,
+            UpstreamKind::XaiOauth,
+        ] {
             let upstream = oauth_upstream(kind);
 
             assert!(
@@ -218,8 +216,12 @@ mod tests {
     }
 
     #[test]
-    fn oauth_filter_rejects_openai_and_gemini_never_refresh_upstreams() {
-        for kind in [UpstreamKind::OpenaiOauth, UpstreamKind::GeminiOauth] {
+    fn oauth_filter_rejects_openai_gemini_and_xai_never_refresh_upstreams() {
+        for kind in [
+            UpstreamKind::OpenaiOauth,
+            UpstreamKind::GeminiOauth,
+            UpstreamKind::XaiOauth,
+        ] {
             let mut upstream = oauth_upstream(kind);
             upstream.oauth_never_refresh = true;
 

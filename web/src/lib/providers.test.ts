@@ -102,6 +102,7 @@ describe('Vertex web contracts', () => {
       if (kind === 'vertex_api_key' || kind === 'vertex_credential') {
         expect(capabilitiesOf(kind)).toEqual({
           subscriptionQuota: false,
+          routingQuota: false,
           quotaHistory: false,
           limitReset: false,
           warmup: false,
@@ -148,10 +149,10 @@ describe('request event provider taxonomy', () => {
   test.each([
     ['messages', ['anthropic']],
     ['count_tokens', ['anthropic', 'openai']],
-    ['openai_responses', ['openai']],
+    ['openai_responses', ['openai', 'xai']],
     ['gemini_generate_content', ['gemini']],
     ['gemini_count_tokens', ['gemini']],
-    ['chat_completions', ['openai', 'gemini']],
+    ['chat_completions', ['openai', 'gemini', 'xai']],
     ['completions', ['anthropic', 'openai']],
     ['embeddings', ['openai', 'gemini']],
     ['moderations', ['openai']],
@@ -225,6 +226,26 @@ describe('request event provider taxonomy', () => {
 });
 
 describe('provider capability and display truth', () => {
+  test.each([
+    ['xai_api_key', 'https://api.x.ai/'],
+    ['xai_oauth', 'https://cli-chat-proxy.grok.com/'],
+  ] as const)(
+    'uses the xAI endpoint and limits subscription capabilities for %s',
+    (kind, endpoint) => {
+      expect(providerOf(kind)).toBe('xai');
+      expect(defaultEndpointFor(kind)).toBe(endpoint);
+      expect(capabilitiesOf(kind)).toEqual({
+        subscriptionQuota: kind === 'xai_oauth',
+        routingQuota: false,
+        quotaHistory: kind === 'xai_oauth',
+        limitReset: false,
+        warmup: false,
+        cacheKeepalive: false,
+        apiKeyUsageReport: false,
+        credits: false,
+      });
+    },
+  );
   test('exposes warmup for OAuth upstreams but not API keys', () => {
     for (const family of ['anthropic', 'openai', 'gemini'] as const) {
       expect(capabilitiesOf(`${family}_oauth`).warmup).toBe(true);

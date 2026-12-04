@@ -79,6 +79,123 @@ describe('buildQuotaChartData', () => {
     expect(result.rows[3]['7d']).toBe(30);
   });
 
+  it('keeps an explicit xAI gap empty through another window’s buckets', () => {
+    const seriesData: SeriesResponseItem[] = [
+      {
+        upstream_id: 'grok',
+        upstream_name: 'Grok',
+        window: 'xai_weekly',
+        buckets: [
+          { bucket_start_unix_secs: 100, utilization_last: 0.25 },
+          { bucket_start_unix_secs: 120, utilization_last: null },
+          { bucket_start_unix_secs: 200, utilization_last: 0.25 },
+        ],
+        markers: [],
+      },
+      {
+        upstream_id: 'grok',
+        upstream_name: 'Grok',
+        window: 'xai_monthly',
+        buckets: [{ bucket_start_unix_secs: 150, utilization_last: 0.4 }],
+        markers: [],
+      },
+    ];
+    const { rows } = buildQuotaChartData(seriesData, undefined, '1h');
+    expect(rows.map((row) => [row.unix, row.xai_weekly])).toEqual([
+      [100, 25],
+      [120, null],
+      [150, null],
+      [200, 25],
+    ]);
+  });
+
+  it('keeps xAI gap edges when the server downsamples away null buckets', () => {
+    const series: SeriesResponseItem = {
+      upstream_id: 'grok',
+      upstream_name: 'Grok',
+      window: 'xai_monthly',
+      buckets: [
+        { bucket_start_unix_secs: 100, utilization_last: 0.25 },
+        { bucket_start_unix_secs: 160, utilization_last: 0.25 },
+        { bucket_start_unix_secs: 250, utilization_last: 0.4 },
+      ],
+      markers: [
+        {
+          kind: 'account_gap',
+          from_unix_secs: 120,
+          to_unix_secs: 200,
+          resume_utilization: 0.25,
+        },
+      ],
+    };
+    const { rows } = buildQuotaChartData([series], undefined, '1h');
+    expect(rows.map((row) => [row.unix, row.xai_monthly])).toEqual([
+      [100, 25],
+      [120, null],
+      [160, null],
+      [200, 25],
+      [250, 40],
+    ]);
+  });
+
+  it('keeps the later xAI reading when recovery and its bucket share a second', () => {
+    const series: SeriesResponseItem = {
+      upstream_id: 'grok',
+      upstream_name: 'Grok',
+      window: 'xai_weekly',
+      buckets: [
+        { bucket_start_unix_secs: 100, utilization_last: 0.8 },
+        { bucket_start_unix_secs: 120, utilization_last: 0.6 },
+      ],
+      markers: [
+        {
+          kind: 'account_gap',
+          from_unix_secs: 120,
+          to_unix_secs: 120,
+          resume_utilization: 0.25,
+        },
+      ],
+    };
+    const { rows } = buildQuotaChartData([series], undefined, '1h');
+    expect(rows.map((row) => [row.unix, row.xai_weekly])).toEqual([
+      [100, 80],
+      [120, 60],
+    ]);
+  });
+
+  it('keeps the later recovery when no bucket exists in that second', () => {
+    const series: SeriesResponseItem = {
+      upstream_id: 'grok',
+      upstream_name: 'Grok',
+      window: 'xai_weekly',
+      buckets: [
+        { bucket_start_unix_secs: 100, utilization_last: 0.8 },
+        { bucket_start_unix_secs: 140, utilization_last: 0.6 },
+      ],
+      markers: [
+        {
+          kind: 'account_gap',
+          from_unix_secs: 110,
+          to_unix_secs: 120,
+          resume_utilization: 0.25,
+        },
+        {
+          kind: 'account_gap',
+          from_unix_secs: 120,
+          to_unix_secs: 120,
+          resume_utilization: 0.5,
+        },
+      ],
+    };
+    const { rows } = buildQuotaChartData([series], undefined, '1h');
+    expect(rows.map((row) => [row.unix, row.xai_weekly])).toEqual([
+      [100, 80],
+      [110, null],
+      [120, 50],
+      [140, 60],
+    ]);
+  });
+
   it('should preserve reset markers and latest/source/freshness labels', () => {
     const seriesData: SeriesResponseItem[] = [
       {

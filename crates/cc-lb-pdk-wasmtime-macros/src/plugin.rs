@@ -320,6 +320,8 @@ mod tests {
             fn openai() {}
             #[handler(filter, provider = "gemini", wire = 3, description = "Gemini", usage = "Test")]
             fn gemini() {}
+            #[handler(filter, provider = "xai", wire = 3, description = "xAI", usage = "Test")]
+            fn xai() {}
         });
         let handlers = collect_handlers(&module).expect("handlers collected");
         assert!(reject_duplicates(&handlers).is_ok());
@@ -332,6 +334,7 @@ mod tests {
         assert!(expanded.contains("fn cc_lb_filter_anthropic "));
         assert!(expanded.contains("fn cc_lb_filter_openai "));
         assert!(expanded.contains("fn cc_lb_filter_gemini "));
+        assert!(expanded.contains("fn cc_lb_filter_xai "));
         assert!(expanded.contains("\"cc_lb.plugin.v2\""));
     }
 }

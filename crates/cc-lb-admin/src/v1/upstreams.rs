@@ -23,6 +23,7 @@ use cc_lb_control::anthropic_metadata::make_metadata_http_client;
 use cc_lb_control::subscription_metadata_hook::{
     fetch_metadata_only, store_organization_metadata, store_subscription_metadata,
 };
+use cc_lb_control::xai_subscription::{XaiBootstrap, XaiCreditBalances};
 use cc_lb_oauth_protocol::{OAuthAccountIdentity, account_id_from_access_token};
 use cc_lb_quota::{
     UnifiedQuotaObservation, build_subscription_quota_samples, parse_anthropic_unified_headers,
@@ -87,6 +88,14 @@ fn vertex_preflight_failure_code(
         })
         .unwrap_or(RemediationCode::KeyInvalid)
 }
+fn warmup_unsupported_detail(kind: UpstreamKind) -> String {
+    if kind.provider() == Provider::Xai {
+        format!("warmup is not supported for {}", kind.as_str())
+    } else {
+        "warmup is supported only for OAuth upstreams".to_owned()
+    }
+}
+
 fn prepare_imported_oauth_bundle(
     kind: UpstreamKind,
     bundle: Option<OAuthTokenBundle>,
@@ -106,14 +115,18 @@ fn prepare_imported_oauth_bundle(
                 detail: "OpenAI OAuth does not accept project_id".to_owned(),
             });
         }
-        if matches!(kind, UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth) {
+        if matches!(
+            kind,
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+        ) {
             return Err(UpstreamError::BadRequest {
                 error: "missing_oauth_tokens",
-                detail: if kind == UpstreamKind::OpenaiOauth {
-                    "OpenAI OAuth requires oauth_tokens".to_owned()
-                } else {
-                    "Gemini OAuth requires oauth_tokens".to_owned()
-                },
+                detail: match kind {
+                    UpstreamKind::OpenaiOauth => "OpenAI OAuth requires oauth_tokens",
+                    UpstreamKind::GeminiOauth => "Gemini OAuth requires oauth_tokens",
+                    _ => "xAI OAuth requires oauth_tokens",
+                }
+                .to_owned(),
             });
         }
         return Ok(None);
@@ -125,8 +138,13 @@ fn prepare_imported_oauth_bundle(
             detail: "access_token must be non-empty".to_owned(),
         });
     }
-    let access_only = matches!(kind, UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth)
-        && bundle.never_refresh;
+    if kind == UpstreamKind::XaiOauth && bundle.refresh_token.is_empty() {
+        bundle.never_refresh = true;
+    }
+    let access_only = matches!(
+        kind,
+        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+    ) && bundle.never_refresh;
     if access_only {
         if !bundle.refresh_token.is_empty() || bundle.refresh_token_expires_at_unix_secs.is_some() {
             return Err(UpstreamError::BadRequest {
@@ -169,6 +187,12 @@ fn prepare_imported_oauth_bundle(
                 bundle.account_id = account_id_from_access_token(&bundle.access_token);
             }
         }
+        UpstreamKind::XaiOauth if request_project_id.is_some() || bundle.project_id.is_some() => {
+            return Err(UpstreamError::BadRequest {
+                error: "unexpected_project_id",
+                detail: "xAI OAuth does not accept project_id".to_owned(),
+            });
+        }
         UpstreamKind::GeminiOauth => {
             let request_project_id_was_present = request_project_id.is_some();
             let request_project_id = request_project_id
@@ -207,10 +231,20 @@ fn prepare_imported_oauth_bundle(
             })?;
             bundle.project_id = Some(project_id.to_owned());
         }
+        UpstreamKind::XaiOauth => {
+            if bundle
+                .account_id
+                .as_deref()
+                .is_none_or(|value| value.trim().is_empty())
+            {
+                bundle.account_id =
+                    cc_lb_oauth_protocol::xai_identity_from_token(&bundle.access_token).account_id;
+            }
+        }
         _ => {
             return Err(UpstreamError::BadRequest {
                 error: "unexpected_oauth_tokens",
-                detail: "OAuth token import is supported only for OpenAI and Gemini OAuth"
+                detail: "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
                     .to_owned(),
             });
         }
@@ -304,6 +338,31 @@ pub fn router() -> Router<AdminState> {
         .merge(super::api_key::reporting::router())
 }
 
+struct ImportedOAuthBundle(OAuthTokenBundle);
+
+impl<'de> Deserialize<'de> for ImportedOAuthBundle {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(remote = "OAuthTokenBundle")]
+        struct WireBundle {
+            access_token: String,
+            #[serde(default)]
+            refresh_token: String,
+            expires_at_unix_secs: u64,
+            refresh_token_expires_at_unix_secs: Option<u64>,
+            account_id: Option<String>,
+            project_id: Option<String>,
+            #[serde(default)]
+            oauth_profile: cc_lb_aead::GeminiOAuthProfile,
+            #[serde(default)]
+            scopes: Vec<String>,
+            #[serde(default)]
+            never_refresh: bool,
+        }
+        WireBundle::deserialize(deserializer).map(Self)
+    }
+}
+
 #[derive(Deserialize)]
 struct UpstreamCreateBody {
     name: String,
@@ -313,7 +372,7 @@ struct UpstreamCreateBody {
     base_url: Option<Url>,
     /// OAuth token bundle for non-interactive credential import.
     #[serde(default, alias = "oauth_tokens")]
-    oauth_token_bundle: Option<OAuthTokenBundle>,
+    oauth_token_bundle: Option<ImportedOAuthBundle>,
     #[serde(default)]
     location: Option<String>,
     #[serde(default)]
@@ -352,7 +411,7 @@ struct UpstreamUpdateBody {
     clear_base_url: bool,
     /// OAuth token bundle for non-interactive credential replacement.
     #[serde(default, alias = "oauth_tokens")]
-    oauth_token_bundle: Option<OAuthTokenBundle>,
+    oauth_token_bundle: Option<ImportedOAuthBundle>,
     #[serde(default)]
     location: Option<String>,
     #[serde(default)]
@@ -474,6 +533,7 @@ impl std::fmt::Debug for UpstreamUpdateBody {
 struct ListQuery {
     after: Option<String>,
     limit: Option<usize>,
+    providers: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -520,6 +580,8 @@ struct SubscriptionMetadataResponse {
     upstream_id: String,
     subscription_metadata: Option<UpstreamSubscriptionMetadataRecord>,
     organization_metadata: Option<OrganizationMetadataRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    xai_credit_balances: Option<XaiCreditBalances>,
     #[serde(flatten)]
     account_identity: OAuthAccountIdentity,
 }
@@ -1062,6 +1124,7 @@ async fn create_upstream(
     } else {
         body.base_url.clone()
     };
+
     if !matches!(
         kind,
         UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
@@ -1069,7 +1132,7 @@ async fn create_upstream(
     {
         return Err(UpstreamError::BadRequest {
             error: "warmup_unsupported_kind",
-            detail: "warmup is supported only for OAuth upstreams".to_owned(),
+            detail: warmup_unsupported_detail(kind),
         });
     }
     validate_warmup_plugin(storage, kind, body.warmup_dialect_plugin.as_ref()).await?;
@@ -1086,7 +1149,7 @@ async fn create_upstream(
                 detail: "Gemini OAuth requires oauth_tokens".to_owned(),
             });
         }
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
             if body.api_key_value.is_some() {
                 if kind == UpstreamKind::GeminiOauth {
                     return Err(UpstreamError::BadRequest {
@@ -1111,7 +1174,9 @@ async fn create_upstream(
             }
             prepare_imported_oauth_bundle(
                 kind,
-                body.oauth_token_bundle.clone(),
+                body.oauth_token_bundle
+                    .as_ref()
+                    .map(|bundle| bundle.0.clone()),
                 body.project_id.as_deref(),
                 cc_lb_clock::unix_secs(state.clock.now()),
             )?
@@ -1129,8 +1194,9 @@ async fn create_upstream(
             {
                 return Err(UpstreamError::BadRequest {
                     error: "unexpected_oauth_tokens",
-                    detail: "OAuth token import is supported only for OpenAI and Gemini OAuth"
-                        .to_owned(),
+                    detail:
+                        "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
+                            .to_owned(),
                 });
             }
             None
@@ -1238,7 +1304,10 @@ async fn create_upstream(
             };
             Some(PreparedApiKeyCreate { key, check })
         }
-        UpstreamKind::AnthropicApiKey | UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey => {
+        UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::XaiApiKey => {
             // A taken name is refused before the key is probed.
             if let Some(existing) = UpstreamStore::get_by_name(storage, &name).await? {
                 return Err(UpstreamError::NameConflict {
@@ -1259,7 +1328,10 @@ async fn create_upstream(
                 .await?,
             )
         }
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+        UpstreamKind::AnthropicOauth
+        | UpstreamKind::OpenaiOauth
+        | UpstreamKind::GeminiOauth
+        | UpstreamKind::XaiOauth => {
             if body.api_key_value.is_some() {
                 return Err(UpstreamError::BadRequest {
                     error: "unexpected_api_key",
@@ -1448,7 +1520,21 @@ async fn list_upstreams(
     Query(query): Query<ListQuery>,
 ) -> Result<Response, UpstreamError> {
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).min(MAX_LIMIT);
-    let all = list_all_upstreams(&state).await?;
+    let providers =
+        crate::dashboard::parse_provider_families(query.providers.as_deref()).map_err(|_| {
+            UpstreamError::BadRequest {
+                error: "invalid_providers",
+                detail: "providers must be a comma-separated list of provider names".to_owned(),
+            }
+        })?;
+    let mut all = list_all_upstreams(&state).await?;
+    if let Some(providers) = providers {
+        all.retain(|record| {
+            providers.contains(&crate::dashboard::ProviderFamily::from(
+                record.kind.provider(),
+            ))
+        });
+    }
     let total = all.len();
     let page = all
         .into_iter()
@@ -1468,6 +1554,7 @@ async fn list_upstreams(
                 UpstreamKind::AnthropicApiKey
                     | UpstreamKind::OpenaiApiKey
                     | UpstreamKind::GeminiApiKey
+                    | UpstreamKind::XaiApiKey
                     | UpstreamKind::VertexApiKey
                     | UpstreamKind::VertexCredential
             )
@@ -1527,15 +1614,37 @@ async fn get_upstream_subscription_metadata(
             detail: error.to_string(),
         })?;
     let mut response = subscription_metadata_response(storage, upstream_id).await?;
-    if let Some(upstream) = UpstreamStore::get_by_id(storage, upstream_id).await?
-        && matches!(
-            upstream.kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-        )
-        && let Ok(bundle) = decrypt_oauth_bundle(&state, &upstream)
-    {
-        response.account_identity =
-            super::oauth::provider_account_identity(storage, &upstream, &bundle).await;
+    if let Some(upstream) = UpstreamStore::get_by_id(storage, upstream_id).await? {
+        match upstream.kind {
+            UpstreamKind::XaiOauth => {
+                let bundle = decrypt_oauth_bundle(&state, &upstream).ok();
+                let bound = bundle.as_ref().and_then(|bundle| {
+                    XaiBootstrap::bound(
+                        response.subscription_metadata.as_ref()?,
+                        bundle.account_id.as_deref(),
+                        upstream.oauth_token_generation,
+                    )
+                });
+                if let Some(bound) = bound {
+                    response.account_identity = bound.oauth_account;
+                    response.xai_credit_balances = bound.xai_credit_balances;
+                } else {
+                    response.subscription_metadata = None;
+                    if let Some(bundle) = bundle {
+                        response.account_identity =
+                            cc_lb_oauth_protocol::xai_identity_from_token(&bundle.access_token);
+                        response.account_identity.account_id = bundle.account_id;
+                    }
+                }
+            }
+            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+                if let Ok(bundle) = decrypt_oauth_bundle(&state, &upstream) {
+                    response.account_identity =
+                        super::oauth::provider_account_identity(storage, &upstream, &bundle).await;
+                }
+            }
+            _ => {}
+        }
     }
     Ok(Json(response))
 }
@@ -2901,7 +3010,7 @@ async fn update_upstream(
     {
         return Err(UpstreamError::BadRequest {
             error: "warmup_unsupported_kind",
-            detail: "warmup is supported only for OAuth upstreams".to_owned(),
+            detail: warmup_unsupported_detail(current.kind),
         });
     }
     if body.warmup_enabled == Some(true)
@@ -2919,7 +3028,7 @@ async fn update_upstream(
     let storage = storage(&state)?;
     validate_warmup_plugin(storage, current.kind, body.warmup_dialect_plugin.as_ref()).await?;
     let imported_oauth_bundle = match current.kind {
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth => {
+        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
             if body.api_key_value.is_some() {
                 if current.kind == UpstreamKind::GeminiOauth {
                     return Err(UpstreamError::BadRequest {
@@ -2948,15 +3057,17 @@ async fn update_upstream(
             if body.oauth_token_bundle.is_some() {
                 prepare_imported_oauth_bundle(
                     current.kind,
-                    body.oauth_token_bundle.clone(),
+                    body.oauth_token_bundle
+                        .as_ref()
+                        .map(|bundle| bundle.0.clone()),
                     body.project_id.as_deref(),
                     cc_lb_clock::unix_secs(state.clock.now()),
                 )?
-            } else if current.kind == UpstreamKind::OpenaiOauth {
+            } else if current.kind != UpstreamKind::GeminiOauth {
                 if body.project_id.is_some() {
                     return Err(UpstreamError::BadRequest {
                         error: "unexpected_project_id",
-                        detail: "OpenAI OAuth does not accept project_id".to_owned(),
+                        detail: format!("{} does not accept project_id", current.kind.as_str()),
                     });
                 }
                 None
@@ -2990,8 +3101,9 @@ async fn update_upstream(
             {
                 return Err(UpstreamError::BadRequest {
                     error: "unexpected_oauth_tokens",
-                    detail: "OAuth token import is supported only for OpenAI and Gemini OAuth"
-                        .to_owned(),
+                    detail:
+                        "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
+                            .to_owned(),
                 });
             }
             None
@@ -3158,12 +3270,14 @@ async fn update_upstream(
             }
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
-            | UpstreamKind::GeminiApiKey => {
+            | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey => {
                 if current.kind == UpstreamKind::AnthropicApiKey && body.project_id.is_some() {
                     return Err(UpstreamError::BadRequest {
                         error: "unexpected_oauth_tokens",
-                        detail: "OAuth token import is supported only for OpenAI and Gemini OAuth"
-                            .to_owned(),
+                        detail:
+                            "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
+                                .to_owned(),
                     });
                 }
                 let existing_details = match storage.get_api_key_details(current.id).await {
@@ -3207,7 +3321,7 @@ async fn update_upstream(
                 }
                 Default::default()
             }
-            UpstreamKind::OpenaiOauth => {
+            UpstreamKind::OpenaiOauth | UpstreamKind::XaiOauth => {
                 if body.api_key_value.is_some() {
                     return Err(UpstreamError::BadRequest {
                         error: "unexpected_api_key",
@@ -3396,6 +3510,7 @@ fn key_handling_response(record: &UpstreamRecord, response: Response) -> Respons
         UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {
@@ -3657,6 +3772,7 @@ async fn api_key_details(
         UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
+            | UpstreamKind::XaiApiKey
             | UpstreamKind::VertexApiKey
             | UpstreamKind::VertexCredential
     ) {
@@ -3748,6 +3864,7 @@ async fn subscription_metadata_response(
         account_identity: OAuthAccountIdentity::default(),
         subscription_metadata,
         organization_metadata,
+        xai_credit_balances: None,
     })
 }
 
@@ -5312,6 +5429,291 @@ mod tests {
         });
         let base_url = Url::parse(&format!("http://{addr}/")).expect("base URL parses");
         (base_url, server)
+    }
+
+    #[tokio::test]
+    async fn xai_upstreams_store_credentials_without_exposing_them() {
+        let context = test_context().await;
+        let (status, api_key) =
+            create_upstream_response(&context, api_key_create_body("xai_api_key", None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{api_key}");
+        assert_eq!(api_key["kind"], "xai_api_key");
+        assert!(!api_key.to_string().contains("test-api-key"));
+        assert_eq!(api_key["warmup_enabled"], false);
+
+        let (status, oauth) = create_upstream_response(
+            &context,
+            json!({
+                "name": "grok-subscription",
+                "kind": "xai_oauth",
+                "oauth_tokens": {
+                    "access_token": "synthetic-grok-access",
+                    "expires_at_unix_secs": 4_000_000_000u64
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{oauth}");
+        assert_eq!(oauth["kind"], "xai_oauth");
+        assert_eq!(oauth["warmup_enabled"], false);
+        assert!(!oauth.to_string().contains("synthetic-grok-access"));
+        let id = serde_json::from_value(oauth["id"].clone()).expect("upstream ID");
+        let stored = context
+            .storage
+            .get_by_id(id)
+            .await
+            .expect("read")
+            .expect("upstream");
+        assert!(stored.oauth_never_refresh);
+        for (id, expected) in [
+            (oauth["id"].as_str().expect("id"), "active"),
+            (api_key["id"].as_str().expect("id"), "wrong_kind"),
+        ] {
+            let response = super::super::oauth::router()
+                .with_state(context.state.clone())
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/admin/v1/upstreams/{id}/oauth/status"))
+                        .body(AxumBody::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let status: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(status["status"], expected);
+            assert_eq!(status["can_refresh"], false);
+            assert_eq!(status["refresh_token_present"], false);
+            assert!(!status.to_string().contains("synthetic-grok-access"));
+        }
+
+        let mut invalid_api_key = api_key_create_body("xai_api_key", None);
+        invalid_api_key["oauth_tokens"] = json!({
+            "access_token": "fixture-access",
+            "expires_at_unix_secs": 4_000_000_000u64
+        });
+        let (status, rejected) = create_upstream_response(&context, invalid_api_key).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejected["error"], "unexpected_oauth_tokens");
+
+        let (status, rejected) = create_upstream_response(
+            &context,
+            json!({
+                "name": "grok-contradictory",
+                "kind": "xai_oauth",
+                "oauth_tokens": {
+                    "access_token": "fixture-access",
+                    "refresh_token": "fixture-refresh",
+                    "expires_at_unix_secs": 4_000_000_000u64,
+                    "never_refresh": true
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejected["error"], "invalid_oauth_tokens");
+
+        let (status, rejected) =
+            create_upstream_response(&context, api_key_create_body("xai_api_key", Some(true)))
+                .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(rejected["error"], "warmup_unsupported_kind");
+
+        let (status, _) =
+            create_upstream_response(&context, oauth_create_body("anthropic_oauth", None)).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let admin = router().with_state(context.state.clone());
+        let response = admin
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/v1/upstreams?providers=xai")
+                    .body(AxumBody::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("list");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-total-count"], "2");
+
+        for (created, replacement, new_secret) in [
+            (
+                &api_key,
+                json!({"api_key_value":"rotated-api-key","skip_preflight":true}),
+                "rotated-api-key",
+            ),
+            (
+                &oauth,
+                json!({"name":"grok-renamed","oauth_tokens":{
+                    "access_token":"rotated-access","refresh_token":"rotated-refresh",
+                    "expires_at_unix_secs":4_000_000_000u64
+                }}),
+                "rotated-refresh",
+            ),
+        ] {
+            let id = created["id"].as_str().expect("id");
+            let route = format!("/admin/v1/upstreams/{id}");
+            let revision = created["spec_revision"].as_u64().expect("revision");
+            let response = admin
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::PATCH)
+                        .uri(route.as_str())
+                        .header("content-type", "application/json")
+                        .header(IF_MATCH, etag_value(revision).expect("etag"))
+                        .extension(test_admin_identity())
+                        .body(AxumBody::from(replacement.to_string()))
+                        .expect("request"),
+                )
+                .await
+                .expect("update");
+            assert_eq!(response.status(), StatusCode::OK);
+            let etag = response.headers()[ETAG].clone();
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let changed: Value = serde_json::from_slice(&bytes).expect("json");
+            assert_eq!(changed["kind"], created["kind"]);
+            assert_eq!(changed["spec_revision"], revision + 1);
+            assert!(!changed.to_string().contains(new_secret));
+
+            for (tag, status) in [
+                (etag_value(revision).expect("etag"), StatusCode::CONFLICT),
+                (etag, StatusCode::NO_CONTENT),
+            ] {
+                let response = admin
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method(Method::DELETE)
+                            .uri(route.as_str())
+                            .header(IF_MATCH, tag)
+                            .extension(test_admin_identity())
+                            .body(AxumBody::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("delete");
+                assert_eq!(response.status(), status);
+            }
+            let response = admin
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(route)
+                        .body(AxumBody::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("read");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn xai_preflight_checks_discovery_and_responses_without_storing_output() {
+        for (status, failure, limit, expected_verdict) in [
+            (StatusCode::OK, json!({}), "10", "ok"),
+            (
+                StatusCode::FORBIDDEN,
+                json!({"code": "personal-team-blocked:spending-limit"}),
+                "10",
+                "rejected",
+            ),
+            (StatusCode::TOO_MANY_REQUESTS, json!({}), "0", "rejected"),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"code":"resource-exhausted","error":"Requests per Minute (actual/limit): 0/0\nYour rate limit tier is determined based on your historical API spend."}),
+                "10",
+                "rejected",
+            ),
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                json!({"code":"resource-exhausted","error":"Requests per Minute (actual/limit): 10/10"}),
+                "10",
+                "ok",
+            ),
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"code": "invalid-argument", "error": "Incorrect API key provided."}),
+                "10",
+                "rejected",
+            ),
+        ] {
+            let context = test_context().await;
+            let app = Router::new()
+                .route(
+                    "/v1/models",
+                    get(|| async { Json(json!({"data": [{"id": "grok-test"}]})) }),
+                )
+                .route(
+                    "/v1/responses",
+                    post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                        let failure = failure.clone();
+                        async move {
+                            assert_eq!(headers["authorization"], "Bearer test-api-key");
+                            assert_eq!(body["model"], "grok-test");
+                            assert_eq!(body["store"], false);
+                            (
+                                status,
+                                [("x-ratelimit-limit-requests", limit)],
+                                Json(failure),
+                            )
+                        }
+                    }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let base = format!("http://{}/", listener.local_addr().expect("address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve");
+            });
+            let response = router().with_state(context.state.clone()).oneshot(
+                Request::builder().method(Method::POST).uri(PREFLIGHT_ROUTE)
+                    .header("content-type", "application/json")
+                    .extension(test_admin_identity())
+                    .body(AxumBody::from(json!({"api_key_value": "test-api-key", "kind": "xai_api_key", "base_url": base}).to_string()))
+                    .expect("request"),
+            ).await.expect("response");
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+            let mut create = api_key_create_body("xai_api_key", None);
+            create["base_url"] = json!(base);
+            let (status_code, created) = create_upstream_response(&context, create).await;
+            assert_eq!(status_code, StatusCode::CREATED, "{created}");
+            let id = created["id"].as_str().expect("upstream id");
+            let rechecked = router()
+                .with_state(context.state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/admin/v1/upstreams/{id}/preflight"))
+                        .extension(test_admin_identity())
+                        .body(AxumBody::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("recheck");
+            let bytes = to_bytes(rechecked.into_body(), usize::MAX)
+                .await
+                .expect("recheck body");
+            let rechecked: Value = serde_json::from_slice(&bytes).expect("JSON");
+            server.abort();
+            assert_eq!(rechecked["verdict"], expected_verdict, "{rechecked}");
+            assert_eq!(body["verdict"], expected_verdict, "{body}");
+            if matches!(
+                status,
+                StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
+            ) && expected_verdict == "rejected"
+            {
+                assert_eq!(body["detail"], "API key is not funded on api.x.ai");
+            }
+        }
     }
 
     #[tokio::test]

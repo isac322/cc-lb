@@ -23,6 +23,37 @@ pub const OPENAI_OAUTH_DEVICE_TOKEN_URL: &str =
 pub const OPENAI_OAUTH_DEVICE_VERIFICATION_URL: &str = "https://auth.openai.com/codex/device";
 pub const OPENAI_OAUTH_DEVICE_REDIRECT_URI: &str = "https://auth.openai.com/deviceauth/callback";
 
+pub const XAI_OAUTH_ISSUER: &str = "https://auth.x.ai";
+pub const XAI_OAUTH_CLIENT_ID: &str = "b1a00492-073a-47ea-816f-4c329264a828";
+pub const XAI_OAUTH_DEVICE_CODE_URL: &str = "https://auth.x.ai/oauth2/device/code";
+pub const XAI_OAUTH_TOKEN_URL: &str = "https://auth.x.ai/oauth2/token";
+pub const XAI_OAUTH_SCOPE: &str = "openid profile email offline_access grok-cli:access api:access";
+pub const XAI_OAUTH_DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
+/// Default Grok CLI version used for subscription inference and auxiliary reads.
+pub const XAI_GROK_CLIENT_VERSION: &str = "1.0.100";
+
+/// Display metadata only; the token is not used to authenticate admin requests.
+pub fn xai_identity_from_token(token: &str) -> OAuthAccountIdentity {
+    #[derive(Deserialize)]
+    struct Claims {
+        sub: Option<String>,
+        email: Option<String>,
+    }
+    let Some(claims) = token
+        .split('.')
+        .nth(1)
+        .and_then(|payload| URL_SAFE_NO_PAD.decode(payload).ok())
+        .and_then(|payload| serde_json::from_slice::<Claims>(&payload).ok())
+    else {
+        return OAuthAccountIdentity::default();
+    };
+    OAuthAccountIdentity {
+        account_id: claims.sub.filter(|value| !value.trim().is_empty()),
+        account_email: claims.email.filter(|value| !value.trim().is_empty()),
+        ..OAuthAccountIdentity::default()
+    }
+}
+
 /// OAuth endpoints used by the Gemini CLI OAuth flow.
 pub const GEMINI_OAUTH_TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
 pub const GEMINI_OAUTH_CODE_ASSIST_URL: &str = "https://cloudcode-pa.googleapis.com/v1internal";
@@ -84,6 +115,8 @@ pub struct OAuthAccountIdentity {
     pub account_name: Option<String>,
     #[serde(default)]
     pub plan_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_team_name: Option<String>,
 }
 
 pub fn openai_identity_from_token(token: &str) -> OAuthAccountIdentity {
@@ -116,6 +149,7 @@ pub fn openai_identity_from_token(token: &str) -> OAuthAccountIdentity {
         project_id: None,
         account_name: claim(claims.get("name")),
         plan_name: None,
+        account_team_name: None,
     }
 }
 
@@ -230,6 +264,10 @@ pub fn refresh_token_form_body(client_id: &str, refresh_token: &str) -> String {
     serializer.finish()
 }
 
+pub fn xai_refresh_token_form_body(refresh_token: &str) -> String {
+    refresh_token_form_body(XAI_OAUTH_CLIENT_ID, refresh_token)
+}
+
 pub fn gemini_refresh_token_form_body(
     client_id: &str,
     client_secret: &str,
@@ -324,7 +362,10 @@ pub fn refreshed_token_parts(
 
     RefreshedTokenParts {
         access_token: response.access_token,
-        refresh_token: response.refresh_token.unwrap_or(existing.refresh_token),
+        refresh_token: response
+            .refresh_token
+            .filter(|token| !token.trim().is_empty())
+            .unwrap_or(existing.refresh_token),
         expires_at_unix_secs: now_epoch_secs.saturating_add(response.expires_in),
         refresh_token_expires_at_unix_secs,
         scopes,
@@ -478,6 +519,43 @@ mod tests {
         for reason in [None, Some("network"), Some("status_429"), Some("parse")] {
             assert!(!refresh_requires_reconnect(reason));
         }
+    }
+
+    #[test]
+    fn xai_refresh_uses_the_public_client_and_preserves_the_grant_on_blank_rotation() {
+        let form = xai_refresh_token_form_body("fixture&refresh");
+        let fields: std::collections::HashMap<_, _> =
+            url::form_urlencoded::parse(form.as_bytes()).collect();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(
+            fields.get("grant_type").map(AsRef::as_ref),
+            Some("refresh_token")
+        );
+        assert_eq!(
+            fields.get("client_id").map(AsRef::as_ref),
+            Some(XAI_OAUTH_CLIENT_ID)
+        );
+        assert_eq!(
+            fields.get("refresh_token").map(AsRef::as_ref),
+            Some("fixture&refresh")
+        );
+
+        let response = parse_token_endpoint_response(
+            br#"{"access_token":"rotated-access","refresh_token":" ","expires_in":30}"#,
+        )
+        .expect("decode response");
+        let updated = refreshed_token_parts(
+            ExistingTokenParts {
+                refresh_token: "fixture&refresh".to_owned(),
+                refresh_token_expires_at_unix_secs: None,
+                scopes: Vec::new(),
+            },
+            response,
+            100,
+        );
+        assert_eq!(updated.access_token, "rotated-access");
+        assert_eq!(updated.refresh_token, "fixture&refresh");
+        assert_eq!(updated.expires_at_unix_secs, 130);
     }
 
     #[test]

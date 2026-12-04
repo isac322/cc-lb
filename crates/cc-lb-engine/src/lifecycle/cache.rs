@@ -477,6 +477,7 @@ pub(super) fn upstream_credentials_routable(view: &DynamicView, upstream: &Upstr
         StorageUpstreamKind::AnthropicOauth
             | StorageUpstreamKind::OpenaiOauth
             | StorageUpstreamKind::GeminiOauth
+            | StorageUpstreamKind::XaiOauth
     ) && cc_lb_oauth_protocol::refresh_requires_reconnect(upstream.last_apply_error.as_deref())
     {
         return false;

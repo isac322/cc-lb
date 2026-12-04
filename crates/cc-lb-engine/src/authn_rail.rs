@@ -39,6 +39,7 @@ fn auth_capability(provider: Option<Provider>) -> ProviderCapability {
     match provider {
         Some(Provider::Openai) => ProviderCapability::OpenaiResponses,
         Some(Provider::Gemini) => ProviderCapability::GeminiGenerateContent,
+        Some(Provider::Xai) => ProviderCapability::XaiResponses,
         Some(Provider::Anthropic) | None => ProviderCapability::AnthropicMessages,
     }
 }
@@ -293,6 +294,7 @@ mod tests {
             cc_lb_domain::Provider::Anthropic,
             cc_lb_domain::Provider::Openai,
             cc_lb_domain::Provider::Gemini,
+            cc_lb_domain::Provider::Xai,
         ] {
             for error in [
                 BuiltinAuthError::MissingHeader,
@@ -332,7 +334,7 @@ mod tests {
                         assert!(value.get("error").and_then(Value::as_object).is_some());
                         assert_eq!(value.get("type").and_then(Value::as_str), Some("error"));
                     }
-                    cc_lb_domain::Provider::Openai => {
+                    cc_lb_domain::Provider::Openai | cc_lb_domain::Provider::Xai => {
                         assert!(value.get("error").and_then(Value::as_object).is_some());
                         assert!(value.get("type").is_none());
                     }

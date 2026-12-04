@@ -348,7 +348,7 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.websocket = info.method == "GET"
                 && (matches!(
                     info.path.as_str(),
-                    "/v1/responses" | "/v1/realtime" | "/v1/live"
+                    "/v1/responses" | "/xai/v1/responses" | "/v1/realtime" | "/v1/live"
                 ) || info.path.starts_with("/v1/live/")
                     || info.path.starts_with("/ws/"));
         }
@@ -730,6 +730,43 @@ mod tests {
                 Err(RejectReason::CostRateLimit)
             ));
         }
+    }
+
+    #[test]
+    fn xai_websocket_failure_reconciles_measured_usage() {
+        let (engine, view, record, concurrency) = accounting_fixture();
+        let mut partial = reserved_partial(
+            &engine,
+            &view,
+            &record,
+            "GET",
+            Some(UsageSnapshot {
+                input_tokens: 7,
+                output_tokens: 11,
+                ..Default::default()
+            }),
+        );
+        merge(
+            &mut partial,
+            LifecycleEvent::ParseCompleted {
+                event_id: eid("ws-accounting"),
+                result: Ok(cc_lb_lifecycle::ParseInfo {
+                    path: "/xai/v1/responses".to_owned(),
+                    method: "GET".to_owned(),
+                    stream: true,
+                    ..Default::default()
+                }),
+            },
+        );
+
+        finalize(
+            engine.as_ref(),
+            partial,
+            &TerminationReason::ErrorCode("upstream_stream_error".to_owned()),
+        );
+
+        assert_eq!(remaining_tokens(&engine, &record), "982");
+        assert_eq!(concurrency.current(&record.key_hash_b64), 0);
     }
 
     #[test]

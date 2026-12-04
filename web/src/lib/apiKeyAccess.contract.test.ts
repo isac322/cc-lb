@@ -55,6 +55,7 @@ describe('apiKeyAccessOf', () => {
       ['anthropic_api_key', 'anthropic'],
       ['openai_api_key', 'openai'],
       ['gemini_api_key', 'gemini'],
+      ['xai_api_key', 'xai'],
     ] as const) {
       const snapshot = {
         ...checkedOrgAccess,

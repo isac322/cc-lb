@@ -654,7 +654,289 @@ async fn quota_poll_checkpoint_failure_rolls_back_latest() -> Result<()> {
     teardown
 }
 
+#[tokio::test]
+async fn xai_quota_windows_round_trip_through_fenced_samples_and_pool_history() -> Result<()> {
+    let Some(url) = std::env::var("CI_POSTGRES_URL").ok() else {
+        return Ok(());
+    };
+    let fixture = Fixture::create(&url).await?;
+    let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(1));
+    let storage = PostgresStorage::new(fixture.pool.clone(), clock);
+    storage.initialize().await?;
+    let result: Result<()> = async {
+        let fence = poll_fence_for_kind(&storage, UpstreamKind::XaiOauth).await?;
+        let windows = [
+            SubscriptionQuotaWindow::XaiWeekly,
+            SubscriptionQuotaWindow::XaiMonthly,
+        ];
+        let readings: Vec<_> = windows
+            .into_iter()
+            .enumerate()
+            .map(|(index, window)| SubscriptionQuotaSample {
+                window,
+                ..api_sample(fence.upstream_id, 10, index as u128 + 1, 0.25)
+            })
+            .collect();
+        assert!(
+            storage
+                .record_subscription_quota_poll(&readings, &fence)
+                .await?
+        );
+        let latest = storage
+            .list_latest_subscription_quota_for_upstreams(&[fence.upstream_id])
+            .await?;
+        assert_eq!(latest.len(), readings.len());
+        for reading in &readings {
+            assert!(latest.contains(reading));
+        }
+        let checkpoints = storage
+            .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
+                upstream_ids: vec![fence.upstream_id],
+                windows: windows.to_vec(),
+                sources: vec![SubscriptionQuotaSource::Api],
+                since_unix_millis: 0,
+                until_unix_millis: 10,
+            })
+            .await?;
+        assert_eq!(checkpoints.len(), windows.len());
+        let history: Vec<_> = windows
+            .into_iter()
+            .map(|window| PoolQuotaSnapshotRecord {
+                provider: Provider::Xai,
+                window,
+                snapshot_at_unix_secs: 1,
+                utilization: Some(0.25),
+                weighted_utilization_sum: 0.25,
+                capacity_ratio_sum: 1.0,
+                eligible_upstreams: 1,
+                contributing_upstreams: 1,
+                stale_upstreams: 0,
+                missing_observation_upstreams: 0,
+                missing_metadata_upstreams: 0,
+                header_contributing_upstreams: 0,
+                api_contributing_upstreams: 1,
+                max_observed_at_unix_millis: Some(10),
+                computed_at_unix_millis: 1_000,
+                policy_version: 1,
+            })
+            .collect();
+        storage.record_pool_quota_snapshots(&history).await?;
+        let summaries = storage
+            .list_latest_pool_quota_snapshot_summaries(Provider::Xai, &windows)
+            .await?;
+        assert_eq!(summaries.len(), windows.len());
+        assert!(
+            summaries
+                .iter()
+                .all(|point| point.utilization == Some(0.25))
+        );
+
+        let upstream = UpstreamStore::complete_refresh(
+            &storage,
+            fence.upstream_id,
+            Uuid::new_v4(),
+            EncryptedOAuthTokens::from_ciphertext(b"refresh-of-initial".to_vec()),
+        )
+        .await?;
+        assert_eq!(
+            storage
+                .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+                .await?,
+            latest
+        );
+        let fence = SubscriptionQuotaPollFence {
+            oauth_token_generation: upstream.oauth_token_generation,
+            ..fence
+        };
+        let replacement = UpstreamStore::update(
+            &storage,
+            upstream.id,
+            upstream.revision,
+            cc_lb_storage_api::UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: EncryptedOAuthTokens::from_ciphertext(b"replacement".to_vec()),
+                    never_refresh: false,
+                }),
+                ..Default::default()
+            },
+        )
+        .await?;
+        let latest = storage
+            .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+            .await?;
+        assert_eq!(latest.len(), windows.len());
+        assert!(latest.iter().all(|reading| {
+            reading.sample_kind == SubscriptionQuotaSampleKind::Absent
+                && reading.utilization.is_none()
+                && reading.resets_at_unix_secs.is_none()
+        }));
+        assert!(
+            !storage
+                .record_subscription_quota_poll(&readings, &fence)
+                .await?
+        );
+        let historical = storage
+            .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
+                upstream_ids: vec![upstream.id],
+                windows: windows.to_vec(),
+                sources: vec![SubscriptionQuotaSource::Api],
+                since_unix_millis: 0,
+                until_unix_millis: 10,
+            })
+            .await?;
+        assert_eq!(historical, checkpoints);
+        let replacement_fence = SubscriptionQuotaPollFence {
+            oauth_token_generation: replacement.oauth_token_generation,
+            ..fence
+        };
+        let resumed: Vec<_> = readings
+            .into_iter()
+            .map(|reading| SubscriptionQuotaSample {
+                observed_at_unix_millis: 950,
+                ingested_at_unix_millis: 950,
+                sample_id: Uuid::new_v4(),
+                ..reading
+            })
+            .collect();
+        let untrusted = SubscriptionQuotaSample {
+            sample_id: Uuid::new_v4(),
+            observed_at_unix_millis: 1_050,
+            utilization: Some(0.9),
+            ..resumed.first().context("fixture reading")?.clone()
+        };
+        storage
+            .record_subscription_quota_samples(std::slice::from_ref(&untrusted))
+            .await?;
+        let absent = SubscriptionQuotaSample {
+            sample_kind: SubscriptionQuotaSampleKind::Absent,
+            utilization: None,
+            status: None,
+            resets_at_unix_secs: None,
+            ..untrusted
+        };
+        anyhow::ensure!(
+            storage
+                .record_subscription_quota_poll(&[absent], &replacement_fence)
+                .await?
+        );
+        anyhow::ensure!(
+            storage
+                .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+                .await?
+                == latest,
+            "unfenced observations and fenced no-data polls must not consume the tombstone"
+        );
+        anyhow::ensure!(
+            storage
+                .record_subscription_quota_poll(&resumed, &replacement_fence)
+                .await?
+        );
+        let stale = SubscriptionQuotaSample {
+            sample_id: Uuid::new_v4(),
+            observed_at_unix_millis: 949,
+            utilization: Some(0.99),
+            ..resumed.first().context("fixture reading")?.clone()
+        };
+        anyhow::ensure!(
+            storage
+                .record_subscription_quota_poll(&[stale], &replacement_fence)
+                .await?
+        );
+        let latest = storage
+            .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+            .await?;
+        anyhow::ensure!(
+            resumed.iter().all(|reading| latest.contains(reading)),
+            "first readings from a worker 50ms behind must replace the import tombstones"
+        );
+        let history = storage
+            .list_subscription_quota_slim_checkpoints(SubscriptionQuotaCheckpointRangeQuery {
+                upstream_ids: vec![upstream.id],
+                windows: windows.to_vec(),
+                sources: vec![SubscriptionQuotaSource::Api],
+                since_unix_millis: 0,
+                until_unix_millis: 1_050,
+            })
+            .await?;
+        for window in windows {
+            let points: Vec<_> = history
+                .iter()
+                .filter(|sample| sample.window == window)
+                .map(|sample| {
+                    (
+                        sample.changed_at_unix_millis,
+                        sample.utilization,
+                        sample.is_xai_account_boundary(),
+                    )
+                })
+                .collect();
+            anyhow::ensure!(
+                points
+                    == [
+                        (10, Some(0.25), false),
+                        (1_000, None, true),
+                        (1_001, Some(0.25), false)
+                    ],
+                "window {window:?} must retain the boundary and equal reading: {points:?}"
+            );
+        }
+
+        let first = resumed.first().context("first replacement reading")?;
+        let mut expected = vec![(10, Some(0.25)), (1_000, None), (1_001, Some(0.25))];
+        let history = SubscriptionQuotaCheckpointRangeQuery {
+            upstream_ids: vec![upstream.id],
+            windows: vec![first.window],
+            sources: vec![SubscriptionQuotaSource::Api],
+            since_unix_millis: 0,
+            until_unix_millis: 1_050,
+        };
+        for (observed_at, utilization, ordered_at) in [(975, 0.5, 1_002), (990, 0.75, 1_003)] {
+            let next = SubscriptionQuotaSample {
+                sample_id: Uuid::new_v4(),
+                observed_at_unix_millis: observed_at,
+                ingested_at_unix_millis: observed_at,
+                utilization: Some(utilization),
+                ..first.clone()
+            };
+            anyhow::ensure!(
+                storage
+                    .record_subscription_quota_poll(std::slice::from_ref(&next), &replacement_fence)
+                    .await?
+            );
+            anyhow::ensure!(
+                storage
+                    .list_latest_subscription_quota_for_upstreams(&[upstream.id])
+                    .await?
+                    .contains(&next)
+            );
+            expected.push((ordered_at, Some(utilization)));
+            let actual: Vec<_> = storage
+                .list_subscription_quota_slim_checkpoints(history.clone())
+                .await?
+                .into_iter()
+                .map(|sample| (sample.changed_at_unix_millis, sample.utilization))
+                .collect();
+            anyhow::ensure!(
+                actual == expected,
+                "every accepted replacement reading must follow the boundary: {actual:?}"
+            );
+        }
+        Ok(())
+    }
+    .await;
+    let teardown = fixture.drop_schema().await;
+    result?;
+    teardown
+}
+
 async fn poll_fence(storage: &PostgresStorage) -> Result<SubscriptionQuotaPollFence> {
+    poll_fence_for_kind(storage, UpstreamKind::AnthropicOauth).await
+}
+
+async fn poll_fence_for_kind(
+    storage: &PostgresStorage,
+    kind: UpstreamKind,
+) -> Result<SubscriptionQuotaPollFence> {
     let id = Uuid::new_v4();
     let upstream = UpstreamStore::create(
         storage,
@@ -664,7 +946,7 @@ async fn poll_fence(storage: &PostgresStorage) -> Result<SubscriptionQuotaPollFe
             vertex_quota_project_id: None,
             id,
             name: format!("quota-poll-{id}"),
-            kind: UpstreamKind::AnthropicOauth,
+            kind,
             base_url: None,
             api_key_ciphertext: None,
             oauth_tokens: Some(OAuthTokensCreate {

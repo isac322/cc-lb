@@ -74,6 +74,7 @@ impl LimitRequest {
                     | ProviderCapability::OpenaiModels
                     | ProviderCapability::GeminiModels
                     | ProviderCapability::GeminiOpenaiModels
+                    | ProviderCapability::XaiModels
                     | ProviderCapability::OpenaiModerations
                     | ProviderCapability::OpenaiCodexAuxiliary
             )
@@ -93,7 +94,7 @@ impl LimitRequest {
             model
         };
         let max_tokens = match capability {
-            Some(ProviderCapability::OpenaiResponses) => value
+            Some(ProviderCapability::OpenaiResponses | ProviderCapability::XaiResponses) => value
                 .and_then(|v| v.get("max_output_tokens"))
                 .and_then(Value::as_i64),
             Some(ProviderCapability::AnthropicMessages) => value
@@ -104,7 +105,8 @@ impl LimitRequest {
                 .and_then(Value::as_i64),
             Some(
                 ProviderCapability::OpenaiChatCompletions
-                | ProviderCapability::GeminiOpenaiChatCompletions,
+                | ProviderCapability::GeminiOpenaiChatCompletions
+                | ProviderCapability::XaiChatCompletions,
             ) => value.and_then(|v| {
                 ["max_completion_tokens", "max_tokens"]
                     .into_iter()
@@ -118,20 +120,28 @@ impl LimitRequest {
                 .and_then(|v| v.get("generationConfig"))
                 .and_then(|config| config.get("maxOutputTokens"))
                 .and_then(Value::as_i64),
+            // xAI compaction generates output and has no request field to bound it.
+            Some(ProviderCapability::XaiResponsesCompact) => None,
             _ => Some(0),
         };
-        let fanout_multiplier = if capability == Some(ProviderCapability::OpenaiChatCompletions) {
-            value
-                .and_then(|value| value.get("n"))
-                .and_then(Value::as_u64)
-                .and_then(|n| u32::try_from(n.min(8)).ok())
-                .filter(|n| *n > 0)
-                .unwrap_or(1)
-        } else {
-            1
+        let fanout_multiplier = match capability {
+            Some(capability) if capability.is_chat_completions_wire() => {
+                // xAI receives `n` unchanged and is not subject to Codex fanout limits.
+                let max_fanout = if capability == ProviderCapability::OpenaiChatCompletions {
+                    8
+                } else {
+                    i64::MAX
+                };
+                value
+                    .and_then(|value| value.get("n"))
+                    .and_then(Value::as_u64)
+                    .map_or(1, |n| {
+                        i64::try_from(n).unwrap_or(i64::MAX).clamp(1, max_fanout)
+                    })
+            }
+            _ => 1,
         };
-        let max_tokens =
-            max_tokens.map(|tokens| tokens.saturating_mul(i64::from(fanout_multiplier)));
+        let max_tokens = max_tokens.map(|tokens| tokens.saturating_mul(fanout_multiplier));
         let input_tokens_estimate = anthropic_input
             .map(|input| {
                 let whole = input
@@ -168,7 +178,7 @@ impl LimitRequest {
             service_tier: value
                 .and_then(|value| request_service_tier(value, capability))
                 .map(str::to_owned),
-            fanout_multiplier: i64::from(fanout_multiplier),
+            fanout_multiplier,
         }
     }
 }
@@ -670,6 +680,16 @@ mod limit_request_estimate_tests {
                 json!({"generationConfig":{"maxOutputTokens": -3}, "max_tokens": 99}),
                 Some(-3),
             ),
+            (
+                ProviderCapability::XaiResponses,
+                json!({"max_tokens": 1, "max_output_tokens": 99}),
+                Some(99),
+            ),
+            (
+                ProviderCapability::XaiChatCompletions,
+                json!({"max_completion_tokens": 40, "max_tokens": 50, "n": 9}),
+                Some(450),
+            ),
         ];
         for (capability, value, expected) in cases {
             let request =
@@ -683,6 +703,8 @@ mod limit_request_estimate_tests {
             ProviderCapability::OpenaiChatCompletions,
             ProviderCapability::OpenaiCompletions,
             ProviderCapability::GeminiGenerateContent,
+            ProviderCapability::XaiResponses,
+            ProviderCapability::XaiChatCompletions,
         ] {
             let request = LimitRequest::from_value(
                 Some(&json!({"max_tokens": "wrong", "max_output_tokens": null})),

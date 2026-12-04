@@ -315,7 +315,10 @@ fn quota_window_duration_secs(window: SubscriptionQuotaWindow) -> i64 {
         | SubscriptionQuotaWindow::SevenDayFable
         | SubscriptionQuotaWindow::GeminiSevenDay
         | SubscriptionQuotaWindow::ThirdPartySevenDay => SEVEN_DAY_WINDOW_SECS,
-        SubscriptionQuotaWindow::Overage | SubscriptionQuotaWindow::Unified => {
+        SubscriptionQuotaWindow::Overage
+        | SubscriptionQuotaWindow::Unified
+        | SubscriptionQuotaWindow::XaiWeekly
+        | SubscriptionQuotaWindow::XaiMonthly => {
             unreachable!("unsupported warmup quota window: {window:?}")
         }
     }

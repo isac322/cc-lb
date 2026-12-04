@@ -98,6 +98,16 @@ mod fixture {
         shape(req)
     }
     #[cc_lb_pdk_wasmtime::handler(
+        shape,
+        provider = "xai",
+        wire = 2,
+        description = "Shape xAI",
+        usage = "QA"
+    )]
+    pub fn shape_xai(req: ShapeRequest) -> ShapeResponse {
+        shape(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
         filter,
         provider = "openai",
         wire = 3,
@@ -115,6 +125,16 @@ mod fixture {
         usage = "QA"
     )]
     pub fn filter_gemini(req: v3::FilterRequest) -> FilterResponse {
+        filter(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
+        filter,
+        provider = "xai",
+        wire = 3,
+        description = "Filter xAI",
+        usage = "QA"
+    )]
+    pub fn filter_xai(req: v3::FilterRequest) -> FilterResponse {
         filter(req)
     }
     #[cc_lb_pdk_wasmtime::handler(
@@ -138,6 +158,16 @@ mod fixture {
         response(req)
     }
     #[cc_lb_pdk_wasmtime::handler(
+        transform_response,
+        provider = "xai",
+        wire = 2,
+        description = "xAI response marker",
+        usage = "QA"
+    )]
+    pub fn response_xai(req: TransformResponseRequest) -> TransformResponseResult {
+        response(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
         transform_sse_event,
         provider = "openai",
         wire = 2,
@@ -155,6 +185,16 @@ mod fixture {
         usage = "QA"
     )]
     pub fn sse_gemini(req: TransformSseEventRequest) -> TransformSseEventResult {
+        sse(req)
+    }
+    #[cc_lb_pdk_wasmtime::handler(
+        transform_sse_event,
+        provider = "xai",
+        wire = 2,
+        description = "Preserve xAI SSE",
+        usage = "QA"
+    )]
+    pub fn sse_xai(req: TransformSseEventRequest) -> TransformSseEventResult {
         sse(req)
     }
 }

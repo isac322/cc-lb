@@ -61,7 +61,7 @@ impl UpstreamSubscriptionQuotaStore for SqliteStorage {
         records: &[SubscriptionQuotaSample],
     ) -> StorageResult<()> {
         let mut tx = self.begin_immediate().await?;
-        record_samples_in_tx(&mut tx, records).await?;
+        record_samples_in_tx(&mut tx, records, false).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
     }
@@ -171,7 +171,7 @@ async fn record_subscription_quota_with_fence(
     if epoch != fence.epoch_value {
         return Ok(false);
     }
-    record_samples_in_tx(&mut tx, records).await?;
+    record_samples_in_tx(&mut tx, records, true).await?;
     tx.commit().await.map_err(map_sqlx_error)?;
     Ok(true)
 }
@@ -179,6 +179,7 @@ async fn record_subscription_quota_with_fence(
 async fn record_samples_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     records: &[SubscriptionQuotaSample],
+    generation_fenced: bool,
 ) -> StorageResult<()> {
     for incoming in records {
         let mut record = std::borrow::Cow::Borrowed(incoming);
@@ -226,11 +227,22 @@ async fn record_samples_in_tx(
                 }
             }
         }
+        let is_xai = record.window.is_xai();
+        let resumes_account = generation_fenced
+            && is_xai
+            && record.sample_kind == SubscriptionQuotaSampleKind::Sample
+            && record.utilization.is_some();
+        // Promote only accepted xAI observations into the monotonic history.
+        if is_xai && !upsert_latest(tx, &record, resumes_account).await? {
+            continue;
+        }
         if record.sample_kind != SubscriptionQuotaSampleKind::Absent {
             insert_checkpoint_if_changed(tx, &SubscriptionQuotaCheckpointRecord::from(&*record))
                 .await?;
         }
-        upsert_latest(tx, &record).await?;
+        if !is_xai {
+            upsert_latest(tx, &record, false).await?;
+        }
     }
     Ok(())
 }
@@ -262,7 +274,7 @@ async fn list_latest_records_for_upstreams(
     rows.into_iter().map(row_to_record).collect()
 }
 
-pub(super) async fn insert_checkpoint_if_changed(
+async fn insert_checkpoint_if_changed(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     record: &SubscriptionQuotaCheckpointRecord,
 ) -> StorageResult<bool> {
@@ -328,7 +340,7 @@ pub(super) async fn insert_checkpoint_if_changed(
     };
     let upgrade_paths_json = encode_upgrade_paths(record.upgrade_paths.as_ref())?;
     let credits_json = encode_credits(record.credits.as_ref())?;
-    let unchanged = sqlx::query_scalar::<_, bool>(
+    let latest = sqlx::query_as::<_, (bool, Option<i64>)>(
         "SELECT semantic_fingerprint = ?1 OR ( \
              status IS ?2 AND resets_at_unix_secs IS ?3 \
              AND surpassed_threshold IS ?4 AND fallback_percentage IS ?5 \
@@ -338,7 +350,8 @@ pub(super) async fn insert_checkpoint_if_changed(
              AND extra_usage_monthly_limit IS ?12 AND extra_usage_used_credits IS ?13 \
              AND (?19 OR json_remove(credits_json, '$.observations') IS json_remove(?14, '$.observations')) \
              AND (utilization IS ?15 OR (utilization IS NOT NULL AND ?15 IS NOT NULL AND ABS(utilization - ?15) < 0.001)) \
-         ) FROM upstream_subscription_quota_checkpoints_v1 \
+         ), CASE WHEN ?20 THEN changed_at_unix_millis END \
+         FROM upstream_subscription_quota_checkpoints_v1 \
          WHERE upstream_id = ?16 AND window = ?17 AND source = ?18 \
          ORDER BY changed_at_unix_millis DESC, sample_id DESC LIMIT 1",
     )
@@ -366,16 +379,22 @@ pub(super) async fn insert_checkpoint_if_changed(
     .bind(record.window.as_str())
     .bind(record.source.as_str())
     .bind(credit_state)
+    .bind(record.window.is_xai())
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
+    let (unchanged, previous_xai_at) = latest.unwrap_or_default();
 
     if !credit_change
-        && (unchanged == Some(true)
-            || (credit_state && unchanged.is_none() && !record.has_quota_state()))
+        && (unchanged || (credit_state && latest.is_none() && !record.has_quota_state()))
     {
         return Ok(false);
     }
+    // The account boundary is itself a checkpoint, so the tail also bounds it.
+    let next_xai_at = previous_xai_at
+        .map(|at| i64_to_u64(at, "previous xAI quota checkpoint timestamp"))
+        .transpose()?
+        .map_or(0, |at| at + 1);
     let result = sqlx::query(
         "INSERT INTO upstream_subscription_quota_checkpoints_v1 \
          (upstream_id, window, source, changed_at_unix_millis, sample_id, semantic_fingerprint, \
@@ -390,7 +409,7 @@ pub(super) async fn insert_checkpoint_if_changed(
     .bind(record.window.as_str())
     .bind(record.source.as_str())
     .bind(u64_to_i64(
-        record.changed_at_unix_millis,
+        record.changed_at_unix_millis.max(next_xai_at),
         "subscription quota checkpoint changed_at_unix_millis",
     )?)
     .bind(record.sample_id.to_string())
@@ -551,10 +570,11 @@ fn bind_checkpoint_filters<'q>(
 async fn upsert_latest(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     record: &SubscriptionQuotaSample,
-) -> StorageResult<()> {
+    resumes_account: bool,
+) -> StorageResult<bool> {
     let upgrade_paths_json = encode_upgrade_paths(record.upgrade_paths.as_ref())?;
     let credits_json = encode_credits(record.credits.as_ref())?;
-    sqlx::query(
+    let result = sqlx::query(
         "INSERT INTO upstream_subscription_quota_latest_v1 \
          (upstream_id, window, source, sample_kind, observed_at_unix_millis, sample_id, \
            utilization, status, resets_at_unix_secs, surpassed_threshold, representative_claim, \
@@ -574,7 +594,8 @@ async fn upsert_latest(
          extra_usage_enabled = excluded.extra_usage_enabled, extra_usage_monthly_limit = excluded.extra_usage_monthly_limit, \
          extra_usage_used_credits = excluded.extra_usage_used_credits, credits_json = excluded.credits_json, \
          ingested_at_unix_millis = excluded.ingested_at_unix_millis \
-         WHERE excluded.observed_at_unix_millis >= upstream_subscription_quota_latest_v1.observed_at_unix_millis",
+         WHERE CASE WHEN upstream_subscription_quota_latest_v1.sample_id = ?23 THEN ?24 \
+                    ELSE excluded.observed_at_unix_millis >= upstream_subscription_quota_latest_v1.observed_at_unix_millis END",
     )
     .bind(record.upstream_id.to_string())
     .bind(record.window.as_str())
@@ -598,10 +619,14 @@ async fn upsert_latest(
     .bind(record.extra_usage_used_credits)
     .bind(credits_json)
     .bind(u64_to_i64(record.ingested_at_unix_millis, "subscription quota ingested_at_unix_millis")?)
+    .bind(record.window.is_xai().then(|| {
+        cc_lb_storage_api::upstream_subscription_quota::XAI_QUOTA_HISTORY_BOUNDARY_ID.to_string()
+    }))
+    .bind(resumes_account)
     .execute(&mut **tx)
     .await
     .map_err(map_sqlx_error)?;
-    Ok(())
+    Ok(result.rows_affected() == 1)
 }
 
 fn encode_upgrade_paths(value: Option<&Vec<String>>) -> StorageResult<Option<String>> {
@@ -784,16 +809,19 @@ impl SlimCheckpointStream {
         }
     }
 
-    fn advance_to_bucket(&mut self, bucket_start: u64) {
+    fn advance_to_bucket(&mut self, bucket_start: u64) -> bool {
+        let mut boundary = false;
         while self.next_index < self.checkpoints.len()
             && bucket_start_unix_secs(
                 self.checkpoints[self.next_index].changed_at_unix_millis,
                 PROVIDER_LOT_BUCKET_SECS,
             ) == bucket_start
         {
+            boundary |= self.checkpoints[self.next_index].is_xai_account_boundary();
             self.current_index = Some(self.next_index);
             self.next_index += 1;
         }
+        boundary
     }
 
     fn current(&self) -> Option<&SubscriptionQuotaSlimCheckpoint> {
@@ -878,8 +906,23 @@ fn provider_lots_from_slim_checkpoints(
         });
         let mut previous = seeded;
         while bucket_start <= end_bucket {
+            let mut account_boundary = false;
             for stream in &mut streams {
-                stream.advance_to_bucket(bucket_start);
+                account_boundary |= stream.advance_to_bucket(bucket_start);
+            }
+            if account_boundary {
+                if let Some(completed) = cycle.take() {
+                    let end_bucket = completed.last.bucket_start_unix_secs;
+                    lots.push(provider_lot_from_cycle(
+                        upstream_id,
+                        window,
+                        query.source_merge,
+                        window_secs,
+                        completed,
+                        end_bucket,
+                    ));
+                }
+                previous = None;
             }
             let latest = streams
                 .iter()
@@ -994,10 +1037,12 @@ const fn provider_lot_window_secs(window: SubscriptionQuotaWindow) -> Option<u64
         SubscriptionQuotaWindow::GeminiFiveHour | SubscriptionQuotaWindow::ThirdPartyFiveHour => {
             Some(5 * 3_600)
         }
-        SubscriptionQuotaWindow::GeminiSevenDay | SubscriptionQuotaWindow::ThirdPartySevenDay => {
-            Some(7 * 24 * 3_600)
-        }
-        SubscriptionQuotaWindow::Overage | SubscriptionQuotaWindow::Unified => None,
+        SubscriptionQuotaWindow::GeminiSevenDay
+        | SubscriptionQuotaWindow::ThirdPartySevenDay
+        | SubscriptionQuotaWindow::XaiWeekly => Some(7 * 24 * 3_600),
+        SubscriptionQuotaWindow::Overage
+        | SubscriptionQuotaWindow::Unified
+        | SubscriptionQuotaWindow::XaiMonthly => None,
     }
 }
 

@@ -253,6 +253,7 @@ impl GeminiEnvelopeHook for WasmtimeGeminiEnvelopeHook {
                 cc_lb_domain::Provider::Anthropic => "anthropic",
                 cc_lb_domain::Provider::Openai => "openai",
                 cc_lb_domain::Provider::Gemini => "gemini",
+                cc_lb_domain::Provider::Xai => "xai",
             },
             credential_kind: self.identity.credential_kind.as_str(),
             upstream_id: self.identity.upstream_id.as_str(),
@@ -499,11 +500,13 @@ fn with_wire_shape_request_v2<R>(
                 .as_deref()
                 .map(|value| v2::OptionalStrRef { value }),
         },
-        Upstream::OpenaiDirect { .. } => v2::UpstreamRef::OpenaiDirect {
-            base_url: base_url_str
-                .as_deref()
-                .map(|value| v2::OptionalStrRef { value }),
-        },
+        Upstream::OpenaiDirect { .. } | Upstream::XaiDirect { .. } => {
+            v2::UpstreamRef::OpenaiDirect {
+                base_url: base_url_str
+                    .as_deref()
+                    .map(|value| v2::OptionalStrRef { value }),
+            }
+        }
         Upstream::GeminiDirect { .. } => v2::UpstreamRef::GeminiDirect {
             base_url: base_url_str
                 .as_deref()
@@ -514,6 +517,7 @@ fn with_wire_shape_request_v2<R>(
         cc_lb_domain::Provider::Anthropic => "anthropic",
         cc_lb_domain::Provider::Openai => "openai",
         cc_lb_domain::Provider::Gemini => "gemini",
+        cc_lb_domain::Provider::Xai => "xai",
     };
     let identity_ref = v2::UpstreamIdentityRef {
         provider,
@@ -571,11 +575,13 @@ fn upstream_base_url(upstream: &Upstream) -> Option<url::Url> {
         Upstream::AnthropicDirect { .. } => "https://api.anthropic.com",
         Upstream::OpenaiDirect { .. } => "https://api.openai.com",
         Upstream::GeminiDirect { .. } => "https://generativelanguage.googleapis.com",
+        Upstream::XaiDirect { .. } => "https://api.x.ai",
     };
     match upstream {
         Upstream::AnthropicDirect { base_url }
         | Upstream::OpenaiDirect { base_url }
-        | Upstream::GeminiDirect { base_url } => Some(
+        | Upstream::GeminiDirect { base_url }
+        | Upstream::XaiDirect { base_url } => Some(
             base_url
                 .clone()
                 .unwrap_or_else(|| canonical_base_url(default)),
@@ -710,6 +716,7 @@ fn v2_identity_ref(identity: &UpstreamIdentity) -> v2::UpstreamIdentityRef<'_> {
             cc_lb_domain::Provider::Anthropic => "anthropic",
             cc_lb_domain::Provider::Openai => "openai",
             cc_lb_domain::Provider::Gemini => "gemini",
+            cc_lb_domain::Provider::Xai => "xai",
         },
         credential_kind: identity.credential_kind.as_str(),
         upstream_id: identity.upstream_id.as_str(),
@@ -732,7 +739,9 @@ fn v2_identity_ref(identity: &UpstreamIdentity) -> v2::UpstreamIdentityRef<'_> {
 fn v2_upstream_ref(upstream: &Upstream) -> v2::UpstreamRef<'_> {
     match upstream {
         Upstream::AnthropicDirect { .. } => v2::UpstreamRef::AnthropicDirect { base_url: None },
-        Upstream::OpenaiDirect { .. } => v2::UpstreamRef::OpenaiDirect { base_url: None },
+        Upstream::OpenaiDirect { .. } | Upstream::XaiDirect { .. } => {
+            v2::UpstreamRef::OpenaiDirect { base_url: None }
+        }
         Upstream::GeminiDirect { .. } => v2::UpstreamRef::GeminiDirect { base_url: None },
     }
 }

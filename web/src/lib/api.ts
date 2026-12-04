@@ -975,7 +975,12 @@ export const ApiKeyWorkspaceSchema = z.object({
 });
 export type ApiKeyWorkspace = z.infer<typeof ApiKeyWorkspaceSchema>;
 
-export const ApiKeyProviderSchema = z.enum(['anthropic', 'openai', 'gemini']);
+export const ApiKeyProviderSchema = z.enum([
+  'anthropic',
+  'openai',
+  'gemini',
+  'xai',
+]);
 export type ApiKeyProvider = z.infer<typeof ApiKeyProviderSchema>;
 export const ProviderReportStateSchema = z.enum([
   'reported',
@@ -1068,6 +1073,7 @@ export interface PreflightRequest {
     | 'anthropic_api_key'
     | 'openai_api_key'
     | 'gemini_api_key'
+    | 'xai_api_key'
     | 'vertex_api_key'
     | 'vertex_credential'
   >;
@@ -1366,6 +1372,8 @@ export const UpstreamKindSchema = z.enum([
   'openai_oauth',
   'gemini_api_key',
   'gemini_oauth',
+  'xai_api_key',
+  'xai_oauth',
   'vertex_api_key',
   'vertex_credential',
 ]);
@@ -1442,6 +1450,7 @@ export function apiKeyAccessOf(upstream: Upstream): ApiKeyAccess | null {
     case 'anthropic_api_key':
     case 'openai_api_key':
     case 'gemini_api_key':
+    case 'xai_api_key':
     case 'vertex_api_key':
     case 'vertex_credential':
       return upstream.api_key_access ?? API_KEY_ACCESS_NOT_CHECKED;
@@ -1522,6 +1531,14 @@ export interface SubscriptionMetadataResponse {
   plan?: string | null;
   plan_name?: string | null;
   project_id?: string | null;
+  account_team_name?: string | null;
+  xai_credit_balances?: XaiCreditBalances;
+}
+
+export interface XaiCreditBalances {
+  prepaid_usd_cents?: number;
+  on_demand_used_usd_cents?: number;
+  on_demand_cap_usd_cents?: number;
 }
 
 export function triggerSubscriptionMetadataRefresh(
@@ -1570,11 +1587,24 @@ export type SubscriptionQuotaWindow =
   | 'gemini_7d'
   | 'third_party_5h'
   | 'third_party_7d'
+  | 'xai_weekly'
+  | 'xai_monthly'
   | '7d_sonnet'
   | '7d_opus'
   | '7d_fable'
   | 'overage'
   | 'unified';
+
+export const XAI_QUOTA_WINDOWS = [
+  'xai_weekly',
+  'xai_monthly',
+] as const satisfies readonly SubscriptionQuotaWindow[];
+
+export function isXaiQuotaWindow(
+  window: string,
+): window is (typeof XAI_QUOTA_WINDOWS)[number] {
+  return XAI_QUOTA_WINDOWS.some((candidate) => candidate === window);
+}
 
 export interface WindowLabelOptions {
   /** Use the complete model-family name for titles and accessible names. */
@@ -1589,6 +1619,8 @@ export const WINDOW_LABELS: Record<SubscriptionQuotaWindow, string> = {
   gemini_7d: 'Gemini models · weekly limit',
   third_party_5h: 'Claude and GPT-OSS models · 5-hour limit',
   third_party_7d: 'Claude and GPT-OSS models · weekly limit',
+  xai_weekly: 'Weekly limit',
+  xai_monthly: 'Monthly limit',
   '7d_sonnet': '7d (Sonnet)',
   '7d_opus': '7d (Opus)',
   '7d_fable': '7d (Fable)',
@@ -1704,6 +1736,8 @@ export interface SeriesMarkerResponse {
   at_unix_secs?: number;
   from_unix_secs?: number;
   to_unix_secs?: number;
+  /** First reading after an xAI account gap, as a 0–1 fraction. */
+  resume_utilization?: number;
 }
 
 export interface SeriesResponseItem {
@@ -1831,7 +1865,7 @@ export interface PoolHistoryResponse {
   windows: PoolHistoryWindowResponse[];
   credits?: CreditPoolHistory;
 }
-export type OAuthProvider = 'anthropic' | 'openai' | 'gemini';
+export type OAuthProvider = ApiKeyProvider;
 export type OAuthFlow = 'paste_code' | 'device_code' | 'browser';
 export type OAuthStartFlow = 'device_code' | 'browser';
 

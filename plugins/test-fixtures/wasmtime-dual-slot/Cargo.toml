@@ -5,7 +5,7 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish = false
-description = "Body-preserving OpenAI/Gemini dual-slot HTTP regression fixture."
+description = "Body-preserving OpenAI, Gemini, and xAI dual-slot HTTP regression fixture."
 
 [lib]
 crate-type = ["cdylib", "rlib"]

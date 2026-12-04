@@ -153,8 +153,19 @@ pub async fn dispatch_warmup_with_dialect(
     };
     let provider = match params.upstream.kind {
         UpstreamKind::OpenaiOauth => ProviderFamily::Openai,
+        UpstreamKind::AnthropicOauth => ProviderFamily::Anthropic,
         UpstreamKind::GeminiOauth => ProviderFamily::Gemini,
-        _ => ProviderFamily::Anthropic,
+        UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::XaiOauth => {
+            return Err(WarmupDispatchError::Shape(
+                "upstream kind does not support warmup".to_owned(),
+            ));
+        }
     };
     let mut provider_bundle = if provider != ProviderFamily::Anthropic {
         Some(
