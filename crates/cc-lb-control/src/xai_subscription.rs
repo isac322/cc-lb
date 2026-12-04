@@ -436,6 +436,11 @@ mod tests {
             }))
             .unwrap();
             let records = config.samples(Uuid::nil(), 1);
+            assert_eq!(
+                records.len(),
+                2,
+                "productUsage must not produce quota windows"
+            );
             let find = |window| {
                 records
                     .iter()
