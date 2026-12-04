@@ -156,6 +156,13 @@ export function tomlQuote(value: string): string {
 }
 
 /**
+ * Formats a TOML key segment as bare when identifier-safe, otherwise quoted.
+ */
+export function tomlKey(key: string): string {
+  return /^[A-Za-z0-9_-]+$/.test(key) ? key : tomlQuote(key);
+}
+
+/**
  * Safely quotes a value for POSIX shells as a single-quoted argument.
  */
 export function shellSingleQuote(value: string): string {
@@ -204,6 +211,9 @@ export function validateEndpointInput(
   }
   if (/\s/.test(trimmed)) {
     return `${label} must not contain whitespace.`;
+  }
+  if (!/^https?:\/\//i.test(trimmed) || trimmed.includes('\\')) {
+    return `${label} must start with https:// (or http:// for loopback hosts).`;
   }
   let parsed: URL;
   try {
@@ -510,11 +520,12 @@ export function buildAuthCliConfigToml(input: UserOnboardingInput): string {
     'https://<your-cc-lb-host>',
   );
   const profileName = normalizeProfileName(input.profileName);
+  const profileKey = tomlKey(profileName);
   const allowInsecure = isLoopbackHttpUrl(proxyUrl);
   const lines: string[] = [
     `default_profile = ${tomlQuote(profileName)}`,
     '',
-    `[profiles.${profileName}]`,
+    `[profiles.${profileKey}]`,
     `proxy_url = ${tomlQuote(proxyUrl)}`,
   ];
 
@@ -545,7 +556,7 @@ export function buildAuthCliConfigToml(input: UserOnboardingInput): string {
       input.oidcClientId?.trim() || firstAud || '<your-oidc-client-id>';
     lines.push(
       '',
-      `[profiles.${profileName}.oidc]`,
+      `[profiles.${profileKey}.oidc]`,
       `issuer_url = ${tomlQuote(issuerUrl)}`,
       `client_id = ${tomlQuote(clientId)}`,
     );
@@ -608,8 +619,12 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     'https://<your-cc-lb-host>',
   );
   const profileName = normalizeProfileName(input.profileName);
+  const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.configPath);
   const cfgShellExpr = shellConfigPathExpr(configPath);
+  const winCfgDisplay = configPath.startsWith('$HOME/')
+    ? `$env:USERPROFILE\\${configPath.slice('$HOME/'.length).replace(/\//g, '\\')}`
+    : '$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml';
   const configToml = buildAuthCliConfigToml(input).trimEnd();
   const issuerSummary = input.issuer
     ? `${input.issuer.name} (${input.issuer.issuer_url})`
@@ -625,15 +640,15 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
   const loginSteps =
     input.authMode === 'oidc'
       ? [
-          `4. After writing/merging \`[profiles.${profileName}]\`, run \`${loginCmd}\` once (or append \`--device-code\` on headless hosts) so the user completes interactive OIDC sign-in.`,
-          `5. Verify token exchange for that exact config and profile without printing any secret: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (PowerShell: \`$null = & $bin token --config $cfg --profile ${profileName}; if ($LASTEXITCODE -ne 0) { throw }; & $bin status --config $cfg --profile ${profileName}\`). Note that \`cc-lb-auth\` expects the subcommand before flags; never pass \`--format json\` or echo raw tokens.`,
+          `4. After writing/merging \`[profiles.${profileKey}]\`, run \`${loginCmd}\` once (or append \`--device-code\` on headless hosts) so the user completes interactive OIDC sign-in.`,
+          `5. Verify token exchange for that exact config and profile without printing any secret: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (PowerShell: \`& $bin token --config $cfg --profile ${psSingleQuote(profileName)} | Out-Null; if ($LASTEXITCODE -ne 0) { throw }; & $bin status --config $cfg --profile ${psSingleQuote(profileName)}\`). Note that \`cc-lb-auth\` expects the subcommand before flags; never pass \`--format json\` or echo raw tokens.`,
         ]
       : input.authMode === 'cloudflare_access'
         ? [
-            `4. After writing/merging \`[profiles.${profileName}]\`, verify Cloudflare Access session (\`cloudflared access login\` only if needed) and test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
+            `4. After writing/merging \`[profiles.${profileKey}]\`, verify Cloudflare Access session (\`cloudflared access login\` only if needed) and test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ]
         : [
-            `4. After writing/merging \`[profiles.${profileName}]\`, confirm the assertion file is a non-symlink regular file, then test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
+            `4. After writing/merging \`[profiles.${profileKey}]\`, confirm the assertion file is a non-symlink regular file, then test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ];
 
   const mergeStep = 4 + loginSteps.length;
@@ -655,8 +670,8 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     '   - Download `https://raw.githubusercontent.com/isac322/cc-lb/master/scripts/install-auth.sh` (macOS/Linux, installs to `~/.local/bin`) or `install-auth.ps1` (Windows, installs to `$env:LOCALAPPDATA\\cc-lb-auth\\bin`) to a temporary file, run it, verify `--version`, and delete the temporary installer.',
     '   - If no published `cc-lb-v*` release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet, build from source instead (`cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked`) and confirm `cc-lb-auth --version`.',
     '3. Configure `cc-lb-auth` atomically without clobbering existing files or following symlinks:',
-    `   - Unix path: \`${configPath}\` (write staged temp file with \`chmod 600\` and publish with \`ln\` so symlinks/existing files fail cleanly). Windows PowerShell path: \`$env:USERPROFILE\\.config\\cc-lb-auth\\config.toml\` (create via \`[IO.FileMode]::CreateNew\` separating open collisions from write errors; set user \`CC_LB_AUTH_CONFIG\` or pass \`--config\`).`,
-    `   - If the config file does not exist, create it atomically with the profile below. If it already exists, do NOT run step 4 yet—merge a distinct \`[profiles.${profileName}]\` section first (avoiding duplicate TOML section names), then verify that exact \`--config\` and \`--profile\`.`,
+    `   - Unix path: \`${configPath}\` (only apply \`umask 077\` when creating a missing directory; stage content in a mode-\`0600\` temp file first, then publish with \`set -o noclobber\` \`O_EXCL\` so existing files/symlinks/directories fail safely). Windows PowerShell path: \`${winCfgDisplay}\` (stage complete file and \`Flush($true)\` before atomic \`[IO.File]::Move($tmpCfg, $cfgPath)\`; set user \`CC_LB_AUTH_CONFIG\` or pass \`--config\`).`,
+    `   - If the config file does not exist, create it atomically with the profile below. If it already exists, do NOT run step 4 yet—choose a unique \`--profile\` name if \`[profiles.${profileKey}]\` is already defined, merge that section without duplicating TOML keys, then verify that exact \`--config\` and \`--profile\`.`,
     '```toml',
     configToml,
     '```',
@@ -753,6 +768,19 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
   ].join('\n');
 }
 
+function psConfigPathExpr(configPath: string): string {
+  const rel = configPath.startsWith('$HOME/')
+    ? configPath.slice('$HOME/'.length).replace(/\//g, '\\')
+    : null;
+  if (rel && !rel.includes('`') && !rel.includes('"') && !rel.includes('$')) {
+    return `Join-Path $env:USERPROFILE ${psSingleQuote(rel)}`;
+  }
+  if (rel === null && /^[A-Za-z]:\\/.test(configPath)) {
+    return psSingleQuote(configPath);
+  }
+  return 'Join-Path $env:USERPROFILE ".config\\cc-lb-auth\\config.toml"';
+}
+
 export function buildUserManualSnippets(
   input: UserOnboardingInput,
 ): ManualSnippet[] {
@@ -761,21 +789,19 @@ export function buildUserManualSnippets(
     'https://<your-cc-lb-host>',
   );
   const profileName = normalizeProfileName(input.profileName);
+  const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.configPath);
   const cfgShellExpr = shellConfigPathExpr(configPath);
-  const mergeProfileName = profileName === 'default' ? 'work' : profileName;
+  const winCfgExpr = psConfigPathExpr(configPath);
   const install = buildInstallCommands();
   const configToml = buildAuthCliConfigToml(input).trimEnd();
-  const namedProfileToml = configToml
-    .replace(/^default_profile = [^\n]+\n\n/, '')
-    .replace(`[profiles.${profileName}]`, `[profiles.${mergeProfileName}]`)
-    .replace(
-      `[profiles.${profileName}.oidc]`,
-      `[profiles.${mergeProfileName}.oidc]`,
-    );
+  const namedProfileToml = configToml.replace(
+    /^default_profile = [^\n]+\n\n/,
+    '',
+  );
 
   const profFlag = `--profile ${shellSingleQuote(profileName)}`;
-  const mergeProfFlag = `--profile ${shellSingleQuote(mergeProfileName)}`;
+  const psProf = psSingleQuote(profileName);
   const unixVerifyCreated =
     input.authMode === 'oidc'
       ? [
@@ -790,21 +816,21 @@ export function buildUserManualSnippets(
 
   const unixPostMergeCmd =
     input.authMode === 'oidc'
-      ? `cc-lb-auth login --config ${cfgShellExpr} ${mergeProfFlag} && cc-lb-auth token --config ${cfgShellExpr} ${mergeProfFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${mergeProfFlag}`
-      : `cc-lb-auth token --config ${cfgShellExpr} ${mergeProfFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${mergeProfFlag}`;
+      ? `cc-lb-auth login --config ${cfgShellExpr} ${profFlag} && cc-lb-auth token --config ${cfgShellExpr} ${profFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${profFlag}`
+      : `cc-lb-auth token --config ${cfgShellExpr} ${profFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${profFlag}`;
 
   const psVerifyCreated =
     input.authMode === 'oidc'
       ? [
-          `  & $bin login --config $cfgPath --profile ${psSingleQuote(profileName)}`,
-          `  & $bin token --config $cfgPath --profile ${psSingleQuote(profileName)} | Out-Null`,
+          `  & $bin login --config $cfgPath --profile ${psProf}`,
+          `  & $bin token --config $cfgPath --profile ${psProf} | Out-Null`,
           '  if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
-          `  & $bin status --config $cfgPath --profile ${psSingleQuote(profileName)}`,
+          `  & $bin status --config $cfgPath --profile ${psProf}`,
         ].join('\n')
       : [
-          `  & $bin token --config $cfgPath --profile ${psSingleQuote(profileName)} | Out-Null`,
+          `  & $bin token --config $cfgPath --profile ${psProf} | Out-Null`,
           '  if ($LASTEXITCODE -ne 0) { throw "cc-lb-auth token failed" }',
-          `  & $bin status --config $cfgPath --profile ${psSingleQuote(profileName)}`,
+          `  & $bin status --config $cfgPath --profile ${psProf}`,
         ].join('\n');
 
   const explicitTokenCmd = `cc-lb-auth token --config ${cfgShellExpr} ${profFlag}`;
@@ -880,37 +906,43 @@ export function buildUserManualSnippets(
       id: 'config',
       title: '2a. Configure ~/.config/cc-lb-auth/config.toml (Unix)',
       subtitle:
-        'Stages content with mode 0600 and publishes atomically via ln (never follows symlinks or overwrites existing files); stops before verification if a file exists.',
+        'Preserves existing directory permissions, stages content with mode 0600, and creates the target only via O_EXCL (noclobber) without following symlinks or directories.',
       code: [
         'bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"',
         `cfg=${cfgShellExpr}`,
         'cfg_dir="$(dirname "$cfg")"',
         'if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
-        '  echo "Refusing symlink or non-regular file at $cfg" >&2; exit 1',
+        '  echo "Refusing symlink or non-regular path at $cfg" >&2; exit 1',
         'fi',
-        'mkdir -p "$cfg_dir" && chmod 700 "$cfg_dir"',
+        'if [ ! -d "$cfg_dir" ]; then',
+        '  (umask 077 && mkdir -p "$cfg_dir")',
+        'fi',
         'tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"',
         'if (cat > "$tmp_cfg" <<\'EOF\'',
         configToml,
         'EOF',
         '); then',
         '  chmod 600 "$tmp_cfg"',
-        '  if ln "$tmp_cfg" "$cfg" 2>/dev/null; then',
+        '  if [ -e "$cfg" ] || [ -L "$cfg" ]; then',
+        '    rm -f "$tmp_cfg"',
+        '    echo "Existing $cfg preserved — skipped verification."',
+        `    echo "If [profiles.${profileKey}] already exists, pick a new Profile name above before merging."`,
+        '  elif (set -o noclobber; umask 077; cat "$tmp_cfg" > "$cfg") 2>/dev/null; then',
+        '    chmod 600 "$cfg"',
         '    rm -f "$tmp_cfg"',
         unixVerifyCreated,
         '  else',
         '    rm -f "$tmp_cfg"',
-        '    echo "Existing $cfg preserved — skipped verification."',
-        '    echo "Merge a named profile manually, then run the verification command below."',
+        '    echo "Existing $cfg (or non-regular path) preserved — skipped verification."',
         '  fi',
         'else',
         '  rm -f "$tmp_cfg"',
         '  exit 1',
         'fi',
         '',
-        '# If merging into an existing config.toml, add a distinct profile section:',
+        `# If merging into an existing config.toml, add [profiles.${profileKey}] (choose a unique Profile name above if needed):`,
         `# ${namedProfileToml.split('\n').join('\n# ')}`,
-        '# Then verify that exact merged profile (note: if merging, update --profile in client snippets to match):',
+        '# Then verify that exact merged profile:',
         `# ${unixPostMergeCmd}`,
       ].join('\n'),
     },
@@ -918,39 +950,39 @@ export function buildUserManualSnippets(
       id: 'config-win',
       title: '2b. Configure cc-lb-auth (Windows PowerShell)',
       subtitle:
-        'Resolves cc-lb-auth from PATH or %LOCALAPPDATA%, separates CreateNew collisions from write errors, and uses subcommand-first CLI syntax.',
+        'Resolves cc-lb-auth from PATH or %LOCALAPPDATA%, writes a complete staged temp file before atomic File.Move, and suppresses raw token stdout.',
       code: [
         '$cmd = Get-Command cc-lb-auth -ErrorAction SilentlyContinue',
         '$bin = if ($cmd) { $cmd.Source } else { Join-Path $env:LOCALAPPDATA "cc-lb-auth\\bin\\cc-lb-auth.exe" }',
         'if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "cc-lb-auth binary not found on PATH or at $bin" }',
-        '$cfgDir = Join-Path $env:USERPROFILE ".config\\cc-lb-auth"',
-        '$cfgPath = Join-Path $cfgDir "config.toml"',
+        `$cfgPath = ${winCfgExpr}`,
+        '$cfgDir = Split-Path -Parent $cfgPath',
         "$newCfg = @'",
         configToml,
         "'@",
-        'if ((Test-Path -LiteralPath $cfgPath) -and ((Get-Item -LiteralPath $cfgPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) {',
-        '  throw "Refusing reparse point / symlink at $cfgPath"',
+        'if ((Test-Path -LiteralPath $cfgPath) -and (((Get-Item -LiteralPath $cfgPath).Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Test-Path -LiteralPath $cfgPath -PathType Container))) {',
+        '  throw "Refusing reparse point / symlink or directory at $cfgPath"',
         '}',
-        'New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null',
+        'if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }',
+        '$tmpCfg = Join-Path $cfgDir ([IO.Path]::GetRandomFileName())',
         '$bytes = [Text.UTF8Encoding]::new($false).GetBytes($newCfg)',
-        '$fs = $null',
         '$created = $false',
         'try {',
-        '  $fs = [IO.File]::Open($cfgPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)',
-        '} catch [IO.IOException] {',
-        `  Write-Host "Existing $cfgPath preserved — merge [profiles.${mergeProfileName}] and verify with: cc-lb-auth token --config $cfgPath --profile ${mergeProfileName}"`,
-        '}',
-        'if ($fs) {',
+        '  $fs = [IO.File]::Open($tmpCfg, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)',
         '  try {',
         '    $fs.Write($bytes, 0, $bytes.Length)',
         '    $fs.Flush($true)',
-        '    $created = $true',
-        '  } catch {',
+        '  } finally {',
         '    $fs.Dispose()',
-        '    Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue',
-        '    throw',
         '  }',
-        '  $fs.Dispose()',
+        '  try {',
+        '    [IO.File]::Move($tmpCfg, $cfgPath)',
+        '    $created = $true',
+        '  } catch [IO.IOException] {',
+        `    Write-Host "Existing $cfgPath preserved — merge [profiles.${profileKey}] and verify with: & \`"$bin\`" token --config \`"$cfgPath\`" --profile ${psProf} | Out-Null; if (\`$LASTEXITCODE -eq 0) { & \`"$bin\`" status --config \`"$cfgPath\`" --profile ${psProf} }"`,
+        '  }',
+        '} finally {',
+        '  Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue',
         '}',
         'if ($created) {',
         '  [Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")',
@@ -963,14 +995,14 @@ export function buildUserManualSnippets(
       id: 'claude-code',
       title: '3a. Claude Code (~/.claude/settings.json)',
       subtitle:
-        'Targets the selected --config and --profile explicitly via apiKeyHelper (on Windows, pass your Windows config path if HOME is unset).',
+        'Targets the selected --config and --profile explicitly via apiKeyHelper (on native Windows shells without $HOME, use the Windows %USERPROFILE% config path).',
       code: claudeCodeJson,
     },
     {
       id: 'omp',
       title: '3b. oh-my-pi (~/.omp/agent/models.yml)',
       subtitle:
-        'Declares api + models for fresh oh-my-pi 19.4.0+ installs and passes the explicit --config and --profile.',
+        'Declares api + models for fresh oh-my-pi 19.4.0+ installs and passes the exact selected --config and --profile.',
       code: ompYaml,
     },
     {

@@ -241,40 +241,48 @@ assertion_file = "/var/run/secrets/oidc/token"
 
 `cc-lb-auth` requires the subcommand (`login`, `token`, `status`) **before** `--config` and `--profile` flags (`cc-lb-auth <subcommand> --config <path> --profile <name>`).
 
-- **macOS / Linux** (atomic hard-link publish from a mode-`0600` temp file avoids following symlinks and preserves existing configs):
+- **macOS / Linux** (preserves existing directory permissions, writes to a mode-`0600` staged temp file first, and publishes atomically via `set -o noclobber` `O_EXCL` without following symlinks or directories):
 
 ```sh
 bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"
 cfg="$HOME/.config/cc-lb-auth/config.toml"
 cfg_dir="$(dirname "$cfg")"
 if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then
-  echo "Refusing symlink or non-regular file at $cfg" >&2
+  echo "Refusing symlink or non-regular path at $cfg" >&2
   exit 1
 fi
-mkdir -p "$cfg_dir" && chmod 700 "$cfg_dir"
-if [ -e "$cfg" ]; then
-  echo "Existing $cfg preserved — merge a named [profiles.<name>] section manually, then verify with: $bin token --config \"$cfg\" --profile <name> >/dev/null && $bin status --config \"$cfg\" --profile <name>"
-else
-  tmp_cfg="$(mktemp "$cfg_dir/.config.toml.XXXXXX")"
-  chmod 600 "$tmp_cfg"
-  cat > "$tmp_cfg" <<'EOF'
+if [ ! -d "$cfg_dir" ]; then
+  (umask 077 && mkdir -p "$cfg_dir")
+fi
+tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"
+if (cat > "$tmp_cfg" <<'EOF'
 default_profile = "default"
 
 [profiles.default]
 proxy_url = "https://proxy.example.com"
 assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
 EOF
-  if ln "$tmp_cfg" "$cfg" 2>/dev/null; then
+); then
+  chmod 600 "$tmp_cfg"
+  if [ -e "$cfg" ] || [ -L "$cfg" ]; then
+    rm -f "$tmp_cfg"
+    echo "Existing $cfg preserved — merge a unique [profiles.<name>] section manually, then verify with: $bin token --config \"$cfg\" --profile <name> >/dev/null && $bin status --config \"$cfg\" --profile <name>"
+  elif (set -o noclobber; umask 077; cat "$tmp_cfg" > "$cfg") 2>/dev/null; then
+    chmod 600 "$cfg"
     rm -f "$tmp_cfg"
     "$bin" token --config "$cfg" --profile default >/dev/null && "$bin" status --config "$cfg" --profile default
   else
     rm -f "$tmp_cfg"
-    echo "Existing $cfg preserved — skipped overwrite and verification."
+    echo "Existing $cfg (or non-regular path) preserved — skipped overwrite and verification."
   fi
+else
+  rm -f "$tmp_cfg"
+  echo "Failed to stage $cfg" >&2
+  exit 1
 fi
 ```
 
-- **Windows (PowerShell)** (`Get-Command` finds PATH/Cargo installs first; `FileMode::CreateNew` writes atomically without overwriting existing files):
+- **Windows (PowerShell)** (`Get-Command` finds PATH/Cargo installs first; stages & flushes to a temp file before atomic `[IO.File]::Move`, preserving existing files and suppressing bearer stdout):
 
 ```powershell
 $cmd = Get-Command cc-lb-auth -ErrorAction SilentlyContinue
@@ -283,36 +291,37 @@ if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) { throw "cc-lb-auth binar
 
 $cfgDir = Join-Path $env:USERPROFILE ".config\cc-lb-auth"
 $cfgPath = Join-Path $cfgDir "config.toml"
-if ((Test-Path -LiteralPath $cfgPath) -and ((Get-Item -LiteralPath $cfgPath).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-  throw "Refusing reparse point / symlink at $cfgPath"
+if ((Test-Path -LiteralPath $cfgPath) -and (((Get-Item -LiteralPath $cfgPath).Attributes -band [IO.FileAttributes]::ReparsePoint) -or (Test-Path -LiteralPath $cfgPath -PathType Container))) {
+  throw "Refusing reparse point / symlink or directory at $cfgPath"
 }
-New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null
-$created = $false
-$fs = $null
-try {
-  $fs = [IO.File]::Open($cfgPath, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
-  $created = $true
-} catch [IO.IOException] {
-  Write-Host "Existing $cfgPath preserved — merge a named [profiles.<name>] section, then verify with: & \"$bin\" token --config \"$cfgPath\" --profile <name> | Out-Null; & \"$bin\" status --config \"$cfgPath\" --profile <name>"
-}
-if ($created) {
-  try {
-    $bytes = [Text.UTF8Encoding]::new($false).GetBytes(@'
+if (-not (Test-Path -LiteralPath $cfgDir)) { New-Item -ItemType Directory -Force -Path $cfgDir | Out-Null }
+$tmpCfg = Join-Path $cfgDir ([IO.Path]::GetRandomFileName())
+$bytes = [Text.UTF8Encoding]::new($false).GetBytes(@'
 default_profile = "default"
 
 [profiles.default]
 proxy_url = "https://proxy.example.com"
 assertion_command = ["cloudflared", "access", "token", "-app=https://proxy.example.com"]
 '@)
+$created = $false
+try {
+  $fs = [IO.File]::Open($tmpCfg, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+  try {
     $fs.Write($bytes, 0, $bytes.Length)
-    $fs.Flush()
-  } catch {
-    if ($null -ne $fs) { $fs.Dispose(); $fs = $null }
-    Remove-Item -LiteralPath $cfgPath -Force -ErrorAction SilentlyContinue
-    throw
+    $fs.Flush($true)
   } finally {
-    if ($null -ne $fs) { $fs.Dispose() }
+    $fs.Dispose()
   }
+  try {
+    [IO.File]::Move($tmpCfg, $cfgPath)
+    $created = $true
+  } catch [IO.IOException] {
+    Write-Host "Existing $cfgPath preserved — merge a unique [profiles.<name>] section, then verify with: & `"$bin`" token --config `"$cfgPath`" --profile <name> | Out-Null; if (`$LASTEXITCODE -eq 0) { & `"$bin`" status --config `"$cfgPath`" --profile <name> }"
+  }
+} finally {
+  Remove-Item -LiteralPath $tmpCfg -Force -ErrorAction SilentlyContinue
+}
+if ($created) {
   [Environment]::SetEnvironmentVariable("CC_LB_AUTH_CONFIG", $cfgPath, "User")
   $env:CC_LB_AUTH_CONFIG = $cfgPath
   & $bin token --config $cfgPath --profile default | Out-Null

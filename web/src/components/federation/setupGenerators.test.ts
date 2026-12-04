@@ -129,6 +129,12 @@ describe('federation setupGenerators', () => {
       /control characters/,
     );
     expect(validateConfigPath('$HOME/.config/`id`.toml')).toMatch(/backticks/);
+    expect(
+      validateEndpointInput('https:proxy.example.com', 'Proxy URL'),
+    ).toMatch(/must start with https:\/\//);
+    expect(
+      validateEndpointInput('https://proxy.example.com\\bad', 'Proxy URL'),
+    ).toMatch(/must start with https:\/\//);
   });
 
   test('parseAndValidateMatchClaims rejects unknown keys, malformed JSON, and empty matchers unless allowUnrestricted is checked', () => {
@@ -185,12 +191,14 @@ describe('federation setupGenerators', () => {
     const oidcToml = buildAuthCliConfigToml({
       proxyUrl: 'https://proxy.example.com',
       authMode: 'oidc',
+      profileName: 'team.prod',
       issuer: googleIssuer,
       rule: sampleRule,
     });
     expect(oidcToml).not.toContain('allow_insecure_http');
     expect(oidcToml).toContain('federation_rule_id = "fdrl_eng"');
-    expect(oidcToml).toContain('[profiles.default.oidc]');
+    expect(oidcToml).toContain('[profiles."team.prod"]');
+    expect(oidcToml).toContain('[profiles."team.prod".oidc]');
     expect(oidcToml).toContain('issuer_url = "https://accounts.google.com"');
     expect(oidcToml).toContain(
       'client_id = "client-xyz.apps.googleusercontent.com"',
@@ -213,8 +221,11 @@ describe('federation setupGenerators', () => {
       issuer: googleIssuer,
       rule: sampleRule,
     });
-    expect(oidcPrompt).toContain('publish with `ln`');
-    expect(oidcPrompt).toContain('[IO.FileMode]::CreateNew');
+    expect(oidcPrompt).toContain('set -o noclobber');
+    expect(oidcPrompt).toContain('[IO.File]::Move($tmpCfg, $cfgPath)');
+    expect(oidcPrompt).toContain(
+      '$env:USERPROFILE\\.config\\cc-lb-auth\\custom.toml',
+    );
     expect(oidcPrompt).toContain(
       'cc-lb-auth token --config "$HOME/.config/cc-lb-auth/custom.toml" --profile \'work\' >/dev/null',
     );
@@ -253,7 +264,10 @@ describe('federation setupGenerators', () => {
       cfAppUrl: 'https://proxy.example.com',
     });
     const unixCfg = userSnippets.find((s) => s.id === 'config')?.code ?? '';
-    expect(unixCfg).toContain('if ln "$tmp_cfg" "$cfg" 2>/dev/null; then');
+    expect(unixCfg).toContain('if [ ! -d "$cfg_dir" ]; then');
+    expect(unixCfg).toContain(
+      'elif (set -o noclobber; umask 077; cat "$tmp_cfg" > "$cfg") 2>/dev/null; then',
+    );
     expect(unixCfg).toContain('skipped verification.');
     expect(unixCfg).toContain(
       '"$bin" token --config "$cfg" --profile \'team-prod\' >/dev/null',
@@ -268,12 +282,18 @@ describe('federation setupGenerators', () => {
     });
     expect(
       defaultProfileSnippets.find((s) => s.id === 'config')?.code ?? '',
-    ).toContain('[profiles.work]');
+    ).toContain('[profiles.default]');
 
     const winCfg = userSnippets.find((s) => s.id === 'config-win')?.code ?? '';
     expect(winCfg).toContain('Get-Command cc-lb-auth');
-    expect(winCfg).toContain('[IO.FileMode]::CreateNew');
+    expect(winCfg).toContain(
+      "Join-Path $env:USERPROFILE '.config\\cc-lb-auth\\work.toml'",
+    );
+    expect(winCfg).toContain('[IO.File]::Move($tmpCfg, $cfgPath)');
     expect(winCfg).toContain('$fs.Flush($true)');
+    expect(winCfg).toContain(
+      'token --config `"$cfgPath`" --profile \'team-prod\' | Out-Null',
+    );
     expect(winCfg).toContain(
       "& $bin token --config $cfgPath --profile 'team-prod' | Out-Null",
     );
