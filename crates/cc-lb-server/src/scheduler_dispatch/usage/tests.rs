@@ -1413,6 +1413,58 @@ fn gemini_bucket_just_below_full_without_reset_stays_raw() {
 }
 
 #[test]
+fn gemini_samples_carry_their_own_response_receipt_time() {
+    // The combined poll finished at 3_000 after waiting on the fallback; the
+    // summary itself arrived at 1_000 and the fallback at 2_500.
+    let value = serde_json::json!({
+        "summary": {"groups": [{
+            "displayName": "Claude and GPT models",
+            "buckets": [{"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0}],
+        }]},
+        "fallback": {"buckets": [{
+            "modelId": "gemini-3.8-flash-tiered", "window": "5h",
+            "remainingFraction": 0.5, "resetTime": "2026-11-01T13:00:00Z"
+        }]},
+        "summary_observed_at_unix_millis": 1_000,
+        "fallback_observed_at_unix_millis": 2_500,
+        "fallback_groups": {"gemini": true, "third_party": false},
+    });
+    let (records, _) = records_from_gemini_api(Uuid::nil(), None, &value, 3_000);
+    assert_eq!(
+        record(&records, SubscriptionQuotaWindow::ThirdPartyFiveHour).observed_at_unix_millis,
+        1_000
+    );
+    assert_eq!(
+        record(&records, SubscriptionQuotaWindow::GeminiFiveHour).observed_at_unix_millis,
+        2_500
+    );
+}
+
+#[test]
+fn gemini_unreadable_sibling_bucket_is_not_marked_absent() {
+    // `3p-5h` is listed but unreadable; the unused `3p-weekly` becomes a
+    // canonical window. The 5h window must keep its earlier reading.
+    let value = serde_json::json!({"summary": {"groups": [{
+        "displayName": "Claude and GPT models",
+        "buckets": [
+            {"bucketId": "3p-5h", "window": "5h", "remainingFraction": null},
+            {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1.0},
+        ],
+    }]}});
+    let (records, _) = records_from_gemini_api(Uuid::nil(), None, &value, 1_793_527_200_000);
+    assert_eq!(
+        record(&records, SubscriptionQuotaWindow::ThirdPartySevenDay).utilization,
+        Some(0.0)
+    );
+    assert!(
+        !records
+            .iter()
+            .any(|sample| sample.window == SubscriptionQuotaWindow::ThirdPartyFiveHour),
+        "{records:?}"
+    );
+}
+
+#[test]
 fn gemini_unused_fallback_bucket_without_reset_is_a_canonical_zero_window() {
     let value = serde_json::json!({
         "summary": {"groups": []},
@@ -1528,7 +1580,7 @@ fn gemini_composite_parser_does_not_invent_missing_receipts() {
 }
 
 #[test]
-fn gemini_receipt_metadata_keeps_derived_publication_times() {
+fn gemini_receipt_metadata_dates_samples_and_keeps_raw_group_times() {
     for summary_receipt in [Some(100_u64), None] {
         let value = serde_json::json!({
             "summary": {
@@ -1554,7 +1606,12 @@ fn gemini_receipt_metadata_keeps_derived_publication_times() {
         let (records, raw) = records_from_gemini_api(Uuid::nil(), None, &value, 500);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].window, SubscriptionQuotaWindow::GeminiFiveHour);
-        assert_eq!(records[0].observed_at_unix_millis, 500);
+        // A canonical sample carries its response's receipt time when known;
+        // raw group records keep the combined poll time.
+        assert_eq!(
+            records[0].observed_at_unix_millis,
+            summary_receipt.unwrap_or(500)
+        );
         assert_utilization(&records, SubscriptionQuotaWindow::GeminiFiveHour, 0.2);
         for update in [raw.gemini, raw.third_party] {
             let GeminiGroupPollUpdate::Replace(group) = update else {

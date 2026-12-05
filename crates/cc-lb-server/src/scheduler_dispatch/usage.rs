@@ -567,6 +567,21 @@ fn records_from_gemini_api(
     } else {
         value.is_object().then_some(value)
     };
+    // Each canonical sample carries the receipt time of the response that
+    // supplied it, so a combined poll that waited on its second request cannot
+    // outrank a newer poll's reading with an older response.
+    let response_at = |key: &str| {
+        if composite {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(observed_at_unix_millis)
+        } else {
+            observed_at_unix_millis
+        }
+    };
+    let summary_at = response_at("summary_observed_at_unix_millis");
+    let fallback_at = response_at("fallback_observed_at_unix_millis");
     let mut records = Vec::new();
     let mut updates = GeminiRawUpdates {
         responses: Some(GeminiRawQuotaResponses {
@@ -613,6 +628,9 @@ fn records_from_gemini_api(
         let mut present = false;
         let mut summary_bucket_count = 0;
         let mut labeled_usable = false;
+        // Listed windows whose bucket could not be read: neither a reading nor
+        // proof of absence, so their earlier readings stay.
+        let mut unreadable = Vec::new();
         if let Some(groups) = summary_groups {
             for entry in groups {
                 let display_name = entry
@@ -635,22 +653,19 @@ fn records_from_gemini_api(
                         if let Some(window) = window {
                             replace_gemini_record(
                                 &mut records,
-                                absent_record(upstream_id, window, observed_at_unix_millis),
+                                absent_record(upstream_id, window, summary_at),
                             );
                         }
                         continue;
                     }
                     if !gemini_summary_bucket_usable(group, bucket) {
+                        unreadable.extend(window);
                         continue;
                     }
                     present = true;
                     if let Some(window) = window
-                        && let Some(sample) = gemini_sample_from_bucket(
-                            upstream_id,
-                            window,
-                            bucket,
-                            observed_at_unix_millis,
-                        )
+                        && let Some(sample) =
+                            gemini_sample_from_bucket(upstream_id, window, bucket, summary_at)
                     {
                         labeled_usable = true;
                         replace_gemini_record(&mut records, sample);
@@ -713,7 +728,7 @@ fn records_from_gemini_api(
                         if !summary_windows.contains(&Some(window)) {
                             replace_gemini_record(
                                 &mut records,
-                                absent_record(upstream_id, window, observed_at_unix_millis),
+                                absent_record(upstream_id, window, fallback_at),
                             );
                             let index = windows
                                 .iter()
@@ -725,12 +740,8 @@ fn records_from_gemini_api(
                     continue;
                 }
                 if let Some(window) = window
-                    && let Some(sample) = gemini_sample_from_bucket(
-                        upstream_id,
-                        window,
-                        bucket,
-                        observed_at_unix_millis,
-                    )
+                    && let Some(sample) =
+                        gemini_sample_from_bucket(upstream_id, window, bucket, fallback_at)
                 {
                     fallback_labeled = true;
                     // Explicit summary evidence (including real Absent) wins.
@@ -760,9 +771,16 @@ fn records_from_gemini_api(
                 || fallback_labeled
                 || (summary_groups.is_some() && summary_bucket_count == 0 && fallback_succeeded))
         {
+            let fill_at = if labeled_usable {
+                summary_at
+            } else {
+                fallback_at
+            };
             for window in windows {
-                if !records.iter().any(|record| record.window == window) {
-                    records.push(absent_record(upstream_id, window, observed_at_unix_millis));
+                if !unreadable.contains(&window)
+                    && !records.iter().any(|record| record.window == window)
+                {
+                    records.push(absent_record(upstream_id, window, fill_at));
                 }
             }
         }

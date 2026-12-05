@@ -379,26 +379,19 @@ fn latest_balance(
 }
 
 fn recorded_point(at: u64, state: Option<&SubscriptionQuotaCredits>) -> CreditPoint {
-    // An account that reports no credits at this time has nothing to add to
-    // the pool: it is neither eligible nor contributing until that changes.
-    if reports_no_credits(state) {
-        return CreditPoint {
-            at_unix_millis: at,
-            balance: None,
-            observed_at_unix_millis: None,
-            contributing_upstreams: 0,
-            eligible_upstreams: 0,
-        };
-    }
     let finite = state.filter(|credits| credits.unlimited != Some(true));
     let balance = finite
         .and_then(|credits| credits.balance.as_deref())
         .filter(|value| is_credit_balance(value))
         .map(str::to_owned);
+    // An account that reports no credits at this time keeps its measured
+    // balance in its own series, but is neither eligible for nor contributing
+    // to the pool until that changes.
+    let eligible = !reports_no_credits(state);
     CreditPoint {
         at_unix_millis: at,
-        contributing_upstreams: usize::from(balance.is_some()),
-        eligible_upstreams: 1,
+        contributing_upstreams: usize::from(eligible && balance.is_some()),
+        eligible_upstreams: usize::from(eligible),
         observed_at_unix_millis: finite
             .and_then(|credits| credits.observations.balance)
             .map(|o| o.observed_at_unix_millis),
@@ -515,10 +508,12 @@ fn account_history(
             // The live sidecar can contain an unchanged successful observation
             // with no checkpoint. It proves this tail only, never past liveness.
             points.retain(|point| point.at_unix_millis <= end);
+            // A recorded point at the same instant keeps its own eligibility;
+            // the sidecar only extends the tail after it.
             if observed_at <= end
                 && points
                     .last()
-                    .is_none_or(|point| point.at_unix_millis <= observed_at)
+                    .is_none_or(|point| point.at_unix_millis < observed_at)
             {
                 push_state_point(
                     &mut points,
@@ -531,7 +526,7 @@ fn account_history(
                     },
                 );
             }
-            if end >= since {
+            if end >= since && points.last().is_none_or(|point| point.at_unix_millis < end) {
                 push_state_point(
                     &mut points,
                     CreditPoint {
@@ -701,11 +696,13 @@ fn pool_history(
             state[member] = Some(point);
         }
         let eligible = eligible_at(&state);
+        let counted = |point: &CreditPoint| point.eligible_upstreams > 0;
         let coverage = state
             .iter()
             .enumerate()
             .filter_map(|(index, point)| {
                 point
+                    .filter(|point| counted(point))
                     .and_then(|point| point.balance.as_ref())
                     .map(|_| index)
             })
@@ -723,11 +720,13 @@ fn pool_history(
             state
                 .iter()
                 .flatten()
+                .filter(|point| counted(point))
                 .filter_map(|point| point.balance.as_deref()),
         );
         let observed_at = state
             .iter()
             .flatten()
+            .filter(|point| counted(point))
             .filter(|point| point.balance.is_some())
             .filter_map(|point| point.observed_at_unix_millis)
             .min();
@@ -1009,9 +1008,14 @@ mod tests {
             ..SubscriptionQuotaCredits::default()
         };
         let dropped = recorded_point(3, Some(&no_credits));
+        // The account's own series keeps the measured zero; the pool skips it.
         assert_eq!(
-            (dropped.eligible_upstreams, dropped.balance.as_deref()),
-            (0, None)
+            (
+                dropped.eligible_upstreams,
+                dropped.contributing_upstreams,
+                dropped.balance.as_deref()
+            ),
+            (0, 0, Some("0"))
         );
         let latest = |balance: &str, state| CreditLatest {
             balance: Some(balance.to_owned()),
@@ -1068,6 +1072,45 @@ mod tests {
             ),
             (Some("10"), 1, 1),
         );
+    }
+
+    #[test]
+    fn a_stale_balance_tail_keeps_recorded_eligibility() {
+        // At t=10 the account reported no credits with a zero balance. It later
+        // reported `has_credits: true` without a new balance, so the sidecar
+        // keeps the old zero, now stale. The recorded point stays ineligible.
+        let checkpoint = SubscriptionQuotaSlimCheckpoint {
+            upstream_id: Uuid::nil(),
+            window: SubscriptionQuotaWindow::Overage,
+            source: SubscriptionQuotaSource::Api,
+            changed_at_unix_millis: 10,
+            sample_id: Uuid::nil(),
+            utilization: None,
+            status: None,
+            resets_at_unix_secs: None,
+            sample_kind: SubscriptionQuotaSampleKind::Sample,
+            credits: Some(SubscriptionQuotaCredits {
+                has_credits: Some(false),
+                balance: Some("0".to_owned()),
+                ..SubscriptionQuotaCredits::default()
+            }),
+        };
+        let latest = CreditLatest {
+            balance: Some("0".to_owned()),
+            observed_at_unix_millis: Some(10),
+            state: "stale",
+        };
+        let points = account_history(vec![checkpoint], &latest, false, 0, 100, 100);
+        let at_drop = points
+            .iter()
+            .find(|point| point.at_unix_millis == 10)
+            .expect("recorded point");
+        assert_eq!(
+            (at_drop.eligible_upstreams, at_drop.balance.as_deref()),
+            (0, Some("0"))
+        );
+        // The stale tail still ends in a gap after the observation.
+        assert!(points.last().is_some_and(|point| point.balance.is_none()));
     }
 
     #[test]
