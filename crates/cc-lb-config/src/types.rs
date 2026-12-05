@@ -430,8 +430,8 @@ impl Default for WarmupConfig {
         Self {
             openai_model: "gpt-6.1-sol".to_owned(),
             gemini_model: "gemini-2.5-flash-lite".to_owned(),
-            gemini_antigravity_model: "gemini-3.8-flash-low".to_owned(),
-            gemini_third_party_model: "gpt-oss-120b-medium".to_owned(),
+            gemini_antigravity_model: "gemini-3.8-flash-tiered".to_owned(),
+            gemini_third_party_model: "claude-sonnet-4-6".to_owned(),
         }
     }
 }
@@ -1411,7 +1411,7 @@ mod tests {
         assert_eq!(defaults.warmup.gemini_model, "gemini-2.5-flash-lite");
         assert_eq!(
             defaults.warmup.gemini_antigravity_model,
-            "gemini-3.8-flash-low"
+            "gemini-3.8-flash-tiered"
         );
 
         let overridden =
@@ -1439,7 +1439,7 @@ mod tests {
         let defaults = load_config("").expect("default config");
         assert_eq!(
             defaults.warmup.gemini_third_party_model,
-            "gpt-oss-120b-medium"
+            "claude-sonnet-4-6"
         );
 
         for model in ["claude-sonnet-5-5-low", "gpt-oss-20b"] {

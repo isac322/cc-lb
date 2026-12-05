@@ -2125,7 +2125,7 @@ const CONFIG_FIELD_GUIDANCE: readonly {
       description:
         'Antigravity model used for the primary lane of Gemini OAuth warm-up requests.',
       recommendation:
-        'Choose a thinking-level Gemini model available to the connected Antigravity accounts and their Gemini models quota group.',
+        'Choose a Gemini model available to the connected Antigravity accounts and their Gemini models quota group. A retired model ID fails every warm-up with 404 not_found.',
       impactDimensions: ['availability'],
     },
   },
@@ -2133,7 +2133,7 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     pattern: 'warmup.gemini_third_party_model',
     guidance: {
       description:
-        'Model used for the Claude and GPT-OSS warm-up on Antigravity Gemini upstreams. It must start with claude- or gpt-oss-; the default is gpt-oss-120b-medium.',
+        'Model used for the Claude and GPT-OSS warm-up on Antigravity Gemini upstreams. It must start with claude- or gpt-oss-; the default is claude-sonnet-4-6.',
       recommendation:
         'Keep the cheapest model billed to the Claude and GPT-OSS quota group.',
       impactDimensions: ['availability'],
