@@ -1453,6 +1453,13 @@ export function DetailView({
   const creditNowUnixMillis =
     Date.now() +
     serverClockOffsetMillis(quotaLatest.data, quotaLatest.dataUpdatedAt);
+  // An account that reports no credits shows no credits row, so no chart.
+  const hasReportableCredits =
+    selectCodexCredits(
+      selectedLatest?.windows ?? [],
+      quotaLatest.data?.max_staleness_secs,
+      creditNowUnixMillis,
+    ) != null;
   const quotaFreshnessObservations = useMemo(() => {
     const credits = selectCodexCredits(
       selectedLatest?.windows ?? [],
@@ -2270,7 +2277,7 @@ export function DetailView({
             </ResponsiveContainer>
           )}
         </div>
-        {creditPlottable ? (
+        {creditPlottable && hasReportableCredits ? (
           <div className="mt-4" data-testid="quota-history-credits">
             <div className="mb-1 flex items-center gap-1.5 text-caption text-text-muted">
               <Coins aria-hidden="true" className="size-3 shrink-0" />

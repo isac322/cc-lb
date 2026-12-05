@@ -29,7 +29,6 @@ function snapshot(overrides: Partial<QuotaSnapshot>): QuotaSnapshot {
 
 export const scenarios = [
   { name: 'available', reading: '142', balance: '142', observations: [snapshot({ credits: credits({ has_credits: true, balance: '142.95' }) })] },
-  { name: 'unavailable', reading: '0', balance: '0', observations: [snapshot({ credits: credits({ has_credits: false, balance: '0.0000000000' }) })] },
   { name: 'unlimited without has_credits', reading: 'Unlimited', observations: [snapshot({ credits: credits({ has_credits: false, unlimited: true }) })] },
   { name: 'fresh header conflicts with API block', reading: '21', balance: '21', observations: [
     snapshot({ credits: credits({ limit_reached: true, balance: '20.0000000000' }) }),

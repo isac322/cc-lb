@@ -192,8 +192,10 @@ pub(super) async fn build_history(
             now,
         );
         // Match shipped OpenAI Pool quota membership. Disabled accounts can be
-        // inspected in lists but never contribute to the current pool lens.
-        if upstream.enabled {
+        // inspected in lists but never contribute to the current pool lens,
+        // and neither do accounts that report no credits: they would only
+        // mark the pool balance as partial without ever adding to it.
+        if upstream.enabled && !reports_no_credits(current.as_ref()) {
             pool_indices.push(histories.len());
         }
         histories.push(CreditUpstreamHistory {
@@ -228,6 +230,29 @@ fn source(source: SubscriptionQuotaSource) -> CreditSource {
         SubscriptionQuotaSource::Header => CreditSource::Header,
         SubscriptionQuotaSource::Api => CreditSource::Api,
     }
+}
+
+/// The account reports no credits: `has_credits: false`, neither unlimited
+/// nor at its credit limit, and no balance other than zero. Team members never
+/// see their workspace balance, and Free/Pro accounts without purchased
+/// credits report `0`.
+fn reports_no_credits(state: Option<&SubscriptionQuotaCredits>) -> bool {
+    state.is_some_and(|credits| {
+        credits.has_credits == Some(false)
+            && credits.unlimited != Some(true)
+            && credits.limit_reached != Some(true)
+            && !credits
+                .balance
+                .as_deref()
+                .is_some_and(|value| is_credit_balance(value) && !is_zero_decimal(value))
+    })
+}
+
+fn is_zero_decimal(value: &str) -> bool {
+    value
+        .trim_start_matches(['+', '-'])
+        .bytes()
+        .all(|byte| byte == b'0' || byte == b'.')
 }
 
 fn merge_credit(
@@ -820,6 +845,39 @@ fn trim_digits(digits: &mut Vec<u8>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn accounts_reporting_no_credits_leave_the_pool() {
+        let credits =
+            |has: Option<bool>, unlimited, limit, balance: Option<&str>| SubscriptionQuotaCredits {
+                has_credits: has,
+                unlimited,
+                limit_reached: limit,
+                balance: balance.map(str::to_owned),
+                ..SubscriptionQuotaCredits::default()
+            };
+        // Team member: no balance. Free/Pro without purchased credits: zero.
+        for balance in [None, Some("0"), Some("0.0000000000"), Some("-0")] {
+            assert!(reports_no_credits(Some(&credits(
+                Some(false),
+                None,
+                None,
+                balance
+            ))));
+        }
+        // Anything that still says something about credits stays in the pool.
+        for state in [
+            credits(Some(true), None, None, Some("0")),
+            credits(Some(false), Some(true), None, None),
+            credits(Some(false), None, Some(true), None),
+            credits(Some(false), None, None, Some("12.5")),
+            credits(Some(false), None, None, Some("-3")),
+            credits(None, None, None, None),
+        ] {
+            assert!(!reports_no_credits(Some(&state)), "{state:?}");
+        }
+        assert!(!reports_no_credits(None));
+    }
 
     #[test]
     fn exact_fractional_signed_and_huge_pool_sums() {

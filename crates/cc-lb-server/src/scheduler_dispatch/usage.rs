@@ -899,22 +899,33 @@ fn gemini_raw_meter(
     })
 }
 
+/// A labelled bucket becomes a canonical window sample. Gemini omits
+/// `resetTime` for a window that has not started (no usage yet), so a fully
+/// unused bucket without one is a 0% window with no reset. A partially used
+/// bucket without a reset, or one with a malformed reset, stays a raw meter:
+/// its window start is unknown.
 fn gemini_sample_from_bucket(
     upstream_id: Uuid,
     window: SubscriptionQuotaWindow,
     bucket: &serde_json::Value,
     observed_at_unix_millis: u64,
 ) -> Option<SubscriptionQuotaSample> {
-    let reset = bucket
-        .get("resetTime")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .and_then(|value| u64::try_from(value.timestamp()).ok())?;
-    let remaining = bucket
+    let reported = bucket
         .get("remainingFraction")
         .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite())?
-        .clamp(0.0, 1.0);
+        .filter(|value| value.is_finite())?;
+    let remaining = reported.clamp(0.0, 1.0);
+    // Exactly 1.0: an out-of-range value is malformed, not "unused".
+    let unused = (reported - 1.0).abs() < f64::EPSILON;
+    let reset = match bucket.get("resetTime") {
+        None | Some(serde_json::Value::Null) if unused => None,
+        reset => Some(
+            reset
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|value| u64::try_from(value.timestamp()).ok())?,
+        ),
+    };
     let claim = bucket
         .get("remainingAmount")
         .and_then(serde_json::Value::as_str)
@@ -925,7 +936,7 @@ fn gemini_sample_from_bucket(
         SubscriptionQuotaSampleKind::Sample,
         observed_at_unix_millis,
         Some((1.0 - remaining).clamp(0.0, 1.0)),
-        Some(reset),
+        reset,
         None,
         None,
         None,

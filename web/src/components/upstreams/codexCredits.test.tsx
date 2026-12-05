@@ -215,11 +215,6 @@ describe('Codex credit observations', () => {
       reading: '62,500',
     },
     {
-      name: 'unavailable',
-      credits: credit({ has_credits: false, balance: '0.0000000000' }),
-      reading: '0',
-    },
-    {
       name: 'unlimited independent of has_credits',
       credits: credit({ has_credits: false, unlimited: true }),
       reading: 'Unlimited',
@@ -265,6 +260,27 @@ describe('Codex credit observations', () => {
       expect(overview.getAllByRole('meter')).toHaveLength(2);
     },
   );
+
+  it.each([
+    ['a Team member (no balance reported)', null],
+    ['a Free or Pro account without purchased credits', '0.0000000000'],
+  ])('hides credits for %s', (_name, balance) => {
+    const credits = credit({ has_credits: false, balance });
+    expect(selectCodexCredits([snapshot({ credits })], 300, NOW * 1000)).toBe(
+      null,
+    );
+    const [overview, detail] = renderSurfaces([snapshot({ credits })]);
+    expect(overview.queryByTestId('codex-credit-mini')).toBeNull();
+    expect(detail.queryByTestId('codex-credit-facts')).toBeNull();
+    expect(overview.getAllByRole('meter')).toHaveLength(2);
+  });
+
+  it('keeps a non-zero balance even when the account reports no credits', () => {
+    const [, detail] = renderSurfaces([
+      snapshot({ credits: credit({ has_credits: false, balance: '-3.5' }) }),
+    ]);
+    expect(detail.getByTestId('codex-credit-facts').textContent).toBe('-3');
+  });
 
   it('displays the newer balance once without routing provenance', () => {
     const surfaces = renderSurfaces([
@@ -478,6 +494,7 @@ describe('Codex credit observations', () => {
         snapshot({
           credits: credit({
             has_credits: true,
+            balance: '5',
             observations: {
               has_credits: {
                 source: 'api',

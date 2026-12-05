@@ -570,17 +570,25 @@ function WindowCell({
   /** A Gemini reading older than its group's latest observation. */
   retained?: boolean;
 }) {
-  if (
-    windowName === 'unified' &&
-    (creditFacts != null || creditHistory != null || creditHistoryPending)
-  ) {
+  if (windowName === 'unified') {
+    // No reportable credits: keep the desktop column aligned, show nothing.
+    if (creditFacts == null) {
+      return (
+        <div
+          aria-hidden="true"
+          className="hidden @4xl:block"
+          data-testid="usage-absent-cell"
+          data-window={windowName}
+        />
+      );
+    }
     return (
       <div className="min-w-0" data-testid="usage-cell" data-window="unified">
         <span className="mb-1.5 block text-label text-text-muted @4xl:hidden">
           {windowLabel(windowName)}
         </span>
         <CodexCreditMini
-          balance={creditFacts?.balanceStale ? null : creditFacts?.balance}
+          balance={creditFacts.balanceStale ? null : creditFacts.balance}
           data={creditHistory}
           pending={creditHistoryPending}
         />
@@ -722,7 +730,7 @@ function hasReportedUsageWindow(row: UpstreamUsageRow, window: UsageWindow) {
   if (window === 'unified') {
     return (
       row.upstream.kind === 'openai_oauth' &&
-      (selectCodexCredits(row.windows) != null || row.creditHistory != null)
+      selectCodexCredits(row.windows) != null
     );
   }
   const snap = row.windows.find((candidate) => candidate.window === window);

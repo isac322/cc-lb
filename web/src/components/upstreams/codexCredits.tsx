@@ -201,6 +201,17 @@ export function serverClockOffsetMillis(
     : latest.now_unix_secs * 1000 - receivedAtMillis;
 }
 
+const ZERO_DECIMAL = /^[+-]?0+(?:\.0+)?$/;
+
+/** A reported balance other than zero; null or unparsable balances count as none. */
+function hasNonZeroCreditBalance(raw: string | null | undefined): boolean {
+  return (
+    raw != null &&
+    /^[+-]?[0-9]+(?:\.[0-9]+)?$/.test(raw) &&
+    !ZERO_DECIMAL.test(raw)
+  );
+}
+
 /** Keep each fact attached to its own observation; a fresh balance is not a fresh availability flag. */
 export function selectCodexCredits(
   windows: readonly QuotaSnapshot[],
@@ -284,6 +295,20 @@ export function selectCodexCredits(
     : fallbackUnavailable
       ? 'Unavailable'
       : availabilityStatus;
+  // An account that reports no credits (fresh `has_credits: false`, no
+  // restriction, no non-zero balance) has nothing to show: Team members never
+  // see the workspace balance, and Free/Pro accounts without purchased credits
+  // report 0. Hide the field instead of labelling it Unavailable.
+  if (
+    status === 'Unavailable' &&
+    !fallbackUnavailable &&
+    !hasNonZeroCreditBalance(
+      newestCreditField(creditObservations, 'balance')?.snapshot.credits
+        ?.balance,
+    )
+  ) {
+    return null;
+  }
   const statusSource =
     fallbackUnavailable && unavailable != null
       ? sourceLabel(unavailable)
