@@ -512,34 +512,32 @@ fn account_history(
             let later =
                 points.split_off(points.partition_point(|point| point.at_unix_millis <= end));
             // A recorded point at the same instant keeps its own eligibility;
-            // the sidecar only extends the tail after it.
+            // the sidecar only extends the tail after it. The sidecar proves a
+            // balance, never a state change, so its points inherit the
+            // eligibility recorded at that time.
+            let sidecar_point = |points: &[CreditPoint], at_unix_millis: u64| {
+                let eligible_upstreams = points.last().map_or(1, |point| point.eligible_upstreams);
+                CreditPoint {
+                    at_unix_millis,
+                    balance: latest.balance.clone(),
+                    observed_at_unix_millis: Some(observed_at),
+                    contributing_upstreams: usize::from(
+                        eligible_upstreams > 0 && latest.balance.is_some(),
+                    ),
+                    eligible_upstreams,
+                }
+            };
             if observed_at <= end
                 && points
                     .last()
                     .is_none_or(|point| point.at_unix_millis < observed_at)
             {
-                push_state_point(
-                    &mut points,
-                    CreditPoint {
-                        at_unix_millis: observed_at,
-                        balance: latest.balance.clone(),
-                        observed_at_unix_millis: Some(observed_at),
-                        contributing_upstreams: usize::from(latest.balance.is_some()),
-                        eligible_upstreams: 1,
-                    },
-                );
+                let point = sidecar_point(&points, observed_at);
+                push_state_point(&mut points, point);
             }
             if end >= since && points.last().is_none_or(|point| point.at_unix_millis < end) {
-                push_state_point(
-                    &mut points,
-                    CreditPoint {
-                        at_unix_millis: end,
-                        balance: latest.balance.clone(),
-                        observed_at_unix_millis: Some(observed_at),
-                        contributing_upstreams: usize::from(latest.balance.is_some()),
-                        eligible_upstreams: 1,
-                    },
-                );
+                let point = sidecar_point(&points, end);
+                push_state_point(&mut points, point);
             }
             if latest.state == "stale" && end < until {
                 let eligible_upstreams = points.last().map_or(1, |point| point.eligible_upstreams);
@@ -1141,6 +1139,20 @@ mod tests {
         }
         assert_eq!(eligibility(&live, 15), Some(0));
         assert_eq!(eligibility(&live, 30), Some(1));
+        // The same zero re-observed at 15 without a checkpoint (unchanged) still
+        // proves only the balance, not eligibility.
+        let refreshed = CreditLatest {
+            observed_at_unix_millis: Some(15),
+            ..latest
+        };
+        let live_refreshed = account_history(checkpoints(), &refreshed, false, 0, 100, 100);
+        for at in [10, 15, 20, 30] {
+            assert_eq!(
+                eligibility(&live_refreshed, at),
+                eligibility(&past, at),
+                "refreshed t={at}"
+            );
+        }
         // The recorded zero stays; the stale tail carries no balance after it.
         assert_eq!(
             live.iter()
