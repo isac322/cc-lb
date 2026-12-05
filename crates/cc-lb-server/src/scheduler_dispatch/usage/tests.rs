@@ -1509,11 +1509,12 @@ fn gemini_raw_response_parser_preserves_receipt_times() {
     let GeminiGroupPollUpdate::Replace(gemini) = raw.gemini else {
         panic!("summary raw group missing")
     };
-    assert_eq!(gemini.observed_at_unix_millis, 500);
+    // Each raw group carries the receipt time of the response that supplied it.
+    assert_eq!(gemini.observed_at_unix_millis, 100);
     let GeminiGroupPollUpdate::Replace(third_party) = raw.third_party else {
         panic!("fallback raw group missing")
     };
-    assert_eq!(third_party.observed_at_unix_millis, 500);
+    assert_eq!(third_party.observed_at_unix_millis, 300);
 
     for (summary, fallback, summary_at, fallback_at) in [
         (
@@ -1570,17 +1571,18 @@ fn gemini_composite_parser_does_not_invent_missing_receipts() {
         let responses = raw.responses.unwrap();
         assert_eq!(responses.summary_observed_at_unix_millis, summary_at);
         assert_eq!(responses.fallback_observed_at_unix_millis, fallback_at);
-        for update in [raw.gemini, raw.third_party] {
+        // A missing receipt falls back to the combined poll time.
+        for (update, receipt) in [(raw.gemini, summary_at), (raw.third_party, fallback_at)] {
             let GeminiGroupPollUpdate::Replace(group) = update else {
-                panic!("raw group publication semantics must remain unchanged")
+                panic!("raw group missing")
             };
-            assert_eq!(group.observed_at_unix_millis, 500);
+            assert_eq!(group.observed_at_unix_millis, receipt.unwrap_or(500));
         }
     }
 }
 
 #[test]
-fn gemini_receipt_metadata_dates_samples_and_keeps_raw_group_times() {
+fn gemini_receipt_metadata_dates_samples_and_raw_groups_by_response() {
     for summary_receipt in [Some(100_u64), None] {
         let value = serde_json::json!({
             "summary": {
@@ -1606,21 +1608,49 @@ fn gemini_receipt_metadata_dates_samples_and_keeps_raw_group_times() {
         let (records, raw) = records_from_gemini_api(Uuid::nil(), None, &value, 500);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].window, SubscriptionQuotaWindow::GeminiFiveHour);
-        // A canonical sample carries its response's receipt time when known;
-        // raw group records keep the combined poll time.
+        // Canonical samples and raw groups carry the receipt time of the
+        // response that supplied them when known, else the combined poll time.
         assert_eq!(
             records[0].observed_at_unix_millis,
             summary_receipt.unwrap_or(500)
         );
         assert_utilization(&records, SubscriptionQuotaWindow::GeminiFiveHour, 0.2);
-        for update in [raw.gemini, raw.third_party] {
+        for (update, expected) in [
+            (raw.gemini, summary_receipt.unwrap_or(500)),
+            (raw.third_party, 300),
+        ] {
             let GeminiGroupPollUpdate::Replace(group) = update else {
                 panic!("same-poll raw group missing")
             };
-            assert_eq!(group.observed_at_unix_millis, 500);
+            assert_eq!(group.observed_at_unix_millis, expected);
             assert_eq!(group.meters.len(), 1);
         }
     }
+}
+
+#[test]
+fn gemini_unreadable_fallback_bucket_is_not_marked_absent() {
+    // The fallback lists the third-party 5h window but its fraction is
+    // unreadable, next to a readable weekly window.
+    let value = serde_json::json!({
+        "summary": {"groups": []},
+        "fallback": {"buckets": [
+            {"modelId": "claude-sonnet-5-5-low", "window": "5h", "remainingFraction": null},
+            {
+                "modelId": "claude-sonnet-5-5-low", "window": "weekly",
+                "remainingFraction": 0.5, "resetTime": "2026-11-01T13:00:00Z"
+            },
+        ]},
+        "fallback_groups": {"third_party": true},
+    });
+    let (records, _) = records_from_gemini_api(Uuid::nil(), None, &value, 1_793_527_200_000);
+    assert_utilization(&records, SubscriptionQuotaWindow::ThirdPartySevenDay, 0.5);
+    assert!(
+        !records
+            .iter()
+            .any(|sample| sample.window == SubscriptionQuotaWindow::ThirdPartyFiveHour),
+        "{records:?}"
+    );
 }
 
 #[test]

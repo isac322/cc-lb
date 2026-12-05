@@ -675,6 +675,8 @@ fn records_from_gemini_api(
                         GeminiRawMeterOrigin::RetrieveUserQuotaSummary,
                     ) {
                         meters.push(meter);
+                    } else {
+                        unreadable.extend(window);
                     }
                 }
             }
@@ -757,6 +759,9 @@ fn records_from_gemini_api(
                     gemini_raw_meter(raw_group, bucket, GeminiRawMeterOrigin::RetrieveUserQuota)
                 {
                     meters.push(meter);
+                } else {
+                    // Listed but unreadable: keep the window's earlier reading.
+                    unreadable.extend(window);
                 }
             }
         }
@@ -784,9 +789,11 @@ fn records_from_gemini_api(
                 }
             }
         }
+        // The raw group shares the receipt time of the response that supplied
+        // it, like its canonical samples, including when it clears meters.
         let update = if present || fallback_succeeded {
             GeminiGroupPollUpdate::Replace(GeminiPeriodUnknownGroupRecord {
-                observed_at_unix_millis,
+                observed_at_unix_millis: if present { summary_at } else { fallback_at },
                 meters,
             })
         } else {

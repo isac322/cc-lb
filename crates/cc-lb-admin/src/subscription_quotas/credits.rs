@@ -507,7 +507,10 @@ fn account_history(
         if latest.state == "fresh" || latest.state == "stale" {
             // The live sidecar can contain an unchanged successful observation
             // with no checkpoint. It proves this tail only, never past liveness.
-            points.retain(|point| point.at_unix_millis <= end);
+            // Recorded points after a stale balance keep their eligibility
+            // transitions but lose the balance they would otherwise carry.
+            let later =
+                points.split_off(points.partition_point(|point| point.at_unix_millis <= end));
             // A recorded point at the same instant keeps its own eligibility;
             // the sidecar only extends the tail after it.
             if observed_at <= end
@@ -539,13 +542,34 @@ fn account_history(
                 );
             }
             if latest.state == "stale" && end < until {
-                points.push(CreditPoint {
-                    at_unix_millis: end.saturating_add(1),
-                    balance: None,
-                    observed_at_unix_millis: None,
-                    contributing_upstreams: 0,
-                    eligible_upstreams: 1,
-                });
+                let eligible_upstreams = points.last().map_or(1, |point| point.eligible_upstreams);
+                push_state_point(
+                    &mut points,
+                    CreditPoint {
+                        at_unix_millis: end.saturating_add(1),
+                        balance: None,
+                        observed_at_unix_millis: None,
+                        contributing_upstreams: 0,
+                        eligible_upstreams,
+                    },
+                );
+                for point in later {
+                    if points
+                        .last()
+                        .is_some_and(|last| last.eligible_upstreams == point.eligible_upstreams)
+                    {
+                        continue;
+                    }
+                    push_state_point(
+                        &mut points,
+                        CreditPoint {
+                            balance: None,
+                            observed_at_unix_millis: None,
+                            contributing_upstreams: 0,
+                            ..point
+                        },
+                    );
+                }
             }
         } else {
             push_state_point(
@@ -1076,41 +1100,59 @@ mod tests {
 
     #[test]
     fn a_stale_balance_tail_keeps_recorded_eligibility() {
-        // At t=10 the account reported no credits with a zero balance. It later
-        // reported `has_credits: true` without a new balance, so the sidecar
-        // keeps the old zero, now stale. The recorded point stays ineligible.
-        let checkpoint = SubscriptionQuotaSlimCheckpoint {
-            upstream_id: Uuid::nil(),
-            window: SubscriptionQuotaWindow::Overage,
-            source: SubscriptionQuotaSource::Api,
-            changed_at_unix_millis: 10,
-            sample_id: Uuid::nil(),
-            utilization: None,
-            status: None,
-            resets_at_unix_secs: None,
-            sample_kind: SubscriptionQuotaSampleKind::Sample,
-            credits: Some(SubscriptionQuotaCredits {
-                has_credits: Some(false),
-                balance: Some("0".to_owned()),
-                ..SubscriptionQuotaCredits::default()
-            }),
-        };
+        // At t=10 the account reported no credits with a zero balance. At t=20
+        // it reported `has_credits: true` without a new balance, so the sidecar
+        // keeps the old zero, now stale. Live and historical queries must agree
+        // that it was ineligible from 10 to 20 and eligible from 20.
+        let checkpoint =
+            |at: u64, has_credits: bool, balance: Option<&str>| SubscriptionQuotaSlimCheckpoint {
+                upstream_id: Uuid::nil(),
+                window: SubscriptionQuotaWindow::Overage,
+                source: SubscriptionQuotaSource::Api,
+                changed_at_unix_millis: at,
+                sample_id: Uuid::nil(),
+                utilization: None,
+                status: None,
+                resets_at_unix_secs: None,
+                sample_kind: SubscriptionQuotaSampleKind::Sample,
+                credits: Some(SubscriptionQuotaCredits {
+                    has_credits: Some(has_credits),
+                    balance: balance.map(str::to_owned),
+                    ..SubscriptionQuotaCredits::default()
+                }),
+            };
+        let checkpoints = || vec![checkpoint(10, false, Some("0")), checkpoint(20, true, None)];
         let latest = CreditLatest {
             balance: Some("0".to_owned()),
             observed_at_unix_millis: Some(10),
             state: "stale",
         };
-        let points = account_history(vec![checkpoint], &latest, false, 0, 100, 100);
-        let at_drop = points
-            .iter()
-            .find(|point| point.at_unix_millis == 10)
-            .expect("recorded point");
+        let eligibility = |points: &[CreditPoint], at: u64| {
+            points
+                .iter()
+                .rev()
+                .find(|point| point.at_unix_millis <= at)
+                .map(|point| point.eligible_upstreams)
+        };
+        let live = account_history(checkpoints(), &latest, false, 0, 100, 100);
+        let past = account_history(checkpoints(), &latest, false, 0, 50, 100);
+        for at in [10, 15, 20, 30] {
+            assert_eq!(eligibility(&live, at), eligibility(&past, at), "t={at}");
+        }
+        assert_eq!(eligibility(&live, 15), Some(0));
+        assert_eq!(eligibility(&live, 30), Some(1));
+        // The recorded zero stays; the stale tail carries no balance after it.
         assert_eq!(
-            (at_drop.eligible_upstreams, at_drop.balance.as_deref()),
-            (0, Some("0"))
+            live.iter()
+                .find(|point| point.at_unix_millis == 10)
+                .and_then(|point| point.balance.as_deref()),
+            Some("0")
         );
-        // The stale tail still ends in a gap after the observation.
-        assert!(points.last().is_some_and(|point| point.balance.is_none()));
+        assert!(
+            live.iter()
+                .filter(|point| point.at_unix_millis > 10)
+                .all(|point| point.balance.is_none())
+        );
     }
 
     #[test]
