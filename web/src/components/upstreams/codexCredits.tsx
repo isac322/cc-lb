@@ -212,12 +212,45 @@ function hasNonZeroCreditBalance(raw: string | null | undefined): boolean {
   );
 }
 
+type CodexCreditEvaluation =
+  | { noCredits: true }
+  | { noCredits: false; facts: CodexCreditFacts };
+
 /** Keep each fact attached to its own observation; a fresh balance is not a fresh availability flag. */
 export function selectCodexCredits(
   windows: readonly QuotaSnapshot[],
   maxStalenessSecs = 300,
   nowUnixMillis = Date.now(),
 ): CodexCreditFacts | null {
+  const evaluation = evaluateCodexCredits(
+    windows,
+    maxStalenessSecs,
+    nowUnixMillis,
+  );
+  return evaluation == null || evaluation.noCredits ? null : evaluation.facts;
+}
+
+/**
+ * The latest observation explicitly reports no credits. Unlike a null
+ * `selectCodexCredits`, missing or loading data is not "no credits": recorded
+ * history stays visible until the account says it has nothing to show.
+ */
+export function reportsNoCredits(
+  windows: readonly QuotaSnapshot[],
+  maxStalenessSecs = 300,
+  nowUnixMillis = Date.now(),
+): boolean {
+  return (
+    evaluateCodexCredits(windows, maxStalenessSecs, nowUnixMillis)
+      ?.noCredits === true
+  );
+}
+
+function evaluateCodexCredits(
+  windows: readonly QuotaSnapshot[],
+  maxStalenessSecs: number,
+  nowUnixMillis: number,
+): CodexCreditEvaluation | null {
   const observations = windows.filter(
     (snapshot) =>
       (snapshot.window === 'overage' || snapshot.window === 'unified') &&
@@ -313,7 +346,7 @@ export function selectCodexCredits(
         ?.balance,
     )
   ) {
-    return null;
+    return { noCredits: true };
   }
   const statusSource =
     fallbackUnavailable && unavailable != null
@@ -372,25 +405,28 @@ export function selectCodexCredits(
     : null;
   if (balanceFreshness != null) freshnessObservations.push(balanceFreshness);
   return {
-    status,
-    tone:
-      status === 'Blocked'
-        ? 'danger'
-        : status === 'Available' || status === 'Unlimited'
-          ? 'ok'
-          : 'neutral',
-    statusSource,
-    freshnessObservations,
-    balance: balanceObservation?.snapshot.credits?.balance ?? null,
-    balanceStale: balanceFreshness?.state === 'stale',
-    balanceSource: balanceObservation
-      ? fieldSourceLabel(
-          balanceObservation.snapshot,
-          'balance',
-          nowUnixMillis,
-          maxStalenessSecs,
-        )
-      : null,
+    noCredits: false,
+    facts: {
+      status,
+      tone:
+        status === 'Blocked'
+          ? 'danger'
+          : status === 'Available' || status === 'Unlimited'
+            ? 'ok'
+            : 'neutral',
+      statusSource,
+      freshnessObservations,
+      balance: balanceObservation?.snapshot.credits?.balance ?? null,
+      balanceStale: balanceFreshness?.state === 'stale',
+      balanceSource: balanceObservation
+        ? fieldSourceLabel(
+            balanceObservation.snapshot,
+            'balance',
+            nowUnixMillis,
+            maxStalenessSecs,
+          )
+        : null,
+    },
   };
 }
 

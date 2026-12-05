@@ -1370,6 +1370,49 @@ fn gemini_unused_bucket_with_malformed_reset_stays_raw() {
 }
 
 #[test]
+fn gemini_zero_usage_tie_keeps_the_reset_in_either_bucket_order() {
+    // A reset-less unused bucket and a dated 0% bucket for the same window tie
+    // at zero usage; the dated one proves the window is running.
+    let resetless = serde_json::json!({
+        "bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0
+    });
+    let dated = serde_json::json!({
+        "bucketId": "3p-5h", "window": "5h", "remainingFraction": 1.0,
+        "resetTime": "2026-11-01T13:00:00Z"
+    });
+    for buckets in [
+        vec![resetless.clone(), dated.clone()],
+        vec![dated.clone(), resetless.clone()],
+    ] {
+        let value = serde_json::json!({"summary": {"groups": [{
+            "displayName": "Claude and GPT models",
+            "buckets": buckets,
+        }]}});
+        let (records, _) = records_from_gemini_api(Uuid::nil(), None, &value, 1_793_527_200_000);
+        let sample = record(&records, SubscriptionQuotaWindow::ThirdPartyFiveHour);
+        assert_eq!(sample.utilization, Some(0.0));
+        assert_eq!(sample.resets_at_unix_secs, Some(1_793_538_000));
+    }
+}
+
+#[test]
+fn gemini_bucket_just_below_full_without_reset_stays_raw() {
+    let value = serde_json::json!({"summary": {"groups": [{
+        "displayName": "Claude and GPT models",
+        "buckets": [{
+            "bucketId": "3p-5h", "window": "5h",
+            "remainingFraction": 1.0 - f64::EPSILON / 2.0
+        }],
+    }]}});
+    let (records, raw) = records_from_gemini_api(Uuid::nil(), None, &value, 1_793_527_200_000);
+    assert!(records.is_empty(), "{records:?}");
+    let GeminiGroupPollUpdate::Replace(group) = raw.third_party else {
+        panic!("third-party raw update missing")
+    };
+    assert_eq!(group.meters.len(), 1);
+}
+
+#[test]
 fn gemini_unused_fallback_bucket_without_reset_is_a_canonical_zero_window() {
     let value = serde_json::json!({
         "summary": {"groups": []},

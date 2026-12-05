@@ -35,6 +35,10 @@ pub(super) struct CreditUpstreamHistory {
     pub upstream_id: Uuid,
     pub latest: CreditLatest,
     pub series: Vec<CreditPoint>,
+    /// The current state reports no credits; the live pool tail leaves the
+    /// account out. Recorded points carry their own eligibility.
+    #[serde(skip)]
+    pub reports_no_credits: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,27 +185,30 @@ pub(super) async fn build_history(
                 .snapshot_for_upstream(upstream.id, now, max_staleness);
         let durable = latest_by_upstream.remove(&upstream.id).unwrap_or_default();
         let current = current_credit_state(&durable, &cached);
+        let no_credits_now = reports_no_credits(current.as_ref());
         let latest = latest_balance(current.as_ref(), now, max_staleness);
         let series = account_history(
             checkpoints_by_upstream
                 .remove(&upstream.id)
                 .unwrap_or_default(),
             &latest,
+            no_credits_now,
             since.saturating_mul(1_000),
             end,
             now,
         );
         // Match shipped OpenAI Pool quota membership. Disabled accounts can be
-        // inspected in lists but never contribute to the current pool lens,
-        // and neither do accounts that report no credits: they would only
-        // mark the pool balance as partial without ever adding to it.
-        if upstream.enabled && !reports_no_credits(current.as_ref()) {
+        // inspected in lists but never contribute to the current pool lens.
+        // Accounts that report no credits stay members, but each point records
+        // whether the account was eligible at that time.
+        if upstream.enabled {
             pool_indices.push(histories.len());
         }
         histories.push(CreditUpstreamHistory {
             upstream_id: upstream.id,
             latest,
             series,
+            reports_no_credits: no_credits_now,
         });
     }
     let mut pool = pool_history(
@@ -372,6 +379,17 @@ fn latest_balance(
 }
 
 fn recorded_point(at: u64, state: Option<&SubscriptionQuotaCredits>) -> CreditPoint {
+    // An account that reports no credits at this time has nothing to add to
+    // the pool: it is neither eligible nor contributing until that changes.
+    if reports_no_credits(state) {
+        return CreditPoint {
+            at_unix_millis: at,
+            balance: None,
+            observed_at_unix_millis: None,
+            contributing_upstreams: 0,
+            eligible_upstreams: 0,
+        };
+    }
     let finite = state.filter(|credits| credits.unlimited != Some(true));
     let balance = finite
         .and_then(|credits| credits.balance.as_deref())
@@ -391,6 +409,7 @@ fn recorded_point(at: u64, state: Option<&SubscriptionQuotaCredits>) -> CreditPo
 fn account_history(
     mut checkpoints: Vec<SubscriptionQuotaSlimCheckpoint>,
     latest: &CreditLatest,
+    no_credits_now: bool,
     since: u64,
     until: u64,
     now: u64,
@@ -469,6 +488,21 @@ fn account_history(
                 },
             );
         }
+        return points;
+    }
+    if no_credits_now {
+        // The live tail of an account that reports no credits ends its
+        // eligibility; recorded points before it keep their own balances.
+        push_state_point(
+            &mut points,
+            CreditPoint {
+                at_unix_millis: until,
+                balance: None,
+                observed_at_unix_millis: None,
+                contributing_upstreams: 0,
+                eligible_upstreams: 0,
+            },
+        );
         return points;
     }
     if let Some(observed_at) = latest.observed_at_unix_millis {
@@ -653,14 +687,20 @@ fn pool_history(
             }
         }
     }
-    let eligible = members.len();
-    let mut state = vec![None::<&CreditPoint>; eligible];
+    let eligible_at = |state: &[Option<&CreditPoint>]| {
+        state
+            .iter()
+            .filter(|point| point.is_none_or(|point| point.eligible_upstreams > 0))
+            .count()
+    };
+    let mut state = vec![None::<&CreditPoint>; members.len()];
     let mut previous_coverage = Vec::new();
     let mut series = Vec::new();
     for (at, changes) in times {
         for (member, point) in changes {
             state[member] = Some(point);
         }
+        let eligible = eligible_at(&state);
         let coverage = state
             .iter()
             .enumerate()
@@ -700,9 +740,15 @@ fn pool_history(
         });
         previous_coverage = coverage;
     }
-    let current = members
+    let live = members
         .iter()
-        .map(|&index| &histories[index].latest)
+        .map(|&index| &histories[index])
+        .filter(|history| !history.reports_no_credits)
+        .collect::<Vec<_>>();
+    let eligible = live.len();
+    let current = live
+        .iter()
+        .map(|history| &history.latest)
         .filter(|latest| latest.state == "fresh")
         .collect::<Vec<_>>();
     let latest = CreditPoint {
@@ -724,7 +770,8 @@ fn pool_history(
             .iter()
             .enumerate()
             .filter_map(|(member, &index)| {
-                (histories[index].latest.state == "fresh").then_some(member)
+                let history = &histories[index];
+                (!history.reports_no_credits && history.latest.state == "fresh").then_some(member)
             })
             .collect::<Vec<_>>();
         if !series.is_empty() && current_coverage != previous_coverage {
@@ -921,6 +968,7 @@ mod tests {
                     point(3, "200"),
                     point(4, "190"),
                 ],
+                reports_no_credits: false,
             },
             CreditUpstreamHistory {
                 upstream_id: Uuid::from_u128(1),
@@ -930,6 +978,7 @@ mod tests {
                     state: "fresh",
                 },
                 series: vec![point(0, "50"), point(3, "40"), point(4, "30")],
+                reports_no_credits: false,
             },
         ];
 
@@ -940,6 +989,84 @@ mod tests {
                 .find(|point| point.at_unix_millis == 3)
                 .and_then(|point| point.balance.as_deref()),
             Some("240"),
+        );
+    }
+
+    #[test]
+    fn an_account_that_stops_reporting_credits_keeps_its_recorded_balance() {
+        // Account 0 had 20 credits, then reported no credits at t=3. Its
+        // earlier balance still counts; only later points leave it out.
+        let funded = |at_unix_millis: u64, balance: &str| CreditPoint {
+            at_unix_millis,
+            balance: Some(balance.to_owned()),
+            observed_at_unix_millis: Some(at_unix_millis),
+            contributing_upstreams: 1,
+            eligible_upstreams: 1,
+        };
+        let no_credits = SubscriptionQuotaCredits {
+            has_credits: Some(false),
+            balance: Some("0".to_owned()),
+            ..SubscriptionQuotaCredits::default()
+        };
+        let dropped = recorded_point(3, Some(&no_credits));
+        assert_eq!(
+            (dropped.eligible_upstreams, dropped.balance.as_deref()),
+            (0, None)
+        );
+        let latest = |balance: &str, state| CreditLatest {
+            balance: Some(balance.to_owned()),
+            observed_at_unix_millis: Some(4),
+            state,
+        };
+        let histories = |until: u64| {
+            vec![
+                CreditUpstreamHistory {
+                    upstream_id: Uuid::nil(),
+                    latest: latest("0", "fresh"),
+                    series: [funded(0, "20"), dropped.clone()]
+                        .into_iter()
+                        .filter(|point| point.at_unix_millis <= until)
+                        .collect(),
+                    reports_no_credits: true,
+                },
+                CreditUpstreamHistory {
+                    upstream_id: Uuid::from_u128(1),
+                    latest: latest("10", "fresh"),
+                    series: vec![funded(0, "10")],
+                    reports_no_credits: false,
+                },
+            ]
+        };
+        let at = |pool: &CreditPoolHistory, at_unix_millis: u64| {
+            pool.series
+                .iter()
+                .rev()
+                .find(|point| point.at_unix_millis == at_unix_millis)
+                .map(|point| {
+                    (
+                        point.balance.clone(),
+                        point.contributing_upstreams,
+                        point.eligible_upstreams,
+                    )
+                })
+        };
+
+        // A range that ends before the drop keeps the recorded 20.
+        let past = pool_history(&histories(2), &[0, 1], 0, 2, 4);
+        assert_eq!(at(&past, 0), Some((Some("30".to_owned()), 2, 2)));
+
+        // After the drop, the account is neither eligible nor contributing,
+        // so the pool is complete with the remaining account alone.
+        let live = pool_history(&histories(4), &[0, 1], 0, 4, 4);
+        assert_eq!(at(&live, 0), Some((Some("30".to_owned()), 2, 2)));
+        assert_eq!(at(&live, 3), Some((Some("10".to_owned()), 1, 1)));
+        assert_eq!(
+            (
+                live.latest.balance.as_deref(),
+                live.latest.contributing_upstreams,
+                live.latest.eligible_upstreams,
+            ),
+            (Some("10"), 1, 1),
         );
     }
 

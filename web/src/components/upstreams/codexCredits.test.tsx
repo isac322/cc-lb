@@ -10,7 +10,11 @@ import {
 } from '../../lib/api';
 import { formatCreditInteger } from '../../lib/creditHistory';
 import type { Upstream } from '../../lib/queries';
-import { selectCodexCredits, serverClockOffsetMillis } from './codexCredits';
+import {
+  reportsNoCredits,
+  selectCodexCredits,
+  serverClockOffsetMillis,
+} from './codexCredits';
 import { QuotaWindowRow, QuotaWindowRows } from './QuotaWindowRows';
 import {
   selectQuotaCardSnapshots,
@@ -723,5 +727,109 @@ describe('Codex credit observations', () => {
       balance: '62500.0000000000',
       balanceSource: 'Usage API',
     });
+  });
+});
+
+describe('Overview credits column', () => {
+  function renderOverview(
+    windows: QuotaSnapshot[],
+    maxStalenessSecs: number,
+    historyBalance: string | null,
+  ) {
+    const nowSecs = Math.floor(Date.now() / 1000);
+    const latest: LatestResponse = {
+      now_unix_secs: nowSecs,
+      max_staleness_secs: maxStalenessSecs,
+      upstreams: [
+        { upstream_id: upstream.id, upstream_name: upstream.name, windows },
+      ],
+    };
+    const point = (balance: string) => ({
+      at_unix_millis: nowSecs * 1000,
+      balance,
+      observed_at_unix_millis: nowSecs * 1000,
+      contributing_upstreams: 1,
+      eligible_upstreams: 1,
+    });
+    const creditHistory: CreditHistoryResponse = {
+      now_unix_secs: nowSecs,
+      since_unix_secs: nowSecs - 3600,
+      until_unix_secs: nowSecs,
+      max_staleness_secs: maxStalenessSecs,
+      upstreams: [
+        {
+          upstream_id: upstream.id,
+          latest: {
+            balance: historyBalance,
+            observed_at_unix_millis:
+              historyBalance == null ? null : nowSecs * 1000,
+            state: historyBalance == null ? 'unknown' : 'fresh',
+          },
+          series: historyBalance == null ? [] : [point(historyBalance)],
+        },
+      ],
+      pool: {
+        latest: point(historyBalance ?? '0'),
+        series: [],
+      },
+    };
+    render(
+      <UpstreamUsageTable
+        data={{
+          rows: buildUpstreamUsageRows({
+            upstreams: [upstream],
+            latest,
+            latestReceivedAtMillis: Date.now(),
+            status: [],
+            nudges: new Map(),
+            usageByUpstreamId: new Map(),
+            creditHistory,
+          }),
+          isLoading: false,
+          quotaPending: false,
+          statusPending: false,
+          usagePending: false,
+          quotaError: false,
+          creditHistory,
+        }}
+      />,
+    );
+    return within(screen.getByTestId('upstream-usage-header'));
+  }
+
+  it('keeps recorded credit history when the latest poll has no credit fields', () => {
+    const quota = [
+      snapshot({ window: '5h', utilization: 0.25 }),
+      snapshot({ window: '7d', utilization: 0.5 }),
+    ];
+    expect(reportsNoCredits(quota)).toBe(false);
+    const header = renderOverview(quota, 1800, '20');
+    expect(header.getByText('Credits')).toBeDefined();
+    expect(screen.getByTestId('codex-credit-mini')).toBeDefined();
+  });
+
+  it('drops the column and its cells together for an aged no-credit reading', () => {
+    // Ten minutes old: stale under a 300-second limit, fresh under the
+    // configured 1,800. Header and cells must use the same limit.
+    const observedAt = Date.now() - 600_000;
+    const credits = credit({
+      has_credits: false,
+      balance: '0',
+      observations: {
+        has_credits: { observed_at_unix_millis: observedAt, source: 'api' },
+        balance: { observed_at_unix_millis: observedAt, source: 'api' },
+      },
+    });
+    const header = renderOverview(
+      [
+        snapshot({ window: '5h', utilization: 0.25 }),
+        snapshot({ window: '7d', utilization: 0.5 }),
+        snapshot({ credits, observed_at_unix_millis: observedAt }),
+      ],
+      1800,
+      null,
+    );
+    expect(header.queryByText('Credits')).toBeNull();
+    expect(screen.queryByTestId('codex-credit-mini')).toBeNull();
   });
 });

@@ -915,8 +915,10 @@ fn gemini_sample_from_bucket(
         .and_then(serde_json::Value::as_f64)
         .filter(|value| value.is_finite())?;
     let remaining = reported.clamp(0.0, 1.0);
-    // Exactly 1.0: an out-of-range value is malformed, not "unused".
-    let unused = (reported - 1.0).abs() < f64::EPSILON;
+    // Exactly 1.0: an out-of-range value is malformed, and anything below 1.0
+    // is partial usage, not "unused".
+    #[allow(clippy::float_cmp)]
+    let unused = reported == 1.0;
     let reset = match bucket.get("resetTime") {
         None | Some(serde_json::Value::Null) if unused => None,
         reset => Some(
@@ -953,8 +955,14 @@ fn replace_gemini_record(
         .iter_mut()
         .find(|record| record.window == sample.window)
     {
+        // Higher usage wins. On a tie, a sample with a reset beats one
+        // without: the reset proves the window is running, whatever the
+        // bucket order.
         let replace = record.sample_kind != SubscriptionQuotaSampleKind::Sample
-            || sample.utilization > record.utilization;
+            || sample.utilization > record.utilization
+            || (sample.utilization == record.utilization
+                && record.resets_at_unix_secs.is_none()
+                && sample.resets_at_unix_secs.is_some());
         if replace {
             *record = sample;
         }

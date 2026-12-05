@@ -54,6 +54,10 @@ export interface VisibleGraphWindowsInput {
 export interface QuotaCardSnapshotsInput {
   latestWindows: readonly QuotaSnapshot[] | undefined;
   provider?: ProviderFamily;
+  /** `/latest` `max_staleness_secs`, so the credits card and its row agree. */
+  creditMaxStalenessSecs?: number;
+  /** Server-adjusted render clock; see `serverClockOffsetMillis`. */
+  creditNowUnixMillis?: number;
 }
 
 /**
@@ -358,6 +362,8 @@ const MISSING_WINDOW_SNAPSHOT: Omit<QuotaSnapshot, 'window'> = {
 export function selectQuotaCardSnapshots({
   latestWindows,
   provider,
+  creditMaxStalenessSecs,
+  creditNowUnixMillis,
 }: QuotaCardSnapshotsInput): QuotaSnapshot[] {
   if (!latestWindows) return [];
   const byWindow = new Map<string, QuotaSnapshot>(
@@ -394,7 +400,13 @@ export function selectQuotaCardSnapshots({
     if (window === 'overage' && !isOverageActive(snap)) continue;
     result.push(snap);
   }
-  if (selectCodexCredits(latestWindows) != null) {
+  if (
+    selectCodexCredits(
+      latestWindows,
+      creditMaxStalenessSecs,
+      creditNowUnixMillis,
+    ) != null
+  ) {
     const creditSnapshot = latestWindows.find(
       (snapshot) =>
         (snapshot.window === 'overage' || snapshot.window === 'unified') &&

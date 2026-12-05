@@ -24,8 +24,9 @@ use cc_lb_scheduler::worker::{
 use cc_lb_signer_anthropic_oauth::LazyRefreshHandle;
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
-    AnthropicCompatibilityKvStore, Storage, StorageError, SubscriptionQuotaSampleKind,
-    SubscriptionQuotaWindow, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore,
+    AnthropicCompatibilityKvStore, Storage, StorageError, SubscriptionQuotaSample,
+    SubscriptionQuotaSampleKind, SubscriptionQuotaWindow, UpstreamRecord, UpstreamStatusUpdate,
+    UpstreamStore,
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -805,6 +806,30 @@ impl SchedulerDispatch {
         upstream_id: uuid::Uuid,
         traceparent: Option<&str>,
     ) -> SchedulerResult<OAuthUsagePollObservation> {
+        self.poll_usage_into(upstream_id, traceparent, None).await
+    }
+
+    /// Polls like [`Self::poll_usage`] and also returns the quota samples this
+    /// poll parsed. A caller that must judge its own request's effect reads
+    /// these instead of the shared cache, which a concurrent poll that started
+    /// earlier may overwrite with an older provider response.
+    pub(super) async fn poll_usage_with_records(
+        &self,
+        upstream_id: uuid::Uuid,
+    ) -> SchedulerResult<(OAuthUsagePollObservation, Vec<SubscriptionQuotaSample>)> {
+        let mut records = Vec::new();
+        let observation = self
+            .poll_usage_into(upstream_id, None, Some(&mut records))
+            .await?;
+        Ok((observation, records))
+    }
+
+    async fn poll_usage_into(
+        &self,
+        upstream_id: uuid::Uuid,
+        traceparent: Option<&str>,
+        records_out: Option<&mut Vec<SubscriptionQuotaSample>>,
+    ) -> SchedulerResult<OAuthUsagePollObservation> {
         let Some(mut upstream) = UpstreamStore::get_by_id(self.storage.as_ref(), upstream_id)
             .await
             .map_err(storage_scheduler_error)?
@@ -937,6 +962,9 @@ impl SchedulerDispatch {
         }
         self.publish_usage_poll(&upstream, &fence, poll_sequence, &records)
             .await?;
+        if let Some(out) = records_out {
+            *out = std::mem::take(&mut records);
+        }
         if upstream.kind == UpstreamKind::GeminiOauth {
             let bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
             let binding = GeminiRawQuotaBinding::from_credential(

@@ -321,12 +321,15 @@ per-field provenance without adding checkpoints. History records state known at
 commit; older delayed credit observations do not create backdated checkpoints or
 rewrite past states. Non-credit quota fields keep per-source change detection.
 
-The OpenAI credit pool (`/credit-history` `pool`) counts only enabled accounts
-that report credits. An account whose current state is `has_credits: false`,
-not unlimited, not at its credit limit, and with no balance other than zero
-(Team members never see the workspace balance; Free and Pro accounts without
-purchased credits report `0`) keeps its own history but is not an eligible pool
-member, so it never makes the pool balance partial.
+The OpenAI credit pool (`/credit-history` `pool`) counts enabled accounts while
+they report credits. An account reports no credits when its state is
+`has_credits: false`, not unlimited, not at its credit limit, and with no
+balance other than zero (Team members never see the workspace balance; Free and
+Pro accounts without purchased credits report `0`). Each recorded point carries
+that eligibility: points where the account reports no credits have
+`eligible_upstreams` 0, so they never make the pool balance partial, while its
+earlier funded points keep their recorded balance in historical ranges. The
+live pool reading follows the account's current state.
 
 Request events may carry nullable `funding` evidence. `included_estimated`
 requires both standard main-limit windows (`5h` and `7d`) to be present and
