@@ -35,6 +35,10 @@ pub(super) struct CreditUpstreamHistory {
     pub upstream_id: Uuid,
     pub latest: CreditLatest,
     pub series: Vec<CreditPoint>,
+    /// The current state reports no credits; the live pool tail leaves the
+    /// account out. Recorded points carry their own eligibility.
+    #[serde(skip)]
+    pub reports_no_credits: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,18 +185,22 @@ pub(super) async fn build_history(
                 .snapshot_for_upstream(upstream.id, now, max_staleness);
         let durable = latest_by_upstream.remove(&upstream.id).unwrap_or_default();
         let current = current_credit_state(&durable, &cached);
+        let no_credits_now = reports_no_credits(current.as_ref());
         let latest = latest_balance(current.as_ref(), now, max_staleness);
         let series = account_history(
             checkpoints_by_upstream
                 .remove(&upstream.id)
                 .unwrap_or_default(),
             &latest,
+            no_credits_now,
             since.saturating_mul(1_000),
             end,
             now,
         );
         // Match shipped OpenAI Pool quota membership. Disabled accounts can be
         // inspected in lists but never contribute to the current pool lens.
+        // Accounts that report no credits stay members, but each point records
+        // whether the account was eligible at that time.
         if upstream.enabled {
             pool_indices.push(histories.len());
         }
@@ -200,6 +208,7 @@ pub(super) async fn build_history(
             upstream_id: upstream.id,
             latest,
             series,
+            reports_no_credits: no_credits_now,
         });
     }
     let mut pool = pool_history(
@@ -228,6 +237,29 @@ fn source(source: SubscriptionQuotaSource) -> CreditSource {
         SubscriptionQuotaSource::Header => CreditSource::Header,
         SubscriptionQuotaSource::Api => CreditSource::Api,
     }
+}
+
+/// The account reports no credits: `has_credits: false`, neither unlimited
+/// nor at its credit limit, and no balance other than zero. Team members never
+/// see their workspace balance, and Free/Pro accounts without purchased
+/// credits report `0`.
+fn reports_no_credits(state: Option<&SubscriptionQuotaCredits>) -> bool {
+    state.is_some_and(|credits| {
+        credits.has_credits == Some(false)
+            && credits.unlimited != Some(true)
+            && credits.limit_reached != Some(true)
+            && !credits
+                .balance
+                .as_deref()
+                .is_some_and(|value| is_credit_balance(value) && !is_zero_decimal(value))
+    })
+}
+
+fn is_zero_decimal(value: &str) -> bool {
+    value
+        .trim_start_matches(['+', '-'])
+        .bytes()
+        .all(|byte| byte == b'0' || byte == b'.')
 }
 
 fn merge_credit(
@@ -352,10 +384,14 @@ fn recorded_point(at: u64, state: Option<&SubscriptionQuotaCredits>) -> CreditPo
         .and_then(|credits| credits.balance.as_deref())
         .filter(|value| is_credit_balance(value))
         .map(str::to_owned);
+    // An account that reports no credits at this time keeps its measured
+    // balance in its own series, but is neither eligible for nor contributing
+    // to the pool until that changes.
+    let eligible = !reports_no_credits(state);
     CreditPoint {
         at_unix_millis: at,
-        contributing_upstreams: usize::from(balance.is_some()),
-        eligible_upstreams: 1,
+        contributing_upstreams: usize::from(eligible && balance.is_some()),
+        eligible_upstreams: usize::from(eligible),
         observed_at_unix_millis: finite
             .and_then(|credits| credits.observations.balance)
             .map(|o| o.observed_at_unix_millis),
@@ -366,6 +402,7 @@ fn recorded_point(at: u64, state: Option<&SubscriptionQuotaCredits>) -> CreditPo
 fn account_history(
     mut checkpoints: Vec<SubscriptionQuotaSlimCheckpoint>,
     latest: &CreditLatest,
+    no_credits_now: bool,
     since: u64,
     until: u64,
     now: u64,
@@ -446,6 +483,21 @@ fn account_history(
         }
         return points;
     }
+    if no_credits_now {
+        // The live tail of an account that reports no credits ends its
+        // eligibility; recorded points before it keep their own balances.
+        push_state_point(
+            &mut points,
+            CreditPoint {
+                at_unix_millis: until,
+                balance: None,
+                observed_at_unix_millis: None,
+                contributing_upstreams: 0,
+                eligible_upstreams: 0,
+            },
+        );
+        return points;
+    }
     if let Some(observed_at) = latest.observed_at_unix_millis {
         let end = if latest.state == "fresh" {
             until
@@ -455,43 +507,67 @@ fn account_history(
         if latest.state == "fresh" || latest.state == "stale" {
             // The live sidecar can contain an unchanged successful observation
             // with no checkpoint. It proves this tail only, never past liveness.
-            points.retain(|point| point.at_unix_millis <= end);
+            // Recorded points after a stale balance keep their eligibility
+            // transitions but lose the balance they would otherwise carry.
+            let later =
+                points.split_off(points.partition_point(|point| point.at_unix_millis <= end));
+            // A recorded point at the same instant keeps its own eligibility;
+            // the sidecar only extends the tail after it. The sidecar proves a
+            // balance, never a state change, so its points inherit the
+            // eligibility recorded at that time.
+            let sidecar_point = |points: &[CreditPoint], at_unix_millis: u64| {
+                let eligible_upstreams = points.last().map_or(1, |point| point.eligible_upstreams);
+                CreditPoint {
+                    at_unix_millis,
+                    balance: latest.balance.clone(),
+                    observed_at_unix_millis: Some(observed_at),
+                    contributing_upstreams: usize::from(
+                        eligible_upstreams > 0 && latest.balance.is_some(),
+                    ),
+                    eligible_upstreams,
+                }
+            };
             if observed_at <= end
                 && points
                     .last()
-                    .is_none_or(|point| point.at_unix_millis <= observed_at)
+                    .is_none_or(|point| point.at_unix_millis < observed_at)
             {
-                push_state_point(
-                    &mut points,
-                    CreditPoint {
-                        at_unix_millis: observed_at,
-                        balance: latest.balance.clone(),
-                        observed_at_unix_millis: Some(observed_at),
-                        contributing_upstreams: usize::from(latest.balance.is_some()),
-                        eligible_upstreams: 1,
-                    },
-                );
+                let point = sidecar_point(&points, observed_at);
+                push_state_point(&mut points, point);
             }
-            if end >= since {
-                push_state_point(
-                    &mut points,
-                    CreditPoint {
-                        at_unix_millis: end,
-                        balance: latest.balance.clone(),
-                        observed_at_unix_millis: Some(observed_at),
-                        contributing_upstreams: usize::from(latest.balance.is_some()),
-                        eligible_upstreams: 1,
-                    },
-                );
+            if end >= since && points.last().is_none_or(|point| point.at_unix_millis < end) {
+                let point = sidecar_point(&points, end);
+                push_state_point(&mut points, point);
             }
             if latest.state == "stale" && end < until {
-                points.push(CreditPoint {
-                    at_unix_millis: end.saturating_add(1),
-                    balance: None,
-                    observed_at_unix_millis: None,
-                    contributing_upstreams: 0,
-                    eligible_upstreams: 1,
-                });
+                let eligible_upstreams = points.last().map_or(1, |point| point.eligible_upstreams);
+                push_state_point(
+                    &mut points,
+                    CreditPoint {
+                        at_unix_millis: end.saturating_add(1),
+                        balance: None,
+                        observed_at_unix_millis: None,
+                        contributing_upstreams: 0,
+                        eligible_upstreams,
+                    },
+                );
+                for point in later {
+                    if points
+                        .last()
+                        .is_some_and(|last| last.eligible_upstreams == point.eligible_upstreams)
+                    {
+                        continue;
+                    }
+                    push_state_point(
+                        &mut points,
+                        CreditPoint {
+                            balance: None,
+                            observed_at_unix_millis: None,
+                            contributing_upstreams: 0,
+                            ..point
+                        },
+                    );
+                }
             }
         } else {
             push_state_point(
@@ -628,19 +704,27 @@ fn pool_history(
             }
         }
     }
-    let eligible = members.len();
-    let mut state = vec![None::<&CreditPoint>; eligible];
+    let eligible_at = |state: &[Option<&CreditPoint>]| {
+        state
+            .iter()
+            .filter(|point| point.is_none_or(|point| point.eligible_upstreams > 0))
+            .count()
+    };
+    let mut state = vec![None::<&CreditPoint>; members.len()];
     let mut previous_coverage = Vec::new();
     let mut series = Vec::new();
     for (at, changes) in times {
         for (member, point) in changes {
             state[member] = Some(point);
         }
+        let eligible = eligible_at(&state);
+        let counted = |point: &CreditPoint| point.eligible_upstreams > 0;
         let coverage = state
             .iter()
             .enumerate()
             .filter_map(|(index, point)| {
                 point
+                    .filter(|point| counted(point))
                     .and_then(|point| point.balance.as_ref())
                     .map(|_| index)
             })
@@ -658,11 +742,13 @@ fn pool_history(
             state
                 .iter()
                 .flatten()
+                .filter(|point| counted(point))
                 .filter_map(|point| point.balance.as_deref()),
         );
         let observed_at = state
             .iter()
             .flatten()
+            .filter(|point| counted(point))
             .filter(|point| point.balance.is_some())
             .filter_map(|point| point.observed_at_unix_millis)
             .min();
@@ -675,9 +761,15 @@ fn pool_history(
         });
         previous_coverage = coverage;
     }
-    let current = members
+    let live = members
         .iter()
-        .map(|&index| &histories[index].latest)
+        .map(|&index| &histories[index])
+        .filter(|history| !history.reports_no_credits)
+        .collect::<Vec<_>>();
+    let eligible = live.len();
+    let current = live
+        .iter()
+        .map(|history| &history.latest)
         .filter(|latest| latest.state == "fresh")
         .collect::<Vec<_>>();
     let latest = CreditPoint {
@@ -699,7 +791,8 @@ fn pool_history(
             .iter()
             .enumerate()
             .filter_map(|(member, &index)| {
-                (histories[index].latest.state == "fresh").then_some(member)
+                let history = &histories[index];
+                (!history.reports_no_credits && history.latest.state == "fresh").then_some(member)
             })
             .collect::<Vec<_>>();
         if !series.is_empty() && current_coverage != previous_coverage {
@@ -822,6 +915,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn accounts_reporting_no_credits_leave_the_pool() {
+        let credits =
+            |has: Option<bool>, unlimited, limit, balance: Option<&str>| SubscriptionQuotaCredits {
+                has_credits: has,
+                unlimited,
+                limit_reached: limit,
+                balance: balance.map(str::to_owned),
+                ..SubscriptionQuotaCredits::default()
+            };
+        // Team member: no balance. Free/Pro without purchased credits: zero.
+        for balance in [None, Some("0"), Some("0.0000000000"), Some("-0")] {
+            assert!(reports_no_credits(Some(&credits(
+                Some(false),
+                None,
+                None,
+                balance
+            ))));
+        }
+        // Anything that still says something about credits stays in the pool.
+        for state in [
+            credits(Some(true), None, None, Some("0")),
+            credits(Some(false), Some(true), None, None),
+            credits(Some(false), None, Some(true), None),
+            credits(Some(false), None, None, Some("12.5")),
+            credits(Some(false), None, None, Some("-3")),
+            credits(None, None, None, None),
+        ] {
+            assert!(!reports_no_credits(Some(&state)), "{state:?}");
+        }
+        assert!(!reports_no_credits(None));
+    }
+
+    #[test]
     fn exact_fractional_signed_and_huge_pool_sums() {
         for (values, expected) in [
             (vec!["0.6", "0.6"], "1.2"),
@@ -863,6 +989,7 @@ mod tests {
                     point(3, "200"),
                     point(4, "190"),
                 ],
+                reports_no_credits: false,
             },
             CreditUpstreamHistory {
                 upstream_id: Uuid::from_u128(1),
@@ -872,6 +999,7 @@ mod tests {
                     state: "fresh",
                 },
                 series: vec![point(0, "50"), point(3, "40"), point(4, "30")],
+                reports_no_credits: false,
             },
         ];
 
@@ -882,6 +1010,160 @@ mod tests {
                 .find(|point| point.at_unix_millis == 3)
                 .and_then(|point| point.balance.as_deref()),
             Some("240"),
+        );
+    }
+
+    #[test]
+    fn an_account_that_stops_reporting_credits_keeps_its_recorded_balance() {
+        // Account 0 had 20 credits, then reported no credits at t=3. Its
+        // earlier balance still counts; only later points leave it out.
+        let funded = |at_unix_millis: u64, balance: &str| CreditPoint {
+            at_unix_millis,
+            balance: Some(balance.to_owned()),
+            observed_at_unix_millis: Some(at_unix_millis),
+            contributing_upstreams: 1,
+            eligible_upstreams: 1,
+        };
+        let no_credits = SubscriptionQuotaCredits {
+            has_credits: Some(false),
+            balance: Some("0".to_owned()),
+            ..SubscriptionQuotaCredits::default()
+        };
+        let dropped = recorded_point(3, Some(&no_credits));
+        // The account's own series keeps the measured zero; the pool skips it.
+        assert_eq!(
+            (
+                dropped.eligible_upstreams,
+                dropped.contributing_upstreams,
+                dropped.balance.as_deref()
+            ),
+            (0, 0, Some("0"))
+        );
+        let latest = |balance: &str, state| CreditLatest {
+            balance: Some(balance.to_owned()),
+            observed_at_unix_millis: Some(4),
+            state,
+        };
+        let histories = |until: u64| {
+            vec![
+                CreditUpstreamHistory {
+                    upstream_id: Uuid::nil(),
+                    latest: latest("0", "fresh"),
+                    series: [funded(0, "20"), dropped.clone()]
+                        .into_iter()
+                        .filter(|point| point.at_unix_millis <= until)
+                        .collect(),
+                    reports_no_credits: true,
+                },
+                CreditUpstreamHistory {
+                    upstream_id: Uuid::from_u128(1),
+                    latest: latest("10", "fresh"),
+                    series: vec![funded(0, "10")],
+                    reports_no_credits: false,
+                },
+            ]
+        };
+        let at = |pool: &CreditPoolHistory, at_unix_millis: u64| {
+            pool.series
+                .iter()
+                .rev()
+                .find(|point| point.at_unix_millis == at_unix_millis)
+                .map(|point| {
+                    (
+                        point.balance.clone(),
+                        point.contributing_upstreams,
+                        point.eligible_upstreams,
+                    )
+                })
+        };
+
+        // A range that ends before the drop keeps the recorded 20.
+        let past = pool_history(&histories(2), &[0, 1], 0, 2, 4);
+        assert_eq!(at(&past, 0), Some((Some("30".to_owned()), 2, 2)));
+
+        // After the drop, the account is neither eligible nor contributing,
+        // so the pool is complete with the remaining account alone.
+        let live = pool_history(&histories(4), &[0, 1], 0, 4, 4);
+        assert_eq!(at(&live, 0), Some((Some("30".to_owned()), 2, 2)));
+        assert_eq!(at(&live, 3), Some((Some("10".to_owned()), 1, 1)));
+        assert_eq!(
+            (
+                live.latest.balance.as_deref(),
+                live.latest.contributing_upstreams,
+                live.latest.eligible_upstreams,
+            ),
+            (Some("10"), 1, 1),
+        );
+    }
+
+    #[test]
+    fn a_stale_balance_tail_keeps_recorded_eligibility() {
+        // At t=10 the account reported no credits with a zero balance. At t=20
+        // it reported `has_credits: true` without a new balance, so the sidecar
+        // keeps the old zero, now stale. Live and historical queries must agree
+        // that it was ineligible from 10 to 20 and eligible from 20.
+        let checkpoint =
+            |at: u64, has_credits: bool, balance: Option<&str>| SubscriptionQuotaSlimCheckpoint {
+                upstream_id: Uuid::nil(),
+                window: SubscriptionQuotaWindow::Overage,
+                source: SubscriptionQuotaSource::Api,
+                changed_at_unix_millis: at,
+                sample_id: Uuid::nil(),
+                utilization: None,
+                status: None,
+                resets_at_unix_secs: None,
+                sample_kind: SubscriptionQuotaSampleKind::Sample,
+                credits: Some(SubscriptionQuotaCredits {
+                    has_credits: Some(has_credits),
+                    balance: balance.map(str::to_owned),
+                    ..SubscriptionQuotaCredits::default()
+                }),
+            };
+        let checkpoints = || vec![checkpoint(10, false, Some("0")), checkpoint(20, true, None)];
+        let latest = CreditLatest {
+            balance: Some("0".to_owned()),
+            observed_at_unix_millis: Some(10),
+            state: "stale",
+        };
+        let eligibility = |points: &[CreditPoint], at: u64| {
+            points
+                .iter()
+                .rev()
+                .find(|point| point.at_unix_millis <= at)
+                .map(|point| point.eligible_upstreams)
+        };
+        let live = account_history(checkpoints(), &latest, false, 0, 100, 100);
+        let past = account_history(checkpoints(), &latest, false, 0, 50, 100);
+        for at in [10, 15, 20, 30] {
+            assert_eq!(eligibility(&live, at), eligibility(&past, at), "t={at}");
+        }
+        assert_eq!(eligibility(&live, 15), Some(0));
+        assert_eq!(eligibility(&live, 30), Some(1));
+        // The same zero re-observed at 15 without a checkpoint (unchanged) still
+        // proves only the balance, not eligibility.
+        let refreshed = CreditLatest {
+            observed_at_unix_millis: Some(15),
+            ..latest
+        };
+        let live_refreshed = account_history(checkpoints(), &refreshed, false, 0, 100, 100);
+        for at in [10, 15, 20, 30] {
+            assert_eq!(
+                eligibility(&live_refreshed, at),
+                eligibility(&past, at),
+                "refreshed t={at}"
+            );
+        }
+        // The recorded zero stays; the stale tail carries no balance after it.
+        assert_eq!(
+            live.iter()
+                .find(|point| point.at_unix_millis == 10)
+                .and_then(|point| point.balance.as_deref()),
+            Some("0")
+        );
+        assert!(
+            live.iter()
+                .filter(|point| point.at_unix_millis > 10)
+                .all(|point| point.balance.is_none())
         );
     }
 

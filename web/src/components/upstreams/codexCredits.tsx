@@ -201,12 +201,56 @@ export function serverClockOffsetMillis(
     : latest.now_unix_secs * 1000 - receivedAtMillis;
 }
 
+const ZERO_DECIMAL = /^[+-]?0+(?:\.0+)?$/;
+
+/** A reported balance other than zero; null or unparsable balances count as none. */
+function hasNonZeroCreditBalance(raw: string | null | undefined): boolean {
+  return (
+    raw != null &&
+    /^[+-]?[0-9]+(?:\.[0-9]+)?$/.test(raw) &&
+    !ZERO_DECIMAL.test(raw)
+  );
+}
+
+type CodexCreditEvaluation =
+  | { noCredits: true }
+  | { noCredits: false; facts: CodexCreditFacts };
+
 /** Keep each fact attached to its own observation; a fresh balance is not a fresh availability flag. */
 export function selectCodexCredits(
   windows: readonly QuotaSnapshot[],
   maxStalenessSecs = 300,
   nowUnixMillis = Date.now(),
 ): CodexCreditFacts | null {
+  const evaluation = evaluateCodexCredits(
+    windows,
+    maxStalenessSecs,
+    nowUnixMillis,
+  );
+  return evaluation == null || evaluation.noCredits ? null : evaluation.facts;
+}
+
+/**
+ * The latest observation explicitly reports no credits. Unlike a null
+ * `selectCodexCredits`, missing or loading data is not "no credits": recorded
+ * history stays visible until the account says it has nothing to show.
+ */
+export function reportsNoCredits(
+  windows: readonly QuotaSnapshot[],
+  maxStalenessSecs = 300,
+  nowUnixMillis = Date.now(),
+): boolean {
+  return (
+    evaluateCodexCredits(windows, maxStalenessSecs, nowUnixMillis)
+      ?.noCredits === true
+  );
+}
+
+function evaluateCodexCredits(
+  windows: readonly QuotaSnapshot[],
+  maxStalenessSecs: number,
+  nowUnixMillis: number,
+): CodexCreditEvaluation | null {
   const observations = windows.filter(
     (snapshot) =>
       (snapshot.window === 'overage' || snapshot.window === 'unified') &&
@@ -284,6 +328,26 @@ export function selectCodexCredits(
     : fallbackUnavailable
       ? 'Unavailable'
       : availabilityStatus;
+  // An account that reports no credits (fresh `has_credits: false`, not
+  // unlimited, not at its limit, no non-zero balance) has nothing to show:
+  // Team members never see the workspace balance, and Free/Pro accounts
+  // without purchased credits report 0. Hide the field instead of labelling it
+  // Unavailable. `fallback_available: false` on a snapshot that carries credit
+  // fields is derived from that same `has_credits: false`, so only a
+  // restriction from a snapshot without credit fields keeps the field.
+  if (
+    limit == null &&
+    hasCreditsFresh &&
+    hasCredits?.snapshot.credits?.has_credits === false &&
+    !(unlimitedFresh && unlimited?.snapshot.credits?.unlimited === true) &&
+    !(fallbackUnavailable && unavailable?.credits == null) &&
+    !hasNonZeroCreditBalance(
+      newestCreditField(creditObservations, 'balance')?.snapshot.credits
+        ?.balance,
+    )
+  ) {
+    return { noCredits: true };
+  }
   const statusSource =
     fallbackUnavailable && unavailable != null
       ? sourceLabel(unavailable)
@@ -341,25 +405,28 @@ export function selectCodexCredits(
     : null;
   if (balanceFreshness != null) freshnessObservations.push(balanceFreshness);
   return {
-    status,
-    tone:
-      status === 'Blocked'
-        ? 'danger'
-        : status === 'Available' || status === 'Unlimited'
-          ? 'ok'
-          : 'neutral',
-    statusSource,
-    freshnessObservations,
-    balance: balanceObservation?.snapshot.credits?.balance ?? null,
-    balanceStale: balanceFreshness?.state === 'stale',
-    balanceSource: balanceObservation
-      ? fieldSourceLabel(
-          balanceObservation.snapshot,
-          'balance',
-          nowUnixMillis,
-          maxStalenessSecs,
-        )
-      : null,
+    noCredits: false,
+    facts: {
+      status,
+      tone:
+        status === 'Blocked'
+          ? 'danger'
+          : status === 'Available' || status === 'Unlimited'
+            ? 'ok'
+            : 'neutral',
+      statusSource,
+      freshnessObservations,
+      balance: balanceObservation?.snapshot.credits?.balance ?? null,
+      balanceStale: balanceFreshness?.state === 'stale',
+      balanceSource: balanceObservation
+        ? fieldSourceLabel(
+            balanceObservation.snapshot,
+            'balance',
+            nowUnixMillis,
+            maxStalenessSecs,
+          )
+        : null,
+    },
   };
 }
 

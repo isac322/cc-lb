@@ -86,6 +86,7 @@ import {
 } from '../components/upstreams/buildQuotaChartData';
 import { XaiCreditStrip } from '../components/upstreams/CreditStrip';
 import {
+  reportsNoCredits,
   selectCodexCredits,
   serverClockOffsetMillis,
 } from '../components/upstreams/codexCredits';
@@ -1420,11 +1421,20 @@ export function DetailView({
       null,
     [quotaLatest.data, upstream.id],
   );
+  // Poll responses can rerender between minute ticks. Credit fields and their
+  // caption evaluate freshness against the same render clock, read as the
+  // server's (`/latest` `now_unix_secs` advanced by time since receipt).
+  const creditNowUnixMillis =
+    Date.now() +
+    serverClockOffsetMillis(quotaLatest.data, quotaLatest.dataUpdatedAt);
+  const creditMaxStalenessSecs = quotaLatest.data?.max_staleness_secs;
   const { quotaCards, rawMeters, quotaDetailState, showPaceLegend } =
     useMemo(() => {
       const quotaCards = selectQuotaCardSnapshots({
         latestWindows: selectedLatest?.windows,
         provider: providerOf(upstream.kind),
+        creditMaxStalenessSecs,
+        creditNowUnixMillis,
       });
       const rawMeters = selectPeriodUnknownMeters(selectedLatest);
       return {
@@ -1446,13 +1456,20 @@ export function DetailView({
             ),
         ),
       };
-    }, [selectedLatest, upstream.kind, nowUnixSecs]);
-  // Poll responses can rerender between minute ticks. Credit fields and their
-  // caption evaluate freshness against the same render clock, read as the
-  // server's (`/latest` `now_unix_secs` advanced by time since receipt).
-  const creditNowUnixMillis =
-    Date.now() +
-    serverClockOffsetMillis(quotaLatest.data, quotaLatest.dataUpdatedAt);
+    }, [
+      selectedLatest,
+      upstream.kind,
+      nowUnixSecs,
+      creditMaxStalenessSecs,
+      creditNowUnixMillis,
+    ]);
+  // An account that explicitly reports no credits shows no credits row, so no
+  // chart. Missing or failed `/latest` data keeps recorded history visible.
+  const creditsReportNone = reportsNoCredits(
+    selectedLatest?.windows ?? [],
+    creditMaxStalenessSecs,
+    creditNowUnixMillis,
+  );
   const quotaFreshnessObservations = useMemo(() => {
     const credits = selectCodexCredits(
       selectedLatest?.windows ?? [],
@@ -2270,7 +2287,7 @@ export function DetailView({
             </ResponsiveContainer>
           )}
         </div>
-        {creditPlottable ? (
+        {creditPlottable && !creditsReportNone ? (
           <div className="mt-4" data-testid="quota-history-credits">
             <div className="mb-1 flex items-center gap-1.5 text-caption text-text-muted">
               <Coins aria-hidden="true" className="size-3 shrink-0" />

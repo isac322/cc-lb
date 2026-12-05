@@ -1,4 +1,5 @@
 use async_trait::async_trait;
+use cc_lb_control::subscription_quota_snapshots::candidate_snapshots_from_samples;
 use cc_lb_control::{WarmupWindowCheck, WarmupWindowVerifier};
 use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollObservation;
 use cc_lb_storage_api::{SubscriptionQuotaWindow, UpstreamRecord, WarmupLane};
@@ -45,16 +46,19 @@ impl WarmupWindowVerifier for SchedulerDispatch {
             _ = cancel.cancelled() => WarmupWindowCheck::Unknown,
             result = tokio::time::timeout(
                 std::time::Duration::from_secs(POLL_TIMEOUT_SECS),
-                dispatch.poll_usage(upstream.id, None),
+                dispatch.poll_usage_with_records(upstream.id),
             ) => {
-                if !matches!(result, Ok(Ok(OAuthUsagePollObservation::Success { .. }))) {
+                let Ok(Ok((OAuthUsagePollObservation::Success { .. }, records))) = result else {
                     return WarmupWindowCheck::Unknown;
-                }
+                };
+                // Judge only what this poll observed. The shared cache can be
+                // overwritten by a concurrent poll that fetched an older,
+                // pre-warm-up response and published it after this one.
                 let view = dispatch.dynamic_view.load();
                 let max_staleness_secs = view.subscription_quota_routing_max_staleness_secs;
                 drop(view);
-                let snapshots = dispatch.subscription_quota_cache.snapshot_for_upstream(
-                    upstream.id,
+                let snapshots = candidate_snapshots_from_samples(
+                    &records,
                     now_unix_millis(&*dispatch.clock),
                     max_staleness_secs,
                 );

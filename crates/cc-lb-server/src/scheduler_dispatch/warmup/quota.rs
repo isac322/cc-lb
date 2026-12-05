@@ -90,13 +90,23 @@ pub(super) fn post_warmup_window_check(
             resets_at_unix_secs: snapshot.resets_at_unix_secs,
             ..UnifiedQuotaObservation::default()
         });
+        let separable = observed_at_unix_secs
+            >= request_completed_at_unix_secs + WARMUP_WINDOW_MIN_GAP_SECS - WARMUP_WINDOW_TOL_SECS;
         let Some(reset) = quota_snapshot_future_reset(snapshot, observed_at_unix_secs) else {
-            unknown = true;
+            // Gemini now reports an unused window with no reset at all, not a
+            // rolling one: a fresh 0% reading without a reset, polled after the
+            // request had time to land, means the warm-up did not start it.
+            if separable
+                && snapshot.utilization == Some(0.0)
+                && snapshot.resets_at_unix_secs.is_none()
+            {
+                not_started.push(*window);
+            } else {
+                unknown = true;
+            }
             continue;
         };
         let rolling_reset = observed_at_unix_secs + quota_window_duration_secs(*window);
-        let separable = observed_at_unix_secs
-            >= request_completed_at_unix_secs + WARMUP_WINDOW_MIN_GAP_SECS - WARMUP_WINDOW_TOL_SECS;
         if snapshot
             .utilization
             .is_some_and(|utilization| utilization > 0.0)

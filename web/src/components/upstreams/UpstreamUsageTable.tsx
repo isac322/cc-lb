@@ -68,6 +68,7 @@ import { PaceLegend, UsageMeter } from '../ui/UsageMeter';
 import {
   type CodexCreditFacts,
   CodexCreditMini,
+  reportsNoCredits,
   selectCodexCredits,
   serverClockOffsetMillis,
 } from './codexCredits';
@@ -555,6 +556,7 @@ function WindowCell({
   nowUnixSecs,
   timeZone,
   creditFacts,
+  creditsReportNone = false,
   creditHistory,
   creditHistoryPending,
   retained = false,
@@ -565,11 +567,24 @@ function WindowCell({
   nowUnixSecs: number;
   timeZone: string;
   creditFacts?: CodexCreditFacts | null;
+  /** The latest observation explicitly reports no credits. */
+  creditsReportNone?: boolean;
   creditHistory?: CreditMiniData;
   creditHistoryPending?: boolean;
   /** A Gemini reading older than its group's latest observation. */
   retained?: boolean;
 }) {
+  if (windowName === 'unified' && creditsReportNone) {
+    // Nothing to report: keep the desktop column aligned, show nothing.
+    return (
+      <div
+        aria-hidden="true"
+        className="hidden @4xl:block"
+        data-testid="usage-absent-cell"
+        data-window={windowName}
+      />
+    );
+  }
   if (
     windowName === 'unified' &&
     (creditFacts != null || creditHistory != null || creditHistoryPending)
@@ -720,9 +735,20 @@ const ROW_GRID_BY_COUNT: Record<number, string> = {
 
 function hasReportedUsageWindow(row: UpstreamUsageRow, window: UsageWindow) {
   if (window === 'unified') {
+    if (row.upstream.kind !== 'openai_oauth') return false;
+    // Same freshness inputs as the cell, so the column and its cells agree.
+    const nowUnixMillis = Date.now() + (row.creditClockOffsetMillis ?? 0);
+    if (
+      reportsNoCredits(row.windows, row.creditMaxStalenessSecs, nowUnixMillis)
+    ) {
+      return false;
+    }
     return (
-      row.upstream.kind === 'openai_oauth' &&
-      (selectCodexCredits(row.windows) != null || row.creditHistory != null)
+      selectCodexCredits(
+        row.windows,
+        row.creditMaxStalenessSecs,
+        nowUnixMillis,
+      ) != null || row.creditHistory != null
     );
   }
   const snap = row.windows.find((candidate) => candidate.window === window);
@@ -1158,6 +1184,14 @@ function RowBody({
                       Date.now() + (row.creditClockOffsetMillis ?? 0),
                     )
                   : null
+              }
+              creditsReportNone={
+                w === 'unified' &&
+                reportsNoCredits(
+                  row.windows,
+                  row.creditMaxStalenessSecs,
+                  Date.now() + (row.creditClockOffsetMillis ?? 0),
+                )
               }
               creditHistory={w === 'unified' ? row.creditHistory : undefined}
               creditHistoryPending={w === 'unified' ? pending : false}

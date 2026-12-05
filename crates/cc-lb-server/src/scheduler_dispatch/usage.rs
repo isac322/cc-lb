@@ -567,6 +567,21 @@ fn records_from_gemini_api(
     } else {
         value.is_object().then_some(value)
     };
+    // Each canonical sample carries the receipt time of the response that
+    // supplied it, so a combined poll that waited on its second request cannot
+    // outrank a newer poll's reading with an older response.
+    let response_at = |key: &str| {
+        if composite {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(observed_at_unix_millis)
+        } else {
+            observed_at_unix_millis
+        }
+    };
+    let summary_at = response_at("summary_observed_at_unix_millis");
+    let fallback_at = response_at("fallback_observed_at_unix_millis");
     let mut records = Vec::new();
     let mut updates = GeminiRawUpdates {
         responses: Some(GeminiRawQuotaResponses {
@@ -613,6 +628,9 @@ fn records_from_gemini_api(
         let mut present = false;
         let mut summary_bucket_count = 0;
         let mut labeled_usable = false;
+        // Listed windows whose bucket could not be read: neither a reading nor
+        // proof of absence, so their earlier readings stay.
+        let mut unreadable = Vec::new();
         if let Some(groups) = summary_groups {
             for entry in groups {
                 let display_name = entry
@@ -635,22 +653,19 @@ fn records_from_gemini_api(
                         if let Some(window) = window {
                             replace_gemini_record(
                                 &mut records,
-                                absent_record(upstream_id, window, observed_at_unix_millis),
+                                absent_record(upstream_id, window, summary_at),
                             );
                         }
                         continue;
                     }
                     if !gemini_summary_bucket_usable(group, bucket) {
+                        unreadable.extend(window);
                         continue;
                     }
                     present = true;
                     if let Some(window) = window
-                        && let Some(sample) = gemini_sample_from_bucket(
-                            upstream_id,
-                            window,
-                            bucket,
-                            observed_at_unix_millis,
-                        )
+                        && let Some(sample) =
+                            gemini_sample_from_bucket(upstream_id, window, bucket, summary_at)
                     {
                         labeled_usable = true;
                         replace_gemini_record(&mut records, sample);
@@ -660,6 +675,8 @@ fn records_from_gemini_api(
                         GeminiRawMeterOrigin::RetrieveUserQuotaSummary,
                     ) {
                         meters.push(meter);
+                    } else {
+                        unreadable.extend(window);
                     }
                 }
             }
@@ -713,7 +730,7 @@ fn records_from_gemini_api(
                         if !summary_windows.contains(&Some(window)) {
                             replace_gemini_record(
                                 &mut records,
-                                absent_record(upstream_id, window, observed_at_unix_millis),
+                                absent_record(upstream_id, window, fallback_at),
                             );
                             let index = windows
                                 .iter()
@@ -725,12 +742,8 @@ fn records_from_gemini_api(
                     continue;
                 }
                 if let Some(window) = window
-                    && let Some(sample) = gemini_sample_from_bucket(
-                        upstream_id,
-                        window,
-                        bucket,
-                        observed_at_unix_millis,
-                    )
+                    && let Some(sample) =
+                        gemini_sample_from_bucket(upstream_id, window, bucket, fallback_at)
                 {
                     fallback_labeled = true;
                     // Explicit summary evidence (including real Absent) wins.
@@ -746,6 +759,9 @@ fn records_from_gemini_api(
                     gemini_raw_meter(raw_group, bucket, GeminiRawMeterOrigin::RetrieveUserQuota)
                 {
                     meters.push(meter);
+                } else {
+                    // Listed but unreadable: keep the window's earlier reading.
+                    unreadable.extend(window);
                 }
             }
         }
@@ -760,15 +776,24 @@ fn records_from_gemini_api(
                 || fallback_labeled
                 || (summary_groups.is_some() && summary_bucket_count == 0 && fallback_succeeded))
         {
+            let fill_at = if labeled_usable {
+                summary_at
+            } else {
+                fallback_at
+            };
             for window in windows {
-                if !records.iter().any(|record| record.window == window) {
-                    records.push(absent_record(upstream_id, window, observed_at_unix_millis));
+                if !unreadable.contains(&window)
+                    && !records.iter().any(|record| record.window == window)
+                {
+                    records.push(absent_record(upstream_id, window, fill_at));
                 }
             }
         }
+        // The raw group shares the receipt time of the response that supplied
+        // it, like its canonical samples, including when it clears meters.
         let update = if present || fallback_succeeded {
             GeminiGroupPollUpdate::Replace(GeminiPeriodUnknownGroupRecord {
-                observed_at_unix_millis,
+                observed_at_unix_millis: if present { summary_at } else { fallback_at },
                 meters,
             })
         } else {
@@ -899,22 +924,35 @@ fn gemini_raw_meter(
     })
 }
 
+/// A labelled bucket becomes a canonical window sample. Gemini omits
+/// `resetTime` for a window that has not started (no usage yet), so a fully
+/// unused bucket without one is a 0% window with no reset. A partially used
+/// bucket without a reset, or one with a malformed reset, stays a raw meter:
+/// its window start is unknown.
 fn gemini_sample_from_bucket(
     upstream_id: Uuid,
     window: SubscriptionQuotaWindow,
     bucket: &serde_json::Value,
     observed_at_unix_millis: u64,
 ) -> Option<SubscriptionQuotaSample> {
-    let reset = bucket
-        .get("resetTime")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
-        .and_then(|value| u64::try_from(value.timestamp()).ok())?;
-    let remaining = bucket
+    let reported = bucket
         .get("remainingFraction")
         .and_then(serde_json::Value::as_f64)
-        .filter(|value| value.is_finite())?
-        .clamp(0.0, 1.0);
+        .filter(|value| value.is_finite())?;
+    let remaining = reported.clamp(0.0, 1.0);
+    // Exactly 1.0: an out-of-range value is malformed, and anything below 1.0
+    // is partial usage, not "unused".
+    #[allow(clippy::float_cmp)]
+    let unused = reported == 1.0;
+    let reset = match bucket.get("resetTime") {
+        None | Some(serde_json::Value::Null) if unused => None,
+        reset => Some(
+            reset
+                .and_then(serde_json::Value::as_str)
+                .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+                .and_then(|value| u64::try_from(value.timestamp()).ok())?,
+        ),
+    };
     let claim = bucket
         .get("remainingAmount")
         .and_then(serde_json::Value::as_str)
@@ -925,7 +963,7 @@ fn gemini_sample_from_bucket(
         SubscriptionQuotaSampleKind::Sample,
         observed_at_unix_millis,
         Some((1.0 - remaining).clamp(0.0, 1.0)),
-        Some(reset),
+        reset,
         None,
         None,
         None,
@@ -942,8 +980,14 @@ fn replace_gemini_record(
         .iter_mut()
         .find(|record| record.window == sample.window)
     {
+        // Higher usage wins. On a tie, a sample with a reset beats one
+        // without: the reset proves the window is running, whatever the
+        // bucket order.
         let replace = record.sample_kind != SubscriptionQuotaSampleKind::Sample
-            || sample.utilization > record.utilization;
+            || sample.utilization > record.utilization
+            || (sample.utilization == record.utilization
+                && record.resets_at_unix_secs.is_none()
+                && sample.resets_at_unix_secs.is_some());
         if replace {
             *record = sample;
         }

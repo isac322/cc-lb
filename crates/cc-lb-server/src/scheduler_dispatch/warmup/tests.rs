@@ -1202,6 +1202,35 @@ fn post_warmup_check_separates_running_from_rolling_windows() {
             Expect::Started,
         ),
         (
+            // Live Antigravity case: an unused Claude/GPT-OSS window reports
+            // 0% and no reset at all, before and after a request that did not
+            // start it.
+            "unused third-party window without a reset is not started",
+            WarmupLane::ThirdParty,
+            vec![
+                {
+                    let mut unused = reading(ThirdPartyFiveHour, Fresh, Some(0.0), 0, poll);
+                    unused.resets_at_unix_secs = None;
+                    unused
+                },
+                absent(SubscriptionQuotaWindow::ThirdPartySevenDay),
+            ],
+            Expect::NotStarted(vec![ThirdPartyFiveHour]),
+        ),
+        (
+            "an unused no-reset window polled too early stays undecided",
+            WarmupLane::ThirdParty,
+            vec![
+                {
+                    let mut unused = reading(ThirdPartyFiveHour, Fresh, Some(0.0), 0, c);
+                    unused.resets_at_unix_secs = None;
+                    unused
+                },
+                absent(SubscriptionQuotaWindow::ThirdPartySevenDay),
+            ],
+            Expect::Unknown,
+        ),
+        (
             // Live case: a warm-up sent 33 s after the previous 5h window
             // expired got a reset of `previous reset + 5h`, not `request + 5h`.
             "a window chained to the previous reset is running",
