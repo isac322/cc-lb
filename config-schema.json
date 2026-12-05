@@ -263,9 +263,9 @@
     "warmup": {
       "$ref": "#/$defs/WarmupConfig",
       "default": {
-        "gemini_antigravity_model": "gemini-3.8-flash-low",
+        "gemini_antigravity_model": "gemini-3.8-flash-tiered",
         "gemini_model": "gemini-2.5-flash-lite",
-        "gemini_third_party_model": "gpt-oss-120b-medium",
+        "gemini_third_party_model": "claude-sonnet-4-6",
         "openai_model": "gpt-6.1-sol"
       }
     }
@@ -1727,7 +1727,7 @@
         "gemini_antigravity_model": {
           "description": "Primary-lane model for Antigravity Gemini OAuth credentials.",
           "type": "string",
-          "default": "gemini-3.8-flash-low"
+          "default": "gemini-3.8-flash-tiered"
         },
         "gemini_model": {
           "description": "Primary-lane model for Gemini CLI OAuth credentials.",
@@ -1737,7 +1737,7 @@
         "gemini_third_party_model": {
           "description": "Model for the Antigravity-only third-party lane.",
           "type": "string",
-          "default": "gpt-oss-120b-medium"
+          "default": "claude-sonnet-4-6"
         },
         "openai_model": {
           "type": "string",
