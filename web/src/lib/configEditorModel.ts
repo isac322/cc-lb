@@ -2133,9 +2133,9 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     pattern: 'warmup.gemini_third_party_model',
     guidance: {
       description:
-        'Model used for the Claude and GPT-OSS warm-up on Antigravity Gemini upstreams. It must start with claude- or gpt-oss-; the default is claude-sonnet-4-6.',
+        'Model used for the Claude and GPT warm-up on Antigravity Gemini upstreams. It must belong to that quota group (currently Claude Opus 5.5 and Claude Sonnet 5.5) and start with claude- or gpt-oss-; the default is claude-sonnet-5-5-low.',
       recommendation:
-        'Keep the cheapest model billed to the Claude and GPT-OSS quota group.',
+        'Keep the cheapest model in the Claude and GPT quota group. An older model such as claude-sonnet-4-6 returns 200 without starting the window.',
       impactDimensions: ['availability'],
     },
   },
