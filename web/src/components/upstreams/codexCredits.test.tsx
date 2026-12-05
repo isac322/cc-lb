@@ -265,14 +265,41 @@ describe('Codex credit observations', () => {
     ['a Team member (no balance reported)', null],
     ['a Free or Pro account without purchased credits', '0.0000000000'],
   ])('hides credits for %s', (_name, balance) => {
+    // Live shape: the API poll and the response headers both report the
+    // credits, and the server derives `fallback_available: false` from the
+    // same `has_credits: false`.
     const credits = credit({ has_credits: false, balance });
-    expect(selectCodexCredits([snapshot({ credits })], 300, NOW * 1000)).toBe(
-      null,
-    );
-    const [overview, detail] = renderSurfaces([snapshot({ credits })]);
+    const windows = [
+      snapshot({ credits, fallback_available: false }),
+      snapshot({
+        window: 'unified',
+        source: 'header',
+        credits,
+        fallback_available: false,
+      }),
+    ];
+    expect(selectCodexCredits(windows, 300, NOW * 1000)).toBe(null);
+    const [overview, detail] = renderSurfaces(windows);
     expect(overview.queryByTestId('codex-credit-mini')).toBeNull();
     expect(detail.queryByTestId('codex-credit-facts')).toBeNull();
     expect(overview.getAllByRole('meter')).toHaveLength(2);
+  });
+
+  it('keeps an independent restriction from a snapshot without credit fields', () => {
+    const facts = selectCodexCredits(
+      [
+        snapshot({ credits: credit({ has_credits: false, balance: '0' }) }),
+        snapshot({
+          window: 'unified',
+          source: 'header',
+          observed_at_unix_millis: NOW * 1000 + 1000,
+          fallback_available: false,
+        }),
+      ],
+      300,
+      NOW * 1000 + 1000,
+    );
+    expect(facts?.status).toBe('Unavailable');
   });
 
   it('keeps a non-zero balance even when the account reports no credits', () => {

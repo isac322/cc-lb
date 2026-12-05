@@ -295,13 +295,19 @@ export function selectCodexCredits(
     : fallbackUnavailable
       ? 'Unavailable'
       : availabilityStatus;
-  // An account that reports no credits (fresh `has_credits: false`, no
-  // restriction, no non-zero balance) has nothing to show: Team members never
-  // see the workspace balance, and Free/Pro accounts without purchased credits
-  // report 0. Hide the field instead of labelling it Unavailable.
+  // An account that reports no credits (fresh `has_credits: false`, not
+  // unlimited, not at its limit, no non-zero balance) has nothing to show:
+  // Team members never see the workspace balance, and Free/Pro accounts
+  // without purchased credits report 0. Hide the field instead of labelling it
+  // Unavailable. `fallback_available: false` on a snapshot that carries credit
+  // fields is derived from that same `has_credits: false`, so only a
+  // restriction from a snapshot without credit fields keeps the field.
   if (
-    status === 'Unavailable' &&
-    !fallbackUnavailable &&
+    limit == null &&
+    hasCreditsFresh &&
+    hasCredits?.snapshot.credits?.has_credits === false &&
+    !(unlimitedFresh && unlimited?.snapshot.credits?.unlimited === true) &&
+    !(fallbackUnavailable && unavailable?.credits == null) &&
     !hasNonZeroCreditBalance(
       newestCreditField(creditObservations, 'balance')?.snapshot.credits
         ?.balance,
