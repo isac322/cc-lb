@@ -9273,3 +9273,73 @@ async fn ws_relay_full_pool_reuses_connected_c_and_respects_pending_dials() {
     let _ = client_b.close(None).await;
     task_b.abort();
 }
+
+/// Pins the intentionally unauthenticated proxy listener allowlist documented in
+/// `AGENTS.md` and `web/PRODUCT.md`: only `/healthz`, `/readyz`, `POST /v1/oauth/token`,
+/// and `POST /anthropic/v1/oauth/token` are public; all provider proxy routes enforce
+/// `authenticate_first`.
+#[tokio::test]
+async fn proxy_unauthenticated_surface_matches_documented_allowlist() {
+    let state = websocket_test_state(
+        Vec::new(),
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let router = super::app_router(state, 30);
+
+    for (method, path) in [
+        (Method::GET, "/healthz"),
+        (Method::GET, "/readyz"),
+        (Method::POST, "/v1/oauth/token"),
+        (Method::POST, "/anthropic/v1/oauth/token"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("public proxy request"),
+            )
+            .await
+            .expect("public proxy response");
+        if path == "/healthz" {
+            assert_eq!(response.status(), StatusCode::OK);
+        } else {
+            assert_ne!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "{method} {path} is documented as unauthenticated"
+            );
+        }
+    }
+
+    for path in [
+        "/v1/messages",
+        "/openai/v1/responses",
+        "/xai/v1/responses",
+        "/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("protected proxy request"),
+            )
+            .await
+            .expect("protected proxy response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "proxy route {path} must reject unauthenticated callers"
+        );
+    }
+}

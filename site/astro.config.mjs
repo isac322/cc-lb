@@ -1,6 +1,38 @@
 import { defineConfig } from 'astro/config';
 import sitemap from '@astrojs/sitemap';
 import starlight from '@astrojs/starlight';
+import { replaceVersionPlaceholders } from './src/lib/versions.mjs';
+
+function versionPlaceholdersIntegration() {
+  return {
+    name: 'cc-lb-version-placeholders',
+    hooks: {
+      'astro:config:setup'({ config, updateConfig }) {
+        const baseProcessor = config.markdown?.processor;
+        if (!baseProcessor?.createRenderer) return;
+        updateConfig({
+          markdown: {
+            processor: {
+              ...baseProcessor,
+              async createRenderer(opts) {
+                const renderer = await baseProcessor.createRenderer(opts);
+                return {
+                  ...renderer,
+                  async render(content, renderOpts) {
+                    return renderer.render(
+                      replaceVersionPlaceholders(content),
+                      renderOpts,
+                    );
+                  },
+                };
+              },
+            },
+          },
+        });
+      },
+    },
+  };
+}
 
 const siteUrl = 'https://cc-lb.bhyoo.com';
 // Public Cloudflare Web Analytics site token; injected only by the public master Pages build.
@@ -146,5 +178,6 @@ export default defineConfig({
         },
       ],
     }),
+    versionPlaceholdersIntegration(),
   ],
 });

@@ -35,6 +35,10 @@ jobs:
         run: bun scripts/public-metadata.mjs --check
       - name: Check docs provider parity
         run: bun scripts/check-docs-provider-parity.mjs
+      - name: Check living doc links and site versions
+        run: bun scripts/check-doc-links.mjs
+      - name: Test doc link and version checker
+        run: bun test scripts/check-doc-links.test.mjs
       - name: Check client capability claims
         run: bun scripts/check-client-capabilities.mjs
       - name: Test client capability evidence rules

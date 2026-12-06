@@ -8,9 +8,9 @@ The cc-lb workspace is licensed under [Apache License 2.0](https://www.apache.or
 
 ## Release coordinates
 
-- Workspace server version: `1.0.1`
+- Workspace server version: `{{CC_LB_VERSION}}`
 - Language: Rust, edition 2024
-- Published plugin contract: wire `0.9`, PDK `0.2`, runtime `0.3.0`, conformance `0.4`
+- Published plugin contract: wire `{{PLUGIN_WIRE_VERSION}}`, PDK `{{PLUGIN_PDK_VERSION}}`, runtime `{{PLUGIN_RUNTIME_VERSION}}`, conformance `{{PLUGIN_CONFORMANCE_VERSION}}`
 - Website source: `site/`, built with Astro and Starlight through Bun
 
 The site curates selected source documents through `site/scripts/sync-docs.ts`. It does not publish the repository's internal QA logs, local working paths, legacy Korean HTML, or obsolete provider references.

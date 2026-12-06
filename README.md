@@ -155,11 +155,12 @@ Create a database-backed upstream with `POST /admin/v1/upstreams`, create a prin
 
 With an empty database, `/healthz` returns `200` while `/readyz` returns `503` with `no_ready_principal`. Configure a principal and an upstream through the admin API or dashboard before sending client requests.
 
-See the [install and configure guide](https://cc-lb.bhyoo.com/docs/getting-started/install/) for request bodies and [Runtime Management](./docs/runtime-management.md) for the full API and the architecture.
+See the [install and configure guide](https://cc-lb.bhyoo.com/docs/getting-started/install/) for request bodies, open `/connect` in the dashboard for guided client configuration (`Claude Code`, `Codex CLI`, `Gemini CLI`, `oh-my-pi`, `OpenCode`, `SDK / curl`), and see [Runtime Management](./docs/runtime-management.md) for the full API and architecture.
 
 ## Operator guides
 
 - [Runtime management](./docs/runtime-management.md): database-backed upstreams, principals, keys, and plugin chains
+- [Federation](./docs/federation.md): RFC 7523 OIDC / Workload Identity Federation, `cc-lb-auth`, and JIT human provisioning
 - [Upstream warm-up](./docs/upstream-warmup.md): OAuth warm-up and quota-aware scheduling
 - [Distributed scheduler](./docs/scheduler.md): topology, retry classes, metrics, and runbook
 - [Request diagnostics](./docs/runbook/request-diagnostics.md): stdout diagnostics log, backfill, and stripping diagnostic fields from stored rows
@@ -180,7 +181,7 @@ The `proxy.handle` span stays open through terminal lifecycle completion and rec
 - Observed scalar token fields `gen_ai.usage.input_tokens`, `gen_ai.usage.output_tokens`, `gen_ai.usage.cache_creation_input_tokens`, and `gen_ai.usage.cache_read_input_tokens`. `cc_lb.usage.completeness` is `complete` only for complete usage without a terminal error; otherwise it is `partial`. Usage attributes contain no raw bodies and make no cost claims.
 - Terminal `cc_lb.request.outcome` (`success`, `client_cancelled`, `error`, or `timeout`), `cc_lb.request.duration_ms`, `cc_lb.request.finalize_ms`, and `cc_lb.request.unaccounted_ms`.
 
-Admin HTTP requests use a separate `admin.request` span with bounded matched-route templates, response status/error categories, and optional request-ID correlation, not raw paths, query strings, authentication headers, credentials, or bodies. Request IDs are span attributes, never metric labels. Instrumentation creates no per-chunk child spans and does not wait for telemetry export on the request path; this is not a zero-overhead guarantee. See the [Prometheus and OTLP contract](./docs/request-latency-unaccounted-remediation.md#13-prometheus-and-otlp-contract) for timing boundaries and residual computation.
+Admin HTTP requests use a separate `admin.request` span with bounded matched-route templates, response status/error categories, and optional request-ID correlation, not raw paths, query strings, authentication headers, credentials, or bodies. Request IDs are span attributes, never metric labels. Instrumentation creates no per-chunk child spans and does not wait for telemetry export on the request path; this is not a zero-overhead guarantee. See the [observability guide](https://cc-lb.bhyoo.com/docs/operations/observability/), [metrics reference](https://cc-lb.bhyoo.com/docs/reference/metrics/), and [live-tail metrics contract](./docs/metrics-live-tail.md) for telemetry guarantees and metric definitions.
 
 The `stream latency breakdown` log runs on a dedicated worker with a fixed 4,096-entry queue, so emitting it cannot delay the final downstream body bytes. Queue overflow and closure increment `cc_lb_dropped_events_total` with bounded `stream_completion_observer_*` reasons; panic accounting and recovery apply to unwind builds, while the release profile aborts native Rust panics. Mandatory lifecycle events, accounting, affinity decisions, and stream termination metrics remain inline. Graceful server shutdown prioritizes durable writer flushes, then waits up to the existing cleanup budget for remaining stream completion logs before telemetry teardown; a timeout increments `stream_completion_observer_shutdown_timeout` and leaves the worker detached.
 
@@ -196,8 +197,8 @@ Plugins are Wasm modules authored with the published `cc-lb-pdk-wasmtime`; bundl
 
 The slots a plugin may target:
 
-- **filter**: return a `FilterResponse` deciding which upstream candidates to keep. The V1 filter request exposes the requested `service_tier`.
-- **shape**: unified slot that transforms the incoming request into an upstream-bound `ShapedRequest`, and transforms downstream responses (both buffered and SSE). A shape plugin must implement request shaping, buffered response transform, and SSE event transform, with explicit no-op handlers for unneeded response hooks.
+- **router (`filter` hook)**: return a `FilterResponse` deciding which upstream candidates to keep. The host admits V3 filter hooks (`WireVersion::V3`, exposing the requested `service_tier`).
+- **shape**: transforms incoming requests (`Shape`), buffered responses (`TransformResponse`), SSE events (`TransformSseEvent`), Realtime frames (`TransformRealtimeFrame`), and Gemini envelopes (`ShapeEnvelopeGemini`) on V2. Exporting any single shape-family hook satisfies the `shape` slot (except `ShapeEnvelopeGemini`, which also requires a declared Gemini `Shape` hook) — unneeded response and streaming hooks are optional and no-op stubs are not required.
 
 The published crates.io set is `cc-lb-plugin-wire`, `cc-lb-pdk-wasmtime-macros`, `cc-lb-pdk-wasmtime`, `cc-lb-runtime-wasmtime`, and `cc-lb-plugin-conformance`. Start with [docs/plugin-author-guide.md](./docs/plugin-author-guide.md), then use the crate READMEs for focused API notes: [`cc-lb-plugin-wire`](./crates/cc-lb-plugin-wire/README.md), [`cc-lb-pdk-wasmtime-macros`](./crates/cc-lb-pdk-wasmtime-macros/README.md), [`cc-lb-pdk-wasmtime`](./crates/cc-lb-pdk-wasmtime/README.md), [`cc-lb-runtime-wasmtime`](./crates/cc-lb-runtime-wasmtime/README.md), and [`cc-lb-plugin-conformance`](./crates/cc-lb-plugin-conformance/README.md). Runtime design background is in the historical [RFC-0001](./docs/rfc/0001-plugin-runtime-vnext.md).
 

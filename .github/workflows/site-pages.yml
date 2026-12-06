@@ -5,10 +5,17 @@ on:
   push:
     branches: [master]
     paths:
+      - 'Cargo.toml'
+      - 'crates/cc-lb-plugin-wire/Cargo.toml'
+      - 'crates/cc-lb-pdk-wasmtime/Cargo.toml'
+      - 'crates/cc-lb-runtime-wasmtime/Cargo.toml'
+      - 'crates/cc-lb-plugin-conformance/Cargo.toml'
       - 'site/**'
       - 'assets/brand/**'
       - 'assets/media/**'
       - 'docs/runtime-management.md'
+      - 'docs/consistency-contract.md'
+      - 'docs/federation.md'
       - 'docs/upstream-warmup.md'
       - 'docs/scheduler.md'
       - 'docs/plugin-author-guide.md'

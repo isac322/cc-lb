@@ -129,9 +129,9 @@ metadata section.
 
 ### Provider-qualified handlers
 
-Every handler requires `provider = "anthropic"`, `provider = "openai"`, or
-`provider = "gemini"`. The attribute selects the export; Rust function names
-remain author-controlled.
+Every handler requires `provider = "anthropic"`, `provider = "openai"`,
+`provider = "gemini"`, or `provider = "xai"`. The attribute selects the export;
+Rust function names remain author-controlled.
 For example, this complete plugin exports request shaping for Anthropic and
 OpenAI without claiming any response-transform or Gemini capability:
 

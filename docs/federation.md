@@ -34,10 +34,10 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 
 ### Option A: Admin Web (`/federation`)
 
-1. Open **Federation** in the Admin Web UI and click **Add issuer**.
-2. Enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access).
-3. Click **Add rule**, choose `jit_human` (auto-provisions human principals on first exchange) or `explicit_principal` (binds to an existing principal), configure claim filters, and set `token_ttl_secs` (1–3600, default `900`).
-4. Open **Connect** (`/connect`) in the Admin Web UI, select the **Federation** auth mode, and copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
+1. Open **Federation** (`/federation`) in the Admin Web UI. The page separates daily operations (`Configuration` tab) from one-time setup (`Automated setup` tab, `?tab=setup`).
+   - To bootstrap via an AI agent or `curl` snippets, open the **Automated setup** tab (or click **Set up with AI agent** in the empty state), select your IdP preset and mapping mode, and copy the generated prompt or commands.
+   - To configure manually or inspect live state, stay on **Configuration** (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`), enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access), then create a mapping rule choosing `jit_human` (auto-provisions human principals on first exchange) or `explicit_principal` (binds to an existing principal), claim filters, and `token_ttl_secs` (1–3600, default `900`).
+2. Follow **User onboarding in Connect** (`/connect`) from the Federation tab bar (or sidebar `Use → Connect`), select **Federation**, and copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
 
 ### Option B: Admin REST API (`curl`)
 

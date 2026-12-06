@@ -122,18 +122,14 @@ function requireNativeBoundary(label, text) {
   requirePattern(`${label}: Vertex scope`, text, /\bVertex\b/i);
 }
 
-const KINDS = [
-  'anthropic_api_key',
-  'anthropic_oauth',
-  'openai_api_key',
-  'openai_oauth',
-  'gemini_api_key',
-  'gemini_oauth',
-  'vertex_api_key',
-  'vertex_credential',
-  'xai_api_key',
-  'xai_oauth',
-];
+const KINDS = (() => {
+  const raw = readText('web/src/lib/__contract__/upstream_kinds.json');
+  if (!raw) return [];
+  return JSON.parse(raw).map((entry) => entry.kind);
+})();
+if (!KINDS.length) {
+  fail('web/src/lib/__contract__/upstream_kinds.json: missing upstream kind entries');
+}
 
 // These pages carry the canonical public scope. The other overview pages only
 // need a provider-aware summary; setup examples are checked separately.
@@ -197,8 +193,19 @@ function requireProviderOverview(label, text) {
   requirePattern(`${label}: Anthropic coverage`, text, /\bAnthropic\b/i);
   requirePattern(`${label}: OpenAI coverage`, text, /\bOpenAI\b/i);
   requirePattern(`${label}: Gemini coverage`, text, /\bGemini\b/i);
+  requirePattern(`${label}: xAI coverage`, text, /\bxAI\b/i);
   requirePattern(`${label}: native protocol boundary`, text, /native|provider-native/i);
   requireNegativeTranslationBoundary(label, text);
+}
+
+for (const [label, relativePath] of [
+  ['PRODUCT.md', 'PRODUCT.md'],
+  ['web/PRODUCT.md', 'web/PRODUCT.md'],
+]) {
+  const text = readText(relativePath);
+  for (const family of ['Anthropic', 'OpenAI', 'Gemini', 'Vertex', 'xAI']) {
+    requirePattern(`${label}: ${family} family coverage`, text, new RegExp(`\\b${family}\\b`, 'i'));
+  }
 }
 
 for (const [label, relativePath] of canonicalScopePages) {

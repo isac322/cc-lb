@@ -11,12 +11,12 @@ cc-lb provides one operator-managed endpoint for pooled upstreams. Choose the bi
 | Path | Use it when | Artifact |
 | --- | --- | --- |
 | [Build the binary](#build-the-binary) | You own the host toolchain and want a local release build. | `target/release/cc-lb` |
-| [Run the published container](#run-the-published-container) | You want the packaged server with no Rust checkout on the host. | `ghcr.io/isac322/cc-lb:1.0.1` |
+| [Run the published container](#run-the-published-container) | You want the packaged server with no Rust checkout on the host. | `ghcr.io/isac322/cc-lb:{{CC_LB_VERSION}}` |
 | [Split control-plane & data-plane](#split-control-plane-and-data-plane-deployment) | You scale proxy pods independently from a PostgreSQL-backed admin control plane. | `cc-lb-proxy` + `cc-lb-admin` (`--target proxy`, `--target admin`) |
 
 Both paths need an upstream, an admin token, a master key for encrypted credentials, and durable storage. Choose Anthropic (`anthropic_api_key` or `anthropic_oauth`), OpenAI (`openai_api_key` or `openai_oauth`), Gemini (`gemini_api_key` or `gemini_oauth`), Vertex (`vertex_api_key` or `vertex_credential`), or xAI (`xai_api_key` or `xai_oauth`). See [upstream concepts](/docs/concepts/upstreams/) for credential paths and warm-up limits.
 
-Shared native routes cover Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`, OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket, and Gemini `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists supported provider-prefixed routes and credential restrictions.
+Shared native routes cover Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`, OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket, Gemini `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens`, and xAI `/xai/v1/responses` (plus HTTP WebSocket). The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists supported provider-prefixed routes and credential restrictions.
 
 cc-lb does not translate between providers or act as a universal multi-provider gateway. Vertex AI Gemini is supported through scoped API-key and credential upstreams; Express and regional API-key targets support generate/stream/countTokens only because Google rejects API keys for cache, catalog, and Live, while regional credentials add approved cached-content create/use, publisher model-catalog list/get, and Live routes through Vertex. The catalog is a minimal publisher projection, not entitlement-aware; explicit cached-content billing remains Vertex-controlled; use least-privilege service accounts. Bedrock remains unsupported.
 
@@ -127,7 +127,7 @@ docker run --rm --name cc-lb \
   -p 9091:9091 \
   -v "$PWD/cc-lb.container.toml:/etc/cc-lb/cc-lb.toml:ro" \
   -v "$PWD/data:/var/lib/cc-lb" \
-  ghcr.io/isac322/cc-lb:1.0.1
+  ghcr.io/isac322/cc-lb:{{CC_LB_VERSION}}
 ```
 
 The container exposes the proxy, admin, and metrics listeners. Keep the admin and metrics ports on a private network when the container is not running only on a local host.
@@ -160,4 +160,4 @@ docker buildx build --target admin --build-arg FEATURES=postgres -t cc-lb-admin 
 
 ## Continue with runtime setup
 
-The [install and configure guide](/docs/getting-started/install/) uses an Anthropic API-key example to create an upstream, principal, and proxy key, then send a Messages API request. For OpenAI or Gemini, use the provider-specific credential and route contracts in the [runtime management reference](https://github.com/isac322/cc-lb/blob/master/docs/runtime-management.md) and the [README supported scope](https://github.com/isac322/cc-lb#supported-scope).
+The [install and configure guide](/docs/getting-started/install/) uses an Anthropic API-key example to create an upstream, principal, and proxy key, then send a Messages API request. For OpenAI, Gemini, or xAI, use the provider-specific credential and route contracts in the [runtime management reference](https://github.com/isac322/cc-lb/blob/master/docs/runtime-management.md) and the [README supported scope](https://github.com/isac322/cc-lb#supported-scope).

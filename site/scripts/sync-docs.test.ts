@@ -194,4 +194,18 @@ describe('source documentation consumers', () => {
     expect(() => renderSourceNotes(source, 'docs/scheduler.md'))
       .toThrow('Sync filter rejected');
   });
+
+  test('rejects broken relative documentation links before rewriting to blob URLs', () => {
+    const source = '## Overview\n\nSee [broken guide](./does-not-exist-anywhere.md#section).\n';
+    expect(() => renderSourceNotes(source, runtimeSource))
+      .toThrow('broken relative link');
+  });
+
+  test('validates and preserves optional Markdown link titles on existing targets', () => {
+    const source = '## Overview\n\nSee [Contract](./consistency-contract.md "Contract").\n';
+    const rendered = renderSourceNotes(source, runtimeSource);
+    expect(rendered).toContain(
+      '[Contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md "Contract")',
+    );
+  });
 });

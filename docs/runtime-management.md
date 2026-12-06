@@ -1135,6 +1135,19 @@ log its contents, and remove or securely expire the file after the import.
 Never place access or refresh tokens in the upstream name, query string, or
 diagnostic output. The server does not return imported token values.
 
+### Federation and client onboarding (`/federation`, `/connect`)
+
+Admin Web `/federation` manages federated proxy authentication (`Configuration` tab) and setup prompts (`Automated setup` tab), while `/connect` provides guided workstation setup prompts and snippets for both **Federation** and **Static proxy key** auth across Claude Code, Codex CLI, Gemini CLI, oh-my-pi, OpenCode, and SDK / `curl`.
+
+The federation REST endpoints are mounted under `/admin/v1/federation`:
+
+- `GET` / `POST /admin/v1/federation/issuers`, `GET` / `PATCH` / `DELETE /admin/v1/federation/issuers/{id}`
+- `GET` / `POST /admin/v1/federation/rules`, `GET` / `PATCH` / `DELETE /admin/v1/federation/rules/{id}`
+- `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`
+- `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire`
+
+All mutating federation routes use `If-Match` / `expected_revision` optimistic concurrency where specified, persist synchronous audit rows, and rebuild the serving replica's dynamic view (`add_dynamic_rebind_headers`). Clients exchange IdP tokens at the unauthenticated `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` endpoints; see [Federated Proxy Authentication](./federation.md) and [Consistency Contract](./consistency-contract.md).
+
 ## OAuth Subscription Flow
 
 The walkthrough below covers Anthropic PKCE. For Grok subscription sign-in, call `POST /admin/v1/oauth/draft/start` with `{"provider":"xai","flow":"device_code"}`. Open the returned `verification_url` and enter the `user_code` if prompted. Poll `POST /admin/v1/oauth/draft/complete` with the returned `state_token`, observing `poll_interval_secs` and `expires_at_unix_secs`. The completed draft creates an `xai_oauth` upstream through the normal draft-create endpoint. Reconnect through the upstream's `/oauth/start` and `/oauth/complete` endpoints. cc-lb saves rotated refresh tokens; terminal refresh failures require reconnecting.

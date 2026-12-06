@@ -215,3 +215,19 @@ upstream_connect_secs = 30
 | `listener.tls.handshake_timeout_secs` | `10` | `>= 1` | Bounds each incoming TLS handshake off the accept loop. |
 | `body.max_buffered_response_bytes` | `104857600` (`100 MiB`) | `>= 1` | Caps ordinary buffered response transforms so malformed huge responses fail closed with `502`. |
 | `timeouts.upstream_connect_secs` | `min(30, max(1, timeouts.upstream_total_secs))` (`30` with default `600`) | `>= 1` and `<= max(1, timeouts.upstream_total_secs)` | Bounds TCP and WebSocket connect attempts across shared HTTP and WebSocket upstreams; omitted values clamp to the effective total timeout so legacy `upstream_total_secs = 0` keeps a `1` s connect timeout. |
+
+## Federated proxy authentication
+
+The optional `[federation]` section configures RFC 7523 token-exchange defaults and optional startup bootstrap issuers and mapping rules:
+
+```toml
+[federation]
+enabled = true
+token_issuer = "cc-lb"
+allow_loopback_jwks_http = false
+```
+
+- `enabled` (default `true`): enables `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token`.
+- `token_issuer` (default `"cc-lb"`): issuer claim (`iss`) stamped on minted short-lived Ed25519 proxy bearer tokens.
+- `allow_loopback_jwks_http` (default `false`): permit HTTP loopback `issuer_url` / `jwks_uri` endpoints for isolated local tests.
+- `[[federation.issuers]]` and `[[federation.rules]]`: optional declarative bootstrap entries (`name`, `issuer_url`, `audiences`, `jwks_uri`/`inline_jwks`, `mapping_mode`, `match_claims`, `jit_template`, default `token_ttl_secs = 900`). See [Federated auth (OIDC/WIF)](/docs/operations/federation/).
