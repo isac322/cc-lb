@@ -300,4 +300,68 @@ mod tests {
             assert_eq!(kind.as_str(), wire_name);
         }
     }
+
+    #[test]
+    fn upstream_kinds_contract_json_matches_enum() {
+        #[derive(serde::Deserialize)]
+        struct ContractEntry {
+            kind: UpstreamKind,
+            provider: Provider,
+        }
+
+        const CONTRACT_JSON: &str =
+            include_str!("../../../web/src/lib/__contract__/upstream_kinds.json");
+        let entries: Vec<ContractEntry> =
+            serde_json::from_str(CONTRACT_JSON).expect("upstream_kinds.json must parse");
+
+        // Exhaustive list ensures adding a new UpstreamKind variant forces updating the contract.
+        let expected_variants = [
+            UpstreamKind::AnthropicApiKey,
+            UpstreamKind::AnthropicOauth,
+            UpstreamKind::OpenaiApiKey,
+            UpstreamKind::OpenaiOauth,
+            UpstreamKind::GeminiApiKey,
+            UpstreamKind::GeminiOauth,
+            UpstreamKind::VertexApiKey,
+            UpstreamKind::VertexCredential,
+            UpstreamKind::XaiApiKey,
+            UpstreamKind::XaiOauth,
+        ];
+        for variant in expected_variants {
+            match variant {
+                UpstreamKind::AnthropicApiKey
+                | UpstreamKind::AnthropicOauth
+                | UpstreamKind::OpenaiApiKey
+                | UpstreamKind::OpenaiOauth
+                | UpstreamKind::GeminiApiKey
+                | UpstreamKind::GeminiOauth
+                | UpstreamKind::VertexApiKey
+                | UpstreamKind::VertexCredential
+                | UpstreamKind::XaiApiKey
+                | UpstreamKind::XaiOauth => {}
+            }
+        }
+
+        assert_eq!(
+            entries.len(),
+            expected_variants.len(),
+            "upstream_kinds.json entry count drifted from UpstreamKind"
+        );
+        for entry in &entries {
+            assert_eq!(
+                entry.kind.provider(),
+                entry.provider,
+                "provider mismatch for {:?}",
+                entry.kind
+            );
+        }
+        for variant in expected_variants {
+            assert_eq!(
+                entries.iter().filter(|entry| entry.kind == variant).count(),
+                1,
+                "missing or duplicate contract entry for {:?}",
+                variant
+            );
+        }
+    }
 }

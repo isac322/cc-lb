@@ -14,14 +14,18 @@ The focused crate READMEs are also useful while building plugins:
 ## Contents
 
 1. [Runtime model](#runtime-model)
-2. [Authoring a plugin](#authoring-a-plugin)
-3. [Provider-qualified handlers](#provider-qualified-handlers)
-4. [Hook contracts](#hook-contracts)
-5. [Owned vs view mode](#owned-vs-view-mode)
-6. [Pure vs stateful dispatch](#pure-vs-stateful-dispatch)
-7. [Schema hash + bumping the wire](#schema-hash--bumping-the-wire)
-8. [Admin upload](#admin-upload)
-9. [Operational invariants](#operational-invariants)
+2. [Quick Start](#quick-start)
+3. [Authoring a Plugin](#authoring-a-plugin)
+4. [Provider-qualified handlers](#provider-qualified-handlers)
+5. [Hook Contracts](#hook-contracts)
+6. [Metadata Contract](#metadata-contract)
+7. [Wire Versioning](#wire-versioning)
+8. [Layout Fingerprint (`WireSchema`)](#layout-fingerprint-wireschema)
+9. [Runtime Probe (`admit_wasm`)](#runtime-probe-admit_wasm)
+10. [Building the Wasm](#building-the-wasm)
+11. [Uploading](#uploading)
+12. [Conformance Test](#conformance-test)
+13. [Wire Version Bump Policy](#wire-version-bump-policy)
 
 ## Runtime model
 

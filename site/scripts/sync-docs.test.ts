@@ -194,4 +194,10 @@ describe('source documentation consumers', () => {
     expect(() => renderSourceNotes(source, 'docs/scheduler.md'))
       .toThrow('Sync filter rejected');
   });
+
+  test('rejects broken relative documentation links before rewriting to blob URLs', () => {
+    const source = '## Overview\n\nSee [broken guide](./does-not-exist-anywhere.md#section).\n';
+    expect(() => renderSourceNotes(source, runtimeSource))
+      .toThrow('broken relative link');
+  });
 });

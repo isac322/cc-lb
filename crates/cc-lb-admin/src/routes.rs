@@ -827,4 +827,156 @@ mod tests {
         }
         provider.shutdown().expect("shutdown admin provider");
     }
+
+    struct NoopSignerFactory;
+
+    impl cc_lb_upstream::ApiKeyAwareSignerFactory for NoopSignerFactory {
+        fn with_router_choice(
+            &self,
+            _router_chosen_upstream_name: String,
+        ) -> std::sync::Arc<dyn cc_lb_upstream::SignerFactory> {
+            std::sync::Arc::new(NoopSignerFactory)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl cc_lb_upstream::SignerFactory for NoopSignerFactory {
+        async fn build(
+            &self,
+            _upstream: &cc_lb_domain::Upstream,
+        ) -> Result<std::sync::Arc<dyn cc_lb_upstream::Signer>, cc_lb_upstream::SignerError>
+        {
+            Err(cc_lb_upstream::SignerError::MissingCredentials {
+                reason: "noop test signer factory".to_owned(),
+            })
+        }
+    }
+
+    /// Pins the intentionally unauthenticated admin listener allowlist documented in
+    /// `AGENTS.md` and `web/PRODUCT.md`: `/admin/health` (and the SPA asset routes when
+    /// `embed-spa` is enabled) sit outside `require_admin_auth`, while all `/admin/v1/*`
+    /// operational routes require authentication.
+    #[tokio::test]
+    async fn admin_unauthenticated_surface_matches_documented_allowlist() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        use cc_lb_aead::AeadService;
+        use cc_lb_clock::SystemClock;
+        use cc_lb_config::Config;
+        use cc_lb_control::api_keys::principal_view::PrincipalView;
+        use cc_lb_control::{
+            DynamicViewBuilder, DynamicViewHolder, anthropic_api_key::AnthropicOrgApi,
+        };
+
+        let view = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(NoopSignerFactory))
+            .principal_view(Arc::new(PrincipalView::from_db(&[], HashMap::new())))
+            .build();
+        let state = AdminState {
+            config_path: None,
+            build: crate::AdminBuildInfo {
+                git_sha: "test-git-sha",
+                rustc: "test-rustc",
+                profile: "test-profile",
+                target: "test-target",
+            },
+            startup_config_overrides: Default::default(),
+            storage: None,
+            key_store: None,
+            aead: Arc::new(AeadService::from_master_key([0; 32])),
+            lifecycle: None,
+            lazy_refresher: None,
+            runtime: None,
+            data_dir: None,
+            warmup_dialect_dispatcher: None,
+            warmup_window_verifier: None,
+            limit_reset_usage_refresh: None,
+            dynamic_view: Arc::new(DynamicViewHolder::new(view)),
+            config: Arc::new(Config::default()),
+            dynamic_view_rebinder: None,
+            scheduler: None,
+            admin_auth: Arc::new(crate::auth::AdminAuthenticator::new(vec![Arc::new(
+                crate::auth::static_token::StaticTokenProvider::new(
+                    "test",
+                    "test-admin-token".to_owned(),
+                ),
+            )])),
+            start_time: std::time::Instant::now(),
+            event_bus: None,
+            storage_tail: crate::events::storage_tail_channel(),
+            clock: Arc::new(SystemClock),
+            anthropic_org_api: AnthropicOrgApi::production()
+                .expect("production Anthropic origin parses"),
+            post_commit_tracker: Default::default(),
+        };
+        let router = build_router(state);
+
+        let health_response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/health")
+                    .body(Body::empty())
+                    .expect("health request"),
+            )
+            .await
+            .expect("health response");
+        assert_eq!(health_response.status(), StatusCode::OK);
+
+        #[cfg(feature = "embed-spa")]
+        {
+            let spa_response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/")
+                        .body(Body::empty())
+                        .expect("spa index request"),
+                )
+                .await
+                .expect("spa index response");
+            assert_ne!(spa_response.status(), StatusCode::UNAUTHORIZED);
+        }
+
+        for path in [
+            "/admin/v1/status",
+            "/admin/v1/upstreams",
+            "/admin/v1/federation/issuers",
+            "/admin/v1/principals",
+            "/admin/v1/principals/test/keys",
+            "/admin/v1/audit",
+            "/admin/v1/dashboard/summary",
+            "/admin/v1/events/recent",
+            "/admin/v1/config/editor",
+        ] {
+            let response = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .body(Body::empty())
+                        .expect("protected admin request"),
+                )
+                .await
+                .expect("protected admin response");
+            assert_eq!(
+                response.status(),
+                StatusCode::UNAUTHORIZED,
+                "route {path} must reject unauthenticated callers"
+            );
+        }
+
+        let authed_response = router
+            .oneshot(
+                Request::builder()
+                    .uri("/admin/v1/status")
+                    .header(header::AUTHORIZATION, "Bearer test-admin-token")
+                    .body(Body::empty())
+                    .expect("authenticated status request"),
+            )
+            .await
+            .expect("authenticated status response");
+        assert_ne!(authed_response.status(), StatusCode::UNAUTHORIZED);
+    }
 }

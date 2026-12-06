@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, normalize, posix, resolve } from 'node:path';
 
@@ -98,11 +99,17 @@ function takeSections(source: string, wanted: string[]): string {
   return sections.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
-function rewriteLinks(body: string, sourcePath: string): string {
+function rewriteLinks(body: string, sourcePath: string, repoRoot = root): string {
   return body.replace(/\]\(([^)]+)\)/g, (match, target: string) => {
     if (/^(?:https?:|mailto:|#|\/)/.test(target)) return match;
-    const [path, fragment] = target.split('#', 2);
-    const repoPath = normalize(posix.join(posix.dirname(sourcePath), path)).replace(/^\.\//, '');
+    const [rawPath, fragment] = target.split('#', 2);
+    const decodedPath = decodeURIComponent(rawPath);
+    const repoPath = normalize(posix.join(posix.dirname(sourcePath), decodedPath)).replace(/^\.\//, '');
+    if (!existsSync(resolve(repoRoot, repoPath))) {
+      throw new Error(
+        `Sync source ${sourcePath} has broken relative link "${target}" (missing ${repoPath})`,
+      );
+    }
     const suffix = fragment ? `#${fragment}` : '';
     return `](https://github.com/isac322/cc-lb/blob/master/${repoPath}${suffix})`;
   });
