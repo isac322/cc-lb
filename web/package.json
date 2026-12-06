@@ -8,6 +8,7 @@
     "build": "bunx --bun vite build",
     "lint": "biome check .",
     "lint:fix": "biome check --write .",
+    "check:ui": "bun ../scripts/check-web-ui.mjs",
     "format": "biome format --write .",
     "preview": "bunx --bun vite preview",
     "test": "vitest",
