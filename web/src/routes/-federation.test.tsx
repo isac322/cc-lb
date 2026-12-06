@@ -1,23 +1,56 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  QueryClient,
+  QueryClientProvider,
+  type UseQueryResult,
+} from '@tanstack/react-query';
 import {
   cleanup,
   fireEvent,
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { ApiError } from '../lib/api';
+import {
+  ApiError,
+  type FederationExternalIdentity,
+  type FederationIssuer,
+  type FederationRule,
+  type FederationSigningKey,
+} from '../lib/api';
 import * as queries from '../lib/queries';
-import { Route } from './federation';
+import {
+  failedQuery,
+  pendingQuery,
+  successQuery,
+} from '../lib/test-utils/hook-results';
+import { type FederationTab, Route } from './federation';
+
+const routeMocks = vi.hoisted(() => ({
+  navigate: vi.fn(),
+  search: {} as { tab?: FederationTab },
+}));
 
 vi.mock('@tanstack/react-router', async () => {
   const actual = await vi.importActual('@tanstack/react-router');
   return {
     ...actual,
-    Link: ({ children, to }: { children: React.ReactNode; to: string }) => (
-      <a href={to}>{children}</a>
+    Link: ({
+      children,
+      to,
+      ...rest
+    }: {
+      children: React.ReactNode;
+      to: string;
+      [key: string]: unknown;
+    }) => (
+      <a href={to} {...rest}>
+        {children}
+      </a>
     ),
+    useNavigate: () => routeMocks.navigate,
   };
 });
 
@@ -50,6 +83,7 @@ const queryClient = new QueryClient({
 const Component = Route.options.component as React.ComponentType;
 
 function renderPage() {
+  Object.assign(Route, { useSearch: () => routeMocks.search });
   return render(
     <QueryClientProvider client={queryClient}>
       <Component />
@@ -59,6 +93,7 @@ function renderPage() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  routeMocks.search = {};
   queryClient.clear();
   vi.mocked(queries.usePrincipals).mockReturnValue({
     data: {
@@ -76,6 +111,7 @@ beforeEach(() => {
       ],
     },
     isLoading: false,
+    refetch: vi.fn(),
   } as never);
   vi.mocked(queries.usePrincipalNameMap).mockReturnValue(
     new Map([['00000000-0000-4000-8000-000000000001', 'alice']]),
@@ -94,10 +130,12 @@ beforeEach(() => {
   vi.mocked(queries.useFederationIdentities).mockReturnValue({
     data: { identities: [] },
     isLoading: false,
+    refetch: vi.fn(),
   } as never);
   vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
     data: { signing_keys: [] },
     isLoading: false,
+    refetch: vi.fn(),
   } as never);
 
   const idle = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
@@ -152,7 +190,9 @@ test('renders populated federation tables and submits create issuer modal', asyn
 
   renderPage();
 
-  fireEvent.click(screen.getAllByRole('button', { name: 'Add issuer' })[0]);
+  fireEvent.click(
+    screen.getAllByRole('button', { name: 'Add issuer manually' })[0],
+  );
   fireEvent.change(screen.getByLabelText('Display name'), {
     target: { value: 'Okta' },
   });
@@ -650,14 +690,268 @@ test('distinguishes signing-key load failure from empty key list and hides rotat
   expect(refetchKeys).toHaveBeenCalledTimes(1);
 });
 
-test('renders Admin setup panel and links user onboarding to /connect', () => {
+test('separates Configuration and Automated setup into tabs with Connect link in trailing slot', () => {
   renderPage();
 
-  expect(screen.getByText('Admin setup')).toBeDefined();
-  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
+  const tablist = screen.getByRole('tablist', { name: 'Federation sections' });
   expect(
     screen
-      .getByRole('link', { name: /User onboarding in Connect/ })
-      .getAttribute('href'),
-  ).toBe('/connect');
+      .getByRole('tab', { name: /Configuration/ })
+      .getAttribute('aria-selected'),
+  ).toBe('true');
+  expect(
+    screen
+      .getByRole('tab', { name: 'Automated setup' })
+      .getAttribute('aria-selected'),
+  ).toBe('false');
+  expect(screen.queryByText('Admin federation setup prompt')).toBeNull();
+
+  const connectLink = screen.getByRole('link', {
+    name: /User onboarding in Connect/,
+  });
+  expect(connectLink.getAttribute('href')).toBe('/connect');
+  expect(tablist.contains(connectLink)).toBe(false);
+  expect(within(tablist).queryByRole('link')).toBeNull();
+
+  // Empty-state AI agent button switches to Automated setup tab and hides CRUD tables.
+  fireEvent.click(screen.getByRole('button', { name: 'Set up with AI agent' }));
+  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
+  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
+  expect(routeMocks.navigate).toHaveBeenCalledTimes(1);
+
+  // Handoff action returns to Configuration tab.
+  fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
+  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
+  expect(screen.queryByText('Admin federation setup prompt')).toBeNull();
+});
+
+test('opens Automated setup tab directly when ?tab=setup is present', () => {
+  routeMocks.search = { tab: 'setup' };
+  renderPage();
+
+  expect(
+    screen
+      .getByRole('tab', { name: 'Automated setup' })
+      .getAttribute('aria-selected'),
+  ).toBe('true');
+  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
+  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
+});
+
+test('suppresses Empty/zero claims on error or paused pending state, keeps unfiltered rule total, and refetches on Configuration handoff', async () => {
+  const networkError = new Error('network error');
+  const fullRules: FederationRule[] = [
+    {
+      id: 'rule_1',
+      issuer_id: 'fdis_1',
+      name: 'Google Rule',
+      match_claims: {
+        email_domain: 'example.com',
+        allow_unverified_email: false,
+      },
+      mapping_mode: 'jit_human',
+      jit_template: {
+        name_prefix: 'eng',
+        allowed_models: [],
+        allowed_upstreams: [],
+        default_limits: [],
+      },
+      token_ttl_secs: 900,
+      enabled: true,
+      seeded_by_config: false,
+      revision: 1,
+      created_at_unix_secs: 1700000000,
+      updated_at_unix_secs: 1700000000,
+    },
+    {
+      id: 'rule_2',
+      issuer_id: 'fdis_2',
+      name: 'Okta Rule',
+      match_claims: {
+        email_domain: 'example.com',
+        allow_unverified_email: false,
+      },
+      mapping_mode: 'jit_human',
+      jit_template: {
+        name_prefix: 'eng',
+        allowed_models: [],
+        allowed_upstreams: [],
+        default_limits: [],
+      },
+      token_ttl_secs: 900,
+      enabled: true,
+      seeded_by_config: false,
+      revision: 1,
+      created_at_unix_secs: 1700000000,
+      updated_at_unix_secs: 1700000000,
+    },
+  ];
+  const refetchIssuers = vi.fn(() =>
+    Promise.resolve(failedQuery<{ issuers: FederationIssuer[] }>(networkError)),
+  );
+  const refetchRules = vi.fn(() =>
+    Promise.resolve(successQuery({ rules: fullRules })),
+  );
+  const refetchIdentities = vi.fn(() =>
+    Promise.resolve(
+      successQuery<{ identities: FederationExternalIdentity[] }>({
+        identities: [],
+      }),
+    ),
+  );
+  const refetchKeys = vi.fn(() =>
+    Promise.resolve(
+      successQuery<{ signing_keys: FederationSigningKey[] }>({
+        signing_keys: [],
+      }),
+    ),
+  );
+  const refetchPrincipals = vi.fn(() =>
+    Promise.resolve(
+      successQuery<{ principals: queries.Principal[] }>({ principals: [] }),
+    ),
+  );
+
+  // 1a. Offline paused initial query (`isPending: true, isLoading: false, fetchStatus: 'paused', data: undefined`)
+  //     must suppress both `Empty` badge / `No OIDC issuers configured` and "No issuers registered yet".
+  const toPausedPending = <TData,>(
+    base: UseQueryResult<TData, Error>,
+  ): UseQueryResult<TData, Error> => {
+    if (base.status !== 'pending') {
+      throw new Error('expected pending query result');
+    }
+    return {
+      ...base,
+      isLoading: false,
+      isInitialLoading: false,
+      isFetching: false,
+      isPaused: true,
+      fetchStatus: 'paused',
+    };
+  };
+  const pausedIssuers = toPausedPending(
+    pendingQuery<{ issuers: FederationIssuer[] }>(),
+  );
+  const pausedRules = toPausedPending(
+    pendingQuery<{ rules: FederationRule[] }>(),
+  );
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(pausedIssuers);
+  vi.mocked(queries.useFederationRules).mockReturnValue(pausedRules);
+  vi.mocked(queries.useFederationIdentities).mockReturnValue(
+    successQuery<{ identities: FederationExternalIdentity[] }>(
+      { identities: [] },
+      { refetch: refetchIdentities },
+    ),
+  );
+  vi.mocked(queries.useFederationSigningKeys).mockReturnValue(
+    successQuery<{ signing_keys: FederationSigningKey[] }>(
+      { signing_keys: [] },
+      { refetch: refetchKeys },
+    ),
+  );
+  vi.mocked(queries.usePrincipals).mockReturnValue(
+    successQuery<{ principals: queries.Principal[] }>(
+      { principals: [] },
+      { refetch: refetchPrincipals },
+    ),
+  );
+
+  routeMocks.search = { tab: 'setup' };
+  const pausedSetupRender = renderPage();
+  const pausedConfigTab = screen.getByRole('tab', { name: /Configuration/ });
+  expect(within(pausedConfigTab).queryByText('Empty')).toBeNull();
+  expect(
+    screen.getByText('Checking registered issuers and rules…'),
+  ).toBeDefined();
+  expect(screen.queryByText(/No issuers registered yet/)).toBeNull();
+  pausedSetupRender.unmount();
+
+  routeMocks.search = {};
+  const pausedConfigRender = renderPage();
+  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
+  expect(screen.queryByText('No mapping rules')).toBeNull();
+  pausedConfigRender.unmount();
+
+  // 1b. Issuer load error suppresses both Configuration `Empty` badge and setup empty text.
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    failedQuery<{ issuers: FederationIssuer[] }>(networkError, {
+      refetch: refetchIssuers,
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockImplementation(
+    (issuerId?: string) =>
+      successQuery(
+        {
+          rules: issuerId ? [fullRules[0]] : fullRules,
+        },
+        { refetch: refetchRules },
+      ),
+  );
+
+  routeMocks.search = { tab: 'setup' };
+  const errorRender = renderPage();
+  const configTab = screen.getByRole('tab', { name: /Configuration/ });
+  expect(within(configTab).queryByText('Empty')).toBeNull();
+  expect(
+    screen.getByText(
+      'Could not load registered issuers. Open Configuration to inspect or retry.',
+    ),
+  ).toBeDefined();
+  expect(screen.queryByText(/No issuers registered yet/)).toBeNull();
+
+  // 2. Open Configuration handoff triggers refetch across Federation queries.
+  fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
+  expect(refetchIssuers).toHaveBeenCalledTimes(1);
+  expect(refetchRules).toHaveBeenCalled();
+  expect(refetchIdentities).toHaveBeenCalledTimes(1);
+  expect(refetchKeys).toHaveBeenCalledTimes(1);
+  expect(refetchPrincipals).toHaveBeenCalledTimes(1);
+  errorRender.unmount();
+
+  // 3. Filtering rules to one issuer on Configuration keeps unfiltered rule total in Automated setup.
+  const twoIssuers: FederationIssuer[] = [
+    {
+      id: 'fdis_1',
+      name: 'Google',
+      issuer_url: 'https://accounts.google.com',
+      audiences: ['cc-lb'],
+      enabled: true,
+      seeded_by_config: false,
+      revision: 1,
+      created_at_unix_secs: 1700000000,
+      updated_at_unix_secs: 1700000000,
+    },
+    {
+      id: 'fdis_2',
+      name: 'Okta',
+      issuer_url: 'https://okta.example.com',
+      audiences: ['cc-lb'],
+      enabled: true,
+      seeded_by_config: false,
+      revision: 1,
+      created_at_unix_secs: 1700000000,
+      updated_at_unix_secs: 1700000000,
+    },
+  ];
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({ issuers: twoIssuers }, { refetch: refetchIssuers }),
+  );
+  routeMocks.search = {};
+  const user = userEvent.setup();
+  renderPage();
+
+  // Filter rules to Google only (filtered response has 1 rule)
+  await user.click(
+    screen.getByRole('combobox', { name: 'Filter rules by issuer' }),
+  );
+  await user.click(await screen.findByRole('option', { name: 'Google' }));
+  await waitFor(() => {
+    expect(screen.queryByText('Okta Rule')).toBeNull();
+  });
+
+  // Switch to Automated setup -> Live state still reports unfiltered 2 rules.
+  await user.click(screen.getByRole('tab', { name: 'Automated setup' }));
+  expect(
+    screen.getByText('Live state: 2 issuers · 2 rules currently registered.'),
+  ).toBeDefined();
 });

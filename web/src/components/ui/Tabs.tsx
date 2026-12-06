@@ -36,6 +36,7 @@ export function Tabs<T extends string>({
   ariaLabel,
   mode = 'tabs',
   idPrefix,
+  trailing,
   className,
   'data-testid': testId,
 }: {
@@ -45,6 +46,8 @@ export function Tabs<T extends string>({
   ariaLabel: string;
   mode?: 'tabs' | 'nav';
   idPrefix?: string;
+  /** Optional bar-level trailing control (kept outside tablist/nav, sharing the bottom rule). */
+  trailing?: ReactNode;
   className?: string;
   'data-testid'?: string;
 }) {
@@ -140,7 +143,7 @@ export function Tabs<T extends string>({
       role={isTabs ? 'tablist' : undefined}
       aria-label={isTabs ? ariaLabel : undefined}
       aria-orientation={isTabs ? 'horizontal' : undefined}
-      className="flex h-10 md:h-9 items-stretch gap-4 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      className="relative flex h-10 md:h-9 items-stretch gap-4 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}
     >
       {items.map((item, index) => {
@@ -193,30 +196,29 @@ export function Tabs<T extends string>({
     </div>
   );
 
-  const listWithFade = (
-    <div className="relative">
-      {list}
-      {fade.start ? (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 left-0 z-10 w-6 bg-gradient-to-r from-panel via-panel/90 to-transparent"
-        />
-      ) : null}
-      {fade.end ? (
-        <span
-          aria-hidden="true"
-          className="pointer-events-none absolute inset-y-0 right-0 z-10 w-6 bg-gradient-to-l from-panel via-panel/90 to-transparent"
-        />
-      ) : null}
-    </div>
-  );
+  if (trailing != null) {
+    return (
+      <div
+        className={cx(
+          'flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-b border-subtle',
+          className,
+        )}
+        data-testid={testId}
+      >
+        <div className="min-w-0 flex-1">
+          {isTabs ? list : <nav aria-label={ariaLabel}>{list}</nav>}
+        </div>
+        <div className="shrink-0">{trailing}</div>
+      </div>
+    );
+  }
 
   return isTabs ? (
     <div
       className={cx('border-b border-subtle', className)}
       data-testid={testId}
     >
-      {listWithFade}
+      {list}
     </div>
   ) : (
     <nav
@@ -224,7 +226,7 @@ export function Tabs<T extends string>({
       className={cx('border-b border-subtle', className)}
       data-testid={testId}
     >
-      {listWithFade}
+      {list}
     </nav>
   );
 }

@@ -1,20 +1,17 @@
-import { Link } from '@tanstack/react-router';
-import { ArrowUpRight, Check, ChevronRight, Copy } from 'lucide-react';
+import { ArrowRight, Check, ChevronRight, Copy } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import type { FederationMappingMode } from '../../lib/api';
 import { useCopyButton } from '../../lib/useCopyButton';
-import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
   cx,
   Field,
   INPUT_CLASS,
   Notice,
-  SECTION_LINK_CLASS,
   Section,
+  SegmentedControl,
 } from '../ui/primitives';
 import { Select } from '../ui/Select';
-import { Tabs, tabPanelProps } from '../ui/Tabs';
 import {
   type AdminIdpPreset,
   buildAdminManualSnippets,
@@ -45,11 +42,13 @@ function CodePanel({
   subtitle,
   code,
   copyNoun,
+  primaryCopy = false,
 }: {
   title: string;
   subtitle?: string;
   code: string;
   copyNoun: string;
+  primaryCopy?: boolean;
 }) {
   const { copied, copy } = useCopyButton();
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
@@ -66,7 +65,7 @@ function CodePanel({
         </div>
         <Button
           size="sm"
-          variant="secondary"
+          variant={primaryCopy ? 'primary' : 'secondary'}
           iconLeft={
             isCurrentCopied ? (
               <Check className="h-3.5 w-3.5" aria-hidden="true" />
@@ -80,7 +79,7 @@ function CodePanel({
             });
           }}
         >
-          {isCurrentCopied ? 'Copied' : 'Copy'}
+          {isCurrentCopied ? 'Copied' : primaryCopy ? 'Copy prompt' : 'Copy'}
         </Button>
       </div>
       <pre className="max-h-96 overflow-auto whitespace-pre-wrap break-words bg-input-bg p-3 font-mono text-data text-text">
@@ -90,7 +89,23 @@ function CodePanel({
   );
 }
 
-export function FederationSetupPanel() {
+export type FederationLiveStatus = 'loading' | 'error' | 'ready';
+
+export interface FederationSetupPanelProps {
+  issuerCount?: number;
+  ruleCount?: number;
+  issuersStatus?: FederationLiveStatus;
+  rulesStatus?: FederationLiveStatus;
+  onOpenConfiguration?: () => void;
+}
+
+export function FederationSetupPanel({
+  issuerCount = 0,
+  ruleCount = 0,
+  issuersStatus = 'ready',
+  rulesStatus = 'ready',
+  onOpenConfiguration,
+}: FederationSetupPanelProps) {
   const defaultOrigin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
@@ -166,29 +181,12 @@ export function FederationSetupPanel() {
     return buildAdminManualSnippets(adminInput);
   }, [validationError, adminInput]);
 
-  const idPrefix = 'federation-setup';
-
   return (
     <Section
-      title="Admin setup"
-      titleAddon={
-        <HelpIcon
-          label="Admin setup info"
-          text="Register an OIDC issuer and mapping rule via an AI agent prompt or Admin REST commands."
-        />
-      }
-      action={
-        <Link
-          to="/connect"
-          search={{ auth: 'federation' }}
-          className={SECTION_LINK_CLASS}
-        >
-          <span>User onboarding in Connect</span>
-          <ArrowUpRight className="size-3.5" aria-hidden="true" />
-        </Link>
-      }
+      title="Automated setup"
+      subtitle="Generate an AI agent prompt or Admin REST commands to register an OIDC issuer and mapping rule."
     >
-      <div className="glass rounded-md p-4 space-y-4">
+      <div className="glass rounded-md p-4 md:p-5 space-y-4">
         <div className="space-y-3">
           <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
             <Field label="IdP preset" labelHelp={IDP_PRESETS[idpPreset].notes}>
@@ -322,27 +320,28 @@ export function FederationSetupPanel() {
           </Notice>
         ) : (
           <div className="space-y-3">
-            <Tabs
-              ariaLabel="Setup output format"
-              idPrefix={idPrefix}
-              value={outputTab}
-              onChange={setOutputTab}
-              items={[
-                { value: 'prompt', label: 'Agent prompt' },
-                { value: 'manual', label: 'Manual commands' },
-              ]}
-            />
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <SegmentedControl
+                ariaLabel="Setup output format"
+                className="max-sm:grid max-sm:w-full max-sm:grid-cols-2"
+                value={outputTab}
+                onChange={setOutputTab}
+                options={[
+                  { value: 'prompt', label: 'Agent prompt' },
+                  { value: 'manual', label: 'Manual commands' },
+                ]}
+              />
+            </div>
 
             {outputTab === 'prompt' ? (
-              <div {...tabPanelProps(idPrefix, 'prompt')}>
-                <CodePanel
-                  title="Admin federation setup prompt"
-                  copyNoun="Setup prompt"
-                  code={promptText}
-                />
-              </div>
+              <CodePanel
+                title="Admin federation setup prompt"
+                copyNoun="Setup prompt"
+                primaryCopy
+                code={promptText}
+              />
             ) : (
-              <div {...tabPanelProps(idPrefix, 'manual')} className="space-y-4">
+              <div className="space-y-4">
                 {manualSnippets.map((snippet) => (
                   <CodePanel
                     key={snippet.id}
@@ -356,6 +355,36 @@ export function FederationSetupPanel() {
             )}
           </div>
         )}
+
+        {onOpenConfiguration ? (
+          <div className="well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-caption text-text-muted">
+            <span>
+              {issuersStatus === 'loading'
+                ? 'Checking registered issuers and rules…'
+                : issuersStatus === 'error'
+                  ? 'Could not load registered issuers. Open Configuration to inspect or retry.'
+                  : issuerCount > 0
+                    ? `Live state: ${issuerCount} issuer${issuerCount === 1 ? '' : 's'} · ${
+                        rulesStatus === 'loading'
+                          ? 'checking rules…'
+                          : rulesStatus === 'error'
+                            ? 'rules unavailable'
+                            : `${ruleCount} rule${ruleCount === 1 ? '' : 's'} currently registered`
+                      }.`
+                    : rulesStatus === 'error'
+                      ? 'No issuers registered yet (could not load rules). After your agent runs this setup, inspect Configuration.'
+                      : 'No issuers registered yet. After your agent runs this setup, verify the created records in Configuration.'}
+            </span>
+            <button
+              type="button"
+              onClick={onOpenConfiguration}
+              className="inline-flex items-center gap-1 font-medium text-accent-text hover:underline"
+            >
+              <span>Open Configuration</span>
+              <ArrowRight className="size-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        ) : null}
       </div>
     </Section>
   );

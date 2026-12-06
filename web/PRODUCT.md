@@ -56,7 +56,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
 
 1. **Usage over time first:** how quota moved and whether it will hit a limit before reset matter more than a single snapshot. Quota is always expressed as `N% used`, matching provider screens without conversion.
 2. **Legible to the next operator:** state, ownership, and recent changes remain clear without context from whoever made them.
-3. **Calm under pressure:** dense and scannable; status colors carry meaning, never decoration.
+3. **Calm under pressure:** dense and scannable; status colors carry meaning, never decoration, and chrome stays proportional to importance — secondary navigation and controls never compete with or displace primary content.
 4. **Safe configuration:** destructive or pool-affecting changes are explicit, reversible where possible (immediate apply + Undo toast), and confirmed (`ConfirmDialog`).
 5. **Same truth on every screen size:** mobile rearranges content structurally (`390px`, `768px`, `1440px`) rather than dropping facts or clipping tables.
 6. **Any fleet size:** short lists stay quiet (toolbars appear only from 8 items); long lists support search, filter, sort, and keyboard navigation without pushing detail off screen.
@@ -68,3 +68,4 @@ The embedded admin web is where operators verify pool health, inspect quota move
 12. **Exception-first banners:** never stack multiple banners or render info/success/warning chrome on pristine, healthy views. Reserve top banners for real errors, conflicts, or restart-required drift; place routine metadata in compact inline status strips and operational-risk caveats in `<HelpIcon tone="warn">` until edited.
 13. **Inline edit before modal; mode-aware validation:** edit single-value overrides (`Proxy origin`, `Allowed upstreams`) inline rather than opening a modal or extra section, and validate inputs per active protocol contract (e.g., Static keys allow plain HTTP LAN hosts; `cc-lb-auth` Federation requires HTTPS or loopback HTTP).
 14. **No restating visible data:** reject summary or triage cards that merely repeat fields already visible on the same screen or drawer.
+15. **Setup yields to daily operations:** one-time or occasional onboarding and bootstrap workflows stay separate from recurring operational views. An empty surface may lead with setup, but once configured, setup moves to its own route, tab, or on-demand flow so daily operators never scroll past setup scaffolding to inspect or change live state.
