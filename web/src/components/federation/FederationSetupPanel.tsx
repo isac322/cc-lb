@@ -89,15 +89,21 @@ function CodePanel({
   );
 }
 
+export type FederationLiveStatus = 'loading' | 'error' | 'ready';
+
 export interface FederationSetupPanelProps {
   issuerCount?: number;
   ruleCount?: number;
+  issuersStatus?: FederationLiveStatus;
+  rulesStatus?: FederationLiveStatus;
   onOpenConfiguration?: () => void;
 }
 
 export function FederationSetupPanel({
   issuerCount = 0,
   ruleCount = 0,
+  issuersStatus = 'ready',
+  rulesStatus = 'ready',
   onOpenConfiguration,
 }: FederationSetupPanelProps) {
   const defaultOrigin =
@@ -353,9 +359,21 @@ export function FederationSetupPanel({
         {onOpenConfiguration ? (
           <div className="well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-caption text-text-muted">
             <span>
-              {issuerCount > 0
-                ? `Live state: ${issuerCount} issuer${issuerCount === 1 ? '' : 's'} · ${ruleCount} rule${ruleCount === 1 ? '' : 's'} currently registered.`
-                : 'No issuers registered yet. After your agent runs this setup, verify the created records in Configuration.'}
+              {issuersStatus === 'loading'
+                ? 'Checking registered issuers and rules…'
+                : issuersStatus === 'error'
+                  ? 'Could not load registered issuers. Open Configuration to inspect or retry.'
+                  : issuerCount > 0
+                    ? `Live state: ${issuerCount} issuer${issuerCount === 1 ? '' : 's'} · ${
+                        rulesStatus === 'loading'
+                          ? 'checking rules…'
+                          : rulesStatus === 'error'
+                            ? 'rules unavailable'
+                            : `${ruleCount} rule${ruleCount === 1 ? '' : 's'} currently registered`
+                      }.`
+                    : rulesStatus === 'error'
+                      ? 'No issuers registered yet (could not load rules). After your agent runs this setup, inspect Configuration.'
+                      : 'No issuers registered yet. After your agent runs this setup, verify the created records in Configuration.'}
             </span>
             <button
               type="button"

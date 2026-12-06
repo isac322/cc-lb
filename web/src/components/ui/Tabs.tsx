@@ -143,7 +143,7 @@ export function Tabs<T extends string>({
       role={isTabs ? 'tablist' : undefined}
       aria-label={isTabs ? ariaLabel : undefined}
       aria-orientation={isTabs ? 'horizontal' : undefined}
-      className="flex h-10 md:h-9 items-stretch gap-4 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      className="relative flex h-10 md:h-9 items-stretch gap-4 overflow-x-auto overflow-y-hidden [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
       style={mask ? { maskImage: mask, WebkitMaskImage: mask } : undefined}
     >
       {items.map((item, index) => {

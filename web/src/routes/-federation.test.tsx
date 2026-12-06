@@ -7,6 +7,7 @@ import {
   waitFor,
   within,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ApiError } from '../lib/api';
 import * as queries from '../lib/queries';
@@ -95,6 +96,7 @@ beforeEach(() => {
       ],
     },
     isLoading: false,
+    refetch: vi.fn(),
   } as never);
   vi.mocked(queries.usePrincipalNameMap).mockReturnValue(
     new Map([['00000000-0000-4000-8000-000000000001', 'alice']]),
@@ -113,10 +115,12 @@ beforeEach(() => {
   vi.mocked(queries.useFederationIdentities).mockReturnValue({
     data: { identities: [] },
     isLoading: false,
+    refetch: vi.fn(),
   } as never);
   vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
     data: { signing_keys: [] },
     isLoading: false,
+    refetch: vi.fn(),
   } as never);
 
   const idle = { mutate: vi.fn(), mutateAsync: vi.fn(), isPending: false };
@@ -717,4 +721,145 @@ test('opens Automated setup tab directly when ?tab=setup is present', () => {
   ).toBe('true');
   expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
   expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
+});
+
+test('suppresses Empty/zero claims on error, keeps unfiltered rule total, and refetches on Configuration handoff', async () => {
+  const refetchIssuers = vi.fn().mockResolvedValue(undefined);
+  const refetchRules = vi.fn().mockResolvedValue(undefined);
+  const refetchIdentities = vi.fn().mockResolvedValue(undefined);
+  const refetchKeys = vi.fn().mockResolvedValue(undefined);
+  const refetchPrincipals = vi.fn().mockResolvedValue(undefined);
+
+  const makeRule = (id: string, issuerId: string, name: string) => ({
+    id,
+    issuer_id: issuerId,
+    name,
+    match_claims: {
+      email_domain: 'example.com',
+      allow_unverified_email: false,
+    },
+    mapping_mode: 'jit_human' as const,
+    jit_template: {
+      name_prefix: 'eng',
+      allowed_models: [],
+      allowed_upstreams: [],
+      default_limits: [],
+    },
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+
+  // 1. Issuer load error suppresses both Configuration `Empty` badge and setup empty text.
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isError: true,
+    error: new Error('network error'),
+    refetch: refetchIssuers,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockImplementation(((
+    issuerId?: string,
+  ) => ({
+    data: issuerId
+      ? { rules: [makeRule('rule_1', 'fdis_1', 'Google Rule')] }
+      : {
+          rules: [
+            makeRule('rule_1', 'fdis_1', 'Google Rule'),
+            makeRule('rule_2', 'fdis_2', 'Okta Rule'),
+          ],
+        },
+    isLoading: false,
+    isError: false,
+    refetch: refetchRules,
+  })) as never);
+  vi.mocked(queries.useFederationIdentities).mockReturnValue({
+    data: { identities: [] },
+    isLoading: false,
+    refetch: refetchIdentities,
+  } as never);
+  vi.mocked(queries.useFederationSigningKeys).mockReturnValue({
+    data: { signing_keys: [] },
+    isLoading: false,
+    refetch: refetchKeys,
+  } as never);
+  vi.mocked(queries.usePrincipals).mockReturnValue({
+    data: { principals: [] },
+    isLoading: false,
+    refetch: refetchPrincipals,
+  } as never);
+
+  routeMocks.search = { tab: 'setup' };
+  const { unmount } = renderPage();
+  const configTab = screen.getByRole('tab', { name: /Configuration/ });
+  expect(within(configTab).queryByText('Empty')).toBeNull();
+  expect(
+    screen.getByText(
+      'Could not load registered issuers. Open Configuration to inspect or retry.',
+    ),
+  ).toBeDefined();
+  expect(screen.queryByText(/No issuers registered yet/)).toBeNull();
+
+  // 2. Open Configuration handoff triggers refetch across Federation queries.
+  fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
+  expect(refetchIssuers).toHaveBeenCalledTimes(1);
+  expect(refetchRules).toHaveBeenCalled();
+  expect(refetchIdentities).toHaveBeenCalledTimes(1);
+  expect(refetchKeys).toHaveBeenCalledTimes(1);
+  expect(refetchPrincipals).toHaveBeenCalledTimes(1);
+  unmount();
+
+  // 3. Filtering rules to one issuer on Configuration keeps unfiltered rule total in Automated setup.
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+        {
+          id: 'fdis_2',
+          name: 'Okta',
+          issuer_url: 'https://okta.example.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    isError: false,
+    refetch: refetchIssuers,
+  } as never);
+  routeMocks.search = {};
+  const user = userEvent.setup();
+  renderPage();
+
+  // Filter rules to Google only (filtered response has 1 rule)
+  await user.click(
+    screen.getByRole('combobox', { name: 'Filter rules by issuer' }),
+  );
+  await user.click(await screen.findByRole('option', { name: 'Google' }));
+  await waitFor(() => {
+    expect(screen.queryByText('Okta Rule')).toBeNull();
+  });
+
+  // Switch to Automated setup -> Live state still reports unfiltered 2 rules.
+  await user.click(screen.getByRole('tab', { name: 'Automated setup' }));
+  expect(
+    screen.getByText('Live state: 2 issuers · 2 rules currently registered.'),
+  ).toBeDefined();
 });

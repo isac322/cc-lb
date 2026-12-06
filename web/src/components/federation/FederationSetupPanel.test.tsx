@@ -88,3 +88,48 @@ test('renders Automated setup prompt, updates Copy prompt/Copied state on Proxy 
   fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
   expect(onOpenConfiguration).toHaveBeenCalledTimes(1);
 });
+
+test('distinguishes loading and error live-state status instead of asserting empty federation', () => {
+  const { rerender } = render(
+    <FederationSetupPanel
+      issuerCount={0}
+      ruleCount={0}
+      issuersStatus="loading"
+      rulesStatus="loading"
+      onOpenConfiguration={() => {}}
+    />,
+  );
+  expect(
+    screen.getByText('Checking registered issuers and rules…'),
+  ).toBeDefined();
+  expect(screen.queryByText(/No issuers registered yet/)).toBeNull();
+
+  rerender(
+    <FederationSetupPanel
+      issuerCount={0}
+      ruleCount={0}
+      issuersStatus="error"
+      rulesStatus="error"
+      onOpenConfiguration={() => {}}
+    />,
+  );
+  expect(
+    screen.getByText(
+      'Could not load registered issuers. Open Configuration to inspect or retry.',
+    ),
+  ).toBeDefined();
+  expect(screen.queryByText(/No issuers registered yet/)).toBeNull();
+
+  rerender(
+    <FederationSetupPanel
+      issuerCount={2}
+      ruleCount={0}
+      issuersStatus="ready"
+      rulesStatus="error"
+      onOpenConfiguration={() => {}}
+    />,
+  );
+  expect(
+    screen.getByText('Live state: 2 issuers · rules unavailable.'),
+  ).toBeDefined();
+});

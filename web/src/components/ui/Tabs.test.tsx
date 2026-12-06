@@ -109,4 +109,21 @@ describe('Tabs', () => {
     fireEvent.keyDown(first, { key: 'Home' });
     expect(document.activeElement).toBe(first);
   });
+
+  it('gives the horizontal scroller relative positioning so tab offsetLeft stays local', () => {
+    render(
+      <Tabs
+        ariaLabel="Positioned tabs"
+        value="a"
+        onChange={() => {}}
+        items={[
+          { value: 'a', label: 'First' },
+          { value: 'b', label: 'Second' },
+        ]}
+      />,
+    );
+
+    const scroller = screen.getByRole('tablist', { name: 'Positioned tabs' });
+    expect(scroller.className).toContain('relative');
+  });
 });

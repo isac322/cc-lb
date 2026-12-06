@@ -12,7 +12,10 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { FederationSetupPanel } from '../components/federation/FederationSetupPanel';
+import {
+  type FederationLiveStatus,
+  FederationSetupPanel,
+} from '../components/federation/FederationSetupPanel';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   Badge,
@@ -210,7 +213,32 @@ export function FederationPage() {
     setActiveTab(search.tab === 'setup' ? 'setup' : 'config');
   }, [search.tab]);
 
+  const issuersQuery = useFederationIssuers();
+  const [issuerFilter, setIssuerFilter] = useState('');
+  const unfilteredRulesQuery = useFederationRules();
+  const filteredRulesQuery = useFederationRules(issuerFilter || undefined);
+  const rulesQuery = issuerFilter ? filteredRulesQuery : unfilteredRulesQuery;
+  const identitiesQuery = useFederationIdentities();
+  const signingKeysQuery = useFederationSigningKeys();
+  const principalsQuery = usePrincipals();
+  const principalNameMap = usePrincipalNameMap();
+
+  const refreshFederationData = () => {
+    const fetches: Array<Promise<unknown> | undefined> = [
+      issuersQuery.refetch?.(),
+      unfilteredRulesQuery.refetch?.(),
+      identitiesQuery.refetch?.(),
+      signingKeysQuery.refetch?.(),
+      principalsQuery.refetch?.(),
+      issuerFilter ? filteredRulesQuery.refetch?.() : undefined,
+    ];
+    void Promise.all(fetches);
+  };
+
   const setTab = (next: FederationTab) => {
+    if (activeTab === 'setup' && next === 'config') {
+      refreshFederationData();
+    }
     setActiveTab(next);
     void navigate({
       search: (prev) => ({
@@ -221,14 +249,6 @@ export function FederationPage() {
       resetScroll: false,
     });
   };
-
-  const issuersQuery = useFederationIssuers();
-  const [issuerFilter, setIssuerFilter] = useState('');
-  const rulesQuery = useFederationRules(issuerFilter || undefined);
-  const identitiesQuery = useFederationIdentities();
-  const signingKeysQuery = useFederationSigningKeys();
-  const principalsQuery = usePrincipals();
-  const principalNameMap = usePrincipalNameMap();
 
   const createIssuer = useCreateFederationIssuer();
   const updateIssuer = useUpdateFederationIssuer();
@@ -289,9 +309,22 @@ export function FederationPage() {
 
   const issuers = issuersQuery.data?.issuers ?? [];
   const rules = rulesQuery.data?.rules ?? [];
+  const unfilteredRules = unfilteredRulesQuery.data?.rules ?? [];
   const identities = identitiesQuery.data?.identities ?? [];
   const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
   const principals = principalsQuery.data?.principals ?? [];
+
+  const issuersStatus: FederationLiveStatus = issuersQuery.isLoading
+    ? 'loading'
+    : issuersQuery.isError
+      ? 'error'
+      : 'ready';
+  const unfilteredRulesStatus: FederationLiveStatus =
+    unfilteredRulesQuery.isLoading
+      ? 'loading'
+      : unfilteredRulesQuery.isError
+        ? 'error'
+        : 'ready';
 
   const issuerNameById = useMemo(
     () => new Map(issuers.map((i) => [i.id, i.name])),
@@ -865,12 +898,15 @@ export function FederationPage() {
             {
               value: 'config',
               label: 'Configuration',
-              trailing: issuersQuery.isLoading ? undefined : issuers.length >
-                0 ? (
-                <Badge tone="neutral">{issuers.length}</Badge>
-              ) : (
-                <span className="text-caption text-text-faint">Empty</span>
-              ),
+              trailing:
+                issuersQuery.isLoading ||
+                issuersQuery.isError ||
+                (issuersQuery.isFetching &&
+                  issuers.length === 0) ? undefined : issuers.length > 0 ? (
+                  <Badge tone="neutral">{issuers.length}</Badge>
+                ) : (
+                  <span className="text-caption text-text-faint">Empty</span>
+                ),
             },
             {
               value: 'setup',
@@ -894,7 +930,9 @@ export function FederationPage() {
           <div {...tabPanelProps('federation', 'setup')}>
             <FederationSetupPanel
               issuerCount={issuers.length}
-              ruleCount={rules.length}
+              ruleCount={unfilteredRules.length}
+              issuersStatus={issuersStatus}
+              rulesStatus={unfilteredRulesStatus}
               onOpenConfiguration={() => setTab('config')}
             />
           </div>
@@ -950,7 +988,8 @@ export function FederationPage() {
                 ) : undefined
               }
             >
-              {issuersQuery.isLoading ? (
+              {issuersQuery.isLoading ||
+              (issuersQuery.isFetching && issuers.length === 0) ? (
                 <div className="glass rounded-md overflow-hidden">
                   <SkeletonRow />
                   <SkeletonRow />
@@ -1139,7 +1178,8 @@ export function FederationPage() {
                 ) : undefined
               }
             >
-              {rulesQuery.isLoading ? (
+              {rulesQuery.isLoading ||
+              (rulesQuery.isFetching && rules.length === 0) ? (
                 <div className="glass rounded-md overflow-hidden">
                   <SkeletonRow />
                   <SkeletonRow />
