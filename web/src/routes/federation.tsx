@@ -314,17 +314,22 @@ export function FederationPage() {
   const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
   const principals = principalsQuery.data?.principals ?? [];
 
-  const issuersStatus: FederationLiveStatus = issuersQuery.isLoading
-    ? 'loading'
-    : issuersQuery.isError
+  const resolveLiveStatus = (query: {
+    isError: boolean;
+    isLoading: boolean;
+    isPending?: boolean;
+    data: unknown;
+  }): FederationLiveStatus =>
+    query.isError
       ? 'error'
-      : 'ready';
-  const unfilteredRulesStatus: FederationLiveStatus =
-    unfilteredRulesQuery.isLoading
-      ? 'loading'
-      : unfilteredRulesQuery.isError
-        ? 'error'
+      : query.isLoading || query.isPending || query.data === undefined
+        ? 'loading'
         : 'ready';
+
+  const issuersStatus = resolveLiveStatus(issuersQuery);
+  const unfilteredRulesStatus = resolveLiveStatus(unfilteredRulesQuery);
+  const issuersInitialized = issuersStatus === 'ready';
+  const rulesInitialized = resolveLiveStatus(rulesQuery) === 'ready';
 
   const issuerNameById = useMemo(
     () => new Map(issuers.map((i) => [i.id, i.name])),
@@ -899,8 +904,7 @@ export function FederationPage() {
               value: 'config',
               label: 'Configuration',
               trailing:
-                issuersQuery.isLoading ||
-                issuersQuery.isError ||
+                !issuersInitialized ||
                 (issuersQuery.isFetching &&
                   issuers.length === 0) ? undefined : issuers.length > 0 ? (
                   <Badge tone="neutral">{issuers.length}</Badge>
@@ -988,13 +992,7 @@ export function FederationPage() {
                 ) : undefined
               }
             >
-              {issuersQuery.isLoading ||
-              (issuersQuery.isFetching && issuers.length === 0) ? (
-                <div className="glass rounded-md overflow-hidden">
-                  <SkeletonRow />
-                  <SkeletonRow />
-                </div>
-              ) : issuersQuery.isError ? (
+              {issuersQuery.isError ? (
                 <Notice
                   tone="danger"
                   title="Failed to load OIDC issuers"
@@ -1013,6 +1011,12 @@ export function FederationPage() {
                     'Could not load configured OIDC issuers.',
                   )}
                 </Notice>
+              ) : !issuersInitialized ||
+                (issuersQuery.isFetching && issuers.length === 0) ? (
+                <div className="glass rounded-md overflow-hidden">
+                  <SkeletonRow />
+                  <SkeletonRow />
+                </div>
               ) : issuers.length === 0 ? (
                 <div className="glass rounded-md">
                   <EmptyState
@@ -1178,13 +1182,7 @@ export function FederationPage() {
                 ) : undefined
               }
             >
-              {rulesQuery.isLoading ||
-              (rulesQuery.isFetching && rules.length === 0) ? (
-                <div className="glass rounded-md overflow-hidden">
-                  <SkeletonRow />
-                  <SkeletonRow />
-                </div>
-              ) : rulesQuery.isError ? (
+              {rulesQuery.isError ? (
                 <Notice
                   tone="danger"
                   title="Failed to load mapping rules"
@@ -1203,6 +1201,12 @@ export function FederationPage() {
                     'Could not load federation mapping rules.',
                   )}
                 </Notice>
+              ) : !rulesInitialized ||
+                (rulesQuery.isFetching && rules.length === 0) ? (
+                <div className="glass rounded-md overflow-hidden">
+                  <SkeletonRow />
+                  <SkeletonRow />
+                </div>
               ) : rules.length === 0 ? (
                 <div className="glass rounded-md">
                   <EmptyState
