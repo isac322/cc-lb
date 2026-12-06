@@ -96,24 +96,16 @@ const FED_AUTH_MODE_OPTIONS: readonly { value: UserAuthMode; label: string }[] =
     { value: 'workload_file', label: 'Workload token file (WIF)' },
   ];
 
-function selectPreferredIssuerAndRule(
-  issuers: readonly FederationIssuer[],
-  rules: readonly FederationRule[],
-): { issuerId: string; ruleId: string } {
-  for (const issuer of issuers) {
-    if (!issuer.enabled) continue;
-    const enabledRule = rules.find(
-      (rule) => rule.enabled && rule.issuer_id === issuer.id,
-    );
-    if (enabledRule) {
-      return { issuerId: issuer.id, ruleId: enabledRule.id };
+function selectPreferredIssuerId(
+  enabledIssuers: readonly FederationIssuer[],
+  enabledRules: readonly FederationRule[],
+): string {
+  for (const issuer of enabledIssuers) {
+    if (enabledRules.some((rule) => rule.issuer_id === issuer.id)) {
+      return issuer.id;
     }
   }
-  const enabledIssuer = issuers.find((issuer) => issuer.enabled);
-  if (enabledIssuer) {
-    return { issuerId: enabledIssuer.id, ruleId: '' };
-  }
-  return { issuerId: issuers[0]?.id ?? '', ruleId: '' };
+  return enabledIssuers[0]?.id ?? '';
 }
 
 function CodePanel({
@@ -183,20 +175,26 @@ function ConnectPage() {
   const issuers = issuersQuery.data?.issuers ?? [];
   const rules = rulesQuery.data?.rules ?? [];
 
-  const enabledIssuerIds = useMemo(
-    () => new Set(issuers.filter((i) => i.enabled).map((i) => i.id)),
+  const enabledIssuers = useMemo(
+    () => issuers.filter((i) => i.enabled),
     [issuers],
+  );
+  const enabledRules = useMemo(() => rules.filter((r) => r.enabled), [rules]);
+
+  const enabledIssuerIds = useMemo(
+    () => new Set(enabledIssuers.map((i) => i.id)),
+    [enabledIssuers],
   );
 
   const hasWorkingFederation = useMemo(
-    () => rules.some((r) => r.enabled && enabledIssuerIds.has(r.issuer_id)),
-    [rules, enabledIssuerIds],
+    () => enabledRules.some((r) => enabledIssuerIds.has(r.issuer_id)),
+    [enabledRules, enabledIssuerIds],
   );
 
   const federationLoaded = !issuersQuery.isPending && !rulesQuery.isPending;
-  const preferredSelection = useMemo(
-    () => selectPreferredIssuerAndRule(issuers, rules),
-    [issuers, rules],
+  const preferredIssuerId = useMemo(
+    () => selectPreferredIssuerId(enabledIssuers, enabledRules),
+    [enabledIssuers, enabledRules],
   );
 
   const [authKind, setAuthKind] = useState<ConnectAuthKind>(
@@ -230,14 +228,9 @@ function ConnectPage() {
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const [selectedIssuerId, setSelectedIssuerId] = useState<string>(() =>
-    federationLoaded ? preferredSelection.issuerId : '',
+    federationLoaded ? preferredIssuerId : '',
   );
-  const didAutoInitFederationRef = useRef(
-    federationLoaded && issuers.length > 0,
-  );
-  const [selectedRuleId, setSelectedRuleId] = useState<string>(() =>
-    federationLoaded ? preferredSelection.ruleId : '',
-  );
+  const [selectedRuleId, setSelectedRuleId] = useState<string>('');
   const [authModeOverride, setAuthModeOverride] = useState<UserAuthMode | null>(
     null,
   );
@@ -269,32 +262,25 @@ function ConnectPage() {
 
   useEffect(() => {
     if (!federationLoaded) return;
-    if (!didAutoInitFederationRef.current && issuers.length > 0) {
-      didAutoInitFederationRef.current = true;
-      setSelectedIssuerId(preferredSelection.issuerId);
-      setSelectedRuleId(preferredSelection.ruleId);
-      return;
-    }
     if (
-      selectedIssuerId &&
-      !issuers.some((issuer) => issuer.id === selectedIssuerId)
+      !selectedIssuerId ||
+      !enabledIssuers.some((issuer) => issuer.id === selectedIssuerId)
     ) {
-      setSelectedIssuerId(preferredSelection.issuerId);
-      setSelectedRuleId(preferredSelection.ruleId);
+      setSelectedIssuerId(preferredIssuerId);
     }
-  }, [federationLoaded, issuers, preferredSelection, selectedIssuerId]);
+  }, [federationLoaded, enabledIssuers, preferredIssuerId, selectedIssuerId]);
 
   const selectedIssuer = useMemo(
-    () => issuers.find((i) => i.id === selectedIssuerId) ?? null,
-    [issuers, selectedIssuerId],
+    () => enabledIssuers.find((i) => i.id === selectedIssuerId) ?? null,
+    [enabledIssuers, selectedIssuerId],
   );
 
   const matchingRules = useMemo(
     () =>
       selectedIssuerId
-        ? rules.filter((r) => r.issuer_id === selectedIssuerId)
-        : rules,
-    [rules, selectedIssuerId],
+        ? enabledRules.filter((r) => r.issuer_id === selectedIssuerId)
+        : enabledRules,
+    [enabledRules, selectedIssuerId],
   );
 
   const selectedRule = useMemo(
@@ -398,7 +384,7 @@ function ConnectPage() {
     [proxyOrigin],
   );
 
-  const issuerSelectOptions = issuers.map((i) => ({
+  const issuerSelectOptions = enabledIssuers.map((i) => ({
     value: i.id,
     label: i.name,
   }));
@@ -570,10 +556,8 @@ function ConnectPage() {
                 <Select
                   aria-label="Federation issuer"
                   value={selectedIssuerId}
-                  allLabel="Any enabled issuer"
                   options={issuerSelectOptions}
                   onChange={(next) => {
-                    didAutoInitFederationRef.current = true;
                     setSelectedIssuerId(next);
                     setAuthModeOverride(null);
                   }}
@@ -621,10 +605,7 @@ function ConnectPage() {
                     value={selectedRuleId}
                     allLabel="Auto-match on exchange"
                     options={ruleSelectOptions}
-                    onChange={(next) => {
-                      didAutoInitFederationRef.current = true;
-                      setSelectedRuleId(next);
-                    }}
+                    onChange={setSelectedRuleId}
                   />
                 </Field>
 

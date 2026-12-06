@@ -6,6 +6,7 @@ import {
   screen,
   within,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import type React from 'react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import type { FederationIssuer, FederationRule } from '../lib/api';
@@ -221,7 +222,7 @@ test('switches client tool tabs and Agent prompt vs Manual snippets', () => {
   expect(screen.getByText(/2\. ~\/\.codex\/config\.toml/)).toBeDefined();
 });
 
-test('selects the enabled issuer+rule pair even when a disabled issuer appears first', () => {
+test('selects an enabled issuer with an active rule while keeping auto-matched rule by default', () => {
   const disabledIssuer: FederationIssuer = {
     ...ISSUER,
     id: 'fdis_disabled',
@@ -261,11 +262,12 @@ test('selects the enabled issuer+rule pair even when a disabled issuer appears f
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(promptPanel?.textContent).toContain('active-google');
-  expect(promptPanel?.textContent).toContain('fdrl_active');
+  expect(promptPanel?.textContent).toContain('auto-matched server rule');
+  expect(promptPanel?.textContent).not.toContain('federation_rule_id');
   expect(promptPanel?.textContent).not.toContain('retired-okta');
 });
 
-test('waits for rules to finish loading before locking initial issuer selection', () => {
+test('waits for rules to finish loading before choosing initial active issuer', () => {
   const disabledIssuer: FederationIssuer = {
     ...ISSUER,
     id: 'fdis_disabled',
@@ -329,7 +331,127 @@ test('waits for rules to finish loading before locking initial issuer selection'
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(promptPanel?.textContent).toContain('active-google');
-  expect(promptPanel?.textContent).toContain('fdrl_active');
+  expect(promptPanel?.textContent).toContain('auto-matched server rule');
+  expect(promptPanel?.textContent).not.toContain('federation_rule_id');
   expect(promptPanel?.textContent).not.toContain('retired-okta');
   expect(promptPanel?.textContent).not.toContain('unmapped-issuer');
+});
+
+test('filters disabled issuers/rules out of selects, omits Any enabled issuer, and resets disabled selections', async () => {
+  const user = userEvent.setup();
+  const disabledIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_disabled',
+    name: 'retired-okta',
+    issuer_url: 'https://retired.okta.example',
+    enabled: false,
+  };
+  const primaryIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_primary',
+    name: 'primary-google',
+    issuer_url: 'https://accounts.google.com',
+    enabled: true,
+  };
+  const secondaryIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_secondary',
+    name: 'secondary-github',
+    issuer_url: 'https://token.actions.githubusercontent.com',
+    enabled: true,
+  };
+  const disabledRule: FederationRule = {
+    ...RULE,
+    id: 'fdrl_disabled',
+    issuer_id: 'fdis_primary',
+    name: 'eng-disabled',
+    enabled: false,
+  };
+  const primaryRule: FederationRule = {
+    ...RULE,
+    id: 'fdrl_primary',
+    issuer_id: 'fdis_primary',
+    name: 'eng-primary',
+    enabled: true,
+  };
+  const secondaryRule: FederationRule = {
+    ...RULE,
+    id: 'fdrl_secondary',
+    issuer_id: 'fdis_secondary',
+    name: 'ci-secondary',
+    enabled: true,
+  };
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [disabledIssuer, primaryIssuer, secondaryIssuer] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [disabledRule, primaryRule, secondaryRule] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  const view = renderConnect();
+
+  // Issuer dropdown contains only enabled issuers and omits "Any enabled issuer".
+  await user.click(screen.getByRole('combobox', { name: 'Federation issuer' }));
+  await screen.findByRole('option', { name: 'primary-google' });
+  expect(
+    screen.queryByRole('option', { name: 'Any enabled issuer' }),
+  ).toBeNull();
+  expect(screen.queryByRole('option', { name: 'retired-okta' })).toBeNull();
+  await user.click(
+    await screen.findByRole('option', { name: 'secondary-github' }),
+  );
+
+  // Open Advanced options and verify disabled rules are omitted; select secondaryRule.
+  await user.click(screen.getByRole('button', { name: 'Advanced options' }));
+  await user.click(screen.getByRole('combobox', { name: 'Mapping rule' }));
+  await screen.findByRole('option', { name: 'Auto-match on exchange' });
+  expect(screen.queryByRole('option', { name: /eng-disabled/ })).toBeNull();
+  await user.click(
+    await screen.findByRole('option', { name: 'ci-secondary (jit_human)' }),
+  );
+
+  const panelBefore = screen
+    .getByText('Claude Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(panelBefore?.textContent).toContain('secondary-github');
+  expect(panelBefore?.textContent).toContain('fdrl_secondary');
+
+  // Disabling secondaryIssuer and secondaryRule resets selection back to primaryIssuer + Auto-match.
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        disabledIssuer,
+        primaryIssuer,
+        { ...secondaryIssuer, enabled: false },
+      ],
+    },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [disabledRule, primaryRule, { ...secondaryRule, enabled: false }],
+    },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  view.rerender(
+    <QueryClientProvider client={queryClient}>
+      <ConnectComponent />
+    </QueryClientProvider>,
+  );
+
+  const panelAfter = screen
+    .getByText('Claude Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(panelAfter?.textContent).toContain('primary-google');
+  expect(panelAfter?.textContent).toContain('auto-matched server rule');
+  expect(panelAfter?.textContent).not.toContain('secondary-github');
+  expect(panelAfter?.textContent).not.toContain('fdrl_secondary');
 });
