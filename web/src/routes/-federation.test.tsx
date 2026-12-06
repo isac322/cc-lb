@@ -5,19 +5,36 @@ import {
   render,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { ApiError } from '../lib/api';
 import * as queries from '../lib/queries';
-import { Route } from './federation';
+import { type FederationTab, Route } from './federation';
+
+const routeMocks = vi.hoisted(() => ({
+  navigate: vi.fn(),
+  search: {} as { tab?: FederationTab },
+}));
 
 vi.mock('@tanstack/react-router', async () => {
   const actual = await vi.importActual('@tanstack/react-router');
   return {
     ...actual,
-    Link: ({ children, to }: { children: React.ReactNode; to: string }) => (
-      <a href={to}>{children}</a>
+    Link: ({
+      children,
+      to,
+      ...rest
+    }: {
+      children: React.ReactNode;
+      to: string;
+      [key: string]: unknown;
+    }) => (
+      <a href={to} {...rest}>
+        {children}
+      </a>
     ),
+    useNavigate: () => routeMocks.navigate,
   };
 });
 
@@ -50,6 +67,7 @@ const queryClient = new QueryClient({
 const Component = Route.options.component as React.ComponentType;
 
 function renderPage() {
+  Object.assign(Route, { useSearch: () => routeMocks.search });
   return render(
     <QueryClientProvider client={queryClient}>
       <Component />
@@ -59,6 +77,7 @@ function renderPage() {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  routeMocks.search = {};
   queryClient.clear();
   vi.mocked(queries.usePrincipals).mockReturnValue({
     data: {
@@ -152,7 +171,9 @@ test('renders populated federation tables and submits create issuer modal', asyn
 
   renderPage();
 
-  fireEvent.click(screen.getAllByRole('button', { name: 'Add issuer' })[0]);
+  fireEvent.click(
+    screen.getAllByRole('button', { name: 'Add issuer manually' })[0],
+  );
   fireEvent.change(screen.getByLabelText('Display name'), {
     target: { value: 'Okta' },
   });
@@ -650,14 +671,50 @@ test('distinguishes signing-key load failure from empty key list and hides rotat
   expect(refetchKeys).toHaveBeenCalledTimes(1);
 });
 
-test('renders Admin setup panel and links user onboarding to /connect', () => {
+test('separates Configuration and Automated setup into tabs with Connect link in trailing slot', () => {
   renderPage();
 
-  expect(screen.getByText('Admin setup')).toBeDefined();
-  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
+  const tablist = screen.getByRole('tablist', { name: 'Federation sections' });
   expect(
     screen
-      .getByRole('link', { name: /User onboarding in Connect/ })
-      .getAttribute('href'),
-  ).toBe('/connect');
+      .getByRole('tab', { name: /Configuration/ })
+      .getAttribute('aria-selected'),
+  ).toBe('true');
+  expect(
+    screen
+      .getByRole('tab', { name: 'Automated setup' })
+      .getAttribute('aria-selected'),
+  ).toBe('false');
+  expect(screen.queryByText('Admin federation setup prompt')).toBeNull();
+
+  const connectLink = screen.getByRole('link', {
+    name: /User onboarding in Connect/,
+  });
+  expect(connectLink.getAttribute('href')).toBe('/connect');
+  expect(tablist.contains(connectLink)).toBe(false);
+  expect(within(tablist).queryByRole('link')).toBeNull();
+
+  // Empty-state AI agent button switches to Automated setup tab and hides CRUD tables.
+  fireEvent.click(screen.getByRole('button', { name: 'Set up with AI agent' }));
+  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
+  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
+  expect(routeMocks.navigate).toHaveBeenCalledTimes(1);
+
+  // Handoff action returns to Configuration tab.
+  fireEvent.click(screen.getByRole('button', { name: /Open Configuration/ }));
+  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
+  expect(screen.queryByText('Admin federation setup prompt')).toBeNull();
+});
+
+test('opens Automated setup tab directly when ?tab=setup is present', () => {
+  routeMocks.search = { tab: 'setup' };
+  renderPage();
+
+  expect(
+    screen
+      .getByRole('tab', { name: 'Automated setup' })
+      .getAttribute('aria-selected'),
+  ).toBe('true');
+  expect(screen.getByText('Admin federation setup prompt')).toBeDefined();
+  expect(screen.queryByText('No OIDC issuers configured')).toBeNull();
 });

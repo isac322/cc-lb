@@ -1,14 +1,16 @@
-import { createFileRoute, Link } from '@tanstack/react-router';
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
 import {
+  ArrowUpRight,
   KeyRound,
   Pencil,
   Plus,
   ShieldCheck,
+  Terminal,
   Trash2,
   Unlink,
   X,
 } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { FederationSetupPanel } from '../components/federation/FederationSetupPanel';
 import { HelpIcon } from '../components/ui/HelpIcon';
@@ -24,6 +26,7 @@ import {
   Notice,
   PageContainer,
   PageHeader,
+  SECTION_LINK_CLASS,
   Section,
   SkeletonRow,
   StatusBadge,
@@ -39,6 +42,7 @@ import {
   TableHeadCell,
   TableRow,
 } from '../components/ui/Table';
+import { Tabs, tabPanelProps } from '../components/ui/Tabs';
 import {
   ApiError,
   apiErrorDetail,
@@ -66,7 +70,19 @@ import {
   useUpdateFederationRule,
 } from '../lib/queries';
 
+export type FederationTab = 'config' | 'setup';
+
 export const Route = createFileRoute('/federation')({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): {
+    tab?: FederationTab;
+  } => ({
+    tab:
+      search.tab === 'setup' || search.tab === 'config'
+        ? search.tab
+        : undefined,
+  }),
   component: FederationPage,
 });
 
@@ -185,6 +201,27 @@ interface RuleFormState {
 }
 
 export function FederationPage() {
+  const search = Route.useSearch();
+  const navigate = useNavigate({ from: Route.fullPath });
+  const [activeTab, setActiveTab] = useState<FederationTab>(() =>
+    search.tab === 'setup' ? 'setup' : 'config',
+  );
+  useEffect(() => {
+    setActiveTab(search.tab === 'setup' ? 'setup' : 'config');
+  }, [search.tab]);
+
+  const setTab = (next: FederationTab) => {
+    setActiveTab(next);
+    void navigate({
+      search: (prev) => ({
+        ...prev,
+        tab: next === 'config' ? undefined : next,
+      }),
+      replace: true,
+      resetScroll: false,
+    });
+  };
+
   const issuersQuery = useFederationIssuers();
   const [issuerFilter, setIssuerFilter] = useState('');
   const rulesQuery = useFederationRules(issuerFilter || undefined);
@@ -818,693 +855,777 @@ export function FederationPage() {
     <PageContainer>
       <PageHeader title="Federation" />
 
-      {conflictBanner && !dialogOpen ? (
-        <Notice
-          variant="banner"
-          tone="danger"
-          title="Revision conflict"
-          action={
-            <Button
-              size="sm"
-              variant="secondary"
-              onClick={() => {
-                setConflictBanner(null);
-                void Promise.all([
-                  issuersQuery.refetch(),
-                  rulesQuery.refetch(),
-                  identitiesQuery.refetch(),
-                  signingKeysQuery.refetch(),
-                ]);
-              }}
+      <div className="space-y-8">
+        <Tabs
+          ariaLabel="Federation sections"
+          idPrefix="federation"
+          value={activeTab}
+          onChange={setTab}
+          items={[
+            {
+              value: 'config',
+              label: 'Configuration',
+              trailing: issuersQuery.isLoading ? undefined : issuers.length >
+                0 ? (
+                <Badge tone="neutral">{issuers.length}</Badge>
+              ) : (
+                <span className="text-caption text-text-faint">Empty</span>
+              ),
+            },
+            {
+              value: 'setup',
+              label: 'Automated setup',
+            },
+          ]}
+          trailing={
+            <Link
+              to="/connect"
+              search={{ auth: 'federation' }}
+              className={cx(SECTION_LINK_CLASS, 'max-md:min-h-10 md:h-9')}
             >
-              Refresh data
-            </Button>
+              <span className="max-sm:hidden">User onboarding in Connect</span>
+              <span className="sm:hidden">Connect</span>
+              <ArrowUpRight className="size-3.5" aria-hidden="true" />
+            </Link>
           }
-        >
-          {conflictBanner}
-        </Notice>
-      ) : null}
+        />
 
-      <Section
-        title="OIDC issuers"
-        titleAddon={
-          <HelpIcon
-            label="OIDC issuers info"
-            text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer)."
-          />
-        }
-        action={
-          issuers.length > 0 ? (
-            <Button
-              variant="primary"
-              iconLeft={<Plus />}
-              onClick={openCreateIssuer}
-            >
-              Add issuer
-            </Button>
-          ) : undefined
-        }
-      >
-        {issuersQuery.isLoading ? (
-          <div className="glass rounded-md overflow-hidden">
-            <SkeletonRow />
-            <SkeletonRow />
-          </div>
-        ) : issuersQuery.isError ? (
-          <Notice
-            tone="danger"
-            title="Failed to load OIDC issuers"
-            action={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => void issuersQuery.refetch()}
-              >
-                Retry
-              </Button>
-            }
-          >
-            {formatMutationError(
-              issuersQuery.error,
-              'Could not load configured OIDC issuers.',
-            )}
-          </Notice>
-        ) : issuers.length === 0 ? (
-          <div className="glass rounded-md">
-            <EmptyState
-              icon={<ShieldCheck />}
-              title="No OIDC issuers configured"
-              description="Add an OIDC issuer (Google, Okta, Entra, Keycloak, GitHub Actions, or Cloudflare Access) to exchange external JWTs for short-lived proxy tokens."
-              action={
-                <Button
-                  variant="primary"
-                  iconLeft={<Plus />}
-                  onClick={openCreateIssuer}
-                >
-                  Add issuer
-                </Button>
-              }
+        {activeTab === 'setup' ? (
+          <div {...tabPanelProps('federation', 'setup')}>
+            <FederationSetupPanel
+              issuerCount={issuers.length}
+              ruleCount={rules.length}
+              onOpenConfiguration={() => setTab('config')}
             />
           </div>
         ) : (
-          <div className={FED_TABLE_WRAPPER_CLASS}>
-            <Table className={FED_TABLE_CLASS}>
-              <TableHead className={FED_THEAD_CLASS}>
-                <TableRow>
-                  <TableHeadCell>Name</TableHeadCell>
-                  <TableHeadCell>Issuer URL</TableHeadCell>
-                  <TableHeadCell>Audiences</TableHeadCell>
-                  <TableHeadCell>Status</TableHeadCell>
-                  <TableHeadCell className="text-right">Actions</TableHeadCell>
-                </TableRow>
-              </TableHead>
-              <tbody className={FED_TBODY_CLASS}>
-                {issuers.map((issuer) => (
-                  <TableRow key={issuer.id} className={FED_CARD_ROW_CLASS}>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
-                      )}
-                    >
-                      <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
-                        {issuer.name}
-                      </div>
-                      <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-caption text-text-muted">
-                        <span className="font-mono break-all">{issuer.id}</span>
-                        {issuer.seeded_by_config ? (
-                          <Badge tone="neutral">config</Badge>
-                        ) : null}
-                      </div>
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        'font-mono text-body-sm text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
-                      )}
-                    >
-                      {issuer.issuer_url}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full',
-                      )}
-                    >
-                      <div className="flex min-w-0 max-w-full flex-wrap gap-1">
-                        {issuer.audiences.map((aud) => (
-                          <Badge
-                            key={aud}
-                            tone="neutral"
-                            className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
-                          >
-                            {aud}
-                          </Badge>
-                        ))}
-                      </div>
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-2 @max-3xl:shrink-0',
-                      )}
-                    >
-                      <StatusBadge
-                        tone={issuer.enabled ? 'ok' : 'neutral'}
-                        label={issuer.enabled ? 'Enabled' : 'Disabled'}
-                      />
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        'text-right @max-3xl:order-5 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
-                      )}
-                    >
-                      <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          iconLeft={<Pencil />}
-                          onClick={() => openEditIssuer(issuer)}
-                        >
-                          Edit
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          iconLeft={<Trash2 />}
-                          onClick={() => {
-                            setDeleteIssuerError(null);
-                            setDeleteIssuerSession(issuer);
-                          }}
-                        >
-                          Delete
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </tbody>
-            </Table>
-          </div>
-        )}
-      </Section>
-
-      <Section
-        title="Mapping rules"
-        action={
-          rules.length > 0 ? (
-            <div className="flex flex-wrap items-center gap-2">
-              {issuers.length > 1 ? (
-                <Select
-                  aria-label="Filter rules by issuer"
-                  className="w-full sm:w-48"
-                  size="sm"
-                  value={issuerFilter}
-                  allLabel="All issuers"
-                  options={issuerSelectOptions}
-                  onChange={setIssuerFilter}
-                />
-              ) : null}
-              <Button
-                variant="secondary"
-                iconLeft={<Plus />}
-                disabled={issuers.length === 0}
-                onClick={openCreateRule}
-              >
-                Add rule
-              </Button>
-            </div>
-          ) : undefined
-        }
-      >
-        {rulesQuery.isLoading ? (
-          <div className="glass rounded-md overflow-hidden">
-            <SkeletonRow />
-            <SkeletonRow />
-          </div>
-        ) : rulesQuery.isError ? (
-          <Notice
-            tone="danger"
-            title="Failed to load mapping rules"
-            action={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => void rulesQuery.refetch()}
-              >
-                Retry
-              </Button>
-            }
+          <div
+            {...tabPanelProps('federation', 'config')}
+            className="space-y-12 lg:space-y-16"
           >
-            {formatMutationError(
-              rulesQuery.error,
-              'Could not load federation mapping rules.',
-            )}
-          </Notice>
-        ) : rules.length === 0 ? (
-          <div className="glass rounded-md">
-            <EmptyState
-              icon={<ShieldCheck />}
-              title="No mapping rules"
-              description={
-                issuers.length === 0
-                  ? 'Create an OIDC issuer first before adding mapping rules.'
-                  : 'Add a rule to map incoming OIDC claims to principals and token TTLs.'
+            {conflictBanner && !dialogOpen ? (
+              <Notice
+                variant="banner"
+                tone="danger"
+                title="Revision conflict"
+                action={
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setConflictBanner(null);
+                      void Promise.all([
+                        issuersQuery.refetch(),
+                        rulesQuery.refetch(),
+                        identitiesQuery.refetch(),
+                        signingKeysQuery.refetch(),
+                      ]);
+                    }}
+                  >
+                    Refresh data
+                  </Button>
+                }
+              >
+                {conflictBanner}
+              </Notice>
+            ) : null}
+
+            <Section
+              title="OIDC issuers"
+              titleAddon={
+                <HelpIcon
+                  label="OIDC issuers info"
+                  text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer)."
+                />
               }
               action={
                 issuers.length > 0 ? (
                   <Button
-                    variant="secondary"
+                    variant="primary"
                     iconLeft={<Plus />}
-                    onClick={openCreateRule}
+                    onClick={openCreateIssuer}
                   >
-                    Add rule
+                    Add issuer
                   </Button>
                 ) : undefined
               }
-            />
-          </div>
-        ) : (
-          <div className={FED_TABLE_WRAPPER_CLASS}>
-            <Table className={FED_TABLE_CLASS}>
-              <TableHead className={FED_THEAD_CLASS}>
-                <TableRow>
-                  <TableHeadCell>Rule</TableHeadCell>
-                  <TableHeadCell>Issuer</TableHeadCell>
-                  <TableHeadCell>Mode</TableHeadCell>
-                  <TableHeadCell>Claims</TableHeadCell>
-                  <TableHeadCell>TTL</TableHeadCell>
-                  <TableHeadCell>Status</TableHeadCell>
-                  <TableHeadCell className="text-right">Actions</TableHeadCell>
-                </TableRow>
-              </TableHead>
-              <tbody className={FED_TBODY_CLASS}>
-                {rules.map((rule) => {
-                  const targetName = rule.target_principal_id
-                    ? (principalNameMap.get(rule.target_principal_id) ??
-                      rule.target_principal_id)
-                    : null;
-                  return (
-                    <TableRow key={rule.id} className={FED_CARD_ROW_CLASS}>
-                      <TableCell
-                        className={cx(
-                          FED_CELL_RESET_CLASS,
-                          '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
-                        )}
-                      >
-                        <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
-                          {rule.name}
-                        </div>
-                        <div className="mt-0.5 break-all text-caption text-text-muted font-mono">
-                          {rule.id}
-                        </div>
-                      </TableCell>
-                      <TableCell
-                        className={cx(
-                          FED_CELL_RESET_CLASS,
-                          '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:text-body-sm @max-3xl:text-text-muted @max-3xl:[overflow-wrap:anywhere]',
-                        )}
-                      >
-                        <span className="hidden @max-3xl:inline">Issuer: </span>
-                        {issuerNameById.get(rule.issuer_id) ?? rule.issuer_id}
-                      </TableCell>
-                      <TableCell
-                        className={cx(
-                          FED_CELL_RESET_CLASS,
-                          '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full',
-                        )}
-                      >
-                        <Badge
-                          tone="neutral"
-                          className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
-                        >
-                          {rule.mapping_mode}
-                        </Badge>
-                        {targetName ? (
-                          <div className="mt-0.5 text-caption text-text-muted break-all">
-                            → {targetName}
-                          </div>
-                        ) : rule.jit_template?.name_prefix ? (
-                          <div className="mt-0.5 text-caption text-text-muted @max-3xl:[overflow-wrap:anywhere]">
-                            prefix: {rule.jit_template.name_prefix}
-                          </div>
-                        ) : null}
-                      </TableCell>
-                      <TableCell
-                        className={cx(
-                          FED_CELL_RESET_CLASS,
-                          'font-mono text-caption text-text-muted @max-3xl:order-6 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
-                        )}
-                      >
-                        {summarizeRuleClaims(rule)}
-                      </TableCell>
-                      <TableCell
-                        className={cx(
-                          FED_CELL_RESET_CLASS,
-                          'font-mono text-body-sm @max-3xl:order-5 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
-                        )}
-                      >
-                        <span className="hidden font-sans @max-3xl:inline">
-                          TTL{' '}
-                        </span>
-                        {rule.token_ttl_secs}s
-                      </TableCell>
-                      <TableCell
-                        className={cx(
-                          FED_CELL_RESET_CLASS,
-                          '@max-3xl:order-2 @max-3xl:shrink-0',
-                        )}
-                      >
-                        <StatusBadge
-                          tone={rule.enabled ? 'ok' : 'neutral'}
-                          label={rule.enabled ? 'Enabled' : 'Disabled'}
-                        />
-                      </TableCell>
-                      <TableCell
-                        className={cx(
-                          FED_CELL_RESET_CLASS,
-                          'text-right @max-3xl:order-7 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
-                        )}
-                      >
-                        <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            iconLeft={<Pencil />}
-                            onClick={() => openEditRule(rule)}
-                          >
-                            Edit
-                          </Button>
-                          <Button
-                            size="sm"
-                            variant="danger"
-                            iconLeft={<Trash2 />}
-                            onClick={() => {
-                              setDeleteRuleError(null);
-                              setDeleteRuleSession(rule);
-                            }}
-                          >
-                            Delete
-                          </Button>
-                        </div>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </tbody>
-            </Table>
-          </div>
-        )}
-      </Section>
-
-      <FederationSetupPanel />
-
-      <Section title="External identities">
-        {identitiesQuery.isLoading ? (
-          <div className="glass rounded-md overflow-hidden">
-            <SkeletonRow />
-          </div>
-        ) : identitiesQuery.isError ? (
-          <Notice
-            tone="danger"
-            title="Failed to load external identities"
-            action={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => void identitiesQuery.refetch()}
-              >
-                Retry
-              </Button>
-            }
-          >
-            {formatMutationError(
-              identitiesQuery.error,
-              'Could not load linked external identities.',
-            )}
-          </Notice>
-        ) : identities.length === 0 ? (
-          <EmptyState
-            icon={<Unlink />}
-            title="No federated external identities yet"
-            description="Identities appear automatically after a user or workload exchanges an OIDC token via a JIT rule."
-          />
-        ) : (
-          <div className={FED_TABLE_WRAPPER_CLASS}>
-            <Table className={FED_TABLE_CLASS}>
-              <TableHead className={FED_THEAD_CLASS}>
-                <TableRow>
-                  <TableHeadCell>Subject</TableHeadCell>
-                  <TableHeadCell>Authority</TableHeadCell>
-                  <TableHeadCell>Principal</TableHeadCell>
-                  <TableHeadCell>Last seen</TableHeadCell>
-                  <TableHeadCell className="text-right">Actions</TableHeadCell>
-                </TableRow>
-              </TableHead>
-              <tbody className={FED_TBODY_CLASS}>
-                {identities.map((identity) => (
-                  <TableRow key={identity.id} className={FED_CARD_ROW_CLASS}>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
-                      )}
-                    >
-                      <div className="font-mono text-body-sm text-text break-all">
-                        {identity.subject}
-                      </div>
-                      {identity.email_snapshot ? (
-                        <div className="text-caption text-text-muted break-all">
-                          {identity.email_snapshot}
-                        </div>
-                      ) : null}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        'font-mono text-caption text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
-                      )}
-                    >
-                      {identity.authority}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:flex-1',
-                      )}
-                    >
-                      <Link
-                        to="/principals"
-                        search={{ selectedId: identity.principal_id }}
-                        className="text-accent-text hover:underline font-medium break-all"
-                      >
-                        {principalNameMap.get(identity.principal_id) ??
-                          identity.principal_id}
-                      </Link>
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
-                      )}
-                    >
-                      <RelativeTime
-                        ts={identity.last_seen_unix_secs * 1000}
-                        compact
-                      />
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        'text-right @max-3xl:order-5 @max-3xl:shrink-0',
-                      )}
-                    >
-                      <Button
-                        size="sm"
-                        variant="danger"
-                        iconLeft={<Unlink />}
-                        onClick={() => setPendingUnlink(identity)}
-                      >
-                        Unlink
-                      </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </tbody>
-            </Table>
-          </div>
-        )}
-      </Section>
-
-      <Section
-        title="Signing keys"
-        titleAddon={
-          <HelpIcon
-            label="Signing keys & rotation lifecycle"
-            text="Server-managed Ed25519 keys for short-lived federated proxy bearer tokens (at+jwt). Rotating promotes a fresh active key while keeping the prior key as verify_only so active tokens drain cleanly; retiring a verify_only key rejects remaining tokens signed by it."
-          />
-        }
-        action={
-          signingKeys.length > 0 ? (
-            <Button
-              variant="secondary"
-              iconLeft={<KeyRound />}
-              disabled={signingKeysQuery.isLoading || signingKeysQuery.isError}
-              onClick={() => setRotateConfirmOpen(true)}
             >
-              Rotate signing key
-            </Button>
-          ) : undefined
-        }
-      >
-        {signingKeysQuery.isLoading ? (
-          <div className="glass rounded-md overflow-hidden">
-            <SkeletonRow />
-          </div>
-        ) : signingKeysQuery.isError ? (
-          <Notice
-            tone="danger"
-            title="Failed to load signing keys"
-            action={
-              <Button
-                size="sm"
-                variant="secondary"
-                onClick={() => void signingKeysQuery.refetch()}
-              >
-                Retry
-              </Button>
-            }
-          >
-            {formatMutationError(
-              signingKeysQuery.error,
-              'Could not load federated signing keys.',
-            )}
-          </Notice>
-        ) : signingKeys.length === 0 ? (
-          <div className="glass rounded-md">
-            <EmptyState
-              icon={<KeyRound />}
-              title="No federated signing keys minted yet"
-              description="A signing key is bootstrapped automatically on first token exchange, or you can rotate one now."
-              action={
-                <Button
-                  variant="secondary"
-                  iconLeft={<KeyRound />}
-                  onClick={() => setRotateConfirmOpen(true)}
+              {issuersQuery.isLoading ? (
+                <div className="glass rounded-md overflow-hidden">
+                  <SkeletonRow />
+                  <SkeletonRow />
+                </div>
+              ) : issuersQuery.isError ? (
+                <Notice
+                  tone="danger"
+                  title="Failed to load OIDC issuers"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void issuersQuery.refetch()}
+                    >
+                      Retry
+                    </Button>
+                  }
                 >
-                  Mint signing key
-                </Button>
-              }
-            />
-          </div>
-        ) : (
-          <div className={FED_TABLE_WRAPPER_CLASS}>
-            <Table className={FED_TABLE_CLASS}>
-              <TableHead className={FED_THEAD_CLASS}>
-                <TableRow>
-                  <TableHeadCell>KID</TableHeadCell>
-                  <TableHeadCell>Algorithm</TableHeadCell>
-                  <TableHeadCell>Status</TableHeadCell>
-                  <TableHeadCell>Created</TableHeadCell>
-                  <TableHeadCell>Rotated / Retired</TableHeadCell>
-                  <TableHeadCell className="text-right">Actions</TableHeadCell>
-                </TableRow>
-              </TableHead>
-              <tbody className={FED_TBODY_CLASS}>
-                {signingKeys.map((key) => (
-                  <TableRow key={key.kid} className={FED_CARD_ROW_CLASS}>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        'font-mono text-body-sm text-text @max-3xl:order-1 @max-3xl:min-w-[11rem] @max-3xl:flex-1 @max-3xl:break-all',
-                      )}
-                    >
-                      {key.kid}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        'font-mono text-caption text-text-muted @max-3xl:order-3',
-                      )}
-                    >
-                      {key.algorithm}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-2 @max-3xl:shrink-0',
-                      )}
-                    >
-                      <StatusBadge
-                        tone={signingKeyTone(key.status)}
-                        label={key.status}
-                      />
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-4 @max-3xl:text-caption @max-3xl:text-text-muted',
-                      )}
-                    >
-                      <span className="hidden @max-3xl:inline">Created </span>
-                      <RelativeTime
-                        ts={key.created_at_unix_secs * 1000}
-                        compact
-                      />
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        '@max-3xl:order-5 @max-3xl:text-caption @max-3xl:text-text-muted',
-                      )}
-                    >
-                      {key.retired_at_unix_secs ? (
-                        <>
-                          <span className="hidden @max-3xl:inline">
-                            Retired{' '}
-                          </span>
-                          <RelativeTime
-                            ts={key.retired_at_unix_secs * 1000}
-                            compact
-                          />
-                        </>
-                      ) : key.rotated_at_unix_secs ? (
-                        <>
-                          <span className="hidden @max-3xl:inline">
-                            Rotated{' '}
-                          </span>
-                          <RelativeTime
-                            ts={key.rotated_at_unix_secs * 1000}
-                            compact
-                          />
-                        </>
-                      ) : (
-                        <EmptyValue />
-                      )}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        FED_CELL_RESET_CLASS,
-                        'text-right @max-3xl:order-6 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
-                      )}
-                    >
-                      <Button
+                  {formatMutationError(
+                    issuersQuery.error,
+                    'Could not load configured OIDC issuers.',
+                  )}
+                </Notice>
+              ) : issuers.length === 0 ? (
+                <div className="glass rounded-md">
+                  <EmptyState
+                    icon={<ShieldCheck />}
+                    title="No OIDC issuers configured"
+                    description="Add an OIDC issuer (Google, Okta, Entra, Keycloak, GitHub Actions, or Cloudflare Access) to exchange external JWTs for short-lived proxy tokens."
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button
+                          variant="primary"
+                          iconLeft={<Terminal />}
+                          onClick={() => setTab('setup')}
+                        >
+                          Set up with AI agent
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          iconLeft={<Plus />}
+                          onClick={openCreateIssuer}
+                        >
+                          Add issuer manually
+                        </Button>
+                      </div>
+                    }
+                  />
+                </div>
+              ) : (
+                <div className={FED_TABLE_WRAPPER_CLASS}>
+                  <Table className={FED_TABLE_CLASS}>
+                    <TableHead className={FED_THEAD_CLASS}>
+                      <TableRow>
+                        <TableHeadCell>Name</TableHeadCell>
+                        <TableHeadCell>Issuer URL</TableHeadCell>
+                        <TableHeadCell>Audiences</TableHeadCell>
+                        <TableHeadCell>Status</TableHeadCell>
+                        <TableHeadCell className="text-right">
+                          Actions
+                        </TableHeadCell>
+                      </TableRow>
+                    </TableHead>
+                    <tbody className={FED_TBODY_CLASS}>
+                      {issuers.map((issuer) => (
+                        <TableRow
+                          key={issuer.id}
+                          className={FED_CARD_ROW_CLASS}
+                        >
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                            )}
+                          >
+                            <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
+                              {issuer.name}
+                            </div>
+                            <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-caption text-text-muted">
+                              <span className="font-mono break-all">
+                                {issuer.id}
+                              </span>
+                              {issuer.seeded_by_config ? (
+                                <Badge tone="neutral">config</Badge>
+                              ) : null}
+                            </div>
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              'font-mono text-body-sm text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
+                            )}
+                          >
+                            {issuer.issuer_url}
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full',
+                            )}
+                          >
+                            <div className="flex min-w-0 max-w-full flex-wrap gap-1">
+                              {issuer.audiences.map((aud) => (
+                                <Badge
+                                  key={aud}
+                                  tone="neutral"
+                                  className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+                                >
+                                  {aud}
+                                </Badge>
+                              ))}
+                            </div>
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-2 @max-3xl:shrink-0',
+                            )}
+                          >
+                            <StatusBadge
+                              tone={issuer.enabled ? 'ok' : 'neutral'}
+                              label={issuer.enabled ? 'Enabled' : 'Disabled'}
+                            />
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              'text-right @max-3xl:order-5 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                            )}
+                          >
+                            <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                iconLeft={<Pencil />}
+                                onClick={() => openEditIssuer(issuer)}
+                              >
+                                Edit
+                              </Button>
+                              <Button
+                                size="sm"
+                                variant="danger"
+                                iconLeft={<Trash2 />}
+                                onClick={() => {
+                                  setDeleteIssuerError(null);
+                                  setDeleteIssuerSession(issuer);
+                                }}
+                              >
+                                Delete
+                              </Button>
+                            </div>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </tbody>
+                  </Table>
+                </div>
+              )}
+            </Section>
+
+            <Section
+              title="Mapping rules"
+              action={
+                rules.length > 0 ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {issuers.length > 1 ? (
+                      <Select
+                        aria-label="Filter rules by issuer"
+                        className="w-full sm:w-48"
                         size="sm"
-                        variant="danger"
-                        disabled={key.status !== 'verify_only'}
-                        onClick={() => setPendingRetireKid(key.kid)}
+                        value={issuerFilter}
+                        allLabel="All issuers"
+                        options={issuerSelectOptions}
+                        onChange={setIssuerFilter}
+                      />
+                    ) : null}
+                    <Button
+                      variant="secondary"
+                      iconLeft={<Plus />}
+                      disabled={issuers.length === 0}
+                      onClick={openCreateRule}
+                    >
+                      Add rule
+                    </Button>
+                  </div>
+                ) : undefined
+              }
+            >
+              {rulesQuery.isLoading ? (
+                <div className="glass rounded-md overflow-hidden">
+                  <SkeletonRow />
+                  <SkeletonRow />
+                </div>
+              ) : rulesQuery.isError ? (
+                <Notice
+                  tone="danger"
+                  title="Failed to load mapping rules"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void rulesQuery.refetch()}
+                    >
+                      Retry
+                    </Button>
+                  }
+                >
+                  {formatMutationError(
+                    rulesQuery.error,
+                    'Could not load federation mapping rules.',
+                  )}
+                </Notice>
+              ) : rules.length === 0 ? (
+                <div className="glass rounded-md">
+                  <EmptyState
+                    icon={<ShieldCheck />}
+                    title="No mapping rules"
+                    description={
+                      issuers.length === 0
+                        ? 'Create an OIDC issuer first before adding mapping rules.'
+                        : 'Add a rule to map incoming OIDC claims to principals and token TTLs.'
+                    }
+                    action={
+                      issuers.length > 0 ? (
+                        <Button
+                          variant="secondary"
+                          iconLeft={<Plus />}
+                          onClick={openCreateRule}
+                        >
+                          Add rule
+                        </Button>
+                      ) : undefined
+                    }
+                  />
+                </div>
+              ) : (
+                <div className={FED_TABLE_WRAPPER_CLASS}>
+                  <Table className={FED_TABLE_CLASS}>
+                    <TableHead className={FED_THEAD_CLASS}>
+                      <TableRow>
+                        <TableHeadCell>Rule</TableHeadCell>
+                        <TableHeadCell>Issuer</TableHeadCell>
+                        <TableHeadCell>Mode</TableHeadCell>
+                        <TableHeadCell>Claims</TableHeadCell>
+                        <TableHeadCell>TTL</TableHeadCell>
+                        <TableHeadCell>Status</TableHeadCell>
+                        <TableHeadCell className="text-right">
+                          Actions
+                        </TableHeadCell>
+                      </TableRow>
+                    </TableHead>
+                    <tbody className={FED_TBODY_CLASS}>
+                      {rules.map((rule) => {
+                        const targetName = rule.target_principal_id
+                          ? (principalNameMap.get(rule.target_principal_id) ??
+                            rule.target_principal_id)
+                          : null;
+                        return (
+                          <TableRow
+                            key={rule.id}
+                            className={FED_CARD_ROW_CLASS}
+                          >
+                            <TableCell
+                              className={cx(
+                                FED_CELL_RESET_CLASS,
+                                '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                              )}
+                            >
+                              <div className="font-medium text-text @max-3xl:[overflow-wrap:anywhere]">
+                                {rule.name}
+                              </div>
+                              <div className="mt-0.5 break-all text-caption text-text-muted font-mono">
+                                {rule.id}
+                              </div>
+                            </TableCell>
+                            <TableCell
+                              className={cx(
+                                FED_CELL_RESET_CLASS,
+                                '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:text-body-sm @max-3xl:text-text-muted @max-3xl:[overflow-wrap:anywhere]',
+                              )}
+                            >
+                              <span className="hidden @max-3xl:inline">
+                                Issuer:{' '}
+                              </span>
+                              {issuerNameById.get(rule.issuer_id) ??
+                                rule.issuer_id}
+                            </TableCell>
+                            <TableCell
+                              className={cx(
+                                FED_CELL_RESET_CLASS,
+                                '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:max-w-full',
+                              )}
+                            >
+                              <Badge
+                                tone="neutral"
+                                className="max-w-full whitespace-normal [overflow-wrap:anywhere]"
+                              >
+                                {rule.mapping_mode}
+                              </Badge>
+                              {targetName ? (
+                                <div className="mt-0.5 text-caption text-text-muted break-all">
+                                  → {targetName}
+                                </div>
+                              ) : rule.jit_template?.name_prefix ? (
+                                <div className="mt-0.5 text-caption text-text-muted @max-3xl:[overflow-wrap:anywhere]">
+                                  prefix: {rule.jit_template.name_prefix}
+                                </div>
+                              ) : null}
+                            </TableCell>
+                            <TableCell
+                              className={cx(
+                                FED_CELL_RESET_CLASS,
+                                'font-mono text-caption text-text-muted @max-3xl:order-6 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
+                              )}
+                            >
+                              {summarizeRuleClaims(rule)}
+                            </TableCell>
+                            <TableCell
+                              className={cx(
+                                FED_CELL_RESET_CLASS,
+                                'font-mono text-body-sm @max-3xl:order-5 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
+                              )}
+                            >
+                              <span className="hidden font-sans @max-3xl:inline">
+                                TTL{' '}
+                              </span>
+                              {rule.token_ttl_secs}s
+                            </TableCell>
+                            <TableCell
+                              className={cx(
+                                FED_CELL_RESET_CLASS,
+                                '@max-3xl:order-2 @max-3xl:shrink-0',
+                              )}
+                            >
+                              <StatusBadge
+                                tone={rule.enabled ? 'ok' : 'neutral'}
+                                label={rule.enabled ? 'Enabled' : 'Disabled'}
+                              />
+                            </TableCell>
+                            <TableCell
+                              className={cx(
+                                FED_CELL_RESET_CLASS,
+                                'text-right @max-3xl:order-7 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                              )}
+                            >
+                              <div className="inline-flex flex-wrap items-center justify-end gap-1.5 @max-3xl:justify-start">
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  iconLeft={<Pencil />}
+                                  onClick={() => openEditRule(rule)}
+                                >
+                                  Edit
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  iconLeft={<Trash2 />}
+                                  onClick={() => {
+                                    setDeleteRuleError(null);
+                                    setDeleteRuleSession(rule);
+                                  }}
+                                >
+                                  Delete
+                                </Button>
+                              </div>
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </tbody>
+                  </Table>
+                </div>
+              )}
+            </Section>
+
+            <Section title="External identities">
+              {identitiesQuery.isLoading ? (
+                <div className="glass rounded-md overflow-hidden">
+                  <SkeletonRow />
+                </div>
+              ) : identitiesQuery.isError ? (
+                <Notice
+                  tone="danger"
+                  title="Failed to load external identities"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void identitiesQuery.refetch()}
+                    >
+                      Retry
+                    </Button>
+                  }
+                >
+                  {formatMutationError(
+                    identitiesQuery.error,
+                    'Could not load linked external identities.',
+                  )}
+                </Notice>
+              ) : identities.length === 0 ? (
+                <EmptyState
+                  icon={<Unlink />}
+                  title="No federated external identities yet"
+                  description="Identities appear automatically after a user or workload exchanges an OIDC token via a JIT rule."
+                />
+              ) : (
+                <div className={FED_TABLE_WRAPPER_CLASS}>
+                  <Table className={FED_TABLE_CLASS}>
+                    <TableHead className={FED_THEAD_CLASS}>
+                      <TableRow>
+                        <TableHeadCell>Subject</TableHeadCell>
+                        <TableHeadCell>Authority</TableHeadCell>
+                        <TableHeadCell>Principal</TableHeadCell>
+                        <TableHeadCell>Last seen</TableHeadCell>
+                        <TableHeadCell className="text-right">
+                          Actions
+                        </TableHeadCell>
+                      </TableRow>
+                    </TableHead>
+                    <tbody className={FED_TBODY_CLASS}>
+                      {identities.map((identity) => (
+                        <TableRow
+                          key={identity.id}
+                          className={FED_CARD_ROW_CLASS}
+                        >
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                            )}
+                          >
+                            <div className="font-mono text-body-sm text-text break-all">
+                              {identity.subject}
+                            </div>
+                            {identity.email_snapshot ? (
+                              <div className="text-caption text-text-muted break-all">
+                                {identity.email_snapshot}
+                              </div>
+                            ) : null}
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              'font-mono text-caption text-text-muted @max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
+                            )}
+                          >
+                            {identity.authority}
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:flex-1',
+                            )}
+                          >
+                            <Link
+                              to="/principals"
+                              search={{ selectedId: identity.principal_id }}
+                              className="text-accent-text hover:underline font-medium break-all"
+                            >
+                              {principalNameMap.get(identity.principal_id) ??
+                                identity.principal_id}
+                            </Link>
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption @max-3xl:text-text-muted',
+                            )}
+                          >
+                            <RelativeTime
+                              ts={identity.last_seen_unix_secs * 1000}
+                              compact
+                            />
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              'text-right @max-3xl:order-5 @max-3xl:shrink-0',
+                            )}
+                          >
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              iconLeft={<Unlink />}
+                              onClick={() => setPendingUnlink(identity)}
+                            >
+                              Unlink
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </tbody>
+                  </Table>
+                </div>
+              )}
+            </Section>
+
+            <Section
+              title="Signing keys"
+              titleAddon={
+                <HelpIcon
+                  label="Signing keys & rotation lifecycle"
+                  text="Server-managed Ed25519 keys for short-lived federated proxy bearer tokens (at+jwt). Rotating promotes a fresh active key while keeping the prior key as verify_only so active tokens drain cleanly; retiring a verify_only key rejects remaining tokens signed by it."
+                />
+              }
+              action={
+                signingKeys.length > 0 ? (
+                  <Button
+                    variant="secondary"
+                    iconLeft={<KeyRound />}
+                    disabled={
+                      signingKeysQuery.isLoading || signingKeysQuery.isError
+                    }
+                    onClick={() => setRotateConfirmOpen(true)}
+                  >
+                    Rotate signing key
+                  </Button>
+                ) : undefined
+              }
+            >
+              {signingKeysQuery.isLoading ? (
+                <div className="glass rounded-md overflow-hidden">
+                  <SkeletonRow />
+                </div>
+              ) : signingKeysQuery.isError ? (
+                <Notice
+                  tone="danger"
+                  title="Failed to load signing keys"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void signingKeysQuery.refetch()}
+                    >
+                      Retry
+                    </Button>
+                  }
+                >
+                  {formatMutationError(
+                    signingKeysQuery.error,
+                    'Could not load federated signing keys.',
+                  )}
+                </Notice>
+              ) : signingKeys.length === 0 ? (
+                <div className="glass rounded-md">
+                  <EmptyState
+                    icon={<KeyRound />}
+                    title="No federated signing keys minted yet"
+                    description="A signing key is bootstrapped automatically on first token exchange, or you can rotate one now."
+                    action={
+                      <Button
+                        variant="secondary"
+                        iconLeft={<KeyRound />}
+                        onClick={() => setRotateConfirmOpen(true)}
                       >
-                        Retire
+                        Mint signing key
                       </Button>
-                    </TableCell>
-                  </TableRow>
-                ))}
-              </tbody>
-            </Table>
+                    }
+                  />
+                </div>
+              ) : (
+                <div className={FED_TABLE_WRAPPER_CLASS}>
+                  <Table className={FED_TABLE_CLASS}>
+                    <TableHead className={FED_THEAD_CLASS}>
+                      <TableRow>
+                        <TableHeadCell>KID</TableHeadCell>
+                        <TableHeadCell>Algorithm</TableHeadCell>
+                        <TableHeadCell>Status</TableHeadCell>
+                        <TableHeadCell>Created</TableHeadCell>
+                        <TableHeadCell>Rotated / Retired</TableHeadCell>
+                        <TableHeadCell className="text-right">
+                          Actions
+                        </TableHeadCell>
+                      </TableRow>
+                    </TableHead>
+                    <tbody className={FED_TBODY_CLASS}>
+                      {signingKeys.map((key) => (
+                        <TableRow key={key.kid} className={FED_CARD_ROW_CLASS}>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              'font-mono text-body-sm text-text @max-3xl:order-1 @max-3xl:min-w-[11rem] @max-3xl:flex-1 @max-3xl:break-all',
+                            )}
+                          >
+                            {key.kid}
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              'font-mono text-caption text-text-muted @max-3xl:order-3',
+                            )}
+                          >
+                            {key.algorithm}
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-2 @max-3xl:shrink-0',
+                            )}
+                          >
+                            <StatusBadge
+                              tone={signingKeyTone(key.status)}
+                              label={key.status}
+                            />
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-4 @max-3xl:text-caption @max-3xl:text-text-muted',
+                            )}
+                          >
+                            <span className="hidden @max-3xl:inline">
+                              Created{' '}
+                            </span>
+                            <RelativeTime
+                              ts={key.created_at_unix_secs * 1000}
+                              compact
+                            />
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              '@max-3xl:order-5 @max-3xl:text-caption @max-3xl:text-text-muted',
+                            )}
+                          >
+                            {key.retired_at_unix_secs ? (
+                              <>
+                                <span className="hidden @max-3xl:inline">
+                                  Retired{' '}
+                                </span>
+                                <RelativeTime
+                                  ts={key.retired_at_unix_secs * 1000}
+                                  compact
+                                />
+                              </>
+                            ) : key.rotated_at_unix_secs ? (
+                              <>
+                                <span className="hidden @max-3xl:inline">
+                                  Rotated{' '}
+                                </span>
+                                <RelativeTime
+                                  ts={key.rotated_at_unix_secs * 1000}
+                                  compact
+                                />
+                              </>
+                            ) : (
+                              <EmptyValue />
+                            )}
+                          </TableCell>
+                          <TableCell
+                            className={cx(
+                              FED_CELL_RESET_CLASS,
+                              'text-right @max-3xl:order-6 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                            )}
+                          >
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              disabled={key.status !== 'verify_only'}
+                              onClick={() => setPendingRetireKid(key.kid)}
+                            >
+                              Retire
+                            </Button>
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </tbody>
+                  </Table>
+                </div>
+              )}
+            </Section>
           </div>
         )}
-      </Section>
+      </div>
 
       <Modal
         open={Boolean(issuerModal)}
