@@ -9,7 +9,7 @@ Rules:
 - Obtain `Authenticated` from `authenticate_first` (or `Lifecycle::authenticate`, which wraps it). Never reconstruct, forge, transmute, or clone a proof into existence by another route.
 - Keep `&Authenticated` on every function that consumes a request body or dispatches upstream. Removing that parameter to make code compile defeats the entire mechanism.
 - Authentication *failure* is not "before authentication". It reached the credential check and was rejected, so it persists exactly one `request_events_v1` row. Only requests that never reach the check — 404 router fallback, 405, drain 503, pre-handler timeout — stay silent.
-- The intentionally public endpoints are exactly `/healthz`, `/readyz`, `/admin/health`, the two admin SPA asset routes, and the metrics listener. Adding to that list requires explicit user approval.
+- The intentionally public endpoints are exactly `/healthz`, `/readyz`, `POST /v1/oauth/token`, `POST /anthropic/v1/oauth/token` (RFC 7523 federation exchange, ADR 0016), `/admin/health`, the two admin SPA asset routes, and the metrics listener. Adding to that list requires explicit user approval.
 - Keep every admin route behind the `require_admin_auth` `route_layer` in `crates/cc-lb-admin/src/routes.rs`. Never register an admin route outside that layer.
 
 Forbidden shortcuts:
@@ -61,10 +61,10 @@ Hot-path JSON *parsing* uses `sonic-rs` (`from_slice`, `from_str`). Everything e
 
 Rules:
 - Never swap `serde_json::to_vec` / `to_string` / `to_writer` for the `sonic_rs` equivalents on any path that feeds a hash, cache key, or bytes-on-the-wire comparison. `serde_json` (without `preserve_order`) emits sorted keys; `sonic_rs::Object` is insertion-ordered. Swapping silently changes every cache-affinity routing hash at deploy time. The concrete example lives in `crates/cc-lb-routing-eval/src/prompt_cache_simulator.rs`: `SerializationScratch::serialize` (`serde_json::to_writer`) produces the bytes consumed by `block_digest` and `serialized_prefix`, which derive every v5 prefix key.
-- Never migrate parse sites in structs that use `#[serde(flatten)]`. `sonic-rs` rejects them at runtime (upstream issue #114). The only two flatten users today are `crates/cc-lb-storage-api/src/warmup_attempts.rs` and `crates/cc-lb-admin/src/v1/upstreams.rs`.
+- Never migrate parse sites in structs that use `#[serde(flatten)]`. `sonic-rs` rejects them at runtime (upstream issue #114).
 - Storage adapters (`cc-lb-storage-sqlite`, `cc-lb-storage-postgres`), config (`cc-lb-config`, `schemars`), and `cc-lb-plugin-wire` metadata JSON MUST stay on `serde_json`. Framework-forced.
 - When new hot-path JSON parsing is added (per-request, per-SSE-event), use `sonic_rs::from_slice` / `sonic_rs::from_str`.
-- Cache the parsed `Value` at the request boundary and thread it as `Option<&Value>` to helpers instead of re-parsing the same `Bytes`. `lifecycle.rs::parse_body_json` is the reference pattern; the request handler parses once and reuses across `request_cache_metadata_from_value`, `extract_model`, and `reserve_limit` / `LimitRequest::from_value`.
+- Cache the parsed `Value` at the request boundary and thread it as `Option<&Value>` to helpers instead of re-parsing the same `Bytes`. `RequestBodyView` (`crates/cc-lb-engine/src/lifecycle/types.rs`) in `lifecycle.rs::handle` is the reference pattern; the handler parses once and reuses across `request_cache_metadata_from_value_with_analysis_for_capability`, `extract_model`, and `reserve_limit` / `LimitRequest::from_value`.
 
 Forbidden shortcuts:
 - Clicking "Re-run failed jobs" in the GitHub UI.
@@ -104,7 +104,7 @@ Use `positioning.yml` as the source of truth for public identity, category, desc
 The admin web has two canonical governing documents under `web/`: `web/PRODUCT.md` (`## Product Principles` and route inventory) and `web/DESIGN.md` (visual tokens, components, and `## Route Contracts`). Never duplicate these rules into `CLAUDE.md` (`@AGENTS.md` only) or other harness files.
 
 Rules:
-- Read `web/PRODUCT.md` and the relevant sections of `web/DESIGN.md` before changing anything under `web/`.
+- Read `web/PRODUCT.md` and the relevant sections of `web/DESIGN.md` before changing anything under `web/`, and update them in the same change whenever routes, navigation, tokens, or UI contracts change.
 - Keep UIs exception-first and quiet: omit redundant subtitles, default-state repetition (`Active`, `Any model`), and `rev N` tokens in lists; move explanations to `<HelpIcon>` / `<Hint>`; prefer inline edits over modals.
 - Recomposition follows subtraction: never leave orphan controls or blank voids after deleting headings or banners; check `1440px` and `390px`.
 - Enforce structural and token primitives: use `Section.titleAddon` / `DetailSection.headerAction` (never buttons inside headings), semantic theme tokens (no raw Tailwind palette colors or hex literals), `<Select>`, `ToggleSwitch`, `control-disabled`, `focus-visible:outline`, and `PageHeader` for `<h1>`.
