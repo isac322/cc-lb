@@ -2,6 +2,7 @@ import type { FederationIssuer, FederationRule } from '../../lib/api';
 import {
   buildAuthCliConfigToml,
   buildInstallCommands,
+  buildUnixAuthConfigSnippetCode,
   normalizeBaseUrl,
   normalizeProfileName,
   normalizeUnixConfigPath,
@@ -464,7 +465,6 @@ export function buildConnectManualSnippets(
       assertionFilePath: input.federation.assertionFilePath,
     };
     const install = buildInstallCommands();
-    const toml = buildAuthCliConfigToml(fedInput).trimEnd();
     helperCmd = `cc-lb-auth token --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}`;
     credExpr = `$(${helperCmd})`;
 
@@ -477,18 +477,8 @@ export function buildConnectManualSnippets(
     snippets.push({
       id: 'auth-toml',
       title: `2. ${configPath} (chmod 600)`,
-      subtitle: `Profile [${tomlKey(profileName)}] for ${input.federation.authMode}.`,
-      code: [
-        `umask 077 && mkdir -p "$(dirname ${cfgExpr})"`,
-        `cat > ${cfgExpr} <<'EOF'`,
-        toml,
-        'EOF',
-        ...(input.federation.authMode === 'oidc'
-          ? [
-              `cc-lb-auth login --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}`,
-            ]
-          : []),
-      ].join('\n'),
+      subtitle: `Profile [${tomlKey(profileName)}] for ${input.federation.authMode} — creates atomically if absent or preserves existing profiles with a non-destructive merge block.`,
+      code: buildUnixAuthConfigSnippetCode(fedInput),
     });
   } else {
     snippets.push({

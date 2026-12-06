@@ -220,3 +220,116 @@ test('switches client tool tabs and Agent prompt vs Manual snippets', () => {
   expect(screen.getByText(/Store proxy key safely/)).toBeDefined();
   expect(screen.getByText(/2\. ~\/\.codex\/config\.toml/)).toBeDefined();
 });
+
+test('selects the enabled issuer+rule pair even when a disabled issuer appears first', () => {
+  const disabledIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_disabled',
+    name: 'retired-okta',
+    issuer_url: 'https://retired.okta.example',
+    enabled: false,
+  };
+  const activeIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_active',
+    name: 'active-google',
+    issuer_url: 'https://accounts.google.com',
+    enabled: true,
+  };
+  const activeRule: FederationRule = {
+    ...RULE,
+    id: 'fdrl_active',
+    issuer_id: 'fdis_active',
+    name: 'eng-active',
+    enabled: true,
+  };
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [disabledIssuer, activeIssuer] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [activeRule] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  renderConnect();
+
+  const promptPanel = screen
+    .getByText('Claude Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(promptPanel?.textContent).toContain('active-google');
+  expect(promptPanel?.textContent).toContain('fdrl_active');
+  expect(promptPanel?.textContent).not.toContain('retired-okta');
+});
+
+test('waits for rules to finish loading before locking initial issuer selection', () => {
+  const disabledIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_disabled',
+    name: 'retired-okta',
+    issuer_url: 'https://retired.okta.example',
+    enabled: false,
+  };
+  const noRuleIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_no_rule',
+    name: 'unmapped-issuer',
+    issuer_url: 'https://unmapped.example',
+    enabled: true,
+  };
+  const activeIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_active',
+    name: 'active-google',
+    issuer_url: 'https://accounts.google.com',
+    enabled: true,
+  };
+  const activeRule: FederationRule = {
+    ...RULE,
+    id: 'fdrl_active',
+    issuer_id: 'fdis_active',
+    name: 'eng-active',
+    enabled: true,
+  };
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [disabledIssuer, noRuleIssuer, activeIssuer] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: undefined,
+    isPending: true,
+    isLoading: true,
+  } as never);
+
+  const view = renderConnect();
+
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [activeRule] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  view.rerender(
+    <QueryClientProvider client={queryClient}>
+      <ConnectComponent />
+    </QueryClientProvider>,
+  );
+
+  expect(
+    screen
+      .getByRole('radio', { name: 'Federation' })
+      .getAttribute('aria-checked'),
+  ).toBe('true');
+  const promptPanel = screen
+    .getByText('Claude Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(promptPanel?.textContent).toContain('active-google');
+  expect(promptPanel?.textContent).toContain('fdrl_active');
+  expect(promptPanel?.textContent).not.toContain('retired-okta');
+  expect(promptPanel?.textContent).not.toContain('unmapped-issuer');
+});

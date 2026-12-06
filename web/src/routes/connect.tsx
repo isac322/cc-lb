@@ -47,6 +47,7 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { Tabs, tabPanelProps } from '../components/ui/Tabs';
+import type { FederationIssuer, FederationRule } from '../lib/api';
 import { useProxyOrigin } from '../lib/proxyOrigin';
 import {
   useFederationIssuers,
@@ -94,6 +95,26 @@ const FED_AUTH_MODE_OPTIONS: readonly { value: UserAuthMode; label: string }[] =
     { value: 'oidc', label: 'OIDC browser SSO (PKCE / Device)' },
     { value: 'workload_file', label: 'Workload token file (WIF)' },
   ];
+
+function selectPreferredIssuerAndRule(
+  issuers: readonly FederationIssuer[],
+  rules: readonly FederationRule[],
+): { issuerId: string; ruleId: string } {
+  for (const issuer of issuers) {
+    if (!issuer.enabled) continue;
+    const enabledRule = rules.find(
+      (rule) => rule.enabled && rule.issuer_id === issuer.id,
+    );
+    if (enabledRule) {
+      return { issuerId: issuer.id, ruleId: enabledRule.id };
+    }
+  }
+  const enabledIssuer = issuers.find((issuer) => issuer.enabled);
+  if (enabledIssuer) {
+    return { issuerId: enabledIssuer.id, ruleId: '' };
+  }
+  return { issuerId: issuers[0]?.id ?? '', ruleId: '' };
+}
 
 function CodePanel({
   title,
@@ -173,6 +194,10 @@ function ConnectPage() {
   );
 
   const federationLoaded = !issuersQuery.isPending && !rulesQuery.isPending;
+  const preferredSelection = useMemo(
+    () => selectPreferredIssuerAndRule(issuers, rules),
+    [issuers, rules],
+  );
 
   const [authKind, setAuthKind] = useState<ConnectAuthKind>(
     () => search.auth ?? 'static',
@@ -204,11 +229,15 @@ function ConnectPage() {
   const [outputTab, setOutputTab] = useState<'prompt' | 'manual'>('prompt');
   const [showAdvanced, setShowAdvanced] = useState(false);
 
-  const [selectedIssuerId, setSelectedIssuerId] = useState<string>(
-    () => issuers[0]?.id ?? '',
+  const [selectedIssuerId, setSelectedIssuerId] = useState<string>(() =>
+    federationLoaded ? preferredSelection.issuerId : '',
   );
-  const didAutoInitIssuerRef = useRef(issuers.length > 0);
-  const [selectedRuleId, setSelectedRuleId] = useState<string>('');
+  const didAutoInitFederationRef = useRef(
+    federationLoaded && issuers.length > 0,
+  );
+  const [selectedRuleId, setSelectedRuleId] = useState<string>(() =>
+    federationLoaded ? preferredSelection.ruleId : '',
+  );
   const [authModeOverride, setAuthModeOverride] = useState<UserAuthMode | null>(
     null,
   );
@@ -239,18 +268,21 @@ function ConnectPage() {
   }, [editingOrigin]);
 
   useEffect(() => {
-    if (!didAutoInitIssuerRef.current && issuers.length > 0 && issuers[0]) {
-      didAutoInitIssuerRef.current = true;
-      setSelectedIssuerId(issuers[0].id);
+    if (!federationLoaded) return;
+    if (!didAutoInitFederationRef.current && issuers.length > 0) {
+      didAutoInitFederationRef.current = true;
+      setSelectedIssuerId(preferredSelection.issuerId);
+      setSelectedRuleId(preferredSelection.ruleId);
       return;
     }
     if (
       selectedIssuerId &&
       !issuers.some((issuer) => issuer.id === selectedIssuerId)
     ) {
-      setSelectedIssuerId(issuers[0]?.id ?? '');
+      setSelectedIssuerId(preferredSelection.issuerId);
+      setSelectedRuleId(preferredSelection.ruleId);
     }
-  }, [issuers, selectedIssuerId]);
+  }, [federationLoaded, issuers, preferredSelection, selectedIssuerId]);
 
   const selectedIssuer = useMemo(
     () => issuers.find((i) => i.id === selectedIssuerId) ?? null,
@@ -541,7 +573,7 @@ function ConnectPage() {
                   allLabel="Any enabled issuer"
                   options={issuerSelectOptions}
                   onChange={(next) => {
-                    didAutoInitIssuerRef.current = true;
+                    didAutoInitFederationRef.current = true;
                     setSelectedIssuerId(next);
                     setAuthModeOverride(null);
                   }}
@@ -589,7 +621,10 @@ function ConnectPage() {
                     value={selectedRuleId}
                     allLabel="Auto-match on exchange"
                     options={ruleSelectOptions}
-                    onChange={setSelectedRuleId}
+                    onChange={(next) => {
+                      didAutoInitFederationRef.current = true;
+                      setSelectedRuleId(next);
+                    }}
                   />
                 </Field>
 

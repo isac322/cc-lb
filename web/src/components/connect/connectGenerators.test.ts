@@ -168,6 +168,17 @@ describe('connectGenerators', () => {
       federation: baseFederation,
     });
     expect(claudeFedSnippets.some((s) => s.id === 'install-auth')).toBe(true);
+    const authToml = claudeFedSnippets.find((s) => s.id === 'auth-toml');
+    expect(authToml?.code).not.toContain(
+      'cat > "$HOME/.config/cc-lb-auth/config.toml"',
+    );
+    expect(authToml?.code).toContain('if [ -L "$cfg" ]');
+    expect(authToml?.code).toContain('if [ -e "$cfg" ]');
+    expect(authToml?.code).toContain('Existing $cfg preserved');
+    expect(authToml?.code).toContain('publish_atomic "$tmp_cfg" "$cfg"');
+    expect(authToml?.code).toContain(
+      '# If merging into an existing config.toml, add [profiles.default]',
+    );
     const claudeJson = claudeFedSnippets.find((s) => s.id === 'claude-json');
     expect(claudeJson?.code).toContain('cc-lb-auth token');
     expect(claudeJson?.code).toContain('https://proxy.example.com/anthropic');
