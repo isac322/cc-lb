@@ -362,7 +362,12 @@ try {
               // Until the upstream inventory loads, /providers/$provider renders the
               // unscoped overview and then remounts as the provider page, which
               // refetches every panel. Measure only the final provider page.
-              await expect(page.locator('#overview-usage-title')).toHaveText('Anthropic');
+              await expect(
+                page.getByRole('heading', { level: 1, name: 'Anthropic' }),
+              ).toBeAttached();
+              await expect(page.locator('#overview-usage-title')).toHaveText(
+                'Usage',
+              );
               const cost = page.getByTestId('overview-kpi-cost');
               await expect(cost.locator('[data-slot="value"]')).not.toBeEmpty();
               await expect(page.getByTestId('top-principal-row')).toHaveCount(1);
