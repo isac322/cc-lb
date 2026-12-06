@@ -17,7 +17,7 @@ import { type PluginEntry, type PluginReference, qk } from '../../lib/queries';
 import { PluginDetail } from './PluginDetail';
 
 const clients: QueryClient[] = [];
-const emptyMessage = 'This plugin is uploaded but not used anywhere yet.';
+const emptyMessage = 'Not used anywhere.';
 const plugin: PluginEntry = {
   id: 'plugin-1',
   name: 'First plugin',

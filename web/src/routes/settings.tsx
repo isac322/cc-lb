@@ -1,14 +1,19 @@
-import { createFileRoute, useNavigate } from '@tanstack/react-router';
-import { Download } from 'lucide-react';
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import { ArrowUpRight, ChevronDown, Download } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
+import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   Button,
   Card,
+  CardBody,
+  cx,
   Field,
+  INPUT_SM_CLASS,
   PageContainer,
   PageHeader,
+  SECTION_LINK_CLASS,
   Section,
   Skeleton,
 } from '../components/ui/primitives';
@@ -23,6 +28,7 @@ import {
 } from '../components/ui/Table';
 import { type ConfigHistoryResponse, downloadJson } from '../lib/api';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
+import { useProxyOrigin } from '../lib/proxyOrigin';
 import { useConfigHistory } from '../lib/queries';
 
 const ALL_BCP47_LOCALES = [
@@ -177,18 +183,30 @@ const ALL_BCP47_LOCALES = [
 function getAvailableLocales(
   displayLocale: string,
 ): { tag: string; label: string }[] {
-  const supported = Intl.DateTimeFormat.supportedLocalesOf(ALL_BCP47_LOCALES);
-  const dn = new Intl.DisplayNames([displayLocale], { type: 'language' });
-  const regionDn = new Intl.DisplayNames([displayLocale], { type: 'region' });
-  const items = supported.map((tag) => {
-    const loc = new Intl.Locale(tag);
-    const lang = dn.of(loc.language) ?? loc.language;
-    const region = loc.region ? (regionDn.of(loc.region) ?? loc.region) : '';
-    const label = region ? `${lang} (${region}) — ${tag}` : `${lang} — ${tag}`;
-    return { tag, label };
-  });
-  items.sort((a, b) => a.label.localeCompare(b.label, displayLocale));
-  return items;
+  try {
+    const supported = Intl.DateTimeFormat.supportedLocalesOf(ALL_BCP47_LOCALES);
+    const dn = new Intl.DisplayNames([displayLocale], { type: 'language' });
+    const regionDn = new Intl.DisplayNames([displayLocale], { type: 'region' });
+    const items = supported.map((tag) => {
+      try {
+        const loc = new Intl.Locale(tag);
+        const lang = dn.of(loc.language) ?? loc.language;
+        const region = loc.region
+          ? (regionDn.of(loc.region) ?? loc.region)
+          : '';
+        const label = region
+          ? `${lang} (${region}) — ${tag}`
+          : `${lang} — ${tag}`;
+        return { tag, label };
+      } catch {
+        return { tag, label: tag };
+      }
+    });
+    items.sort((a, b) => a.label.localeCompare(b.label, displayLocale));
+    return items;
+  } catch {
+    return ALL_BCP47_LOCALES.map((tag) => ({ tag, label: tag }));
+  }
 }
 
 export const Route = createFileRoute('/settings')({
@@ -199,6 +217,74 @@ export const Route = createFileRoute('/settings')({
   }),
   component: SettingsPage,
 });
+
+function ProxyEndpointSection() {
+  const { proxyOriginOverride, setProxyOriginOverride } = useProxyOrigin();
+  const [draft, setDraft] = useState(proxyOriginOverride);
+  useEffect(() => {
+    setDraft(proxyOriginOverride);
+  }, [proxyOriginOverride]);
+  const unchanged = draft.trim() === proxyOriginOverride;
+
+  return (
+    <Section
+      title="Proxy endpoint"
+      action={
+        <Link to="/connect" className={SECTION_LINK_CLASS}>
+          <span>Open Connect</span>
+          <ArrowUpRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      }
+    >
+      <Card className="max-w-3xl">
+        <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-end sm:gap-2">
+          <div className="min-w-0 w-full sm:flex-1">
+            <Field
+              label="Proxy origin URL"
+              labelHelp="Defaults to this browser origin and is stored locally in your browser. Server bind sockets are configured under listener.proxy_addr below."
+            >
+              <input
+                type="url"
+                value={draft}
+                onChange={(e) => setDraft(e.target.value)}
+                placeholder={
+                  typeof window !== 'undefined'
+                    ? window.location.origin
+                    : 'https://proxy.example.com'
+                }
+                className={cx(INPUT_SM_CLASS, 'font-mono text-data')}
+              />
+            </Field>
+          </div>
+          <div className="flex w-full sm:w-auto items-center gap-2 max-sm:[&>button]:flex-1">
+            <Button
+              variant="secondary"
+              disabled={unchanged}
+              onClick={() => {
+                setProxyOriginOverride(draft.trim());
+                toast.success('Saved proxy origin for Connect');
+              }}
+            >
+              Save
+            </Button>
+            {proxyOriginOverride ? (
+              <Button
+                variant="ghost"
+                onClick={() => {
+                  setDraft('');
+                  setProxyOriginOverride('');
+                  toast.success('Reset to browser origin');
+                }}
+              >
+                Reset
+              </Button>
+            ) : null}
+          </div>
+        </CardBody>
+      </Card>
+    </Section>
+  );
+}
 
 function SettingsPage() {
   const configHistory = useConfigHistory();
@@ -253,9 +339,28 @@ function SettingsPage() {
       tech only, with no visible header block above the first section. */}
       <PageHeader title="Settings" />
 
+      <ProxyEndpointSection />
+
+      <ConfigEditorSection
+        history={editorHistory}
+        category={search.category}
+        field={search.field}
+        query={search.q}
+        onNavigate={handleEditorNavigate}
+      />
+
+      <ConfigHistorySection history={configHistory} collapsible />
+
       <Section
-        title="Localization"
-        subtitle="Locale and timezone for absolute timestamp display (stored locally in your browser)."
+        title={
+          <span className="inline-flex items-center gap-1.5">
+            Localization
+            <HelpIcon
+              label="Localization info"
+              text="Locale and timezone for absolute timestamp display (stored locally in your browser)."
+            />
+          </span>
+        }
       >
         <div>
           <div className="grid max-w-3xl gap-4 md:grid-cols-2">
@@ -292,39 +397,24 @@ function SettingsPage() {
         </div>
       </Section>
 
-      <ConfigEditorSection
-        history={editorHistory}
-        category={search.category}
-        field={search.field}
-        query={search.q}
-        onNavigate={handleEditorNavigate}
-      />
-
-      <ConfigHistorySection history={configHistory} />
-
-      <Section
-        title="Data & backups"
-        subtitle="Export resources stored in the cc-lb database."
-      >
-        <div>
-          <h3 className="text-title-card text-text">
-            Database resources snapshot
-          </h3>
-          <p className="mt-1 max-w-[70ch] text-body text-text-muted">
-            Download a JSON snapshot of upstreams, principals, plugins, and
-            chains stored in the database.
-          </p>
-          <Button
-            className="mt-4 max-md:h-11 max-md:w-full"
-            iconLeft={<Download className="w-4 h-4" />}
-            loading={downloadingDatabaseSnapshot}
-            onClick={handleDownloadDatabaseSnapshot}
-          >
-            {downloadingDatabaseSnapshot
-              ? 'Downloading...'
-              : 'Download database snapshot'}
-          </Button>
-        </div>
+      <Section title="Data & backups">
+        <Card className="max-w-3xl">
+          <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <p className="text-body-sm text-text-muted">
+              JSON snapshot of upstreams, principals, plugins, and chains.
+            </p>
+            <Button
+              className="shrink-0 max-sm:w-full"
+              iconLeft={<Download />}
+              loading={downloadingDatabaseSnapshot}
+              onClick={handleDownloadDatabaseSnapshot}
+            >
+              {downloadingDatabaseSnapshot
+                ? 'Downloading...'
+                : 'Download database snapshot'}
+            </Button>
+          </CardBody>
+        </Card>
       </Section>
     </PageContainer>
   );
@@ -380,76 +470,111 @@ interface ConfigHistoryQueryResult {
 
 function ConfigHistorySection({
   history,
+  collapsible = false,
 }: {
   history: ConfigHistoryQueryResult;
+  collapsible?: boolean;
 }) {
+  const [open, setOpen] = useState(!collapsible);
   const entries = history.data?.entries ?? [];
   const empty = !history.isError && !history.isLoading && !entries.length;
+  const showBody = open || history.isError;
   return (
-    <Section title="Saved config history" subtitle="Last 20 saved revisions">
-      {/* An empty history is a sentence, not a bordered box. */}
-      {empty ? (
-        <p
-          data-testid="config-history-slot"
-          className="text-body text-text-muted"
-        >
-          No saved config history available.
-        </p>
-      ) : (
-        <Card data-testid="config-history-slot">
-          {history.isError ? (
-            <div
-              role="alert"
-              className="flex flex-col items-center gap-3 px-4 py-6 text-center"
+    <Section
+      title="Saved config history"
+      subtitle={collapsible ? undefined : 'Last 20 saved revisions'}
+      action={
+        collapsible ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            aria-expanded={showBody}
+            iconRight={
+              <ChevronDown
+                className={cx(
+                  'size-3.5 transition-transform',
+                  showBody && 'rotate-180',
+                )}
+              />
+            }
+            onClick={() => setOpen((v) => !v)}
+          >
+            {showBody
+              ? 'Hide'
+              : history.isLoading
+                ? 'Show'
+                : `Show (${entries.length})`}
+          </Button>
+        ) : undefined
+      }
+    >
+      {!showBody ? null : (
+        <>
+          {/* An empty history is a sentence, not a bordered box. */}
+          {empty ? (
+            <p
+              data-testid="config-history-slot"
+              className="text-body text-text-muted"
             >
-              <p className="max-w-md text-body text-text-muted">
-                Saved config history could not be loaded. Restart status may be
-                incomplete until this request succeeds.
-              </p>
-              <Button
-                size="sm"
-                loading={history.isFetching}
-                onClick={() => void history.refetch()}
-              >
-                Retry history
-              </Button>
-            </div>
-          ) : history.isLoading || entries.length ? (
-            <Table>
-              <TableHead sticky={false}>
-                <tr>
-                  <TableHeadCell className="w-32">Revision</TableHeadCell>
-                  <TableHeadCell>Saved</TableHeadCell>
-                </tr>
-              </TableHead>
-              <tbody>
-                {history.isLoading
-                  ? HISTORY_LOADING_ROW_IDS.map((id) => (
-                      <TableRow key={id} dense aria-hidden="true">
-                        <TableCell>
-                          <Skeleton className="h-3 w-8" />
-                        </TableCell>
-                        <TableCell>
-                          <Skeleton className="h-3 w-24 max-w-full" />
-                        </TableCell>
-                      </TableRow>
-                    ))
-                  : entries.map((entry) => (
-                      <TableRow key={entry.revision} dense>
-                        <TableCell className="tabular-nums">
-                          {entry.revision}
-                        </TableCell>
-                        <TableCell className="text-text-muted">
-                          <RelativeTime
-                            ts={new Date(entry.saved_at_unix_secs * 1000)}
-                          />
-                        </TableCell>
-                      </TableRow>
-                    ))}
-              </tbody>
-            </Table>
-          ) : null}
-        </Card>
+              No saved config history available.
+            </p>
+          ) : (
+            <Card data-testid="config-history-slot">
+              {history.isError ? (
+                <div
+                  role="alert"
+                  className="flex flex-col items-center gap-3 px-4 py-6 text-center"
+                >
+                  <p className="max-w-md text-body text-text-muted">
+                    Saved config history could not be loaded. Restart status may
+                    be incomplete until this request succeeds.
+                  </p>
+                  <Button
+                    size="sm"
+                    loading={history.isFetching}
+                    onClick={() => void history.refetch()}
+                  >
+                    Retry history
+                  </Button>
+                </div>
+              ) : history.isLoading || entries.length ? (
+                <Table>
+                  <TableHead sticky={false}>
+                    <tr>
+                      <TableHeadCell className="w-32">Revision</TableHeadCell>
+                      <TableHeadCell>Saved</TableHeadCell>
+                    </tr>
+                  </TableHead>
+                  <tbody>
+                    {history.isLoading
+                      ? HISTORY_LOADING_ROW_IDS.map((id) => (
+                          <TableRow key={id} dense aria-hidden="true">
+                            <TableCell>
+                              <Skeleton className="h-3 w-8" />
+                            </TableCell>
+                            <TableCell>
+                              <Skeleton className="h-3 w-24 max-w-full" />
+                            </TableCell>
+                          </TableRow>
+                        ))
+                      : entries.map((entry) => (
+                          <TableRow key={entry.revision} dense>
+                            <TableCell className="tabular-nums">
+                              {entry.revision}
+                            </TableCell>
+                            <TableCell className="text-text-muted">
+                              <RelativeTime
+                                ts={new Date(entry.saved_at_unix_secs * 1000)}
+                              />
+                            </TableCell>
+                          </TableRow>
+                        ))}
+                  </tbody>
+                </Table>
+              ) : null}
+            </Card>
+          )}
+        </>
       )}
     </Section>
   );

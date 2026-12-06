@@ -118,15 +118,13 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     expect(longLead.value).toBe('400');
     expect(shortLead.getAttribute('min')).toBe('0');
     expect(longLead.getAttribute('min')).toBe('0');
+    expect(screen.getByText('Seconds (= 45s)')).toBeDefined();
+    expect(screen.getByText('Seconds (= 400s)')).toBeDefined();
     expect(
-      screen.getByText(
-        'Seconds. Renews 45s before an Anthropic 5m or OpenAI 30m cache expires.',
-      ),
+      screen.getByRole('button', { name: 'Renewal lead time · 5m / 30m info' }),
     ).toBeDefined();
     expect(
-      screen.getByText(
-        'Seconds. Renews 400s before an Anthropic 1h cache expires. OpenAI 12h retention is recorded, not renewed.',
-      ),
+      screen.getByRole('button', { name: 'Renewal lead time · 1h / 12h info' }),
     ).toBeDefined();
     expect(screen.queryByText(/5m TTL|1h TTL/)).toBeNull();
     expect(screen.getAllByText('Max renewals per session')[0]).toBeDefined();
@@ -135,10 +133,14 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     expect(screen.getAllByText('Snapshot max bytes')[0]).toBeDefined();
     expect(screen.getByText('= 250 KiB')).toBeDefined();
     expect(screen.getByText('Extra wait-for-user tools')).toBeDefined();
-    expect(screen.getByText('extra_wait_for_user_tools')).toBeDefined();
     expect(screen.getAllByPlaceholderText('Add tool...')[0]).toBeDefined();
+    expect(screen.getByText('Press Enter to add')).toBeDefined();
     expect(screen.getByText('Treat end of turn as ambiguous')).toBeDefined();
-    expect(screen.getByText('treat_end_turn_as_ambiguous')).toBeDefined();
+    expect(
+      screen.getByRole('button', {
+        name: 'Treat end of turn as ambiguous info',
+      }),
+    ).toBeDefined();
 
     expect(screen.getAllByText('Reset')[0]).toBeDefined();
     expect(screen.getAllByText('Save changes')[0]).toBeDefined();
@@ -152,16 +154,8 @@ describe('CacheKeepaliveSettingsDrawer', () => {
       expect(
         screen.getByLabelText('Renewal lead time · 1h / 12h'),
       ).toBeDefined();
-      expect(
-        screen.getByText(
-          'Seconds. Renews 45s before an Anthropic 5m or OpenAI 30m cache expires.',
-        ),
-      ).toBeDefined();
-      expect(
-        screen.getByText(
-          'Seconds. Renews 400s before an Anthropic 1h cache expires. OpenAI 12h retention is recorded, not renewed.',
-        ),
-      ).toBeDefined();
+      expect(screen.getByText('Seconds (= 45s)')).toBeDefined();
+      expect(screen.getByText('Seconds (= 400s)')).toBeDefined();
       expect(screen.queryByText(/5m TTL|1h TTL/)).toBeNull();
     };
 
@@ -294,16 +288,8 @@ describe('CacheKeepaliveSettingsDrawer', () => {
         ) as HTMLInputElement
       ).value,
     ).toBe('300');
-    expect(
-      screen.getByText(
-        'Seconds. Renews 10s before an Anthropic 5m or OpenAI 30m cache expires.',
-      ),
-    ).toBeDefined();
-    expect(
-      screen.getByText(
-        'Seconds. Renews 5m before an Anthropic 1h cache expires. OpenAI 12h retention is recorded, not renewed.',
-      ),
-    ).toBeDefined();
+    expect(screen.getByText('Seconds (= 10s)')).toBeDefined();
+    expect(screen.getByText('Seconds (= 5m)')).toBeDefined();
   });
 
   it('calls update mutation on save', async () => {
@@ -711,11 +697,7 @@ describe('CacheKeepaliveSettingsDrawer', () => {
     )[0] as HTMLInputElement;
     fireEvent.change(input, { target: { value: '' } });
     expect(input.value).toBe('');
-    expect(
-      within(dialog).getByText(
-        'Seconds. Renews — before an Anthropic 5m or OpenAI 30m cache expires.',
-      ),
-    ).toBeDefined();
+    expect(within(dialog).getByText('Seconds (= —)')).toBeDefined();
     fireEvent.click(
       within(dialog).getByRole('button', { name: 'Save changes' }),
     );
@@ -726,11 +708,7 @@ describe('CacheKeepaliveSettingsDrawer', () => {
 
     fireEvent.change(input, { target: { value: '0' } });
     expect(input.value).toBe('0');
-    expect(
-      within(dialog).getByText(
-        'Seconds. Renews 0s before an Anthropic 5m or OpenAI 30m cache expires.',
-      ),
-    ).toBeDefined();
+    expect(within(dialog).getByText('Seconds (= 0s)')).toBeDefined();
     fireEvent.click(
       within(dialog).getByRole('button', { name: 'Save changes' }),
     );

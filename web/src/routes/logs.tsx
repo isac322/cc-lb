@@ -418,7 +418,10 @@ function LogsPage() {
 
   const eventKindSelectOptions = useMemo<SelectOption[]>(
     () => [
-      { value: 'generation', label: 'All requests' },
+      {
+        value: 'generation',
+        label: 'All requests',
+      },
       ...REQUEST_EVENT_KINDS.map((kind) => ({
         value: kind,
         label: REQUEST_EVENT_KIND_LABELS[kind],
@@ -506,12 +509,12 @@ function LogsPage() {
           },
         ]
       : []),
-    ...(filters.status
+    ...(filters.status && filters.status !== 'errors'
       ? [
           {
             key: 'status' as const,
             label: 'Status',
-            value: filters.status === 'errors' ? 'Errors' : filters.status,
+            value: filters.status,
           },
         ]
       : []),
@@ -526,7 +529,7 @@ function LogsPage() {
               eventKindFilter === ALL_EVENT_KINDS
                 ? 'All kinds'
                 : eventKindFilter === 'generation'
-                  ? 'Generation requests'
+                  ? 'All requests'
                   : REQUEST_EVENT_KIND_LABELS[eventKindFilter],
           },
         ]
@@ -540,129 +543,145 @@ function LogsPage() {
     // scrolling inside the card. The overrides are `lg:` variants so they win
     // over FullPage's base classes; below `lg` the viewport is narrower anyway.
     <FullPage className="gap-3 lg:max-w-[90rem] lg:px-10">
-      <PageHeader
-        title="Logs"
-        description={
-          <span className="flex flex-wrap items-center gap-x-2">
-            <span>
-              Loaded {visibleRows.length} requests —{' '}
-              {effectiveTailing ? 'live tailing' : 'paged'}
-            </span>
-            {effectiveTailing &&
-            tailStatus !== 'live' &&
-            tailStatus !== 'idle' ? (
-              <span
-                className={cx(
-                  'inline-flex items-center gap-1.5 text-label',
-                  tailStatus === 'failed' || tailStatus === 'error'
-                    ? 'text-danger-text'
-                    : tailStatus === 'stale' || tailStatus === 'reconnecting'
-                      ? 'text-warn-text'
-                      : 'text-text-muted',
-                )}
-              >
-                {tailStatus === 'failed' ? (
-                  <AlertTriangle aria-hidden className="size-3.5" />
-                ) : (
-                  <span className={cx('status-dot', statusColor)} />
-                )}
-                {statusLabel}
-              </span>
-            ) : null}
-          </span>
-        }
-        actions={
-          <>
-            <BaseToggle
-              aria-label="Live tail logs"
-              // The neighbouring md secondary `Button` chrome (sizes, phone
-              // touch height, disabled look); only the pressed state adds a fill.
-              className={cx(
-                buttonClassName('secondary', 'md'),
-                'data-[pressed]:bg-panel-strong',
-              )}
-              onPressedChange={setUserRequestedTailing}
-              pressed={effectiveTailing}
-              disabled={filters.until_unix_secs != null}
-              title={
-                filters.until_unix_secs != null
-                  ? 'Live tail is off while the range has a fixed end. Extend the range to now to resume.'
-                  : undefined
-              }
-            >
-              <span
-                aria-hidden
-                className={cx(
-                  'status-dot',
-                  effectiveTailing === false ? 'neutral' : statusColor,
-                )}
-              />
-              Live tail
-            </BaseToggle>
-            <Button iconLeft={<RefreshCw />} onClick={refreshLogs}>
-              Refresh
-            </Button>
-            <Button iconLeft={<Download />} onClick={downloadJson}>
-              Export
-            </Button>
-          </>
-        }
-      />
+      <PageHeader title="Logs" />
       {/* Filters and the density strip sit on the ground; only the table
           keeps a flat surface. */}
       <div className="flex flex-col gap-3 shrink-0">
-        <div className="flex flex-wrap items-center gap-2">
-          <SegmentedControl<LogsPreset | 'custom'>
-            ariaLabel="Time range preset"
-            value={activePreset ?? 'custom'}
-            options={LOGS_PRESET_OPTIONS}
-            onChange={(preset) =>
-              stripRef.current?.applyPreset(
-                preset === 'all' || preset === 'custom'
-                  ? null
-                  : LOGS_PRESET_SECONDS[preset],
-              )
-            }
-          />
-          <Button
-            iconLeft={<SlidersHorizontal />}
-            aria-expanded={filtersOpen}
-            aria-controls={filterPanelId}
-            onClick={() => setFiltersOpen((open) => !open)}
-            className={filtersOpen ? 'bg-overlay-4' : undefined}
-          >
-            Filters
-            {panelFilterCount > 0 ? (
-              <span className="tabular-nums text-text-muted">
-                {panelFilterCount}
-              </span>
-            ) : null}
-          </Button>
-          {filterChips.map((chip) => (
-            <FilterChip
-              key={chip.key}
-              label={chip.label}
-              value={chip.value}
-              onRemove={() => setFilter(chip.key, '')}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2 max-md:w-full">
+            <SegmentedControl<LogsPreset | 'custom'>
+              ariaLabel="Time range preset"
+              className="max-md:flex max-md:w-full max-md:[&>button]:flex-1"
+              value={activePreset ?? 'custom'}
+              options={LOGS_PRESET_OPTIONS}
+              onChange={(preset) =>
+                stripRef.current?.applyPreset(
+                  preset === 'all' || preset === 'custom'
+                    ? null
+                    : LOGS_PRESET_SECONDS[preset],
+                )
+              }
             />
-          ))}
-          {hasCustomRange ? (
-            <FilterChip
-              label="Range"
-              value="Custom"
-              onRemove={() => stripRef.current?.applyPreset(null)}
-            />
-          ) : null}
-          {activeFilterCount > 0 ? (
             <Button
-              variant="ghost"
-              iconLeft={<X />}
-              onClick={() => navigate({ search: {}, resetScroll: false })}
+              iconLeft={<SlidersHorizontal />}
+              aria-expanded={filtersOpen}
+              aria-controls={filterPanelId}
+              onClick={() => setFiltersOpen((open) => !open)}
+              className={filtersOpen ? 'bg-overlay-4' : undefined}
             >
-              Clear
+              Filters
+              {panelFilterCount > 0 ? (
+                <span className="tabular-nums text-text-muted">
+                  {panelFilterCount}
+                </span>
+              ) : null}
             </Button>
-          ) : null}
+            <BaseToggle
+              aria-label="Errors only"
+              pressed={filters.status === 'errors'}
+              onPressedChange={(pressed) =>
+                setFilter('status', pressed ? 'errors' : '')
+              }
+              className={cx(
+                buttonClassName('secondary', 'md'),
+                'data-[pressed]:border-danger/60 data-[pressed]:bg-danger/10 data-[pressed]:text-danger-text',
+              )}
+            >
+              <AlertTriangle className="size-3.5" aria-hidden="true" />
+              Errors only
+            </BaseToggle>
+            {activeFilterCount > 0 ? (
+              <Button
+                variant="ghost"
+                iconLeft={<X />}
+                onClick={() => navigate({ search: {}, resetScroll: false })}
+              >
+                Clear
+              </Button>
+            ) : null}
+          </div>
+          <div className="ml-auto flex flex-wrap items-center gap-2 max-md:w-full max-md:justify-between">
+            <div className="flex items-center gap-2 text-caption tabular-nums text-text-faint">
+              <span>{visibleRows.length} loaded</span>
+              {effectiveTailing &&
+              tailStatus !== 'live' &&
+              tailStatus !== 'idle' ? (
+                <span
+                  className={cx(
+                    'inline-flex items-center gap-1.5 text-label',
+                    tailStatus === 'failed' || tailStatus === 'error'
+                      ? 'text-danger-text'
+                      : tailStatus === 'stale' || tailStatus === 'reconnecting'
+                        ? 'text-warn-text'
+                        : 'text-text-muted',
+                  )}
+                >
+                  {tailStatus === 'failed' ? (
+                    <AlertTriangle aria-hidden className="size-3.5" />
+                  ) : (
+                    <span className={cx('status-dot', statusColor)} />
+                  )}
+                  {statusLabel}
+                </span>
+              ) : null}
+            </div>
+            <span
+              aria-hidden="true"
+              className="hidden h-4 w-px bg-border lg:block"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <BaseToggle
+                aria-label="Live tail logs"
+                className={cx(
+                  buttonClassName('secondary', 'md'),
+                  'data-[pressed]:bg-panel-strong',
+                )}
+                onPressedChange={setUserRequestedTailing}
+                pressed={effectiveTailing}
+                disabled={filters.until_unix_secs != null}
+                title={
+                  filters.until_unix_secs != null
+                    ? 'Live tail is off while the range has a fixed end. Extend the range to now to resume.'
+                    : undefined
+                }
+              >
+                <span
+                  aria-hidden
+                  className={cx(
+                    'status-dot',
+                    effectiveTailing === false ? 'neutral' : statusColor,
+                  )}
+                />
+                Live tail
+              </BaseToggle>
+              <Button iconLeft={<RefreshCw />} onClick={refreshLogs}>
+                Refresh
+              </Button>
+              <Button iconLeft={<Download />} onClick={downloadJson}>
+                Export
+              </Button>
+            </div>
+          </div>
         </div>
+        {filterChips.length > 0 || hasCustomRange ? (
+          <div className="flex flex-wrap items-center gap-1.5">
+            {filterChips.map((chip) => (
+              <FilterChip
+                key={chip.key}
+                label={chip.label}
+                value={chip.value}
+                onRemove={() => setFilter(chip.key, '')}
+              />
+            ))}
+            {hasCustomRange ? (
+              <FilterChip
+                label="Range"
+                value="Custom"
+                onRemove={() => stripRef.current?.applyPreset(null)}
+              />
+            ) : null}
+          </div>
+        ) : null}
         <div
           id={filterPanelId}
           hidden={!filtersOpen}
@@ -817,14 +836,14 @@ function FilterChip({
   onRemove: () => void;
 }) {
   return (
-    <span className="inline-flex h-7 max-w-full items-center gap-1.5 rounded-sm bg-overlay-3 pl-2 pr-0.5 text-caption">
+    <span className="inline-flex h-7 max-md:h-8 max-w-full items-center gap-1.5 rounded-sm bg-overlay-3 pl-2 pr-0.5 text-caption">
       <span className="text-text-muted">{label}</span>
       <span className="min-w-0 truncate text-text">{value}</span>
       <button
         type="button"
         aria-label={`Remove ${label.toLowerCase()} filter`}
         onClick={onRemove}
-        className="inline-flex size-6 shrink-0 items-center justify-center rounded-sm text-text-faint hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+        className="relative inline-flex size-6 max-md:size-7 shrink-0 items-center justify-center rounded-sm text-text-faint after:absolute after:-inset-1 after:content-[''] hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
       >
         <X aria-hidden className="size-3.5" />
       </button>

@@ -8,6 +8,7 @@ import {
   usePrincipalWritePending,
   useUpdatePrincipalCacheKeepalive,
 } from '../../../lib/queries';
+import { HelpIcon } from '../../ui/HelpIcon';
 import {
   Button,
   cx,
@@ -378,7 +379,6 @@ export function CacheKeepaliveSettingsDrawer({
         <ToggleSwitch
           role="switch"
           label="Cache keepalive enabled"
-          description="Configure supported provider sessions for this principal. OpenAI Responses 30m renewal requires GPT-5.6+; 12h retention is recorded without read re-anchoring."
           aria-label="Cache keepalive enabled"
           checked={enabled}
           onChange={(e) => setEnabled(e.target.checked)}
@@ -390,7 +390,8 @@ export function CacheKeepaliveSettingsDrawer({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-5">
             <Field
               label="Renewal lead time · 5m / 30m"
-              hint={`Seconds. Renews ${formatSecs(lead5m)} before an Anthropic 5m or OpenAI 30m cache expires.`}
+              hint={`Seconds (= ${formatSecs(lead5m)})`}
+              labelHelp="Seconds before an Anthropic 5m or OpenAI 30m cache expires."
             >
               <input
                 type="number"
@@ -404,7 +405,8 @@ export function CacheKeepaliveSettingsDrawer({
 
             <Field
               label="Renewal lead time · 1h / 12h"
-              hint={`Seconds. Renews ${formatSecs(lead1h)} before an Anthropic 1h cache expires. OpenAI 12h retention is recorded, not renewed.`}
+              hint={`Seconds (= ${formatSecs(lead1h)})`}
+              labelHelp="Seconds before an Anthropic 1h cache expires (OpenAI 12h retention is recorded, not renewed)."
             >
               <input
                 type="number"
@@ -516,23 +518,18 @@ export function CacheKeepaliveSettingsDrawer({
               />
             </div>
             <span id={toolHintId} className="text-caption text-text-faint">
-              Press Enter to add a tool name. Config key{' '}
-              <code className="font-mono text-data">
-                extra_wait_for_user_tools
-              </code>
+              Press Enter to add
             </span>
           </div>
 
           <ToggleSwitch
             role="switch"
             label="Treat end of turn as ambiguous"
-            description={
-              <>
-                Config key{' '}
-                <code className="font-mono text-data">
-                  treat_end_turn_as_ambiguous
-                </code>
-              </>
+            labelHelp={
+              <HelpIcon
+                label="Treat end of turn as ambiguous info"
+                text="Marks turns ending without explicit tool calls as ambiguous when classifying idle gaps (config key: treat_end_turn_as_ambiguous)."
+              />
             }
             aria-label="Treat end of turn as ambiguous"
             checked={treatAmbiguous}
@@ -542,7 +539,7 @@ export function CacheKeepaliveSettingsDrawer({
           <ToggleSwitch
             role="switch"
             label="OpenAI Responses GPT-5.6+ keepalive"
-            description="Opt in to cost-aware 30m prompt-cache read refreshes for OpenAI Responses only. A 12h retention is recorded without read re-anchoring and is not periodically renewed. Off by default."
+            description="Renew 30m OpenAI Responses caches (12h retention is tracked only)."
             aria-label="OpenAI Responses GPT-5.6+ keepalive"
             checked={openaiResponsesEnabled}
             onChange={(e) => setOpenaiResponsesEnabled(e.target.checked)}

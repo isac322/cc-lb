@@ -78,9 +78,9 @@ describe('ApiUsageCard month strip and toolbar', () => {
     expect(
       strip.compareDocumentPosition(range) & Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
-    // The controls share the chart block with the legend, under the strip.
-    const legend = within(card).getByTestId('api-usage-legend-slot');
-    expect(legend.parentElement?.contains(range)).toBe(true);
+    // The controls sit in the toolbar under the strip; empty chart omits legend slot.
+    expect(within(card).queryByTestId('api-usage-legend-slot')).toBeNull();
+    expect(strip.nextElementSibling?.contains(range)).toBe(true);
     expect(within(card).queryByText('Estimated')).toBeNull();
   });
 
@@ -103,7 +103,10 @@ describe('ApiUsageCard month strip and toolbar', () => {
     );
     const card = screen.getByTestId('api-usage-card');
     expect(within(card).getByText('Estimated')).toBeDefined();
-    expect(card.textContent).toContain('Estimated from cc-lb traffic');
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(screen.getByText('Estimated from cc-lb traffic')).toBeDefined();
     // The fix sentence lives only in Access.
     expect(card.textContent).not.toContain('org role');
     fireEvent.click(
@@ -147,7 +150,10 @@ describe('ApiUsageCard month strip and toolbar', () => {
       />,
     );
     const card = screen.getByTestId('api-usage-card');
-    expect(card.textContent).toContain('Estimated from cc-lb traffic');
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(screen.getByText('Estimated from cc-lb traffic')).toBeDefined();
     expect(
       within(card).queryByRole('button', { name: 'Get reported usage' }),
     ).toBeNull();
@@ -164,9 +170,14 @@ describe('ApiUsageCard month strip and toolbar', () => {
       />,
     );
     const card = screen.getByTestId('api-usage-card');
-    expect(card.textContent).toContain(
-      'Real usage needs api.anthropic.com Admin API access.',
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        /Real usage needs api\.anthropic\.com Admin API access\./,
+      ),
+    ).toBeDefined();
     expect(card.textContent).not.toContain("cc-lb's request log");
   });
 
@@ -202,10 +213,13 @@ describe('ApiUsageCard month strip and toolbar', () => {
     const card = screen.getByTestId('api-usage-card');
     expect(card.textContent).toContain('48.2M');
     expect(card.textContent).toContain('Not refreshed');
-    expect(card.textContent).toContain(
-      'Tokens reported by Anthropic · not refreshed',
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
-    expect(card.textContent).not.toContain('updates about every 5 min');
+    expect(
+      screen.getByText('Tokens reported by Anthropic · not refreshed'),
+    ).toBeDefined();
+    expect(screen.queryByText('updates about every 5 min')).toBeNull();
     const alerts = within(card).getAllByRole('alert');
     expect(alerts).toHaveLength(1);
     expect(alerts[0]?.textContent).toContain(

@@ -36,6 +36,19 @@ const Component = Route.options.component as ComponentType;
 
 vi.mock('@tanstack/react-router', async () => ({
   ...(await vi.importActual('@tanstack/react-router')),
+  Link: ({
+    children,
+    to,
+    ...rest
+  }: {
+    children: React.ReactNode;
+    to?: string;
+    [key: string]: unknown;
+  }) => (
+    <a href={typeof to === 'string' ? to : '#'} {...rest}>
+      {children}
+    </a>
+  ),
   useNavigate: () => vi.fn(),
 }));
 vi.mock('../lib/queries', async () => ({

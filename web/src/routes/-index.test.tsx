@@ -1760,7 +1760,7 @@ describe('Overview pool quota usage', () => {
       screen
         .getAllByRole('heading', { level: 2 })
         .map((heading) => heading.textContent),
-    ).toEqual(['Usage', 'Upstreams', 'Latest requests (any time)']);
+    ).toEqual(['Usage', 'Upstreams', 'Latest requests']);
     const group = screen.getByRole('region', { name: 'Usage' });
     expect(
       within(group)
@@ -2301,9 +2301,7 @@ describe('Overview loading geometry', () => {
         .getAttribute('href'),
     ).toBe('/principals?selectedId=principal-01');
     expect(within(group).queryByText(/others/)).toBeNull();
-    expect(
-      within(group).getByText('3 principals had no requests in the last 24h'),
-    ).toBeDefined();
+    expect(within(group).getByText('3 idle principals')).toBeDefined();
     expect(
       within(group).queryByRole('searchbox', {
         name: 'Filter principals by name',
@@ -3141,7 +3139,7 @@ describe('Overview KPI details', () => {
     expect(tokensValue.title).toBe('1,980 tokens');
     expect(tokensValue.textContent).toContain('1,980 tokens');
     expect(screen.getByTestId('overview-kpi-tokens-legend').textContent).toBe(
-      'Tokens 2.0kCache miss 44.4%',
+      'TotalCache miss 44.4%',
     );
     // The legend carries the cache-miss figure; no second line repeats it.
     expect(tokensTile.querySelector('[data-slot="sub"]')).toBeNull();

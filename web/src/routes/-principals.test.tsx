@@ -40,6 +40,19 @@ vi.mock('@tanstack/react-router', async () => {
   const actual = await vi.importActual('@tanstack/react-router');
   return {
     ...actual,
+    Link: ({
+      children,
+      to,
+      ...rest
+    }: {
+      children: React.ReactNode;
+      to?: string;
+      [key: string]: unknown;
+    }) => (
+      <a href={typeof to === 'string' ? to : '#'} {...rest}>
+        {children}
+      </a>
+    ),
     useNavigate: () => navigateMock,
   };
 });
@@ -370,7 +383,11 @@ test('pending principals keep the mobile list, desktop detail shell, and shared 
   expect(detailPane?.className).toContain('hidden');
   expect(detailPane?.className).toContain('md:flex');
   expect(detailShell.querySelectorAll('[data-detail-section]')).toHaveLength(7);
-  expect(detailShell.querySelector('details')).toBeNull();
+  // Collapsible Public OpenAI compatibility skeleton starts collapsed.
+  expect(detailShell.querySelectorAll('details')).toHaveLength(1);
+  expect(detailShell.querySelector('details')?.hasAttribute('open')).toBe(
+    false,
+  );
   expect(detailShell.querySelectorAll('.skeleton').length).toBeGreaterThan(40);
 
   loadingView.unmount();
@@ -402,12 +419,12 @@ test('principal detail reads keepalive to access with every section expanded', (
       ?.textContent?.trim(),
   );
   expect(sectionTitles).toEqual([
-    'Cache keepalive',
+    'Cache keepaliveOff',
     'Provider consumption',
-    'Recent requests',
+    'Recent requestsLive',
     'Router',
     'Shape',
-    'API keys',
+    'Proxy keys',
     'Federated identities',
     'Access',
   ]);
@@ -617,7 +634,7 @@ test.each(['openai_api_key', 'openai_oauth'] as const)(
     } as never);
     renderPrincipalDetail();
     expect(
-      screen.getByRole('heading', { name: 'Cache keepalive' }),
+      screen.getByRole('heading', { name: /^Cache keepalive/ }),
     ).toBeDefined();
     expect(screen.getByRole('button', { name: 'Sessions' })).toBeDefined();
     expect(screen.getByRole('button', { name: 'Settings' })).toBeDefined();
@@ -640,7 +657,7 @@ test('principal detail follows the effective provider scope for keepalive', () =
   } as never);
   renderPrincipalDetail();
   expect(
-    screen.getByRole('heading', { name: 'Cache keepalive' }),
+    screen.getByRole('heading', { name: /^Cache keepalive/ }),
   ).toBeDefined();
 });
 test('principal detail hides keepalive when the active scope excludes capable upstreams', () => {
@@ -657,7 +674,9 @@ test('principal detail hides keepalive when the active scope excludes capable up
     providers: ['openai'],
   } as never);
   renderPrincipalDetail();
-  expect(screen.queryByRole('heading', { name: 'Cache keepalive' })).toBeNull();
+  expect(
+    screen.queryByRole('heading', { name: /^Cache keepalive/ }),
+  ).toBeNull();
 });
 
 test.each(['gemini_api_key', 'gemini_oauth'] as const)(
@@ -670,10 +689,10 @@ test.each(['gemini_api_key', 'gemini_oauth'] as const)(
     } as never);
     renderPrincipalDetail();
     expect(
-      screen.queryByRole('heading', { name: 'Cache keepalive' }),
+      screen.queryByRole('heading', { name: /^Cache keepalive/ }),
     ).toBeNull();
     expect(
-      screen.getByRole('heading', { name: 'Recent requests' }),
+      screen.getByRole('heading', { name: /^Recent requests/ }),
     ).toBeDefined();
   },
 );
@@ -693,7 +712,9 @@ test('principal detail hides keepalive when no allowed upstream can provide it',
     isPending: false,
   } as never);
   renderPrincipalDetail(selected);
-  expect(screen.queryByRole('heading', { name: 'Cache keepalive' })).toBeNull();
+  expect(
+    screen.queryByRole('heading', { name: /^Cache keepalive/ }),
+  ).toBeNull();
 });
 
 test('recent requests scope the shared feed and preserve container-fit columns', () => {
@@ -757,17 +778,17 @@ test('API key loading keeps the table header and per-column skeleton rows', () =
     <ApiKeysCard principal={principal} />,
   );
 
-  expect(screen.queryByText('No API keys issued.')).toBeNull();
+  expect(screen.queryByText('No proxy keys issued.')).toBeNull();
   const slot = screen.getByTestId('api-keys-table-slot');
   expect(slot.className).toContain('min-h-32');
-  expect(slot.querySelectorAll('thead th')).toHaveLength(8);
+  expect(slot.querySelectorAll('thead th')).toHaveLength(7);
   const rows = slot.querySelectorAll('tbody tr');
   expect(rows).toHaveLength(3);
   for (const row of rows) {
     expect(row.getAttribute('aria-hidden')).toBe('true');
     expect(row.className).toContain('border-row');
-    expect(row.querySelectorAll('td')).toHaveLength(8);
-    expect(row.querySelectorAll('.skeleton')).toHaveLength(8);
+    expect(row.querySelectorAll('td')).toHaveLength(7);
+    expect(row.querySelectorAll('.skeleton')).toHaveLength(7);
   }
   expect(container.textContent).not.toContain('—');
 });
@@ -1530,6 +1551,9 @@ test('create pending locks the modal draft and dismissal controls', () => {
   fireEvent.change(within(dialog).getByPlaceholderText('engineering-shared'), {
     target: { value: 'engineering' },
   });
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: /Default limits/ }),
+  );
   fireEvent.click(within(dialog).getByRole('button', { name: 'Add limit' }));
   const createButton = within(dialog).getByRole('button', { name: 'Create' });
   fireEvent.click(createButton);
@@ -1979,9 +2003,9 @@ test('API-key issue pending locks actions, ignores dismissal, and submits once',
   const view = renderPrincipalDetail(principal);
 
   fireEvent.click(
-    cardNamed('API keys').getByRole('button', { name: 'Issue key' }),
+    cardNamed('Proxy keys').getByRole('button', { name: 'Issue key' }),
   );
-  let dialog = screen.getByRole('dialog', { name: 'Issue API key' });
+  let dialog = screen.getByRole('dialog', { name: 'Issue proxy key' });
   fireEvent.change(within(dialog).getByRole('textbox'), {
     target: { value: 'ci' },
   });
@@ -1996,7 +2020,7 @@ test('API-key issue pending locks actions, ignores dismissal, and submits once',
   } as never);
   view.rerender(withProviders(<Component />));
 
-  dialog = screen.getByRole('dialog', { name: 'Issue API key' });
+  dialog = screen.getByRole('dialog', { name: 'Issue proxy key' });
   const issuing = within(dialog).getByRole('button', { name: 'Issuing...' });
   expect(issuing.hasAttribute('disabled')).toBe(true);
   expect(issuing.getAttribute('aria-busy')).toBe('true');
@@ -2021,7 +2045,7 @@ test('API-key issue pending locks actions, ignores dismissal, and submits once',
   fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
 
   expect(mutate).toHaveBeenCalledTimes(1);
-  expect(screen.getByRole('dialog', { name: 'Issue API key' })).toBeDefined();
+  expect(screen.getByRole('dialog', { name: 'Issue proxy key' })).toBeDefined();
 });
 
 test('issued API-key plaintext cannot be dismissed until Done', () => {
@@ -2045,29 +2069,35 @@ test('issued API-key plaintext cannot be dismissed until Done', () => {
   renderPrincipalDetail(principal);
 
   fireEvent.click(
-    cardNamed('API keys').getByRole('button', { name: 'Issue key' }),
+    cardNamed('Proxy keys').getByRole('button', { name: 'Issue key' }),
   );
-  const issueDialog = screen.getByRole('dialog', { name: 'Issue API key' });
+  const issueDialog = screen.getByRole('dialog', { name: 'Issue proxy key' });
   fireEvent.click(within(issueDialog).getByRole('button', { name: 'Issue' }));
 
-  const dialog = screen.getByRole('dialog', { name: 'API key issued' });
+  const dialog = screen.getByRole('dialog', { name: 'Proxy key issued' });
   expect(within(dialog).getByText('cc-secret-once')).toBeDefined();
   const close = within(dialog).getByRole('button', { name: 'Close dialog' });
   expect(close.hasAttribute('disabled')).toBe(true);
   expect(close.getAttribute('aria-disabled')).toBe('true');
 
   fireEvent.click(close);
-  expect(screen.getByRole('dialog', { name: 'API key issued' })).toBeDefined();
+  expect(
+    screen.getByRole('dialog', { name: 'Proxy key issued' }),
+  ).toBeDefined();
   fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
-  expect(screen.getByRole('dialog', { name: 'API key issued' })).toBeDefined();
+  expect(
+    screen.getByRole('dialog', { name: 'Proxy key issued' }),
+  ).toBeDefined();
   const backdrop = document.querySelector('.bg-modal-backdrop');
   expect(backdrop).toBeInstanceOf(HTMLElement);
   fireEvent.click(backdrop as HTMLElement);
-  expect(screen.getByRole('dialog', { name: 'API key issued' })).toBeDefined();
+  expect(
+    screen.getByRole('dialog', { name: 'Proxy key issued' }),
+  ).toBeDefined();
   expect(screen.getByText('cc-secret-once')).toBeDefined();
 
   fireEvent.click(within(dialog).getByRole('button', { name: 'Done' }));
-  expect(screen.queryByRole('dialog', { name: 'API key issued' })).toBeNull();
+  expect(screen.queryByRole('dialog', { name: 'Proxy key issued' })).toBeNull();
   expect(screen.queryByText('cc-secret-once')).toBeNull();
 });
 
@@ -2093,13 +2123,13 @@ test('API-key revoke pending preserves confirmation and locks row action', () =>
     isPending: false,
   } as never);
   const view = renderPrincipalDetail(principal);
-  const apiKeysCard = cardNamed('API keys');
+  const apiKeysCard = cardNamed('Proxy keys');
   const revokeButton = apiKeysCard.getByRole('button', {
     name: 'Revoke key CI (key-1)',
   });
 
   fireEvent.click(revokeButton);
-  let dialog = screen.getByRole('alertdialog', { name: 'Revoke API key?' });
+  let dialog = screen.getByRole('alertdialog', { name: 'Revoke proxy key?' });
   fireEvent.click(within(dialog).getByRole('button', { name: 'Revoke' }));
   expect(mutate).toHaveBeenCalledTimes(1);
 
@@ -2110,7 +2140,7 @@ test('API-key revoke pending preserves confirmation and locks row action', () =>
   view.rerender(withProviders(<Component />));
 
   expect(revokeButton.hasAttribute('disabled')).toBe(true);
-  dialog = screen.getByRole('alertdialog', { name: 'Revoke API key?' });
+  dialog = screen.getByRole('alertdialog', { name: 'Revoke proxy key?' });
   expect(
     within(dialog)
       .getByRole('button', { name: 'Cancel' })
@@ -2122,7 +2152,7 @@ test('API-key revoke pending preserves confirmation and locks row action', () =>
 
   fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
   expect(
-    screen.getByRole('alertdialog', { name: 'Revoke API key?' }),
+    screen.getByRole('alertdialog', { name: 'Revoke proxy key?' }),
   ).toBeDefined();
 });
 
@@ -2295,7 +2325,9 @@ test('LimitsEditor displays 7-day hint and clamps window_secs above 604,800', ()
   const defaultLimits = cardNamed('Default limits');
   fireEvent.click(defaultLimits.getByRole('button', { name: 'Edit' }));
 
-  expect(defaultLimits.getByText('Max 7d (604,800s)')).toBeDefined();
+  expect(
+    defaultLimits.getByRole('button', { name: 'Window (sec) info' }),
+  ).toBeDefined();
   const [windowInput] = defaultLimits.getAllByRole(
     'textbox',
   ) as HTMLInputElement[];

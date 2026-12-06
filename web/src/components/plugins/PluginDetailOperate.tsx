@@ -31,16 +31,16 @@ export function PluginDetailOperate({
     );
   };
 
+  if (plugin.is_builtin) {
+    return null;
+  }
+
   return (
     <Section title="Manage this plugin">
-      <div className="space-y-8">
+      <div className="space-y-5">
         <div>
           <h3 className="text-title-card text-text">Label</h3>
-          {plugin.is_builtin ? (
-            <p className="mt-1 text-body text-text-muted">
-              Built-in plugins cannot be edited or deleted.
-            </p>
-          ) : isEditingLabel ? (
+          {isEditingLabel ? (
             // Phones: the input takes its own full-width row with Save and
             // Cancel under it; from `sm` all three share one row.
             <div
@@ -94,25 +94,12 @@ export function PluginDetailOperate({
             </div>
           )}
         </div>
-        <div>
-          <h3 className="text-title-card text-text">Health</h3>
-          <p className="mt-1 text-body text-text-muted">
-            Health metrics for individual plugins are not yet available in the
-            dashboard. Available Prometheus metrics:
-          </p>
-          <ul className="mt-2 space-y-1 font-mono text-data text-text-muted break-all">
-            <li>cc_lb_plugin_call_duration_seconds{'{plugin,hook}'}</li>
-            <li>cc_lb_plugin_trap_total{'{plugin,hook,phase}'}</li>
-          </ul>
+        <div className="border-t border-row pt-4">
+          <Button variant="danger" size="sm" onClick={onDelete}>
+            <Trash2 aria-hidden="true" strokeWidth={1.75} />
+            Delete plugin
+          </Button>
         </div>
-        {!plugin.is_builtin && (
-          <div>
-            <Button variant="danger" size="sm" onClick={onDelete}>
-              <Trash2 aria-hidden="true" strokeWidth={1.75} />
-              Delete plugin
-            </Button>
-          </div>
-        )}
       </div>
     </Section>
   );

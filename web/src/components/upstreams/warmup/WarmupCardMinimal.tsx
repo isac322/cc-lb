@@ -1,4 +1,4 @@
-import { ChevronRight, HelpCircle, History, Zap } from 'lucide-react';
+import { ChevronRight, History, Zap } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { windowLabel } from '../../../lib/api';
@@ -29,11 +29,12 @@ import {
   type WarmupLaneSummary,
 } from '../../../lib/queries';
 import { DetailRow, DetailRows, DetailSection } from '../../ui/DetailPane';
+import { HelpIcon } from '../../ui/HelpIcon';
 import {
   Button,
+  buttonClassName,
   ConfirmDialog,
   cx,
-  Hint,
   SegmentedControl,
   Skeleton,
   StatusBadge,
@@ -101,35 +102,14 @@ function currentRevisionFromError(err: unknown): number | null {
   return Number.isFinite(current) ? current : null;
 }
 
-function HelpIcon({
-  label,
-  text,
-}: {
-  readonly label: string;
-  readonly text: string;
-}) {
-  return (
-    <Hint
-      label={
-        <span className="block max-w-72 whitespace-normal leading-5">
-          {text}
-        </span>
-      }
-      side="top"
-    >
-      <button
-        type="button"
-        aria-label={label}
-        className="relative inline-flex h-4 w-4 max-md:h-11 max-md:w-11 max-md:-my-3.5 cursor-help items-center justify-center rounded-sm text-text-faint transition-colors hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-      >
-        <HelpCircle className="h-3.5 w-3.5" />
-      </button>
-    </Hint>
-  );
-}
-
 function WarmupHelpHover() {
-  return <HelpIcon label="Warm-up help" text={COPY.helpText} />;
+  return (
+    <HelpIcon
+      label="Warm-up help"
+      text={COPY.helpText}
+      touchTarget="comfortable"
+    />
+  );
 }
 
 function ShapePluginHelpHover() {
@@ -137,6 +117,7 @@ function ShapePluginHelpHover() {
     <HelpIcon
       label="Shape plugin help"
       text="The shape plugin transforms the provider's small native warm-up request before OAuth signing. Only plugins with a shape hook for this provider are offered."
+      touchTarget="comfortable"
     />
   );
 }
@@ -206,7 +187,7 @@ function NextRunValue({
     <div className="flex flex-col gap-1">
       <span className="text-label text-text-faint">Next run</span>
       <div
-        className="flex min-h-5 max-md:min-h-10 items-center text-body-sm text-text"
+        className="flex min-h-5 items-center text-body text-text"
         data-testid={testId}
       >
         {pending ? (
@@ -241,7 +222,7 @@ function LastRunValue({
     <div className="flex flex-col gap-1">
       <span className="text-label text-text-faint">Last run</span>
       <div
-        className="flex min-h-5 max-md:min-h-10 items-center text-body-sm text-text"
+        className="flex min-h-5 items-center text-body text-text"
         data-testid={testId}
       >
         {pending ? (
@@ -708,18 +689,20 @@ function WarmupCardMinimalInner({
   }
 
   const headerTitle = (
-    <span className="flex items-center gap-2">
-      <span>Warm-up</span>
-      <WarmupHelpHover />
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <span className="inline-flex items-center gap-1.5">
+        <span>Warm-up</span>
+        <WarmupHelpHover />
+      </span>
       <span
-        className="ml-1 inline-flex min-h-5 w-24 items-center"
+        className="inline-flex min-h-5 items-center"
         data-testid="warmup-status-value"
       >
         {summaryPending &&
         upstream.enabled &&
         upstream.warmup_enabled &&
         !credentialRequiresReconnect ? (
-          <Skeleton className="h-4 w-full rounded-sm" />
+          <Skeleton className="h-4 w-16 rounded-sm" />
         ) : (
           <StatusBadge tone={statusTone} label={statusLabel} />
         )}
@@ -728,7 +711,7 @@ function WarmupCardMinimalInner({
   );
 
   const headerActions = (
-    <div className="flex items-center gap-2">
+    <div className="flex flex-wrap items-center gap-2">
       <Button
         size="sm"
         data-testid="warmup-fire-now"
@@ -789,11 +772,6 @@ function WarmupCardMinimalInner({
         tabIndex={-1}
         className="outline-none"
         title={headerTitle}
-        description={
-          upstream.kind === 'gemini_oauth'
-            ? COPY.geminiCardSubtitle
-            : COPY.cardSubtitle
-        }
         action={headerActions}
       >
         <div className="space-y-4">
@@ -805,22 +783,6 @@ function WarmupCardMinimalInner({
               className={WARN_PANEL_CLASS}
             >
               {COPY.staleRevisionHint}
-            </div>
-          )}
-
-          {!upstream.warmup_enabled && (
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-sm bg-overlay-2 px-3 py-2">
-              <span className="text-body-sm text-text-muted">
-                Warmup disabled — re-enable to schedule new attempts
-              </span>
-              <Button
-                size="sm"
-                data-testid="warmup-enable-btn"
-                onClick={handleToggle}
-                disabled={settingsPending}
-              >
-                {COPY.enableButtonLabel}
-              </Button>
             </div>
           )}
 
@@ -884,30 +846,43 @@ function WarmupCardMinimalInner({
               </div>
             )}
 
-            {/* Phones stack the label over a full-width picker; beside it the
-                picker would squeeze to a truncated sliver at 360px. */}
-            <div
-              className="flex min-h-7 items-center justify-between gap-3 max-md:flex-col max-md:items-stretch max-md:gap-1.5"
-              data-testid="warmup-plugin-row"
-            >
-              <span className="inline-flex shrink-0 items-center gap-1.5 text-body-sm text-text-muted">
-                Shape plugin
-                <ShapePluginHelpHover />
-              </span>
-              <div className="flex flex-wrap items-center justify-end gap-2 max-md:w-full max-md:flex-col max-md:items-stretch">
+            <DetailRows data-testid="warmup-plugin-row">
+              <DetailRow
+                label={
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>Shape plugin</span>
+                    <ShapePluginHelpHover />
+                  </span>
+                }
+                action={
+                  pluginSnapshot ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      data-testid="warmup-config-button"
+                      onClick={() => setConfigOpen(true)}
+                    >
+                      View plugin config
+                    </Button>
+                  ) : undefined
+                }
+              >
                 {pluginRegistryPending ? (
                   <Skeleton className="h-8 w-48 rounded-sm" />
                 ) : shapePlugins.length === 0 &&
                   !upstream.warmup_dialect_plugin ? (
-                  <div className="text-body-sm text-text-muted">
-                    <span>{COPY.noShapePluginsAvailable}</span>{' '}
+                  <span className="inline-flex flex-wrap items-center gap-1.5 text-body-sm text-text-muted">
+                    <span>None ·</span>
                     <a
                       href="/plugins"
-                      className="max-md:relative max-md:inline-flex max-md:min-h-10 max-md:items-center max-md:px-2 max-md:-mx-2 rounded-sm text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                      className={cx(
+                        buttonClassName('ghost', 'sm'),
+                        'text-accent-text hover:text-accent-text',
+                      )}
                     >
                       Plugins
                     </a>
-                  </div>
+                  </span>
                 ) : (
                   <div className="w-56 max-w-full min-w-0 max-md:w-full">
                     <Select
@@ -939,40 +914,32 @@ function WarmupCardMinimalInner({
                     />
                   </div>
                 )}
-                {pluginSnapshot && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    data-testid="warmup-config-button"
-                    onClick={() => setConfigOpen(true)}
-                  >
-                    View plugin config
-                  </Button>
-                )}
-              </div>
-            </div>
+              </DetailRow>
+            </DetailRows>
 
-            <div className="min-h-12" data-testid="warmup-failure-slot">
-              {summaryPending ? (
-                <Skeleton className="h-12 w-full rounded-sm" />
-              ) : summaryQ.isError ? (
-                <p className="text-body-sm text-danger-text">
-                  Warm-up status could not be loaded. Refresh this page to try
-                  again.
-                </p>
-              ) : failures.length > 0 ? (
-                <div className="flex flex-col gap-2">
-                  {failures.map(({ lane, attempt }) => (
-                    <FailurePanel
-                      key={lane ?? 'primary'}
-                      attempt={attempt}
-                      lane={lane}
-                      credentialNoticeShown={credentialNoticeShown}
-                    />
-                  ))}
-                </div>
-              ) : null}
-            </div>
+            {(summaryPending || summaryQ.isError || failures.length > 0) && (
+              <div data-testid="warmup-failure-slot">
+                {summaryPending ? (
+                  <Skeleton className="h-12 w-full rounded-sm" />
+                ) : summaryQ.isError ? (
+                  <p className="text-body-sm text-danger-text">
+                    Warm-up status could not be loaded. Refresh this page to try
+                    again.
+                  </p>
+                ) : failures.length > 0 ? (
+                  <div className="flex flex-col gap-2">
+                    {failures.map(({ lane, attempt }) => (
+                      <FailurePanel
+                        key={lane ?? 'primary'}
+                        attempt={attempt}
+                        lane={lane}
+                        credentialNoticeShown={credentialNoticeShown}
+                      />
+                    ))}
+                  </div>
+                ) : null}
+              </div>
+            )}
 
             {(leasePanels.length > 0 || errorPanels.length > 0) && (
               <div className="flex flex-col gap-2">

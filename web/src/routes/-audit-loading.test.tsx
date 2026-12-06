@@ -207,7 +207,7 @@ test('audit shows writes by default and one click switches to all actions', () =
     'Principal key issuedprincipal_key_issue',
   ]);
   expect(screen.getByTestId('audit-summary').textContent).toBe(
-    'Showing 1 write of 3 loaded entries',
+    '1 write · 3 loaded',
   );
 
   fireEvent.click(screen.getByRole('radio', { name: 'All' }));
@@ -263,17 +263,20 @@ test('audit rows open their entry from the keyboard and name entities', async ()
   expect(row?.cells[3]?.textContent).toBe('2 fields: weight, enabled');
   expect(row?.cells[5]?.textContent).toBe('200/upstreams/example-upstream');
 
-  const open = within(row as HTMLElement).getByRole('button', {
-    name: /^Open Upstream updated entry from /,
-  });
-  open.focus();
+  const targetRow = row as HTMLElement;
+  targetRow.focus();
   await user.keyboard('{Enter}');
 
   const dialog = screen.getByRole('dialog', { name: 'Upstream updated' });
   expect(dialog.textContent).toContain('upstream_update');
-  expect(dialog.textContent).toContain(
-    'This entry records which fields changed, not their previous or new values.',
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: 'Recorded details scope' }),
   );
+  expect(
+    await screen.findByText(
+      'This entry records which fields changed, not their previous or new values.',
+    ),
+  ).toBeDefined();
   expect(dialog.textContent).toContain(
     `example-upstream (${upstreamId.slice(0, 8)})`,
   );
@@ -380,7 +383,7 @@ test('audit preserves duplicate request-id events across filter result transitio
   const expectAuditRows = (expectedActions: readonly string[]) => {
     const dataRows = tableRows();
     expect(screen.getByTestId('audit-summary').textContent).toContain(
-      `Showing ${expectedActions.length} writes`,
+      `${expectedActions.length} writes`,
     );
     expect(dataRows).toHaveLength(expectedActions.length);
     expect(

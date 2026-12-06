@@ -2,6 +2,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { usePluginRegistry, useUploadWasm } from '../../lib/queries';
 import { Route } from '../../routes/plugins';
+import { HelpIcon } from '../ui/HelpIcon';
 import {
   Badge,
   Button,
@@ -154,16 +155,22 @@ export function PluginsPage() {
   return (
     <PageContainer>
       {detailLoading || detailError || selectedPlugin ? (
-        <div>
+        <div className="-mb-4 space-y-1 [&_header]:mb-0">
           <BackToCatalogLink onBack={backToCatalog} />
           <PageHeader
             title={
               selectedPlugin ? (
-                <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
                   <span className="break-all">{selectedPlugin.name}</span>
-                  {selectedPlugin.is_builtin && (
-                    <Badge tone="neutral">Built-in</Badge>
-                  )}
+                  {selectedPlugin.is_builtin ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <Badge tone="neutral">Built-in</Badge>
+                      <HelpIcon
+                        label="Built-in plugin"
+                        text="Built-in plugins cannot be edited or deleted."
+                      />
+                    </span>
+                  ) : null}
                 </span>
               ) : detailError ? (
                 'Plugins'
@@ -196,26 +203,17 @@ export function PluginsPage() {
       ) : selectedPlugin ? (
         <PluginDetail plugin={selectedPlugin} onBack={backToCatalog} />
       ) : (
-        // Phones lead with the library (what is installed and where it runs);
-        // uploading is the rarer task there, so its card follows. From `md`
-        // the upload card leads.
-        <div className="flex flex-col gap-12 lg:gap-16">
-          <div hidden={uploadOpen} className="max-md:order-last">
-            <PluginUploadCard
-              upload={upload}
-              onUploaded={setSelectedPluginId}
-            />
-          </div>
-          <PluginCatalog onSelectPlugin={setSelectedPluginId} />
-        </div>
+        <PluginCatalog
+          onSelectPlugin={setSelectedPluginId}
+          onUpload={() => setUploadOpen(true)}
+        />
       )}
       <Modal
         open={uploadOpen}
         onOpenChange={setUploadOpen}
         preventDismiss={upload.isPending}
-        size="lg"
+        size="md"
         title="Upload plugin"
-        description="Choose a WebAssembly plugin file, then review its capabilities and usage."
       >
         <PluginUploadCard
           upload={upload}

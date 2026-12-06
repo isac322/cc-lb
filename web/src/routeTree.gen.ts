@@ -11,6 +11,7 @@
 import { Route as rootRouteImport } from './routes/__root'
 import { Route as IndexRouteImport } from './routes/index'
 import { Route as AuditRouteImport } from './routes/audit'
+import { Route as ConnectRouteImport } from './routes/connect'
 import { Route as FederationRouteImport } from './routes/federation'
 import { Route as LogsRouteImport } from './routes/logs'
 import { Route as PluginsRouteImport } from './routes/plugins'
@@ -27,6 +28,11 @@ const IndexRoute = IndexRouteImport.update({
 const AuditRoute = AuditRouteImport.update({
   id: '/audit',
   path: '/audit',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ConnectRoute = ConnectRouteImport.update({
+  id: '/connect',
+  path: '/connect',
   getParentRoute: () => rootRouteImport,
 } as any)
 const FederationRoute = FederationRouteImport.update({
@@ -68,6 +74,7 @@ const ProvidersProviderRoute = ProvidersProviderRouteImport.update({
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
   '/audit': typeof AuditRoute
+  '/connect': typeof ConnectRoute
   '/federation': typeof FederationRoute
   '/logs': typeof LogsRoute
   '/plugins': typeof PluginsRoute
@@ -79,6 +86,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/': typeof IndexRoute
   '/audit': typeof AuditRoute
+  '/connect': typeof ConnectRoute
   '/federation': typeof FederationRoute
   '/logs': typeof LogsRoute
   '/plugins': typeof PluginsRoute
@@ -91,6 +99,7 @@ export interface FileRoutesById {
   __root__: typeof rootRouteImport
   '/': typeof IndexRoute
   '/audit': typeof AuditRoute
+  '/connect': typeof ConnectRoute
   '/federation': typeof FederationRoute
   '/logs': typeof LogsRoute
   '/plugins': typeof PluginsRoute
@@ -104,6 +113,7 @@ export interface FileRouteTypes {
   fullPaths:
     | '/'
     | '/audit'
+    | '/connect'
     | '/federation'
     | '/logs'
     | '/plugins'
@@ -115,6 +125,7 @@ export interface FileRouteTypes {
   to:
     | '/'
     | '/audit'
+    | '/connect'
     | '/federation'
     | '/logs'
     | '/plugins'
@@ -126,6 +137,7 @@ export interface FileRouteTypes {
     | '__root__'
     | '/'
     | '/audit'
+    | '/connect'
     | '/federation'
     | '/logs'
     | '/plugins'
@@ -138,6 +150,7 @@ export interface FileRouteTypes {
 export interface RootRouteChildren {
   IndexRoute: typeof IndexRoute
   AuditRoute: typeof AuditRoute
+  ConnectRoute: typeof ConnectRoute
   FederationRoute: typeof FederationRoute
   LogsRoute: typeof LogsRoute
   PluginsRoute: typeof PluginsRoute
@@ -161,6 +174,13 @@ declare module '@tanstack/react-router' {
       path: '/audit'
       fullPath: '/audit'
       preLoaderRoute: typeof AuditRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/connect': {
+      id: '/connect'
+      path: '/connect'
+      fullPath: '/connect'
+      preLoaderRoute: typeof ConnectRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/federation': {
@@ -218,6 +238,7 @@ declare module '@tanstack/react-router' {
 const rootRouteChildren: RootRouteChildren = {
   IndexRoute: IndexRoute,
   AuditRoute: AuditRoute,
+  ConnectRoute: ConnectRoute,
   FederationRoute: FederationRoute,
   LogsRoute: LogsRoute,
   PluginsRoute: PluginsRoute,

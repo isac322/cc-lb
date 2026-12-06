@@ -53,7 +53,7 @@ for (const { pool, width } of scenarios) {
     if (width < 768) {
       await page.getByRole('button', { name: new RegExp(subscriptionPreference.name) }).click();
     } else {
-      await page.getByRole('button', { name: `Inspect ${subscriptionPreference.name}`, exact: true }).click();
+      await page.getByRole('row').filter({ hasText: subscriptionPreference.name }).getByText(subscriptionPreference.name, { exact: true }).click();
     }
     await expect(page.getByRole('button', { name: 'Back to plugins' })).toBeVisible();
     await expect(page.getByText(subscriptionPreference.description, { exact: true })).toBeVisible();

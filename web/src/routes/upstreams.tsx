@@ -6,6 +6,7 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 import {
+  ArrowUpRight,
   Coins,
   ExternalLink,
   KeyRound,
@@ -54,10 +55,12 @@ import {
   type EntityListViewConfig,
   useEntityListView,
 } from '../components/ui/EntityList';
+import { HelpIcon } from '../components/ui/HelpIcon';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import {
   Badge,
   Button,
+  buttonClassName,
   ConfirmDialog,
   cx,
   EmptyState,
@@ -1099,7 +1102,6 @@ function UpstreamDetailLoadingShell() {
         <DetailSection
           span="full"
           title="Quota history"
-          description="Used per window over time"
           action={
             <div
               aria-hidden="true"
@@ -1134,11 +1136,7 @@ function UpstreamDetailLoadingShell() {
             />
           </div>
         </DetailSection>
-        <DetailSection
-          collapsible
-          title="Account metadata"
-          description="Subscription details Anthropic reports for this account"
-        >
+        <DetailSection collapsible defaultOpen title="Account metadata">
           <div
             data-testid="upstream-detail-loading-metadata"
             className="min-h-9"
@@ -1805,43 +1803,44 @@ export function DetailView({
       ),
     });
 
+  const identityRefreshButton =
+    upstreamProvider === 'anthropic' ? (
+      <IconButton
+        label="Refresh subscription metadata"
+        disabled={triggerSubscriptionMetadataRefresh.isPending}
+        onClick={() => {
+          triggerSubscriptionMetadataRefresh.mutate(upstream.id, {
+            onSuccess: () => toast.success('Metadata refreshed'),
+            onError: (error) => {
+              const message =
+                error instanceof ApiError
+                  ? error.message || `Request failed (${error.status})`
+                  : error instanceof Error
+                    ? error.message
+                    : String(error);
+              toast.error(`Metadata refresh failed: ${message}`);
+            },
+          });
+        }}
+      >
+        <RefreshCw
+          strokeWidth={1.75}
+          className={cx(
+            triggerSubscriptionMetadataRefresh.isPending && 'animate-spin',
+          )}
+        />
+      </IconButton>
+    ) : undefined;
+
   const identity = (
     <DetailSection
       collapsible
+      span={upstream.kind !== 'anthropic_oauth' ? 'full' : undefined}
       // Open whenever a credential is bound: the expanded facts then stand
       // beside the taller Credential section so the shared row has no hole.
       defaultOpen={hasBoundToken}
       title="Account metadata"
-      description={`Subscription details ${PROVIDER_LABELS[upstreamProvider]} reports for this account`}
-      action={
-        upstreamProvider === 'anthropic' ? (
-          <IconButton
-            label="Refresh subscription metadata"
-            disabled={triggerSubscriptionMetadataRefresh.isPending}
-            onClick={() => {
-              triggerSubscriptionMetadataRefresh.mutate(upstream.id, {
-                onSuccess: () => toast.success('Metadata refreshed'),
-                onError: (error) => {
-                  const message =
-                    error instanceof ApiError
-                      ? error.message || `Request failed (${error.status})`
-                      : error instanceof Error
-                        ? error.message
-                        : String(error);
-                  toast.error(`Metadata refresh failed: ${message}`);
-                },
-              });
-            }}
-          >
-            <RefreshCw
-              strokeWidth={1.75}
-              className={cx(
-                triggerSubscriptionMetadataRefresh.isPending && 'animate-spin',
-              )}
-            />
-          </IconButton>
-        ) : undefined
-      }
+      headerAction={identityRefreshButton}
     >
       <div data-testid="upstream-metadata-strip" className="min-h-9">
         {metadataPending ? (
@@ -1859,7 +1858,7 @@ export function DetailView({
             ))}
           </DetailFacts>
         ) : (
-          <p className="flex min-h-36 items-center text-body-sm text-text-muted">
+          <p className="flex items-center text-body-sm text-text-muted">
             No subscription metadata reported yet.
           </p>
         )}
@@ -1867,22 +1866,35 @@ export function DetailView({
     </DetailSection>
   );
 
+  const showQuotaFreshness =
+    !quotaLatestPending &&
+    quotaDetailState === 'rows' &&
+    quotaFreshnessObservations.some(
+      (s) =>
+        (s.state === 'stale' || s.state === 'fresh') &&
+        s.observed_at_unix_millis != null,
+    );
+  const showQuotaPace =
+    !quotaLatestPending && quotaDetailState === 'rows' && showPaceLegend;
+
   const quotaWindowsSection = (
     <DetailSection
       span="full"
       title="Quota"
       description={
-        <span className="flex flex-wrap items-center gap-x-2">
-          Used per window and when it resets
-          {!quotaLatestPending && quotaDetailState === 'rows' ? (
-            <QuotaFreshnessCaption snapshots={quotaFreshnessObservations} />
-          ) : null}
-          {!quotaLatestPending &&
-          quotaDetailState === 'rows' &&
-          showPaceLegend ? (
-            <PaceLegend />
-          ) : null}
-        </span>
+        showQuotaFreshness || showQuotaPace ? (
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption">
+            {showQuotaFreshness ? (
+              <QuotaFreshnessCaption snapshots={quotaFreshnessObservations} />
+            ) : null}
+            {showQuotaFreshness && showQuotaPace ? (
+              <span aria-hidden="true" className="text-text-faint">
+                ·
+              </span>
+            ) : null}
+            {showQuotaPace ? <PaceLegend /> : null}
+          </div>
+        ) : undefined
       }
       action={
         capabilities.limitReset ? (
@@ -1958,7 +1970,6 @@ export function DetailView({
     <DetailSection
       span="full"
       title="Quota history"
-      description="Used per window over time"
       action={
         <div data-testid="quota-history-range-control">
           <SegmentedControl
@@ -1971,72 +1982,75 @@ export function DetailView({
       }
     >
       <div>
-        <div
-          data-testid="quota-history-legend-slot"
-          className="mb-3 flex min-h-5 flex-wrap items-center gap-x-5 gap-y-1 max-md:gap-y-0"
-        >
-          {quotaHistoryPending ? (
-            <>
-              <Skeleton className="h-3 w-20" />
-              <Skeleton className="h-3 w-20" />
-            </>
-          ) : chartData.rows.length > 0 && visibleGraphWindows.length > 0 ? (
-            visibleGraphWindows.map((windowName) => {
-              const dimmed =
-                effectiveIsolatedWindow !== null &&
-                effectiveIsolatedWindow !== windowName;
-              const currentSnap = selectedLatest?.windows.find(
-                (w) => w.window === windowName,
-              );
-              const current = currentSnap?.utilization;
-              const currentSeverity = currentSnap
-                ? snapshotQuotaSeverity(currentSnap, nowUnixSecs)
-                : 'none';
-              return (
-                <button
-                  key={windowName}
-                  type="button"
-                  onClick={() =>
-                    setIsolatedWindow((prev) =>
-                      prev === windowName ? null : windowName,
-                    )
-                  }
-                  aria-pressed={effectiveIsolatedWindow === windowName}
-                  className="-mx-1.5 flex min-h-6 max-md:min-h-10 cursor-pointer items-center gap-1.5 rounded-sm px-1.5 text-body-sm transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-                >
-                  <span
-                    aria-hidden="true"
-                    className={cx(
-                      'size-2.5 shrink-0 rounded-xs',
-                      dimmed && 'opacity-40',
-                    )}
-                    style={{
-                      backgroundColor: getWindowColor(windowName).stroke,
-                    }}
-                  />
-                  <span
-                    className={dimmed ? 'text-text-faint' : 'text-text-muted'}
-                    title={windowLabel(windowName, { long: true })}
+        {quotaHistoryPending ||
+        (chartData.rows.length > 0 && visibleGraphWindows.length > 0) ? (
+          <div
+            data-testid="quota-history-legend-slot"
+            className="mb-3 flex min-h-5 flex-wrap items-center gap-x-5 gap-y-1 max-md:gap-y-0"
+          >
+            {quotaHistoryPending ? (
+              <>
+                <Skeleton className="h-3 w-20" />
+                <Skeleton className="h-3 w-20" />
+              </>
+            ) : chartData.rows.length > 0 && visibleGraphWindows.length > 0 ? (
+              visibleGraphWindows.map((windowName) => {
+                const dimmed =
+                  effectiveIsolatedWindow !== null &&
+                  effectiveIsolatedWindow !== windowName;
+                const currentSnap = selectedLatest?.windows.find(
+                  (w) => w.window === windowName,
+                );
+                const current = currentSnap?.utilization;
+                const currentSeverity = currentSnap
+                  ? snapshotQuotaSeverity(currentSnap, nowUnixSecs)
+                  : 'none';
+                return (
+                  <button
+                    key={windowName}
+                    type="button"
+                    onClick={() =>
+                      setIsolatedWindow((prev) =>
+                        prev === windowName ? null : windowName,
+                      )
+                    }
+                    aria-pressed={effectiveIsolatedWindow === windowName}
+                    className="-mx-1.5 flex min-h-6 max-md:min-h-10 cursor-pointer items-center gap-1.5 rounded-sm px-1.5 text-body-sm transition-colors hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
                   >
-                    {windowLabel(windowName)}
-                  </span>
-                  {current != null ? (
                     <span
+                      aria-hidden="true"
                       className={cx(
-                        'tabular-nums',
-                        dimmed
-                          ? 'text-text-faint'
-                          : QUOTA_SEVERITY_TEXT_CLASS[currentSeverity],
+                        'size-2.5 shrink-0 rounded-xs',
+                        dimmed && 'opacity-40',
                       )}
+                      style={{
+                        backgroundColor: getWindowColor(windowName).stroke,
+                      }}
+                    />
+                    <span
+                      className={dimmed ? 'text-text-faint' : 'text-text-muted'}
+                      title={windowLabel(windowName, { long: true })}
                     >
-                      {formatQuotaPercent(current * 100)} used
+                      {windowLabel(windowName)}
                     </span>
-                  ) : null}
-                </button>
-              );
-            })
-          ) : null}
-        </div>
+                    {current != null ? (
+                      <span
+                        className={cx(
+                          'tabular-nums',
+                          dimmed
+                            ? 'text-text-faint'
+                            : QUOTA_SEVERITY_TEXT_CLASS[currentSeverity],
+                        )}
+                      >
+                        {formatQuotaPercent(current * 100)} used
+                      </span>
+                    ) : null}
+                  </button>
+                );
+              })
+            ) : null}
+          </div>
+        ) : null}
         <div
           className="w-full"
           style={{ minWidth: 0, height: QUOTA_CHART_HEIGHT }}
@@ -2580,7 +2594,7 @@ export function DetailView({
               }
             />
           ) : (
-            <DetailSection title="Usage" description="Selected range">
+            <DetailSection span="full" title="Usage">
               <p role="status" className="text-body-sm font-medium text-text">
                 Provider quota not collected for{' '}
                 {PROVIDER_LABELS[providerOf(upstream.kind)]}{' '}
@@ -2612,11 +2626,25 @@ export function DetailView({
           <DetailSection
             span="full"
             data-testid="recent-requests-card"
-            title="Recent requests"
-            action={<FeedLiveStatus feed={feed} />}
-            // The table names an empty result and shows the count; the
-            // subtitle only says what the list is.
-            description="Latest requests routed here"
+            title={
+              <span className="inline-flex flex-wrap items-center gap-2">
+                <span>Recent requests</span>
+                <FeedLiveStatus feed={feed} />
+              </span>
+            }
+            action={
+              <Link
+                to="/logs"
+                search={{ upstream_id: upstream.id }}
+                className={cx(
+                  buttonClassName('ghost', 'sm'),
+                  'text-accent-text hover:text-accent-text',
+                )}
+              >
+                <span>Open in Logs</span>
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            }
           >
             <RequestEventsFeed
               feed={feed}
@@ -2633,46 +2661,38 @@ export function DetailView({
               {upstream.kind === 'anthropic_oauth' ? (
                 <>
                   <DetailSection
-                    title="Credential"
-                    description={
-                      oauthStatusPending ? (
-                        <Skeleton className="h-3 w-32" />
-                      ) : upstreamOAuthQ.isError || !upstreamOAuthQ.data ? (
-                        'Credential status unavailable'
-                      ) : hasBoundToken ? (
-                        'Subscription token bound on this upstream'
-                      ) : (
-                        'Not connected'
-                      )
-                    }
-                    action={
-                      oauthStatusPending ? (
-                        <>
-                          <Skeleton className="h-5 w-24" />
-                          <Skeleton className="h-7 w-24" />
-                        </>
-                      ) : (
-                        <>
+                    title={
+                      <span className="inline-flex flex-wrap items-center gap-2">
+                        <span>Credential</span>
+                        {oauthStatusPending ? (
+                          <Skeleton as="span" className="h-5 w-20" />
+                        ) : (
                           <span data-testid="oauth-current-status">
                             <StatusBadge
                               tone={oauthStatusBadge.tone}
                               label={oauthStatusBadge.label}
                             />
                           </span>
-                          <Button
-                            size="sm"
-                            iconLeft={<KeyRound />}
-                            onClick={onConnect}
-                          >
-                            {hasBoundToken ? 'Reconnect' : 'Connect'}
-                          </Button>
-                        </>
+                        )}
+                      </span>
+                    }
+                    action={
+                      oauthStatusPending ? (
+                        <Skeleton className="h-7 w-24" />
+                      ) : (
+                        <Button
+                          size="sm"
+                          iconLeft={<KeyRound />}
+                          onClick={onConnect}
+                        >
+                          {hasBoundToken ? 'Reconnect' : 'Connect'}
+                        </Button>
                       )
                     }
                   >
                     <div
                       data-testid="oauth-status-card-body"
-                      className="text-body-sm"
+                      className="flex flex-col gap-3"
                     >
                       {oauthStatusPending ? (
                         <div
@@ -2697,22 +2717,17 @@ export function DetailView({
                           Credential status could not be loaded. Refresh this
                           page to try again.
                         </p>
-                      ) : !hasBoundToken ? (
-                        <p className="text-body-sm text-text-muted">
-                          Use Connect to authorize this upstream with a Claude
-                          account.
-                        </p>
-                      ) : principalEntry ? (
+                      ) : !hasBoundToken ? null : principalEntry ? (
                         <div
                           data-testid="oauth-status-loaded-grid"
                           className="space-y-3"
                         >
-                          <div className="grid grid-cols-1 gap-4 @md:grid-cols-2">
+                          <div className="grid grid-cols-1 gap-4 @md:grid-cols-3">
                             <div>
                               <div className="text-label text-text-faint">
                                 Access token
                               </div>
-                              <div className="mt-1">
+                              <div className="mt-1 text-body text-text">
                                 {principalEntry.expires_at_unix_secs ? (
                                   <span>
                                     Expires{' '}
@@ -2729,36 +2744,30 @@ export function DetailView({
                                   <span className="text-text-faint">—</span>
                                 )}
                               </div>
-                              {principalEntry.mode === 'refreshing' ? (
-                                <div className="mt-0.5 text-caption text-text-faint">
-                                  Renews automatically while the refresh token
-                                  is valid.
-                                </div>
-                              ) : null}
                             </div>
                             <div>
-                              <div className="text-label text-text-faint">
-                                Credential mode
+                              <div className="flex items-center gap-1.5 text-label text-text-faint">
+                                <span>Credential mode</span>
+                                {principalEntry.mode === 'long_lived_365d' ||
+                                principalEntry.mode === 'refreshing' ? (
+                                  <HelpIcon
+                                    label="Credential mode details"
+                                    text={
+                                      principalEntry.mode === 'long_lived_365d'
+                                        ? 'Never refreshed — reauthorize once a year.'
+                                        : 'Auto-refreshes while valid; reauthorize about every 30 days.'
+                                    }
+                                  />
+                                ) : null}
                               </div>
                               <div
                                 data-testid="oauth-credential-mode"
-                                className="mt-1"
+                                className="mt-1 text-body text-text"
                               >
                                 {principalEntry.mode === 'long_lived_365d' ? (
-                                  <>
-                                    <span>365-day token</span>
-                                    <div className="mt-0.5 text-caption text-text-faint">
-                                      Never refreshed — reauthorize once a year
-                                    </div>
-                                  </>
+                                  <span>365-day token</span>
                                 ) : principalEntry.mode === 'refreshing' ? (
-                                  <>
-                                    <span>Refreshing</span>
-                                    <div className="mt-0.5 text-caption text-text-faint">
-                                      Auto-refreshes; reauthorize about every 30
-                                      days
-                                    </div>
-                                  </>
+                                  <span>Refreshing</span>
                                 ) : (
                                   <span className="text-text-faint">
                                     Unknown
@@ -2770,7 +2779,7 @@ export function DetailView({
                               <div className="text-label text-text-faint">
                                 Refresh token
                               </div>
-                              <div className="mt-1">
+                              <div className="mt-1 text-body text-text">
                                 {principalEntry.can_refresh ? (
                                   principalEntry.refresh_token_present ? (
                                     'Present'
@@ -2846,7 +2855,7 @@ export function DetailView({
                       )}
                       {/* The effective endpoint closes the Credential body in
                       every state, as Access row 1 does for API keys. */}
-                      <DetailRows className="mt-3">
+                      <DetailRows>
                         {oauthStatusPending ? (
                           <DetailRow label="Endpoint">
                             <Skeleton className="h-4 w-36" />
@@ -2867,7 +2876,35 @@ export function DetailView({
               ) : (
                 <>
                   <DetailSection
-                    title="Connection"
+                    title={
+                      <span className="inline-flex flex-wrap items-center gap-2">
+                        <span>Connection</span>
+                        {oauthStatusPending ? (
+                          <Skeleton as="span" className="h-5 w-20" />
+                        ) : (
+                          <StatusBadge
+                            tone={
+                              reconnectNudge
+                                ? 'warn'
+                                : upstreamOAuthQ.isError || !upstreamOAuthQ.data
+                                  ? 'danger'
+                                  : hasBoundToken
+                                    ? 'ok'
+                                    : 'neutral'
+                            }
+                            label={
+                              reconnectNudge
+                                ? 'Reconnect required'
+                                : upstreamOAuthQ.isError || !upstreamOAuthQ.data
+                                  ? 'Unavailable'
+                                  : hasBoundToken
+                                    ? 'Connected'
+                                    : 'Not connected'
+                            }
+                          />
+                        )}
+                      </span>
+                    }
                     span="full"
                     action={
                       oauthStatusPending ? (
@@ -2887,10 +2924,8 @@ export function DetailView({
                       data-testid="provider-oauth-connection"
                       className="space-y-3"
                     >
-                      {oauthStatusPending ? (
-                        <Skeleton className="h-4 w-36" />
-                      ) : (upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
-                        !reconnectNudge ? (
+                      {(upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
+                      !reconnectNudge ? (
                         <p className="text-body-sm text-danger-text">
                           Connection status could not be loaded. Refresh this
                           page to try again.
@@ -2922,10 +2957,17 @@ export function DetailView({
             </>
           ) : isVertexCredential ? (
             <DetailSection
-              title="Credential"
-              description="Google credential stored encrypted; never shown again"
-              action={
-                <div className="flex flex-wrap items-center gap-2">
+              span="full"
+              title={
+                <span className="inline-flex flex-wrap items-center gap-2">
+                  <span className="inline-flex items-center gap-1.5">
+                    Credential
+                    <HelpIcon
+                      tone="help"
+                      label="Vertex credential security"
+                      text="Google credential stored encrypted; never shown again. Use a least-privilege service account with Vertex AI User (roles/aiplatform.user) and permission to use the quota project."
+                    />
+                  </span>
                   <span role="status">
                     {vertexCredentialHealth === 'rejected' ? (
                       <StatusBadge tone="danger" label="Credential rejected" />
@@ -2938,16 +2980,18 @@ export function DetailView({
                       />
                     )}
                   </span>
-                  {vertexCredentialHealth === 'rejected' ? null : (
-                    <Button
-                      size="sm"
-                      iconLeft={<KeyRound />}
-                      onClick={() => setReplaceOpen(true)}
-                    >
-                      Replace credential
-                    </Button>
-                  )}
-                </div>
+                </span>
+              }
+              action={
+                vertexCredentialHealth === 'rejected' ? undefined : (
+                  <Button
+                    size="sm"
+                    iconLeft={<KeyRound />}
+                    onClick={() => setReplaceOpen(true)}
+                  >
+                    Replace credential
+                  </Button>
+                )
               }
             >
               <DetailFacts>
@@ -2966,7 +3010,7 @@ export function DetailView({
                     </span>
                   ) : (
                     <span>
-                      Quota project: not set
+                      Not set
                       <span className="mt-0.5 block text-caption text-text-faint">
                         Add a quota project to the credential file → get
                         requests billed to your project.
@@ -2974,27 +3018,10 @@ export function DetailView({
                     </span>
                   )}
                 </DetailFact>
-                <DetailFact label="Verdict">
-                  {keyAccess?.verified ? 'ok' : 'unverified'}
-                </DetailFact>
                 <DetailFact label="Last error">
                   {keyAccess?.last_error ?? vertexCredentialError ?? '—'}
                 </DetailFact>
-                <DetailFact label="Token health">
-                  {vertexCredentialHealth === 'rejected'
-                    ? 'Credential rejected'
-                    : vertexCredentialHealth === 'warning'
-                      ? 'Needs attention'
-                      : 'Ready'}
-                </DetailFact>
               </DetailFacts>
-              <div className="mt-4">
-                <Notice tone="warning">
-                  Use a least-privilege service account with Vertex AI User
-                  (`roles/aiplatform.user`) and permission to use the quota
-                  project.
-                </Notice>
-              </div>
               <DetailRows className="mt-3">
                 <EndpointRow
                   upstream={upstream}

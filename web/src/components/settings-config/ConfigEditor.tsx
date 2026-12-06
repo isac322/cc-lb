@@ -27,7 +27,6 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import type {
-  ConfigEditorResponse,
   ConfigHistoryResponse,
   ConfigOverrideInfo,
   ConfigValidationIssue,
@@ -73,6 +72,7 @@ import {
   useStatus,
   useValidateConfig,
 } from '../../lib/queries';
+import { HelpIcon } from '../ui/HelpIcon';
 import {
   Badge,
   Button,
@@ -1298,21 +1298,121 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
 
   const loading = !editorData || !state;
   const loadError = !editorData && editorQuery.isError;
+  const hasValidationErrors =
+    Boolean(validation) &&
+    (!validationReportCurrent ||
+      !fileValid ||
+      !effectiveValid ||
+      !filesystemValid ||
+      issues.length > 0);
+  const validationRoutineOk =
+    validationReportCurrent &&
+    Boolean(validation && reportIsValid(validation)) &&
+    issues.length === 0;
+
+  const stripStatus: {
+    tone: 'ok' | 'warn' | 'danger' | 'neutral';
+    label: string;
+  } = loadError
+    ? { tone: 'danger', label: 'Unavailable' }
+    : stale
+      ? { tone: 'danger', label: 'Revision conflict' }
+      : hasValidationErrors
+        ? { tone: 'danger', label: 'Needs attention' }
+        : dirty
+          ? { tone: 'warn', label: 'Unsaved edits' }
+          : validationRoutineOk
+            ? { tone: 'ok', label: 'Validated' }
+            : state?.hasSavedDraft
+              ? { tone: 'neutral', label: 'Draft saved' }
+              : { tone: 'neutral', label: 'File config' };
+
+  const compactMetaStrip = loading ? (
+    <div
+      data-testid="config-compact-meta"
+      className="flex items-center gap-2 py-0.5"
+    >
+      <Skeleton className="h-4 w-56 max-w-full" />
+    </div>
+  ) : (
+    <div
+      data-testid="config-compact-meta"
+      className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-caption text-text-muted"
+    >
+      <StatusBadge tone={stripStatus.tone} label={stripStatus.label} />
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap tabular-nums">
+        <span aria-hidden="true" className="text-text-faint">
+          ·
+        </span>
+        <span>
+          Rev{' '}
+          <span className="font-medium text-text">
+            {state?.revision ?? '—'}
+          </span>
+        </span>
+      </span>
+      <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+        <span aria-hidden="true" className="text-text-faint">
+          ·
+        </span>
+        <span>
+          Saved{' '}
+          <span className="text-text">
+            {state?.savedAtUnixSecs ? (
+              <RelativeTime ts={new Date(state.savedAtUnixSecs * 1000)} />
+            ) : (
+              '—'
+            )}
+          </span>
+        </span>
+      </span>
+      <span className="inline-flex min-w-0 items-center gap-1.5">
+        <span aria-hidden="true" className="text-text-faint">
+          ·
+        </span>
+        <span className="font-mono text-data text-text break-all">
+          {editorData?.file.path ?? '—'}
+        </span>
+      </span>
+      {editorData?.file.mode === 'read_only' ? (
+        <span className="inline-flex items-center gap-1">
+          <Badge tone="warn">
+            {editorData.file.exists ? 'Read-only' : 'Missing · read-only'}
+          </Badge>
+          <HelpIcon
+            tone="warn"
+            label="Config file read-only details"
+            text={
+              editorData.file.reason ??
+              'This process cannot atomically replace the config file. Save and validate a draft, then download TOML for manual deployment.'
+            }
+          />
+        </span>
+      ) : editorData && !editorData.file.exists ? (
+        <span className="inline-flex items-center gap-1">
+          <Badge tone="neutral">Missing</Badge>
+          <HelpIcon
+            label="Missing config file details"
+            text="Saving will create this file."
+          />
+        </span>
+      ) : null}
+    </div>
+  );
 
   return (
     <Section
-      title="Configuration"
-      subtitle="Edit the startup configuration, validate it, then save or download TOML."
+      title={
+        <span className="inline-flex items-center gap-1.5">
+          Configuration
+          <HelpIcon
+            label="Startup configuration help"
+            text="Edit the startup configuration, validate it, then save or download TOML."
+          />
+        </span>
+      }
     >
-      <div data-testid="config-status-zone" className="space-y-3">
-        <ConfigStatusFacts
-          loading={loading}
-          revision={state?.revision ?? null}
-          savedAtUnixSecs={state?.savedAtUnixSecs ?? null}
-          validatedRevision={validatedRevision}
-          data={editorData}
-        />
-
+      <div data-testid="config-status-zone" className="space-y-3 empty:hidden">
         {loadError ? (
           <Notice
             tone="danger"
@@ -1346,34 +1446,22 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
               </span>
             }
           >
-            cc-lb is still using its startup configuration. If this is only a
-            draft, validate and save it to the config file before restarting.
-          </Notice>
-        ) : null}
-        {history.isError ? (
-          <Notice tone="warning" title="Restart status may be incomplete">
-            Saved config history could not be loaded, so the editor cannot
-            confirm whether a saved revision is still waiting for a restart.
-            Retry the history request below.
-          </Notice>
-        ) : null}
-        {stale ? (
-          <Notice tone="danger" title="Draft revision changed">
-            This editor is pinned to revision {state?.revision}, but the latest
-            draft on the server is revision {serverRevision}. Copy any unsaved
-            values, then refresh the page to load the latest draft before
-            saving.
+            cc-lb is still using its startup configuration. Validate and save to
+            the config file before restarting.
           </Notice>
         ) : null}
 
-        {dirty ? (
-          <Notice tone="warning" title="Draft has unsaved changes">
-            Save the draft before validation. The config file and download
-            actions remain locked until this exact revision passes validation.
+        {history.isError ? (
+          <Notice tone="warning" title="Restart status may be incomplete">
+            Saved config history could not be loaded; retry the history request
+            below.
           </Notice>
-        ) : !state?.hasSavedDraft && state ? (
-          <Notice tone="info" title="Start with a saved draft">
-            Save this file configuration as a draft before validating it.
+        ) : null}
+
+        {stale ? (
+          <Notice tone="danger" title="Draft revision changed">
+            This editor is pinned to revision {state?.revision}, but server
+            revision is {serverRevision}. Refresh to load the latest draft.
           </Notice>
         ) : null}
 
@@ -1413,22 +1501,34 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
               </div>
             }
           >
-            {downloadError} The validated draft remains stored on the server;
-            retry the TOML download or copy the draft JSON as a recovery
-            fallback.
+            {downloadError} The validated draft remains stored on the server.
           </Notice>
         ) : null}
 
-        <ValidationSummary
-          ref={validationSummaryRef}
-          report={validation}
-          current={validationReportCurrent}
-          issues={issues}
-          onIssueClick={revealConfigPath}
-        />
+        {!validationRoutineOk ? (
+          <ValidationSummary
+            ref={validationSummaryRef}
+            report={validation}
+            current={validationReportCurrent}
+            issues={issues}
+            onIssueClick={revealConfigPath}
+          />
+        ) : null}
       </div>
 
       <Card data-testid="config-editor-card">
+        <div
+          data-testid="config-card-top-strip"
+          className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle bg-overlay-2 px-4 py-2"
+        >
+          {compactMetaStrip}
+          {activeCategory &&
+          (activeCategory.counts.modified ||
+            activeCategory.counts.overrides ||
+            activeCategory.counts.errors) ? (
+            <CategoryStatusSummary counts={activeCategory.counts} />
+          ) : null}
+        </div>
         <div
           data-testid="config-editor-toolbar"
           className="flex flex-col gap-2 border-b border-subtle px-4 py-3 md:flex-row md:items-center md:justify-between"
@@ -1454,30 +1554,47 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
             >
               Save draft
             </Button>
-            <Button
-              className={cx(PHONE_TOOLBAR_CLASS, 'max-md:flex-1')}
-              loading={validate.isPending}
-              disabled={!canValidate}
-              onClick={handleValidate}
+            <Hint
+              label={
+                !canValidate && dirty ? 'Save the draft before validation' : ''
+              }
             >
-              Validate
-            </Button>
+              <span className="inline-flex max-md:flex-1">
+                <Button
+                  className={cx(PHONE_TOOLBAR_CLASS, 'max-md:flex-1')}
+                  loading={validate.isPending}
+                  disabled={!canValidate}
+                  onClick={handleValidate}
+                >
+                  Validate
+                </Button>
+              </span>
+            </Hint>
             <span
               aria-hidden="true"
               className="mx-1 hidden h-5 w-px bg-border md:block"
             />
-            <Button
-              variant="primary"
-              className={cx(
-                PHONE_TOOLBAR_CLASS,
-                'order-last w-full md:order-none md:w-auto',
-              )}
-              loading={saveFile.isPending}
-              disabled={!canSaveFile}
-              onClick={handleSaveFileRequest}
+            <Hint
+              label={
+                !canSaveFile
+                  ? dirty
+                    ? 'Save and validate the draft before saving to config file'
+                    : 'Validate the draft before saving to config file'
+                  : ''
+              }
             >
-              Save to config file
-            </Button>
+              <span className="inline-flex order-last w-full md:order-none md:w-auto">
+                <Button
+                  variant="primary"
+                  className={cx(PHONE_TOOLBAR_CLASS, 'w-full md:w-auto')}
+                  loading={saveFile.isPending}
+                  disabled={!canSaveFile}
+                  onClick={handleSaveFileRequest}
+                >
+                  Save to config file
+                </Button>
+              </span>
+            </Hint>
             <Hint label="Download the validated draft as TOML">
               <IconButton
                 label="Download TOML"
@@ -1537,15 +1654,9 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
                 value={{ fileConfig: editorData.file_config }}
               >
                 <div data-testid="structured-config-editor">
-                  <div className="mb-6 flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-                    <h3 id={CONFIG_CATEGORY_HEADING_ID} className="sr-only">
-                      {activeCategory.label}
-                    </h3>
-                    <p className="text-body text-text-muted">
-                      {activeCategory.description}
-                    </p>
-                    <CategoryStatusSummary counts={activeCategory.counts} />
-                  </div>
+                  <h3 id={CONFIG_CATEGORY_HEADING_ID} className="sr-only">
+                    {activeCategory.label}
+                  </h3>
                   <CategoryPanel
                     category={activeCategory}
                     model={model}
@@ -1715,124 +1826,8 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
 });
 
 /**
- * The facts strip above the editor: what this editor will save (draft
- * revision, validation, save time, target file). Running values are not
- * repeated here — the editor fields below already show each one's
- * effective value. No panel chrome; mono only for the path.
+ * Renders an inline validation banner or report above the editor when issues exist.
  */
-function ConfigStatusFacts({
-  loading,
-  revision,
-  validatedRevision,
-  savedAtUnixSecs,
-  data,
-}: {
-  loading: boolean;
-  revision: number | null;
-  validatedRevision: number | null;
-  savedAtUnixSecs: number | null;
-  data?: ConfigEditorResponse;
-}) {
-  return (
-    <FactGroup testId="config-editor-metadata" title="Draft">
-      <Fact label="Revision" loading={loading}>
-        <span className="tabular-nums">{revision ?? '—'}</span>
-      </Fact>
-      <Fact label="Validated revision" loading={loading}>
-        <span className="tabular-nums">{validatedRevision ?? '—'}</span>
-      </Fact>
-      <Fact label="Saved" loading={loading}>
-        {savedAtUnixSecs ? (
-          <RelativeTime ts={new Date(savedAtUnixSecs * 1000)} />
-        ) : (
-          '—'
-        )}
-      </Fact>
-      <Fact label="Config file" loading={loading}>
-        <span className="break-all font-mono text-data">
-          {data?.file.path ?? '—'}
-        </span>
-        {data ? <ConfigFileState file={data.file} /> : null}
-      </Fact>
-    </FactGroup>
-  );
-}
-
-/** Exception line under the config file path: read-only or missing. */
-function ConfigFileState({ file }: { file: ConfigEditorResponse['file'] }) {
-  if (file.mode === 'read_only') {
-    return (
-      <span className="mt-1 flex flex-col items-start gap-0.5">
-        <StatusBadge
-          tone="warn"
-          label={file.exists ? 'Read-only' : 'Missing and read-only'}
-        />
-        <span className="text-caption text-text-faint">
-          {file.reason ??
-            'This process cannot atomically replace the config file. You can still save and validate a draft, then download TOML for manual deployment.'}
-        </span>
-      </span>
-    );
-  }
-  if (!file.exists) {
-    return (
-      <span className="mt-1 flex flex-col items-start gap-0.5">
-        <StatusBadge tone="neutral" label="Missing" />
-        <span className="text-caption text-text-faint">
-          Saving will create this file.
-        </span>
-      </span>
-    );
-  }
-  return null;
-}
-
-/**
- * Phones: label/value rows under the title. From `md`: one row of facts,
- * label over value, the last (the file path) taking the remaining width.
- */
-function FactGroup({
-  testId,
-  title,
-  children,
-}: {
-  testId: string;
-  title: string;
-  children: ReactNode;
-}) {
-  return (
-    <div data-testid={testId} className="min-w-0">
-      <p className="text-label text-text-muted">{title}</p>
-      <dl className="mt-2 grid grid-cols-[max-content_minmax(0,1fr)] gap-x-4 gap-y-1.5 md:grid-flow-col md:grid-cols-[repeat(3,max-content)_minmax(0,1fr)] md:grid-rows-[auto_auto] md:gap-x-10 md:gap-y-0.5">
-        {children}
-      </dl>
-    </div>
-  );
-}
-
-function Fact({
-  label,
-  loading = false,
-  children,
-}: {
-  label: string;
-  loading?: boolean;
-  children: ReactNode;
-}) {
-  return (
-    <div className="contents">
-      <dt className="text-caption leading-5 text-text-faint">{label}</dt>
-      <dd className="min-w-0 text-body-sm text-text">
-        {loading ? (
-          <Skeleton as="span" className="inline-block h-3 w-16 max-w-full" />
-        ) : (
-          children
-        )}
-      </dd>
-    </div>
-  );
-}
-
 function ValidationSummary({
   ref,
   report,
@@ -2326,7 +2321,6 @@ function ConfigEditorSkeleton() {
       className="space-y-10"
       aria-hidden="true"
     >
-      <Skeleton className="h-4 w-72 max-w-full" />
       {[0, 1, 2].map((index) => (
         <section key={index}>
           <Skeleton className={cx('h-4', index % 2 ? 'w-36' : 'w-44')} />
@@ -2385,6 +2379,11 @@ function CategoryPanel({
     (leaf) =>
       isLeafVisible(leaf, model, rootSchema) && leaf.categoryId === category.id,
   );
+  const hasVisibleSection = category.sections.some(
+    (section) =>
+      sectionRenderRoots(section, false, model, rootSchema).length > 0 ||
+      sectionRenderRoots(section, true, model, rootSchema).length > 0,
+  );
   const hasUnknownKeys = unassignedLeaves.some((leaf) => leaf.unknown);
   const hasSchemaKnown = unassignedLeaves.some((leaf) => !leaf.unknown);
   return (
@@ -2393,6 +2392,11 @@ function CategoryPanel({
       data-config-category-panel={category.id}
       aria-labelledby={CONFIG_CATEGORY_HEADING_ID}
     >
+      {!hasVisibleSection && unassignedLeaves.length === 0 ? (
+        <p className="text-body-sm text-text-muted">
+          No settings in this category match the current configuration.
+        </p>
+      ) : null}
       {category.sections.map((section) => (
         <SectionCard
           key={section.id}
@@ -2484,6 +2488,9 @@ function SectionCard({
 }) {
   const primaryRoots = sectionRenderRoots(section, false, model, rootSchema);
   const advancedRoots = sectionRenderRoots(section, true, model, rootSchema);
+  if (!primaryRoots.length && !advancedRoots.length) {
+    return null;
+  }
   // A lone primary root repeats the section h4 — suppress its own heading so
   // the section owns the label. Multi-root sections keep per-root headings.
   const hideRootHeading =
@@ -2522,12 +2529,15 @@ function SectionCard({
     <section data-testid="config-section-card" data-config-section={section.id}>
       <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
         <div className="min-w-0">
-          <h4 className="text-title-card text-text">{section.label}</h4>
-          {section.description ? (
-            <p className="mt-0.5 text-body-sm text-text-muted">
-              {section.description}
-            </p>
-          ) : null}
+          <div className="flex items-center gap-1.5">
+            <h4 className="text-title-card text-text">{section.label}</h4>
+            {section.description ? (
+              <HelpIcon
+                label={`${section.label} info`}
+                text={section.description}
+              />
+            ) : null}
+          </div>
         </div>
         {singleNullablePath ? (
           <ToggleSwitch
@@ -2699,12 +2709,15 @@ function ConfigNode({
           >
             {!hideHeading ? (
               <div className="min-w-0 flex-1">
-                <ConfigGroupHeading depth={depth} path={path} />
-                {typeof schema.description === 'string' ? (
-                  <p className="mt-0.5 text-body-sm text-text-muted">
-                    {schema.description}
-                  </p>
-                ) : null}
+                <div className="flex items-center gap-1.5">
+                  <ConfigGroupHeading depth={depth} path={path} />
+                  {typeof schema.description === 'string' ? (
+                    <HelpIcon
+                      label={`${configKeyLabel(path.split('.').at(-1) ?? path)} info`}
+                      text={schema.description}
+                    />
+                  ) : null}
+                </div>
               </div>
             ) : null}
             {showNullableToggle ? (
@@ -2851,7 +2864,7 @@ function FieldDetails({
   const tradeoffs = guidance.flatMap(guidanceRows);
   return (
     <details data-testid="config-value-details" className="group/details">
-      <summary className="inline-flex min-h-[44px] w-fit cursor-pointer list-none items-center gap-1 text-caption text-text-faint transition-colors hover:text-text-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
+      <summary className="inline-flex min-h-7 max-md:min-h-[44px] w-fit cursor-pointer list-none items-center gap-1 text-caption text-text-faint transition-colors hover:text-text-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-accent [&::-webkit-details-marker]:hidden">
         <ChevronRight
           aria-hidden="true"
           className="size-3 transition-transform group-open/details:rotate-90 motion-reduce:transition-none"
@@ -2883,16 +2896,32 @@ function EffectiveLine({
   value,
   inherited,
   approx,
+  override,
 }: {
   value: string;
   inherited: boolean;
   approx?: string | null;
+  override?: ConfigOverrideInfo;
 }) {
   return (
-    <p className="mt-1.5 min-w-0 break-words text-caption text-text-faint">
-      {approx ? <>≈ {approx} · </> : null}
-      Effective: <span className="text-text-muted">{value}</span>
-      {inherited ? ' · inherited' : null}
+    <p className="mt-1.5 flex flex-wrap items-center gap-x-1 gap-y-0.5 min-w-0 break-words text-caption text-text-faint">
+      <span>
+        {approx ? <>≈ {approx} · </> : null}
+        Effective: <span className="text-text-muted">{value}</span>
+        {inherited ? ' · inherited' : null}
+        {override ? (
+          <>
+            {' '}
+            · from {sourceLabel(override)} · {override.name}
+          </>
+        ) : null}
+      </span>
+      {override ? (
+        <HelpIcon
+          label="Override precedence"
+          text="The config file value applies only if this override is removed."
+        />
+      ) : null}
     </p>
   );
 }
@@ -3105,12 +3134,39 @@ function ScalarField({
     >
       <div className="flex min-w-0 flex-wrap items-start justify-between gap-x-2 gap-y-1">
         <div className="flex min-h-7 min-w-0 flex-wrap items-center gap-x-1.5 gap-y-1">
-          <label
-            htmlFor={inputId}
-            className="min-w-0 text-body-sm font-medium text-text"
-          >
+          <label htmlFor={inputId} className="min-w-0 text-label text-text">
             {label}
           </label>
+          {guidance.description ||
+          (classification.dangerous && !(modified || draftDiffers)) ? (
+            <HelpIcon
+              tone={
+                classification.dangerous && !(modified || draftDiffers)
+                  ? 'warn'
+                  : 'help'
+              }
+              label={
+                classification.dangerous && !(modified || draftDiffers)
+                  ? `${label} operational risk`
+                  : `${label} info`
+              }
+              text={
+                classification.dangerous && !(modified || draftDiffers) ? (
+                  <span className="flex flex-col gap-1">
+                    {guidance.description ? (
+                      <span>{guidance.description}</span>
+                    ) : null}
+                    <span className="text-warn-text">
+                      {classification.dangerImpact ??
+                        'Changing this setting can disrupt operations.'}
+                    </span>
+                  </span>
+                ) : (
+                  guidance.description
+                )
+              }
+            />
+          ) : null}
           {modified ? <Badge tone="accent">Modified</Badge> : null}
         </div>
         {suppressActions ? null : (
@@ -3176,8 +3232,7 @@ function ScalarField({
           </div>
         )}
       </div>
-      <p className="text-caption text-text-muted">{guidance.description}</p>
-      <div className="mt-2">
+      <div className="mt-1.5">
         {!isOpaqueUrl &&
         nullable &&
         !configured &&
@@ -3350,14 +3405,9 @@ function ScalarField({
         }
         inherited={!configured}
         approx={humanized}
+        override={override}
       />
-      {override ? (
-        <p className="mt-1 text-caption text-text-muted">
-          Effective value comes from {sourceLabel(override)} · {override.name}.
-          The file value applies only if the override is removed.
-        </p>
-      ) : null}
-      {classification.dangerous ? (
+      {classification.dangerous && (modified || draftDiffers) ? (
         <OperationalRiskNotice impact={classification.dangerImpact} />
       ) : null}
       <FieldDetails
@@ -3536,12 +3586,15 @@ function TaggedUnionEditor({
         >
           {!hideHeading ? (
             <div className="min-w-0">
-              <ConfigGroupHeading depth={depth} path={path} />
-              {typeof schema.description === 'string' ? (
-                <p className="mt-0.5 text-body-sm text-text-muted">
-                  {schema.description}
-                </p>
-              ) : null}
+              <div className="flex items-center gap-1.5">
+                <ConfigGroupHeading depth={depth} path={path} />
+                {typeof schema.description === 'string' ? (
+                  <HelpIcon
+                    label={`${configKeyLabel(path.split('.').at(-1) ?? path)} info`}
+                    text={schema.description}
+                  />
+                ) : null}
+              </div>
             </div>
           ) : null}
           {showDiscriminator ? (
@@ -3667,18 +3720,25 @@ function AdminProvidersEditor({
       data-config-path={path}
       tabIndex={-1}
     >
-      <div className="flex items-start justify-between gap-3">
-        <div className="min-w-0">
-          {!hideHeading ? (
-            <h5 className="text-body font-semibold text-text">
-              Admin providers
-            </h5>
-          ) : null}
-          <p className="mt-0.5 text-body-sm text-text-muted">
-            Provider order is stable. Environment-backed tokens are referenced
-            by name and never displayed.
-          </p>
-        </div>
+      <div
+        className={cx(
+          'flex items-center gap-2',
+          !hideHeading && 'justify-between gap-3',
+        )}
+      >
+        {!hideHeading ? (
+          <div className="min-w-0">
+            <div className="flex items-center gap-1.5">
+              <h5 className="text-body font-semibold text-text">
+                Admin providers
+              </h5>
+              <HelpIcon
+                label="Admin providers note"
+                text="Provider order is stable. Environment-backed tokens are referenced by name and never displayed."
+              />
+            </div>
+          </div>
+        ) : null}
         <Button
           size="sm"
           className={PHONE_TARGET_CLASS}
@@ -3695,6 +3755,12 @@ function AdminProvidersEditor({
         >
           Add provider
         </Button>
+        {hideHeading ? (
+          <HelpIcon
+            label="Admin providers note"
+            text="Provider order is stable. Environment-backed tokens are referenced by name and never displayed."
+          />
+        ) : null}
       </div>
       {providers.length ? (
         <div className="divide-y divide-subtle border-t border-subtle">
@@ -4001,6 +4067,37 @@ function RecurringJobRow({
           <span className="text-body font-medium text-text">
             {meta?.label ?? configKeyLabel(jobKey)}
           </span>
+          {jobGuidance.description ||
+          (jobClassification.dangerous && !(jobModified || jobDraftDiffers)) ? (
+            <HelpIcon
+              tone={
+                jobClassification.dangerous && !(jobModified || jobDraftDiffers)
+                  ? 'warn'
+                  : 'help'
+              }
+              label={
+                jobClassification.dangerous && !(jobModified || jobDraftDiffers)
+                  ? `${meta?.label ?? configKeyLabel(jobKey)} operational risk`
+                  : `${meta?.label ?? configKeyLabel(jobKey)} info`
+              }
+              text={
+                jobClassification.dangerous &&
+                !(jobModified || jobDraftDiffers) ? (
+                  <span className="flex flex-col gap-1">
+                    {jobGuidance.description ? (
+                      <span>{jobGuidance.description}</span>
+                    ) : null}
+                    <span className="text-warn-text">
+                      {jobClassification.dangerImpact ??
+                        'Changing this setting can disrupt operations.'}
+                    </span>
+                  </span>
+                ) : (
+                  jobGuidance.description
+                )
+              }
+            />
+          ) : null}
           <span className="break-all font-mono text-data text-text-faint">
             {jobKey}
           </span>
@@ -4052,9 +4149,6 @@ function RecurringJobRow({
           ) : null}
         </div>
       </div>
-      <p className="mt-1 text-caption text-text-muted">
-        {jobGuidance.description}
-      </p>
       {jobIssues.map((issue, index) => (
         <IssueLine key={`${issue.code}-${index}`} issue={issue} />
       ))}
@@ -4067,15 +4161,9 @@ function RecurringJobRow({
             : displayValue(enabledEffective)
         }
         inherited={!enabledConfigured}
+        override={enabledOverride}
       />
-      {enabledOverride ? (
-        <p className="mt-1 text-caption text-text-muted">
-          Enabled state comes from {sourceLabel(enabledOverride)} ·{' '}
-          {enabledOverride.name}. The file value applies only if the override is
-          removed.
-        </p>
-      ) : null}
-      {jobClassification.dangerous ? (
+      {jobClassification.dangerous && (jobModified || jobDraftDiffers) ? (
         <OperationalRiskNotice impact={jobClassification.dangerImpact} />
       ) : null}
       <FieldDetails

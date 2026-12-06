@@ -167,18 +167,17 @@ export function PluginDetail({
                     </>
                   ) : (
                     <p className="text-body text-text-muted">
-                      This plugin is uploaded but not used anywhere yet.
+                      Not used anywhere.
                     </p>
                   )}
                 </>
               )}
             </div>
           </Section>
-
-          <PluginDetailApply plugin={plugin} />
         </div>
 
-        <div className="space-y-12">
+        <div className="space-y-12 lg:sticky lg:top-16 lg:self-start">
+          <PluginDetailApply plugin={plugin} />
           <PluginDetailIntegrity plugin={plugin} />
 
           <PluginDetailOperate

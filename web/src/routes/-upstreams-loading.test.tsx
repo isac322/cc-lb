@@ -1547,9 +1547,7 @@ describe('/upstreams cold-load geometry', () => {
     expect(screen.getByTestId('upstream-metadata-strip').className).toContain(
       'min-h-9',
     );
-    expect(screen.getByTestId('quota-history-legend-slot').className).toContain(
-      'min-h-5',
-    );
+    expect(screen.queryByTestId('quota-history-legend-slot')).toBeNull();
     const rangeControl = screen.getByTestId('quota-history-range-control');
     const rangeItems = within(rangeControl).getAllByRole('radio');
     expect(rangeItems).toHaveLength(4);
@@ -2949,7 +2947,7 @@ describe('/upstreams essential provider connection facts', () => {
         2,
       );
       const connectionSection = screen
-        .getByRole('heading', { name: 'Connection' })
+        .getByRole('heading', { name: /^Connection/ })
         .closest('section') as HTMLElement;
       fireEvent.click(
         within(connectionSection).getByRole('button', { name: 'Connect' }),
@@ -2971,14 +2969,14 @@ describe('/upstreams essential provider connection facts', () => {
     renderRoute();
 
     const credential = screen.getByTestId('oauth-status-loaded-grid');
+    fireEvent.click(
+      within(credential).getByRole('button', {
+        name: 'Credential mode details',
+      }),
+    );
     expect(
-      within(credential).getByText(
-        'Auto-refreshes; reauthorize about every 30 days',
-      ),
-    ).toBeDefined();
-    expect(
-      within(credential).getByText(
-        'Renews automatically while the refresh token is valid.',
+      screen.getByText(
+        'Auto-refreshes while valid; reauthorize about every 30 days.',
       ),
     ).toBeDefined();
     expect(credential.textContent).not.toMatch(/OpenAI sign-in|Google sign-in/);

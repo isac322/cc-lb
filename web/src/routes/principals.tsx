@@ -3,21 +3,23 @@ import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Radio as BaseRadio } from '@base-ui/react/radio';
 import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
 import { Tabs as BaseTabs } from '@base-ui/react/tabs';
-import { useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
   createFileRoute,
+  Link,
   stripSearchParams,
   useNavigate,
 } from '@tanstack/react-router';
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpRight,
   CheckCircle2,
   ChevronDown,
+  ChevronRight,
   Copy,
   KeyRound,
   Plus,
-  ShieldCheck,
   Trash2,
   Unlink,
   X,
@@ -42,9 +44,11 @@ import {
   type EntityListViewConfig,
   useEntityListView,
 } from '../components/ui/EntityList';
+import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   Badge,
   Button,
+  buttonClassName,
   ConfirmDialog,
   cx,
   Drawer,
@@ -76,6 +80,7 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { useDesign } from '../designs/registry';
+import { patchJson } from '../lib/api';
 import { formatCount } from '../lib/format';
 import { isGenerationRequestKind } from '../lib/logRows';
 import { useProviderScope } from '../lib/previewControls';
@@ -198,14 +203,6 @@ const PRINCIPAL_KIND_LABEL: Record<Principal['kind'], string> = {
   human: 'Human',
   admin: 'Admin',
 };
-// Minimums measured on the unboxed sections against an admin fixture at
-// 1440×1000 so the loading shell and the loaded detail keep the same geometry.
-const PRINCIPAL_DETAIL_CARD_CLASS_NAMES = {
-  access: 'min-h-[143px]',
-  recentRequests: 'min-h-[301px]',
-  router: 'min-h-[324px]',
-  apiKeys: 'min-h-[190px]',
-} as const;
 const EMPTY_PRINCIPAL_DETAIL_NAME_MAP = new Map<string, string>();
 
 // INPUT_CLASS carries no disabled affordance of its own; blocking mutations
@@ -251,7 +248,6 @@ function PrincipalDetailLoadingShell() {
           span="full"
           data-testid="cache-keepalive-card"
           title={<Skeleton as="span" className="block h-5 w-32" />}
-          description={<Skeleton as="span" className="block h-4 w-64" />}
           action={
             <div className="flex items-center gap-2">
               <Skeleton className="h-7 w-24" />
@@ -267,22 +263,16 @@ function PrincipalDetailLoadingShell() {
                 <div className="flex h-9 items-center">
                   <Skeleton className="h-7 w-20" />
                 </div>
-                <Skeleton className="h-3 w-32" />
               </div>
             ))}
           </div>
         </DetailSection>
         <DetailSection
           span="full"
+          collapsible
+          defaultOpen={false}
           data-testid="openai-oauth-compat-card"
           title={<Skeleton as="span" className="block h-5 w-52" />}
-          description={<Skeleton as="span" className="block h-4 w-80" />}
-          action={
-            <div className="flex items-center gap-2">
-              <Skeleton className="h-7 w-36" />
-              <Skeleton className="h-7 w-24" />
-            </div>
-          }
         >
           <div className="space-y-3">
             {Array.from({ length: 4 }).map((_, index) => (
@@ -292,7 +282,6 @@ function PrincipalDetailLoadingShell() {
               >
                 <div className="space-y-1">
                   <Skeleton className="h-4 w-44" />
-                  <Skeleton className="h-3 w-72" />
                 </div>
                 <Skeleton className="h-9 w-full" />
               </div>
@@ -302,9 +291,7 @@ function PrincipalDetailLoadingShell() {
 
         <DetailSection
           span="full"
-          className={PRINCIPAL_DETAIL_CARD_CLASS_NAMES.recentRequests}
           title={<Skeleton as="span" className="block h-5 w-32" />}
-          description={<Skeleton as="span" className="block h-4 w-48" />}
         >
           <div className={PRINCIPAL_RECENT_REQUESTS_TABLE_SLOT_CLASS}>
             <RequestEventsTable
@@ -318,9 +305,7 @@ function PrincipalDetailLoadingShell() {
 
         <DetailSection
           span="full"
-          className={PRINCIPAL_DETAIL_CARD_CLASS_NAMES.router}
           title={<Skeleton as="span" className="block h-5 w-24" />}
-          description={<Skeleton as="span" className="block h-8 w-full" />}
           action={<Skeleton className="h-7 w-24" />}
         >
           <div className="space-y-3">
@@ -333,7 +318,6 @@ function PrincipalDetailLoadingShell() {
         <DetailSection
           span="full"
           title={<Skeleton as="span" className="block h-5 w-24" />}
-          description={<Skeleton as="span" className="block h-4 w-96" />}
         >
           <div className="space-y-2">
             <Skeleton className="h-14" />
@@ -343,9 +327,7 @@ function PrincipalDetailLoadingShell() {
 
         <DetailSection
           span="full"
-          className={PRINCIPAL_DETAIL_CARD_CLASS_NAMES.apiKeys}
           title={<Skeleton as="span" className="block h-5 w-24" />}
-          description={<Skeleton as="span" className="block h-4 w-44" />}
           action={<Skeleton className="h-7 w-24" />}
         >
           <div className="space-y-3">
@@ -356,9 +338,7 @@ function PrincipalDetailLoadingShell() {
 
         <DetailSection
           span="full"
-          className={PRINCIPAL_DETAIL_CARD_CLASS_NAMES.access}
           title={<Skeleton as="span" className="block h-5 w-20" />}
-          description={<Skeleton as="span" className="block h-4 w-64" />}
         >
           <div className="space-y-5">
             {Array.from({ length: 2 }).map((_, index) => (
@@ -529,13 +509,15 @@ function PrincipalsPage() {
           const requests = requestsInRange.get(p.id) ?? 0;
           const facts = [
             PRINCIPAL_KIND_LABEL[p.kind],
-            p.allowed_models.length === 0
-              ? 'Any model'
-              : `${p.allowed_models.length} ${p.allowed_models.length === 1 ? 'model' : 'models'}`,
-            p.default_limits.length === 0
-              ? 'No limits'
-              : `${p.default_limits.length} ${p.default_limits.length === 1 ? 'limit' : 'limits'}`,
-          ].join(' · ');
+            p.allowed_models.length > 0
+              ? `${p.allowed_models.length} ${p.allowed_models.length === 1 ? 'model' : 'models'}`
+              : null,
+            p.default_limits.length > 0
+              ? `${p.default_limits.length} ${p.default_limits.length === 1 ? 'limit' : 'limits'}`
+              : null,
+          ]
+            .filter(Boolean)
+            .join(' · ');
           return {
             name: p.name,
             muted: !p.enabled,
@@ -602,7 +584,11 @@ function PrincipalsPage() {
         )}
       </div>
 
-      <CreatePrincipalModal open={createOpen} onOpenChange={setCreateOpen} />
+      <CreatePrincipalModal
+        open={createOpen}
+        onOpenChange={setCreateOpen}
+        onCreated={select}
+      />
     </div>
   );
 }
@@ -678,11 +664,6 @@ function PrincipalDetail({
           title={principal.name}
           titleId={titleId}
           badge={<Badge>{PRINCIPAL_KIND_LABEL[principal.kind]}</Badge>}
-          meta={[
-            <span key="rev" className="tabular-nums">
-              Revision {principal.revision}
-            </span>,
-          ]}
           id={principal.id}
           idLabel="Principal ID"
           enabled={principal.enabled}
@@ -840,10 +821,25 @@ export function RecentRequestsCard({ principal }: { principal: Principal }) {
   return (
     <DetailSection
       span="full"
-      className={PRINCIPAL_DETAIL_CARD_CLASS_NAMES.recentRequests}
-      title="Recent requests"
-      action={<FeedLiveStatus feed={feed} />}
-      description={`Latest requests from ${principal.name}`}
+      title={
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span>Recent requests</span>
+          <FeedLiveStatus feed={feed} />
+        </span>
+      }
+      action={
+        <Link
+          to="/logs"
+          search={{ principal_id: principal.id }}
+          className={cx(
+            buttonClassName('ghost', 'sm'),
+            'text-accent-text hover:text-accent-text',
+          )}
+        >
+          <span>Open in Logs</span>
+          <ArrowUpRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      }
     >
       <RequestEventsFeed
         feed={feed}
@@ -858,16 +854,138 @@ export function RecentRequestsCard({ principal }: { principal: Principal }) {
   );
 }
 
+function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
+  const upstreamsQ = useUpstreams();
+  const qc = useQueryClient();
+  const principalWritePending = usePrincipalWritePending(principal.id) > 0;
+  const [editing, setEditing] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<string[]>(
+    principal.allowed_upstreams,
+  );
+  const [editRevision, setEditRevision] = useState<number | null>(null);
+
+  const save = useMutation({
+    mutationFn: (vars: { allowed_upstreams: string[]; revision: number }) =>
+      patchJson<Principal, { allowed_upstreams: string[] }>(
+        `/admin/v1/principals/${principal.id}`,
+        { allowed_upstreams: vars.allowed_upstreams },
+        { ifMatch: vars.revision },
+      ),
+    onSuccess: async () => {
+      await qc.invalidateQueries({ queryKey: qk.principals });
+      toast.success('Allowed upstreams updated');
+      setEditing(false);
+      setEditRevision(null);
+    },
+  });
+
+  const allUpstreams = upstreamsQ.data?.upstreams ?? [];
+  const startEditing = () => {
+    setSelectedIds(principal.allowed_upstreams);
+    setEditRevision(principal.revision);
+    setEditing(true);
+  };
+
+  return (
+    <AccessRow
+      title="Allowed upstreams"
+      action={
+        editing ? (
+          <>
+            <Button
+              size="sm"
+              disabled={save.isPending || principalWritePending}
+              onClick={() => {
+                setEditing(false);
+                setEditRevision(null);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              size="sm"
+              variant="primary"
+              loading={save.isPending}
+              disabled={
+                save.isPending || principalWritePending || editRevision === null
+              }
+              onClick={() => {
+                if (editRevision === null) return;
+                save.mutate({
+                  allowed_upstreams: selectedIds,
+                  revision: editRevision,
+                });
+              }}
+            >
+              Save
+            </Button>
+          </>
+        ) : (
+          <Button
+            size="sm"
+            disabled={principalWritePending}
+            onClick={startEditing}
+          >
+            Edit
+          </Button>
+        )
+      }
+    >
+      {editing ? (
+        <div className="space-y-2">
+          <div className="flex flex-wrap gap-2">
+            {allUpstreams.map((u) => {
+              const checked = selectedIds.includes(u.id);
+              return (
+                <label
+                  key={u.id}
+                  className="inline-flex min-h-8 max-md:min-h-10 cursor-pointer items-center gap-1.5 rounded-sm border border-subtle px-2.5 py-1.5 text-body-sm hover:bg-overlay-2"
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    disabled={save.isPending}
+                    onChange={() => {
+                      setSelectedIds((prev) =>
+                        checked
+                          ? prev.filter((id) => id !== u.id)
+                          : [...prev, u.id],
+                      );
+                    }}
+                  />
+                  <span>{u.name}</span>
+                </label>
+              );
+            })}
+          </div>
+          <p className="text-caption text-text-faint">
+            Leave all unchecked to allow all enabled upstreams.
+          </p>
+        </div>
+      ) : principal.allowed_upstreams.length === 0 ? (
+        <span className="text-text-muted">All enabled upstreams</span>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {principal.allowed_upstreams.map((id) => {
+            const found = allUpstreams.find((u) => u.id === id);
+            return (
+              <Badge key={id} tone="neutral">
+                {found?.name ?? id}
+              </Badge>
+            );
+          })}
+        </div>
+      )}
+    </AccessRow>
+  );
+}
+
 function AccessCard({ principal }: { principal: Principal }) {
   return (
-    <DetailSection
-      span="full"
-      className={PRINCIPAL_DETAIL_CARD_CLASS_NAMES.access}
-      title="Access"
-      description="Which models this principal may call, and the rate caps applied to every API key"
-    >
-      <div className="space-y-6">
+    <DetailSection span="full" title="Access">
+      <div className="divide-y divide-border-row border-y border-border-row">
         <AllowedModelsRow principal={principal} />
+        <AllowedUpstreamsRow principal={principal} />
         <DefaultLimitsRow principal={principal} />
       </div>
     </DetailSection>
@@ -891,11 +1009,11 @@ function AccessRow({
 }) {
   const headingId = React.useId();
   return (
-    <section id={id} aria-labelledby={headingId} className="scroll-mt-4">
-      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-2 sm:grid-cols-[8rem_minmax(0,1fr)_auto]">
+    <section id={id} aria-labelledby={headingId} className="scroll-mt-4 py-3">
+      <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-x-4 gap-y-2 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]">
         <h4
           id={headingId}
-          className="col-start-1 row-start-1 self-center text-label text-text-muted sm:self-start sm:pt-1.5"
+          className="col-start-1 row-start-1 self-center text-label text-text-faint sm:self-start sm:pt-1.5"
         >
           {title}
         </h4>
@@ -1006,12 +1124,7 @@ function AllowedModelsRow({ principal }: { principal: Principal }) {
           ))}
         </div>
       ) : (
-        <p>
-          Any model{' '}
-          <span className="text-text-muted">
-            · no restrictions, the upstream decides what it supports
-          </span>
-        </p>
+        <p className="text-text-muted">Any model</p>
       )}
     </AccessRow>
   );
@@ -1079,18 +1192,13 @@ function LimitsEditor({
 
   return (
     <div className="@container space-y-3">
-      {value.length === 0 ? (
-        <p className="text-caption text-text-faint">
-          No limits. Add one below.
-        </p>
-      ) : null}
       {value.map((row, idx) => {
         const isCost = row.kind === 'cost_usd';
         const capValue = isCost ? row.cap_micros / 1_000_000 : row.cap_micros;
         return (
           <div
             key={idx}
-            className="grid grid-cols-2 items-end gap-3 pb-3 border-b border-row @xl:grid-cols-[minmax(0,1fr)_9.5rem_minmax(0,1fr)_auto]"
+            className="grid grid-cols-1 @sm:grid-cols-2 items-end gap-3 pb-3 border-b border-row @xl:grid-cols-[minmax(0,1fr)_9.5rem_minmax(0,1fr)_auto]"
           >
             <div className="min-w-0">
               <Field label="Kind">
@@ -1106,7 +1214,7 @@ function LimitsEditor({
               </Field>
             </div>
             <div className="min-w-0">
-              <Field label="Window (sec)" hint="Max 7d (604,800s)">
+              <Field label="Window (sec)" labelHelp="Max 7d (604,800s).">
                 <BaseNumberField.Root
                   disabled={disabled}
                   min={1}
@@ -1279,12 +1387,7 @@ function DefaultLimitsRow({ principal }: { principal: Principal }) {
           ))}
         </ul>
       ) : (
-        <p>
-          None{' '}
-          <span className="text-text-muted">
-            · every API key runs without a default rate cap
-          </span>
-        </p>
+        <p className="text-text-muted">None</p>
       )}
     </AccessRow>
   );
@@ -1353,7 +1456,7 @@ function SlotRadioCard({
           </div>
           <div
             className={cx(
-              'text-body mt-0.5',
+              'text-body-sm mt-0.5',
               disabled ? 'text-text-faint' : 'text-text-muted',
             )}
           >
@@ -1543,11 +1646,13 @@ const TERMINAL_STRATEGY_OPTIONS = [
     value: 'first-pick',
     name: 'First eligible',
     desc: 'Always pick the first upstream in the candidate list. Predictable, easy to reason about.',
+    shortDesc: 'First eligible upstream in order.',
   },
   {
     value: 'random',
     name: 'Random',
     desc: 'Pick a random upstream from the candidate list. Helps spread load when many are equivalent.',
+    shortDesc: 'Random eligible upstream.',
   },
 ] as const;
 
@@ -1618,13 +1723,13 @@ function TerminalStrategyRadioGroup({
                   </div>
                   <div
                     className={cx(
-                      'text-body mt-0.5',
+                      'text-body-sm mt-0.5',
                       disabled && !isMutating
                         ? 'text-text-faint'
                         : 'text-text-muted',
                     )}
                   >
-                    {opt.desc}
+                    {opt.shortDesc}
                   </div>
                 </div>
               </label>
@@ -1652,6 +1757,7 @@ export function RouterSlotEditor({
   principal: Principal;
   showSubscriptionPreference?: boolean;
 }) {
+  const { providers: scopedProviders } = useProviderScope();
   const principalId = principal.id;
   const slot = 'router' as const;
   const chain = usePluginChain(principalId, slot);
@@ -1914,9 +2020,27 @@ export function RouterSlotEditor({
     <DetailSection
       span="full"
       id={PRINCIPAL_ROUTER_ANCHOR}
-      className={cx(PRINCIPAL_DETAIL_CARD_CLASS_NAMES.router, 'scroll-mt-4')}
+      className="scroll-mt-4"
       title="Router"
-      description="Pick which upstream serves each request. Returning users stick to the upstream they hit before unless you turn that off; new users go to the first eligible upstream by default."
+      titleAddon={
+        <HelpIcon
+          label="Router help"
+          text="Pick which upstream serves each request. New users go to the first eligible upstream by default unless customized."
+        />
+      }
+      action={
+        <Link
+          to="/plugins"
+          search={{ plugin: undefined, action: undefined }}
+          className={cx(
+            buttonClassName('ghost', 'sm'),
+            'text-accent-text hover:text-accent-text',
+          )}
+        >
+          <span>Manage plugins</span>
+          <ArrowUpRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      }
     >
       <div className="flex flex-col border-b border-subtle relative">
         <BaseTabs.Root
@@ -1977,22 +2101,24 @@ export function RouterSlotEditor({
       </div>
       <div>
         {activeTab === 'basic' && (
-          <div role="tabpanel" className="space-y-6">
+          <div role="tabpanel" className="space-y-5">
             {showSubscriptionPreference ? (
               <div className="flex items-center justify-between gap-4">
                 <div>
-                  <div className="text-body font-medium text-text">
-                    Prefer subscription upstreams
+                  <div className="flex items-center gap-1.5 text-label font-medium text-text">
+                    <span>Prefer subscription upstreams</span>
+                    <HelpIcon
+                      label="Prefer subscription upstreams info"
+                      text="Selects using subscription quota and supported cache-cost evidence, with API keys as fallback."
+                    />
                   </div>
-                  <div className="mt-0.5 text-body text-text-muted">
-                    Select using subscription quota and supported cache-cost
-                    evidence, with API keys as fallback.
-                  </div>
-                  <div className="mt-2 text-body-sm text-text-muted">
-                    Provider scope only changes which controls are shown.
-                    Changing this setting affects this principal's router chain
-                    across all providers.
-                  </div>
+                  {scopedProviders !== undefined ? (
+                    <div className="mt-2 text-body-sm text-text-muted">
+                      Provider scope only changes which controls are shown.
+                      Changing this setting affects this principal's router
+                      chain across all providers.
+                    </div>
+                  ) : null}
                 </div>
                 <div className="flex items-center gap-2.5 shrink-0">
                   {subscriptionPreferencePending ? (
@@ -2039,14 +2165,9 @@ export function RouterSlotEditor({
         {activeTab === 'advanced' && (
           <div role="tabpanel" className="space-y-4">
             {entries.length === 0 && (
-              <div>
-                <p className="text-body text-text mb-1">No filters yet.</p>
-                <p className="text-body text-text-muted">
-                  Incoming requests will go straight to the terminal step. Add a
-                  filter to narrow candidates by some property (cache prefix,
-                  cost, region, ...).
-                </p>
-              </div>
+              <p className="text-body-sm text-text-muted">
+                No filters — requests go straight to the terminal step.
+              </p>
             )}
 
             {isChainBusy && (
@@ -2145,7 +2266,8 @@ export function RouterSlotEditor({
                   render={
                     <li
                       className={cx(
-                        'mt-3 flex items-center justify-center p-3 border border-dashed border-subtle-strong rounded-sm transition-colors',
+                        entries.length > 0 && 'mt-3',
+                        'flex items-center justify-center p-3 border border-dashed border-subtle-strong rounded-sm transition-colors',
                         isChainBusy
                           ? 'control-disabled cursor-progress'
                           : principalWritePending
@@ -2177,9 +2299,9 @@ export function RouterSlotEditor({
                 </BasePopover.Trigger>
               </ul>
 
-              <div className="flex flex-col gap-3 mt-8">
-                <div className="flex items-center gap-3 @max-md:flex-col @max-md:items-start @max-md:gap-0.5">
-                  <div className="text-caption text-text-faint w-12 shrink-0 flex items-center gap-1 @max-md:w-auto">
+              <div className="flex flex-col gap-3 mt-5 border-t border-row pt-4">
+                <div className="flex items-center gap-3">
+                  <div className="w-12 text-caption text-text-faint shrink-0 flex items-center gap-1">
                     <ChevronDown className="w-3 h-3" aria-hidden="true" />
                     Final
                   </div>
@@ -2187,12 +2309,9 @@ export function RouterSlotEditor({
                     <div className="text-body font-medium text-text truncate">
                       Terminal step
                     </div>
-                    <div className="text-body text-text-muted truncate mt-0.5 @max-md:whitespace-normal">
-                      Picks the upstream that will serve the request.
-                    </div>
                   </div>
                 </div>
-                <div className="sm:pl-15">
+                <div className="@md:pl-15">
                   <TerminalStrategyRadioGroup
                     name="term-strategy"
                     value={strategy}
@@ -2365,8 +2484,14 @@ function ShapeSlotEditor({ principalId }: { principalId: string }) {
     <DetailSection
       span="full"
       title={
-        <span className="flex items-center gap-2">
-          Shape
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span className="inline-flex items-center gap-1.5">
+            Shape
+            <HelpIcon
+              label="Shape slot info"
+              text="Transforms requests and responses; inherits the router dialect when None is selected."
+            />
+          </span>
           {hasMultiple && (
             <Hint label="Database invariant violated: multiple shape entries detected. Selecting a new option will clear them.">
               <Badge tone="warn">Multiple entries detected</Badge>
@@ -2374,7 +2499,7 @@ function ShapeSlotEditor({ principalId }: { principalId: string }) {
           )}
         </span>
       }
-      description="Request / response transform. Inherits the dialect returned by the router when unset."
+      action={undefined}
     >
       <div>
         <BaseRadioGroup
@@ -2599,15 +2724,37 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
   };
 
   const bulkCount = selectedKeys.length;
+  const hasRevokedKeys = (keys.data?.keys ?? []).some((k) =>
+    Boolean(k.revoked_at_unix_secs),
+  );
+  const showStatusColumn = hasRevokedKeys;
+  const skeletonCellClasses = showStatusColumn
+    ? API_KEY_SKELETON_CELL_CLASSES
+    : [
+        ...API_KEY_SKELETON_CELL_CLASSES.slice(0, 6),
+        API_KEY_SKELETON_CELL_CLASSES[7],
+      ];
+  const skeletonClasses = showStatusColumn
+    ? API_KEY_SKELETON_CLASSES
+    : [...API_KEY_SKELETON_CLASSES.slice(0, 6), API_KEY_SKELETON_CLASSES[7]];
 
   return (
     <DetailSection
       span="full"
-      className={PRINCIPAL_DETAIL_CARD_CLASS_NAMES.apiKeys}
-      title="API keys"
-      description="Authenticates as this DB principal; routing selects a DB upstream"
+      title="Proxy keys"
       action={
         <div className="flex flex-wrap items-center gap-2">
+          <Link
+            to="/connect"
+            search={{ auth: 'static' }}
+            className={cx(
+              buttonClassName('ghost', 'sm'),
+              'text-accent-text hover:text-accent-text',
+            )}
+          >
+            <span>Setup in Connect</span>
+            <ArrowUpRight className="size-3.5" aria-hidden="true" />
+          </Link>
           {bulkCount > 0 ? (
             <Button
               size="sm"
@@ -2632,7 +2779,10 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
       }
     >
       <div
-        className="glass rounded-md overflow-x-auto min-h-32"
+        className={cx(
+          'glass rounded-md overflow-x-auto',
+          keys.isLoading && 'min-h-32',
+        )}
         data-testid="api-keys-table-slot"
       >
         <Table className="@max-2xl:block @2xl:whitespace-nowrap">
@@ -2668,9 +2818,11 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               <TableHeadCell className={API_KEY_PHONE_HIDE}>
                 Last used
               </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Status
-              </TableHeadCell>
+              {showStatusColumn ? (
+                <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                  Status
+                </TableHeadCell>
+              ) : null}
               <TableHeadCell className={cx('w-10', API_KEY_PHONE_HIDE)}>
                 <span className="sr-only">Actions</span>
               </TableHeadCell>
@@ -2681,9 +2833,9 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               Array.from({ length: 3 }).map((_, i) => (
                 <SkeletonRow
                   key={i}
-                  cols={8}
-                  cellClassNames={API_KEY_SKELETON_CELL_CLASSES}
-                  skeletonClassNames={API_KEY_SKELETON_CLASSES}
+                  cols={showStatusColumn ? 8 : 7}
+                  cellClassNames={skeletonCellClasses}
+                  skeletonClassNames={skeletonClasses}
                 />
               ))
             ) : keys.data?.keys.length ? (
@@ -2760,17 +2912,19 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                         }
                       />
                     </TableCell>
-                    <TableCell
-                      className={
-                        revoked ? API_KEY_PHONE_CELL.fact : API_KEY_PHONE_HIDE
-                      }
-                    >
-                      {revoked ? (
-                        <StatusBadge tone="neutral" label="Revoked" />
-                      ) : (
-                        <StatusBadge tone="ok" label="Active" />
-                      )}
-                    </TableCell>
+                    {showStatusColumn ? (
+                      <TableCell
+                        className={
+                          revoked ? API_KEY_PHONE_CELL.fact : API_KEY_PHONE_HIDE
+                        }
+                      >
+                        {revoked ? (
+                          <StatusBadge tone="neutral" label="Revoked" />
+                        ) : (
+                          <span className="sr-only">Active</span>
+                        )}
+                      </TableCell>
+                    ) : null}
                     <TableCell
                       className={cx(
                         'py-1 text-right',
@@ -2799,15 +2953,11 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
             ) : (
               <tr className="@max-2xl:block">
                 <td
-                  colSpan={8}
+                  colSpan={showStatusColumn ? 8 : 7}
                   className="px-4 py-8 text-center @max-2xl:block"
                 >
                   <p className="text-body text-text-muted">
-                    No API keys issued.
-                  </p>
-                  <p className="mt-1 text-caption text-text-faint whitespace-normal">
-                    Issue a key so this principal can send requests through the
-                    proxy. The plaintext is shown once.
+                    No proxy keys issued.
                   </p>
                 </td>
               </tr>
@@ -2831,7 +2981,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
           }
         }}
         preventDismiss={issuePending || issued !== null}
-        title={issued ? 'API key issued' : 'Issue API key'}
+        title={issued ? 'Proxy key issued' : 'Issue proxy key'}
         footer={
           issued ? (
             <Button
@@ -2881,12 +3031,51 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                 Copy
               </Button>
             </div>
+            <div className="well rounded-sm p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-caption font-medium text-text-muted">
+                  Save to local mode-0600 file for Connect prompts
+                </span>
+                <Button
+                  size="sm"
+                  iconLeft={<Copy className="w-3 h-3" />}
+                  onClick={() =>
+                    copy(
+                      `umask 077 && mkdir -p "$HOME/.config/cc-lb" && printf '%s' '${issued.plaintext_key}' > "$HOME/.config/cc-lb/proxy-key"`,
+                      'Save command',
+                    )
+                  }
+                >
+                  Copy save cmd
+                </Button>
+              </div>
+              <pre className="overflow-x-auto rounded-sm border border-subtle bg-input-bg px-2.5 py-2 font-mono text-data text-text-muted">
+                <code>
+                  {`umask 077 && mkdir -p "$HOME/.config/cc-lb" && printf '%s' '${issued.plaintext_key}' > "$HOME/.config/cc-lb/proxy-key"`}
+                </code>
+              </pre>
+              <div className="flex justify-end">
+                <Link
+                  to="/connect"
+                  search={{ auth: 'static' }}
+                  onClick={() => {
+                    setIssueOpen(false);
+                    setLabel('');
+                    setIssued(null);
+                  }}
+                  className={cx(
+                    buttonClassName('ghost', 'sm'),
+                    'text-accent-text hover:text-accent-text',
+                  )}
+                >
+                  <span>Continue in Connect</span>
+                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+            </div>
           </div>
         ) : (
-          <Field
-            label="Label"
-            hint="Human-readable name, e.g. 'github-actions'"
-          >
+          <Field label="Label">
             <input
               className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
               value={label}
@@ -2903,7 +3092,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
         onOpenChange={(o) => {
           if (!o) setPendingRevoke(null);
         }}
-        title="Revoke API key?"
+        title="Revoke proxy key?"
         description={
           pendingRevoke ? (
             <>
@@ -2954,9 +3143,11 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
 function CreatePrincipalModal({
   open,
   onOpenChange,
+  onCreated,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  onCreated?: (id: string) => void;
 }) {
   const create = useCreatePrincipal();
   const createInFlight = React.useRef(false);
@@ -2965,11 +3156,13 @@ function CreatePrincipalModal({
   const [defaultLimits, setDefaultLimits] = useState<PrincipalDefaultLimit[]>(
     [],
   );
+  const [showLimits, setShowLimits] = useState(false);
   const creating = create.isPending;
   const reset = () => {
     setName('');
     setKind('human');
     setDefaultLimits([]);
+    setShowLimits(false);
   };
   // A close request is only honoured when nothing is in flight; the draft is
   // discarded with the dialog so a cancelled form never resurfaces half-filled.
@@ -2984,8 +3177,9 @@ function CreatePrincipalModal({
     create.mutate(
       { name, kind, default_limits: defaultLimits },
       {
-        onSuccess: () => {
+        onSuccess: (created) => {
           toast.success('Principal created');
+          onCreated?.(created.id);
           onOpenChange(false);
           reset();
         },
@@ -3046,16 +3240,33 @@ function CreatePrincipalModal({
             ]}
           />
         </Field>
-        <div className="flex flex-col gap-1.5">
-          <span className="text-label text-text-muted">Default limits</span>
-          <span className="-mt-1 text-caption text-text-faint">
-            Optional. Applied to every API key issued for this principal.
-          </span>
-          <LimitsEditor
-            value={defaultLimits}
-            onChange={setDefaultLimits}
-            disabled={creating}
-          />
+        <div className="flex flex-col gap-2">
+          <button
+            type="button"
+            aria-expanded={showLimits}
+            onClick={() => setShowLimits((v) => !v)}
+            className="inline-flex min-h-8 max-md:min-h-10 items-center justify-between rounded-sm border border-subtle px-3 py-2 text-left text-label text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+          >
+            <span>
+              Default limits (optional
+              {defaultLimits.length > 0 ? ` · ${defaultLimits.length}` : ''})
+            </span>
+            <ChevronRight
+              aria-hidden="true"
+              strokeWidth={1.75}
+              className={cx(
+                'size-3 shrink-0 transition-transform duration-150',
+                showLimits && 'rotate-90',
+              )}
+            />
+          </button>
+          {showLimits ? (
+            <LimitsEditor
+              value={defaultLimits}
+              onChange={setDefaultLimits}
+              disabled={creating}
+            />
+          ) : null}
         </div>
       </div>
     </Modal>
@@ -3087,16 +3298,22 @@ function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
     <DetailSection
       span="full"
       title="Federated identities"
-      description="External OIDC (authority, subject) bindings mapped to this principal."
+      titleAddon={
+        <HelpIcon
+          label="Federated identities info"
+          text="External OIDC (authority, subject) bindings mapped to this principal via OIDC logins or WIF exchanges."
+        />
+      }
     >
       {identitiesQuery.isLoading ? (
-        <SkeletonRow />
+        <div className="space-y-2">
+          <Skeleton className="h-9" />
+          <Skeleton className="h-9" />
+        </div>
       ) : identities.length === 0 ? (
-        <EmptyState
-          icon={<ShieldCheck />}
-          title="No linked external identities"
-          description="OIDC logins or WIF exchanges mapped to this principal appear here."
-        />
+        <p className="text-body-sm text-text-muted">
+          No linked external identities.
+        </p>
       ) : (
         <div className="@container glass rounded-md overflow-x-auto">
           <Table className="@max-2xl:block">
@@ -3115,7 +3332,7 @@ function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
                   className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
                 >
                   <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
-                    <div className="font-mono text-body-sm text-text break-all">
+                    <div className="font-mono text-data text-text break-all">
                       {identity.subject}
                     </div>
                     {identity.email_snapshot ? (
@@ -3124,7 +3341,7 @@ function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
                       </div>
                     ) : null}
                   </TableCell>
-                  <TableCell className="@max-2xl:p-0! font-mono text-caption text-text-muted @max-2xl:order-3 @max-2xl:basis-full @max-2xl:break-all">
+                  <TableCell className="@max-2xl:p-0! font-mono text-data text-text-muted @max-2xl:order-3 @max-2xl:basis-full @max-2xl:break-all">
                     {identity.authority}
                   </TableCell>
                   <TableCell className="@max-2xl:p-0! @max-2xl:order-4 @max-2xl:basis-full @max-2xl:text-caption @max-2xl:text-text-muted">

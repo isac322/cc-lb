@@ -269,9 +269,6 @@ test.describe('API usage card', () => {
     await serve(routeEnvelope, upstream, ORG_OK, 200, usage());
     await openUpstream(page, upstream.id);
 
-    await expect(card(page)).toContainText(
-      'Tokens reported by Anthropic · updates about every 5 min',
-    );
     const strip = page.getByTestId('api-key-credits');
     await expect(strip.locator('[data-cell="Tokens used"]')).toContainText('48.2');
     await expect(strip.locator('[data-cell="Tokens used"]')).toContainText('Reported');
@@ -280,9 +277,13 @@ test.describe('API usage card', () => {
     await expect(
       strip.getByRole('link', { name: /Billing/ }),
     ).toHaveAttribute('target', '_blank');
-    await expect(card(page)).toContainText(
-      "All of this key's usage, including traffic outside cc-lb.",
-    );
+    await card(page).getByRole('button', { name: 'API usage provenance' }).click();
+    await expect(
+      page.getByText('Tokens reported by Anthropic · updates about every 5 min'),
+    ).toBeVisible();
+    await expect(
+      page.getByText("All of this key's usage, including traffic outside cc-lb."),
+    ).toBeVisible();
     await expect(page.getByTestId('api-usage-legend-slot')).toContainText('Other');
     expect(await toasts.errorCount()).toBe(0);
   });
@@ -306,8 +307,9 @@ test.describe('API usage card', () => {
     await expect(page.getByText('Usage reports stopped')).toBeVisible();
     await expect(page.getByText("Raise the linked account's org role → get reported usage.")).toBeVisible();
     await expect(card(page).getByText('Last report', { exact: true })).toBeVisible();
-    await expect(card(page)).toContainText('reports stopped');
     await expect(page.getByTestId('api-key-usage-mode')).toContainText('Stopped');
+    await card(page).getByRole('button', { name: 'API usage provenance' }).click();
+    await expect(page.getByText(/reports stopped/)).toBeVisible();
   });
 
   // UI-U-14: two 5xx ticks → stale, no fix, never a role fix.
@@ -320,8 +322,9 @@ test.describe('API usage card', () => {
     await serve(routeEnvelope, upstream, ORG_OK, 200, usage({ stale: true }));
     await openUpstream(page, upstream.id);
 
-    await expect(card(page)).toContainText("Anthropic hasn't answered since");
     await expect(card(page).getByText('Last report', { exact: true })).toBeVisible();
+    await card(page).getByRole('button', { name: 'API usage provenance' }).click();
+    await expect(page.getByText(/Anthropic hasn't answered lately/)).toBeVisible();
     await expect(page.getByText('Usage reports stopped')).toHaveCount(0);
     await expect(page.getByText(/org role/)).toHaveCount(0);
     await expect(page.getByTestId('api-key-usage-mode')).toContainText('Reported');
@@ -525,9 +528,12 @@ test.describe('API usage card', () => {
       .getByRole('radiogroup', { name: 'Metric' })
       .getByRole('radio', { name: 'Cost' })
       .click();
-    await expect(card(page)).toContainText(
-      'Real usage needs api.anthropic.com Admin API access. This upstream points elsewhere → showing estimates only. Cost computed at list price.',
-    );
+    await card(page).getByRole('button', { name: 'API usage provenance' }).click();
+    await expect(
+      page.getByText(
+        'Real usage needs api.anthropic.com Admin API access. This upstream points elsewhere → showing estimates only. Cost computed at list price.',
+      ),
+    ).toBeVisible();
     const strip = page.getByTestId('api-key-credits');
     await expect(strip.locator('[data-cell="Tokens used"]')).toContainText('0');
     await expect(strip.locator('[data-cell="Credits used"]')).toContainText('$0.00');

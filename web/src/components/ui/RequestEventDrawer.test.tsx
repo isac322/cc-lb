@@ -496,7 +496,7 @@ describe('RequestEventDrawer', () => {
     const sessionRow = screen.getByText('Session').parentElement;
     expect(sessionRow?.textContent).not.toContain('sub');
     const requestKindRow = screen.getByText('Request kind').parentElement;
-    expect(requestKindRow?.textContent).toContain('subagent');
+    expect(requestKindRow?.textContent).toContain('sub');
     expect(screen.getByText('Session source')).toBeDefined();
     expect(screen.getByText('x-claude-code-session-id')).toBeDefined();
     expect(screen.getByText('Parent session')).toBeDefined();

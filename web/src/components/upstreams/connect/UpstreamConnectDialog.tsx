@@ -416,21 +416,19 @@ function ConnectDialogBody({
     ? 'New upstream'
     : `${firstConnect ? 'Connect' : 'Reconnect'} ${upstream.name}`;
   const description =
-    step === 'provider'
-      ? 'Choose which provider to add.'
-      : step === 'kind'
-        ? 'Choose how to connect this provider.'
-        : step === 'apikey'
+    step === 'provider' || step === 'kind'
+      ? undefined
+      : step === 'apikey'
+        ? 'Nothing is saved until you add the upstream.'
+        : step === 'vertex'
           ? 'Nothing is saved until you add the upstream.'
-          : step === 'vertex'
-            ? 'Nothing is saved until you add the upstream.'
-            : isCreate
-              ? 'Nothing is saved until you confirm the account.'
-              : firstConnect
-                ? `Sign in with the ${PROVIDER_LABELS[provider]} account this upstream should use.`
-                : !usesPaste
-                  ? 'The current connection keeps working until you finish signing in.'
-                  : 'The current connection keeps working until you paste the new code.';
+          : isCreate
+            ? 'Nothing is saved until you confirm the account.'
+            : firstConnect
+              ? `Sign in with the ${PROVIDER_LABELS[provider]} account this upstream should use.`
+              : !usesPaste
+                ? 'The current connection keeps working until you finish signing in.'
+                : 'The current connection keeps working until you paste the new code.';
 
   // Back and Cancel are sibling actions: same variant and size.
   const backButton = (to: StepId) => (
@@ -570,13 +568,6 @@ function ConnectDialogBody({
                             ? 'Sign in with Grok'
                             : 'Sign in with Claude'
                     }
-                    subtitle={
-                      provider === 'openai'
-                        ? 'Use a ChatGPT subscription to connect Codex.'
-                        : provider === 'gemini'
-                          ? 'Connect your Antigravity account.'
-                          : undefined
-                    }
                   />
                   {upstream && !firstConnect && previousAccount ? (
                     <div className="flex flex-col gap-1.5">
@@ -712,10 +703,7 @@ function ConnectDialogBody({
                       label="Connected account"
                     />
                     <TokenLifetimeNote outcome={outcome} />
-                    <Field
-                      label="Upstream name"
-                      hint="Only used inside cc-lb — pick something recognizable."
-                    >
+                    <Field label="Upstream name">
                       <input
                         className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                         value={oauthName}

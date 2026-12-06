@@ -55,10 +55,9 @@ describe('ApiUsageCard legend slot reservation', () => {
     expect(slot.className).toContain('min-h-[28px]');
   });
 
-  test('reserves legend slot when data is empty', () => {
+  test('omits empty legend slot when data is empty', () => {
     render(<ApiUsageCard data={emptyData} isLoading={false} {...baseProps} />);
-    const slot = screen.getByTestId('api-usage-legend-slot');
-    expect(slot.className).toContain('min-h-[28px]');
+    expect(screen.queryByTestId('api-usage-legend-slot')).toBeNull();
   });
 
   test('renders legend slot with model name when data has series', () => {

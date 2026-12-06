@@ -23,16 +23,22 @@ for (const { viewport, theme } of [
 
     const drawer = page.getByRole('dialog', { name: /Cache keepalive settings/i });
     await expect(drawer).toBeVisible();
-    await expect(drawer.getByLabel('Renewal lead time · 5m / 30m')).toHaveValue('45');
-    await expect(drawer.getByText(
-      'Seconds. Renews 45s before an Anthropic 5m or OpenAI 30m cache expires.',
+    await expect(drawer.getByLabel('Renewal lead time · 5m / 30m', { exact: true })).toHaveValue('45');
+    await expect(drawer.getByText('Seconds (= 45s)', { exact: true })).toBeVisible();
+    await drawer.getByRole('button', { name: 'Renewal lead time · 5m / 30m info' }).click();
+    await expect(page.getByText(
+      'Seconds before an Anthropic 5m or OpenAI 30m cache expires.',
       { exact: true },
     )).toBeVisible();
-    await expect(drawer.getByLabel('Renewal lead time · 1h / 12h')).toHaveValue('400');
-    await expect(drawer.getByText(
-      'Seconds. Renews 400s before an Anthropic 1h cache expires. OpenAI 12h retention is recorded, not renewed.',
+    await page.keyboard.press('Escape');
+    await expect(drawer.getByLabel('Renewal lead time · 1h / 12h', { exact: true })).toHaveValue('400');
+    await expect(drawer.getByText('Seconds (= 400s)', { exact: true })).toBeVisible();
+    await drawer.getByRole('button', { name: 'Renewal lead time · 1h / 12h info' }).click();
+    await expect(page.getByText(
+      'Seconds before an Anthropic 1h cache expires (OpenAI 12h retention is recorded, not renewed).',
       { exact: true },
     )).toBeVisible();
+    await page.keyboard.press('Escape');
     await expect(page.getByText(/5m TTL|1h TTL/)).toHaveCount(0);
     await expectNoHorizontalOverflow(page);
     await page.screenshot({ path: testInfo.outputPath(`keepalive-drawer-${viewport.width}-${theme}.png`) });
@@ -110,10 +116,7 @@ for (const viewport of [
       await (
         viewport.width < 768
           ? pluginRow('First plugin')
-          : pluginRow('First plugin').getByRole('button', {
-              name: 'Inspect First plugin',
-              exact: true,
-            })
+          : pluginRow('First plugin').getByText('First plugin', { exact: true })
       ).click();
       await expect(page.getByRole('heading', { name: 'First plugin', exact: true })).toBeVisible();
       const usedBy = page.getByTestId('plugin-used-by-slot');
@@ -121,7 +124,7 @@ for (const viewport of [
       await expect(usageAlert).toHaveCount(1);
       await expect(usageAlert).toBeVisible();
       await expect(usageAlert).toContainText('Could not load plugin usage');
-      await expect(usedBy.getByText('This plugin is uploaded but not used anywhere yet.', { exact: true })).toHaveCount(0);
+      await expect(usedBy.getByText('Not used anywhere.', { exact: true })).toHaveCount(0);
       await expectNoHorizontalOverflow(page);
       await expect(usageAlert.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
       await page.screenshot({ path: testInfo.outputPath(`plugin-detail-usage-error-${viewport.width}-${theme}.png`) });

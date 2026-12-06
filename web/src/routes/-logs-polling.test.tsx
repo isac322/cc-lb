@@ -727,9 +727,12 @@ describe('logs polling surfaces', () => {
       expect(
         screen.getAllByTestId('logs-row').map((row) => row.textContent),
       ).toEqual(['live-new', 'historical-new', 'duplicate', 'historical-old']);
+      expect(screen.getByText('4 loaded')).toBeDefined();
       expect(
-        screen.getByText('Loaded 4 requests — live tailing'),
-      ).toBeDefined();
+        screen
+          .getByRole('button', { name: 'Live tail logs' })
+          .getAttribute('aria-pressed'),
+      ).toBe('true');
 
       fireEvent.click(screen.getByRole('button', { name: 'Export' }));
       expect(anchorClick).toHaveBeenCalledOnce();

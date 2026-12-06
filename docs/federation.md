@@ -37,7 +37,7 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 1. Open **Federation** in the Admin Web UI and click **Add issuer**.
 2. Enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access).
 3. Click **Add rule**, choose `jit_human` (auto-provisions human principals on first exchange) or `explicit_principal` (binds to an existing principal), configure claim filters, and set `token_ttl_secs` (1–3600, default `900`).
-4. Use the **Client & agent setup** panel on the same page to copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
+4. Open **Connect** (`/connect`) in the Admin Web UI, select the **Federation** auth mode, and copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
 
 ### Option B: Admin REST API (`curl`)
 
@@ -419,7 +419,7 @@ tok="$(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profil
 
 ## 6. Agent copy-paste prompts
 
-You can generate context-aware prompts directly from Admin Web (`/federation` → **Client & agent setup**), or copy these templates into a coding agent.
+You can generate context-aware prompts directly from Admin Web (`/connect` → **Federation**), or copy these templates into a coding agent.
 
 ### User onboarding prompt
 

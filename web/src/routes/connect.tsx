@@ -1,0 +1,784 @@
+import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
+import {
+  ArrowUpRight,
+  Check,
+  ChevronDown,
+  Copy,
+  ShieldCheck,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  buildConnectAgentPrompt,
+  buildConnectManualSnippets,
+  buildProviderEndpointRows,
+  type ConnectAuthKind,
+  type ConnectClientId,
+  validateStaticProxyOrigin,
+} from '../components/connect/connectGenerators';
+import {
+  inferAuthModeForIssuer,
+  type UserAuthMode,
+  validateConfigPath,
+  validateEndpointInput,
+  validateProfileName,
+} from '../components/federation/setupGenerators';
+import { HelpIcon } from '../components/ui/HelpIcon';
+import {
+  Badge,
+  Button,
+  buttonClassName,
+  cx,
+  Field,
+  INPUT_CLASS,
+  INPUT_SM_CLASS,
+  Notice,
+  PageContainer,
+  PageHeader,
+  SECTION_LINK_CLASS,
+  Section,
+  SegmentedControl,
+} from '../components/ui/primitives';
+import { Select } from '../components/ui/Select';
+import {
+  Table,
+  TableCell,
+  TableHead,
+  TableHeadCell,
+  TableRow,
+} from '../components/ui/Table';
+import { Tabs, tabPanelProps } from '../components/ui/Tabs';
+import { useProxyOrigin } from '../lib/proxyOrigin';
+import {
+  useFederationIssuers,
+  useFederationRules,
+  usePrincipals,
+} from '../lib/queries';
+import { useCopyButton } from '../lib/useCopyButton';
+
+export const Route = createFileRoute('/connect')({
+  validateSearch: (
+    search: Record<string, unknown>,
+  ): {
+    auth?: ConnectAuthKind;
+    tool?: ConnectClientId;
+  } => ({
+    auth:
+      search.auth === 'federation' || search.auth === 'static'
+        ? search.auth
+        : undefined,
+    tool:
+      search.tool === 'claude' ||
+      search.tool === 'codex' ||
+      search.tool === 'gemini' ||
+      search.tool === 'omp' ||
+      search.tool === 'opencode' ||
+      search.tool === 'sdk'
+        ? search.tool
+        : undefined,
+  }),
+  component: ConnectPage,
+});
+
+const CLIENT_OPTIONS: readonly { value: ConnectClientId; label: string }[] = [
+  { value: 'claude', label: 'Claude Code' },
+  { value: 'codex', label: 'Codex CLI' },
+  { value: 'gemini', label: 'Gemini CLI' },
+  { value: 'omp', label: 'oh-my-pi' },
+  { value: 'opencode', label: 'OpenCode' },
+  { value: 'sdk', label: 'SDK / curl' },
+];
+
+const FED_AUTH_MODE_OPTIONS: readonly { value: UserAuthMode; label: string }[] =
+  [
+    { value: 'cloudflare_access', label: 'Cloudflare Access (cloudflared)' },
+    { value: 'oidc', label: 'OIDC browser SSO (PKCE / Device)' },
+    { value: 'workload_file', label: 'Workload token file (WIF)' },
+  ];
+
+function CodePanel({
+  title,
+  subtitle,
+  code,
+  copyNoun,
+  badge,
+}: {
+  title: string;
+  subtitle?: string;
+  code: string;
+  copyNoun: string;
+  badge?: string;
+}) {
+  const { copied, copy } = useCopyButton();
+  const [copiedCode, setCopiedCode] = useState<string | null>(null);
+  const isCurrentCopied = copied && copiedCode === code;
+
+  return (
+    <div className="min-w-0 overflow-hidden rounded-sm border border-subtle bg-overlay-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-subtle px-3 py-2.5">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-title-card text-text">{title}</h3>
+            {badge ? <Badge tone="neutral">{badge}</Badge> : null}
+          </div>
+          {subtitle ? (
+            <p className="mt-0.5 text-body-sm text-text-muted">{subtitle}</p>
+          ) : null}
+        </div>
+        <Button
+          size="sm"
+          variant="secondary"
+          iconLeft={
+            isCurrentCopied ? (
+              <Check className="h-3.5 w-3.5" aria-hidden="true" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+            )
+          }
+          onClick={() => {
+            void copy(code, copyNoun).then((ok) => {
+              if (ok) setCopiedCode(code);
+            });
+          }}
+        >
+          {isCurrentCopied ? 'Copied' : 'Copy'}
+        </Button>
+      </div>
+      <pre className="max-h-[30rem] overflow-auto whitespace-pre-wrap break-words bg-input-bg p-3 font-mono text-data text-text">
+        <code>{code}</code>
+      </pre>
+    </div>
+  );
+}
+
+function ConnectPage() {
+  const { defaultProxyOrigin } = useProxyOrigin();
+  const search = Route.useSearch();
+  const navigate = useNavigate({ from: Route.fullPath });
+
+  const issuersQuery = useFederationIssuers();
+  const rulesQuery = useFederationRules();
+  const principalsQuery = usePrincipals();
+
+  const issuers = issuersQuery.data?.issuers ?? [];
+  const rules = rulesQuery.data?.rules ?? [];
+
+  const enabledIssuerIds = useMemo(
+    () => new Set(issuers.filter((i) => i.enabled).map((i) => i.id)),
+    [issuers],
+  );
+
+  const hasWorkingFederation = useMemo(
+    () => rules.some((r) => r.enabled && enabledIssuerIds.has(r.issuer_id)),
+    [rules, enabledIssuerIds],
+  );
+
+  const federationLoaded = !issuersQuery.isPending && !rulesQuery.isPending;
+
+  const [authKind, setAuthKind] = useState<ConnectAuthKind>(
+    () => search.auth ?? 'static',
+  );
+  const [userPickedAuth, setUserPickedAuth] = useState(Boolean(search.auth));
+
+  useEffect(() => {
+    if (search.auth) {
+      setAuthKind(search.auth);
+      setUserPickedAuth(true);
+    }
+  }, [search.auth]);
+
+  // Automatically default to Static when Federation has no working enabled
+  // issuer + rule pair, unless the user explicitly clicked the Federation tab.
+  useEffect(() => {
+    if (!federationLoaded || userPickedAuth) return;
+    setAuthKind(hasWorkingFederation ? 'federation' : 'static');
+  }, [federationLoaded, hasWorkingFederation, userPickedAuth]);
+
+  const [client, setClient] = useState<ConnectClientId>(
+    () => search.tool ?? 'claude',
+  );
+  const [proxyOrigin, setProxyOrigin] = useState<string>(defaultProxyOrigin);
+  const [editingOrigin, setEditingOrigin] = useState(false);
+  const [hasLocalOverride, setHasLocalOverride] = useState(false);
+  const originBeforeEditRef = useRef<string>('');
+  const originInputRef = useRef<HTMLInputElement | null>(null);
+  const [outputTab, setOutputTab] = useState<'prompt' | 'manual'>('prompt');
+  const [showAdvanced, setShowAdvanced] = useState(false);
+
+  const [selectedIssuerId, setSelectedIssuerId] = useState<string>(
+    () => issuers[0]?.id ?? '',
+  );
+  const didAutoInitIssuerRef = useRef(issuers.length > 0);
+  const [selectedRuleId, setSelectedRuleId] = useState<string>('');
+  const [authModeOverride, setAuthModeOverride] = useState<UserAuthMode | null>(
+    null,
+  );
+  const [profileName, setProfileName] = useState('default');
+  const [configPath, setConfigPath] = useState(
+    '$HOME/.config/cc-lb-auth/config.toml',
+  );
+  const [cfAppUrl, setCfAppUrl] = useState(defaultProxyOrigin);
+  const [oidcClientId, setOidcClientId] = useState('');
+  const [assertionFilePath, setAssertionFilePath] = useState(
+    '/var/run/secrets/oidc/token',
+  );
+
+  useEffect(() => {
+    if (search.tool) setClient(search.tool);
+  }, [search.tool]);
+
+  useEffect(() => {
+    if (!hasLocalOverride) {
+      setProxyOrigin(defaultProxyOrigin);
+    }
+  }, [defaultProxyOrigin, hasLocalOverride]);
+
+  useEffect(() => {
+    if (!editingOrigin) return;
+    originInputRef.current?.focus();
+    originInputRef.current?.select();
+  }, [editingOrigin]);
+
+  useEffect(() => {
+    if (!didAutoInitIssuerRef.current && issuers.length > 0 && issuers[0]) {
+      didAutoInitIssuerRef.current = true;
+      setSelectedIssuerId(issuers[0].id);
+      return;
+    }
+    if (
+      selectedIssuerId &&
+      !issuers.some((issuer) => issuer.id === selectedIssuerId)
+    ) {
+      setSelectedIssuerId(issuers[0]?.id ?? '');
+    }
+  }, [issuers, selectedIssuerId]);
+
+  const selectedIssuer = useMemo(
+    () => issuers.find((i) => i.id === selectedIssuerId) ?? null,
+    [issuers, selectedIssuerId],
+  );
+
+  const matchingRules = useMemo(
+    () =>
+      selectedIssuerId
+        ? rules.filter((r) => r.issuer_id === selectedIssuerId)
+        : rules,
+    [rules, selectedIssuerId],
+  );
+
+  const selectedRule = useMemo(
+    () => matchingRules.find((r) => r.id === selectedRuleId) ?? null,
+    [matchingRules, selectedRuleId],
+  );
+
+  useEffect(() => {
+    if (
+      selectedRuleId &&
+      !matchingRules.some((rule) => rule.id === selectedRuleId)
+    ) {
+      setSelectedRuleId('');
+    }
+  }, [matchingRules, selectedRuleId]);
+
+  const effectiveAuthMode: UserAuthMode =
+    authModeOverride ?? inferAuthModeForIssuer(selectedIssuer);
+
+  const adminOrigin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://admin.example.com';
+
+  const validationError = useMemo(() => {
+    if (authKind === 'static') {
+      return validateStaticProxyOrigin(proxyOrigin, 'Proxy Origin URL');
+    }
+    const originErr = validateEndpointInput(proxyOrigin, 'Proxy Origin URL');
+    if (originErr) {
+      if (originErr.includes('loopback')) {
+        return 'Federation (cc-lb-auth) requires https:// (http:// is allowed only for loopback hosts). Use Static proxy key for plain HTTP IP/LAN endpoints.';
+      }
+      return originErr;
+    }
+    if (hasWorkingFederation) {
+      const profileErr = validateProfileName(profileName);
+      if (profileErr) return profileErr;
+      const cfgErr = validateConfigPath(configPath);
+      if (cfgErr) return cfgErr;
+      if (effectiveAuthMode === 'cloudflare_access') {
+        return validateEndpointInput(cfAppUrl, 'Access application URL');
+      }
+    }
+    return null;
+  }, [
+    proxyOrigin,
+    authKind,
+    hasWorkingFederation,
+    profileName,
+    configPath,
+    effectiveAuthMode,
+    cfAppUrl,
+  ]);
+
+  const generatorInput = useMemo(
+    () => ({
+      authKind,
+      client,
+      proxyOrigin,
+      adminOrigin,
+      federation: {
+        authMode: effectiveAuthMode,
+        profileName,
+        configPath,
+        issuer: selectedIssuer,
+        rule: selectedRule,
+        cfAppUrl,
+        oidcClientId,
+        assertionFilePath,
+      },
+    }),
+    [
+      authKind,
+      client,
+      proxyOrigin,
+      adminOrigin,
+      effectiveAuthMode,
+      profileName,
+      configPath,
+      selectedIssuer,
+      selectedRule,
+      cfAppUrl,
+      oidcClientId,
+      assertionFilePath,
+    ],
+  );
+
+  const promptText = useMemo(
+    () => (validationError ? '' : buildConnectAgentPrompt(generatorInput)),
+    [validationError, generatorInput],
+  );
+
+  const manualSnippets = useMemo(
+    () => (validationError ? [] : buildConnectManualSnippets(generatorInput)),
+    [validationError, generatorInput],
+  );
+
+  const providerRows = useMemo(
+    () => buildProviderEndpointRows(proxyOrigin),
+    [proxyOrigin],
+  );
+
+  const issuerSelectOptions = issuers.map((i) => ({
+    value: i.id,
+    label: i.name,
+  }));
+  const ruleSelectOptions = matchingRules.map((r) => ({
+    value: r.id,
+    label: `${r.name} (${r.mapping_mode})`,
+  }));
+
+  const selectedClientLabel =
+    CLIENT_OPTIONS.find((option) => option.value === client)?.label ?? 'Client';
+  const principalsCount = principalsQuery.data?.principals.length ?? 0;
+  const federationBlocked = authKind === 'federation' && !hasWorkingFederation;
+  const idPrefix = 'connect-setup';
+
+  return (
+    <PageContainer>
+      <PageHeader title="Connect" />
+
+      <div className="glass rounded-md p-4 md:p-6 space-y-5">
+        <h2 className="sr-only">Client setup</h2>
+        {/* Authentication method + Quiet Proxy Endpoint line */}
+        <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
+          <Field
+            label="Authentication method"
+            labelHelp="Both federated JWTs and static proxy keys work across Anthropic, OpenAI, Gemini, and xAI."
+          >
+            <SegmentedControl
+              ariaLabel="Authentication method"
+              className="max-sm:grid max-sm:w-full max-sm:grid-cols-2"
+              value={authKind}
+              onChange={(next) => {
+                setUserPickedAuth(true);
+                setAuthKind(next);
+                void navigate({
+                  search: (prev) => ({ ...prev, auth: next }),
+                  replace: true,
+                  resetScroll: false,
+                });
+              }}
+              options={[
+                { value: 'federation', label: 'Federation' },
+                { value: 'static', label: 'Static proxy key' },
+              ]}
+            />
+          </Field>
+
+          <div
+            data-testid="connect-proxy-origin-inline"
+            className="well flex flex-wrap items-center gap-x-2 gap-y-1.5 px-3 min-h-8 py-1 max-md:min-h-10 text-caption max-w-full"
+          >
+            <span className="inline-flex items-center gap-1 text-text-muted shrink-0">
+              Proxy origin:
+              <HelpIcon
+                label="Proxy origin default"
+                text="Defaults to this browser origin or the override saved in Settings."
+              />
+            </span>
+            {editingOrigin ? (
+              <>
+                <input
+                  ref={originInputRef}
+                  type="url"
+                  aria-label="Proxy origin URL"
+                  value={proxyOrigin}
+                  onChange={(e) => {
+                    setProxyOrigin(e.target.value);
+                    setHasLocalOverride(true);
+                  }}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter') {
+                      e.preventDefault();
+                      const trimmed = proxyOrigin.trim();
+                      if (!trimmed) {
+                        setProxyOrigin(defaultProxyOrigin);
+                        setHasLocalOverride(false);
+                      } else {
+                        setProxyOrigin(trimmed);
+                        setHasLocalOverride(trimmed !== defaultProxyOrigin);
+                      }
+                      setEditingOrigin(false);
+                    } else if (e.key === 'Escape') {
+                      e.preventDefault();
+                      const prev = originBeforeEditRef.current;
+                      setProxyOrigin(prev);
+                      setHasLocalOverride(prev !== defaultProxyOrigin);
+                      setEditingOrigin(false);
+                    }
+                  }}
+                  placeholder={defaultProxyOrigin}
+                  className={cx(
+                    INPUT_SM_CLASS,
+                    'w-full sm:w-72 flex-1 font-mono text-data',
+                  )}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  iconLeft={<Check className="size-3.5" aria-hidden="true" />}
+                  onClick={() => {
+                    const trimmed = proxyOrigin.trim();
+                    if (!trimmed) {
+                      setProxyOrigin(defaultProxyOrigin);
+                      setHasLocalOverride(false);
+                    } else {
+                      setProxyOrigin(trimmed);
+                      setHasLocalOverride(trimmed !== defaultProxyOrigin);
+                    }
+                    setEditingOrigin(false);
+                  }}
+                >
+                  Done
+                </Button>
+              </>
+            ) : (
+              <>
+                <code className="min-w-0 truncate font-mono text-data text-text">
+                  {proxyOrigin}
+                </code>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  className="text-accent-text hover:text-accent-text"
+                  onClick={() => {
+                    originBeforeEditRef.current = proxyOrigin;
+                    setEditingOrigin(true);
+                  }}
+                >
+                  Change
+                </Button>
+              </>
+            )}
+            {proxyOrigin !== defaultProxyOrigin ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() => {
+                  setProxyOrigin(defaultProxyOrigin);
+                  setHasLocalOverride(false);
+                  setEditingOrigin(false);
+                }}
+              >
+                Reset
+              </Button>
+            ) : null}
+          </div>
+        </div>
+
+        {federationBlocked ? (
+          <Notice
+            tone="warning"
+            title="Federation is not configured yet"
+            action={
+              <Link
+                to="/federation"
+                className={buttonClassName('secondary', 'sm')}
+              >
+                <ShieldCheck className="size-3.5" aria-hidden="true" />
+                <span>Configure Federation</span>
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            }
+          >
+            Requires at least one enabled OIDC issuer and mapping rule.
+          </Notice>
+        ) : authKind === 'federation' ? (
+          <div className="well space-y-3 p-3.5">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <Field label="Federation Issuer">
+                <Select
+                  aria-label="Federation issuer"
+                  value={selectedIssuerId}
+                  allLabel="Any enabled issuer"
+                  options={issuerSelectOptions}
+                  onChange={(next) => {
+                    didAutoInitIssuerRef.current = true;
+                    setSelectedIssuerId(next);
+                    setAuthModeOverride(null);
+                  }}
+                />
+              </Field>
+
+              <Field label="Auth mode">
+                <Select
+                  aria-label="Federation auth mode"
+                  value={effectiveAuthMode}
+                  options={FED_AUTH_MODE_OPTIONS}
+                  onChange={(next) => setAuthModeOverride(next as UserAuthMode)}
+                />
+              </Field>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setShowAdvanced((v) => !v)}
+                className="inline-flex items-center gap-1.5 max-md:min-h-10 text-caption font-medium text-text-muted hover:text-text"
+              >
+                <ChevronDown
+                  className={cx(
+                    'h-3.5 w-3.5 transition-transform',
+                    showAdvanced && 'rotate-180',
+                  )}
+                />
+                <span>Advanced options</span>
+              </button>
+              <Link to="/federation" className={SECTION_LINK_CLASS}>
+                <ShieldCheck className="size-3.5" aria-hidden="true" />
+                <span>Manage issuers in Federation</span>
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            </div>
+
+            {showAdvanced ? (
+              <div className="grid grid-cols-1 gap-3 pt-2 border-t border-subtle md:grid-cols-2">
+                <Field label="Mapping rule (optional)">
+                  <Select
+                    aria-label="Mapping rule"
+                    value={selectedRuleId}
+                    allLabel="Auto-match on exchange"
+                    options={ruleSelectOptions}
+                    onChange={setSelectedRuleId}
+                  />
+                </Field>
+
+                {effectiveAuthMode === 'cloudflare_access' ? (
+                  <Field label="Access application URL">
+                    <input
+                      type="url"
+                      value={cfAppUrl}
+                      onChange={(e) => setCfAppUrl(e.target.value)}
+                      className={cx(INPUT_CLASS, 'font-mono text-data')}
+                    />
+                  </Field>
+                ) : effectiveAuthMode === 'oidc' ? (
+                  <Field label="OIDC client ID (optional)">
+                    <input
+                      type="text"
+                      value={oidcClientId}
+                      onChange={(e) => setOidcClientId(e.target.value)}
+                      placeholder={
+                        selectedIssuer?.audiences[0] ?? '<your-oidc-client-id>'
+                      }
+                      className={cx(INPUT_CLASS, 'font-mono text-data')}
+                    />
+                  </Field>
+                ) : (
+                  <Field label="Assertion token file path">
+                    <input
+                      type="text"
+                      value={assertionFilePath}
+                      onChange={(e) => setAssertionFilePath(e.target.value)}
+                      className={cx(INPUT_CLASS, 'font-mono text-data')}
+                    />
+                  </Field>
+                )}
+
+                <Field label="Profile name">
+                  <input
+                    type="text"
+                    value={profileName}
+                    onChange={(e) => setProfileName(e.target.value)}
+                    className={cx(INPUT_CLASS, 'font-mono text-data')}
+                  />
+                </Field>
+
+                <Field label="Config path (Unix)">
+                  <input
+                    type="text"
+                    value={configPath}
+                    onChange={(e) => setConfigPath(e.target.value)}
+                    className={cx(INPUT_CLASS, 'font-mono text-data')}
+                  />
+                </Field>
+              </div>
+            ) : null}
+          </div>
+        ) : !principalsQuery.isPending && principalsCount === 0 ? (
+          <Notice tone="warning" title="No principal exists yet">
+            Create a principal and issue its first proxy key in{' '}
+            <Link
+              to="/principals"
+              className="inline-flex items-center gap-0.5 font-medium text-accent-text underline"
+            >
+              Principals
+              <ArrowUpRight className="size-3.5" aria-hidden="true" />
+            </Link>{' '}
+            before running the setup prompt.
+          </Notice>
+        ) : (
+          <div className="well flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-caption text-text-muted">
+            <span className="inline-flex items-center gap-1.5">
+              Key file:{' '}
+              <code className="font-mono text-data text-text">
+                ~/.config/cc-lb/proxy-key
+              </code>
+              <HelpIcon
+                label="Static proxy key file help"
+                text="Store an issued sk-cclb-... key in ~/.config/cc-lb/proxy-key (mode 0600). If missing when you paste the prompt, your agent will pause and guide you."
+              />
+            </span>
+            <Link to="/principals" className={SECTION_LINK_CLASS}>
+              <span>Issue key in Principals</span>
+              <ArrowUpRight className="size-3.5" aria-hidden="true" />
+            </Link>
+          </div>
+        )}
+
+        {!federationBlocked ? (
+          <div className="space-y-4">
+            <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+              <div className="min-w-0 flex-1">
+                <Tabs
+                  ariaLabel="Client / tool"
+                  idPrefix="connect-client"
+                  value={client}
+                  onChange={(next) => {
+                    setClient(next);
+                    void navigate({
+                      search: (prev) => ({ ...prev, tool: next }),
+                      replace: true,
+                      resetScroll: false,
+                    });
+                  }}
+                  items={CLIENT_OPTIONS}
+                />
+              </div>
+              <SegmentedControl
+                ariaLabel="Setup output format"
+                className="shrink-0 max-sm:grid max-sm:w-full max-sm:grid-cols-2"
+                value={outputTab}
+                onChange={setOutputTab}
+                options={[
+                  { value: 'prompt', label: 'Agent prompt' },
+                  { value: 'manual', label: 'Manual snippets' },
+                ]}
+              />
+            </div>
+
+            {validationError ? (
+              <Notice tone="danger" title="Fix invalid input before copying">
+                {validationError}
+              </Notice>
+            ) : (
+              <div className="space-y-3">
+                {outputTab === 'prompt' ? (
+                  <div {...tabPanelProps(idPrefix, 'prompt')}>
+                    <CodePanel
+                      title={`${selectedClientLabel} prompt`}
+                      copyNoun="Setup prompt"
+                      code={promptText}
+                    />
+                  </div>
+                ) : (
+                  <div
+                    {...tabPanelProps(idPrefix, 'manual')}
+                    className="space-y-4"
+                  >
+                    {manualSnippets.map((snippet) => (
+                      <CodePanel
+                        key={snippet.id}
+                        title={snippet.title}
+                        subtitle={snippet.subtitle}
+                        copyNoun={snippet.title}
+                        code={snippet.code}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+        ) : null}
+      </div>
+
+      <Section
+        title="Provider endpoints & headers"
+        titleAddon={
+          <HelpIcon
+            label="Provider path prefix rule"
+            text="Always include the provider path prefix; unprefixed /v1/models and unprefixed xAI requests return 404 operation_not_supported."
+          />
+        }
+      >
+        <div className="glass rounded-md overflow-x-auto">
+          <Table>
+            <TableHead>
+              <tr>
+                <TableHeadCell>Provider</TableHeadCell>
+                <TableHeadCell>Base URL</TableHeadCell>
+                <TableHeadCell>Accepted auth headers</TableHeadCell>
+                <TableHeadCell>Notes</TableHeadCell>
+              </tr>
+            </TableHead>
+            <tbody>
+              {providerRows.map((row) => (
+                <TableRow key={row.provider}>
+                  <TableCell className="font-medium text-text">
+                    {row.provider}
+                  </TableCell>
+                  <TableCell className="font-mono text-data text-text">
+                    {row.baseUrl}
+                  </TableCell>
+                  <TableCell className="font-mono text-data text-text-muted">
+                    {row.authHeaders}
+                  </TableCell>
+                  <TableCell className="text-text-muted">{row.notes}</TableCell>
+                </TableRow>
+              ))}
+            </tbody>
+          </Table>
+        </div>
+      </Section>
+    </PageContainer>
+  );
+}

@@ -287,14 +287,9 @@ export function EndpointRow({
       }
     >
       {custom ? (
-        <>
-          <span className="break-all font-mono text-data text-text">
-            {upstream.base_url}
-          </span>
-          <span className="mt-0.5 block text-caption text-text-faint">
-            {hint}
-          </span>
-        </>
+        <span className="break-all font-mono text-data text-text">
+          {upstream.base_url}
+        </span>
       ) : (
         <>
           {endpoint.label}

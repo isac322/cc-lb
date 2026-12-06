@@ -7,6 +7,28 @@ import * as queries from '../lib/queries';
 import * as liveEvents from '../lib/useLiveEventStream';
 import { RecentRequestsCard } from './principals';
 
+vi.mock('@tanstack/react-router', async () => {
+  const actual = await vi.importActual<Record<string, unknown>>(
+    '@tanstack/react-router',
+  );
+  return {
+    ...actual,
+    Link: ({
+      children,
+      to,
+      ...rest
+    }: {
+      children: React.ReactNode;
+      to?: string;
+      [key: string]: unknown;
+    }) => (
+      <a href={typeof to === 'string' ? to : '#'} {...rest}>
+        {children}
+      </a>
+    ),
+  };
+});
+
 vi.mock('../lib/queries', async () => {
   const actual = await vi.importActual<typeof queries>('../lib/queries');
   return {

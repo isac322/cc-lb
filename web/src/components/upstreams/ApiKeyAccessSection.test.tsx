@@ -169,11 +169,7 @@ describe('ApiKeyAccessSection header', () => {
     expect(
       within(section).getByRole('button', { name: 'Replace key' }),
     ).toBeDefined();
-    expect(
-      within(section).getByText(
-        'Workspace and usage reports appear after a successful check.',
-      ),
-    ).toBeDefined();
+    expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
   });
 
   test('a failed check reads as a last attempt', () => {
@@ -216,9 +212,16 @@ describe('ApiKeyAccessSection rows', () => {
     expect(within(section).getByText('wrkspc_…7c1e')).toBeDefined();
     const usage = within(section).getByTestId('api-key-usage-mode');
     expect(usage.textContent).toContain('Reported');
-    expect(usage.textContent).toContain(
-      "Full access · Anthropic's own figures, every 5 min",
+    fireEvent.click(
+      within(usage).getByRole('button', {
+        name: 'Anthropic reported usage details',
+      }),
     );
+    expect(
+      screen.getByText(
+        "Full access · Anthropic's own figures, updated every 5 min.",
+      ),
+    ).toBeDefined();
     expect(within(section).queryByText(/Literal value/)).toBeNull();
     expect(within(section).queryByText('Workspace list')).toBeNull();
     expect(within(section).queryByText('Inference')).toBeNull();
@@ -232,9 +235,15 @@ describe('ApiKeyAccessSection rows', () => {
         usageAttribution="workspace"
       />,
     );
-    expect(screen.getByTestId('api-key-usage-mode').textContent).toContain(
-      'Full access · whole-workspace figures from Anthropic',
+    const usage = screen.getByTestId('api-key-usage-mode');
+    fireEvent.click(
+      within(usage).getByRole('button', {
+        name: 'Anthropic reported usage details',
+      }),
     );
+    expect(
+      screen.getByText('Full access · whole-workspace figures from Anthropic.'),
+    ).toBeDefined();
   });
 
   test('a bound key shows its short id; the fix replaces the key', () => {
@@ -315,11 +324,6 @@ describe('ApiKeyAccessSection rows', () => {
     expect(within(section).getByTestId('upstream-endpoint-row')).toBeDefined();
     expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
     expect(within(section).queryByText('Production')).toBeNull();
-    expect(
-      within(section).getByText(
-        'Workspace and usage reports appear after a successful check.',
-      ),
-    ).toBeDefined();
   });
 
   test('an org key with no workspace gets one notice that opens the editor', () => {
@@ -439,6 +443,9 @@ describe('UI-AC-01 Endpoint row in every state', () => {
       expect(url.className).toContain('break-all');
       // Rendered as text, never a link.
       expect(url.closest('a')).toBeNull();
+      fireEvent.click(
+        within(row).getByRole('button', { name: 'Change endpoint' }),
+      );
       expect(row.textContent).toContain(
         'Requests and key checks go here instead of Anthropic.',
       );
@@ -851,16 +858,11 @@ describe('UI-AC-14 keyUsable gate', () => {
     ['s19 rejected', { ...FULL, inference: 'denied' }],
     ['s11 never checked', null],
     ['s10 last check failed', CHECK_FAILED],
-  ])('%s: only the Endpoint row and the muted caption', (_l, access) => {
+  ])('%s: only the Endpoint row', (_l, access) => {
     const section = renderAccess(access);
     expect(within(section).getByTestId('upstream-endpoint-row')).toBeDefined();
     expect(within(section).queryByText('Workspace')).toBeNull();
     expect(within(section).queryByTestId('api-key-usage-mode')).toBeNull();
-    expect(
-      within(section).getByText(
-        'Workspace and usage reports appear after a successful check.',
-      ).className,
-    ).toContain('text-text-muted');
   });
 });
 
@@ -1032,12 +1034,16 @@ describe('ApiKeyAccessSection provider-native access', () => {
       'Key accepted',
     );
     expect(section.textContent).toContain('OpenAI serving key');
-    expect(section.textContent).toContain(
-      'Text-generation usage and costs from the organization administrator API, scoped to this project.',
+    const usageMode = within(section).getByTestId('api-key-usage-mode');
+    expect(usageMode.textContent).toContain('Reported');
+    fireEvent.click(
+      within(usageMode).getByRole('button', { name: 'Usage data provenance' }),
     );
     expect(
-      within(section).getByTestId('api-key-usage-mode').textContent,
-    ).toContain('Reported');
+      screen.getByText(
+        'Text-generation usage and costs from the organization administrator API, scoped to this project.',
+      ),
+    ).toBeDefined();
     expect(section.textContent).not.toContain('Anthropic');
     expect(within(section).queryByText('Workspace')).toBeNull();
     expect(
@@ -1079,13 +1085,16 @@ describe('ApiKeyAccessSection provider-native access', () => {
     });
     expect(within(section).getByText('gemini-production')).toBeDefined();
     expect(section.textContent).toContain('Gemini (default)');
-    expect(within(section).getByText('Unavailable')).toBeDefined();
-    expect(section.textContent).toContain(
-      'Proxy estimates cover cc-lb traffic only, not organization totals.',
+    const usageMode = within(section).getByTestId('api-key-usage-mode');
+    expect(usageMode.textContent).toContain('Estimated');
+    fireEvent.click(
+      within(usageMode).getByRole('button', { name: 'Usage data provenance' }),
     );
     expect(
-      within(section).getByTestId('api-key-usage-mode').textContent,
-    ).toContain('Estimated');
+      screen.getByText(
+        'Provider reporting is not applicable to this Gemini API-key integration. Proxy estimates cover cc-lb traffic only, not organization totals.',
+      ),
+    ).toBeDefined();
     expect(within(section).queryByText('Workspace')).toBeNull();
     expect(
       within(section).queryByRole('button', { name: /workspace/i }),
@@ -1106,7 +1115,9 @@ describe('ApiKeyAccessSection provider-native access', () => {
       provider_report_status_metadata:
         '{"upstream_url":"https://private.example","raw_headers":"redacted"}',
     });
-    expect(within(section).getByText('Unknown')).toBeDefined();
+    expect(
+      within(section).getByTestId('api-key-usage-mode').textContent,
+    ).toContain('Estimated');
     expect(
       within(section).getByText('Project provenance unknown'),
     ).toBeDefined();
@@ -1170,44 +1181,55 @@ describe('ApiUsageCard provider reporting states', () => {
   test('distinguishesReportedEstimatedUnavailable', () => {
     const reported = renderUsage('reported');
     expect(within(reported).getByText('Reported')).toBeDefined();
-    expect(reported.textContent).toContain('Figures reported by OpenAI');
-    expect(reported.textContent).toContain(
-      'Reported figures for project proj-production.',
+    fireEvent.click(
+      within(reported).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(screen.getByText('Figures reported by OpenAI')).toBeDefined();
+    expect(
+      screen.getByText('Reported figures for project proj-production.'),
+    ).toBeDefined();
     expect(reported.textContent).not.toContain("all of this key's usage");
     expect(reported.textContent).not.toContain('Anthropic');
     cleanup();
 
     const estimated = renderUsage('estimated');
     expect(within(estimated).getByText('Estimated')).toBeDefined();
-    expect(estimated.textContent).toContain('Estimated from cc-lb traffic');
+    fireEvent.click(
+      within(estimated).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(screen.getByText(/Estimated from cc-lb traffic/)).toBeDefined();
     expect(estimated.textContent).not.toContain('Unavailable');
     cleanup();
 
     const unavailable = renderUsage('unavailable');
-    expect(within(unavailable).getByText('Unavailable')).toBeDefined();
     expect(within(unavailable).getByText('Estimated')).toBeDefined();
-    expect(unavailable.textContent).toContain('provider reporting unavailable');
-    expect(unavailable.textContent).toContain('not organization totals');
+    fireEvent.click(
+      within(unavailable).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(screen.getByText(/provider reporting unavailable/i)).toBeDefined();
+    expect(screen.getByText(/not organization totals/)).toBeDefined();
     expect(
       within(unavailable).queryByRole('link', { name: 'Billing' }),
     ).toBeNull();
   });
 
   test.each([
-    ['not_configured', 'Not configured'],
-    ['not_applicable', 'Not applicable'],
-    ['denied', 'Denied'],
-    ['stale', 'Stale'],
-    ['failed', 'Failed'],
-  ] as const)('shows distinct %s report state', (state, label) => {
+    ['not_configured', 'provider reporting not configured'],
+    ['not_applicable', 'provider reporting not applicable'],
+    ['denied', 'provider reporting denied'],
+    ['stale', 'Last figures reported by OpenAI'],
+    ['failed', 'provider reporting failed'],
+  ] as const)('shows distinct %s report state', (state, detailText) => {
     const card = renderUsage(state);
-    expect(within(card).getByText(label)).toBeDefined();
     if (state === 'stale') {
       expect(within(card).getByText('Last report')).toBeDefined();
       expect(within(card).queryByText('Estimated')).toBeNull();
     } else {
       expect(within(card).getByText('Estimated')).toBeDefined();
     }
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(screen.getByText(new RegExp(detailText))).toBeDefined();
   });
 });

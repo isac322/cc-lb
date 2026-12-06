@@ -1300,7 +1300,9 @@ it('renders the non-clickable deleted-session aggregate with real money', () => 
   expect(deleted.textContent).toContain('5 renewals');
   expect(deleted.textContent).toContain('Spent $0.03');
   expect(deleted.textContent).toContain('−$0.03');
-  expect(deleted.querySelector('button')).toBeNull();
+  expect(
+    deleted.querySelector('button:not([data-slot="help-hint"])'),
+  ).toBeNull();
 });
 
 it('shows an unknown deleted-session net when a deleted renewal has no known cost', () => {

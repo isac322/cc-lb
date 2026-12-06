@@ -1,7 +1,13 @@
 // The API usage card's header badge, description and caption per provenance
 // state (UI-U-01, 02, 07, 12–15). Key status and fixes live elsewhere.
 
-import { cleanup, render, screen, within } from '@testing-library/react';
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  within,
+} from '@testing-library/react';
 import { afterEach, describe, expect, test } from 'vitest';
 import type {
   DashboardUsageResponse,
@@ -143,47 +149,71 @@ describe('ApiUsageCard header (UI-U-01)', () => {
 
 describe('ApiUsageCard description (UI-U-02)', () => {
   test('reported', () => {
-    expect(renderCard(REPORTED).textContent).toContain(
-      'Tokens reported by Anthropic · updates about every 5 min',
+    const card = renderCard(REPORTED);
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        'Tokens reported by Anthropic · updates about every 5 min',
+      ),
+    ).toBeDefined();
   });
 
   test('stopped: reports stopped', () => {
     const card = renderCard(STOPPED);
-    expect(card.textContent).toContain(
-      'Last tokens reported by Anthropic · reports stopped',
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
-    expect(card.textContent).toContain(
-      "Showing the last reported figures — all of this key's usage.",
-    );
+    expect(
+      screen.getByText('Last tokens reported by Anthropic · reports stopped'),
+    ).toBeDefined();
+    expect(
+      screen.getByText(
+        "Showing the last reported figures — all of this key's usage.",
+      ),
+    ).toBeDefined();
   });
 
   test('estimated: a button pointing at Access', () => {
     const card = renderCard(ESTIMATED);
-    expect(card.textContent).toContain('Estimated from cc-lb traffic');
     expect(
       within(card).getByRole('button', { name: 'Get reported usage' }),
     ).toBeDefined();
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(screen.getByText('Estimated from cc-lb traffic')).toBeDefined();
   });
 });
 
 describe('ApiUsageCard stale-transient (UI-U-14)', () => {
   test('stale without a fix: Anthropic has not answered, no Stopped and no fix', () => {
     const card = renderCard(STALE);
-    expect(card.textContent).toContain(
-      "Last tokens reported by Anthropic · Anthropic hasn't answered since",
+    expect(within(header(card)).getByText('Last report')).toBeDefined();
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        "Last tokens reported by Anthropic · Anthropic hasn't answered lately",
+      ),
+    ).toBeDefined();
     expect(card.textContent).not.toContain('reports stopped');
     expect(card.textContent).not.toContain('org role');
     expect(card.textContent).not.toContain('All workspaces key');
-    expect(within(header(card)).getByText('Last report')).toBeDefined();
   });
 
   test('stale with no known report time still names the outage', () => {
     const card = renderCard({ ...STALE, last_reported_unix_secs: null });
-    expect(card.textContent).toContain(
-      "Last tokens reported by Anthropic · Anthropic hasn't answered lately",
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        "Last tokens reported by Anthropic · Anthropic hasn't answered lately",
+      ),
+    ).toBeDefined();
   });
 });
 
@@ -207,27 +237,42 @@ describe('ApiUsageCard captions', () => {
       { ...ESTIMATED, fix: 'non_anthropic_base_url' },
       { metric: 'cost' },
     );
-    expect(card.textContent).toContain(
-      'Real usage needs api.anthropic.com Admin API access. This upstream points elsewhere → showing estimates only. Cost computed at list price.',
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        'Real usage needs api.anthropic.com Admin API access. This upstream points elsewhere → showing estimates only. Cost computed at list price.',
+      ),
+    ).toBeDefined();
     expect(card.textContent).not.toContain("cc-lb's request log");
   });
 
   // UI-U-13
   test('attribution: this key vs the whole workspace', () => {
     const key = renderCard(REPORTED);
-    expect(key.textContent).toContain(
-      "All of this key's usage, including traffic outside cc-lb.",
+    fireEvent.click(
+      within(key).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        "All of this key's usage, including traffic outside cc-lb.",
+      ),
+    ).toBeDefined();
     cleanup();
     const ws = renderCard({
       ...REPORTED,
       attribution: 'workspace',
       workspace: 'Production',
     });
-    expect(ws.textContent).toContain(
-      "All usage in Production — Anthropic can't attribute it to this key.",
+    fireEvent.click(
+      within(ws).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        "All usage in Production — Anthropic can't attribute it to this key.",
+      ),
+    ).toBeDefined();
     expect(
       ws.querySelector('[data-cell="Tokens used"]')?.textContent,
     ).toContain('Whole workspace');

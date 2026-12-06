@@ -108,7 +108,10 @@ describe('recorded reset activity', () => {
     expect(
       screen.queryByRole('button', { name: /Use coupon|Retry request/ }),
     ).toBeNull();
-    expect(screen.getByText('Activity recorded by cc-lb')).toBeDefined();
+    expect(screen.getByText('Attempts')).toBeDefined();
+    expect(
+      screen.getByRole('button', { name: 'Reset history scope' }),
+    ).toBeDefined();
     expect(screen.getByText('2026-11-12T12:00:00.000Z')).toBeDefined();
   });
 

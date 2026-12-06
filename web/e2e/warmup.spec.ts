@@ -651,7 +651,7 @@ test.describe('WarmupCard', () => {
     await openUpstreams(page);
 
     await expect(page.getByTestId('warmup-plugin-select')).toHaveCount(0);
-    await expect(page.getByText(COPY.noShapePluginsAvailable)).toBeVisible();
+    await expect(page.getByTestId('warmup-plugin-row')).toContainText('None ·');
     await expect(page.getByTestId('warmup-card').getByRole('link', { name: 'Plugins' })).toHaveAttribute('href', '/plugins');
     await page.screenshot({ path: testInfo.outputPath('scenario-12-no-shape-plugins.png'), fullPage: true });
   });

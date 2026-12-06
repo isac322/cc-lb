@@ -157,21 +157,8 @@ test('OpenAI keepalive controls remain reachable across responsive principal det
     await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
 
     await expect(page.getByTestId('cache-keepalive-card')).toBeVisible();
-    const description = page.getByText(
-      'Keeps prompt caches warm during idle gaps.',
-      { exact: true },
-    );
-    await expect(description).toBeVisible();
-    expect(
-      await description.evaluate((element) => {
-        const range = document.createRange();
-        range.selectNodeContents(element);
-        return range.getClientRects().length;
-      }),
-    ).toBe(1);
-
     const helpText = page.getByText(
-      'OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring.',
+      'Keeps prompt caches warm during idle gaps. OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring.',
       { exact: true },
     );
     await expect(helpText).not.toBeVisible();

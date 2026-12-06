@@ -181,7 +181,8 @@ test.describe('OAuth long-lived credential display', () => {
 
     const credentialMode = page.getByTestId('oauth-credential-mode');
     await expect(credentialMode).toContainText('365-day token');
-    await expect(credentialMode).toContainText('Never refreshed');
+    await page.getByRole('button', { name: 'Credential mode details' }).click();
+    await expect(page.getByText(/Never refreshed/)).toBeVisible();
 
     // The refresh token is stored but unusable, so its expiry row is hidden.
     const cardBody = page.getByTestId('oauth-status-card-body');
@@ -273,7 +274,8 @@ test.describe('OAuth long-lived credential display', () => {
 
     const credentialMode = page.getByTestId('oauth-credential-mode');
     await expect(credentialMode).toContainText('Refreshing');
-    await expect(credentialMode).toContainText('Auto-refreshes');
+    await page.getByRole('button', { name: 'Credential mode details' }).click();
+    await expect(page.getByText(/Auto-refreshes/)).toBeVisible();
 
     const refreshExpiry = page.getByTestId('oauth-refresh-token-expiry');
     await expect(refreshExpiry).toBeVisible();

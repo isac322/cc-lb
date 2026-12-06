@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import type { PluginEntry } from '../../lib/queries';
+import { HelpIcon } from '../ui/HelpIcon';
 import { Badge, Card, Section } from '../ui/primitives';
 import {
   EmptyValue,
@@ -41,40 +42,47 @@ export function PluginDetailUnderstand({ plugin }: { plugin: PluginEntry }) {
   const hooks = plugin.hook_metadata
     ? Object.entries(plugin.hook_metadata)
     : [];
+  const descriptionText = plugin.description ?? plugin.label;
   return (
     <>
       <Section title="What this plugin does">
         <div>
           <dl className="space-y-5">
-            <Detail label="Description">
-              {(plugin.description ?? plugin.label) || (
-                <span className="text-text-faint">
-                  No description provided.
-                </span>
-              )}
-            </Detail>
-            <Detail label="Usage">
-              {plugin.usage ? (
+            {descriptionText ? (
+              <Detail label="Description">{descriptionText}</Detail>
+            ) : null}
+            {plugin.usage ? (
+              <Detail label="Usage">
                 <span className="whitespace-pre-wrap">{plugin.usage}</span>
-              ) : (
-                <span className="text-text-faint">
-                  No usage instructions provided.
-                </span>
-              )}
-            </Detail>
+              </Detail>
+            ) : null}
             <div>
-              <dt className="text-label text-text-muted">Where it can run</dt>
-              <dd className="mt-1.5 flex flex-col gap-1.5">
-                {plugin.supported_slots?.map((slot) => (
-                  <div key={slot} className="flex items-start gap-2">
-                    <Badge tone="neutral" className="shrink-0">
+              <dt className="inline-flex items-center gap-1.5 text-label text-text-muted">
+                <span>Where it can run</span>
+                {plugin.supported_slots?.length ? (
+                  <HelpIcon
+                    label="Plugin slots info"
+                    text={plugin.supported_slots
+                      .map((slot) => {
+                        const label =
+                          SLOTS.find((s) => s.id === slot)?.label ?? slot;
+                        const desc = SLOT_DESCRIPTIONS[slot];
+                        return desc ? `${label}: ${desc}` : label;
+                      })
+                      .join(' ')}
+                  />
+                ) : null}
+              </dt>
+              <dd className="mt-1.5 flex flex-wrap gap-2">
+                {plugin.supported_slots && plugin.supported_slots.length > 0 ? (
+                  plugin.supported_slots.map((slot) => (
+                    <Badge key={slot} tone="neutral" className="shrink-0">
                       {SLOTS.find((s) => s.id === slot)?.label ?? slot}
                     </Badge>
-                    <span className="text-body text-text-muted">
-                      {SLOT_DESCRIPTIONS[slot] ?? ''}
-                    </span>
-                  </div>
-                ))}
+                  ))
+                ) : (
+                  <Badge tone="warn">Unknown</Badge>
+                )}
               </dd>
             </div>
           </dl>

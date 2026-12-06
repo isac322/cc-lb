@@ -9,10 +9,8 @@ import {
   ApiError,
   type ApiKeyAccess,
   apiKeyAccessOf,
-  type ProviderReportState,
   type Upstream,
 } from '../../lib/api';
-import { vertexBillingUrl } from '../../lib/providers';
 import {
   useRecheckApiKey,
   useUpdateUpstream,
@@ -20,6 +18,7 @@ import {
 } from '../../lib/queries';
 import { undoToast } from '../../lib/undoToast';
 import { DetailRow, DetailRows, DetailSection } from '../ui/DetailPane';
+import { HelpIcon } from '../ui/HelpIcon';
 import {
   Button,
   cx,
@@ -153,7 +152,6 @@ export function ApiKeyAccessSection({
     );
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
-      <span role="status">{status}</span>
       {noticeOwnsRecheck ? null : (
         <Button
           size="sm"
@@ -221,12 +219,18 @@ export function ApiKeyAccessSection({
       ]
     : access.usage_report === 'ok'
       ? [
-          <StatusBadge key="b" tone="ok" label="Reported" />,
-          <span key="l" className="text-text-faint">
-            {usageAttribution === 'workspace'
-              ? 'Full access · whole-workspace figures from Anthropic'
-              : "Full access · Anthropic's own figures, every 5 min"}
+          <span key="b" className="inline-flex items-center gap-1.5">
+            <StatusBadge tone="ok" label="Reported" />
+            <HelpIcon
+              label="Anthropic reported usage details"
+              text={
+                usageAttribution === 'workspace'
+                  ? 'Full access · whole-workspace figures from Anthropic.'
+                  : "Full access · Anthropic's own figures, updated every 5 min."
+              }
+            />
           </span>,
+          null,
         ]
       : [
           <StatusBadge key="b" tone="neutral" label="Estimated" />,
@@ -264,7 +268,12 @@ export function ApiKeyAccessSection({
   return (
     <DetailSection
       span="full"
-      title="Access"
+      title={
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span>Access</span>
+          <span role="status">{status}</span>
+        </span>
+      }
       description={accessSummary(access, anthropic ? undefined : providerLabel)}
       data-testid="api-key-access"
       action={headerActions}
@@ -295,9 +304,7 @@ export function ApiKeyAccessSection({
             editing={editingEndpoint}
             onEditingChange={setEndpointEditing}
           />
-          {upstream.kind === 'xai_api_key' ? (
-            <DetailRow label="Provider">{providerLabel}</DetailRow>
-          ) : !anthropic ? (
+          {upstream.kind === 'xai_api_key' ? null : !anthropic ? (
             <ProviderAccessRows
               access={access}
               provider={
@@ -330,32 +337,18 @@ export function ApiKeyAccessSection({
               >
                 <div className="flex flex-col items-start gap-1">
                   {usageBadge}
-                  <span className="text-caption">{usageLine}</span>
+                  {usageLine ? (
+                    <span className="text-caption">{usageLine}</span>
+                  ) : null}
                 </div>
               </DetailRow>
             </>
           ) : null}
         </DetailRows>
-        {!anthropic || keyUsable ? null : (
-          <p className="text-body-sm text-text-muted">
-            Workspace and usage reports appear after a successful check.
-          </p>
-        )}
       </div>
     </DetailSection>
   );
 }
-
-const REPORT_LABEL: Record<ProviderReportState, string> = {
-  reported: 'Reported',
-  estimated: 'Estimated',
-  not_configured: 'Not configured',
-  unavailable: 'Unavailable',
-  denied: 'Denied',
-  not_applicable: 'Not applicable',
-  stale: 'Stale',
-  failed: 'Failed',
-};
 
 function ProviderAccessRows({
   access,
@@ -397,69 +390,46 @@ function ProviderAccessRows({
     provider === 'vertex'
       ? 'Generate, stream, and count content. Cached content, model catalog, and Live require a Vertex credential.'
       : null;
+  const usageModeLabel =
+    state === 'reported'
+      ? 'Reported'
+      : state === 'stale'
+        ? 'Last report'
+        : state == null && provider !== 'gemini' && provider !== 'vertex'
+          ? 'Unknown'
+          : 'Estimated';
+  const showActionableReportNudge =
+    provider === 'openai' && (state === 'not_configured' || state === 'denied');
   return (
     <>
-      <DetailRow label="Provider">
-        {provider === 'openai'
-          ? 'OpenAI'
-          : provider === 'vertex'
-            ? 'Gemini on Vertex AI'
-            : access.provider === 'gemini'
-              ? 'Gemini'
-              : access.provider === 'anthropic'
-                ? 'Anthropic'
-                : 'Unknown'}
-      </DetailRow>
       <DetailRow label="Project">
         <div className="flex min-w-0 flex-col gap-1">
-          <span className="break-all font-mono text-data">
-            {vertex?.express
-              ? 'Express (no project)'
-              : (vertex?.project_id ?? access.project_id ?? 'Unknown')}
-          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            {!vertex?.express && (vertex?.project_id ?? access.project_id) ? (
+              <span className="break-all font-mono text-data">
+                {vertex?.project_id ?? access.project_id}
+              </span>
+            ) : (
+              <span className="text-body text-text-muted">
+                {vertex?.express ? 'Express (no project)' : 'Unknown'}
+              </span>
+            )}
+            {vertexCapabilities ? (
+              <HelpIcon
+                label="Vertex Express capabilities"
+                text={vertexCapabilities}
+              />
+            ) : null}
+          </div>
           {vertex?.location ? (
             <span className="text-caption text-text-muted">
               Location: {vertex.location}
             </span>
           ) : null}
-          <span className="text-caption text-text-muted">{projectSource}</span>
-        </div>
-      </DetailRow>
-      {vertexCapabilities ? (
-        <DetailRow label="Vertex capabilities">
-          <span className="text-caption text-text-muted">
-            {vertexCapabilities}
-          </span>
-        </DetailRow>
-      ) : null}
-      <DetailRow label="Administrator reporting">
-        <div className="flex flex-col items-start gap-1">
-          <StatusBadge
-            tone={
-              state === 'reported'
-                ? 'ok'
-                : state === 'denied' || state === 'failed'
-                  ? 'warn'
-                  : 'neutral'
-            }
-            label={state == null ? 'Unknown' : REPORT_LABEL[state]}
-          />
-          <span className="text-caption text-text-muted">{reportHint}</span>
-          {provider === 'gemini' || provider === 'vertex' ? (
-            <a
-              className={ANCHOR_CLASS}
-              href={
-                provider === 'vertex'
-                  ? vertexBillingUrl(vertex?.project_id)
-                  : 'https://aistudio.google.com/docs/billing#monitor-usage'
-              }
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              {provider === 'vertex'
-                ? 'Google Cloud credits and billing'
-                : 'Gemini usage and billing in AI Studio'}
-            </a>
+          {!vertex?.express && projectSource ? (
+            <span className="text-caption text-text-muted">
+              {projectSource}
+            </span>
           ) : null}
         </div>
       </DetailRow>
@@ -469,27 +439,26 @@ function ProviderAccessRows({
         tabIndex={-1}
         className="outline-none"
       >
-        <StatusBadge
-          tone={state === 'reported' ? 'ok' : 'neutral'}
-          label={
-            state === 'reported'
-              ? 'Reported'
-              : state === 'stale'
-                ? 'Last report'
-                : state == null &&
-                    provider !== 'gemini' &&
-                    provider !== 'vertex'
-                  ? 'Unknown'
-                  : 'Estimated'
-          }
-        />
-        <span className="mt-1 block text-caption text-text-muted">
-          {state === 'reported' || state === 'stale'
-            ? 'Provider report; serving-key verification is separate from administrator access.'
-            : state == null && provider !== 'gemini' && provider !== 'vertex'
-              ? 'Reporting status unknown · cc-lb traffic estimates remain available'
-              : 'Proxy estimates · cc-lb traffic only'}
-        </span>
+        <div className="flex flex-col items-start gap-1">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <StatusBadge
+              tone={
+                state === 'reported'
+                  ? 'ok'
+                  : state === 'denied' || state === 'failed'
+                    ? 'warn'
+                    : 'neutral'
+              }
+              label={usageModeLabel}
+            />
+            {!showActionableReportNudge ? (
+              <HelpIcon label="Usage data provenance" text={reportHint} />
+            ) : null}
+          </div>
+          {showActionableReportNudge ? (
+            <span className="text-caption text-text-muted">{reportHint}</span>
+          ) : null}
+        </div>
       </DetailRow>
     </>
   );

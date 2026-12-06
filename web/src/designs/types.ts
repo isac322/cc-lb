@@ -14,6 +14,7 @@ export interface NavItem {
     | '/federation'
     | '/settings'
     | '/audit'
+    | '/connect'
     | '/providers/$provider';
   label: string;
   Icon: LucideIcon;

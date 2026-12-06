@@ -3,6 +3,7 @@ import type { ReactNode } from 'react';
 import { eventTime } from '../../lib/api';
 import { httpStatusTextClass } from '../../lib/format';
 import { formatAbsolute, useLocale, useTimezone } from '../../lib/locale';
+import { HelpIcon } from '../ui/HelpIcon';
 import { cx, Drawer } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import {
@@ -157,8 +158,20 @@ export function AuditEntryDrawer({
 
           {parsed.params.length > 0 || payloadEntries.length > 0 ? (
             <section aria-labelledby="audit-change-heading">
-              <h3 id="audit-change-heading" className={SECTION_TITLE_CLASS}>
-                Recorded details
+              <h3
+                id="audit-change-heading"
+                className={cx(
+                  SECTION_TITLE_CLASS,
+                  'inline-flex items-center gap-1.5',
+                )}
+              >
+                <span>Recorded details</span>
+                {recordsFieldNames ? (
+                  <HelpIcon
+                    label="Recorded details scope"
+                    text="This entry records which fields changed, not their previous or new values."
+                  />
+                ) : null}
               </h3>
               <dl className="mt-2 divide-y divide-row">
                 {parsed.params.map(([key, value]) => (
@@ -186,27 +199,21 @@ export function AuditEntryDrawer({
                   </DetailRow>
                 ))}
               </dl>
-              {recordsFieldNames ? (
-                <p className="mt-2 text-caption text-text-faint">
-                  This entry records which fields changed, not their previous or
-                  new values.
-                </p>
-              ) : null}
             </section>
           ) : null}
 
-          <details className="group">
-            <summary className="flex list-none flex-wrap items-center gap-x-1.5 rounded-sm text-body text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 max-sm:min-h-11 sm:w-fit [&::-webkit-details-marker]:hidden">
+          <details className="group border-t border-row pt-4">
+            <summary className="flex list-none flex-wrap items-center gap-x-1.5 rounded-sm text-label text-text-muted hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 max-sm:min-h-11 sm:w-fit [&::-webkit-details-marker]:hidden">
               <ChevronRight
                 className="size-3 shrink-0 transition-transform duration-200 group-open:rotate-90 motion-reduce:transition-none"
                 strokeWidth={1.75}
                 aria-hidden="true"
               />
-              Raw entry
-              <span className="text-text-faint max-sm:basis-full max-sm:pl-[1.125rem] max-sm:text-caption">
-                (sensitive keys are stripped server-side)
-              </span>
+              <span>Raw entry</span>
             </summary>
+            <p className="mt-2 text-caption text-text-faint">
+              Sensitive keys are stripped server-side.
+            </p>
             <pre className="well mt-2 overflow-x-auto p-3 font-mono text-data leading-relaxed text-text-muted">
               {JSON.stringify(cleanAuditPayload(entry), null, 2)}
             </pre>
