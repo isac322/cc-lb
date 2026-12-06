@@ -8,9 +8,9 @@ After the [binary or container setup](/docs/getting-started/), cc-lb keeps upstr
 
 The examples below use `http://127.0.0.1:9090` for the admin API and `http://127.0.0.1:8080` for the proxy. For a container deployment, use the host address and published ports you selected. In a [split deployment](/docs/getting-started/#split-control-plane-and-data-plane-deployment), `cc-lb-admin` serves `:9090` and `cc-lb-proxy` (`--role proxy-worker` or `--role proxy`) serves `:8080` (and replica proxy ports) against the shared PostgreSQL database; all resource and proxy calls below follow the same contracts, except `POST /admin/v1/config/save` stays read-only (`409 file_not_writable`) on `cc-lb-admin` in favor of draft validation and TOML download.
 
-The walkthrough below uses a static proxy key for quick testing. For teams, SSO, or CI workloads that exchange short-lived OIDC/WIF tokens instead of static keys, see [Federated proxy authentication](/docs/operations/federation/).
+The walkthrough below uses a static proxy key for quick testing (or open `/connect` in the Admin Web UI for copy-paste workstation setup snippets and agent prompts covering both **Static proxy key** and **Federation**). For teams, SSO, or CI workloads that exchange short-lived OIDC/WIF tokens instead of static keys, see [Federated proxy authentication](/docs/operations/federation/).
 
-The complete Anthropic API-key flow is shown first; the same admin create endpoint also accepts the OpenAI and Gemini API-key kinds below.
+The complete Anthropic API-key flow is shown first; the same admin create endpoint also accepts OpenAI, Gemini, and xAI API-key kinds below.
 
 ## Create an Anthropic API-key upstream
 
@@ -32,14 +32,15 @@ Substitute your real Anthropic API key for the placeholder. Use a standard Conso
 
 If the key was created for **All workspaces**, the create fails with `workspace_required`. Add `"workspace_id": "wrkspc_…"` with the workspace the key should bill. Anthropic reports usage for such a key when its account's org role allows it; other keys and custom endpoints show cc-lb's estimates. The credit balance is not available through Anthropic's API, so cc-lb does not show it. The [upstreams concept page](/docs/concepts/upstreams/) covers key types, workspaces, usage, and credits.
 
-## Create an OpenAI or Gemini API-key upstream
+## Create an OpenAI, Gemini, or xAI API-key upstream
 
-Use the shared `POST /admin/v1/upstreams` request with the provider-specific values in this table. `base_url` may be omitted to use the listed default. `project_id` is optional for either API-key kind; it is accepted for provider metadata and must be non-empty when supplied. Neither API-key kind requires an Anthropic key or an Anthropic workspace.
+Use the shared `POST /admin/v1/upstreams` request with the provider-specific values in this table. `base_url` may be omitted to use the listed default. `project_id` is optional for `openai_api_key` and `gemini_api_key`; it is accepted for provider metadata and must be non-empty when supplied. None of these kinds require an Anthropic key or an Anthropic workspace.
 
 | Provider | `kind` | Default `base_url` | Credential field | Project requirement |
 | --- | --- | --- | --- | --- |
 | OpenAI | `openai_api_key` | `https://api.openai.com/` | `api_key_value`: OpenAI API key | No project required; optional non-empty `project_id` |
 | Gemini | `gemini_api_key` | `https://generativelanguage.googleapis.com/` | `api_key_value`: Gemini API key | No project required; optional non-empty `project_id` |
+| xAI | `xai_api_key` | `https://api.x.ai/` | `api_key_value`: xAI API key | Not used |
 
 Create an OpenAI API-key upstream:
 
@@ -69,7 +70,7 @@ curl -X POST http://127.0.0.1:9090/admin/v1/upstreams \
   }'
 ```
 
-The admin API validates API-key credentials against the configured provider endpoint before storing them, encrypts them at rest, and returns only a masked key hint. Keep the literal key out of saved commands, shell history, and source control. For interactive OAuth setup, use the [provider OAuth flow](/docs/reference/admin-api/#oauth-flow). For OpenAI or Gemini bundle imports, use the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import); Gemini subscription sign-in additionally requires the operator's [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers) and carries the [Antigravity terms warning](/docs/reference/admin-api/#oauth-flow).
+The admin API validates API-key credentials against the configured provider endpoint before storing them, encrypts them at rest, and returns only a masked key hint. Keep the literal key out of saved commands, shell history, and source control. For interactive OAuth setup, use the [provider OAuth flow](/docs/reference/admin-api/#oauth-flow). For OpenAI, Gemini, or xAI bundle imports, use the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import); Gemini subscription sign-in additionally requires the operator's [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers) and carries the [Antigravity terms warning](/docs/reference/admin-api/#oauth-flow).
 
 ## Create a principal and proxy key
 
@@ -87,9 +88,9 @@ curl -X POST http://127.0.0.1:9090/admin/v1/principals \
   }'
 ```
 
-The example selects an Anthropic model. For an OpenAI or Gemini upstream, set `allowed_models` to a model that the selected provider supports (for example, a model returned by that provider's supported model catalog) and use that same model in the provider-native request. The principal only needs the proxy key; it does not need an Anthropic credential.
+The example selects an Anthropic model. For an OpenAI, Gemini, or xAI upstream, set `allowed_models` to a model that the selected provider supports (for example, a model returned by that provider's supported model catalog) and use that same model in the provider-native request. The principal only needs the proxy key; it does not need an Anthropic credential.
 
-When the proxy key is issued, use the provider-native route for the selected model: OpenAI Responses at `/openai/v1/responses`, or Gemini generation at `/gemini/v1beta/models/{model}:generateContent`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists the request operations and credential eligibility.
+When the proxy key is issued, use the provider-native route for the selected model (or open `/connect` in the Admin Web UI to generate ready-to-paste client configs and prompts): OpenAI Responses at `/openai/v1/responses`, Gemini generation at `/gemini/v1beta/models/{model}:generateContent`, or xAI Responses at `/xai/v1/responses`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists the request operations and credential eligibility.
 
 Issue a proxy key for that principal and save the returned plaintext key when it is shown. The server stores only the protected representation and does not rewrite local key files for you:
 

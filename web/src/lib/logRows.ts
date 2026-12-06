@@ -4,7 +4,6 @@ import {
   RequestEventKindSchema,
   type RequestEventPartial,
 } from './api';
-import type { ProviderFamily } from './providers';
 import type { RequestEventWithPhase } from './RequestEventTypes';
 import type { LiveEventMap } from './upsertReducer';
 
@@ -164,18 +163,6 @@ export function isErrorLogRow(row: RequestEventWithPhase): boolean {
     return row.status >= 400 || row.error_code != null;
   }
   return (row.upstream_response_status ?? 0) >= 400;
-}
-/** Claude model IDs identify Anthropic when inventory is unavailable. A known
- * compatible provider's Claude-shaped alias keeps its complete identifier.
- */
-export function requestModelLabel(
-  model: string,
-  provider?: ProviderFamily,
-): string {
-  return (provider === undefined || provider === 'anthropic') &&
-    model.startsWith('claude-')
-    ? model.slice(7)
-    : model;
 }
 
 /** The one vendor prefix the model search ignores. */

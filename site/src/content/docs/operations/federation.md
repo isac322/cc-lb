@@ -15,12 +15,12 @@ For the full CLI flags, Windows PowerShell setup, TOML bootstrap schema, and cop
 
 ## Server setup
 
-1. Open `/federation` in the Admin Web UI (or call `/admin/v1/federation/issuers` and `/admin/v1/federation/rules`, or seed `[federation]` in configuration TOML).
+1. Open `/federation` in the Admin Web UI — use the **Configuration** tab for manual management (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`) or switch to the **Automated setup** tab (`?tab=setup`) for generated AI-agent prompts and `curl` snippets (you can also call `/admin/v1/federation/*` directly or seed `[federation]` in `cc-lb.toml`).
 2. Register your OIDC **issuer** (`issuer_url`, `audiences`, and for Cloudflare Access, explicit `jwks_uri` `/cdn-cgi/access/certs`).
 3. Create a **mapping rule** selecting `jit_human` (auto-provisions human principals with template models/limits on first token exchange) or `explicit_principal`, claim filters (`sub_exact`, `sub_prefix`, `email`, `email_domain`, `groups_any`, `exact_claims`), and `token_ttl_secs` (1–3600).
    - Claims matching `email` or `email_domain` require `email_verified == true` unless `allow_unverified_email` is explicitly enabled on the rule (required for Cloudflare Access application JWTs when matching by email).
 4. On a fresh deployment, the first active Ed25519 signing key is minted on demand during the first exchange or proactively via `POST /admin/v1/federation/signing-keys/rotate`.
-5. Open **Connect** (`/connect`) in the Admin Web UI and select **Federation** to copy a pre-populated agent onboarding prompt or manual shell commands.
+5. Follow **User onboarding in Connect** (`/connect`) and select **Federation** to copy a pre-populated agent onboarding prompt or manual shell commands.
 
 ## Client setup (`cc-lb-auth`)
 

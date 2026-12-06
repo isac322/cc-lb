@@ -1130,3 +1130,16 @@ file with mode `0600`, keep it out of shell history and source control, do not
 log its contents, and remove or securely expire the file after the import.
 Never place access or refresh tokens in the upstream name, query string, or
 diagnostic output. The server does not return imported token values.
+
+### Federation and client onboarding (`/federation`, `/connect`)
+
+Admin Web `/federation` manages federated proxy authentication (`Configuration` tab) and setup prompts (`Automated setup` tab), while `/connect` provides guided workstation setup prompts and snippets for both **Federation** and **Static proxy key** auth across Claude Code, Codex CLI, Gemini CLI, oh-my-pi, OpenCode, and SDK / `curl`.
+
+The federation REST endpoints are mounted under `/admin/v1/federation`:
+
+- `GET` / `POST /admin/v1/federation/issuers`, `GET` / `PATCH` / `DELETE /admin/v1/federation/issuers/{id}`
+- `GET` / `POST /admin/v1/federation/rules`, `GET` / `PATCH` / `DELETE /admin/v1/federation/rules/{id}`
+- `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`
+- `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire`
+
+All mutating federation routes use `If-Match` / `expected_revision` optimistic concurrency where specified, persist synchronous audit rows, and rebuild the serving replica's dynamic view (`add_dynamic_rebind_headers`). Clients exchange IdP tokens at the unauthenticated `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` endpoints; see [Federated Proxy Authentication](https://github.com/isac322/cc-lb/blob/master/docs/federation.md) and [Consistency Contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md).

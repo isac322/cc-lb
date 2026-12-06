@@ -126,11 +126,11 @@ Choose a model supported by the provider for the principal's `allowed_models`; t
 
 ## OAuth upstreams
 
-For an Anthropic, OpenAI, or Gemini OAuth upstream, use the authenticated [interactive provider OAuth flow](/docs/reference/admin-api/#oauth-flow): start the provider-specific draft, open the returned authorization URL (or follow the OpenAI device-code instructions), then complete it with the returned state token and code.
+For an Anthropic, OpenAI, Gemini, or xAI (`xai_oauth`) OAuth upstream, use the authenticated [interactive provider OAuth flow](/docs/reference/admin-api/#oauth-flow): start the provider-specific draft, open the returned authorization or verification URL (follow the device-code instructions for OpenAI device mode or Grok/xAI), then complete it with the returned state token (and code where required).
 
-OpenAI and Gemini also accept imported OAuth token bundles through the authenticated admin API; see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import) for provider-specific fields. Gemini subscription sign-in requires operator-configured [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers); Vertex uses its separate `vertex_api_key` or `vertex_credential` upstreams and does not use subscription OAuth or ambient ADC.
+OpenAI, Gemini, and xAI also accept imported OAuth token bundles through the authenticated admin API; see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import) for provider-specific fields. Gemini subscription sign-in requires operator-configured [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers); Vertex uses its separate `vertex_api_key` or `vertex_credential` upstreams and does not use subscription OAuth or ambient ADC.
 
-OAuth warm-up is opt-out after credentials exist for all three OAuth kinds. Operators can disable it per upstream with an ETag-protected update.
+OAuth warm-up is opt-out after credentials exist for all three warm-up-eligible OAuth kinds (`anthropic_oauth`, `openai_oauth`, and `gemini_oauth`; `xai_oauth` excludes warm-up). Operators can disable it per upstream with an ETag-protected update.
 
 The upstream list and detail header show the provider's plan name, including
 ChatGPT plans and Gemini's reported paid tier. Claude's previous Max 20x and

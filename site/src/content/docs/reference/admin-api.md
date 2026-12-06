@@ -16,6 +16,7 @@ The [consistency contract](/docs/reference/source/consistency-contract/) lists w
 | Principals | `POST /admin/v1/principals`, `GET /admin/v1/principals`, `PATCH /admin/v1/principals/{id}` |
 | Keys | `POST /admin/v1/principals/{id}/keys`, revoke through the key lifecycle endpoint |
 | Plugins | `GET /admin/v1/plugins/registry`, `POST /admin/v1/plugins/wasm` |
+| Federation | `GET`/`POST /admin/v1/federation/issuers`, `PATCH`/`DELETE /admin/v1/federation/issuers/{id}`, `GET`/`POST /admin/v1/federation/rules`, `PATCH`/`DELETE /admin/v1/federation/rules/{id}`, `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`, `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire` |
 | Status | `GET /admin/v1/status`, `GET /admin/v1/export` |
 
 
@@ -106,6 +107,10 @@ Warm-up runs in lanes, one per quota group. Every supported upstream has a `prim
 ## Plugin chains
 
 A principal receives the built-in `subscription-preference` router entry at creation. Use the plugin-chain endpoints to add, remove, or reorder additional entries. Registry reference counts include principal chains and upstream warm-up dialect bindings.
+
+## Federated proxy authentication
+
+Federation endpoints under `/admin/v1/federation/*` manage external OIDC issuers, JWT mapping rules (`jit_human` or `explicit_principal`), linked external identities, and Ed25519 token-signing keys. See [Federated auth (OIDC/WIF)](/docs/operations/federation/) for client exchange usage and the [consistency contract](/docs/reference/source/consistency-contract/) for mutation and dynamic-view convergence guarantees.
 
 ## Detail lookups
 

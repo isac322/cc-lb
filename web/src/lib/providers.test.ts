@@ -7,7 +7,6 @@ import {
   type Upstream,
   type UpstreamKind,
 } from './api';
-import { requestModelLabel } from './logRows';
 import { intersectProviders } from './previewControls';
 import {
   capabilitiesOf,
@@ -291,16 +290,5 @@ describe('provider capability and display truth', () => {
     expect(
       isDefaultProviderEndpoint('gemini_api_key', 'https://api.anthropic.com'),
     ).toBe(false);
-  });
-  test('shortens Claude IDs without inventory, but preserves known compatible-provider aliases', () => {
-    expect(requestModelLabel('claude-sonnet-4-5', 'anthropic')).toBe(
-      'sonnet-4-5',
-    );
-    expect(requestModelLabel('gpt-5', 'openai')).toBe('gpt-5');
-    expect(requestModelLabel('gemini-2.5-pro', 'gemini')).toBe(
-      'gemini-2.5-pro',
-    );
-    expect(requestModelLabel('claude-custom', 'openai')).toBe('claude-custom');
-    expect(requestModelLabel('claude-sonnet-4-5')).toBe('sonnet-4-5');
   });
 });
