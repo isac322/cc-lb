@@ -12,7 +12,8 @@ import {
   useUpdatePrincipalOpenaiOauthCompat,
 } from '../../../lib/queries';
 import { DetailSection } from '../../ui/DetailPane';
-import { Button, ConfirmDialog } from '../../ui/primitives';
+import { HelpIcon } from '../../ui/HelpIcon';
+import { Badge, Button, ConfirmDialog } from '../../ui/primitives';
 import { Select, type SelectOption } from '../../ui/Select';
 
 const SERVER_DEFAULTS: OpenaiOauthCompatPolicy = {
@@ -210,6 +211,10 @@ export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
     draft,
     copyOverride(principal.openai_oauth_compat),
   );
+  const overrideCount = Object.values(draft).filter(
+    (value) => value !== undefined,
+  ).length;
+  const hasOverrides = overrideCount > 0;
   const controlsDisabled =
     updateSettings.isPending ||
     principalWritePending ||
@@ -292,35 +297,25 @@ export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
     <>
       <DetailSection
         span="full"
+        collapsible
+        defaultOpen={hasOverrides}
         data-testid="openai-oauth-compat-card"
-        title="Public OpenAI API compatibility"
-        description="Choose how public OpenAI API options behave on ChatGPT subscription upstreams."
-        action={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              variant="secondary"
-              size="sm"
-              disabled={controlsDisabled}
-              onClick={() => setResetOpen(true)}
-            >
-              Reset all to server defaults
-            </Button>
-            <Button
-              variant="primary"
-              size="sm"
-              disabled={controlsDisabled || !changed}
-              onClick={handleSave}
-            >
-              Save changes
-            </Button>
-          </div>
+        title={
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span>Public OpenAI API compatibility</span>
+            <Badge tone={hasOverrides ? 'accent' : 'neutral'}>
+              {hasOverrides
+                ? `${overrideCount} override${overrideCount === 1 ? '' : 's'}`
+                : 'Server defaults'}
+            </Badge>
+          </span>
         }
       >
         {policyUnavailable ? (
           <p
             role="status"
             data-testid="openai-oauth-compat-policy-unavailable"
-            className="mb-3 text-caption text-warn-text"
+            className="text-caption text-warn-text"
           >
             The server compatibility policy could not be loaded, so inherited
             values are unknown. Settings stay read-only until it loads.
@@ -341,27 +336,28 @@ export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
               <div
                 key={field.key}
                 data-testid={`openai-oauth-compat-row-${field.key}`}
-                className="grid gap-3 py-3 md:grid-cols-[minmax(0,1fr)_minmax(14rem,22rem)] md:items-center"
+                className="grid gap-y-1.5 gap-x-4 py-2.5 md:grid-cols-[minmax(0,1fr)_minmax(14rem,22rem)] md:items-center"
               >
                 <div className="min-w-0">
-                  <div className="text-label text-text">{field.label}</div>
-                  <p className="mt-0.5 text-caption text-text-muted">
-                    {field.description}
-                  </p>
-                  <p className="mt-1 text-caption text-text-faint">
-                    Effective:{' '}
-                    <span className="text-text-muted">
-                      {overrideValue === undefined && policyUnavailable
-                        ? 'Unknown'
-                        : valueLabel(effectiveValue)}
-                    </span>{' '}
-                    ·{' '}
-                    {overrideValue === undefined
-                      ? 'Inherited from server'
-                      : 'Overridden for this principal'}
-                  </p>
+                  <div className="flex flex-wrap items-center gap-1.5 text-label text-text">
+                    <span>{field.label}</span>
+                    <HelpIcon
+                      tone={
+                        field.key === 'transcription' &&
+                        effectiveValue === 'enabled'
+                          ? 'warn'
+                          : 'help'
+                      }
+                      label={`${field.label} details`}
+                      text={field.description}
+                    />
+                    {overrideValue !== undefined ? (
+                      <Badge tone="neutral">Override</Badge>
+                    ) : null}
+                  </div>
                 </div>
                 <Select
+                  size="sm"
                   value={overrideValue ?? ''}
                   options={options}
                   allLabel={
@@ -387,6 +383,24 @@ export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
               </div>
             );
           })}
+        </div>
+        <div className="flex flex-wrap items-center justify-end max-md:justify-start gap-2 pt-3">
+          <Button
+            variant="secondary"
+            size="sm"
+            disabled={controlsDisabled || !hasOverrides}
+            onClick={() => setResetOpen(true)}
+          >
+            Reset to defaults
+          </Button>
+          <Button
+            variant="primary"
+            size="sm"
+            disabled={controlsDisabled || !changed}
+            onClick={handleSave}
+          >
+            Save changes
+          </Button>
         </div>
       </DetailSection>
       <ConfirmDialog

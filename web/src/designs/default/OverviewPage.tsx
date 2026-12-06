@@ -37,6 +37,8 @@ import {
   cx,
   INPUT_SM_CLASS,
   PageContainer,
+  PageHeader,
+  SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
   Skeleton,
@@ -303,21 +305,15 @@ function fmtRateKpi(reqPerSec: number): {
  * chart series with the range figures. Wraps to two lines when the tile is
  * narrow rather than truncating a figure.
  */
-function TokensLegend({
-  total,
-  cacheMissPct,
-}: {
-  total: number;
-  cacheMissPct: number | null;
-}) {
+function TokensLegend({ cacheMissPct }: { cacheMissPct: number | null }) {
   return (
     <div
-      className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-0.5 text-caption tabular-nums text-text-muted"
+      className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-0.5 text-caption tabular-nums text-text-muted"
       data-testid="overview-kpi-tokens-legend"
     >
       <span className="inline-flex h-4 items-center gap-1.5 whitespace-nowrap">
         <LegendSwatch stroke={KPI_SERIES_COLOR} strokeWidth={2} />
-        Tokens <span className="text-text">{fmtTokens(total)}</span>
+        <span className="text-text-faint">Total</span>
       </span>
       <span className="inline-flex h-4 items-center gap-1.5 whitespace-nowrap">
         <LegendSwatch
@@ -844,6 +840,8 @@ export function TopPrincipalsSection({
   principals,
   idleCount = 0,
   loading,
+  suppressEmpty = false,
+  emptyFallback,
 }: {
   /** The range as the control words it, e.g. "last 24h". */
   rangeWords: string;
@@ -852,6 +850,8 @@ export function TopPrincipalsSection({
   /** Known principals with no requests in the range: a footnote, not rows. */
   idleCount?: number;
   loading: boolean;
+  suppressEmpty?: boolean;
+  emptyFallback?: ReactNode;
 }) {
   const [sortKey, setSortKey] = useState<TopPrincipalSortKey>('cost');
   const [direction, setDirection] = useState<SortDirection>('desc');
@@ -1063,9 +1063,13 @@ export function TopPrincipalsSection({
           ))}
         </div>
       ) : principals.length === 0 ? (
-        <p className="px-4 text-body text-text-muted md:px-6">
-          {`No usage in the ${rangeWords}`}
-        </p>
+        emptyFallback ? (
+          <div className="px-4 pb-3 md:px-6 md:pb-3">{emptyFallback}</div>
+        ) : suppressEmpty ? null : (
+          <p className="px-4 text-body text-text-muted md:px-6">
+            {`No usage in the ${rangeWords}`}
+          </p>
+        )
       ) : (
         <div
           className="@container/principals flex flex-col"
@@ -1100,13 +1104,13 @@ export function TopPrincipalsSection({
             table
           )}
           {canExpand || idleCount > 0 ? (
-            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-row px-4 pt-2 md:px-6">
+            <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 border-t border-row px-4 py-2.5 md:px-6">
               <span
-                className="min-w-0 text-caption text-text-muted"
+                className="min-w-0 text-caption tabular-nums text-text-faint"
                 data-testid="top-principals-idle-note"
               >
                 {idleCount > 0
-                  ? `${formatCount(idleCount)} ${idleCount === 1 ? 'principal' : 'principals'} had no requests in the ${rangeWords}`
+                  ? `${formatCount(idleCount)} idle ${idleCount === 1 ? 'principal' : 'principals'}`
                   : null}
               </span>
               {canExpand ? (
@@ -1136,9 +1140,10 @@ export function TopPrincipalsSection({
  * cells keep the same inset); below `md`, where the group has no frame, the
  * content sits at the page inset and a bled table reaches the screen edges.
  */
-function UsageBlock({
+export function UsageBlock({
   title,
   titleAddon,
+  subtitle,
   action,
   bleed = false,
   testId,
@@ -1146,6 +1151,7 @@ function UsageBlock({
 }: {
   title: string;
   titleAddon?: ReactNode;
+  subtitle?: ReactNode;
   action?: ReactNode;
   bleed?: boolean;
   testId?: string;
@@ -1164,13 +1170,19 @@ function UsageBlock({
     >
       <header
         className={cx(
-          'flex flex-wrap items-center justify-between gap-x-4 gap-y-2',
+          'flex flex-wrap justify-between gap-x-4 gap-y-2',
+          subtitle ? 'items-start' : 'items-center',
           bleed && 'px-4 md:px-6',
         )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-1.5">
-          <h3 className="text-title-card text-text">{title}</h3>
-          {titleAddon}
+        <div className="min-w-0 flex-1">
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h3 className="text-title-card text-text">{title}</h3>
+            {titleAddon}
+          </div>
+          {subtitle ? (
+            <p className="mt-0.5 text-body-sm text-text-muted">{subtitle}</p>
+          ) : null}
         </div>
         {action ? <div className="flex-shrink-0">{action}</div> : null}
       </header>
@@ -1206,13 +1218,21 @@ function ProviderUsageAreas({ provider }: { provider?: ProviderFamily }) {
   return (
     <Section
       title="Upstreams"
-      subtitle={
-        usage.isLoading
-          ? undefined
-          : `${formatCount(usage.rows.length)} configured · used per window, as last observed`
+      titleAddon={
+        <span className="inline-flex items-center gap-1.5">
+          {!usage.isLoading ? (
+            <span className="text-caption font-normal tabular-nums text-text-faint">
+              {formatCount(usage.rows.length)}
+            </span>
+          ) : null}
+          <HelpIcon
+            label="Upstreams snapshot info"
+            text="Used per window, as last observed (not limited to the usage range above)."
+          />
+        </span>
       }
       action={
-        <Link className={OVERVIEW_LINK_CLASS} to="/upstreams">
+        <Link className={SECTION_LINK_CLASS} to="/upstreams">
           Manage upstreams
         </Link>
       }
@@ -2313,22 +2333,33 @@ export function ProviderOverviewPage({
 
   return (
     <PageContainer>
-      <OAuthReconnectSummary provider={scopedProvider} />
-      <UpstreamApplyFailureSummary provider={scopedProvider} />
-
-      {/* Only a scope without upstreams needs the full setup checklist. */}
-      <FirstRunChecklist
-        requestSeen={requestSeen}
-        scopedProvider={scopedProvider}
+      <PageHeader
+        title={scopedProvider ? PROVIDER_LABELS[scopedProvider] : 'Overview'}
       />
+      <div
+        className="min-w-0 space-y-4 lg:space-y-5"
+        data-testid="overview-top-cluster"
+      >
+        <div
+          className="space-y-3 empty:hidden"
+          data-testid="overview-alerts-stack"
+        >
+          <OAuthReconnectSummary provider={scopedProvider} />
+          <UpstreamApplyFailureSummary provider={scopedProvider} />
+        </div>
 
-      {firstRunIncomplete ? null : (
-        <>
-          {/* Usage first: one frame binds the range control to everything it
+        {/* Only a scope without upstreams needs the full setup checklist. */}
+        <FirstRunChecklist
+          requestSeen={requestSeen}
+          scopedProvider={scopedProvider}
+        />
+
+        {firstRunIncomplete ? null : (
+          /* Usage first: one frame binds the range control to everything it
           scopes (pool quota usage, traffic, top principals); the sections
           after it read "as last observed" or "any time". Below `md` the
           frame and its rules drop: the blocks sit on the ground at the page
-          inset, separated by space and their own titles. */}
+          inset, separated by space and their own titles. */
           <section
             aria-labelledby="overview-usage-title"
             className="min-w-0 md:rounded-md md:border md:border-subtle"
@@ -2346,7 +2377,7 @@ export function ProviderOverviewPage({
                         className="text-text-muted"
                         provider={scopedProvider}
                       />
-                      {PROVIDER_LABELS[scopedProvider]}
+                      Usage
                     </>
                   ) : (
                     'Usage'
@@ -2409,7 +2440,6 @@ export function ProviderOverviewPage({
                           cacheMissPct={
                             cacheMissAvg == null ? null : cacheMissAvg * 100
                           }
-                          total={totalTokens}
                         />
                       }
                       spark={kpiPoints.tokens}
@@ -2484,48 +2514,49 @@ export function ProviderOverviewPage({
                   }
                   principals={principalRanking.principals}
                   rangeWords={rangeWords}
+                  suppressEmpty={showPrincipalSetup}
+                  emptyFallback={
+                    showPrincipalSetup ? (
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-body-sm text-text-muted">
+                        <p>
+                          {principalCount === 0
+                            ? 'Create a principal to start sending requests.'
+                            : scopedProvider
+                              ? `No requests through ${PROVIDER_LABELS[scopedProvider]} upstreams yet.`
+                              : 'No requests through the pool yet.'}
+                        </p>
+                        <OnboardingLink
+                          target={
+                            principalCount === 0
+                              ? 'new-principal'
+                              : 'principals'
+                          }
+                        >
+                          {principalCount === 0
+                            ? 'Create a principal'
+                            : 'Issue a proxy key and send a request'}
+                        </OnboardingLink>
+                      </div>
+                    ) : undefined
+                  }
                 />
-                {showPrincipalSetup ? (
-                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pb-5 text-body-sm text-text-muted md:px-6 md:pb-6">
-                    <p>
-                      {principalCount === 0
-                        ? 'Create a principal to start sending requests.'
-                        : scopedProvider
-                          ? `No requests through ${PROVIDER_LABELS[scopedProvider]} upstreams yet.`
-                          : 'No requests through the pool yet.'}
-                    </p>
-                    <OnboardingLink
-                      target={
-                        principalCount === 0 ? 'new-principal' : 'principals'
-                      }
-                    >
-                      {principalCount === 0
-                        ? 'Create a principal'
-                        : 'Issue a proxy key and send a request'}
-                    </OnboardingLink>
-                  </div>
-                ) : null}
               </div>
             </div>
           </section>
+        )}
+      </div>
 
+      {firstRunIncomplete ? null : (
+        <>
           <UpstreamsUsageSection provider={scopedProvider} />
 
           {/* Latest requests: the feed is not range-scoped (newest events of any
           age), so its label must not suggest it follows the range picker. */}
           <Section
-            title="Latest requests (any time)"
-            subtitle={
-              <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <FeedLiveStatus feed={feed} />
-                <span>
-                  Newest first, not limited to the usage range — full view on
-                  Logs page
-                </span>
-              </span>
-            }
+            title="Latest requests"
+            titleAddon={<FeedLiveStatus feed={feed} />}
             action={
-              <Link to="/logs" className={OVERVIEW_LINK_CLASS}>
+              <Link to="/logs" className={SECTION_LINK_CLASS}>
                 Open logs
               </Link>
             }

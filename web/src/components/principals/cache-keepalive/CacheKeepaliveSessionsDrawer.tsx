@@ -17,6 +17,7 @@ import {
   qk,
   useCacheKeepaliveSessions,
 } from '../../../lib/queries';
+import { HelpIcon } from '../../ui/HelpIcon';
 import {
   Badge,
   Button,
@@ -262,18 +263,21 @@ function DeletedSessionsRow({
       data-testid="cache-keepalive-deleted-sessions"
     >
       <span className="min-w-0">
-        <span className="block truncate text-label text-text">
-          Deleted sessions ({summary.unlisted_sessions.toLocaleString('en-US')})
+        <span className="flex items-center gap-1.5 truncate text-label text-text">
+          <span>
+            Deleted sessions (
+            {summary.unlisted_sessions.toLocaleString('en-US')})
+          </span>
+          <HelpIcon
+            label="Deleted sessions retention note"
+            text="Session records were removed after retention, but their renewal cost stays in the totals."
+          />
         </span>
         <span className="block text-caption text-text-faint">
           {summary.unlisted_renewals.toLocaleString('en-US')} renewals · Spent{' '}
           <span className="whitespace-nowrap">
             {fmtUsdPlain(summary.unlisted_spent)}
           </span>
-        </span>
-        <span className="block text-caption text-text-faint">
-          Session records were removed after retention, but their renewal cost
-          stays in the totals.
         </span>
       </span>
       <span className="flex shrink-0 items-baseline gap-1 text-caption text-text-muted">
@@ -589,8 +593,7 @@ export function CacheKeepaliveSessionsDrawer({
             className="shrink-0 border-b border-subtle px-4 py-2.5 text-body-sm text-text-muted"
             data-testid="cache-keepalive-sessions-off"
           >
-            Cache keepalive is off for this principal, so no new sessions are
-            tracked. Turn it on from the Cache keepalive section.
+            Keepalive is off — showing historical sessions only.
           </p>
         ) : null}
 
@@ -625,10 +628,7 @@ export function CacheKeepaliveSessionsDrawer({
             (summary?.unlisted_sessions ?? 0) === 0 ? (
             <EmptyState title="No sessions recorded" />
           ) : groups.length === 0 && (summary?.unlisted_sessions ?? 0) === 0 ? (
-            <EmptyState
-              title="No sessions"
-              description="No sessions recorded in this horizon."
-            />
+            <EmptyState title="No sessions in this range" />
           ) : (
             <div className="min-h-full md:grid md:h-full md:min-h-0 md:grid-cols-[248px_minmax(0,1fr)] md:divide-x md:divide-subtle lg:grid-cols-[272px_minmax(0,1fr)]">
               {/* Left Pane: Collapsible Trigger groups + Decimal-aligned USD columns */}

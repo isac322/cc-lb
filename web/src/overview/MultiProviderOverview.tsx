@@ -3,6 +3,8 @@ import { useMemo } from 'react';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   PageContainer,
+  PageHeader,
+  SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
 } from '../components/ui/primitives';
@@ -10,11 +12,8 @@ import {
   FeedLiveStatus,
   RequestEventsFeed,
 } from '../components/ui/RequestEventsFeed';
-import {
-  UpstreamUsageTable,
-  useUpstreamUsageData,
-} from '../components/upstreams/UpstreamUsageTable';
-import { PoolWeightingHelp } from '../designs/default/OverviewPage';
+import { useUpstreamUsageData } from '../components/upstreams/UpstreamUsageTable';
+import { PoolWeightingHelp, UsageBlock } from '../designs/default/OverviewPage';
 import type { DashboardUsageResponse } from '../lib/api';
 import { GENERATION_REQUEST_EVENT_KINDS } from '../lib/logRows';
 import {
@@ -56,21 +55,10 @@ function LiveRequestsSection({
 
   return (
     <Section
-      title="Latest requests (any time)"
-      subtitle={
-        <span className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <FeedLiveStatus feed={feed} />
-          <span>
-            Newest first, not limited to the usage range — full view on Logs
-            page
-          </span>
-        </span>
-      }
+      title="Latest requests"
+      titleAddon={<FeedLiveStatus feed={feed} />}
       action={
-        <Link
-          to="/logs"
-          className="relative -my-2 inline-flex min-h-10 items-center px-2 text-body-sm text-accent-text underline after:absolute after:-inset-2 after:content-['']"
-        >
+        <Link to="/logs" className={SECTION_LINK_CLASS}>
           Open logs
         </Link>
       }
@@ -147,17 +135,28 @@ function PrincipalUsageSection({
   );
   const anyError = providers.some((provider) => usageQueries[provider].isError);
   return (
-    <Section
+    <UsageBlock
+      bleed
       title="Principal usage"
-      subtitle={`Estimated list price · last ${range}`}
+      subtitle="Estimated list price"
+      action={
+        <Link
+          to="/principals"
+          search={{ sort: 'active' }}
+          className={SECTION_LINK_CLASS}
+        >
+          View all principals
+        </Link>
+      }
     >
       <PrincipalProviderTable
         error={anyError}
         loading={anyLoading}
         providers={providers}
         rows={rows}
+        tableClassName="md:[&_td:first-child]:pl-6 md:[&_td:last-child]:pr-6 md:[&_th:first-child]:pl-6 md:[&_th:last-child]:pr-6"
       />
-    </Section>
+    </UsageBlock>
   );
 }
 
@@ -243,23 +242,20 @@ export function MultiProviderOverview() {
   const poolGridClass =
     poolProviders.length === 1
       ? 'grid min-w-0 gap-4'
-      : poolProviders.length === 2
-        ? 'grid min-w-0 gap-4 md:grid-cols-2'
-        : 'grid min-w-0 gap-4 md:grid-cols-2 lg:grid-cols-3';
+      : 'grid min-w-0 gap-4 md:grid-cols-2';
 
   return (
-    <PageContainer>
-      <div
-        className="min-w-0 space-y-12 lg:space-y-16"
-        data-testid="multi-provider-overview"
+    <PageContainer data-testid="multi-provider-overview">
+      <PageHeader title="Overview" />
+      <section
+        aria-labelledby="multi-usage-title"
+        className="min-w-0 md:rounded-md md:border md:border-subtle"
+        data-testid="multi-usage-group"
       >
-        <header className="flex flex-wrap items-center justify-between gap-4">
-          <div className="min-w-0">
-            <h1 className="text-title-page text-text">Overview</h1>
-            <p className="mt-1 text-body-sm text-text-muted">
-              Subscription pools and principal usage by provider
-            </p>
-          </div>
+        <header className="flex flex-wrap items-center justify-between gap-x-6 gap-y-3 md:flex-nowrap md:border-b md:border-subtle md:px-6 md:py-4">
+          <h2 className="text-title-section text-text" id="multi-usage-title">
+            Usage
+          </h2>
           <SegmentedControl
             ariaLabel="Usage range"
             className="shrink-0 max-md:grid max-md:w-full max-md:grid-cols-4"
@@ -268,57 +264,43 @@ export function MultiProviderOverview() {
             onChange={selectRange}
           />
         </header>
-        {poolProviders.length > 0 ? (
-          <Section
-            title={
-              <span className="inline-flex items-center gap-1.5">
-                Pool quota usage
+        <div className="md:divide-y md:divide-subtle">
+          {poolProviders.length > 0 ? (
+            <UsageBlock
+              title="Pool quota usage"
+              titleAddon={
                 <HelpIcon
                   label="How each pool figure is weighted"
                   text={<PoolWeightingSummary providers={poolProviders} />}
                 />
-              </span>
-            }
-          >
-            <div className={poolGridClass}>
-              {poolProviders.map((provider) => (
-                <ProviderPoolCard
-                  compact
-                  hasSubscription={hasSubscription(provider)}
-                  key={provider}
-                  provider={provider}
-                  rangeSecs={TIME_PRESET_SECONDS[range]}
-                  retention={poolRetention}
-                />
-              ))}
-            </div>
-          </Section>
-        ) : null}
-        <PrincipalUsageSection
-          principalNames={principalNames}
-          providers={providers}
-          range={range}
-        />
-        <Section
-          title="Upstreams"
-          action={<Link to="/upstreams">Manage upstreams</Link>}
-        >
-          <UpstreamUsageTable
-            data={upstreamUsage}
-            empty={
-              <p className="text-body text-text-muted">
-                No upstreams configured.
-              </p>
-            }
-            layout="shared"
+              }
+            >
+              <div className={poolGridClass}>
+                {poolProviders.map((provider) => (
+                  <ProviderPoolCard
+                    compact
+                    hasSubscription={hasSubscription(provider)}
+                    key={provider}
+                    provider={provider}
+                    rangeSecs={TIME_PRESET_SECONDS[range]}
+                    retention={poolRetention}
+                  />
+                ))}
+              </div>
+            </UsageBlock>
+          ) : null}
+          <PrincipalUsageSection
+            principalNames={principalNames}
+            providers={providers}
+            range={range}
           />
-        </Section>
-        <LiveRequestsSection
-          principalNameMap={principalNames}
-          providers={providers}
-          providerByUpstream={providerByUpstream}
-        />
-      </div>
+        </div>
+      </section>
+      <LiveRequestsSection
+        principalNameMap={principalNames}
+        providers={providers}
+        providerByUpstream={providerByUpstream}
+      />
     </PageContainer>
   );
 }

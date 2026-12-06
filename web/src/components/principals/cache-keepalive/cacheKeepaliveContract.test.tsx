@@ -22,15 +22,12 @@ test('freezes Cache keepalive card, drawer, settings, money, and animation contr
     tooltip:
       'OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring.',
     metrics: [
-      ['Renewing now', 'current scheduled or mid-renewal'],
-      ['Sessions (last 5m)', 'seen in last five minutes'],
-      ['Successful renewals · 24h', 'renewals that hit the cache'],
-      ['Cost saved · 24h', 'net, after renewal spend'],
+      ['Renewing now', 'Current scheduled or mid-renewal sessions.'],
+      ['Sessions (last 5m)', ''],
+      ['Successful renewals · 24h', 'Renewals that hit the prompt cache.'],
+      ['Cost saved · 24h', 'Net savings after renewal spend.'],
     ],
-    caption:
-      'Keeps supported prompt caches warm during idle gaps. OpenAI Responses support is limited to GPT-5.6+ models: 30m sessions may renew, while 12h retention is recorded without read re-anchoring.',
-    offLine:
-      'Off. Turn on to renew supported prompt-cache sessions during idle gaps. OpenAI Responses 12h retention is recorded without read re-anchoring.',
+    offBadge: 'Off',
     actions: ['Sessions', 'Settings'],
   });
   expect(cacheKeepaliveDrawerCopy.closeHistoryAriaLabel).toBe('Close history');
@@ -60,8 +57,8 @@ test('freezes Cache keepalive card, drawer, settings, money, and animation contr
     'OpenAI Responses GPT-5.6+ keepalive',
   ]);
   expect(cacheKeepaliveSettingsCopy.helperCopy).toEqual([
-    'Seconds. Renews 10s before an Anthropic 5m or OpenAI 30m cache expires.',
-    'Seconds. Renews 5m before an Anthropic 1h cache expires. OpenAI 12h retention is recorded, not renewed.',
+    'Seconds (= 10s)',
+    'Seconds (= 5m)',
     'Seconds. = 4h',
     '= 8 MiB',
   ]);

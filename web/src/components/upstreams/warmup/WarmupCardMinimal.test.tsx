@@ -109,13 +109,7 @@ describe('WarmupCardMinimal provider availability', () => {
           .disabled,
       ).toBe(false);
       expect(screen.getByTestId('warmup-plugin-row')).toBeTruthy();
-      expect(
-        screen.getByText(
-          kind === 'gemini_oauth'
-            ? "Prepares each model group's next quota window during idle gaps."
-            : 'Prepares the next quota window during idle gaps.',
-        ),
-      ).toBeTruthy();
+      expect(screen.getByRole('button', { name: 'Warm-up help' })).toBeTruthy();
     },
   );
 
@@ -720,7 +714,7 @@ describe('WarmupCardMinimal lanes', () => {
     expect(screen.getByTestId('warmup-status-value').textContent).toBe(
       'Pending',
     );
-    expect(screen.getByTestId('warmup-failure-slot').textContent).toBe('');
+    expect(screen.queryByTestId('warmup-failure-slot')).toBeNull();
   });
 
   test('a single-lane failure panel carries no lane name', () => {

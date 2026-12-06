@@ -1,5 +1,5 @@
 import { useRouterState } from '@tanstack/react-router';
-import { CircleDot } from 'lucide-react';
+import { CircleDot, Plug } from 'lucide-react';
 import { NAV_GROUPS } from '../components/layout/navItems';
 import { usePreviewInstallation } from '../lib/previewControls';
 import {
@@ -78,10 +78,23 @@ function matchesItem(item: NavItem, pathname: string, search: object): boolean {
 export function useDesignNavigation(surface: NavigationSurface = 'desktop') {
   const installation = usePreviewInstallation();
   const location = useRouterState({ select: (state) => state.location });
-  const groups =
+  const baseGroups =
     installation.mode === 'multi'
       ? providerNavigation(installation)
       : defaultDesign.navItems(installation);
+  const groups: readonly NavGroup[] = [
+    {
+      label: 'Use',
+      items: [
+        {
+          path: '/connect',
+          label: 'Connect',
+          Icon: Plug,
+        },
+      ],
+    },
+    ...baseGroups,
+  ];
   const items = groups.flatMap((group) => [
     ...group.items,
     ...group.items.flatMap((item) => item.children ?? []),

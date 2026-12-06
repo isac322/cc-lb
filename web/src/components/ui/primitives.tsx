@@ -2,7 +2,14 @@ import { AlertDialog as BaseAlertDialog } from '@base-ui/react/alert-dialog';
 import { Button as BaseButton } from '@base-ui/react/button';
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { Popover as BasePopover } from '@base-ui/react/popover';
-import { CircleAlert, CircleCheck, Info, TriangleAlert, X } from 'lucide-react';
+import {
+  CircleAlert,
+  CircleCheck,
+  HelpCircle,
+  Info,
+  TriangleAlert,
+  X,
+} from 'lucide-react';
 import {
   type ButtonHTMLAttributes,
   cloneElement,
@@ -720,6 +727,9 @@ export function PageHeader({
 }
 
 // ─── Section (used in pages) ─────────────────────────────────────────────────
+export const SECTION_LINK_CLASS =
+  'inline-flex items-center gap-1 rounded-sm text-body-sm font-medium text-accent-text hover:underline focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 max-md:min-h-11';
+
 /**
  * A flat, titled page region: sentence-case `text-title-section` h2 on the
  * ground, 16px to its content, no box. Sections are separated by space,
@@ -727,12 +737,14 @@ export function PageHeader({
  */
 export function Section({
   title,
+  titleAddon,
   subtitle,
   action,
   children,
   className,
 }: {
   title?: ReactNode;
+  titleAddon?: ReactNode;
   subtitle?: ReactNode;
   action?: ReactNode;
   children: ReactNode;
@@ -740,13 +752,23 @@ export function Section({
 }) {
   return (
     <section className={cx('flex flex-col gap-4', className)}>
-      {title || action ? (
-        <header className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-2">
+      {title || titleAddon || action ? (
+        <header
+          className={cx(
+            'flex flex-wrap justify-between gap-x-4 gap-y-2',
+            subtitle ? 'items-start' : 'items-center',
+          )}
+        >
           {/* Phones: content-sized basis, so a long action wraps under the
               title instead of squeezing it. */}
           <div className="min-w-0 flex-1 max-md:basis-auto">
-            {title ? (
-              <h2 className="text-title-section text-text">{title}</h2>
+            {title || titleAddon ? (
+              <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+                {title ? (
+                  <h2 className="text-title-section text-text">{title}</h2>
+                ) : null}
+                {titleAddon}
+              </div>
             ) : null}
             {subtitle ? (
               <div
@@ -769,12 +791,15 @@ export function Section({
 export function PageContainer({
   children,
   className,
+  'data-testid': testId,
 }: {
   children: ReactNode;
   className?: string;
+  'data-testid'?: string;
 }) {
   return (
     <div
+      data-testid={testId}
       className={cx(
         'px-4 pt-5 pb-10 md:px-8 md:pt-8 lg:px-10 lg:pt-10 lg:pb-16 w-full max-w-[90rem] mx-auto space-y-12 lg:space-y-16',
         className,
@@ -853,9 +878,39 @@ type NativeControlProps = {
  * `<label>` so they describe the control instead of joining its name. Custom
  * controls wire `errorId`/`hintId` themselves.
  */
+function FieldLabelHelp({
+  label,
+  text,
+}: {
+  readonly label: string;
+  readonly text: ReactNode;
+}) {
+  return (
+    <Hint
+      label={
+        <span className="block max-w-72 whitespace-normal leading-5">
+          {text}
+        </span>
+      }
+      side="top"
+      openOnActivate
+    >
+      <button
+        type="button"
+        aria-label={label}
+        data-slot="help-hint"
+        className="relative inline-flex h-4 w-4 max-md:h-6 max-md:w-7 max-md:-my-1 shrink-0 cursor-help items-center justify-center rounded-sm text-text-faint transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-overlay-5 hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+      >
+        <HelpCircle aria-hidden="true" className="h-3.5 w-3.5" />
+      </button>
+    </Hint>
+  );
+}
+
 export function Field({
   label,
   hint,
+  labelHelp,
   error,
   errorId,
   hintId,
@@ -864,6 +919,7 @@ export function Field({
 }: {
   label: string;
   hint?: string;
+  labelHelp?: ReactNode;
   error?: string;
   errorId?: string;
   hintId?: string;
@@ -873,37 +929,63 @@ export function Field({
   const generatedId = useId();
   const resolvedErrorId = errorId ?? `${generatedId}-error`;
   const resolvedHintId = hintId ?? `${generatedId}-hint`;
+  const resolvedControlId = `${generatedId}-control`;
   const describedBy = error ? resolvedErrorId : hint ? resolvedHintId : null;
 
   let control = children;
+  let hasNativeControl = false;
+  let controlId = resolvedControlId;
   if (
-    isValidElement<NativeControlProps>(children) &&
+    isValidElement<NativeControlProps & { id?: string }>(children) &&
     typeof children.type === 'string' &&
     NATIVE_FORM_CONTROLS[children.type]
   ) {
+    hasNativeControl = true;
     const only = children;
+    controlId = only.props.id ?? resolvedControlId;
     const own = only.props['aria-describedby'];
     const merged = [own, describedBy].filter(Boolean).join(' ');
     control = cloneElement(only, {
+      ...(labelHelp && !only.props.id ? { id: controlId } : {}),
       ...(required ? { required: true, 'aria-required': true } : {}),
       ...(error ? { 'aria-invalid': true } : {}),
       ...(merged ? { 'aria-describedby': merged } : {}),
     });
   }
 
+  const labelContent = (
+    <>
+      {label}
+      {required ? (
+        <span aria-hidden="true" className="text-danger-text ml-1">
+          *
+        </span>
+      ) : null}
+    </>
+  );
+
   return (
     <div className="flex flex-col gap-1">
-      <label className="flex flex-col gap-1.5">
-        <span className="text-label text-text-muted">
-          {label}
-          {required ? (
-            <span aria-hidden="true" className="text-danger-text ml-1">
-              *
-            </span>
-          ) : null}
-        </span>
-        {control}
-      </label>
+      {labelHelp ? (
+        <div className="flex flex-col gap-1.5">
+          <div className="flex items-center gap-1.5">
+            {hasNativeControl ? (
+              <label htmlFor={controlId} className="text-label text-text-muted">
+                {labelContent}
+              </label>
+            ) : (
+              <span className="text-label text-text-muted">{labelContent}</span>
+            )}
+            <FieldLabelHelp label={`${label} info`} text={labelHelp} />
+          </div>
+          {control}
+        </div>
+      ) : (
+        <label className="flex flex-col gap-1.5">
+          <span className="text-label text-text-muted">{labelContent}</span>
+          {control}
+        </label>
+      )}
       {hint && !error ? (
         <span id={resolvedHintId} className="text-caption text-text-faint">
           {hint}
@@ -930,12 +1012,16 @@ type ToggleSwitchName =
 export function ToggleSwitch({
   label,
   description,
+  labelHelp,
   className,
   variant = 'card',
+  id,
   ...rest
 }: Omit<InputHTMLAttributes<HTMLInputElement>, 'type' | 'aria-label'> &
   ToggleSwitchName & {
     description?: ReactNode;
+    /** Optional interactive help icon rendered outside the toggle `<label>`. */
+    labelHelp?: ReactNode;
     /**
      * 'card' renders the toggle as an in-card well (fill, no border) for
      * standalone settings rows. 'compact' drops the well so the switch can
@@ -943,18 +1029,82 @@ export function ToggleSwitch({
      */
     variant?: 'card' | 'compact';
   }) {
+  const autoId = useId();
+  const inputId = id ?? autoId;
   const compact = variant === 'compact';
   const hasText = label != null || description != null;
-  return (
-    <label
+  const rowClassName = cx(
+    compact
+      ? 'flex min-h-[44px] md:min-h-7 min-w-0 cursor-pointer items-center gap-2'
+      : cx(
+          'well flex min-w-0 cursor-pointer justify-between gap-4 px-3 py-2.5',
+          description ? 'items-start' : 'items-center',
+        ),
+    rest.disabled ? 'cursor-not-allowed' : undefined,
+    className,
+  );
+  const track = (
+    <span
       className={cx(
-        compact
-          ? 'flex min-h-[44px] min-w-0 cursor-pointer items-center gap-2'
-          : 'well flex min-w-0 cursor-pointer items-start justify-between gap-4 px-3 py-2.5',
-        rest.disabled ? 'cursor-not-allowed' : undefined,
-        className,
+        'relative inline-flex h-5 w-9 shrink-0',
+        compact || !description ? undefined : 'mt-0.5',
       )}
     >
+      <input
+        {...rest}
+        id={labelHelp ? inputId : id}
+        type="checkbox"
+        className="peer sr-only"
+      />
+      <span className="absolute inset-0 rounded-full border border-subtle-strong bg-progress-track transition-colors peer-checked:border-accent peer-checked:bg-accent peer-disabled:border-dashed peer-disabled:border-border-disabled peer-disabled:bg-transparent peer-checked:peer-disabled:border-border-disabled peer-checked:peer-disabled:bg-progress-track peer-focus-visible:outline-2 peer-focus-visible:outline-accent peer-focus-visible:outline-offset-2" />
+      <span className="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:translate-x-4 peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled" />
+    </span>
+  );
+  if (labelHelp) {
+    return (
+      <div className={rowClassName}>
+        {hasText ? (
+          <div className="min-w-0">
+            {label != null ? (
+              <div
+                className={cx(
+                  'flex items-center gap-1.5 text-body-sm',
+                  rest.disabled ? 'text-text-disabled' : 'text-text',
+                )}
+              >
+                <label
+                  htmlFor={inputId}
+                  className={cx(
+                    'min-w-0 cursor-pointer',
+                    rest.disabled ? 'cursor-not-allowed' : undefined,
+                  )}
+                >
+                  {label}
+                </label>
+                {labelHelp}
+              </div>
+            ) : null}
+            {description ? (
+              <span className="mt-0.5 block text-caption text-text-faint">
+                {description}
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+        <label
+          htmlFor={inputId}
+          className={cx(
+            'shrink-0 cursor-pointer',
+            rest.disabled ? 'cursor-not-allowed' : undefined,
+          )}
+        >
+          {track}
+        </label>
+      </div>
+    );
+  }
+  return (
+    <label className={rowClassName}>
       {hasText ? (
         <span className="min-w-0">
           {label != null ? (
@@ -974,16 +1124,7 @@ export function ToggleSwitch({
           ) : null}
         </span>
       ) : null}
-      <span
-        className={cx(
-          'relative inline-flex h-5 w-9 shrink-0',
-          compact ? undefined : 'mt-0.5',
-        )}
-      >
-        <input {...rest} type="checkbox" className="peer sr-only" />
-        <span className="absolute inset-0 rounded-full border border-subtle-strong bg-progress-track transition-colors peer-checked:border-accent peer-checked:bg-accent peer-disabled:border-dashed peer-disabled:border-border-disabled peer-disabled:bg-transparent peer-checked:peer-disabled:border-border-disabled peer-checked:peer-disabled:bg-progress-track peer-focus-visible:outline-2 peer-focus-visible:outline-accent peer-focus-visible:outline-offset-2" />
-        <span className="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-text-muted transition-transform motion-reduce:transition-none peer-checked:translate-x-4 peer-checked:bg-accent-ink peer-disabled:bg-text-disabled peer-checked:peer-disabled:bg-text-disabled" />
-      </span>
+      {track}
     </label>
   );
 }

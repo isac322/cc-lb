@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from '@testing-library/react';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PeriodUnknownQuotaMeter, QuotaSnapshot } from '../../lib/api';
 import {
@@ -559,9 +559,10 @@ describe('QA-18: period-unknown meter row', () => {
         name: `${identifier} 5h reset unavailable`,
       }),
     ).not.toBeNull();
-    expect(
-      screen.getByText('5h · Reset unavailable').getAttribute('title'),
-    ).toContain('window period');
+    const trigger = screen.getByText('5h · Reset unavailable');
+    expect(trigger.getAttribute('title')).toBeNull();
+    fireEvent.focus(trigger);
+    expect(screen.getByText(/window period/i)).toBeDefined();
   });
 
   it('keeps the unknown-period cue for an empty known period', () => {

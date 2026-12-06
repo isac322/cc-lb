@@ -11,6 +11,7 @@ import {
 import { useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { FederationSetupPanel } from '../components/federation/FederationSetupPanel';
+import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   Badge,
   Button,
@@ -187,7 +188,6 @@ export function FederationPage() {
   const issuersQuery = useFederationIssuers();
   const [issuerFilter, setIssuerFilter] = useState('');
   const rulesQuery = useFederationRules(issuerFilter || undefined);
-  const setupRulesQuery = useFederationRules();
   const identitiesQuery = useFederationIdentities();
   const signingKeysQuery = useFederationSigningKeys();
   const principalsQuery = usePrincipals();
@@ -252,7 +252,6 @@ export function FederationPage() {
 
   const issuers = issuersQuery.data?.issuers ?? [];
   const rules = rulesQuery.data?.rules ?? [];
-  const setupRules = setupRulesQuery.data?.rules ?? [];
   const identities = identitiesQuery.data?.identities ?? [];
   const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
   const principals = principalsQuery.data?.principals ?? [];
@@ -817,10 +816,7 @@ export function FederationPage() {
 
   return (
     <PageContainer>
-      <PageHeader
-        title="Federation"
-        description="Configure OIDC Workload Identity Federation issuers, claim-to-principal mapping rules, linked external identities, and short-lived Ed25519 signing keys."
-      />
+      <PageHeader title="Federation" />
 
       {conflictBanner && !dialogOpen ? (
         <Notice
@@ -850,16 +846,23 @@ export function FederationPage() {
       ) : null}
 
       <Section
-        title="OIDC Issuers"
-        subtitle="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer)."
+        title="OIDC issuers"
+        titleAddon={
+          <HelpIcon
+            label="OIDC issuers info"
+            text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer)."
+          />
+        }
         action={
-          <Button
-            variant="primary"
-            iconLeft={<Plus />}
-            onClick={openCreateIssuer}
-          >
-            Add issuer
-          </Button>
+          issuers.length > 0 ? (
+            <Button
+              variant="primary"
+              iconLeft={<Plus />}
+              onClick={openCreateIssuer}
+            >
+              Add issuer
+            </Button>
+          ) : undefined
         }
       >
         {issuersQuery.isLoading ? (
@@ -887,20 +890,22 @@ export function FederationPage() {
             )}
           </Notice>
         ) : issuers.length === 0 ? (
-          <EmptyState
-            icon={<ShieldCheck />}
-            title="No OIDC issuers configured"
-            description="Add an OIDC issuer (Google, Okta, Entra, Keycloak, GitHub Actions, or Cloudflare Access) to exchange external JWTs for short-lived proxy tokens."
-            action={
-              <Button
-                variant="primary"
-                iconLeft={<Plus />}
-                onClick={openCreateIssuer}
-              >
-                Add issuer
-              </Button>
-            }
-          />
+          <div className="glass rounded-md">
+            <EmptyState
+              icon={<ShieldCheck />}
+              title="No OIDC issuers configured"
+              description="Add an OIDC issuer (Google, Okta, Entra, Keycloak, GitHub Actions, or Cloudflare Access) to exchange external JWTs for short-lived proxy tokens."
+              action={
+                <Button
+                  variant="primary"
+                  iconLeft={<Plus />}
+                  onClick={openCreateIssuer}
+                >
+                  Add issuer
+                </Button>
+              }
+            />
+          </div>
         ) : (
           <div className={FED_TABLE_WRAPPER_CLASS}>
             <Table className={FED_TABLE_CLASS}>
@@ -927,7 +932,6 @@ export function FederationPage() {
                       </div>
                       <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-caption text-text-muted">
                         <span className="font-mono break-all">{issuer.id}</span>
-                        <span>rev {issuer.revision}</span>
                         {issuer.seeded_by_config ? (
                           <Badge tone="neutral">config</Badge>
                         ) : null}
@@ -1007,28 +1011,31 @@ export function FederationPage() {
       </Section>
 
       <Section
-        title="Mapping Rules"
-        subtitle="Match verified IdP claims to either a pre-created principal or JIT human provisioning."
+        title="Mapping rules"
         action={
-          <div className="flex flex-wrap items-center gap-2">
-            <Select
-              aria-label="Filter rules by issuer"
-              className="w-48"
-              size="sm"
-              value={issuerFilter}
-              allLabel="All issuers"
-              options={issuerSelectOptions}
-              onChange={setIssuerFilter}
-            />
-            <Button
-              variant="secondary"
-              iconLeft={<Plus />}
-              disabled={issuers.length === 0}
-              onClick={openCreateRule}
-            >
-              Add rule
-            </Button>
-          </div>
+          rules.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              {issuers.length > 1 ? (
+                <Select
+                  aria-label="Filter rules by issuer"
+                  className="w-full sm:w-48"
+                  size="sm"
+                  value={issuerFilter}
+                  allLabel="All issuers"
+                  options={issuerSelectOptions}
+                  onChange={setIssuerFilter}
+                />
+              ) : null}
+              <Button
+                variant="secondary"
+                iconLeft={<Plus />}
+                disabled={issuers.length === 0}
+                onClick={openCreateRule}
+              >
+                Add rule
+              </Button>
+            </div>
+          ) : undefined
         }
       >
         {rulesQuery.isLoading ? (
@@ -1056,26 +1063,28 @@ export function FederationPage() {
             )}
           </Notice>
         ) : rules.length === 0 ? (
-          <EmptyState
-            icon={<ShieldCheck />}
-            title="No mapping rules"
-            description={
-              issuers.length === 0
-                ? 'Create an OIDC issuer first before adding mapping rules.'
-                : 'Add a rule to map incoming OIDC claims to principals and token TTLs.'
-            }
-            action={
-              issuers.length > 0 ? (
-                <Button
-                  variant="secondary"
-                  iconLeft={<Plus />}
-                  onClick={openCreateRule}
-                >
-                  Add rule
-                </Button>
-              ) : undefined
-            }
-          />
+          <div className="glass rounded-md">
+            <EmptyState
+              icon={<ShieldCheck />}
+              title="No mapping rules"
+              description={
+                issuers.length === 0
+                  ? 'Create an OIDC issuer first before adding mapping rules.'
+                  : 'Add a rule to map incoming OIDC claims to principals and token TTLs.'
+              }
+              action={
+                issuers.length > 0 ? (
+                  <Button
+                    variant="secondary"
+                    iconLeft={<Plus />}
+                    onClick={openCreateRule}
+                  >
+                    Add rule
+                  </Button>
+                ) : undefined
+              }
+            />
+          </div>
         ) : (
           <div className={FED_TABLE_WRAPPER_CLASS}>
             <Table className={FED_TABLE_CLASS}>
@@ -1108,7 +1117,7 @@ export function FederationPage() {
                           {rule.name}
                         </div>
                         <div className="mt-0.5 break-all text-caption text-text-muted font-mono">
-                          {rule.id} · rev {rule.revision}
+                          {rule.id}
                         </div>
                       </TableCell>
                       <TableCell
@@ -1209,12 +1218,9 @@ export function FederationPage() {
         )}
       </Section>
 
-      <FederationSetupPanel issuers={issuers} rules={setupRules} />
+      <FederationSetupPanel />
 
-      <Section
-        title="External Identities"
-        subtitle="Canonical (authority, subject) bindings mapped to cc-lb principals."
-      >
+      <Section title="External identities">
         {identitiesQuery.isLoading ? (
           <div className="glass rounded-md overflow-hidden">
             <SkeletonRow />
@@ -1291,7 +1297,7 @@ export function FederationPage() {
                       <Link
                         to="/principals"
                         search={{ selectedId: identity.principal_id }}
-                        className="text-accent hover:underline font-medium break-all"
+                        className="text-accent-text hover:underline font-medium break-all"
                       >
                         {principalNameMap.get(identity.principal_id) ??
                           identity.principal_id}
@@ -1332,28 +1338,26 @@ export function FederationPage() {
       </Section>
 
       <Section
-        title="Signing Keys"
-        subtitle="Server-managed Ed25519 keys for short-lived federated proxy bearer tokens (at+jwt)."
+        title="Signing keys"
+        titleAddon={
+          <HelpIcon
+            label="Signing keys & rotation lifecycle"
+            text="Server-managed Ed25519 keys for short-lived federated proxy bearer tokens (at+jwt). Rotating promotes a fresh active key while keeping the prior key as verify_only so active tokens drain cleanly; retiring a verify_only key rejects remaining tokens signed by it."
+          />
+        }
         action={
-          <Button
-            variant="secondary"
-            iconLeft={<KeyRound />}
-            disabled={signingKeysQuery.isLoading || signingKeysQuery.isError}
-            onClick={() => setRotateConfirmOpen(true)}
-          >
-            Rotate signing key
-          </Button>
+          signingKeys.length > 0 ? (
+            <Button
+              variant="secondary"
+              iconLeft={<KeyRound />}
+              disabled={signingKeysQuery.isLoading || signingKeysQuery.isError}
+              onClick={() => setRotateConfirmOpen(true)}
+            >
+              Rotate signing key
+            </Button>
+          ) : undefined
         }
       >
-        <Notice tone="info" title="Key rotation lifecycle">
-          Rotating promotes a fresh <span className="font-mono">active</span>{' '}
-          Ed25519 key while keeping the prior key as{' '}
-          <span className="font-mono">verify_only</span> so active bearer tokens
-          drain cleanly. Retiring a{' '}
-          <span className="font-mono">verify_only</span> key rejects any
-          remaining tokens signed by it.
-        </Notice>
-
         {signingKeysQuery.isLoading ? (
           <div className="glass rounded-md overflow-hidden">
             <SkeletonRow />
@@ -1378,20 +1382,22 @@ export function FederationPage() {
             )}
           </Notice>
         ) : signingKeys.length === 0 ? (
-          <EmptyState
-            icon={<KeyRound />}
-            title="No federated signing keys minted yet"
-            description="A signing key is bootstrapped automatically on first token exchange, or you can rotate one now."
-            action={
-              <Button
-                variant="secondary"
-                iconLeft={<KeyRound />}
-                onClick={() => setRotateConfirmOpen(true)}
-              >
-                Mint signing key
-              </Button>
-            }
-          />
+          <div className="glass rounded-md">
+            <EmptyState
+              icon={<KeyRound />}
+              title="No federated signing keys minted yet"
+              description="A signing key is bootstrapped automatically on first token exchange, or you can rotate one now."
+              action={
+                <Button
+                  variant="secondary"
+                  iconLeft={<KeyRound />}
+                  onClick={() => setRotateConfirmOpen(true)}
+                >
+                  Mint signing key
+                </Button>
+              }
+            />
+          </div>
         ) : (
           <div className={FED_TABLE_WRAPPER_CLASS}>
             <Table className={FED_TABLE_CLASS}>
@@ -1508,7 +1514,6 @@ export function FederationPage() {
         title={
           issuerModal?.mode === 'edit' ? 'Edit OIDC issuer' : 'Add OIDC issuer'
         }
-        description="Verify incoming OIDC assertions using Discovery, an explicit JWKS URI, or inline JWKS."
         preventDismiss={issuerPending}
         size="lg"
         footer={
@@ -1642,7 +1647,6 @@ export function FederationPage() {
             </details>
             <ToggleSwitch
               label="Enabled"
-              description="Accept tokens issued by this OIDC issuer."
               checked={issuerModal.enabled}
               onChange={(e) =>
                 setIssuerModal({ ...issuerModal, enabled: e.target.checked })
@@ -1705,7 +1709,6 @@ export function FederationPage() {
         title={
           ruleModal?.mode === 'edit' ? 'Edit mapping rule' : 'Add mapping rule'
         }
-        description="Define claim matchers and how matched tokens resolve to principals."
         preventDismiss={rulePending}
         size="lg"
         footer={
@@ -1940,14 +1943,14 @@ export function FederationPage() {
                   {ruleModal.groupsAny.map((group, idx) => (
                     <span
                       key={`${group}-${idx}`}
-                      className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-subtle)] px-2 py-0.5 text-xs text-[var(--text-primary)]"
+                      className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-overlay-3 px-2 py-0.5 text-caption text-text"
                     >
                       <span className="font-mono break-all">{group}</span>
                       <button
                         type="button"
                         aria-label={`Remove group ${group}`}
                         onClick={() => removeRuleGroup(idx)}
-                        className="rounded p-0.5 text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                        className="rounded-sm p-0.5 text-text-muted hover:text-text"
                       >
                         <X className="h-3 w-3" />
                       </button>
@@ -1986,7 +1989,6 @@ export function FederationPage() {
             />
             <ToggleSwitch
               label="Enabled"
-              description="Evaluate this rule during token exchange."
               checked={ruleModal.enabled}
               onChange={(e) =>
                 setRuleModal({ ...ruleModal, enabled: e.target.checked })

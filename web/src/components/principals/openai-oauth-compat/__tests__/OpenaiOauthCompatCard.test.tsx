@@ -74,25 +74,23 @@ describe('OpenaiOauthCompatCard', () => {
     vi.restoreAllMocks();
   });
 
-  it('renders effective values and inherited versus overridden state', () => {
+  it('renders overridden versus inherited state without duplicate effective copy', () => {
     renderCard();
     expect(screen.getByText('Public OpenAI API compatibility')).toBeDefined();
 
     expect(
       screen.getByTestId('openai-oauth-compat-row-sampling').textContent,
-    ).toContain('Effective: Reject the request');
+    ).toContain('Override');
     expect(
       screen.getByTestId('openai-oauth-compat-row-sampling').textContent,
-    ).toContain('Overridden for this principal');
+    ).toContain('Reject the request');
     expect(
       screen.getByTestId('openai-oauth-compat-row-store_true').textContent,
-    ).toContain('Effective: Coerce to a supported value');
+    ).toContain('Inherit (server: Coerce to a supported value)');
     expect(
       screen.getByTestId('openai-oauth-compat-row-store_true').textContent,
-    ).toContain('Inherited from server');
-    expect(
-      screen.getByText(/keeps submitted audio for 30 days/i),
-    ).toBeDefined();
+    ).not.toContain('Override');
+    expect(screen.getByLabelText('Sampling controls details')).toBeDefined();
   });
 
   it('stays read-only and claims no server value when the policy is unavailable', () => {
@@ -107,7 +105,9 @@ describe('OpenaiOauthCompatCard', () => {
       screen.getByTestId('openai-oauth-compat-policy-unavailable').textContent,
     ).toContain('could not be loaded');
     const storeRow = screen.getByTestId('openai-oauth-compat-row-store_true');
-    expect(storeRow.textContent).toContain('Effective: Unknown');
+    expect(storeRow.textContent).toContain(
+      'Inherit (server value unavailable)',
+    );
     expect(storeRow.textContent).not.toContain('Coerce to a supported value');
     expect(
       screen
@@ -116,7 +116,7 @@ describe('OpenaiOauthCompatCard', () => {
     ).toBe(true);
     expect(
       screen
-        .getByRole('button', { name: 'Reset all to server defaults' })
+        .getByRole('button', { name: 'Reset to defaults' })
         .hasAttribute('disabled'),
     ).toBe(true);
   });
@@ -179,9 +179,7 @@ describe('OpenaiOauthCompatCard', () => {
   it('resets all overrides with a null payload after confirmation', () => {
     renderCard();
 
-    fireEvent.click(
-      screen.getByRole('button', { name: 'Reset all to server defaults' }),
-    );
+    fireEvent.click(screen.getByRole('button', { name: 'Reset to defaults' }));
     expect(
       screen.getByText('Reset OpenAI compatibility settings?'),
     ).toBeDefined();

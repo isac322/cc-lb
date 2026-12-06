@@ -659,20 +659,22 @@ export function LimitResetAction({
             ) : undefined
           }
         >
-          <p className="px-4 pt-4 text-body-sm text-text-muted">
-            {notConnected
-              ? 'Connect this account to check current coupons.'
-              : queryError
-                ? 'Coupon inventory could not be loaded.'
-                : credentialsStored === undefined ||
-                    (resetsQ.isPending && !data)
-                  ? 'Checking current coupon inventory…'
-                  : ownedInventoryCount === 0
-                    ? 'No active coupons available.'
-                    : hasOwnedCoupons
-                      ? 'Coupons are available for this account.'
-                      : 'Coupon inventory is not reported.'}
-          </p>
+          {hasOwnedCoupons ? null : (
+            <p className="px-4 pt-4 text-body-sm text-text-muted">
+              {notConnected
+                ? 'Connect this account to check current coupons.'
+                : queryError
+                  ? 'Coupon inventory could not be loaded.'
+                  : credentialsStored === undefined ||
+                      (resetsQ.isPending && !data)
+                    ? 'Checking current coupon inventory…'
+                    : ownedInventoryCount === 0
+                      ? 'No active coupons available.'
+                      : hasOwnedCoupons
+                        ? 'Coupons are available for this account.'
+                        : 'Coupon inventory is not reported.'}
+            </p>
+          )}
           <ResetHistoryPanel upstreamId={upstream.id} open={dialogOpen} />
         </Drawer>
       ) : (

@@ -327,7 +327,7 @@ test.describe('pending admin actions', () => {
     ).toBeVisible();
 
     await page.getByRole('button', { name: 'Issue Key' }).click();
-    let dialog = page.getByRole('dialog', { name: 'Issue API key' });
+    let dialog = page.getByRole('dialog', { name: 'Issue proxy key' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('textbox', { name: 'Label' }).fill('e2e-ci');
 
@@ -357,7 +357,7 @@ test.describe('pending admin actions', () => {
 
     fixtures.releaseIssue();
 
-    dialog = page.getByRole('dialog', { name: 'API key issued' });
+    dialog = page.getByRole('dialog', { name: 'Proxy key issued' });
     await expect(dialog).toBeVisible();
     await expect(dialog.getByText(ISSUED_PLAINTEXT, { exact: true })).toBeVisible();
     await expect(

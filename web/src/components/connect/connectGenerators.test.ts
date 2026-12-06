@@ -1,0 +1,186 @@
+import { describe, expect, test } from 'vitest';
+import type { FederationIssuer, FederationRule } from '../../lib/api';
+import {
+  buildConnectAgentPrompt,
+  buildConnectManualSnippets,
+  buildProviderEndpointRows,
+  type ConnectClientId,
+  validateStaticProxyOrigin,
+} from './connectGenerators';
+
+const sampleIssuer: FederationIssuer = {
+  id: 'fdis_google',
+  name: 'google-corp',
+  issuer_url: 'https://accounts.google.com',
+  jwks_uri: null,
+  inline_jwks: null,
+  audiences: ['client-xyz.apps.googleusercontent.com'],
+  enabled: true,
+  seeded_by_config: false,
+  revision: 1,
+  created_at_unix_secs: 1700000000,
+  updated_at_unix_secs: 1700000000,
+};
+
+const sampleRule: FederationRule = {
+  id: 'fdrl_eng',
+  issuer_id: 'fdis_google',
+  name: 'eng-jit',
+  match_claims: { email_domain: 'example.com' },
+  mapping_mode: 'jit_human',
+  target_principal_id: null,
+  jit_template: {
+    name_prefix: 'fed-',
+    allowed_models: [],
+    allowed_upstreams: [],
+    default_limits: [],
+  },
+  token_ttl_secs: 900,
+  enabled: true,
+  seeded_by_config: false,
+  revision: 1,
+  created_at_unix_secs: 1700000000,
+  updated_at_unix_secs: 1700000000,
+};
+
+const baseFederation = {
+  authMode: 'oidc' as const,
+  profileName: 'default',
+  configPath: '$HOME/.config/cc-lb-auth/config.toml',
+  issuer: sampleIssuer,
+  rule: sampleRule,
+  cfAppUrl: 'https://proxy.example.com',
+  oidcClientId: '',
+  assertionFilePath: '/var/run/secrets/oidc/token',
+};
+
+describe('connectGenerators', () => {
+  test('validateStaticProxyOrigin accepts LAN HTTP and HTTPS URLs and rejects unsafe inputs', () => {
+    expect(
+      validateStaticProxyOrigin(
+        'https://proxy.example.com',
+        'Proxy Origin URL',
+      ),
+    ).toBeNull();
+    expect(
+      validateStaticProxyOrigin(
+        'http://192.168.10.25:8080',
+        'Proxy Origin URL',
+      ),
+    ).toBeNull();
+    expect(
+      validateStaticProxyOrigin('http://127.0.0.1:4000/', 'Proxy Origin URL'),
+    ).toBeNull();
+
+    expect(validateStaticProxyOrigin('', 'Proxy Origin URL')).toMatch(
+      /required/i,
+    );
+    expect(
+      validateStaticProxyOrigin('ftp://proxy.example.com', 'Proxy Origin URL'),
+    ).toMatch(/https:\/\/ or http:\/\//i);
+    expect(
+      validateStaticProxyOrigin(
+        'https://user:pass@proxy.example.com',
+        'Proxy Origin URL',
+      ),
+    ).toMatch(/credentials/i);
+    expect(
+      validateStaticProxyOrigin(
+        'https://proxy.example.com?foo=bar',
+        'Proxy Origin URL',
+      ),
+    ).toMatch(/query string/i);
+    expect(
+      validateStaticProxyOrigin(
+        'https://proxy.example.com/{bad}',
+        'Proxy Origin URL',
+      ),
+    ).toMatch(/brackets/i);
+  });
+
+  test('buildProviderEndpointRows returns all four providers with prefixed paths', () => {
+    const rows = buildProviderEndpointRows('https://proxy.example.com///');
+    expect(rows.map((r) => r.provider)).toEqual([
+      'Anthropic',
+      'OpenAI',
+      'Gemini',
+      'xAI',
+    ]);
+    expect(rows[0]?.baseUrl).toBe('https://proxy.example.com/anthropic');
+    expect(rows[1]?.baseUrl).toContain('https://proxy.example.com/openai/v1');
+    expect(rows[2]?.baseUrl).toBe('https://proxy.example.com/gemini');
+    expect(rows[3]?.baseUrl).toBe('https://proxy.example.com/xai/v1');
+  });
+
+  test('buildConnectAgentPrompt covers all six clients with zero-token verification in both static and federation modes', () => {
+    const clients: ConnectClientId[] = [
+      'claude',
+      'codex',
+      'gemini',
+      'omp',
+      'opencode',
+      'sdk',
+    ];
+    for (const client of clients) {
+      const staticPrompt = buildConnectAgentPrompt({
+        authKind: 'static',
+        client,
+        proxyOrigin: 'http://192.0.2.10:8080',
+        adminOrigin: 'http://192.0.2.10:8081',
+        federation: baseFederation,
+      });
+      expect(staticPrompt).toContain('192.0.2.10:8080');
+      expect(staticPrompt).toContain('.config/cc-lb/proxy-key');
+      expect(staticPrompt).toContain('0 generation tokens');
+
+      const fedPrompt = buildConnectAgentPrompt({
+        authKind: 'federation',
+        client,
+        proxyOrigin: 'https://proxy.example.com',
+        federation: baseFederation,
+      });
+      expect(fedPrompt).toContain('cc-lb-auth token');
+      expect(fedPrompt).toContain('google-corp');
+      expect(fedPrompt).toContain('0 generation tokens');
+    }
+  });
+
+  test('buildConnectManualSnippets uses Nix-aligned Codex and Claude configs', () => {
+    const codexSnippets = buildConnectManualSnippets({
+      authKind: 'static',
+      client: 'codex',
+      proxyOrigin: 'https://proxy.example.com',
+      federation: baseFederation,
+    });
+    const tomlSnippet = codexSnippets.find((s) => s.id === 'codex-toml');
+    expect(tomlSnippet?.code).toContain('model_provider = "cclb"');
+    expect(tomlSnippet?.code).toContain(
+      'https://proxy.example.com/openai/backend-api/codex',
+    );
+    expect(tomlSnippet?.code).toContain(
+      'x-openai-actor-authorization = "cclb"',
+    );
+
+    const claudeFedSnippets = buildConnectManualSnippets({
+      authKind: 'federation',
+      client: 'claude',
+      proxyOrigin: 'https://proxy.example.com',
+      federation: baseFederation,
+    });
+    expect(claudeFedSnippets.some((s) => s.id === 'install-auth')).toBe(true);
+    const authToml = claudeFedSnippets.find((s) => s.id === 'auth-toml');
+    expect(authToml?.code).not.toContain(
+      'cat > "$HOME/.config/cc-lb-auth/config.toml"',
+    );
+    expect(authToml?.code).toContain('if [ -L "$cfg" ]');
+    expect(authToml?.code).toContain('if [ -e "$cfg" ]');
+    expect(authToml?.code).toContain('Existing $cfg preserved');
+    expect(authToml?.code).toContain('publish_atomic "$tmp_cfg" "$cfg"');
+    expect(authToml?.code).toContain(
+      '# If merging into an existing config.toml, add [profiles.default]',
+    );
+    const claudeJson = claudeFedSnippets.find((s) => s.id === 'claude-json');
+    expect(claudeJson?.code).toContain('cc-lb-auth token');
+    expect(claudeJson?.code).toContain('https://proxy.example.com/anthropic');
+  });
+});

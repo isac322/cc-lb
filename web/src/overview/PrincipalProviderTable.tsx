@@ -101,11 +101,13 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
   rows,
   loading,
   error,
+  tableClassName,
 }: {
   providers: readonly ProviderFamily[];
   rows: readonly MergedPrincipalUsage[];
   loading: boolean;
   error: boolean;
+  tableClassName?: string;
 }) {
   const [descending, setDescending] = useState(true);
   const [filter, setFilter] = useState('');
@@ -212,7 +214,7 @@ export const PrincipalProviderTable = memo(function PrincipalProviderTable({
         </div>
       ) : null}
       <div className="min-w-0 overflow-x-auto overscroll-x-contain">
-        <Table className="w-full table-auto">
+        <Table className={cx('w-full table-auto', tableClassName)}>
           <TableHead className="bg-bg">
             <tr>
               <TableHeadCell className="sticky left-0 z-20 w-40 min-w-32 bg-bg max-md:w-32">

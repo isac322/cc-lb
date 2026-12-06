@@ -32,13 +32,14 @@ import {
   useChartId,
 } from '../ui/charts';
 import { DetailSection } from '../ui/DetailPane';
+import { HelpIcon } from '../ui/HelpIcon';
 import {
   Badge,
+  buttonClassName,
   EmptyState,
   SegmentedControl,
   Skeleton,
 } from '../ui/primitives';
-import { RelativeTime } from '../ui/RelativeTime';
 import { CreditStrip } from './CreditStrip';
 import { QUIET_LINK_CLASS } from './connect/parts';
 
@@ -241,7 +242,6 @@ export function ApiUsageCard({
   // Access already says Reported; the first poll is queued (plan R2-4).
   const pendingFirstReport =
     estimated && !nativeProvider && provenance?.pending_first_report === true;
-  const lastReported = provenance?.last_reported_unix_secs ?? null;
   // A background refetch failed while the previous answer stays on screen.
   const notRefreshed = month !== undefined && monthError !== null;
   const nativeBillingStop = nativeProvider && month?.billing_stop != null;
@@ -255,23 +255,34 @@ export function ApiUsageCard({
   // The header holds only the provenance badge; chart controls sit in the
   // toolbar row above the chart. While the first report is on its way the
   // description says so instead of an Estimated badge contradicting Access.
-  const showEstimatedBadge = estimated && !pendingFirstReport;
+  const singleAfterBadgeLabel = reported
+    ? stale
+      ? 'Last report'
+      : 'Reported'
+    : pendingFirstReport
+      ? null
+      : estimated
+        ? 'Estimated'
+        : reportState && reportState !== 'estimated'
+          ? REPORT_STATE_LABEL[reportState]
+          : null;
+  const goToUsageMode = () => {
+    const row = document.querySelector<HTMLElement>(
+      '[data-testid="api-key-usage-mode"]',
+    );
+    row?.scrollIntoView({ block: 'center' });
+    row?.focus();
+  };
+
   const action =
-    showEstimatedBadge ||
-    stale ||
-    notRefreshed ||
-    reportState ||
-    nativeProvider ? (
-      <div className="flex flex-wrap items-center gap-2">
-        {showEstimatedBadge ? <Badge>Estimated</Badge> : null}
-        {stale ? <Badge>Last report</Badge> : null}
-        {reportState && reportState !== 'estimated' ? (
-          <Badge>{REPORT_STATE_LABEL[reportState]}</Badge>
-        ) : nativeProvider && reported && !stale ? (
-          <Badge>Reported</Badge>
-        ) : null}
-        {notRefreshed ? <Badge>Not refreshed</Badge> : null}
-      </div>
+    estimated && !pendingFirstReport && usageModeShown ? (
+      <button
+        type="button"
+        className={buttonClassName('ghost', 'sm')}
+        onClick={goToUsageMode}
+      >
+        Get reported usage
+      </button>
     ) : undefined;
 
   // What the figures are and whose they are. Key status and the fix that
@@ -291,67 +302,48 @@ export function ApiUsageCard({
         ? `Real usage needs api.anthropic.com Admin API access. This upstream points elsewhere → showing estimates only.${costNote}`
         : costNote.trim() || null;
 
-  const goToUsageMode = () => {
-    const row = document.querySelector<HTMLElement>(
-      '[data-testid="api-key-usage-mode"]',
-    );
-    row?.scrollIntoView({ block: 'center' });
-    row?.focus();
-  };
+  const legacySummaryText =
+    nativeProvider || reportState
+      ? reported
+        ? `${stale ? 'Last figures' : 'Figures'} reported by ${providerLabel}${notRefreshed ? ' · not refreshed' : ''}`
+        : `Estimated from cc-lb traffic · provider reporting ${REPORT_STATE_LABEL[reportState ?? 'estimated'].toLowerCase()}`
+      : reported
+        ? stopped
+          ? 'Last tokens reported by Anthropic · reports stopped'
+          : stale
+            ? "Last tokens reported by Anthropic · Anthropic hasn't answered lately"
+            : notRefreshed
+              ? 'Tokens reported by Anthropic · not refreshed'
+              : 'Tokens reported by Anthropic · updates about every 5 min'
+        : pendingFirstReport
+          ? 'Reported figures arrive within 5 min'
+          : estimated
+            ? 'Estimated from cc-lb traffic'
+            : 'Token and cost breakdown by model';
+
+  const afterHelpText = (
+    <div className="space-y-1">
+      {legacySummaryText ? <div>{legacySummaryText}</div> : null}
+      {caption ? <div>{caption}</div> : null}
+    </div>
+  );
 
   return (
     <DetailSection
       span="full"
       data-testid="api-usage-card"
-      title="API usage"
+      title={
+        <span className="inline-flex flex-wrap items-center gap-2">
+          <span>API usage</span>
+          {singleAfterBadgeLabel ? (
+            <Badge>{singleAfterBadgeLabel}</Badge>
+          ) : null}
+          {notRefreshed ? <Badge>Not refreshed</Badge> : null}
+          <HelpIcon label="API usage provenance" text={afterHelpText} />
+        </span>
+      }
       description={
-        nativeProvider || reportState ? (
-          reported ? (
-            `${stale ? 'Last figures' : 'Figures'} reported by ${providerLabel}${notRefreshed ? ' · not refreshed' : ''}`
-          ) : (
-            `Estimated from cc-lb traffic · provider reporting ${REPORT_STATE_LABEL[reportState ?? 'estimated'].toLowerCase()}`
-          )
-        ) : reported ? (
-          stopped ? (
-            'Last tokens reported by Anthropic · reports stopped'
-          ) : stale ? (
-            <>
-              Last tokens reported by Anthropic · Anthropic hasn't answered
-              {lastReported === null ? (
-                ' lately'
-              ) : (
-                <>
-                  {' since '}
-                  <RelativeTime ts={lastReported * 1000} />
-                </>
-              )}
-            </>
-          ) : notRefreshed ? (
-            'Tokens reported by Anthropic · not refreshed'
-          ) : (
-            'Tokens reported by Anthropic · updates about every 5 min'
-          )
-        ) : pendingFirstReport ? (
-          'Reported figures arrive within 5 min'
-        ) : estimated ? (
-          <>
-            Estimated from cc-lb traffic
-            {usageModeShown ? (
-              <>
-                {' · '}
-                <button
-                  type="button"
-                  className={QUIET_LINK_CLASS}
-                  onClick={goToUsageMode}
-                >
-                  Get reported usage
-                </button>
-              </>
-            ) : null}
-          </>
-        ) : (
-          'Token and cost breakdown by model'
-        )
+        pendingFirstReport ? 'Reported figures arrive within 5 min' : undefined
       }
       action={action}
     >
@@ -369,7 +361,7 @@ export function ApiUsageCard({
                     {month ? month.tokens.toLocaleString() : 'No reading'}
                   </dd>
                 </div>
-                <div>
+                <div className="border-l border-subtle pl-4">
                   <dt className="text-caption text-text-faint">
                     Cost at list price
                   </dt>
@@ -439,62 +431,65 @@ export function ApiUsageCard({
                 options={METRIC_OPTIONS}
               />
             </div>
-            <div
-              data-testid="api-usage-legend-slot"
-              className="flex min-h-[28px] flex-wrap items-center gap-x-4 gap-y-1 text-caption"
-            >
-              {!showLoading && chartData.length > 0
-                ? models.map((model, index) => {
-                    const lastBucket = chartData[chartData.length - 1];
-                    const val = lastBucket ? lastBucket[model.key] || 0 : 0;
-                    const pricing = lastBucket
-                      ? pricingByTimestamp.get(lastBucket.ts)?.get(model.key)
-                      : undefined;
-                    const partial = pricing?.pricing_completeness === 'partial';
-                    const qualifier = partial
-                      ? pricingQualifier(pricing)
-                      : undefined;
-                    return (
-                      <div
-                        key={model.key}
-                        className="flex items-center gap-1.5"
-                      >
-                        <span
-                          aria-hidden="true"
-                          className="size-2.5 shrink-0 rounded-xs"
-                          style={{
-                            backgroundColor: modelSeriesColor(
-                              model.label,
-                              index,
-                            ),
-                          }}
-                        />
-                        <span className="text-text-muted">{model.label}</span>
-                        <span
-                          className="tabular-nums text-text"
-                          title={qualifier}
-                          aria-label={
-                            qualifier
-                              ? `${fmtUsd(val * 1_000_000)}+ (${qualifier})`
-                              : undefined
-                          }
+            {showLoading || chartData.length > 0 ? (
+              <div
+                data-testid="api-usage-legend-slot"
+                className="flex min-h-[28px] flex-wrap items-center gap-x-4 gap-y-1 text-caption"
+              >
+                {!showLoading && chartData.length > 0
+                  ? models.map((model, index) => {
+                      const lastBucket = chartData[chartData.length - 1];
+                      const val = lastBucket ? lastBucket[model.key] || 0 : 0;
+                      const pricing = lastBucket
+                        ? pricingByTimestamp.get(lastBucket.ts)?.get(model.key)
+                        : undefined;
+                      const partial =
+                        pricing?.pricing_completeness === 'partial';
+                      const qualifier = partial
+                        ? pricingQualifier(pricing)
+                        : undefined;
+                      return (
+                        <div
+                          key={model.key}
+                          className="flex items-center gap-1.5"
                         >
-                          {metric === 'cost' &&
-                          provenance?.source === 'estimated' &&
-                          lastBucket?.[model.key] === undefined
-                            ? '—'
-                            : partial
-                              ? `${fmtUsd(val * 1_000_000)}+`
-                              : formatTooltip(val)}
-                          {qualifier ? (
-                            <span className="sr-only">{` (${qualifier})`}</span>
-                          ) : null}
-                        </span>
-                      </div>
-                    );
-                  })
-                : null}
-            </div>
+                          <span
+                            aria-hidden="true"
+                            className="size-2.5 shrink-0 rounded-xs"
+                            style={{
+                              backgroundColor: modelSeriesColor(
+                                model.label,
+                                index,
+                              ),
+                            }}
+                          />
+                          <span className="text-text-muted">{model.label}</span>
+                          <span
+                            className="tabular-nums text-text"
+                            title={qualifier}
+                            aria-label={
+                              qualifier
+                                ? `${fmtUsd(val * 1_000_000)}+ (${qualifier})`
+                                : undefined
+                            }
+                          >
+                            {metric === 'cost' &&
+                            provenance?.source === 'estimated' &&
+                            lastBucket?.[model.key] === undefined
+                              ? '—'
+                              : partial
+                                ? `${fmtUsd(val * 1_000_000)}+`
+                                : formatTooltip(val)}
+                            {qualifier ? (
+                              <span className="sr-only">{` (${qualifier})`}</span>
+                            ) : null}
+                          </span>
+                        </div>
+                      );
+                    })
+                  : null}
+              </div>
+            ) : null}
           </div>
           {!showLoading && chartData.length === 0 ? (
             <EmptyState title="No usage in selected range" />
@@ -563,9 +558,6 @@ export function ApiUsageCard({
               )}
             </div>
           )}
-          {caption ? (
-            <p className="text-caption text-text-faint">{caption}</p>
-          ) : null}
         </div>
       </div>
     </DetailSection>

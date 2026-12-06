@@ -146,7 +146,7 @@ describe('WarmupCardMinimal current state', () => {
     expect(screen.getByTestId('warmup-status-value').textContent).toBe(
       'Healthy',
     );
-    expect(screen.getByTestId('warmup-failure-slot').textContent).toBe('');
+    expect(screen.queryByTestId('warmup-failure-slot')).toBeNull();
   });
 
   test.each([

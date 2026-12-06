@@ -106,23 +106,21 @@ describe('CacheKeepaliveCard', () => {
 
     expect(screen.getByText('Cache keepalive')).toBeDefined();
 
-    expect(
-      screen.getByText('Keeps prompt caches warm during idle gaps.'),
-    ).toBeDefined();
     expect(screen.getByText('Renewing now')).toBeDefined();
-    expect(screen.getByText('current scheduled or mid-renewal')).toBeDefined();
+    expect(screen.getByLabelText('Renewing now info')).toBeDefined();
     expect(screen.getByText('1,000')).toBeDefined();
 
     expect(screen.getByText('Sessions (last 5m)')).toBeDefined();
-    expect(screen.getByText('seen in last five minutes')).toBeDefined();
     expect(screen.getByText('2,000')).toBeDefined();
 
     expect(screen.getByText('Successful renewals · 24h')).toBeDefined();
-    expect(screen.getByText('renewals that hit the cache')).toBeDefined();
+    expect(
+      screen.getByLabelText('Successful renewals · 24h info'),
+    ).toBeDefined();
     expect(screen.getByText('3,182')).toBeDefined();
 
     expect(screen.getByText('Cost saved · 24h')).toBeDefined();
-    expect(screen.getByText('net, after renewal spend')).toBeDefined();
+    expect(screen.getByLabelText('Cost saved · 24h info')).toBeDefined();
 
     expect(screen.getByText('$4.56')).toBeDefined();
 
@@ -134,23 +132,23 @@ describe('CacheKeepaliveCard', () => {
     await waitFor(() => {
       expect(
         screen.getByText(
-          'OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring.',
+          'Keeps prompt caches warm during idle gaps. OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring.',
         ),
       ).toBeDefined();
     });
   });
 
-  it('switch has role switch and shows its state as visible text', () => {
+  it('switch has role switch and reflects active state without redundant label text', () => {
     renderWithProviders(<CacheKeepaliveCard principal={mockPrincipal} />);
 
     const toggle = screen.getByRole('switch', {
       name: 'Toggle cache keepalive',
     }) as HTMLInputElement;
     expect(toggle.checked).toBe(true);
-    expect(toggle.closest('label')?.textContent).toBe('Enabled');
+    expect(screen.queryByText('Off')).toBeNull();
   });
 
-  it('replaces the metric row with one line when keepalive is off', () => {
+  it('replaces the metric row with Off badge when keepalive is off', () => {
     renderWithProviders(
       <CacheKeepaliveCard
         principal={{
@@ -167,10 +165,7 @@ describe('CacheKeepaliveCard', () => {
       name: 'Toggle cache keepalive',
     }) as HTMLInputElement;
     expect(toggle.checked).toBe(false);
-    expect(toggle.closest('label')?.textContent).toBe('Disabled');
-    expect(
-      screen.getByText('Off. Turn on to keep prompt caches warm.'),
-    ).toBeDefined();
+    expect(screen.getByText('Off')).toBeDefined();
     expect(screen.queryByText('Renewing now')).toBeNull();
     expect(screen.queryByText('$4.56')).toBeNull();
     expect(screen.getByRole('button', { name: 'Sessions' })).toBeDefined();

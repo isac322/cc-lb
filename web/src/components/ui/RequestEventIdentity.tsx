@@ -23,7 +23,6 @@ import {
   PRINCIPAL_LIMITS_ANCHOR,
   PRINCIPAL_ROUTER_ANCHOR,
 } from '../../lib/requestErrorCodes';
-import { requestKindBadgeText } from '../../lib/requestKind';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { ProviderLogo } from './ProviderLogo';
 import { Badge, cx, Hint, Skeleton, Spinner } from './primitives';
@@ -247,39 +246,40 @@ export function RequestEventIdentity({
             requestKind ? (
               <span className="flex min-h-5 items-center gap-2 justify-end flex-wrap min-w-0">
                 <RequestKindBadge requestKind={requestKind} />
-                {requestKindBadgeText(requestKind) !== requestKind ? (
-                  <span className="font-mono text-data text-text-faint break-all min-w-0">
-                    {requestKind}
-                  </span>
-                ) : null}
               </span>
             ) : (
               DASH
             )
           }
         />
-        <KvRow
-          label="Observed session"
-          value={
-            event.observed_session_id ? (
-              <span className="flex items-center gap-1 justify-end flex-wrap min-w-0">
-                <SessionChip sessionId={event.observed_session_id} />
-                <button
-                  type="button"
-                  aria-label="Copy observed session id"
-                  className={COPY_BUTTON_CLASS}
-                  onClick={() =>
-                    copy(event.observed_session_id ?? '', 'Observed session ID')
-                  }
-                >
-                  <Copy className="w-3 h-3" />
-                </button>
-              </span>
-            ) : (
-              DASH
-            )
-          }
-        />
+        {event.observed_session_id &&
+        event.observed_session_id !== event.thread_id ? (
+          <KvRow
+            label="Observed session"
+            value={
+              event.observed_session_id ? (
+                <span className="flex items-center gap-1 justify-end flex-wrap min-w-0">
+                  <SessionChip sessionId={event.observed_session_id} />
+                  <button
+                    type="button"
+                    aria-label="Copy observed session id"
+                    className={COPY_BUTTON_CLASS}
+                    onClick={() =>
+                      copy(
+                        event.observed_session_id ?? '',
+                        'Observed session ID',
+                      )
+                    }
+                  >
+                    <Copy className="w-3 h-3" />
+                  </button>
+                </span>
+              ) : (
+                DASH
+              )
+            }
+          />
+        ) : null}
         {event.session_id_source != null && (
           <KvRow
             label="Session source"

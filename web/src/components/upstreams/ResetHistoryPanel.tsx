@@ -5,6 +5,7 @@ import {
   type LimitResetHistoryItem,
   useLimitResetHistory,
 } from '../../lib/limitResets';
+import { HelpIcon } from '../ui/HelpIcon';
 import { Button, Notice, Skeleton } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 
@@ -49,9 +50,14 @@ export function ResetHistoryPanel({
 
   return (
     <section aria-label="Recorded reset attempts" className="p-4">
-      <p className="mb-4 text-caption text-text-faint">
-        Activity recorded by cc-lb
-      </p>
+      <div className="mb-3 flex items-center gap-1.5 text-caption text-text-faint">
+        <span>Attempts</span>
+        <HelpIcon
+          label="Reset history scope"
+          text="Shows limit-reset attempts recorded by cc-lb."
+          openOnFocus={false}
+        />
+      </div>
       {historyQ.isPending && !data ? (
         <div
           role="status"

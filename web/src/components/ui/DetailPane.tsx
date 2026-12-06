@@ -300,8 +300,10 @@ export function DetailSectionGrid({ children }: { children: ReactNode }) {
  */
 export function DetailSection({
   title,
+  titleAddon,
   description,
   action,
+  headerAction,
   children,
   className,
   titleId,
@@ -311,8 +313,12 @@ export function DetailSection({
   ...rest
 }: {
   title: ReactNode;
+  /** Inline accessory shown beside the heading without entering the h3 name. */
+  titleAddon?: ReactNode;
   description?: ReactNode;
   action?: ReactNode;
+  /** Utility controls kept beside a collapsible summary without toggling <details>. */
+  headerAction?: ReactNode;
   children: ReactNode;
   className?: string;
   titleId?: string;
@@ -323,6 +329,8 @@ export function DetailSection({
 } & Omit<HTMLAttributes<HTMLElement>, 'title' | 'children'>) {
   const generatedId = useId();
   const headingId = titleId ?? generatedId;
+  const hasChildren =
+    children != null && children !== false && children !== true;
   const sectionClass = cx(
     '@container flex min-w-0 flex-col border-t border-subtle pt-5 md:pt-6',
     span === 'full' && '@[56rem]/detail:col-span-2',
@@ -330,9 +338,12 @@ export function DetailSection({
   );
   const heading = (
     <div className="min-w-0">
-      <h3 id={headingId} className="text-title-section text-text">
-        {title}
-      </h3>
+      <div className="flex items-center gap-1.5">
+        <h3 id={headingId} className="text-title-section text-text">
+          {title}
+        </h3>
+        {titleAddon}
+      </div>
       {description ? (
         <div
           className="mt-0.5 min-h-5 text-body-sm text-text-muted"
@@ -352,27 +363,44 @@ export function DetailSection({
         className={sectionClass}
         {...rest}
       >
-        <details open={defaultOpen || undefined} className="group/detail">
-          <summary className="group/summary -mx-1 flex cursor-pointer list-none items-start justify-between gap-4 rounded-sm px-1 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 [&::-webkit-details-marker]:hidden">
-            {heading}
-            <span
-              aria-hidden="true"
-              className="inline-flex min-h-7 shrink-0 items-center gap-1 text-body-sm text-text-muted transition-colors group-hover/summary:text-text"
+        <div className={headerAction ? 'relative' : undefined}>
+          <details open={defaultOpen || undefined} className="group/detail">
+            <summary
+              className={cx(
+                'group/summary -mx-1 flex cursor-pointer list-none justify-between gap-4 rounded-sm px-1 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 [&::-webkit-details-marker]:hidden',
+                description ? 'items-start' : 'items-center',
+                Boolean(headerAction) && 'min-h-11 md:min-h-8 mr-12 md:mr-10',
+              )}
             >
-              <span className="group-open/detail:hidden">Show</span>
-              <span className="hidden group-open/detail:inline">Hide</span>
-              <ChevronRight
+              {heading}
+              <span
                 aria-hidden="true"
-                strokeWidth={1.75}
-                className="size-3 shrink-0 transition-transform duration-150 group-open/detail:rotate-90 motion-reduce:transition-none"
-              />
-            </span>
-          </summary>
-          <div className="mt-3 flex flex-col gap-3">
-            {action ? <div className="flex justify-end">{action}</div> : null}
-            {children}
-          </div>
-        </details>
+                className="inline-flex min-h-7 shrink-0 items-center gap-1 text-body-sm text-text-muted transition-colors group-hover/summary:text-text"
+              >
+                <span className="group-open/detail:hidden">Show</span>
+                <span className="hidden group-open/detail:inline">Hide</span>
+                <ChevronRight
+                  aria-hidden="true"
+                  strokeWidth={1.75}
+                  className="size-3 shrink-0 transition-transform duration-150 group-open/detail:rotate-90 motion-reduce:transition-none"
+                />
+              </span>
+            </summary>
+            {hasChildren || action ? (
+              <div className="mt-3 flex flex-col gap-3">
+                {action ? (
+                  <div className="flex justify-end">{action}</div>
+                ) : null}
+                {children}
+              </div>
+            ) : null}
+          </details>
+          {headerAction ? (
+            <div className="absolute right-0 top-0 flex min-h-11 md:min-h-8 items-center gap-1.5">
+              {headerAction}
+            </div>
+          ) : null}
+        </div>
       </section>
     );
   }
@@ -381,13 +409,18 @@ export function DetailSection({
     <section
       aria-labelledby={headingId}
       data-detail-section=""
-      className={cx(sectionClass, 'gap-3')}
+      className={cx(sectionClass, hasChildren && 'gap-3')}
       {...rest}
     >
       {/* The action shares the heading's line while both fit the section
           and wraps under it otherwise, so a half-width section never
           overflows. */}
-      <header className="flex flex-wrap items-start justify-between gap-x-4 gap-y-3">
+      <header
+        className={cx(
+          'flex flex-wrap justify-between gap-x-4 gap-y-3',
+          description ? 'items-start' : 'items-center',
+        )}
+      >
         {heading}
         {action ? (
           <div className="flex min-w-0 flex-wrap items-center gap-2">

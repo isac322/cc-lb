@@ -297,10 +297,7 @@ export function useVertexConnect({
             title="Name & save"
             subtitle="Nothing is saved until you confirm the upstream."
           />
-          <Field
-            label="Upstream name"
-            hint="Only used inside cc-lb — pick something recognizable."
-          >
+          <Field label="Upstream name">
             <input
               className={INPUT_CLASS}
               value={name}

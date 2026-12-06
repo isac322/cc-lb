@@ -1,4 +1,4 @@
-import { Copy, Trash2 } from 'lucide-react';
+import { Copy, Trash2, Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useGcPlugins, usePluginRegistry } from '../../lib/queries';
@@ -15,7 +15,6 @@ import {
   Section,
   Skeleton,
   SkeletonRow,
-  Spinner,
 } from '../ui/primitives';
 import { RelativeTime } from '../ui/RelativeTime';
 import {
@@ -30,13 +29,13 @@ import { PluginDeleteDialog } from './PluginDeleteDialog';
 import { SLOTS } from './slots/model';
 
 const PLUGIN_COLUMN_WIDTHS = [
-  'w-1/4',
-  'w-1/6',
-  'w-1/6',
-  'w-1/12',
-  'w-1/12',
-  'w-1/8',
-  'w-1/8',
+  'w-[30%]',
+  'w-[18%]',
+  'w-[18%]',
+  'w-[9%]',
+  'w-[9%]',
+  'w-[12%]',
+  'w-12',
 ] as const;
 
 const PLUGIN_LOADING_ROWS = [0, 1, 2] as const;
@@ -50,13 +49,15 @@ const PLUGIN_SKELETON_CLASSES = [
   'ml-auto h-4 w-16',
   'ml-auto h-4 w-6',
   'h-4 w-16',
-  'ml-auto h-4 w-24',
+  'ml-auto size-4',
 ] as const;
 
 export function PluginCatalog({
   onSelectPlugin,
+  onUpload,
 }: {
   onSelectPlugin: (id: string) => void;
+  onUpload?: () => void;
 }) {
   const reg = usePluginRegistry();
   const hasRegistryData = reg.data !== undefined;
@@ -126,28 +127,29 @@ export function PluginCatalog({
           </span>
         }
         action={
-          <div className="flex flex-wrap items-center gap-3">
-            {gcPending ? (
-              <span
-                role="status"
-                aria-live="polite"
-                className="flex items-center gap-2 text-body-sm text-text-muted"
-                data-testid="plugin-gc-progress"
-              >
-                <Spinner className="w-3 h-3" />
-                Cleaning orphaned uploads — waiting for the server.
-              </span>
-            ) : null}
+          <div className="flex flex-wrap items-center gap-2 max-sm:w-full max-sm:flex-row-reverse max-sm:justify-end">
             <Button
-              size="sm"
+              size="md"
               variant="secondary"
               disabled={gcPending}
               loading={gcPending}
               title="Remove uploaded WASM blobs no longer referenced by any registered plugin. Registered plugins remain available, even when Used by is 0."
               onClick={() => setGcConfirmOpen(true)}
+              className="max-sm:order-2"
             >
               {gcPending ? 'Cleaning...' : 'Clean orphaned uploads'}
             </Button>
+            {onUpload ? (
+              <Button
+                size="md"
+                variant="primary"
+                iconLeft={<Upload />}
+                onClick={onUpload}
+                className="max-sm:order-1"
+              >
+                Upload plugin
+              </Button>
+            ) : null}
           </div>
         }
       >
@@ -286,17 +288,23 @@ export function PluginCatalog({
                       const subline = [
                         p.version ? `v${p.version}` : null,
                         p.label,
-                        p.description ?? p.label,
+                        p.description,
                       ]
                         .filter(Boolean)
                         .join(' · ');
                       return (
-                        // Pointer shortcut; keyboard users reach the same view
-                        // through the row's Inspect button.
                         <tr
                           key={p.id}
-                          className={`${PLUGIN_ROW_GEOMETRY_CLASS} border-b border-row last:border-b-0 transition-colors cursor-pointer hover:bg-hover-bg`}
+                          tabIndex={0}
+                          className={`${PLUGIN_ROW_GEOMETRY_CLASS} border-b border-row last:border-b-0 transition-colors cursor-pointer hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2`}
                           onClick={() => onSelectPlugin(p.id)}
+                          onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault();
+                              onSelectPlugin(p.id);
+                            }
+                          }}
                         >
                           <TableCell>
                             <div className="flex min-w-0 items-center gap-2">
@@ -390,24 +398,7 @@ export function PluginCatalog({
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex items-center justify-end gap-1">
-                              <button
-                                type="button"
-                                aria-label={`Inspect ${p.name}`}
-                                className="inline-flex items-center h-11 md:h-7 px-2.5 rounded-sm text-label text-text underline decoration-subtle-strong underline-offset-4 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  onSelectPlugin(p.id);
-                                }}
-                              >
-                                Inspect
-                              </button>
-                              {p.is_builtin ? (
-                                // Keeps "Inspect" aligned with deletable rows.
-                                <span
-                                  aria-hidden="true"
-                                  className="w-11 md:w-8"
-                                />
-                              ) : (
+                              {p.is_builtin ? null : (
                                 <IconButton
                                   label="Delete plugin"
                                   title={

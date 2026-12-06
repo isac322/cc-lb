@@ -14,6 +14,7 @@ export default defineConfig({
             'src/components/ui/latency/**/*.test.ts',
             'src/routes/**/*.test.ts',
             'src/components/upstreams/**/*.test.ts',
+            'src/components/connect/**/*.test.ts',
             'src/components/federation/**/*.test.ts',
             'src/overview/**/*.test.ts',
             'src/components/principals/cache-keepalive/__tests__/liveMergeSessions.test.ts',

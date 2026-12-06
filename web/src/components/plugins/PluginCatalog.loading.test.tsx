@@ -143,11 +143,6 @@ describe('plugin loading geometry', () => {
     expect(cleaning.getAttribute('aria-busy')).toBe('true');
     expect(cleaning.querySelector('svg.animate-spin')).not.toBeNull();
 
-    const progress = screen.getByTestId('plugin-gc-progress');
-    expect(progress.textContent).toBe(
-      'Cleaning orphaned uploads — waiting for the server.',
-    );
-    expect(progress.getAttribute('aria-live')).toBe('polite');
     expect(screen.queryByText('Clean orphaned uploads')).toBeNull();
     expect(
       screen
@@ -229,13 +224,13 @@ describe('plugin loading geometry', () => {
     expect(
       Array.from(table.querySelectorAll('col')).map((col) => col.className),
     ).toEqual([
-      'w-1/4',
-      'w-1/6',
-      'w-1/6',
-      'w-1/12',
-      'w-1/12',
-      'w-1/8',
-      'w-1/8',
+      'w-[30%]',
+      'w-[18%]',
+      'w-[18%]',
+      'w-[9%]',
+      'w-[9%]',
+      'w-[12%]',
+      'w-12',
     ]);
 
     const loadingRows = Array.from(table.tBodies[0]?.rows ?? []);
@@ -259,7 +254,7 @@ describe('plugin loading geometry', () => {
         expect.stringContaining('ml-auto h-4 w-16'),
         expect.stringContaining('ml-auto h-4 w-6'),
         expect.stringContaining('h-4 w-16'),
-        expect.stringContaining('ml-auto h-4 w-24'),
+        expect.stringContaining('ml-auto size-4'),
       ]);
     }
 

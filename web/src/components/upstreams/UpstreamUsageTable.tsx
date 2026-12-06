@@ -1,12 +1,9 @@
-// The Overview's upstream usage table: Upstream plus subscription windows,
+// The provider overview's upstream usage table: Upstream plus subscription windows,
 // each cell reading what is USED ("N% used" + UsageMeter + reset caption),
-// like the utilization Claude reports. Provider pages show each provider's own
-// windows as columns; the all-provider Overview (`layout="shared"`) shows
-// generic 5h and 7d columns into which each row maps its own windows as
-// separate, sub-labeled slots. Rows sort by their most-used window (problems
-// first, API-key and disabled upstreams last) and link to the upstream. Below
-// the container's wide breakpoint a row stacks: the name line, then one line
-// per window repeating its label.
+// like the utilization Claude reports. Rows sort by their most-used window
+// (problems first, API-key and disabled upstreams last) and link to the
+// upstream. Below the container's wide breakpoint a row stacks: the name line,
+// then one line per window repeating its label.
 import { Link } from '@tanstack/react-router';
 import {
   type CSSProperties,
@@ -74,11 +71,9 @@ import {
 } from './codexCredits';
 import {
   GEMINI_GROUP_PLACEHOLDER_TEXT,
-  type GeminiGroupPlaceholderState,
   geminiGroupPlaceholderState,
   geminiRetainedReading,
   QUOTA_WINDOW_ORDER,
-  selectQuotaDetailState,
 } from './quotaWindowVisibility';
 import {
   UpstreamCouponAction,
@@ -764,315 +759,6 @@ function hasReportedUsageWindow(row: UpstreamUsageRow, window: UsageWindow) {
   );
 }
 
-/**
- * `provider`: each provider's own window columns (provider pages).
- * `shared`: the all-provider Overview's generic duration columns.
- */
-export type UpstreamUsageLayout = 'provider' | 'shared';
-
-/**
- * The shared layout's duration columns. Each row maps its own windows into
- * them as separate slots; readings are never merged, summed or averaged.
- */
-const SHARED_USAGE_COLUMNS = ['5h', '7d'] as const;
-type SharedUsageColumn = (typeof SHARED_USAGE_COLUMNS)[number];
-
-function isSharedUsageColumn(window: UsageWindow): window is SharedUsageColumn {
-  return window === '5h' || window === '7d';
-}
-
-function sharedWindow(
-  provider: ProviderFamily,
-  column: SharedUsageColumn,
-): UsageWindow {
-  return provider === 'xai' && column === '7d' ? 'xai_weekly' : column;
-}
-
-/** Gemini's model groups, in the order both shared columns list them. */
-const GEMINI_GROUP_SLOTS: readonly {
-  label: string;
-  windows: Readonly<Record<SharedUsageColumn, UsageWindow>>;
-}[] = [
-  {
-    label: 'Gemini models',
-    windows: { '5h': 'gemini_5h', '7d': 'gemini_7d' },
-  },
-  {
-    label: 'Claude & GPT-OSS',
-    windows: { '5h': 'third_party_5h', '7d': 'third_party_7d' },
-  },
-];
-
-interface SharedUsageSlot {
-  window: UsageWindow;
-  /** Scope inside the shared column; omitted for a provider's lone window. */
-  subLabel?: string;
-  /** Neutral placeholder in place of a reading; never a number or meter. */
-  placeholder?: GeminiGroupPlaceholderState;
-}
-
-/** What a shared cell says when the row has no slot for its column. */
-type SharedEmptyState = 'no-reading' | 'not-offered';
-
-/** A current figure: observed (fresh or stale) with a finite utilization. */
-function hasUsageReading(row: UpstreamUsageRow, window: UsageWindow) {
-  const snap = row.windows.find((s) => s.window === window);
-  return (
-    snap != null &&
-    (snap.state === 'fresh' || snap.state === 'stale') &&
-    snap.utilization != null &&
-    Number.isFinite(snap.utilization)
-  );
-}
-
-/**
- * The row's slots in one shared column, in display order. A Gemini group
- * with a reading in either duration keeps a slot in both columns, so the
- * columns stay aligned; the unread side is a placeholder, never a number.
- * `[]` means the cell shows its `sharedEmptyState` instead.
- */
-function sharedColumnSlots(
-  row: UpstreamUsageRow,
-  column: SharedUsageColumn,
-): SharedUsageSlot[] {
-  if (upstreamAuthMode(row.upstream.kind) !== 'subscription') return [];
-  const provider = providerOf(row.upstream.kind);
-  if (provider === 'gemini') {
-    return GEMINI_GROUP_SLOTS.flatMap(
-      ({ label, windows }): SharedUsageSlot[] => {
-        if (!SHARED_USAGE_COLUMNS.some((c) => hasUsageReading(row, windows[c])))
-          return [];
-        const window = windows[column];
-        return hasUsageReading(row, window)
-          ? [{ window, subLabel: label }]
-          : [
-              {
-                window,
-                subLabel: label,
-                placeholder:
-                  geminiGroupPlaceholderState(row.windows, window) ??
-                  'no-reading',
-              },
-            ];
-      },
-    );
-  }
-  const fable = row.windows.find((s) => s.window === '7d_fable');
-  if (
-    provider !== 'anthropic' ||
-    column !== '7d' ||
-    fable == null ||
-    fable.state === 'absent'
-  ) {
-    const window = sharedWindow(provider, column);
-    return hasUsageReading(row, window) ? [{ window }] : [];
-  }
-  // Anthropic 7d with a model-specific Fable window: two separate slots.
-  const allModels: SharedUsageSlot[] = hasUsageReading(row, '7d')
-    ? [{ window: '7d', subLabel: 'All models' }]
-    : row.windows.find((s) => s.window === '7d')?.state === 'absent'
-      ? []
-      : [{ window: '7d', subLabel: 'All models', placeholder: 'no-reading' }];
-  return [
-    ...allModels,
-    hasUsageReading(row, '7d_fable')
-      ? { window: '7d_fable', subLabel: 'Fable' }
-      : { window: '7d_fable', subLabel: 'Fable', placeholder: 'no-reading' },
-  ];
-}
-
-/**
- * Why a shared cell has no slot. "Not offered" only for proven absence: the
- * Anthropic/OpenAI window itself, or a Gemini upstream whose four canonical
- * windows are all absent with no raw meters (the detail pane's rule).
- */
-function sharedEmptyState(
-  row: UpstreamUsageRow,
-  column: SharedUsageColumn,
-): SharedEmptyState {
-  const provider = providerOf(row.upstream.kind);
-  const absent =
-    provider === 'gemini'
-      ? selectQuotaDetailState({
-          latestWindows: row.windows,
-          cards: [],
-          rawMeters: row.periodUnknownMeters,
-          provider,
-        }) === 'not-offered'
-      : row.windows.find((s) => s.window === sharedWindow(provider, column))
-          ?.state === 'absent';
-  return absent ? 'not-offered' : 'no-reading';
-}
-
-const SLOT_CLASS = 'flex min-w-0 flex-col gap-1.5 py-2 first:pt-0 last:pb-0';
-
-/** One sub-labeled window inside a shared column cell. */
-function UsageSlot({
-  slot,
-  snap,
-  nowUnixSecs,
-  timeZone,
-  retained,
-}: {
-  slot: SharedUsageSlot;
-  snap: QuotaSnapshot | undefined;
-  nowUnixSecs: number;
-  timeZone: string;
-  retained: boolean;
-}) {
-  const longLabel = windowLabel(slot.window, { long: true });
-  // The header row is aria-hidden: name the full window for assistive tech.
-  const head = (status: ReactNode) => (
-    <div className="flex min-w-0 items-baseline justify-between gap-3">
-      <span
-        aria-hidden="true"
-        className="min-w-0 truncate text-caption font-medium text-text-muted"
-        title={longLabel}
-      >
-        {slot.subLabel}
-      </span>
-      <span className="sr-only">{longLabel}</span>
-      {status}
-    </div>
-  );
-  if (slot.placeholder != null) {
-    return (
-      <div
-        className={SLOT_CLASS}
-        data-state={slot.placeholder}
-        data-testid="usage-slot-placeholder"
-        data-window={slot.window}
-      >
-        {head(
-          <span className="shrink-0 text-caption text-text-muted">
-            {GEMINI_GROUP_PLACEHOLDER_TEXT[slot.placeholder]}
-          </span>,
-        )}
-      </div>
-    );
-  }
-  const { used, pace, stale, severity, meterLabel, caption } = windowReading(
-    slot.window,
-    snap,
-    nowUnixSecs,
-    timeZone,
-    retained,
-  );
-  return (
-    <div
-      className={SLOT_CLASS}
-      data-state={stale ? 'stale' : undefined}
-      data-testid="usage-cell"
-      data-window={slot.window}
-    >
-      {head(
-        <UsedFigure className="shrink-0" severity={severity} used={used} />,
-      )}
-      <UsageMeter label={meterLabel} pacePct={pace} usedPct={used} />
-      <span
-        className={cx('truncate text-caption tabular-nums', caption.className)}
-        title={caption.title}
-      >
-        {caption.text}
-      </span>
-    </div>
-  );
-}
-
-/** A row's cell in one shared column: one window, or stacked slots. */
-function SharedColumnCell({
-  row,
-  column,
-  pending,
-  nowUnixSecs,
-  timeZone,
-}: {
-  row: UpstreamUsageRow;
-  column: SharedUsageColumn;
-  pending: boolean;
-  nowUnixSecs: number;
-  timeZone: string;
-}) {
-  const snapOf = (window: UsageWindow) =>
-    row.windows.find((s) => s.window === window);
-  const retainedOf = (window: UsageWindow) =>
-    geminiRetainedReading(row.windows, row.periodUnknownMeters, window);
-  if (pending) {
-    return (
-      <WindowCell
-        nowUnixSecs={nowUnixSecs}
-        pending
-        snap={undefined}
-        timeZone={timeZone}
-        windowName={sharedWindow(providerOf(row.upstream.kind), column)}
-      />
-    );
-  }
-  const slots = sharedColumnSlots(row, column);
-  const [only] = slots;
-  if (only == null) {
-    // The shared column always exists: say why there is no figure, neutrally.
-    const state = sharedEmptyState(row, column);
-    return (
-      <div
-        className={WINDOW_CELL_CLASS}
-        data-state={state}
-        data-testid="usage-cell-status"
-        data-window={column}
-      >
-        {/* Wide rows show the header instead; keep the name for assistive tech. */}
-        <span className="text-label text-text-muted @4xl:sr-only">
-          {windowLabel(column)}
-        </span>
-        {state === 'not-offered' ? (
-          <span className="text-body text-text-faint">
-            <span aria-hidden="true">—</span>
-            <span className="sr-only">Not offered</span>
-          </span>
-        ) : (
-          <span className="text-caption text-text-muted">No reading</span>
-        )}
-      </div>
-    );
-  }
-  if (slots.length === 1 && only.subLabel == null) {
-    return (
-      <WindowCell
-        nowUnixSecs={nowUnixSecs}
-        pending={false}
-        snap={snapOf(only.window)}
-        retained={retainedOf(only.window)}
-        timeZone={timeZone}
-        windowName={only.window}
-      />
-    );
-  }
-  return (
-    <div
-      className="min-w-0"
-      data-column={column}
-      data-testid="usage-cell-group"
-    >
-      {/* Below the wide breakpoint the header row is gone: repeat the label. */}
-      <span className="mb-1.5 block text-label text-text-muted @4xl:hidden">
-        {windowLabel(column)}
-      </span>
-      <div className="flex flex-col divide-y divide-row">
-        {slots.map((slot) => (
-          <UsageSlot
-            key={slot.window}
-            nowUnixSecs={nowUnixSecs}
-            slot={slot}
-            snap={snapOf(slot.window)}
-            retained={retainedOf(slot.window)}
-            timeZone={timeZone}
-          />
-        ))}
-      </div>
-    </div>
-  );
-}
-
 // Stacked rows keep the section's own edge so names align with its heading;
 // the table row insets its cells like other tables.
 const ROW_CLASS =
@@ -1085,19 +771,16 @@ function RowBody({
   nowUnixSecs,
   timeZone,
   tableWindows,
-  layout,
 }: {
   row: UpstreamUsageRow;
   pending: boolean;
   nowUnixSecs: number;
   timeZone: string;
   tableWindows?: readonly UsageWindow[];
-  layout: UpstreamUsageLayout;
 }) {
   const provider = providerOf(row.upstream.kind);
   const windows = tableWindows ?? USAGE_WINDOWS_BY_PROVIDER[provider];
-  // Fleet-level columns omit absent windows; mixed fleets retain an inert
-  // desktop slot for a row that does not report the shared window.
+  // Fleet-level columns omit absent windows.
   return (
     <>
       <div
@@ -1110,18 +793,6 @@ function RowBody({
       </div>
       {upstreamAuthMode(row.upstream.kind) === 'subscription' ? (
         windows.map((w) => {
-          if (layout === 'shared' && isSharedUsageColumn(w)) {
-            return (
-              <SharedColumnCell
-                key={w}
-                column={w}
-                nowUnixSecs={nowUnixSecs}
-                pending={pending}
-                row={row}
-                timeZone={timeZone}
-              />
-            );
-          }
           const snapshot = row.windows.find((s) => s.window === w);
           // Rule A on provider pages too: a Gemini window whose group sibling
           // has a reading stays visible as a neutral placeholder.
@@ -1224,11 +895,6 @@ export interface UpstreamUsageTableProps {
    * every row shows and there is no toggle.
    */
   collapsedRows?: number;
-  /**
-   * Column model. Only the all-provider Overview passes `shared`; provider
-   * pages keep each provider's own windows.
-   */
-  layout?: UpstreamUsageLayout;
 }
 
 /** The operation owner must outlive the sorted, optionally collapsed rows. */
@@ -1295,7 +961,6 @@ function UpstreamUsageRows({
   className,
   empty = null,
   collapsedRows = 8,
-  layout = 'provider',
   onCouponClick,
 }: UpstreamUsageTableProps & {
   onCouponClick: (
@@ -1317,7 +982,7 @@ function UpstreamUsageRows({
             key={i}
             className={cx(
               ROW_CLASS,
-              layout === 'shared' ? ROW_GRID_TWO : ROW_GRID_THREE,
+              ROW_GRID_THREE,
               'border-t border-row first:border-t-0',
             )}
             data-testid="upstream-list-loading-row"
@@ -1325,10 +990,7 @@ function UpstreamUsageRows({
             <div className="col-span-full flex flex-col gap-1.5 @4xl:col-span-1">
               <Skeleton className="h-5 w-32" />
             </div>
-            {(layout === 'shared'
-              ? SHARED_USAGE_COLUMNS
-              : DEFAULT_USAGE_WINDOWS
-            ).map((w) => (
+            {DEFAULT_USAGE_WINDOWS.map((w) => (
               <div key={w} className="flex flex-col gap-1.5">
                 <Skeleton className="h-5 w-16" />
                 <Skeleton className="h-1 w-full" />
@@ -1356,28 +1018,17 @@ function UpstreamUsageRows({
   const sameProvider =
     firstProvider !== undefined &&
     sorted.every((row) => providerOf(row.upstream.kind) === firstProvider);
-  // Shared: generic 5h/7d for every provider; the Credits column keeps
-  // its own rule (any OpenAI row while pending, a credit reading once loaded).
   const candidateWindows: readonly UsageWindow[] =
-    layout === 'shared'
-      ? [
-          ...SHARED_USAGE_COLUMNS,
-          'xai_monthly',
-          ...(sorted.some((row) => providerOf(row.upstream.kind) === 'openai')
-            ? (['unified'] as const)
-            : []),
-        ]
-      : sameProvider && firstProvider !== undefined
-        ? USAGE_WINDOWS_BY_PROVIDER[firstProvider]
-        : QUOTA_WINDOW_ORDER.filter((window) =>
-            sorted.some((row) =>
-              USAGE_WINDOWS_BY_PROVIDER[providerOf(row.upstream.kind)].includes(
-                window,
-              ),
+    sameProvider && firstProvider !== undefined
+      ? USAGE_WINDOWS_BY_PROVIDER[firstProvider]
+      : QUOTA_WINDOW_ORDER.filter((window) =>
+          sorted.some((row) =>
+            USAGE_WINDOWS_BY_PROVIDER[providerOf(row.upstream.kind)].includes(
+              window,
             ),
-          );
-  // Shared 5h/7d columns always stay, whatever the fleet reports; other
-  // columns drop once loaded when no row reports them or holds a Gemini
+          ),
+        );
+  // Drop columns once loaded when no row reports them or holds a Gemini
   // group placeholder for them.
   const tableWindows = data.quotaPending
     ? candidateWindows.filter(
@@ -1385,14 +1036,12 @@ function UpstreamUsageRows({
           !isXaiQuotaWindow(window) ||
           sorted.some((row) => hasReportedUsageWindow(row, window)),
       )
-    : candidateWindows.filter(
-        (window) =>
-          (layout === 'shared' && isSharedUsageColumn(window)) ||
-          sorted.some(
-            (row) =>
-              hasReportedUsageWindow(row, window) ||
-              geminiGroupPlaceholderState(row.windows, window) != null,
-          ),
+    : candidateWindows.filter((window) =>
+        sorted.some(
+          (row) =>
+            hasReportedUsageWindow(row, window) ||
+            geminiGroupPlaceholderState(row.windows, window) != null,
+        ),
       );
   const rowGrid = ROW_GRID_BY_COUNT[tableWindows.length] ?? ROW_GRID_MANY;
 
@@ -1452,7 +1101,6 @@ function UpstreamUsageRows({
                 row={row}
                 timeZone={timeZone}
                 tableWindows={tableWindows}
-                layout={layout}
               />
             </Link>
             {capabilitiesOf(row.upstream.kind).limitReset ? (

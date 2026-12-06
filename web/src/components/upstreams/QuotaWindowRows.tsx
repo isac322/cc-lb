@@ -352,11 +352,7 @@ export function QuotaPeriodUnknownRow({
           </span>
           {knownPeriod ? (
             <Hint label="The provider reported this window period, but its reset time was missing or invalid.">
-              <span
-                tabIndex={0}
-                className="text-caption text-text-muted"
-                title="The provider reported this window period, but its reset time was missing or invalid."
-              >
+              <span tabIndex={0} className="text-caption text-text-muted">
                 {`${knownPeriod} · Reset unavailable`}
               </span>
             </Hint>

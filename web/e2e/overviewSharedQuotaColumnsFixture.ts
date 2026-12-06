@@ -65,67 +65,6 @@ export const FLEET = [
   { upstream: upstream('claude-key', 'Claude API key', 'anthropic_api_key'), windows: [] },
 ];
 
-/** OAuth Gemini rows plus an API key: shared layout, no quota reading yet. */
-export const PENDING_GEMINI_FLEET = [FLEET[2]!, FLEET[3]!, FLEET[4]!];
-
-/**
- * No row reports a 5h figure: Anthropic proves 5h absent, OpenAI has not
- * observed it, and Gemini has no group reading at all. Both shared columns
- * must still render.
- */
-export const WEEKLY_ONLY_FLEET = [
-  {
-    upstream: upstream('claude-weekly', 'Claude weekly plan', 'anthropic_oauth'),
-    windows: [snapshot('5h', null, 'absent'), snapshot('7d', 0.2)],
-  },
-  {
-    upstream: upstream('codex-weekly', 'Codex weekly plan', 'openai_oauth'),
-    windows: [snapshot('5h', null, 'unobserved'), snapshot('7d', 0.3)],
-  },
-  {
-    upstream: upstream('gemini-unread', 'Gemini unread', 'gemini_oauth'),
-    windows: [
-      snapshot('gemini_5h', null, 'unobserved'), snapshot('gemini_7d', null, 'unobserved'),
-      snapshot('third_party_5h', null, 'absent'), snapshot('third_party_7d', null, 'absent'),
-    ],
-  },
-  {
-    upstream: upstream('grok-weekly', 'Grok weekly plan', 'xai_oauth'),
-    windows: [snapshot('xai_weekly', 0.3), snapshot('xai_monthly', null, 'absent')],
-  },
-  FLEET[4]!,
-];
-
-function staleSnapshot(window: QuotaSnapshot['window'], utilization: number, ageSecs: number): QuotaSnapshot {
-  return {
-    ...snapshot(window, utilization, 'stale'),
-    observed_at_unix_millis: (NOW - ageSecs) * 1000,
-    age_secs: ageSecs,
-  };
-}
-
-/** Stale readings beside fresh ones, plus a Gemini upstream proven to offer nothing. */
-export const STALE_AND_ABSENT_FLEET = [
-  {
-    upstream: upstream('claude-stale', 'Claude stale 5h', 'anthropic_oauth'),
-    windows: [staleSnapshot('5h', 0.42, 12 * 60), snapshot('7d', 0.2)],
-  },
-  {
-    upstream: upstream('gemini-stale', 'Gemini stale 5h', 'gemini_oauth'),
-    windows: [
-      staleSnapshot('gemini_5h', 0.3, 3 * 3600), snapshot('gemini_7d', 0.35),
-      snapshot('third_party_5h', null, 'absent'), snapshot('third_party_7d', null, 'absent'),
-    ],
-  },
-  {
-    upstream: upstream('gemini-absent', 'Gemini not offered', 'gemini_oauth'),
-    windows: [
-      snapshot('gemini_5h', null, 'absent'), snapshot('gemini_7d', null, 'absent'),
-      snapshot('third_party_5h', null, 'absent'), snapshot('third_party_7d', null, 'absent'),
-    ],
-  },
-];
-
 function observedAgo(snap: QuotaSnapshot, ageSecs: number): QuotaSnapshot {
   return { ...snap, observed_at_unix_millis: (NOW - ageSecs) * 1000, age_secs: ageSecs };
 }

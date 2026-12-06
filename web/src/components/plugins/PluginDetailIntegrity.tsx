@@ -73,14 +73,6 @@ export function PluginDetailIntegrity({ plugin }: { plugin: PluginEntry }) {
             </span>
           </Row>
         </dl>
-        <div className="mt-8">
-          <h3 className="text-title-card text-text">Updating this plugin</h3>
-          <p className="mt-1 text-body text-text-muted">
-            Upload a file with the same name to update this plugin. If the
-            version is clearly newer, it replaces the current file; otherwise
-            you will be asked to confirm.
-          </p>
-        </div>
       </div>
     </Section>
   );

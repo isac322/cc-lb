@@ -73,6 +73,19 @@ vi.mock('@tanstack/react-router', async () => {
   );
   return {
     ...actual,
+    Link: ({
+      children,
+      to,
+      ...rest
+    }: {
+      children: React.ReactNode;
+      to?: string;
+      [key: string]: unknown;
+    }) => (
+      <a href={typeof to === 'string' ? to : '#'} {...rest}>
+        {children}
+      </a>
+    ),
     useNavigate: () => routerMocks.navigate,
   };
 });
@@ -627,8 +640,8 @@ afterEach(() => {
 test('settings cold load shows skeletons for the editor and history', () => {
   render(<SettingsComponent />);
 
-  // The status zone sits above the editor card; its facts strip is a
-  // borderless, low-emphasis list — no panel chrome or divider.
+  // Compact draft metadata lives inside the editor card top strip while the
+  // abnormal status zone sits above the card cleanly.
   const statusZone = screen.getByTestId('config-status-zone');
   const editorCard = screen.getByTestId('config-editor-card');
   expect(
@@ -636,7 +649,7 @@ test('settings cold load shows skeletons for the editor and history', () => {
       Node.DOCUMENT_POSITION_FOLLOWING) !==
       0,
   ).toBe(true);
-  const metadata = within(statusZone).getByTestId('config-editor-metadata');
+  const metadata = within(editorCard).getByTestId('config-compact-meta');
   expect(metadata.className).not.toMatch(/(^|\s)(border|bg-|rounded|min-h-)/);
   // Until categories load, one placeholder per category stands in the tab
   // row — no real navigation that could be clicked before data arrives.
@@ -650,9 +663,7 @@ test('settings cold load shows skeletons for the editor and history', () => {
   // The body skeleton mirrors the loaded layout: flat space-separated
   // sections instead of boxed cards.
   const editorSkeleton = screen.getByTestId('config-editor-skeleton');
-  const skeletonSections = Array.from(editorSkeleton.children).slice(
-    1,
-  ) as HTMLElement[];
+  const skeletonSections = Array.from(editorSkeleton.children) as HTMLElement[];
   expect(skeletonSections.length).toBeGreaterThan(0);
   skeletonSections.forEach((section, index) => {
     // Mirrors the loaded contract: the first section is flush, later
@@ -662,6 +673,7 @@ test('settings cold load shows skeletons for the editor and history', () => {
     expect(section.className).not.toMatch(/(^|\s)bg-/);
   });
 
+  fireEvent.click(screen.getByRole('button', { name: 'Show' }));
   const historySlot = screen.getByTestId('config-history-slot');
   expect(historySlot.querySelectorAll('.skeleton')).toHaveLength(8);
   expect(
@@ -692,7 +704,12 @@ test('settings keeps localization, metadata history, and database backups withou
   expect(screen.getByText('Localization')).toBeDefined();
   expect(screen.getByText('Saved config history')).toBeDefined();
   expect(screen.getByText('Data & backups')).toBeDefined();
-  expect(screen.getByText('Database resources snapshot')).toBeDefined();
+  expect(
+    screen.getByText(
+      'JSON snapshot of upstreams, principals, plugins, and chains.',
+    ),
+  ).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Show (1)' }));
   expect(
     within(screen.getByTestId('config-history-slot')).getByText('7'),
   ).toBeDefined();
@@ -767,11 +784,6 @@ test('category navigation landmark lists seven categories and renders only the s
   expect(panel.textContent).not.toContain(
     'Listeners, request bodies, and request deadlines.',
   );
-  const visibleDescriptions = screen
-    .getAllByText('Listeners, request bodies, and request deadlines.')
-    .filter((element) => element.closest('.sr-only') === null);
-  expect(visibleDescriptions).toHaveLength(1);
-  expect(editorCard.contains(visibleDescriptions[0] as Node)).toBe(true);
   expect(
     within(panel).getByRole('textbox', { name: 'Proxy address' }),
   ).toBeDefined();
@@ -1010,9 +1022,9 @@ test('single-root compound sections let the section heading own the label', () =
   expect(
     within(tlsHeaderRow).getByRole('heading', { level: 4, name: 'TLS' }),
   ).toBeDefined();
-  expect(tlsHeaderRow.textContent).toContain(
-    'Certificate, key, and SIGHUP reload behavior.',
-  );
+  expect(
+    within(tlsHeaderRow).getByRole('button', { name: 'TLS info' }),
+  ).toBeDefined();
   expect(tlsHeaderRow.parentElement).toBe(tlsSection);
   const tlsRoot = document.querySelector<HTMLElement>(
     'div[data-config-path="listener.tls"]',
@@ -1051,9 +1063,11 @@ test('single-root compound sections let the section heading own the label', () =
   const providersSection = document.querySelector<HTMLElement>(
     '[data-config-section="admin-auth-providers"]',
   );
-  expect(providersSection?.textContent).toContain(
-    'Environment-backed tokens are referenced by name and never displayed.',
-  );
+  expect(
+    within(providersSection as HTMLElement).getByRole('button', {
+      name: 'Admin providers note',
+    }),
+  ).toBeDefined();
   const providersRoot = document.querySelector<HTMLElement>(
     '[data-config-path="admin.auth.providers"]',
   );
@@ -1499,7 +1513,7 @@ test('history load failures stay distinct from empty history and offer retry', (
   ).toBeDefined();
   expect(
     within(zone).getByText(
-      /cannot confirm whether a saved revision is still waiting/,
+      /Saved config history could not be loaded; retry the history request below\./,
     ),
   ).toBeDefined();
   const retry = screen.getByRole('button', { name: 'Retry history' });
@@ -1521,10 +1535,9 @@ test('status zone gathers draft metadata and only abnormal alerts, without repea
       Node.DOCUMENT_POSITION_FOLLOWING) !==
       0,
   ).toBe(true);
-  const metadata = within(zone).getByTestId('config-editor-metadata');
+  const metadata = within(editorCard).getByTestId('config-compact-meta');
   expect(metadata.textContent).toContain('/etc/cc-lb/cc-lb.toml');
-  expect(metadata.textContent).toContain('Revision');
-  expect(metadata.parentElement).toBe(zone);
+  expect(metadata.textContent).toContain('Rev');
   expect(metadata.className).not.toMatch(/(^|\s)(border|bg-|rounded|min-h-)/);
   expect(metadata.querySelector('.uppercase')).toBeNull();
   // Listener addresses and the storage backend are edited (with their
@@ -1589,12 +1602,14 @@ test('an environment-overridden field keeps its file value editable and shows ef
   expect(details.textContent).toContain('CC_LB_PROXY_ADDR');
   expect(details.textContent).not.toMatch(/Effective/);
   // Provenance is informational, not a warning: the note under the control
-  // uses neutral muted text, not amber/warn styling.
+  // uses muted text and puts precedence details in HelpIcon, not amber styling.
   const provenance = within(field).getByText(
-    /Effective value comes from Environment/,
+    /from Environment · CC_LB_PROXY_ADDR/,
   );
-  expect(provenance.className).toContain('text-text-muted');
   expect(provenance.className).not.toMatch(/amber|warn/);
+  expect(
+    within(field).getByRole('button', { name: 'Override precedence' }),
+  ).toBeDefined();
 
   fireEvent.change(input, { target: { value: '0.0.0.0:8181' } });
   expect(input.value).toBe('0.0.0.0:8181');
@@ -1648,13 +1663,13 @@ test('admin providers render as divider-separated rows without nested boxes', ()
   expect(providers.className).not.toMatch(/(^|\s)border/);
   expect(providers.className).not.toMatch(/(^|\s)bg-/);
   expect(providers.className).not.toMatch(/(^|\s)p[xytrbl]?-\d/);
-  // The header row (note + Add provider) sits directly on the section canvas.
+  // The header row (note HelpIcon + Add provider) sits directly on the section canvas.
   expect(
     within(providers).getByRole('button', { name: 'Add provider' }),
   ).toBeDefined();
-  expect(providers.textContent).toContain(
-    'Environment-backed tokens are referenced by name and never displayed.',
-  );
+  expect(
+    within(providers).getByRole('button', { name: 'Admin providers note' }),
+  ).toBeDefined();
 
   // Providers are divider-separated rows on the editor canvas: no provider,
   // and nothing inside one, draws a box of its own.
@@ -1764,7 +1779,9 @@ test('dirty edits require save draft and validation before file save or download
   expect(validateButton.hasAttribute('disabled')).toBe(false);
   expect(saveFileButton.hasAttribute('disabled')).toBe(false);
   expect(downloadButton.hasAttribute('disabled')).toBe(false);
-  expect(screen.getByText('Configuration validated')).toBeDefined();
+  expect(
+    within(screen.getByTestId('config-compact-meta')).getByText('Validated'),
+  ).toBeDefined();
 
   fireEvent.change(screen.getByLabelText('Proxy address'), {
     target: { value: '0.0.0.0:8181' },
@@ -1774,7 +1791,11 @@ test('dirty edits require save draft and validation before file save or download
   expect(validateButton.hasAttribute('disabled')).toBe(true);
   expect(saveFileButton.hasAttribute('disabled')).toBe(true);
   expect(downloadButton.hasAttribute('disabled')).toBe(true);
-  expect(screen.getByText('Draft has unsaved changes')).toBeDefined();
+  expect(
+    within(screen.getByTestId('config-compact-meta')).getByText(
+      'Unsaved edits',
+    ),
+  ).toBeDefined();
 });
 test('filesystem validation errors block file save but not download', async () => {
   const filesystemReport = {
@@ -2413,17 +2434,19 @@ test('clean validated read-only config can download on initial load', () => {
   );
   render(<SettingsComponent />);
 
-  // The read-only state is a status line under the config file path in the
-  // Draft facts; the reason is visible text beside it — readable by keyboard
-  // and touch, not hover-only.
-  const zone = screen.getByTestId('config-status-zone');
-  const draftFacts = within(zone).getByTestId('config-editor-metadata');
+  // The read-only state renders in the compact meta strip with a focusable
+  // HelpIcon carrying the read-only reason.
+  const editorCard = screen.getByTestId('config-editor-card');
+  const draftFacts = within(editorCard).getByTestId('config-compact-meta');
   expect(within(draftFacts).getByText('Read-only')).toBeDefined();
-  expect(
-    within(draftFacts).getByText('Bind mount is read-only.'),
-  ).toBeDefined();
+  fireEvent.click(
+    within(draftFacts).getByRole('button', {
+      name: 'Config file read-only details',
+    }),
+  );
+  expect(screen.getByText('Bind mount is read-only.')).toBeDefined();
   expect(screen.queryByTitle(/Bind mount is read-only/)).toBeNull();
-  expect(screen.getByText('Configuration validated')).toBeDefined();
+  expect(within(draftFacts).getByText('Validated')).toBeDefined();
   expect(
     screen
       .getByRole('button', { name: 'Save to config file' })
@@ -2455,12 +2478,15 @@ test('writable missing config can be created directly on initial load', () => {
   render(<SettingsComponent />);
 
   const draftFacts = within(
-    screen.getByTestId('config-status-zone'),
-  ).getByTestId('config-editor-metadata');
+    screen.getByTestId('config-editor-card'),
+  ).getByTestId('config-compact-meta');
   expect(within(draftFacts).getByText('Missing')).toBeDefined();
-  expect(
-    within(draftFacts).getByText('Saving will create this file.'),
-  ).toBeDefined();
+  fireEvent.click(
+    within(draftFacts).getByRole('button', {
+      name: 'Missing config file details',
+    }),
+  );
+  expect(screen.getByText('Saving will create this file.')).toBeDefined();
   const saveFileButton = screen.getByRole('button', {
     name: 'Save to config file',
   });
@@ -2492,12 +2518,15 @@ test('read-only missing config can download but cannot be created', () => {
   );
   render(<SettingsComponent />);
 
-  const zone = screen.getByTestId('config-status-zone');
-  const draftFacts = within(zone).getByTestId('config-editor-metadata');
-  expect(within(draftFacts).getByText('Missing and read-only')).toBeDefined();
-  expect(
-    within(draftFacts).getByText('Parent directory is not writable.'),
-  ).toBeDefined();
+  const editorCard = screen.getByTestId('config-editor-card');
+  const draftFacts = within(editorCard).getByTestId('config-compact-meta');
+  expect(within(draftFacts).getByText('Missing · read-only')).toBeDefined();
+  fireEvent.click(
+    within(draftFacts).getByRole('button', {
+      name: 'Config file read-only details',
+    }),
+  );
+  expect(screen.getByText('Parent directory is not writable.')).toBeDefined();
   expect(screen.queryByTitle(/Parent directory is not writable/)).toBeNull();
   expect(
     screen
@@ -3051,9 +3080,11 @@ test('recurring jobs render one flat card per key with the enabled switch in the
   expect(job.textContent).toContain(
     recurringJobMetadata('usage_rollup')?.label ?? 'missing label',
   );
-  expect(job.textContent).toContain(
-    recurringJobMetadata('usage_rollup')?.purpose ?? 'missing purpose',
-  );
+  expect(
+    within(job).getByRole('button', {
+      name: /Usage rollup (info|operational risk)/,
+    }),
+  ).toBeDefined();
 
   // Enabled is a compact switch in the job header — before the body fields —
   // not a standalone field card in the body grid.
@@ -3157,7 +3188,11 @@ test('recurring jobs render one flat card per key with the enabled switch in the
   const unknownGuidance = resolveConfigFieldGuidance(
     'scheduler.recurring_jobs.custom_job',
   );
-  expect(unknown.textContent).toContain(unknownGuidance.description);
+  expect(
+    within(unknown).getByRole('button', {
+      name: /Custom job (info|operational risk)/,
+    }),
+  ).toBeDefined();
   expect(unknownGuidance.recommendation).toBeTruthy();
   expect(within(unknown).getByText('Recommendation')).toBeDefined();
   expect(unknown.textContent).toContain(
@@ -3232,10 +3267,13 @@ test('scalar fields show purpose and trade-off guidance across every category', 
     );
     expect(field, `${path} to render`).not.toBeNull();
     const guidance = resolveConfigFieldGuidance(path, undefined, kind);
-    // The purpose is visible text, not hidden behind a title tooltip.
+    // Purpose copy is moved into a focusable HelpIcon beside the field label
+    // while Lower/Higher and On/Off trade-off guidance remains in Details.
     expect(
-      within(field as HTMLElement).getByText(guidance.description),
-      `${path} purpose`,
+      within(field as HTMLElement).getByRole('button', {
+        name: / (info|operational risk)$/,
+      }),
+      `${path} HelpIcon`,
     ).toBeDefined();
     for (const label of labels) {
       expect(
@@ -3529,29 +3567,28 @@ test('field errors mark only the failing control and risk is flagged by a badge'
     within(cap as HTMLElement).getByText('Cap is below the minimum.'),
   ).toBeDefined();
 
-  // Dangerous fields carry a risk badge and impact text; they are not
-  // marked invalid.
+  // Dangerous fields carry a warn HelpIcon; they are not marked invalid.
   const proxy = document.querySelector<HTMLElement>(
     '[data-config-path="listener.proxy_addr"]',
   );
   expect(proxy?.querySelector('input')?.getAttribute('aria-invalid')).toBe(
     'false',
   );
-  expect(
-    within(proxy as HTMLElement).getByText(/operational risk/i),
-  ).toBeDefined();
-  expect(
-    within(proxy as HTMLElement).getByText(
-      /moves every client-facing endpoint/,
-    ),
-  ).toBeDefined();
+  const riskBtn = within(proxy as HTMLElement).getByRole('button', {
+    name: /Proxy address operational risk/i,
+  });
+  expect(riskBtn).toBeDefined();
+  fireEvent.click(riskBtn);
+  expect(screen.getByText(/moves every client-facing endpoint/)).toBeDefined();
 
-  // A normal field: no risk badge.
+  // A normal field: no risk icon.
   const metrics = document.querySelector<HTMLElement>(
     '[data-config-path="listener.metrics_addr"]',
   );
   expect(
-    within(metrics as HTMLElement).queryByText(/operational risk/i),
+    within(metrics as HTMLElement).queryByRole('button', {
+      name: /operational risk/i,
+    }),
   ).toBeNull();
 
   const summary = screen.getByTestId('config-validation-summary');

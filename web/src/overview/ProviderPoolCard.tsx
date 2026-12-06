@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router';
+import { ChevronRight } from 'lucide-react';
 import { memo, useMemo } from 'react';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { cx, Skeleton } from '../components/ui/primitives';
@@ -244,18 +245,23 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
       className="flex min-w-0 flex-col rounded-md border border-subtle bg-panel"
       data-testid={`provider-pool-${provider}`}
     >
-      <header className="flex items-start justify-between gap-3 border-b border-subtle px-4 py-3">
+      <header className="flex items-center justify-between gap-3 border-b border-subtle px-4 py-3">
         <div className="min-w-0">
           <Link
-            className="flex min-h-10 min-w-0 items-center gap-2 py-2.5 -my-2.5 text-title-card text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent"
+            className="group flex min-h-10 min-w-0 items-center gap-2 py-2.5 -my-2.5 text-[1.25rem] leading-7 font-semibold tracking-[-0.01em] text-text hover:underline focus-visible:outline-2 focus-visible:outline-accent"
             params={{ provider }}
             to="/providers/$provider"
           >
             <ProviderLogo
               className="shrink-0 text-text-muted"
               provider={provider}
+              size={22}
             />
             <span className="truncate">{PROVIDER_LABELS[provider]}</span>
+            <ChevronRight
+              className="size-4 shrink-0 text-text-faint transition-colors group-hover:text-text"
+              aria-hidden="true"
+            />
           </Link>
         </div>
         {showHeadline ? (

@@ -2,16 +2,19 @@ import { Dialog as BaseDialog } from '@base-ui/react/dialog';
 import { useNavigate } from '@tanstack/react-router';
 import { Command } from 'cmdk';
 import {
+  AlertTriangle,
   ArrowUpDown,
   CornerDownLeft,
+  Plug,
   Plus,
   Server,
+  Settings,
   Users,
   X,
 } from 'lucide-react';
 import { useEffect } from 'react';
+import { useDesignNavigation } from '../designs/registry';
 import { usePrincipals, useUpstreams } from '../lib/queries';
-import { NAV_ITEMS } from './layout/navItems';
 import { UpstreamPlanCaption } from './upstreams/UpstreamPlanCaption';
 
 export interface CommandPaletteProps {
@@ -23,6 +26,7 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
   const navigate = useNavigate();
   const upstreams = useUpstreams();
   const principals = usePrincipals();
+  const { items: navItems } = useDesignNavigation('desktop');
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -35,9 +39,9 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
     return () => window.removeEventListener('keydown', handler);
   }, [open, onOpenChange]);
 
-  const go = (path: string) => {
+  const go = (path: string, search?: Record<string, unknown>) => {
     onOpenChange(false);
-    navigate({ to: path });
+    void navigate({ to: path as never, search: search as never });
   };
 
   return (
@@ -80,17 +84,49 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
             >
               <Command.Empty>No matches found.</Command.Empty>
               <Command.Group heading="Pages">
-                {NAV_ITEMS.map(({ path, label, Icon }) => (
-                  <Command.Item key={path} onSelect={() => go(path)}>
-                    <Icon
-                      className="w-4 h-4 text-text-faint"
-                      aria-hidden="true"
-                    />
-                    Go to {label}
-                  </Command.Item>
-                ))}
+                {navItems.map((item) => {
+                  const Icon = item.Icon;
+                  const target =
+                    item.path === '/providers/$provider'
+                      ? `/providers/${(item as { params?: { provider?: string } }).params?.provider ?? 'anthropic'}`
+                      : item.path;
+                  return (
+                    <Command.Item
+                      key={
+                        (item as { id?: string }).id ??
+                        `${target}:${item.label}`
+                      }
+                      onSelect={() =>
+                        go(
+                          target,
+                          (item as { search?: Record<string, unknown> }).search,
+                        )
+                      }
+                    >
+                      <Icon
+                        className="w-4 h-4 text-text-faint"
+                        aria-hidden="true"
+                      />
+                      Go to {item.label}
+                    </Command.Item>
+                  );
+                })}
               </Command.Group>
               <Command.Group heading="Actions">
+                <Command.Item onSelect={() => go('/connect')}>
+                  <Plug className="w-4 h-4 text-text-faint" />
+                  Connect local client
+                </Command.Item>
+                <Command.Item
+                  onSelect={() => go('/logs', { status: 'errors' })}
+                >
+                  <AlertTriangle className="w-4 h-4 text-text-faint" />
+                  Filter error logs
+                </Command.Item>
+                <Command.Item onSelect={() => go('/settings')}>
+                  <Settings className="w-4 h-4 text-text-faint" />
+                  Configure proxy endpoint
+                </Command.Item>
                 <Command.Item onSelect={() => go('/upstreams?action=new')}>
                   <Plus className="w-4 h-4 text-text-faint" />
                   Create upstream

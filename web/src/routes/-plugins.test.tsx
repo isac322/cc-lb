@@ -251,7 +251,7 @@ test('keeps action-opened upload dialog locked while an upload is pending', asyn
   expect(dialog.isConnected).toBe(true);
 });
 
-test('keeps an inline upload observed and blocks a duplicate after the upload action opens', async () => {
+test('keeps modal upload observed and blocks a duplicate upload', async () => {
   await mockPluginPageWithRealUpload();
   const request = deferred<{
     json: () => Promise<queries.UploadWasmResponse>;
@@ -260,22 +260,22 @@ test('keeps an inline upload observed and blocks a duplicate after the upload ac
 
   renderWithProviders();
 
-  const file = new File(['first upload'], 'first.wasm', {
-    type: 'application/wasm',
-  });
-  fireEvent.change(screen.getByLabelText('Plugin file'), {
-    target: { files: [file] },
-  });
-  await waitFor(() => {
-    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
-  });
-
   openUploadAction();
   const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
   const modalFileInput = within(dialog).getByLabelText(
     'Plugin file',
   ) as HTMLInputElement;
-  expect(modalFileInput.disabled).toBe(true);
+
+  const file = new File(['first upload'], 'first.wasm', {
+    type: 'application/wasm',
+  });
+  fireEvent.change(modalFileInput, {
+    target: { files: [file] },
+  });
+  await waitFor(() => {
+    expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
+    expect(modalFileInput.disabled).toBe(true);
+  });
 
   fireEvent.change(modalFileInput, {
     target: {
@@ -309,7 +309,7 @@ test('keeps an inline upload observed and blocks a duplicate after the upload ac
   });
 });
 
-test('reports a deferred inline upload failure after the upload action opens', async () => {
+test('reports a deferred modal upload failure', async () => {
   await mockPluginPageWithRealUpload();
   const request = deferred<{
     json: () => Promise<queries.UploadWasmResponse>;
@@ -318,7 +318,9 @@ test('reports a deferred inline upload failure after the upload action opens', a
 
   renderWithProviders();
 
-  fireEvent.change(screen.getByLabelText('Plugin file'), {
+  openUploadAction();
+  const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
+  fireEvent.change(within(dialog).getByLabelText('Plugin file'), {
     target: {
       files: [
         new File(['failed upload'], 'failed.wasm', {
@@ -331,8 +333,6 @@ test('reports a deferred inline upload failure after the upload action opens', a
     expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
   });
 
-  openUploadAction();
-  await screen.findByRole('dialog', { name: 'Upload plugin' });
   await act(async () => {
     request.reject(new Error('upload failed'));
   });
@@ -343,7 +343,7 @@ test('reports a deferred inline upload failure after the upload action opens', a
   });
 });
 
-test('keeps deferred inline replacement confirmation actionable after the upload action opens', async () => {
+test('keeps deferred modal replacement confirmation actionable', async () => {
   await mockPluginPageWithRealUpload();
   const initialRequest = deferred<{
     json: () => Promise<queries.UploadWasmResponse>;
@@ -357,18 +357,18 @@ test('keeps deferred inline replacement confirmation actionable after the upload
 
   renderWithProviders();
 
+  openUploadAction();
+  const dialog = await screen.findByRole('dialog', { name: 'Upload plugin' });
   const file = new File(['replacement upload'], 'replacement.wasm', {
     type: 'application/wasm',
   });
-  fireEvent.change(screen.getByLabelText('Plugin file'), {
+  fireEvent.change(within(dialog).getByLabelText('Plugin file'), {
     target: { files: [file] },
   });
   await waitFor(() => {
     expect(fetchWithAuthMock).toHaveBeenCalledTimes(1);
   });
 
-  openUploadAction();
-  await screen.findByRole('dialog', { name: 'Upload plugin' });
   await act(async () => {
     initialRequest.reject(
       new ApiError(
@@ -548,7 +548,7 @@ test('shows catalog and opens detail view', async () => {
   expect(catalog.getByText('Router')).toBeDefined();
   expect(catalog.getByText('Test description')).toBeDefined();
 
-  fireEvent.click(screen.getByRole('button', { name: 'Inspect My Plugin' }));
+  fireEvent.click(catalog.getByText('My Plugin').closest('tr') as HTMLElement);
 
   expect(
     await screen.findByRole('button', { name: 'Back to plugins' }),
@@ -564,9 +564,7 @@ test('shows catalog and opens detail view', async () => {
   expect(screen.getByText('File details')).toBeDefined();
   expect(screen.getByText('Used by')).toBeDefined();
   expect(screen.getByText('Use this plugin')).toBeDefined();
-  expect(screen.getByText('Manage this plugin')).toBeDefined();
-  expect(screen.getByText(/Updating this plugin/)).toBeDefined();
-  expect(screen.getByText(/cc_lb_plugin_call_duration_seconds/)).toBeDefined();
+  expect(screen.queryByText('Manage this plugin')).toBeNull();
 });
 
 // These route tests supply only the query-result fields the component reads.
@@ -630,9 +628,9 @@ test.each([
     ).toHaveLength(2);
     expect(screen.queryByText(/quota health is not checked\./)).toBeNull();
     fireEvent.click(
-      screen.getByRole('button', {
-        name: `Inspect ${subscriptionPreference.name}`,
-      }),
+      within(screen.getByRole('table'))
+        .getByText(subscriptionPreference.name)
+        .closest('tr') as HTMLElement,
     );
     await screen.findByRole('button', { name: 'Back to plugins' });
     expect(screen.getByText(subscriptionPreference.description)).toBeDefined();
@@ -656,11 +654,11 @@ type NullableDescriptionEntry = Omit<queries.PluginEntry, 'description'> & {
 };
 
 test.each([
-  { description: null, expected: 'Registry fallback label' },
-  { description: '', expected: 'No description provided.' },
+  { description: null, showsFallback: true },
+  { description: '', showsFallback: false },
 ])(
   'retains null versus empty registry description semantics: $description',
-  async ({ description, expected }) => {
+  async ({ description, showsFallback }) => {
     mockPluginPage();
     const entry = {
       ...subscriptionPreference,
@@ -681,11 +679,16 @@ test.each([
       expect(screen.getAllByText(/Registry fallback label/)).toHaveLength(1);
     }
     fireEvent.click(
-      screen.getByRole('button', {
-        name: `Inspect ${subscriptionPreference.name}`,
-      }),
+      within(screen.getByRole('table'))
+        .getByText(subscriptionPreference.name)
+        .closest('tr') as HTMLElement,
     );
     await screen.findByRole('button', { name: 'Back to plugins' });
-    expect(screen.getByText(expected)).toBeDefined();
+    if (showsFallback) {
+      expect(screen.getByText('Registry fallback label')).toBeDefined();
+    } else {
+      expect(screen.queryByText('Registry fallback label')).toBeNull();
+      expect(screen.queryByText('No description provided.')).toBeNull();
+    }
   },
 );

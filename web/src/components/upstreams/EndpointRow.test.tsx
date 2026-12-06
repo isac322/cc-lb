@@ -240,6 +240,7 @@ describe('EndpointRow custom', () => {
     expect(screen.getByText('https://proxy.example.com').className).toContain(
       'font-mono',
     );
+    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     expect(
       screen.getByText('Requests and key checks go here instead of Anthropic.'),
     ).toBeDefined();
@@ -537,10 +538,10 @@ describe('UI-AC-02 / UI-O-02 endpoint edit to custom', () => {
 
   test('OAuth custom URL reads with the OAuth hint and offers Use default', () => {
     render(<EndpointRow upstream={upstream} kind="oauth" />);
+    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     expect(
       screen.getByText('Requests go here instead of Anthropic.'),
     ).toBeDefined();
-    fireEvent.click(screen.getByRole('button', { name: 'Change endpoint' }));
     expect(screen.getByRole('button', { name: 'Use default' })).toBeDefined();
   });
 });

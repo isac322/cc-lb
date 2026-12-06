@@ -356,9 +356,6 @@ describe('UI-K-01 K1 rejected key', () => {
     ).toBeDefined();
     expect(within(access).getByTestId('upstream-endpoint-row')).toBeDefined();
     expect(within(access).queryByTestId('api-key-usage-mode')).toBeNull();
-    expect(access.textContent).toContain(
-      'Workspace and usage reports appear after a successful check.',
-    );
 
     const card = screen.getByTestId('api-usage-card');
     expect(
@@ -494,9 +491,14 @@ describe('UI-U-11 Stopped and recovery', () => {
     );
     const card = screen.getByTestId('api-usage-card');
     expect(within(card).getByText('Last report')).toBeDefined();
-    expect(card.textContent).toContain(
-      "Showing the last reported figures — all of this key's usage.",
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
     );
+    expect(
+      screen.getByText(
+        "Showing the last reported figures — all of this key's usage.",
+      ),
+    ).toBeDefined();
     expect(screen.getByTestId('api-key-usage-mode').textContent).toContain(
       'Stopped',
     );
@@ -533,7 +535,14 @@ describe('UI-U-14 a transient outage never shows a role or key fix', () => {
     expect(pane).not.toContain('All workspaces key →');
     const card = screen.getByTestId('api-usage-card');
     expect(within(card).getByText('Last report')).toBeDefined();
-    expect(card.textContent).toContain("Anthropic hasn't answered since");
+    fireEvent.click(
+      within(card).getByRole('button', { name: 'API usage provenance' }),
+    );
+    expect(
+      screen.getByText(
+        /Last tokens reported by Anthropic · Anthropic hasn't answered/,
+      ),
+    ).toBeDefined();
     const mode = screen.getByTestId('api-key-usage-mode');
     expect(mode.textContent).toContain('Reported');
     expect(mode.textContent).not.toContain('Stopped');
@@ -657,6 +666,9 @@ describe('OAU-02 / UI-O-01 the OAuth pane', () => {
     renderPane({ ...OAUTH, base_url: 'https://proxy.example.com' });
     row = screen.getByTestId('upstream-endpoint-row');
     expect(row.textContent).toContain('https://proxy.example.com');
+    fireEvent.click(
+      within(row).getByRole('button', { name: 'Change endpoint' }),
+    );
     expect(row.textContent).toContain('Requests go here instead of Anthropic.');
     expect(screen.queryByText('Use a custom endpoint')).toBeNull();
   });
@@ -739,12 +751,15 @@ describe('Vertex admin web QA', () => {
     expect(
       screen.getByText('Replace the credential → get requests routing again.'),
     ).toBeDefined();
-    expect(screen.getByText('Quota project: not set')).toBeDefined();
+    expect(screen.getByText('Quota project')).toBeDefined();
     expect(
       screen.getByText(
         'Add a quota project to the credential file → get requests billed to your project.',
       ),
     ).toBeDefined();
+    fireEvent.click(
+      screen.getByRole('button', { name: 'Vertex credential security' }),
+    );
     expect(screen.getByText(/roles\/aiplatform\.user/)).toBeDefined();
     expect(screen.queryByText(/Reconnect/)).toBeNull();
     cleanup();

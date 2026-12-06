@@ -815,20 +815,13 @@ function resolveWindowsConfigPath(configPath: string): {
   };
 }
 
-export function buildUserManualSnippets(
+export function buildUnixAuthConfigSnippetCode(
   input: UserOnboardingInput,
-): ManualSnippet[] {
-  const proxyUrl = normalizeBaseUrl(
-    input.proxyUrl,
-    'https://<your-cc-lb-host>',
-  );
+): string {
   const profileName = normalizeProfileName(input.profileName);
   const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.configPath);
   const cfgShellExpr = shellConfigPathExpr(configPath);
-  const winCfg = resolveWindowsConfigPath(configPath);
-  const winCfgExpr = winCfg.psExpr;
-  const install = buildInstallCommands();
   const configToml = buildAuthCliConfigToml(input).trimEnd();
   const namedProfileToml = configToml.replace(
     /^default_profile = [^\n]+\n\n/,
@@ -836,7 +829,6 @@ export function buildUserManualSnippets(
   );
 
   const profFlag = `--profile ${shellSingleQuote(profileName)}`;
-  const psProf = psSingleQuote(profileName);
   const unixVerifyCreated =
     input.authMode === 'oidc'
       ? [
@@ -853,6 +845,84 @@ export function buildUserManualSnippets(
     input.authMode === 'oidc'
       ? `cc-lb-auth login --config ${cfgShellExpr} ${profFlag} && cc-lb-auth token --config ${cfgShellExpr} ${profFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${profFlag}`
       : `cc-lb-auth token --config ${cfgShellExpr} ${profFlag} >/dev/null && cc-lb-auth status --config ${cfgShellExpr} ${profFlag}`;
+
+  return [
+    'bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"',
+    `cfg=${cfgShellExpr}`,
+    'case "$cfg" in -*) cfg="./$cfg" ;; esac',
+    'cfg_dir="$(dirname "$cfg")"',
+    'publish_atomic() {',
+    '  if command -v link >/dev/null 2>&1; then',
+    '    link "$1" "$2" 2>/dev/null',
+    '  elif command -v python3 >/dev/null 2>&1; then',
+    '    python3 -c \'import os, sys; os.link(sys.argv[1], sys.argv[2])\' "$1" "$2" 2>/dev/null',
+    '  elif command -v perl >/dev/null 2>&1; then',
+    '    perl -e \'link($ARGV[0], $ARGV[1]) or exit 1\' "$1" "$2"',
+    '  else',
+    '    return 127',
+    '  fi',
+    '}',
+    'if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
+    '  echo "Refusing symlink or non-regular path at $cfg" >&2; exit 1',
+    'fi',
+    'if [ -e "$cfg" ]; then',
+    '  echo "Existing $cfg preserved — skipped verification."',
+    `  echo "If [profiles.${profileKey}] already exists, pick a new Profile name above before merging."`,
+    'else',
+    '  if [ ! -d "$cfg_dir" ]; then',
+    '    (umask 077 && mkdir -p "$cfg_dir")',
+    '  fi',
+    '  tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"',
+    '  if (cat > "$tmp_cfg" <<\'EOF\'',
+    configToml,
+    'EOF',
+    '  ); then',
+    '    chmod 600 "$tmp_cfg"',
+    '    if publish_atomic "$tmp_cfg" "$cfg"; then',
+    '      rm -f "$tmp_cfg"',
+    unixVerifyCreated,
+    '    else',
+    '      rc=$?',
+    '      rm -f "$tmp_cfg"',
+    '      if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
+    '        echo "Refusing symlink or non-regular path at $cfg" >&2; exit 1',
+    '      elif [ -e "$cfg" ]; then',
+    '        echo "Existing $cfg preserved — skipped verification."',
+    '      else',
+    '        echo "Failed to publish $cfg (exit $rc)" >&2; exit 1',
+    '      fi',
+    '    fi',
+    '  else',
+    '    rm -f "$tmp_cfg"',
+    '    exit 1',
+    '  fi',
+    'fi',
+    '',
+    `# If merging into an existing config.toml, add [profiles.${profileKey}] (choose a unique Profile name above if needed):`,
+    `# ${namedProfileToml.split('\n').join('\n# ')}`,
+    '# Then verify that exact merged profile:',
+    `# ${unixPostMergeCmd}`,
+  ].join('\n');
+}
+
+export function buildUserManualSnippets(
+  input: UserOnboardingInput,
+): ManualSnippet[] {
+  const proxyUrl = normalizeBaseUrl(
+    input.proxyUrl,
+    'https://<your-cc-lb-host>',
+  );
+  const profileName = normalizeProfileName(input.profileName);
+  const profileKey = tomlKey(profileName);
+  const configPath = normalizeUnixConfigPath(input.configPath);
+  const cfgShellExpr = shellConfigPathExpr(configPath);
+  const winCfg = resolveWindowsConfigPath(configPath);
+  const winCfgExpr = winCfg.psExpr;
+  const install = buildInstallCommands();
+  const configToml = buildAuthCliConfigToml(input).trimEnd();
+
+  const profFlag = `--profile ${shellSingleQuote(profileName)}`;
+  const psProf = psSingleQuote(profileName);
 
   const psVerifyCreated =
     input.authMode === 'oidc'
@@ -956,63 +1026,7 @@ export function buildUserManualSnippets(
       title: '2a. Configure ~/.config/cc-lb-auth/config.toml (Unix)',
       subtitle:
         'Preserves existing files and directory permissions, stages content at 0600, publishes atomically via exact-path POSIX link, and separates publication errors from existing files.',
-      code: [
-        'bin="$(command -v cc-lb-auth || echo "$HOME/.local/bin/cc-lb-auth")"',
-        `cfg=${cfgShellExpr}`,
-        'case "$cfg" in -*) cfg="./$cfg" ;; esac',
-        'cfg_dir="$(dirname "$cfg")"',
-        'publish_atomic() {',
-        '  if command -v link >/dev/null 2>&1; then',
-        '    link "$1" "$2" 2>/dev/null',
-        '  elif command -v python3 >/dev/null 2>&1; then',
-        '    python3 -c \'import os, sys; os.link(sys.argv[1], sys.argv[2])\' "$1" "$2" 2>/dev/null',
-        '  elif command -v perl >/dev/null 2>&1; then',
-        '    perl -e \'link($ARGV[0], $ARGV[1]) or exit 1\' "$1" "$2"',
-        '  else',
-        '    return 127',
-        '  fi',
-        '}',
-        'if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
-        '  echo "Refusing symlink or non-regular path at $cfg" >&2; exit 1',
-        'fi',
-        'if [ -e "$cfg" ]; then',
-        '  echo "Existing $cfg preserved — skipped verification."',
-        `  echo "If [profiles.${profileKey}] already exists, pick a new Profile name above before merging."`,
-        'else',
-        '  if [ ! -d "$cfg_dir" ]; then',
-        '    (umask 077 && mkdir -p "$cfg_dir")',
-        '  fi',
-        '  tmp_cfg="$(umask 077 && mktemp "$cfg_dir/.config.toml.XXXXXX")"',
-        '  if (cat > "$tmp_cfg" <<\'EOF\'',
-        configToml,
-        'EOF',
-        '  ); then',
-        '    chmod 600 "$tmp_cfg"',
-        '    if publish_atomic "$tmp_cfg" "$cfg"; then',
-        '      rm -f "$tmp_cfg"',
-        unixVerifyCreated,
-        '    else',
-        '      rc=$?',
-        '      rm -f "$tmp_cfg"',
-        '      if [ -L "$cfg" ] || { [ -e "$cfg" ] && [ ! -f "$cfg" ]; }; then',
-        '        echo "Refusing symlink or non-regular path at $cfg" >&2; exit 1',
-        '      elif [ -e "$cfg" ]; then',
-        '        echo "Existing $cfg preserved — skipped verification."',
-        '      else',
-        '        echo "Failed to publish $cfg (exit $rc)" >&2; exit 1',
-        '      fi',
-        '    fi',
-        '  else',
-        '    rm -f "$tmp_cfg"',
-        '    exit 1',
-        '  fi',
-        'fi',
-        '',
-        `# If merging into an existing config.toml, add [profiles.${profileKey}] (choose a unique Profile name above if needed):`,
-        `# ${namedProfileToml.split('\n').join('\n# ')}`,
-        '# Then verify that exact merged profile:',
-        `# ${unixPostMergeCmd}`,
-      ].join('\n'),
+      code: buildUnixAuthConfigSnippetCode(input),
     },
     {
       id: 'config-win',

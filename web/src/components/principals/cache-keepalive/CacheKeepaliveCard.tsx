@@ -11,7 +11,13 @@ import {
 import { undoToast } from '../../../lib/undoToast';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
-import { Button, cx, Skeleton, ToggleSwitch } from '../../ui/primitives';
+import {
+  Button,
+  cx,
+  Skeleton,
+  StatusBadge,
+  ToggleSwitch,
+} from '../../ui/primitives';
 import { CacheKeepaliveSessionsDrawer } from './CacheKeepaliveSessionsDrawer';
 import { CacheKeepaliveSettingsDrawer } from './CacheKeepaliveSettingsDrawer';
 
@@ -29,21 +35,23 @@ function CacheKeepaliveHelpHover() {
   return (
     <HelpIcon
       label="Cache keepalive help"
-      text="OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring."
+      text="Keeps prompt caches warm during idle gaps. OpenAI Responses keepalive is for GPT-5.6+ models: 30m sessions may renew during idle gaps, while 12h retention is recorded without read re-anchoring."
     />
   );
 }
 
 function MetricTile({
   label,
+  helpText,
   value,
   isLoading,
   subtext,
 }: {
   label: string;
+  helpText?: string;
   value?: string | number;
   isLoading: boolean;
-  subtext: string;
+  subtext?: string | null;
 }) {
   const [flash, setFlash] = useState(false);
   const prevValueRef = useRef(value);
@@ -61,8 +69,11 @@ function MetricTile({
   }, [isLoading, value]);
 
   return (
-    <div className="flex flex-col gap-1">
-      <span className="text-label text-text-muted">{label}</span>
+    <div className="grid grid-rows-[1fr_auto_auto] gap-1">
+      <span className="inline-flex min-h-[1.125rem] flex-wrap items-center gap-1.5 text-label text-text-muted">
+        <span>{label}</span>
+        {helpText ? <HelpIcon label={`${label} info`} text={helpText} /> : null}
+      </span>
       <div
         data-testid="cache-keepalive-metric-value"
         aria-busy={isLoading}
@@ -80,7 +91,9 @@ function MetricTile({
       >
         {isLoading ? <Skeleton className="h-7 w-20" /> : value}
       </div>
-      <span className="text-caption text-text-faint">{subtext}</span>
+      {subtext ? (
+        <span className="text-caption text-text-faint">{subtext}</span>
+      ) : null}
     </div>
   );
 }
@@ -167,16 +180,19 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
   };
 
   const headerTitle = (
-    <span className="flex items-center gap-2">
-      <span>Cache keepalive</span>
-      <CacheKeepaliveHelpHover />
+    <span className="inline-flex flex-wrap items-center gap-2">
+      <span className="inline-flex items-center gap-1.5">
+        <span>Cache keepalive</span>
+        <CacheKeepaliveHelpHover />
+      </span>
+      {!enabled ? <StatusBadge tone="neutral" label="Off" /> : null}
     </span>
   );
 
   const headerActions = (
     <div className="flex flex-wrap items-center gap-2">
       <Button
-        variant="secondary"
+        variant={!enabled ? 'ghost' : 'secondary'}
         iconLeft={<History />}
         size="sm"
         onClick={() => setSessionsOpen(true)}
@@ -184,7 +200,7 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
         Sessions
       </Button>
       <Button
-        variant="secondary"
+        variant={!enabled ? 'ghost' : 'secondary'}
         iconLeft={<SlidersHorizontal />}
         size="sm"
         onClick={() => setSettingsOpen(true)}
@@ -195,11 +211,6 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
         variant="compact"
         role="switch"
         aria-label="Toggle cache keepalive"
-        label={
-          <span className="text-text-muted">
-            {enabled ? 'Enabled' : 'Disabled'}
-          </span>
-        }
         aria-busy={togglePending || undefined}
         checked={enabled}
         data-testid="cache-keepalive-switch"
@@ -221,17 +232,9 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
         span="full"
         data-testid="cache-keepalive-card"
         title={headerTitle}
-        description="Keeps prompt caches warm during idle gaps."
         action={headerActions}
       >
-        {!enabled ? (
-          <p
-            className="text-body text-text-muted"
-            data-testid="cache-keepalive-off"
-          >
-            Off. Turn on to keep prompt caches warm.
-          </p>
-        ) : summaryQ.isError && !summary ? (
+        {!enabled ? null : summaryQ.isError && !summary ? (
           <div
             className="flex items-center justify-between gap-3 rounded-sm bg-danger/8 px-3 py-2 text-body"
             role="alert"
@@ -266,9 +269,10 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
                 </Button>
               </div>
             ) : null}
-            <div className="grid grid-cols-2 gap-y-5 md:grid-cols-4 *:border-l *:border-subtle *:px-5 *:odd:border-l-0 *:odd:pl-0 md:*:nth-3:border-l md:*:nth-3:pl-5">
+            <div className="grid grid-cols-2 gap-y-5 md:grid-cols-4 *:border-l *:border-subtle *:px-4 *:odd:border-l-0 *:odd:pl-0 *:even:pr-0 md:*:px-5 md:*:first:pl-0 md:*:last:pr-0 md:*:nth-3:border-l md:*:nth-3:pl-5">
               <MetricTile
                 label="Renewing now"
+                helpText="Current scheduled or mid-renewal sessions."
                 isLoading={summaryQ.isLoading}
                 value={
                   summaryQ.isLoading
@@ -277,7 +281,7 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
                       ? summary.renewing_now.toLocaleString('en-US')
                       : '—'
                 }
-                subtext="current scheduled or mid-renewal"
+                subtext={null}
               />
               <MetricTile
                 label="Sessions (last 5m)"
@@ -289,10 +293,11 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
                       ? summary.sessions_last_5m.toLocaleString('en-US')
                       : '—'
                 }
-                subtext="seen in last five minutes"
+                subtext={null}
               />
               <MetricTile
                 label="Successful renewals · 24h"
+                helpText="Renewals that hit the prompt cache."
                 isLoading={summaryQ.isLoading}
                 value={
                   summaryQ.isLoading
@@ -301,10 +306,11 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
                       ? summary.retained_successful_hits.toLocaleString('en-US')
                       : '—'
                 }
-                subtext="renewals that hit the cache"
+                subtext={null}
               />
               <MetricTile
                 label="Cost saved · 24h"
+                helpText="Net savings after renewal spend."
                 isLoading={summaryQ.isLoading}
                 value={
                   summaryQ.isLoading
@@ -318,7 +324,7 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
                     ? 'follow-up unknown'
                     : summary?.evidence_status === 'pending'
                       ? 'follow-up pending'
-                      : 'net, after renewal spend'
+                      : null
                 }
               />
             </div>

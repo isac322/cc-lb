@@ -12,10 +12,14 @@ export function HelpIcon({
   label,
   text,
   tone = 'help',
+  openOnFocus = true,
+  touchTarget = 'compact',
 }: {
   readonly label: string;
   readonly text: ReactNode;
   readonly tone?: 'help' | 'warn';
+  readonly openOnFocus?: boolean;
+  readonly touchTarget?: 'compact' | 'comfortable';
 }) {
   const Icon = tone === 'warn' ? TriangleAlert : HelpCircle;
   return (
@@ -26,16 +30,19 @@ export function HelpIcon({
         </span>
       }
       side="top"
+      openOnFocus={openOnFocus}
       openOnActivate
     >
       <button
         type="button"
         aria-label={label}
         className={cx(
-          // 24px-tall targets (the WCAG 2.2 minimum) so icons on adjacent
-          // legend rows, about 26px apart, never cover each other; phones
-          // widen the target instead of growing it into the next row.
-          "relative inline-flex h-4 w-4 max-md:h-6 max-md:w-10 max-md:-my-1 shrink-0 cursor-help items-center justify-center rounded-sm transition-colors after:absolute after:-inset-1 max-md:after:inset-0 after:content-[''] hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1",
+          // Compact (24px-tall) avoids covering adjacent legend rows ~26px apart;
+          // comfortable gives full 44x44 touch targets in roomy detail sections.
+          "relative inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-sm transition-colors after:absolute after:-inset-1.5 after:content-[''] hover:bg-overlay-5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1",
+          touchTarget === 'comfortable'
+            ? 'max-md:h-11 max-md:w-11 max-md:-my-3.5'
+            : 'max-md:h-6 max-md:w-7 max-md:-my-1',
           tone === 'warn'
             ? 'text-warn-text'
             : 'text-text-faint hover:text-text',

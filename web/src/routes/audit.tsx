@@ -4,7 +4,7 @@ import {
   useNavigate,
   useRouter,
 } from '@tanstack/react-router';
-import { ChevronRight, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
+import { RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import {
   type MouseEvent,
   type ReactNode,
@@ -31,11 +31,11 @@ import {
   parseAuditAction,
   readableRoute,
 } from '../components/audit/auditEntry';
+import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   Button,
   cx,
   EmptyState,
-  Field,
   FullPage,
   IconButton,
   PageHeader,
@@ -211,8 +211,6 @@ function TargetName({ target, maps }: { target: AuditTarget; maps: NameMaps }) {
   );
 }
 
-const GROUP_LABEL_CLASS = 'text-label text-text-muted';
-
 /** Below `md` a segmented control spans the width with equal segments. */
 const PHONE_FULL_SEGMENTS =
   'max-md:flex max-md:w-full max-md:[&>button]:flex-1';
@@ -283,6 +281,10 @@ function AuditPage() {
   const rangeValue =
     filters.range ??
     (filters.since == null && filters.until == null ? 'all' : 'custom');
+  const [customRangeOpen, setCustomRangeOpen] = useState(
+    rangeValue === 'custom',
+  );
+  const showDesktopCustomRange = customRangeOpen || rangeValue === 'custom';
 
   const loadedRows = useMemo(() => {
     const entries = (audit.data?.entries ?? []) as unknown as AuditEntryLike[];
@@ -374,15 +376,19 @@ function AuditPage() {
   const [singular, plural] = AUDIT_TYPE_NOUN[typeFilter];
   const reachedLimit = (audit.data?.entries.length ?? 0) >= AUDIT_LIMIT;
   const summary = audit.isLoading ? null : (
-    <>
-      Showing{' '}
-      <span className="font-medium text-text">{visibleRows.length}</span>{' '}
-      {visibleRows.length === 1 ? singular : plural}
-      {typeFilter === 'all'
-        ? null
-        : ` of ${loadedRows.length} loaded ${loadedRows.length === 1 ? 'entry' : 'entries'}`}
-      {reachedLimit ? ` (the newest ${AUDIT_LIMIT} for these filters)` : null}
-    </>
+    <span className="inline-flex items-center gap-1.5">
+      <span>
+        <span className="font-medium text-text">{visibleRows.length}</span>{' '}
+        {visibleRows.length === 1 ? singular : plural}
+        {typeFilter === 'all' ? null : ` · ${loadedRows.length} loaded`}
+      </span>
+      {reachedLimit ? (
+        <HelpIcon
+          label="Audit result cap"
+          text={`Capped at the newest ${AUDIT_LIMIT} entries matching the server filters.`}
+        />
+      ) : null}
+    </span>
   );
 
   const formatTime = (entry: AuditEntryLike) => {
@@ -452,22 +458,8 @@ function AuditPage() {
     // settings); FullPage keeps the viewport-fit scroller. Both overrides are
     // `lg:` variants so they reliably win over FullPage's base classes; below
     // `lg` the viewport is already narrower than 90rem.
-    <FullPage className="lg:max-w-[90rem] lg:px-10">
-      <PageHeader
-        title="Audit trail"
-        description="Admin API actions, newest first. Open an entry for its recorded details."
-        actions={
-          <Button
-            data-testid="audit-refresh"
-            className="max-md:hidden"
-            iconLeft={<RefreshCw aria-hidden="true" />}
-            loading={refreshing}
-            onClick={refreshAudit}
-          >
-            {refreshing ? 'Refreshing...' : 'Refresh'}
-          </Button>
-        }
-      />
+    <FullPage className="gap-3 lg:max-w-[90rem] lg:px-10">
+      <PageHeader title="Audit" />
 
       {/* Filters sit on the ground; only the entries keep a flat surface.
           Phones lead with the action type across the full width, then one
@@ -475,14 +467,8 @@ function AuditPage() {
           principal and custom bounds inside the disclosure. From `md` the
           disclosure is `display: contents`, so every group sits in one row. */}
       <div className="flex shrink-0 flex-col gap-3">
-        <div className="flex flex-wrap items-end gap-x-6 gap-y-3">
-          <div className="flex w-full flex-col gap-1.5 md:w-auto">
-            <span
-              className={cx(GROUP_LABEL_CLASS, 'max-md:hidden')}
-              aria-hidden="true"
-            >
-              Action type
-            </span>
+        <div className="flex flex-wrap items-center gap-2 md:flex-nowrap md:gap-2">
+          <div className="w-full md:w-auto">
             <SegmentedControl
               ariaLabel="Action type"
               value={typeFilter}
@@ -521,40 +507,45 @@ function AuditPage() {
               mobileFiltersOpen ? 'flex' : 'hidden',
             )}
           >
-            <div className="flex flex-col gap-1.5">
-              <span className={GROUP_LABEL_CLASS} aria-hidden="true">
-                Time range
-              </span>
-              <SegmentedControl
-                ariaLabel="Time range"
-                value={rangeValue}
-                onChange={(value) => {
-                  if (value !== 'custom') setRange(value);
-                }}
-                options={RANGE_OPTIONS}
-                className={PHONE_FULL_SEGMENTS}
+            <SegmentedControl
+              ariaLabel="Time range"
+              value={rangeValue}
+              onChange={(value) => {
+                if (value !== 'custom') setRange(value);
+              }}
+              options={RANGE_OPTIONS}
+              className={PHONE_FULL_SEGMENTS}
+            />
+            <div className="w-full min-w-0 md:w-44">
+              <Select
+                aria-label="Principal"
+                size="sm"
+                value={filters.principal_id ?? ''}
+                options={principalOptions}
+                onChange={(value) =>
+                  navigate({
+                    search: (prev) => ({
+                      ...prev,
+                      principal_id: value || undefined,
+                    }),
+                  })
+                }
+                allLabel="All principals"
+                className="w-full"
               />
             </div>
-            <div className="flex w-full flex-wrap items-end gap-3 md:w-auto">
-              <div className="w-full min-w-0 sm:w-48">
-                <Field label="Principal">
-                  <Select
-                    size="sm"
-                    value={filters.principal_id ?? ''}
-                    options={principalOptions}
-                    onChange={(value) =>
-                      navigate({
-                        search: (prev) => ({
-                          ...prev,
-                          principal_id: value || undefined,
-                        }),
-                      })
-                    }
-                    allLabel="All principals"
-                    className="w-full"
-                  />
-                </Field>
-              </div>
+            <Button
+              size="md"
+              className={cx(
+                'hidden md:inline-flex shrink-0',
+                showDesktopCustomRange && 'bg-overlay-4',
+              )}
+              aria-expanded={showDesktopCustomRange}
+              onClick={() => setCustomRangeOpen((v) => !v)}
+            >
+              Custom range
+            </Button>
+            <div className="md:hidden">
               <TimeRangeBounds
                 since={filters.since}
                 until={filters.until}
@@ -572,10 +563,38 @@ function AuditPage() {
               />
             </div>
           </div>
+          <Button
+            data-testid="audit-refresh"
+            className="ml-auto hidden shrink-0 md:inline-flex"
+            iconLeft={<RefreshCw aria-hidden="true" />}
+            loading={refreshing}
+            onClick={refreshAudit}
+          >
+            {refreshing ? 'Refreshing...' : 'Refresh'}
+          </Button>
         </div>
+        {showDesktopCustomRange ? (
+          <div className="hidden md:flex flex-wrap items-end gap-3">
+            <TimeRangeBounds
+              since={filters.since}
+              until={filters.until}
+              onCommit={({ since, until }) => {
+                navigate({
+                  search: (prev) => ({
+                    ...prev,
+                    since,
+                    until,
+                    range: undefined,
+                  }),
+                  resetScroll: false,
+                });
+              }}
+            />
+          </div>
+        ) : null}
         <div className="flex min-h-7 flex-wrap items-center justify-between gap-2">
           <p
-            className="text-body text-text-muted"
+            className="text-caption tabular-nums text-text-muted"
             aria-live="polite"
             data-testid="audit-summary"
           >
@@ -619,9 +638,6 @@ function AuditPage() {
                   <span className="@4xl:hidden">Status</span>
                   <span className="hidden @4xl:inline">Request</span>
                 </TableHeadCell>
-                <TableHeadCell className={AUDIT_COLUMN_CLASS_NAMES[6]}>
-                  <span className="sr-only">Open</span>
-                </TableHeadCell>
               </tr>
             </TableHead>
             <tbody>
@@ -630,14 +646,14 @@ function AuditPage() {
                   <SkeletonRow
                     key={i}
                     className="h-10"
-                    cols={AUDIT_COLUMN_CLASS_NAMES.length}
+                    cols={AUDIT_COLUMN_CLASS_NAMES.length - 1}
                     cellClassNames={AUDIT_SKELETON_CELL_CLASS_NAMES}
-                    skeletonClassNames={AUDIT_SKELETON_CLASS_NAMES}
+                    skeletonClassNames={AUDIT_SKELETON_CLASS_NAMES.slice(0, -1)}
                   />
                 ))
               ) : emptyState ? (
                 <tr>
-                  <td colSpan={AUDIT_COLUMN_CLASS_NAMES.length}>
+                  <td colSpan={AUDIT_COLUMN_CLASS_NAMES.length - 1}>
                     {emptyState}
                   </td>
                 </tr>
@@ -649,14 +665,20 @@ function AuditPage() {
                   const category = auditCategory(parsed.name);
                   const actor = auditActorLabel(entry);
                   const actorKind = entry.actor_kind?.replaceAll('_', ' ');
-                  const time = formatTime(entry);
                   const action = humanizeAuditAction(parsed.name);
                   return (
                     <TableRow
                       key={key}
                       interactive
-                      className="has-[:focus-visible]:bg-overlay-3"
+                      tabIndex={0}
+                      className="has-[:focus-visible]:bg-overlay-3 focus-visible:bg-overlay-3 focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2"
                       onClick={() => setSelected(entry)}
+                      onKeyDown={(event) => {
+                        if (event.key === 'Enter' || event.key === ' ') {
+                          event.preventDefault();
+                          setSelected(entry);
+                        }
+                      }}
                     >
                       <TableCell className="whitespace-nowrap pr-4 text-text-muted tabular-nums">
                         <RelativeTime compact ts={eventTime(entry)} />
@@ -764,17 +786,6 @@ function AuditPage() {
                             </span>
                           ) : null}
                         </div>
-                      </TableCell>
-                      <TableCell className="py-1 text-right">
-                        <IconButton
-                          label={`Open ${action} entry from ${time}`}
-                          onClick={(event) => {
-                            event.stopPropagation();
-                            setSelected(entry);
-                          }}
-                        >
-                          <ChevronRight aria-hidden="true" />
-                        </IconButton>
                       </TableCell>
                     </TableRow>
                   );
