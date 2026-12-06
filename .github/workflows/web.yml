@@ -4,6 +4,11 @@ on:
   pull_request:
     paths:
       - 'web/**'
+      - 'scripts/check-web-ui.mjs'
+      - 'scripts/check-web-ui.test.mjs'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - '.claude/rules/web-ui.md'
       - '.github/workflows/web.yml'
       - '.github/actions/setup-web/**'
   push:
@@ -11,6 +16,11 @@ on:
       - master
     paths:
       - 'web/**'
+      - 'scripts/check-web-ui.mjs'
+      - 'scripts/check-web-ui.test.mjs'
+      - 'AGENTS.md'
+      - 'CLAUDE.md'
+      - '.claude/rules/web-ui.md'
       - '.github/workflows/web.yml'
       - '.github/actions/setup-web/**'
 
@@ -93,15 +103,21 @@ jobs:
             echo '::error::preview code found in dist/ (PRE-01)'
             exit 1
           fi
-      - name: Run lint and typecheck in parallel
+      - name: Run lint, UI governance guard, and typecheck in parallel
         run: |
           set -euo pipefail
           bun run --shell=bun lint &
           pid_lint=$!
+          bun run --shell=bun check:ui &
+          pid_ui=$!
+          bun test ../scripts/check-web-ui.test.mjs &
+          pid_ui_test=$!
           bun run --shell=bun typecheck &
           pid_tc=$!
           rc=0
           wait "$pid_lint" || rc=1
+          wait "$pid_ui" || rc=1
+          wait "$pid_ui_test" || rc=1
           wait "$pid_tc" || rc=1
           exit "$rc"
       - name: Run Vitest suite

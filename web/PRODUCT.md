@@ -8,45 +8,63 @@ web
 
 ## Users
 
-A team of several operators who run cc-lb together. They take turns watching the pool, and management work (issuing principal keys, editing upstreams, binding plugin chains) is spread across them, so the admin web must make state and recent changes legible to someone who did not make them.
+Two audiences share one admin-first console without splitting the product into separate apps or modes:
+
+- **Pool operators** who watch quota health, manage upstreams, principals, plugins, federation rules, and startup config across handoffs—state and recent changes must be legible to someone who did not make them.
+- **Workstation developers** onboarding local coding agents and SDKs through `/connect`, using either short-lived federated tokens or static proxy keys issued by operators.
 
 ## Product Purpose
 
-cc-lb is an Anthropic-compatible multi-principal reverse proxy. It pools upstream credentials (Claude subscriptions and API keys) and routes requests from many principals across them. The admin web is where operators see whether the pool is healthy and how its quota is being used, change its configuration, and decide how to spend subscription quota well.
+cc-lb is a self-hosted reverse proxy and load balancer for pooling API-key and subscription credentials across Anthropic, OpenAI (including Codex), Gemini (including Vertex), and xAI. See `../PRODUCT.md` and `../positioning.yml` for the authoritative provider capability matrix and native protocol boundaries.
 
-Success means an operator can, within seconds, answer: is anything down or about to run out, who is consuming what, and is the pool spending quota and cache efficiently.
+The embedded admin web is where operators verify pool health, inspect quota movement and cache efficiency, configure routing/federation/plugins, and onboard clients cleanly. Success means an operator can tell within seconds whether anything is degraded or nearing a limit, who is consuming quota, and whether subscription capacity is being spent efficiently.
 
 ## Operating Context
 
-- Primary jobs, in priority order as confirmed by the team:
-  1. Quota and usage monitoring: 5h / 7d / 7d_fable subscription windows, pool quota, per-upstream and per-principal consumption.
-  2. Configuration management: upstreams, principals and their proxy keys, plugin uploads and plugin chains, settings.
-  3. Cost optimization: use-it-or-lose-it subscription urgency, prompt-cache efficiency, keepalive.
-- Incident diagnosis through logs and audit exists but is secondary to the three jobs above.
-- Used on desktop and on mobile; both are first-class. Mobile use is real status checking away from the desk, not only an emergency fallback.
-- Routes: overview (`/`), upstreams, principals, logs (live tail), audit, plugins, settings.
-- Admin access is authenticated through configured admin auth providers (static token, OIDC, and similar) mapped to an admin identity; audit records who changed what.
+- Primary operator jobs, in priority order:
+  1. Quota and usage monitoring: provider subscription windows (`5h`, `7d`, `7d_fable`, `1mo`), pool quota, credits, and per-upstream / per-principal consumption.
+  2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, and startup settings.
+  3. Cost optimization: pace-relative subscription urgency, prompt-cache efficiency, and cache keepalive.
+- Incident diagnosis through live request logs and audit trails supports the jobs above.
+- Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; mobile status checking shows the same truth in a stacked layout (desktop-only setup stays centered in `/connect`, not mobile bottom tabs).
+- Routes:
+  - `/` (Overview)
+  - `/providers/$provider` (Provider overview)
+  - `/upstreams`
+  - `/principals`
+  - `/connect`
+  - `/federation`
+  - `/logs`
+  - `/audit`
+  - `/plugins`
+  - `/settings`
+- Admin access is authenticated through configured admin auth providers mapped to an admin identity; audit logs record who changed what.
 
 ## Capabilities and Constraints
 
-- Served as an embedded SPA by the Rust admin listener; the SPA asset routes are the only unauthenticated admin routes.
+- Served as an embedded SPA by the Rust admin listener; the admin SPA asset routes, `/healthz`, `/readyz`, `/admin/health`, and the separate Prometheus metrics listener are the only intentionally unauthenticated endpoints (see `../AGENTS.md`).
 - Stack: React 19, TanStack Router and Query, Tailwind CSS 4, Base UI, Recharts, Hanken Grotesk / Geist Mono.
-- Terminology to keep: upstream, principal, proxy key, pool, 5h window, 7d window, plugin chain, filter / shape slots, warm-up, keepalive.
+- Terminology to keep: upstream, principal, proxy key (never "API key" for downstream client credentials), pool, window (`5h`, `7d`, `7d_fable`, `1mo`), plugin chain, filter / shape slots, warm-up, keepalive, federation.
 
 ## Evidence on Hand
 
-- Existing visual system: `DESIGN.md` in this directory.
-- Prior QA and measurement evidence is maintained outside the public product record; do not fabricate customer-facing metrics.
-- No customer-facing marketing content, testimonials, or public metrics exist; do not fabricate them.
+- Visual system, component contracts, and per-route behavioral invariants: `DESIGN.md` in this directory.
+- Mechanical UI/doc/parity guard: `../scripts/check-web-ui.mjs` (`bun run check:ui`).
+- Prior QA evidence lives outside the public record; do not fabricate metrics or testimonials.
 
 ## Product Principles
 
-1. Usage over time first: how quota usage has moved and whether it will hit a limit before reset matter more than any single current value. Quota is always expressed as used, the same utilization Claude itself reports, so figures can be compared with Claude's own screens without conversion.
-2. Legible to the next operator: state, ownership, and recent changes must be understandable without context from whoever made them.
-3. Calm under pressure: dense but scannable; status color carries meaning, never decoration.
-4. Safe configuration: destructive or pool-affecting changes are explicit, reversible where possible, and confirmed.
-5. Same truth on every screen size: mobile shows the same facts in a different arrangement, not a reduced product.
-6. Any fleet size: a pool may have one upstream and one principal, or dozens of each. Every list works at both ends: short lists stay quiet, long lists can be searched, filtered and sorted, and the selected item's detail never gets pushed off screen by the list.
-7. Common path first, custom path on demand: an input flow (creating or connecting something) leads with the route almost every operator takes and keeps rare branches out of it. An option only some setups need (a custom upstream base URL, a non-default endpoint, an override) appears in that flow only when the operator opens it — a collapsed advanced section, an opt-in link, a separate step — and never sits beside the default path as an equal. This hides inputs, never state: a detail or settings view always shows the value in effect, defaults included (e.g. "Anthropic (default)" with a quiet Change), because the operator must always be able to see where traffic goes and what is configured.
-8. One intent, one path: affordances that start the same job converge on a single flow; the product never forks one intent into near-duplicate paths that split its guidance from its action. Distinct surfaces may each offer the entry point — a header button, an empty state, the command palette — but none may become a second, shallower version of the flow. When two affordances would teach or start the same thing — e.g. a "Don't have a key?" link and a "Create an API key" action that both explain key creation — they merge into a single path that carries the whole job, guidance and action together.
-9. Limited, never silent: when a credential's permissions limit a feature, the view names the mode the feature is in (e.g. reported vs. estimated) as a status, not as plain text, and a degraded mode carries one short nudge in "do X → get Y" form that leads to the full mode. A feature never quietly shows defaults, zeros or nothing in place of data it cannot get.
+1. **Usage over time first:** how quota moved and whether it will hit a limit before reset matter more than a single snapshot. Quota is always expressed as `N% used`, matching provider screens without conversion.
+2. **Legible to the next operator:** state, ownership, and recent changes remain clear without context from whoever made them.
+3. **Calm under pressure:** dense and scannable; status colors carry meaning, never decoration.
+4. **Safe configuration:** destructive or pool-affecting changes are explicit, reversible where possible (immediate apply + Undo toast), and confirmed (`ConfirmDialog`).
+5. **Same truth on every screen size:** mobile rearranges content structurally (`390px`, `768px`, `1440px`) rather than dropping facts or clipping tables.
+6. **Any fleet size:** short lists stay quiet (toolbars appear only from 8 items); long lists support search, filter, sort, and keyboard navigation without pushing detail off screen.
+7. **Common path first, custom path on demand:** forms lead with the default path and move rare overrides into collapsed disclosures—while detail and settings views still show effective defaults clearly (e.g. provider default with a quiet `Change`).
+8. **One intent, one path:** entry points may appear in multiple places (header, empty state, `⌘K`), but every affordance starting the same job converges on one full flow instead of shallow forks.
+9. **Limited, never silent:** degraded or permission-restricted modes name their active mode as a status with one short `"do X → get Y"` nudge; missing data never silently renders zeros.
+10. **Zero clutter & on-demand disclosure:** never print self-evident subtitles, repeated default states (`Active`, `Any model`, `No limits`, `Inherited from server`), internal `rev N` tokens in table/list rows, or standing explanatory prose. Keep real operational state, nudges, errors, and destructive confirmations visible; move explanations into `<HelpIcon>` or `<Hint>` popovers.
+11. **Subtraction requires recomposition:** removing headings, subtitles, or banners is incomplete if it leaves orphan controls or dead whitespace. Re-anchor remaining controls to the container they scope and re-verify both `1440px` and `390px`.
+12. **Exception-first banners:** never stack multiple banners or render info/success/warning chrome on pristine, healthy views. Reserve top banners for real errors, conflicts, or restart-required drift; place routine metadata in compact inline status strips and operational-risk caveats in `<HelpIcon tone="warn">` until edited.
+13. **Inline edit before modal; mode-aware validation:** edit single-value overrides (`Proxy origin`, `Allowed upstreams`) inline rather than opening a modal or extra section, and validate inputs per active protocol contract (e.g., Static keys allow plain HTTP LAN hosts; `cc-lb-auth` Federation requires HTTPS or loopback HTTP).
+14. **No restating visible data:** reject summary or triage cards that merely repeat fields already visible on the same screen or drawer.

@@ -1,0 +1,217 @@
+import { afterEach, describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { runWebUiChecks } from './check-web-ui.mjs';
+
+const tempDirs = [];
+
+function createValidRepoFixture() {
+  const root = mkdtempSync(path.join(tmpdir(), 'cc-lb-web-ui-test-'));
+  tempDirs.push(root);
+
+  const write = (rel, content) => {
+    const abs = path.join(root, rel);
+    mkdirSync(path.dirname(abs), { recursive: true });
+    writeFileSync(abs, content, 'utf8');
+  };
+
+  write('CLAUDE.md', '@AGENTS.md\n');
+  write(
+    'AGENTS.md',
+    'Read `web/PRODUCT.md` and `web/DESIGN.md`. Run `cd web && bun run check:ui`.\n',
+  );
+  write(
+    '.claude/rules/web-ui.md',
+    '---\npaths:\n  - "web/**"\n---\n\nRead `web/PRODUCT.md` and `web/DESIGN.md`.\n',
+  );
+  write(
+    'web/PRODUCT.md',
+    '# Product\n<!-- impeccable:product-schema 1 -->\nRoutes: `/`, `/connect`\n',
+  );
+  write(
+    'web/DESIGN.md',
+    [
+      '---',
+      'name: cc-lb Admin Web',
+      'colors:',
+      '  bg: "#161719"',
+      '---',
+      '',
+      '# Design',
+      'See `src/components/ui/Select.tsx` for `/` and `/connect`.',
+      '',
+    ].join('\n'),
+  );
+  write(
+    'web/src/index.css',
+    '@layer base {\n  :root,\n  :root[data-theme="dark"] {\n    --color-bg: #161719;\n  }\n}\n',
+  );
+  write('web/src/routes/index.tsx', 'export const Route = {};\n');
+  write('web/src/routes/connect.tsx', 'export const Route = {};\n');
+  write(
+    'web/src/components/ui/Select.tsx',
+    'export function Select() { return <select />; }\n',
+  );
+  write(
+    'web/src/components/Example.tsx',
+    'import { Select } from "./ui/Select";\nexport function Example() { return <Select />; }\n',
+  );
+
+  return { root, write };
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+describe('check-web-ui', () => {
+  test('passes on valid harness routing, doc/token/route parity, and Select component usage', () => {
+    const { root } = createValidRepoFixture();
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
+  });
+
+  test('catches tampered CLAUDE.md, @import in web-ui rule, and duplicate web/AGENTS.md', () => {
+    const { root, write } = createValidRepoFixture();
+    write('CLAUDE.md', '# extra prose\n@AGENTS.md\n');
+    write(
+      '.claude/rules/web-ui.md',
+      '---\npaths:\n  - "web/**"\n---\n@AGENTS.md\n',
+    );
+    write('web/AGENTS.md', 'duplicate\n');
+
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes('CLAUDE.md'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('@import/@AGENTS.md'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('web/AGENTS.md'))).toBe(true);
+  });
+
+  test('catches color drift, dead src/ doc paths, stale scope, and missing route docs', () => {
+    const { root, write } = createValidRepoFixture();
+    write(
+      'web/DESIGN.md',
+      [
+        '---',
+        'colors:',
+        '  bg: "#000000"',
+        '---',
+        'Broken `src/does-not-exist.tsx` for `/` only.',
+      ].join('\n'),
+    );
+    write(
+      'web/PRODUCT.md',
+      '# Product\n<!-- impeccable:product-schema 1 -->\nAnthropic-compatible proxy. Routes: `/`.\n',
+    );
+
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes('color "bg"'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('non-existent path'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('Anthropic-compatible'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('`/connect`'))).toBe(true);
+  });
+
+  test('catches banned TSX/class anti-patterns, ignores apostrophes/comments, and honors JSX ui-check-ignore', () => {
+    const { root, write } = createValidRepoFixture();
+    write(
+      'web/src/components/CleanAfterApostrophe.tsx',
+      [
+        'export function CleanAfterApostrophe() {',
+        '  const rx = /^([\'"])([\\s\\S]*)\\1$/;',
+        '  return (',
+        '    <div data-rx={String(rx)}>',
+        "      <p>What you'll see shouldn't desync</p>",
+        '      {/* text-red-500 font-bold inside JSX comment must not fail */}',
+        '      {/* text-red-500',
+        '         multiline comment after apostrophe */}',
+        '    </div>',
+        '  );',
+        '}',
+      ].join('\n'),
+    );
+    write(
+      'web/src/components/Bad.tsx',
+      [
+        '// font-bold in a comment must not fail',
+        'export function Bad() {',
+        '  return (',
+        '    <div>',
+        '      <h1 className="font-bold text-[11px] text-red-500">Bad</h1>',
+        '      <select className="disabled:opacity-50 focus:ring-2" />',
+        '      {/* ui-check-ignore: intentional visual test */}',
+        '      <span className="text-2xs">Ignored</span>',
+        '    </div>',
+        '  );',
+        '}',
+      ].join('\n'),
+    );
+
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes('CleanAfterApostrophe.tsx'))).toBe(false);
+    expect(res.errors.some((e) => e.includes('[banned-raw-h1]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-heavy-weight]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-text-11px]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-raw-palette]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-native-select]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-disabled-opacity]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-focus-ring]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('[banned-text-2xs]'))).toBe(false);
+    expect(res.errors.some((e) => e.includes('Bad.tsx:1 '))).toBe(false);
+  });
+
+  test('catches hex literals and raw white/black classes while allowing danger-solid text-white in primitives.tsx', () => {
+    const { root, write } = createValidRepoFixture();
+    write(
+      'web/src/components/ui/primitives.tsx',
+      [
+        'export function DangerButton() {',
+        '  return <button className="bg-danger-solid border border-danger-solid text-white">Delete</button>;',
+        '}',
+      ].join('\n'),
+    );
+    write(
+      'web/src/components/HexViolation.tsx',
+      [
+        '// #fff and text-white inside comments must not fail',
+        'export function HexViolation() {',
+        '  return (',
+        '    <div className="text-[#fff] text-white" style={{ color: "#123456" }}>',
+        '      {/* ui-check-ignore: explicit fixture override */}',
+        '      <span className="bg-[#000]" />',
+        '    </div>',
+        '  );',
+        '}',
+      ].join('\n'),
+    );
+
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.startsWith('src/components/ui/primitives.tsx'))).toBe(false);
+    expect(res.errors.some((e) => e.includes('HexViolation.tsx:4 [banned-hex-color]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('HexViolation.tsx:4 [banned-raw-white-black]'))).toBe(
+      true,
+    );
+    expect(res.errors.some((e) => e.includes('HexViolation.tsx:6'))).toBe(false);
+
+    write(
+      'web/src/components/ui/primitives.tsx',
+      [
+        'export function DangerButton() {',
+        '  return <button className="bg-danger-solid text-white bg-white">Bad</button>;',
+        '}',
+      ].join('\n'),
+    );
+    const resPrimitivesBad = runWebUiChecks(root);
+    expect(resPrimitivesBad.ok).toBe(false);
+    expect(
+      resPrimitivesBad.errors.some((e) => e.includes('primitives.tsx:2 [banned-raw-white-black]')),
+    ).toBe(true);
+  });
+});
