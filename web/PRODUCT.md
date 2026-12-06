@@ -42,7 +42,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
 
 ## Capabilities and Constraints
 
-- Served as an embedded SPA by the Rust admin listener; SPA asset routes, `/healthz`, `/readyz`, and `/admin/health` are the only unauthenticated endpoints.
+- Served as an embedded SPA by the Rust admin listener; the admin SPA asset routes, `/healthz`, `/readyz`, `/admin/health`, and the separate Prometheus metrics listener are the only intentionally unauthenticated endpoints (see `../AGENTS.md`).
 - Stack: React 19, TanStack Router and Query, Tailwind CSS 4, Base UI, Recharts, Hanken Grotesk / Geist Mono.
 - Terminology to keep: upstream, principal, proxy key (never "API key" for downstream client credentials), pool, window (`5h`, `7d`, `7d_fable`, `1mo`), plugin chain, filter / shape slots, warm-up, keepalive, federation.
 

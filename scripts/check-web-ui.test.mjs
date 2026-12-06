@@ -165,4 +165,53 @@ describe('check-web-ui', () => {
     expect(res.errors.some((e) => e.includes('[banned-text-2xs]'))).toBe(false);
     expect(res.errors.some((e) => e.includes('Bad.tsx:1 '))).toBe(false);
   });
+
+  test('catches hex literals and raw white/black classes while allowing danger-solid text-white in primitives.tsx', () => {
+    const { root, write } = createValidRepoFixture();
+    write(
+      'web/src/components/ui/primitives.tsx',
+      [
+        'export function DangerButton() {',
+        '  return <button className="bg-danger-solid border border-danger-solid text-white">Delete</button>;',
+        '}',
+      ].join('\n'),
+    );
+    write(
+      'web/src/components/HexViolation.tsx',
+      [
+        '// #fff and text-white inside comments must not fail',
+        'export function HexViolation() {',
+        '  return (',
+        '    <div className="text-[#fff] text-white" style={{ color: "#123456" }}>',
+        '      {/* ui-check-ignore: explicit fixture override */}',
+        '      <span className="bg-[#000]" />',
+        '    </div>',
+        '  );',
+        '}',
+      ].join('\n'),
+    );
+
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.startsWith('src/components/ui/primitives.tsx'))).toBe(false);
+    expect(res.errors.some((e) => e.includes('HexViolation.tsx:4 [banned-hex-color]'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('HexViolation.tsx:4 [banned-raw-white-black]'))).toBe(
+      true,
+    );
+    expect(res.errors.some((e) => e.includes('HexViolation.tsx:6'))).toBe(false);
+
+    write(
+      'web/src/components/ui/primitives.tsx',
+      [
+        'export function DangerButton() {',
+        '  return <button className="bg-danger-solid text-white bg-white">Bad</button>;',
+        '}',
+      ].join('\n'),
+    );
+    const resPrimitivesBad = runWebUiChecks(root);
+    expect(resPrimitivesBad.ok).toBe(false);
+    expect(
+      resPrimitivesBad.errors.some((e) => e.includes('primitives.tsx:2 [banned-raw-white-black]')),
+    ).toBe(true);
+  });
 });

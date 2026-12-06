@@ -119,7 +119,7 @@ cc-lb admin is an instrument cluster for a multi-provider quota pool. Readabilit
 
 ## 2. Colors, Severity & Data Semantics
 
-Night (`:root`, `[data-theme="dark"]`) is default; Day (`[data-theme="light"]`, or `system` matching OS light) swaps surfaces cleanly (`src/index.css`). Never use raw Tailwind palette classes (`text-red-*`, `zinc-*`) or hex literals in TSX; use semantic tokens (`*-text` for text contrast, `/12` for badge fills).
+Night (`:root`, `[data-theme="dark"]`) is default; Day (`[data-theme="light"]`, or `system` matching OS light) swaps surfaces cleanly (`src/index.css`). Never use raw Tailwind palette classes (`text-red-*`, `zinc-*`, `text-white` except `text-white` on `danger-solid` in `src/components/ui/primitives.tsx`) or hex literals in TSX; use semantic tokens (`*-text` for text contrast, `/12` for badge fills).
 
 - **Contrast floor (WCAG AA)**: `text` ≥ 13:1, `text-muted` ≥ 6.9:1, `text-faint` ≥ 5.4:1; `accent-text`, `warn-text`, `danger-text` ≥ 4.5:1 across ground, panels, `/12` fills, and `bg-selected`; white on `danger-solid` ≥ 5.2:1; `border-strong` ≥ 3:1; `text-disabled` intentionally ~2.9:1.
 - **Accent discipline**: silver with a faint blue whisper (night) / deep ink (day). Reserved strictly for the brand lane, **one `primary` button per view**, focus outlines, switch "on" tracks, active tab underlines, accent badges, and links (`accent-text`). Never on KPI lines, sparklines, chart series, card fills, or selection highlights. Live/connected indicators use green `traffic-success` tokens (`ok`), never accent.
@@ -225,7 +225,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 
 - **`/upstreams` (`src/routes/upstreams.tsx`, `src/components/upstreams/`)**:
   - `EntityList` (sort `Needs attention first`: terminal OAuth reconnect nudges → danger → warn → healthy → disabled) + `DetailPane`. Every `DetailSection` follows `[Title + Status/Help left / Action right]`.
-  - List rows: two lines, right peak `%` (omitted for API keys) + fixed 3-col window facts (`5h`, `7d`, `Fable`) or Gemini `Stale`/group placeholders + OpenAI whole `Coins` balance.
+  - List rows: two lines, right peak `%` (omitted for API keys) + provider-specific window facts (`ROW_WINDOWS_BY_PROVIDER`): Anthropic (`5h`, `7d`, `Fable`), OpenAI (`5h`, `7d`, plus whole `Coins` balance), xAI (`XAI_QUOTA_WINDOWS`: weekly `7d` and monthly `1mo`), and Gemini (4 windows with `Stale`/group placeholders).
   - OAuth detail: notices → **Quota** (`LimitResetAction`: coupon confirmation modal preserves positive owned inventory even if temporarily unusable; compact table layout with Fable qualitative giveback `Fable portion restored`, collapsed Details, inline single polite `status` guidance notice, History drawer preserves overlay focus) + **Quota history** (plus 96px Credits subchart for OpenAI) → **Recent requests** → **Credential** (3-col grid) + collapsible **Account metadata** (refresh button in `headerAction`, no empty `min-h-36`) → full-width **Warm-up** (`WarmupCardMinimal`: shared `HelpIcon`, no duplicate `!warmup_enabled` banner or `min-h-12` gap; single status story + action + drawer). API-key detail swaps Quota/Credential for **API usage** (`Get reported usage` in `action`, plain-text tooltip without buttons) + **Access** (`Endpoint` inline/Change, `Workspace`, `Usage data`).
 
 - **`/principals` (`src/routes/principals.tsx`, `src/components/principals/`)**:

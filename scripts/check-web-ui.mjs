@@ -27,7 +27,11 @@ const ALLOW_2XS_FILES = new Set(['src/components/layout/Sidebar.tsx']);
 
 const IGNORE_COMMENT_RE = /(?:\/\/|\/\*)\s*ui-check-ignore:\s*\S/;
 const PALETTE_COLOR_RE =
-  /\b(?:text|bg|border|fill|stroke)-(?:red|amber|orange|yellow|green|emerald|blue|sky|indigo|purple|pink|rose|zinc|slate|gray|neutral|stone)-\d+\b/;
+  /\b(?:text|bg|border|fill|stroke|ring|outline|divide|from|to|via|accent|decoration|shadow|caret)-(?:red|amber|orange|yellow|lime|green|emerald|teal|cyan|sky|blue|indigo|violet|purple|fuchsia|pink|rose|zinc|slate|gray|neutral|stone)-\d+\b/;
+const RAW_WHITE_BLACK_RE =
+  /\b(?:text|bg|border|fill|stroke|ring|outline|divide|from|to|via)-(?:white|black)\b/;
+const HEX_COLOR_RE =
+  /(?:^|[\s"'`(\[,:=])#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})(?=[\s"'`)\],;/]|$)/;
 
 const BANNED_CLASS_RULES = [
   {
@@ -60,6 +64,22 @@ const BANNED_CLASS_RULES = [
     name: 'banned-raw-palette',
     re: PALETTE_COLOR_RE,
     hint: 'Use semantic theme tokens instead of raw Tailwind palette classes.',
+  },
+  {
+    name: 'banned-raw-white-black',
+    re: RAW_WHITE_BLACK_RE,
+    allowLine: (line, relPath) =>
+      relPath === 'src/components/ui/primitives.tsx' &&
+      line.includes('bg-danger-solid') &&
+      !/\b(?:bg|border|fill|stroke|ring|outline|divide|from|to|via)-(?:white|black)\b|\btext-black\b/.test(
+        line,
+      ),
+    hint: 'Use semantic theme tokens instead of raw white/black palette classes (only text-white on danger-solid in primitives.tsx is allowed).',
+  },
+  {
+    name: 'banned-hex-color',
+    re: HEX_COLOR_RE,
+    hint: 'Use semantic theme tokens from src/index.css instead of hex color literals in TSX/TS.',
   },
 ];
 
@@ -100,6 +120,7 @@ function reportCompiledPatternHits({
   rawLines,
   re,
   lineRe = re,
+  allowLine,
   relPath,
   ruleName,
   hint,
@@ -112,7 +133,7 @@ function reportCompiledPatternHits({
     const line = rawLines[i];
     if (isStandaloneCommentLine(line) || IGNORE_COMMENT_RE.test(line)) continue;
     if (!lineRe.test(line)) continue;
-    if (hasIgnoreComment(rawLines, i)) {
+    if (hasIgnoreComment(rawLines, i) || allowLine?.(line, relPath)) {
       ignored += 1;
     } else {
       errors.push(`${relPath}:${i + 1} [${ruleName}] ${hint}`);
@@ -314,6 +335,7 @@ function checkWebSourceStatic(rootDir, errors) {
         compiled,
         rawLines,
         re: rule.re,
+        allowLine: rule.allowLine,
         relPath,
         ruleName: rule.name,
         hint: rule.hint,
