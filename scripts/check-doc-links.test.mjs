@@ -71,14 +71,21 @@ describe('checkDocLinks', () => {
   test('fails when site pages or non-source docs hardcode a stale release/install version', () => {
     const dir = makeTempRepo({
       'Cargo.toml': '[workspace.package]\nversion = "2.2.1"\n',
-      'site/src/content/docs/getting-started/install.md':
-        '---\ntitle: Install\n---\n\ndocker pull ghcr.io/isac322/cc-lb:v1.0.1\n',
+      'site/src/content/docs/getting-started/install.md': [
+        '---',
+        'title: Install',
+        '---',
+        '',
+        'docker pull ghcr.io/isac322/cc-lb:v1.0.1',
+        'https://github.com/isac322/cc-lb/releases/tag/cc-lb-v1.0.1',
+        'https://github.com/isac322/cc-lb/releases/download/cc-lb-v2.2.1/cc-lb-v2.2.1-x86_64-unknown-linux-musl.tar.gz',
+      ].join('\n'),
     });
     try {
       const { failures } = checkDocLinks({ repoRoot: dir });
-      expect(failures.length).toBe(1);
-      expect(failures[0]).toContain("version '1.0.1'");
-      expect(failures[0]).toContain("version '2.2.1'");
+      expect(failures.length).toBe(2);
+      expect(failures[0]).toContain("container image tag version '1.0.1'");
+      expect(failures[1]).toContain("GitHub release tag URL version '1.0.1'");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

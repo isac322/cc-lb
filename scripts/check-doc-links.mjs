@@ -254,7 +254,7 @@ function checkSiteVersionLiterals(repoRoot, workspaceVersion, failures) {
     },
     {
       label: 'GitHub release tag URL',
-      regex: /\/releases\/(?:tag|download)\/v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g,
+      regex: /\/releases\/(?:tag|download)\/(?:cc-lb-)?v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)/g,
     },
     {
       label: 'release archive filename',

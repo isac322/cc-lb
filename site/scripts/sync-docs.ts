@@ -99,10 +99,34 @@ function takeSections(source: string, wanted: string[]): string {
   return sections.join('\n').replace(/\n{3,}/g, '\n\n').trim();
 }
 
+function splitMarkdownTargetAndTitle(rawInside: string): { target: string; trailingTitle: string } {
+  const trimmed = rawInside.trim();
+  if (trimmed.startsWith('<')) {
+    const closeAngle = trimmed.indexOf('>');
+    if (closeAngle !== -1) {
+      return {
+        target: trimmed.slice(1, closeAngle),
+        trailingTitle: trimmed.slice(closeAngle + 1),
+      };
+    }
+  }
+  const spaceMatch = trimmed.match(/\s/);
+  if (!spaceMatch || spaceMatch.index === undefined) {
+    return { target: trimmed, trailingTitle: '' };
+  }
+  return {
+    target: trimmed.slice(0, spaceMatch.index),
+    trailingTitle: trimmed.slice(spaceMatch.index),
+  };
+}
+
 function rewriteLinks(body: string, sourcePath: string, repoRoot = root): string {
-  return body.replace(/\]\(([^)]+)\)/g, (match, target: string) => {
-    if (/^(?:https?:|mailto:|#|\/)/.test(target)) return match;
-    const [rawPath, fragment] = target.split('#', 2);
+  return body.replace(/\]\(([^)]+)\)/g, (match, rawInside: string) => {
+    const { target, trailingTitle } = splitMarkdownTargetAndTitle(rawInside);
+    if (!target || /^(?:https?:|mailto:|tel:|#|\/)/.test(target)) return match;
+    const hashIndex = target.indexOf('#');
+    const rawPath = hashIndex === -1 ? target : target.slice(0, hashIndex);
+    const fragment = hashIndex === -1 ? undefined : target.slice(hashIndex + 1);
     const decodedPath = decodeURIComponent(rawPath);
     const repoPath = normalize(posix.join(posix.dirname(sourcePath), decodedPath)).replace(/^\.\//, '');
     if (!existsSync(resolve(repoRoot, repoPath))) {
@@ -110,8 +134,8 @@ function rewriteLinks(body: string, sourcePath: string, repoRoot = root): string
         `Sync source ${sourcePath} has broken relative link "${target}" (missing ${repoPath})`,
       );
     }
-    const suffix = fragment ? `#${fragment}` : '';
-    return `](https://github.com/isac322/cc-lb/blob/master/${repoPath}${suffix})`;
+    const suffix = fragment !== undefined ? `#${fragment}` : '';
+    return `](https://github.com/isac322/cc-lb/blob/master/${repoPath}${suffix}${trailingTitle})`;
   });
 }
 

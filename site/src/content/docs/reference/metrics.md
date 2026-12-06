@@ -82,4 +82,4 @@ Routing traces record the selected tier, formula version, warning multiplier, an
 
 - `cclb_federation_exchange_total{outcome}` counts RFC 7523 `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` exchange outcomes (`issued` or bounded error outcome labels).
 - `cclb_federation_exchange_audit_suppressed_total` counts suppressed rate-limited failure audit writes.
-- `cclb_federation_exchange_outcome_audit_dropped_total{reason}` counts dropped exchange outcome audit rows (`storage_error`, `timeout`, `shutdown_timeout`).
+- `cclb_federation_exchange_outcome_audit_dropped_total{reason}` counts dropped exchange outcome audit rows (`storage_error`, `timeout`, `shutdown_timeout`, `queue_full`, `shutting_down`).
