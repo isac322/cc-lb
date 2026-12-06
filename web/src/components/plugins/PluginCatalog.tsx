@@ -299,6 +299,7 @@ export function PluginCatalog({
                           className={`${PLUGIN_ROW_GEOMETRY_CLASS} border-b border-row last:border-b-0 transition-colors cursor-pointer hover:bg-hover-bg focus-visible:outline-2 focus-visible:outline-accent focus-visible:-outline-offset-2`}
                           onClick={() => onSelectPlugin(p.id)}
                           onKeyDown={(e) => {
+                            if (e.target !== e.currentTarget) return;
                             if (e.key === 'Enter' || e.key === ' ') {
                               e.preventDefault();
                               onSelectPlugin(p.id);

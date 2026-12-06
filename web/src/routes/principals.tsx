@@ -1231,6 +1231,7 @@ function LimitsEditor({
                   }
                 >
                   <BaseNumberField.Input
+                    aria-label="Window (sec)"
                     className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                   />
                 </BaseNumberField.Root>

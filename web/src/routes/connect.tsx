@@ -561,10 +561,12 @@ function ConnectPage() {
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <button
                 type="button"
+                aria-expanded={showAdvanced}
                 onClick={() => setShowAdvanced((v) => !v)}
                 className="inline-flex items-center gap-1.5 max-md:min-h-10 text-caption font-medium text-text-muted hover:text-text"
               >
                 <ChevronDown
+                  aria-hidden="true"
                   className={cx(
                     'h-3.5 w-3.5 transition-transform',
                     showAdvanced && 'rotate-180',
