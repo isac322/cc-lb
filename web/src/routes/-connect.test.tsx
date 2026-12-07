@@ -522,6 +522,7 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
   expect(
     screen.getByText('Selected issuer has no enabled mapping rule'),
   ).toBeDefined();
+  expect(screen.queryByText('Claude Code prompt')).toBeNull();
   await user.click(
     screen.getByRole('combobox', { name: 'Federation auth mode' }),
   );

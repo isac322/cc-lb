@@ -2501,7 +2501,12 @@ impl ResponsesWebSocketGateway {
                         .strip_ingress_headers_with_extra(&mut fallback, &self.strip_proxy_headers);
                     fallback
                 },
-                |(_, request)| request.headers.clone(),
+                |(_, request)| {
+                    let mut shaped = request.headers.clone();
+                    self.lifecycle
+                        .strip_ingress_headers_with_extra(&mut shaped, &self.strip_proxy_headers);
+                    shaped
+                },
             );
         Ok(PreparedWsConnectJob {
             lifecycle: self.lifecycle.clone(),
@@ -2597,10 +2602,13 @@ impl ResponsesWebSocketGateway {
             )
         };
         let shape_started = std::time::Instant::now();
+        let mut sanitized_headers = self.headers.clone();
+        self.lifecycle
+            .strip_ingress_headers_with_extra(&mut sanitized_headers, &self.strip_proxy_headers);
         let mut request = self.lifecycle.shape_websocket_frame_with_surface(
             &auth,
             WebSocketIngress {
-                headers: &self.headers,
+                headers: &sanitized_headers,
                 frame: &frame,
                 query: self.query.as_deref(),
             },

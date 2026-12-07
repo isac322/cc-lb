@@ -511,9 +511,10 @@ impl FederationStore for PostgresStorage {
             .await
             .map_err(map_sqlx_error)?;
         if result.rows_affected() > 0 {
+            crate::adapter::meta::lock_meta_value(&mut tx, "federation_unlink_seq").await?;
             sqlx::query(
-                "INSERT INTO meta_v1 (key, value) VALUES ('federation_unlink_seq', '1') \
-                 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(meta_v1.value AS BIGINT) + 1 AS TEXT)",
+                "INSERT INTO meta (key, value) VALUES ('federation_unlink_seq', '1') \
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(meta.value AS BIGINT) + 1 AS TEXT)",
             )
             .execute(&mut *tx)
             .await
@@ -822,7 +823,7 @@ impl FederationStore for PostgresStorage {
             hasher.update(ret.to_le_bytes());
         }
         let unlink_seq = sqlx::query_scalar::<_, String>(
-            "SELECT value FROM meta_v1 WHERE key = 'federation_unlink_seq'",
+            "SELECT value FROM meta WHERE key = 'federation_unlink_seq'",
         )
         .fetch_optional(&self.pool)
         .await

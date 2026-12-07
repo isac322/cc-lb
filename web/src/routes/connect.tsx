@@ -751,7 +751,12 @@ function ConnectPage() {
           </div>
         )}
 
-        {!federationBlocked ? (
+        {!federationBlocked &&
+        !(
+          authKind === 'federation' &&
+          hasWorkingFederation &&
+          !selectedIssuerHasEnabledRule
+        ) ? (
           <div className="space-y-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
               <div className="min-w-0 flex-1">
