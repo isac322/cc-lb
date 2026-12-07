@@ -759,7 +759,7 @@ async fn inspect_with_wasmtime(
 
 fn supported_slots_from_inspection(inspection: &ModuleInspection) -> Vec<PluginSlotKind> {
     let mut slots = BTreeSet::new();
-    for hook in inspection.hook_versions.keys() {
+    for (hook, _) in inspection.entrypoint_versions.keys() {
         match hook {
             HookKind::Filter => {
                 slots.insert(PluginSlotKind::Router);

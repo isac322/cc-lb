@@ -197,8 +197,12 @@ mod provider_request_shaper {
 The generated exports are `cc_lb_shape_anthropic` and `cc_lb_shape_openai`;
 metadata keys use the matching hook/provider form, such as `shape_anthropic`
 and `shape_openai`. Filter handlers use `wire = 3` (`v3::FilterRequest` with
-native cache pricing context and `v2::FilterResponse`); shape,
-buffered-response, SSE, Realtime/Live frame, and Gemini envelope handlers use
+native cache pricing context and `v2::FilterResponse`). Shape handlers support
+both `wire = 2` (`v2::ShapeRequest` → `v2::ShapeResponse`) and `wire = 3`
+(`v3::ShapeRequest` → `v3::ShapeResponse::{Passthrough, Shaped { url, method, headers, body: Option<Box<[u8]>>, response_transform }}`
+with `v3::ResponseTransformDirective::{Default, Bypass}`, letting plugins avoid
+copying unchanged request bodies or bypass response/SSE hooks per request).
+Buffered-response, SSE, Realtime/Live frame, and Gemini envelope handlers use
 `wire = 2` (`v2::*` request types carrying `Upstream` and `UpstreamIdentity`).
 For Gemini OAuth Code Assist requests, a provider-qualified shape plugin may
 also declare `shape_envelope_gemini` with `provider = "gemini"` and `wire = 2`.
@@ -266,11 +270,11 @@ cc-lb supports two plugin slot kinds. A wasm artifact may implement one or more 
 |---|---|---|---|---|
 | `filter` | `cc_lb_filter_{anthropic,openai,gemini}` | `v3::FilterRequest` | `v2::FilterResponse` | Keep or reject upstream candidates. |
 | `filter` (xAI) | `cc_lb_filter_xai` | `v3::FilterRequest` | `v2::FilterResponse` | Keep or reject xAI upstream candidates. |
-| `shape` | `cc_lb_{shape,transform_response,transform_sse_event,transform_realtime_frame}_{anthropic,openai,gemini}`<br>`cc_lb_shape_envelope_gemini` | `v2::ShapeRequest`<br>`v2::TransformResponseRequest`<br>`v2::TransformSseEventRequest`<br>`v2::TransformRealtimeFrameRequest`<br>`v2::ShapeEnvelopeGeminiRequest` | `v2::ShapeResponse`<br>`v2::TransformResponseResult`<br>`v2::TransformSseEventResult`<br>`v2::TransformRealtimeFrameResult`<br>`v2::ShapeEnvelopeGeminiResponse` | Provider-specific request, response, streaming, and frame processing. |
+| `shape` | `cc_lb_{shape,transform_response,transform_sse_event,transform_realtime_frame}_{anthropic,openai,gemini}`<br>`cc_lb_shape_envelope_gemini` | `v2::ShapeRequest` or `v3::ShapeRequest`<br>`v2::TransformResponseRequest`<br>`v2::TransformSseEventRequest`<br>`v2::TransformRealtimeFrameRequest`<br>`v2::ShapeEnvelopeGeminiRequest` | `v2::ShapeResponse` or `v3::ShapeResponse`<br>`v2::TransformResponseResult`<br>`v2::TransformSseEventResult`<br>`v2::TransformRealtimeFrameResult`<br>`v2::ShapeEnvelopeGeminiResponse` | Provider-specific request, response, streaming, and frame processing (`wire = 3` adds `Passthrough` and `ResponseTransformDirective::Bypass`). |
 
-Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the existing wire versions. The Responses WebSocket route forwards native xAI frames unchanged and does not invoke these shape or transform hooks.
+Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the same per-hook wire versions (`wire = 2` or `wire = 3` for `shape`; `wire = 2` for response/SSE/frame hooks). The Responses WebSocket route forwards native xAI frames unchanged and does not invoke these shape or transform hooks.
 
-Before encoding V3 filter (`v3::FilterRequest`) and V2 shape (`v2::ShapeRequest`)
+Before encoding V3 filter (`v3::FilterRequest`) and V2/V3 shape (`v2::ShapeRequest` / `v3::ShapeRequest`)
 requests, the host removes:
 
 - Query segments whose parameter name is `key`, case-insensitively (other
@@ -290,7 +294,7 @@ requests, the host removes:
   from each `Cookie` value, and a `Cookie` header whose crumbs were all removed
   is omitted.
 
-Ingress sanitization leaves outbound headers returned by a V2 shape hook intact
+Ingress sanitization leaves outbound headers returned by a V2/V3 shape hook intact
 (for example, `CF-Access-Client-Id` / `CF-Access-Client-Secret` for a Cloudflare
 Access-protected upstream gateway), while shape output filtering (hop-by-hop
 headers, `host`, `content-length`, and host-owned provider credential headers),
@@ -512,7 +516,7 @@ The host exposes its supported versions through
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3`; shape-family hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
+All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
 
 Admission rejects a plugin when the declared hook version is not in the host's
 supported list. This rejection happens before the plugin is persisted into a

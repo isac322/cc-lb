@@ -11,7 +11,7 @@ the common PDK path.
 
 ## What This Crate Provides
 
-- Hook wire types under `cc_lb_plugin_wire::v2` (shape-family & filter response types) and `v3` (`FilterRequest` + native cache pricing context).
+- Hook wire types under `cc_lb_plugin_wire::v2` (shape, response, streaming, frame, Gemini envelope, and filter response types) and `v3` (`FilterRequest` with native cache pricing context, plus `ShapeRequest`, `ShapeResponse`, and `ResponseTransformDirective` supporting `Passthrough` and response-transform `Bypass`).
 - `WireVersion::V2` and `V3`.
 - `HookKind` for request, response, streaming, realtime frame, and Gemini envelope hooks.
 - `WireSchema`, the layout fingerprint of every hook wire type.
@@ -32,7 +32,7 @@ hook; `schema::host_supported_versions` defines the host admission matrix:
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3`; shape-family hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
+All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
 
 `HookKind` names the supported plugin hooks, which map via `ProviderFamily` to provider-qualified exports:
 

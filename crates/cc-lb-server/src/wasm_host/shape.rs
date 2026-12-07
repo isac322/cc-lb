@@ -848,7 +848,9 @@ fn wire_v3_to_host_shaped_request(
                     context.body_bytes.clone(),
                 )
             };
-            shaped.headers_mut().remove("request-id");
+            if matches!(upstream, Upstream::AnthropicDirect { .. }) {
+                shaped.headers_mut().remove("request-id");
+            }
             shaped.set_response_transform_directive(ResponseTransformDirective::Bypass);
             Ok(shaped)
         }
@@ -1710,6 +1712,33 @@ mod tests {
         assert_eq!(
             shaped_some.response_transform_directive(),
             ResponseTransformDirective::Default
+        );
+
+        // 6) Non-Anthropic (e.g. OpenAI) V3 Passthrough preserves client `request-id`.
+        let openai_upstream = Upstream::OpenaiDirect { base_url: None };
+        let openai_passthrough_bytes =
+            rkyv::to_bytes::<RkyvError>(&v3::ShapeResponse::Passthrough).expect("encode");
+        let openai_passthrough_archived =
+            rkyv::access::<v3::ArchivedShapeResponse, RkyvError>(&openai_passthrough_bytes)
+                .expect("access");
+        let openai_passthrough = cc_lb_upstream::shape_request(
+            &FnDialect {
+                archived: openai_passthrough_archived,
+                native: None,
+                context: &context,
+            },
+            &context,
+            &openai_upstream,
+            &principal(),
+        )
+        .expect("openai v3 passthrough");
+        assert_eq!(
+            openai_passthrough.headers().get("request-id"),
+            Some(&HeaderValue::from_static("req-leaked"))
+        );
+        assert_eq!(
+            openai_passthrough.response_transform_directive(),
+            ResponseTransformDirective::Bypass
         );
     }
 }
