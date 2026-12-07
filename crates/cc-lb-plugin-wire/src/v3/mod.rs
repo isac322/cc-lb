@@ -10,8 +10,8 @@ use alloc::boxed::Box;
 use rkyv::{Archive, Deserialize, Serialize, with::InlineAsBox};
 
 pub use crate::v2::{
-    Claim, ClaimRef, Header, HeaderRef, OptionalStrRef, Principal, PrincipalRef, UpstreamCandidate,
-    UpstreamCandidateRef,
+    Claim, ClaimRef, Header, HeaderRef, OptionalStrRef, Principal, PrincipalRef, Upstream,
+    UpstreamCandidate, UpstreamCandidateRef, UpstreamIdentity, UpstreamIdentityRef, UpstreamRef,
 };
 
 /// Provider that owns native cache pricing semantics.
@@ -145,5 +145,72 @@ pub struct FilterRequestRef<'a> {
     #[rkyv(with = InlineAsBox)]
     pub candidates: &'a [UpstreamCandidateRef<'a>],
 }
+
+/// Host response-transform directive returned by a V3 shape hook.
+#[derive(Archive, Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[rkyv(derive(Debug))]
+pub enum ResponseTransformDirective {
+    /// Run downstream `transform_response` / `transform_sse_event` plugin hooks normally.
+    #[default]
+    Default,
+    /// Skip downstream `transform_response` / `transform_sse_event` plugin hooks for this attempt.
+    Bypass,
+}
+
+/// V3 shape input. Kept distinct from [`crate::v2::ShapeRequest`] so wire
+/// contracts and conformance traits remain uniquely typed per wire version.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug)]
+#[rkyv(derive(Debug))]
+pub struct ShapeRequest {
+    pub request_id: Box<str>,
+    pub method: Box<str>,
+    pub path: Box<str>,
+    pub query: Option<Box<str>>,
+    pub headers: Box<[Header]>,
+    pub body: Box<[u8]>,
+    pub principal: Principal,
+    pub upstream: Upstream,
+    pub upstream_identity: UpstreamIdentity,
+}
+
+#[derive(Archive, Serialize)]
+pub struct ShapeRequestRef<'a> {
+    #[rkyv(with = InlineAsBox)]
+    pub request_id: &'a str,
+    #[rkyv(with = InlineAsBox)]
+    pub method: &'a str,
+    #[rkyv(with = InlineAsBox)]
+    pub path: &'a str,
+    pub query: Option<OptionalStrRef<'a>>,
+    #[rkyv(with = InlineAsBox)]
+    pub headers: &'a [HeaderRef<'a>],
+    #[rkyv(with = InlineAsBox)]
+    pub body: &'a [u8],
+    pub principal: PrincipalRef<'a>,
+    pub upstream: UpstreamRef<'a>,
+    pub upstream_identity: UpstreamIdentityRef<'a>,
+}
+
+/// V3 shape output allowing zero-copy host passthrough or explicit replacement.
+#[derive(Archive, Serialize, Deserialize, Clone, Debug)]
+#[rkyv(derive(Debug))]
+pub enum ShapeResponse {
+    /// Delegate request shaping to the host's native route dialect and bypass
+    /// plugin response/SSE transform hooks for this attempt.
+    Passthrough,
+    /// Emit an explicit shaped request, optionally reusing the inbound body
+    /// (`body: None`) and controlling plugin response/SSE transform execution.
+    Shaped {
+        url: Box<str>,
+        method: Box<str>,
+        headers: Box<[Header]>,
+        body: Option<Box<[u8]>>,
+        response_transform: ResponseTransformDirective,
+    },
+}
+
+/// Marker type whose [`crate::schema::WireSchema`] fingerprint covers both
+/// V3 `ShapeRequest` and V3 `ShapeResponse` (including `ResponseTransformDirective`).
+pub struct ShapeContract;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_v3_impls.rs"));

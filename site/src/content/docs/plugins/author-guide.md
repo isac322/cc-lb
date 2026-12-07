@@ -83,7 +83,7 @@ Wire versions are independent per hook slot. `cc_lb_plugin_wire::schema::host_su
 | Hook | Host-supported wire versions |
 | --- | --- |
 | `filter` | `v3` |
-| `shape` | `v2` |
+| `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |

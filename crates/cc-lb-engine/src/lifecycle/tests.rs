@@ -2828,6 +2828,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         vertex: false,
         codex_backend: false,
         vertex_location: None,
+        bypass_plugin_response_transform: false,
     };
     let affinity_ctx = ResponseAffinityContext {
         capability: ProviderCapability::AnthropicMessages,

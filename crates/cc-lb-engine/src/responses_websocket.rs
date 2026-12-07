@@ -3702,7 +3702,10 @@ impl ResponsesWebSocketGateway {
         let has_turn_hook = self.turns.values().any(|turn| {
             turn.connection_id == Some(connection_id)
                 && turn.plugin_request.as_ref().is_some_and(|(_, request)| {
-                    request.context.dialect.sse_event_transform_hook().is_some()
+                    request
+                        .context
+                        .effective_sse_event_transform_hook()
+                        .is_some()
                 })
         });
         let has_pending_hook = self.pending_error_terminals.values().any(|pending| {
@@ -3712,7 +3715,10 @@ impl ResponsesWebSocketGateway {
                     .plugin_request
                     .as_ref()
                     .is_some_and(|(_, request)| {
-                        request.context.dialect.sse_event_transform_hook().is_some()
+                        request
+                            .context
+                            .effective_sse_event_transform_hook()
+                            .is_some()
                     })
         });
         if !has_turn_hook && !has_pending_hook {
@@ -6334,7 +6340,7 @@ fn transform_websocket_event(
     frame: &Bytes,
     cap: usize,
 ) -> Result<Option<Vec<Bytes>>, WebSocketError> {
-    let Some(hook) = context.dialect.sse_event_transform_hook() else {
+    let Some(hook) = context.effective_sse_event_transform_hook() else {
         return Ok(None);
     };
     let error = |message: String| WebSocketError::new(502, "response_transform_error", message);
@@ -7942,6 +7948,7 @@ pub(crate) mod tests {
             vertex: false,
             codex_backend: false,
             vertex_location: None,
+            bypass_plugin_response_transform: false,
         }
     }
 
@@ -8914,6 +8921,7 @@ pub(crate) mod tests {
                         vertex: false,
                         codex_backend: false,
                         vertex_location: None,
+                        bypass_plugin_response_transform: false,
                     },
                     oauth_compat: false,
                     echo_metadata: None,
@@ -9111,6 +9119,7 @@ pub(crate) mod tests {
                     vertex: false,
                     codex_backend: false,
                     vertex_location: None,
+                    bypass_plugin_response_transform: false,
                 },
                 oauth_compat: false,
                 echo_metadata: None,
@@ -16412,6 +16421,7 @@ pub(crate) mod tests {
                         vertex: false,
                         codex_backend: true,
                         vertex_location: None,
+                        bypass_plugin_response_transform: false,
                     },
                     oauth_compat: false,
                     echo_metadata: None,

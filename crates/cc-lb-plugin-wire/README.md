@@ -26,7 +26,7 @@ hook; `schema::host_supported_versions` defines the host admission matrix:
 | Hook | Host-supported wire versions |
 | --- | --- |
 | `filter` | `v3` |
-| `shape` | `v2` |
+| `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |

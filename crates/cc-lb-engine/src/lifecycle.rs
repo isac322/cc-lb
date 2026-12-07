@@ -145,9 +145,10 @@ use cc_lb_storage_api::{
 #[cfg(test)]
 use cc_lb_upstream::{ApiKeyAwareSignerFactory, SignerFactory};
 use cc_lb_upstream::{
-    DialectError, DialectShapeContext, ResponseTransformError, RetryDecision, ShapedRequest,
-    ShapedRequestBuilder, SignedRequest, Signer, SignerError, SseEventTransformHook,
-    TransformResponseRequest, UpstreamDialect, UpstreamError, shape_request, sign_request,
+    DialectError, DialectShapeContext, ResponseTransformDirective, ResponseTransformError,
+    RetryDecision, ShapedRequest, ShapedRequestBuilder, SignedRequest, Signer, SignerError,
+    SseEventTransformHook, TransformResponseRequest, UpstreamDialect, UpstreamError, shape_request,
+    sign_request,
 };
 use http::header::{CONTENT_LENGTH, CONTENT_TYPE, LOCATION, RETRY_AFTER};
 use http::{HeaderMap, HeaderName, HeaderValue, Method, Request, Response, StatusCode};
@@ -3467,7 +3468,7 @@ impl Lifecycle {
             id: auth.principal_id().to_owned(),
             kind: PrincipalKind::InternalKey,
         };
-        let (mut frame, headers) = match plugin_dialect.as_ref() {
+        let (mut frame, headers, response_transform_directive) = match plugin_dialect.as_ref() {
             Some(dialect) => {
                 let context = DialectShapeContext {
                     request_id: request_id.to_owned(),
@@ -3478,7 +3479,11 @@ impl Lifecycle {
                     body_bytes: ingress.frame.clone(),
                 };
                 match shape_request(dialect.as_ref(), &context, &upstream, &principal) {
-                    Ok(shaped) => (shaped.body().clone(), shaped.headers().clone()),
+                    Ok(shaped) => (
+                        shaped.body().clone(),
+                        shaped.headers().clone(),
+                        shaped.response_transform_directive(),
+                    ),
                     Err(error) => {
                         tracing::warn!(%error, "websocket shape_request failed; failing closed");
                         record_shape_internal_error(observer, &error.to_string());
@@ -3490,7 +3495,11 @@ impl Lifecycle {
                     }
                 }
             }
-            None => (ingress.frame.clone(), downstream_headers),
+            None => (
+                ingress.frame.clone(),
+                downstream_headers,
+                ResponseTransformDirective::Default,
+            ),
         };
         let mut oauth_compat = false;
         let mut echo_metadata = None;
@@ -3520,6 +3529,8 @@ impl Lifecycle {
                 vertex: false,
                 codex_backend,
                 vertex_location: None,
+                bypass_plugin_response_transform: response_transform_directive
+                    == ResponseTransformDirective::Bypass,
             },
         }))
     }
@@ -5206,6 +5217,7 @@ impl Lifecycle {
         let keepalive_request_started = Arc::new(tokio::sync::OnceCell::new());
         let mut fanout_responses: Option<Vec<FanoutAttemptResponse>>;
         let mut openai_oauth_sent_service_tier: Option<Option<String>>;
+        let mut response_transform_directive: ResponseTransformDirective;
         let affinity_owner_epoch_required = request_capability
             == ProviderCapability::GeminiCachedContentsCreate
             || (request_capability.provider() == cc_lb_domain::Provider::Gemini
@@ -5556,9 +5568,11 @@ impl Lifecycle {
                     response: first_response,
                     compat_response_plan: first_plan,
                     openai_oauth_sent_service_tier: first_sent_tier,
+                    response_transform_directive: first_directive,
                 } = first;
                 compat_response_plan = first_plan;
                 openai_oauth_sent_service_tier = first_sent_tier;
+                response_transform_directive = first_directive;
                 fanout_responses = rest;
                 first_response
             } else {
@@ -5582,6 +5596,7 @@ impl Lifecycle {
                     Ok(attempt) => {
                         compat_response_plan = attempt.compat_response_plan;
                         openai_oauth_sent_service_tier = attempt.openai_oauth_sent_service_tier;
+                        response_transform_directive = attempt.response_transform_directive;
                         attempt.response
                     }
                     Err(failure) => {
@@ -5754,9 +5769,11 @@ impl Lifecycle {
                         response: first_response,
                         compat_response_plan: first_plan,
                         openai_oauth_sent_service_tier: first_sent_tier,
+                        response_transform_directive: first_directive,
                     } = first;
                     compat_response_plan = first_plan;
                     openai_oauth_sent_service_tier = first_sent_tier;
+                    response_transform_directive = first_directive;
                     fanout_responses = rest;
                     first_response
                 } else {
@@ -5780,6 +5797,7 @@ impl Lifecycle {
                         Ok(attempt) => {
                             compat_response_plan = attempt.compat_response_plan;
                             openai_oauth_sent_service_tier = attempt.openai_oauth_sent_service_tier;
+                            response_transform_directive = attempt.response_transform_directive;
                             attempt.response
                         }
                         Err(failure) => {
@@ -6265,6 +6283,7 @@ impl Lifecycle {
                 let retry_compat_response_plan = retry_attempt.compat_response_plan;
                 let retry_openai_oauth_sent_service_tier =
                     retry_attempt.openai_oauth_sent_service_tier;
+                let retry_response_transform_directive = retry_attempt.response_transform_directive;
                 let retry_response = retry_attempt.response;
                 (inspected, overflow) = match compat_response::inspect_truncation_response(
                     retry_response,
@@ -6277,6 +6296,7 @@ impl Lifecycle {
                 };
                 compat_response_plan = retry_compat_response_plan;
                 openai_oauth_sent_service_tier = retry_openai_oauth_sent_service_tier;
+                response_transform_directive = retry_response_transform_directive;
                 retry_body = Some(next);
             }
             response = inspected;
@@ -6430,6 +6450,8 @@ impl Lifecycle {
                             }
                             cc_lb_domain::VertexTarget::Express => None,
                         }),
+                    bypass_plugin_response_transform: response_transform_directive
+                        == ResponseTransformDirective::Bypass,
                 },
                 compat_response_plan.clone(),
                 prompt_cache_observation_context,
@@ -6870,7 +6892,8 @@ impl Lifecycle {
         let buffered_transform_required = !opaque_file_download
             && (compat_force_buffered
                 || transform_ctx.gemini_oauth
-                || (response_is_json && transform_ctx.dialect.response_transform_hook().is_some()));
+                || (response_is_json
+                    && transform_ctx.effective_response_transform_hook().is_some()));
         let restricted_codex_models = transform_ctx.codex_backend
             && response_affinity_context.capability == ProviderCapability::OpenaiModels
             && self
@@ -7424,7 +7447,7 @@ impl Lifecycle {
             && !unexpected_catalog_sse
             && (transform_ctx.gemini_oauth || response_is_json)
             && let (Some(hook), Some(semantic_body)) = (
-                transform_ctx.dialect.response_transform_hook(),
+                transform_ctx.effective_response_transform_hook(),
                 semantic_body,
             )
         {
@@ -8402,6 +8425,7 @@ impl Lifecycle {
             }
         };
         shaped.set_upstream_id(route.upstream_id);
+        let response_transform_directive = shaped.response_transform_directive();
         timings.shape_ms = Some(duration_to_ms(shape_start.elapsed()));
         if let Some(shape_ms) = timings.shape_ms {
             tracing::Span::current().record(
@@ -8560,6 +8584,7 @@ impl Lifecycle {
             response,
             compat_response_plan,
             openai_oauth_sent_service_tier,
+            response_transform_directive,
         })
     }
 
@@ -8631,7 +8656,7 @@ impl Lifecycle {
         });
         let transform_requested = upstream_is_sse
             && (compat_transform_requested
-                || transform_ctx.dialect.sse_event_transform_hook().is_some()
+                || transform_ctx.effective_sse_event_transform_hook().is_some()
                 || transform_ctx.gemini_oauth);
         let transform_decode_supported = usage_decoder.unsupported_encoding().is_none();
         // Uncompressed, untransformed unsolicited inspection holds raw chunks
@@ -8778,7 +8803,7 @@ impl Lifecycle {
                 })
             });
         let stream = async_stream::stream! {
-            let custom_sse_hook = transform_ctx.dialect.sse_event_transform_hook();
+            let custom_sse_hook = transform_ctx.effective_sse_event_transform_hook();
             let composed_sse_hook = custom_sse_hook.map(|custom| {
                 ComposedSseResponseTransformHook {
                     gemini: &GEMINI_OAUTH_RESPONSE_TRANSFORM,

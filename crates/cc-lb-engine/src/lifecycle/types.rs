@@ -382,6 +382,7 @@ pub(super) struct AttemptResponse {
     pub(super) response: Response<Body>,
     pub(super) compat_response_plan: Option<CompatResponsePlan>,
     pub(super) openai_oauth_sent_service_tier: Option<Option<String>>,
+    pub(super) response_transform_directive: ResponseTransformDirective,
 }
 pub(super) struct FanoutAttemptResponse {
     pub(super) response: Response<Body>,

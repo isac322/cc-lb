@@ -364,6 +364,9 @@ pub(crate) fn expected_fingerprint(hook: HookKind, version: WireVersion) -> Opti
         (HookKind::Shape, WireVersion::V2) => {
             Some(<cc_lb_plugin_wire::v2::ShapeRequest as WireSchema>::FINGERPRINT)
         }
+        (HookKind::Shape, WireVersion::V3) => {
+            Some(<cc_lb_plugin_wire::v3::ShapeContract as WireSchema>::FINGERPRINT)
+        }
         (HookKind::TransformResponse, WireVersion::V2) => {
             Some(<cc_lb_plugin_wire::v2::TransformResponseRequest as WireSchema>::FINGERPRINT)
         }

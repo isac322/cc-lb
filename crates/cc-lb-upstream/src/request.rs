@@ -9,6 +9,18 @@ use crate::{
     DialectError, DialectShapeContext, GeminiEnvelopeHook, Signer, SignerError, UpstreamDialect,
 };
 
+/// Per-attempt directive telling the engine whether plugin response/SSE
+/// transform hooks should run for the shaped request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ResponseTransformDirective {
+    /// Run plugin `transform_response` and `transform_sse_event` hooks normally.
+    #[default]
+    Default,
+    /// Skip plugin `transform_response` and `transform_sse_event` hooks while
+    /// keeping host-native response transforms intact.
+    Bypass,
+}
+
 /// Request produced by an upstream dialect before credentials are applied.
 #[derive(Clone, Debug)]
 pub struct ShapedRequest {
@@ -18,6 +30,7 @@ pub struct ShapedRequest {
     body: Bytes,
     upstream_id: Option<uuid::Uuid>,
     gemini_envelope_hook: Option<Arc<dyn GeminiEnvelopeHook>>,
+    response_transform_directive: ResponseTransformDirective,
     _seal: crate::private::Seal,
 }
 
@@ -83,6 +96,16 @@ impl ShapedRequest {
     pub fn take_gemini_envelope_hook(&mut self) -> Option<Arc<dyn GeminiEnvelopeHook>> {
         self.gemini_envelope_hook.take()
     }
+
+    /// Returns the per-attempt directive controlling plugin response/SSE hooks.
+    pub fn response_transform_directive(&self) -> ResponseTransformDirective {
+        self.response_transform_directive
+    }
+
+    /// Sets the per-attempt directive controlling plugin response/SSE hooks.
+    pub fn set_response_transform_directive(&mut self, directive: ResponseTransformDirective) {
+        self.response_transform_directive = directive;
+    }
 }
 
 /// Dialect-facing capability used to construct shaped requests.
@@ -107,6 +130,7 @@ impl ShapedRequestBuilder {
             body,
             upstream_id: None,
             gemini_envelope_hook: None,
+            response_transform_directive: ResponseTransformDirective::Default,
             _seal: crate::private::Seal,
         }
     }

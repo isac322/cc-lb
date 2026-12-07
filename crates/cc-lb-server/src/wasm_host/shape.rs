@@ -5,14 +5,15 @@ use cc_lb_plugin_wire::schema::WireVersion;
 use cc_lb_plugin_wire::v2::{
     self, ArchivedTransformResponseResult, ArchivedTransformSseEventResult, SseEvent,
 };
+use cc_lb_plugin_wire::v3;
 use cc_lb_runtime_wasmtime::{WasmPluginWireDispatch, WasmtimeRuntimeError};
 use cc_lb_upstream::{
     DialectError, DialectShapeContext, GeminiEnvelopeHook, GeminiEnvelopeRequest,
     GeminiEnvelopeResult, RealtimeFrameDirection, RealtimeFrameKind, RealtimeFrameTransformHook,
-    ResponseTransformError, ResponseTransformHook, ShapedRequest, ShapedRequestBuilder,
-    SseEventTransformHook, TransformRealtimeFrameRequest, TransformRealtimeFrameResult,
-    TransformResponseRequest, TransformResponseResult, TransformSseEventRequest,
-    TransformSseEventResult, UpstreamDialect,
+    ResponseTransformDirective, ResponseTransformError, ResponseTransformHook, ShapedRequest,
+    ShapedRequestBuilder, SseEventTransformHook, TransformRealtimeFrameRequest,
+    TransformRealtimeFrameResult, TransformResponseRequest, TransformResponseResult,
+    TransformSseEventRequest, TransformSseEventResult, UpstreamDialect,
 };
 use rkyv::rancor::Error as RkyvError;
 use rkyv::util::AlignedVec;
@@ -109,51 +110,98 @@ impl WasmtimeUpstreamDialect {
         }
         self
     }
+    fn maybe_attach_gemini_envelope_hook(&self, shaped: &mut ShapedRequest) {
+        if self.dispatch.has_shape_envelope_gemini()
+            && let Some(identity) = self.upstream_identity.clone()
+        {
+            shaped.set_gemini_envelope_hook(Arc::new(WasmtimeGeminiEnvelopeHook {
+                dispatch: Arc::clone(&self.dispatch),
+                identity,
+            }));
+        }
+    }
+
     fn call_shape_output(
         &self,
         in_bytes: &[u8],
         builder: &mut ShapedRequestBuilder,
         upstream: &Upstream,
     ) -> Result<ShapedRequest, DialectError> {
-        self.dispatch.call_shape_scoped(in_bytes, |guest_bytes| {
-            let out_bound = self.dispatch.wire_bounds().output_body_bytes;
-            if guest_bytes.len() as u64 > out_bound {
-                return Err(DialectError::UnsupportedRequest {
-                    reason: format!(
-                        "shape output {} bytes exceeds wire_bounds.output_body_bytes ({out_bound})",
-                        guest_bytes.len(),
-                    ),
-                });
-            }
-            access_archived_scoped_or_copy::<v2::ArchivedShapeResponse, _>(
-                guest_bytes,
-                |archived| {
-                    let mut shaped = wire_to_host_shaped_request(
-                        builder,
-                        archived,
-                        upstream,
-                        self.dispatch.shape_origin_policy(),
-                        self.dispatch.wire_bounds(),
-                    )?;
-                    if self.dispatch.has_shape_envelope_gemini()
-                        && let Some(identity) = self.upstream_identity.clone()
-                    {
-                        shaped.set_gemini_envelope_hook(Arc::new(
-                            WasmtimeGeminiEnvelopeHook {
-                                dispatch: Arc::clone(&self.dispatch),
-                                identity,
-                            },
-                        ));
-                    }
-                    Ok(shaped)
-                },
-            )
-            .map_err(|e| DialectError::UnsupportedRequest {
-                reason: format!("rkyv access ShapeResponse: {e}"),
+        self.dispatch
+            .call_shape_scoped(in_bytes, |guest_bytes| {
+                let out_bound = self.dispatch.wire_bounds().output_body_bytes;
+                if guest_bytes.len() as u64 > out_bound {
+                    return Err(DialectError::UnsupportedRequest {
+                        reason: format!(
+                            "shape output {} bytes exceeds wire_bounds.output_body_bytes ({out_bound})",
+                            guest_bytes.len(),
+                        ),
+                    });
+                }
+                access_archived_scoped_or_copy::<v2::ArchivedShapeResponse, _>(
+                    guest_bytes,
+                    |archived| {
+                        let mut shaped = wire_to_host_shaped_request(
+                            builder,
+                            archived,
+                            upstream,
+                            self.dispatch.shape_origin_policy(),
+                            self.dispatch.wire_bounds(),
+                        )?;
+                        self.maybe_attach_gemini_envelope_hook(&mut shaped);
+                        Ok(shaped)
+                    },
+                )
+                .map_err(|e| DialectError::UnsupportedRequest {
+                    reason: format!("rkyv access ShapeResponse: {e}"),
+                })
+                .and_then(std::convert::identity)
             })
-            .and_then(std::convert::identity)
-        })
-        .map_err(runtime_error_to_dialect)?
+            .map_err(runtime_error_to_dialect)?
+    }
+
+    fn call_shape_output_v3(
+        &self,
+        in_bytes: &[u8],
+        context: &DialectShapeContext,
+        upstream: &Upstream,
+        principal: &Principal,
+        builder: &mut ShapedRequestBuilder,
+    ) -> Result<ShapedRequest, DialectError> {
+        self.dispatch
+            .call_shape_scoped(in_bytes, |guest_bytes| {
+                let out_bound = self.dispatch.wire_bounds().output_body_bytes;
+                if guest_bytes.len() as u64 > out_bound {
+                    return Err(DialectError::UnsupportedRequest {
+                        reason: format!(
+                            "shape output {} bytes exceeds wire_bounds.output_body_bytes ({out_bound})",
+                            guest_bytes.len(),
+                        ),
+                    });
+                }
+                access_archived_scoped_or_copy::<v3::ArchivedShapeResponse, _>(
+                    guest_bytes,
+                    |archived| {
+                        let mut shaped = wire_v3_to_host_shaped_request(
+                            self.native_request.as_deref(),
+                            context,
+                            upstream,
+                            principal,
+                            builder,
+                            archived,
+                            self.dispatch.shape_origin_policy(),
+                            self.dispatch.wire_bounds(),
+                        )?;
+                        self.maybe_attach_gemini_envelope_hook(&mut shaped);
+                        Ok(shaped)
+                    },
+                )
+                .map_err(|e| DialectError::UnsupportedRequest {
+                    reason: format!("rkyv access v3::ShapeResponse: {e}"),
+                })
+                .and_then(std::convert::identity)
+            })
+            .map_err(runtime_error_to_dialect)?
     }
 }
 
@@ -175,22 +223,43 @@ impl UpstreamDialect for WasmtimeUpstreamDialect {
                             .to_owned(),
                     });
                 };
-                with_wire_shape_request_v2(
+                with_wire_shape_request(
                     context,
                     upstream,
                     principal,
                     &self.claims,
                     identity,
                     self.dispatch.cookie_redaction(),
+                    WireVersion::V2,
                     |in_bytes| self.call_shape_output(in_bytes, builder, upstream),
                 )
                 .map_err(|e| DialectError::UnsupportedRequest {
                     reason: format!("rkyv encode ShapeRequest: {e}"),
                 })?
             }
-            Some(WireVersion::V3) => Err(DialectError::UnsupportedRequest {
-                reason: "V3 is supported only for filter hooks".to_owned(),
-            }),
+            Some(WireVersion::V3) => {
+                let Some(identity) = identity else {
+                    return Err(DialectError::UnsupportedRequest {
+                        reason: "provider-qualified shape hook is missing upstream identity"
+                            .to_owned(),
+                    });
+                };
+                with_wire_shape_request(
+                    context,
+                    upstream,
+                    principal,
+                    &self.claims,
+                    identity,
+                    self.dispatch.cookie_redaction(),
+                    WireVersion::V3,
+                    |in_bytes| {
+                        self.call_shape_output_v3(in_bytes, context, upstream, principal, builder)
+                    },
+                )
+                .map_err(|e| DialectError::UnsupportedRequest {
+                    reason: format!("rkyv encode v3::ShapeRequest: {e}"),
+                })?
+            }
             None => {
                 if let Some(native) = &self.native_request {
                     return native.shape(context, upstream, principal, builder);
@@ -474,13 +543,15 @@ fn claim_refs<'a>(claims: &'a [(String, Vec<u8>)]) -> Vec<v2::ClaimRef<'a>> {
         .collect()
 }
 
-fn with_wire_shape_request_v2<R>(
+#[allow(clippy::too_many_arguments)]
+fn with_wire_shape_request<R>(
     context: &DialectShapeContext,
     upstream: &Upstream,
     principal: &Principal,
     claims: &[(String, Vec<u8>)],
     identity: &UpstreamIdentity,
     cookie_redaction: bool,
+    wire_version: WireVersion,
     with_bytes: impl for<'a> FnOnce(&'a [u8]) -> R,
 ) -> Result<R, RkyvError> {
     let principal_kind_str = principal_kind_to_wire(principal);
@@ -545,22 +616,44 @@ fn with_wire_shape_request_v2<R>(
         .as_deref()
         .map(|value| v2::OptionalStrRef { value });
     let claim_refs = claim_refs(claims);
-    let request = v2::ShapeRequestRef {
-        request_id: context.request_id.as_str(),
-        method: context.method.as_str(),
-        path: context.path.as_str(),
-        query: query_ref,
-        headers: &header_refs,
-        body: context.body_bytes.as_ref(),
-        principal: v2::PrincipalRef {
-            id: principal.id.as_str(),
-            kind: principal_kind_str,
-            claims: &claim_refs,
-        },
-        upstream: upstream_ref,
-        upstream_identity: identity_ref,
-    };
-    serialize_with_input_scratch(&request, with_bytes)
+    match wire_version {
+        WireVersion::V2 => {
+            let request = v2::ShapeRequestRef {
+                request_id: context.request_id.as_str(),
+                method: context.method.as_str(),
+                path: context.path.as_str(),
+                query: query_ref,
+                headers: &header_refs,
+                body: context.body_bytes.as_ref(),
+                principal: v2::PrincipalRef {
+                    id: principal.id.as_str(),
+                    kind: principal_kind_str,
+                    claims: &claim_refs,
+                },
+                upstream: upstream_ref,
+                upstream_identity: identity_ref,
+            };
+            serialize_with_input_scratch(&request, with_bytes)
+        }
+        WireVersion::V3 => {
+            let request = v3::ShapeRequestRef {
+                request_id: context.request_id.as_str(),
+                method: context.method.as_str(),
+                path: context.path.as_str(),
+                query: query_ref,
+                headers: &header_refs,
+                body: context.body_bytes.as_ref(),
+                principal: v3::PrincipalRef {
+                    id: principal.id.as_str(),
+                    kind: principal_kind_str,
+                    claims: &claim_refs,
+                },
+                upstream: upstream_ref,
+                upstream_identity: identity_ref,
+            };
+            serialize_with_input_scratch(&request, with_bytes)
+        }
+    }
 }
 
 fn canonical_base_url(value: &str) -> url::Url {
@@ -611,24 +704,24 @@ fn is_stripped_shape_output_header(name: &str) -> bool {
     ) || lower.starts_with("x-anthropic-")
 }
 
-fn wire_to_host_shaped_request(
-    builder: &mut ShapedRequestBuilder,
-    archived: &v2::ArchivedShapeResponse,
+fn build_shaped_parts<'a>(
+    url_str: &str,
+    method_str: &str,
+    archived_headers: impl ExactSizeIterator<Item = &'a v2::ArchivedHeader>,
     upstream: &Upstream,
     origin_policy: cc_lb_runtime_wasmtime::policy::ShapeOriginPolicy,
     wire_bounds: &cc_lb_runtime_wasmtime::policy::PluginWireBounds,
-) -> Result<ShapedRequest, DialectError> {
-    if archived.headers.len() as u32 > wire_bounds.max_headers {
+) -> Result<(url::Url, http::Method, http::HeaderMap), DialectError> {
+    if archived_headers.len() as u32 > wire_bounds.max_headers {
         return Err(DialectError::UnsupportedRequest {
             reason: format!(
                 "shape plugin returned {} headers, exceeds wire_bounds.max_headers ({})",
-                archived.headers.len(),
+                archived_headers.len(),
                 wire_bounds.max_headers,
             ),
         });
     }
 
-    let url_str: &str = &archived.url;
     let mut parsed_url = url::Url::parse(url_str)?;
 
     if matches!(
@@ -650,7 +743,6 @@ fn wire_to_host_shaped_request(
     }
     cc_lb_upstream::scrub_url_query_api_key(&mut parsed_url);
 
-    let method_str: &str = &archived.method;
     let method = http::Method::from_bytes(method_str.as_bytes()).map_err(|e| {
         DialectError::UnsupportedRequest {
             reason: format!("plugin returned invalid method `{method_str}`: {e}"),
@@ -658,7 +750,7 @@ fn wire_to_host_shaped_request(
     })?;
 
     let mut headers = http::HeaderMap::new();
-    for h in archived.headers.iter() {
+    for h in archived_headers {
         let h_name: &str = &h.name;
         let h_value: &[u8] = &h.value;
         if is_stripped_shape_output_header(h_name) {
@@ -687,6 +779,24 @@ fn wire_to_host_shaped_request(
         headers.append(name, value);
     }
 
+    Ok((parsed_url, method, headers))
+}
+
+fn wire_to_host_shaped_request(
+    builder: &mut ShapedRequestBuilder,
+    archived: &v2::ArchivedShapeResponse,
+    upstream: &Upstream,
+    origin_policy: cc_lb_runtime_wasmtime::policy::ShapeOriginPolicy,
+    wire_bounds: &cc_lb_runtime_wasmtime::policy::PluginWireBounds,
+) -> Result<ShapedRequest, DialectError> {
+    let (parsed_url, method, headers) = build_shaped_parts(
+        &archived.url,
+        &archived.method,
+        archived.headers.iter(),
+        upstream,
+        origin_policy,
+        wire_bounds,
+    )?;
     let body: &[u8] = &archived.body;
     Ok(builder.shaped_request(
         parsed_url,
@@ -694,6 +804,85 @@ fn wire_to_host_shaped_request(
         headers,
         bytes::Bytes::copy_from_slice(body),
     ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wire_v3_to_host_shaped_request(
+    native_request: Option<&dyn UpstreamDialect>,
+    context: &DialectShapeContext,
+    upstream: &Upstream,
+    principal: &Principal,
+    builder: &mut ShapedRequestBuilder,
+    archived: &v3::ArchivedShapeResponse,
+    origin_policy: cc_lb_runtime_wasmtime::policy::ShapeOriginPolicy,
+    wire_bounds: &cc_lb_runtime_wasmtime::policy::PluginWireBounds,
+) -> Result<ShapedRequest, DialectError> {
+    match archived {
+        v3::ArchivedShapeResponse::Passthrough => {
+            let mut shaped = if let Some(native) = native_request {
+                native.shape(context, upstream, principal, builder)?
+            } else {
+                let base_url = upstream_base_url(upstream).ok_or_else(|| {
+                    DialectError::UnsupportedRequest {
+                        reason: "passthrough shape hook missing upstream base URL".to_owned(),
+                    }
+                })?;
+                let scrubbed_query = context
+                    .query
+                    .as_deref()
+                    .map(cc_lb_upstream::scrub_query_api_key);
+                let scrubbed_query = scrubbed_query.as_deref().filter(|query| !query.is_empty());
+                let url =
+                    cc_lb_upstream::upstream_request_url(&base_url, &context.path, scrubbed_query);
+                let mut headers = http::HeaderMap::new();
+                for (name, value) in &context.downstream_headers {
+                    if is_stripped_shape_output_header(name.as_str()) {
+                        continue;
+                    }
+                    headers.append(name.clone(), value.clone());
+                }
+                builder.shaped_request(
+                    url,
+                    context.method.clone(),
+                    headers,
+                    context.body_bytes.clone(),
+                )
+            };
+            shaped.headers_mut().remove("request-id");
+            shaped.set_response_transform_directive(ResponseTransformDirective::Bypass);
+            Ok(shaped)
+        }
+        v3::ArchivedShapeResponse::Shaped {
+            url,
+            method,
+            headers,
+            body,
+            response_transform,
+        } => {
+            let (parsed_url, method, headers) = build_shaped_parts(
+                url,
+                method,
+                headers.iter(),
+                upstream,
+                origin_policy,
+                wire_bounds,
+            )?;
+            let body_bytes = match body {
+                rkyv::option::ArchivedOption::Some(bytes) => bytes::Bytes::copy_from_slice(bytes),
+                rkyv::option::ArchivedOption::None => context.body_bytes.clone(),
+            };
+            let mut shaped = builder.shaped_request(parsed_url, method, headers, body_bytes);
+            shaped.set_response_transform_directive(match response_transform {
+                v3::ArchivedResponseTransformDirective::Default => {
+                    ResponseTransformDirective::Default
+                }
+                v3::ArchivedResponseTransformDirective::Bypass => {
+                    ResponseTransformDirective::Bypass
+                }
+            });
+            Ok(shaped)
+        }
+    }
 }
 
 fn runtime_error_to_dialect(err: WasmtimeRuntimeError) -> DialectError {
@@ -1051,13 +1240,14 @@ mod tests {
             code_assist_project_id: None,
         };
 
-        with_wire_shape_request_v2(
+        with_wire_shape_request(
             &context,
             &Upstream::GeminiDirect { base_url: None },
             &principal(),
             &[],
             &identity,
             false,
+            WireVersion::V2,
             |bytes| {
                 let archived =
                     rkyv::access::<ArchivedShapeRequest, RkyvError>(bytes).expect("shape request");
@@ -1301,13 +1491,14 @@ mod tests {
             code_assist_project_id: None,
         };
 
-        with_wire_shape_request_v2(
+        with_wire_shape_request(
             &context,
             &Upstream::OpenaiDirect { base_url: None },
             &principal(),
             &[],
             &identity,
             false,
+            WireVersion::V2,
             |bytes| {
                 let archived =
                     rkyv::access::<ArchivedShapeRequest, RkyvError>(bytes).expect("shape request");
@@ -1328,13 +1519,14 @@ mod tests {
         )
         .expect("encode shape request without cookie redaction");
 
-        with_wire_shape_request_v2(
+        with_wire_shape_request(
             &context,
             &Upstream::OpenaiDirect { base_url: None },
             &principal(),
             &[],
             &identity,
             true,
+            WireVersion::V2,
             |bytes| {
                 let archived =
                     rkyv::access::<ArchivedShapeRequest, RkyvError>(bytes).expect("shape request");
@@ -1347,5 +1539,177 @@ mod tests {
             },
         )
         .expect("encode shape request with cookie redaction");
+    }
+
+    #[test]
+    fn wire_v3_passthrough_and_shaped_directives_behave_as_specified() {
+        let mut headers = HeaderMap::new();
+        headers.insert("user-agent", HeaderValue::from_static("claude-cli/2.1.321"));
+        headers.insert("request-id", HeaderValue::from_static("req-leaked"));
+        let inbound_body = Bytes::from_static(br#"{"model":"claude-sonnet-5","messages":[]}"#);
+        let context = DialectShapeContext {
+            request_id: "req-v3-shape".to_owned(),
+            downstream_headers: headers,
+            method: Method::POST,
+            path: "/v1/messages".to_owned(),
+            query: Some("beta=true".to_owned()),
+            body_bytes: inbound_body.clone(),
+        };
+        let upstream = Upstream::AnthropicDirect { base_url: None };
+        let identity = UpstreamIdentity {
+            provider: Provider::Anthropic,
+            credential_kind: "anthropic_oauth".to_owned(),
+            upstream_id: "upstream-v3".to_owned(),
+            name: "anthropic-oauth".to_owned(),
+            base_url: None,
+            gemini_oauth_profile: None,
+            code_assist_project_id: None,
+        };
+
+        // 1) V3 ShapeRequest encoding works and exposes all fields.
+        with_wire_shape_request(
+            &context,
+            &upstream,
+            &principal(),
+            &[],
+            &identity,
+            false,
+            WireVersion::V3,
+            |bytes| {
+                let archived = rkyv::access::<v3::ArchivedShapeRequest, RkyvError>(bytes)
+                    .expect("v3 shape request");
+                assert_eq!(&*archived.request_id, "req-v3-shape");
+                assert_eq!(&*archived.body, inbound_body.as_ref());
+            },
+        )
+        .expect("encode v3 shape request");
+
+        // 2) Passthrough delegates to native_request when present, strips request-id, and sets Bypass.
+        struct NativeStub;
+        impl UpstreamDialect for NativeStub {
+            fn shape(
+                &self,
+                ctx: &DialectShapeContext,
+                _upstream: &Upstream,
+                _principal: &Principal,
+                builder: &mut ShapedRequestBuilder,
+            ) -> Result<ShapedRequest, DialectError> {
+                Ok(builder.shaped_request(
+                    "https://api.anthropic.com/v1/messages?beta=true"
+                        .parse()
+                        .expect("url"),
+                    ctx.method.clone(),
+                    ctx.downstream_headers.clone(),
+                    ctx.body_bytes.clone(),
+                ))
+            }
+        }
+        let native_stub = NativeStub;
+        let run_v3 = |resp: v3::ShapeResponse, native: Option<&dyn UpstreamDialect>| {
+            let bytes = rkyv::to_bytes::<RkyvError>(&resp).expect("encode v3 resp");
+            let archived =
+                rkyv::access::<v3::ArchivedShapeResponse, RkyvError>(&bytes).expect("access");
+            cc_lb_upstream::shape_request(
+                &FnDialect {
+                    archived,
+                    native,
+                    context: &context,
+                },
+                &context,
+                &upstream,
+                &principal(),
+            )
+            .expect("shape v3")
+        };
+        struct FnDialect<'a> {
+            archived: &'a v3::ArchivedShapeResponse,
+            native: Option<&'a dyn UpstreamDialect>,
+            context: &'a DialectShapeContext,
+        }
+        impl UpstreamDialect for FnDialect<'_> {
+            fn shape(
+                &self,
+                _ctx: &DialectShapeContext,
+                upstream: &Upstream,
+                principal: &Principal,
+                builder: &mut ShapedRequestBuilder,
+            ) -> Result<ShapedRequest, DialectError> {
+                wire_v3_to_host_shaped_request(
+                    self.native,
+                    self.context,
+                    upstream,
+                    principal,
+                    builder,
+                    self.archived,
+                    cc_lb_runtime_wasmtime::policy::ShapeOriginPolicy::SelectedUpstreamOrigin,
+                    &cc_lb_runtime_wasmtime::policy::PluginWireBounds::default(),
+                )
+            }
+        }
+
+        let passthrough = run_v3(v3::ShapeResponse::Passthrough, Some(&native_stub));
+        assert_eq!(
+            passthrough.response_transform_directive(),
+            ResponseTransformDirective::Bypass
+        );
+        assert!(passthrough.headers().get("request-id").is_none());
+        assert_eq!(
+            passthrough.headers().get("user-agent"),
+            Some(&HeaderValue::from_static("claude-cli/2.1.321"))
+        );
+        assert_eq!(passthrough.body(), &inbound_body);
+
+        // 3) Passthrough fallback (native = None) also builds URL, strips request-id, reuses body, sets Bypass.
+        let passthrough_fallback = run_v3(v3::ShapeResponse::Passthrough, None);
+        assert_eq!(
+            passthrough_fallback.url().as_str(),
+            "https://api.anthropic.com/v1/messages?beta=true"
+        );
+        assert!(passthrough_fallback.headers().get("request-id").is_none());
+        assert_eq!(passthrough_fallback.body(), &inbound_body);
+        assert_eq!(
+            passthrough_fallback.response_transform_directive(),
+            ResponseTransformDirective::Bypass
+        );
+
+        // 4) Shaped { body: None, Bypass } reuses inbound body bytes without copy and sets Bypass.
+        let shaped_none = run_v3(
+            v3::ShapeResponse::Shaped {
+                url: Box::from("https://api.anthropic.com/v1/messages"),
+                method: Box::from("POST"),
+                headers: Box::new([v3::Header {
+                    name: Box::from("x-app"),
+                    value: Box::from(b"cli" as &[u8]),
+                }]),
+                body: None,
+                response_transform: v3::ResponseTransformDirective::Bypass,
+            },
+            None,
+        );
+        assert_eq!(shaped_none.body(), &inbound_body);
+        assert_eq!(
+            shaped_none.response_transform_directive(),
+            ResponseTransformDirective::Bypass
+        );
+
+        // 5) Shaped { body: Some(..), Default } replaces body and sets Default.
+        let shaped_some = run_v3(
+            v3::ShapeResponse::Shaped {
+                url: Box::from("https://api.anthropic.com/v1/messages"),
+                method: Box::from("POST"),
+                headers: Box::new([]),
+                body: Some(Box::from(&b"{\"rewritten\":true}"[..])),
+                response_transform: v3::ResponseTransformDirective::Default,
+            },
+            None,
+        );
+        assert_eq!(
+            shaped_some.body(),
+            &Bytes::from_static(br#"{"rewritten":true}"#)
+        );
+        assert_eq!(
+            shaped_some.response_transform_directive(),
+            ResponseTransformDirective::Default
+        );
     }
 }

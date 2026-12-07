@@ -153,7 +153,7 @@ impl Parse for HandlerArgs {
         if !kind.supports_wire_version(wire_version, provider) {
             return Err(Error::new(
                 Span::call_site(),
-                "this hook does not support the requested wire version/provider combination; filter requires wire = 3, shape/response/sse/realtime hooks require wire = 2, and shape_envelope_gemini requires provider = \"gemini\" and wire = 2",
+                "this hook does not support the requested wire version/provider combination; filter requires wire = 3, shape requires wire = 2 or 3, response/sse/realtime hooks require wire = 2, and shape_envelope_gemini requires provider = \"gemini\" and wire = 2",
             ));
         }
         Ok(Self {
@@ -278,10 +278,10 @@ impl HandlerKind {
             Self::ShapeEnvelopeGemini => {
                 wire_version == 2 && matches!(provider, ProviderFamily::Gemini)
             }
-            Self::Shape
-            | Self::TransformResponse
-            | Self::TransformSseEvent
-            | Self::TransformRealtimeFrame => wire_version == 2,
+            Self::Shape => matches!(wire_version, 2 | 3),
+            Self::TransformResponse | Self::TransformSseEvent | Self::TransformRealtimeFrame => {
+                wire_version == 2
+            }
         }
     }
 
@@ -310,6 +310,8 @@ impl HandlerKind {
             (Self::Filter, 3, true) => Some("run_filter_v3_view"),
             (Self::Shape, 2, false) => Some("run_shape_v2"),
             (Self::Shape, 2, true) => Some("run_shape_v2_view"),
+            (Self::Shape, 3, false) => Some("run_shape_v3"),
+            (Self::Shape, 3, true) => Some("run_shape_v3_view"),
             (Self::TransformResponse, 2, false) => Some("run_transform_response_v2"),
             (Self::TransformResponse, 2, true) => Some("run_transform_response_v2_view"),
             (Self::TransformSseEvent, 2, false) => Some("run_transform_sse_event_v2"),
@@ -330,6 +332,7 @@ impl HandlerKind {
         match (self, wire_version) {
             (Self::Filter, 3) => Some(quote! { ::cc_lb_pdk_wasmtime::types::v3::FilterRequest }),
             (Self::Shape, 2) => Some(quote! { ::cc_lb_pdk_wasmtime::types::v2::ShapeRequest }),
+            (Self::Shape, 3) => Some(quote! { ::cc_lb_pdk_wasmtime::types::v3::ShapeContract }),
             (Self::TransformResponse, 2) => {
                 Some(quote! { ::cc_lb_pdk_wasmtime::types::v2::TransformResponseRequest })
             }

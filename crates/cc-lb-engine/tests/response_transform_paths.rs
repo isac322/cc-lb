@@ -24,10 +24,10 @@ use cc_lb_storage_api::{KeyStatus, StoredApiKeyRecord};
 use cc_lb_storage_api::{RequestEventStore, Storage as StorageTrait};
 use cc_lb_storage_sqlite::SqliteStorage;
 use cc_lb_upstream::{
-    DialectError, DialectShapeContext, ResponseTransformError, ResponseTransformHook,
-    ShapedRequest, ShapedRequestBuilder, SignedRequest, SseEvent, SseEventTransformHook,
-    TransformResponseRequest, TransformResponseResult, TransformSseEventRequest,
-    TransformSseEventResult, UpstreamDialect,
+    DialectError, DialectShapeContext, ResponseTransformDirective, ResponseTransformError,
+    ResponseTransformHook, ShapedRequest, ShapedRequestBuilder, SignedRequest, SseEvent,
+    SseEventTransformHook, TransformResponseRequest, TransformResponseResult,
+    TransformSseEventRequest, TransformSseEventResult, UpstreamDialect,
 };
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -4917,6 +4917,7 @@ fn with_test_limit_subject(lifecycle: Lifecycle) -> Lifecycle {
 struct ShapeTransformDialect {
     response_transform: Option<Arc<dyn ResponseTransformHook>>,
     sse_transform: Option<Arc<dyn SseEventTransformHook>>,
+    directive: ResponseTransformDirective,
 }
 
 impl ShapeTransformDialect {
@@ -4927,7 +4928,13 @@ impl ShapeTransformDialect {
         Self {
             response_transform,
             sse_transform,
+            directive: ResponseTransformDirective::Default,
         }
+    }
+
+    fn with_directive(mut self, directive: ResponseTransformDirective) -> Self {
+        self.directive = directive;
+        self
     }
 }
 
@@ -4942,12 +4949,14 @@ impl UpstreamDialect for ShapeTransformDialect {
         let mut url = Url::parse("http://upstream.local/").expect("test URL parses");
         url.set_path(context.path.trim_start_matches('/'));
         url.set_query(context.query.as_deref());
-        Ok(builder.shaped_request(
+        let mut shaped = builder.shaped_request(
             url,
             context.method.clone(),
             context.downstream_headers.clone(),
             context.body_bytes.clone(),
-        ))
+        );
+        shaped.set_response_transform_directive(self.directive);
+        Ok(shaped)
     }
 
     fn response_transform_hook(&self) -> Option<&dyn ResponseTransformHook> {
@@ -6046,4 +6055,180 @@ async fn response_transform_paths_suite_part_5() {
     opaque_openai_file_content_download_streams_past_buffered_cap()
         .await
         .unwrap();
+    bypass_directive_skips_plugin_hooks_and_preserves_native().await;
+}
+
+async fn bypass_directive_skips_plugin_hooks_and_preserves_native() {
+    #[derive(Default)]
+    struct CountingInspectDispatch {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+    }
+
+    #[async_trait]
+    impl UpstreamDispatch for CountingInspectDispatch {
+        async fn dispatch(&self, _request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+            let mut builder = Response::builder().status(self.status);
+            for (name, value) in &self.headers {
+                builder = builder.header(name, value);
+            }
+            Ok(builder
+                .body(Body::from(self.body.clone()))
+                .expect("dispatch response"))
+        }
+    }
+
+    let make_bypass_lifecycle = |response_transform: Option<Arc<dyn ResponseTransformHook>>,
+                                 sse_transform: Option<Arc<dyn SseEventTransformHook>>,
+                                 dispatcher: Arc<dyn UpstreamDispatch>,
+                                 record: UpstreamRecord| {
+        let dialect = Arc::new(
+            ShapeTransformDialect::new(response_transform, sse_transform)
+                .with_directive(ResponseTransformDirective::Bypass),
+        );
+        let state = TestState::default();
+        let mut chains: HashMap<String, PrincipalRoutingArtifacts> = HashMap::new();
+        chains.insert(
+            "principal-test".to_owned(),
+            (
+                Some(Arc::new(RouterPipelineCache::empty(
+                    TerminalStrategy::FirstPick,
+                ))),
+                DialectCache::Explicit(ShapePluginCache { dialect }),
+            ),
+        );
+        let principal = PrincipalRecord {
+            id: Uuid::new_v4(),
+            name: "principal-test".to_owned(),
+            kind: cc_lb_storage_api::PrincipalKind::Machine,
+            allowed_models: vec!["*".to_owned()],
+            allowed_upstreams: vec![record.id],
+            default_limits: Vec::new(),
+            enabled: true,
+            deleted_at_unix_secs: None,
+            revision: 1,
+            created_at_unix_secs: 0,
+            updated_at_unix_secs: 0,
+            router_terminal_strategy: Default::default(),
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        };
+        let mut authn = TestAuthn::with_principal_view(
+            state,
+            Arc::new(PrincipalView::from_db(&[principal], chains)),
+        );
+        authn.refresh_allowed = true;
+        let signer_factory: Arc<dyn cc_lb_upstream::ApiKeyAwareSignerFactory> =
+            Arc::new(authn.clone());
+        let view = DynamicViewBuilder::new(0)
+            .signer_factory(signer_factory)
+            .principal_view(authn.principal_view.clone())
+            .upstream_records(vec![record])
+            .build();
+        Lifecycle::new_with_dynamic_view(
+            authn.authn,
+            Arc::new(DynamicViewHolder::new(view)),
+            dispatcher,
+            LifecycleConfig::default(),
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+    };
+
+    // 1. Buffered JSON: Bypass skips BufferedToolNameTransform (keeps "Bash").
+    let buf_transform = Arc::new(BufferedToolNameTransform::default());
+    let buf_dispatch = Arc::new(CountingInspectDispatch {
+        status: StatusCode::OK,
+        headers: json_headers(buffered_upstream_body().len(), false),
+        body: buffered_upstream_body(),
+    });
+    let buf_lifecycle = make_bypass_lifecycle(
+        Some(buf_transform.clone()),
+        None,
+        buf_dispatch,
+        default_upstream_record(),
+    );
+    let req = messages_request(Bytes::from_static(
+        br#"{"model":"claude-test","messages":[],"stream":false}"#,
+    ));
+    let buf_resp = handle_authenticated(&buf_lifecycle, req)
+        .await
+        .expect("buffered bypass");
+    let (_status, _headers, buf_body) = collect_body(buf_resp).await;
+    assert!(buf_transform.seen_bodies().is_empty());
+    assert!(
+        std::str::from_utf8(&buf_body)
+            .unwrap()
+            .contains(r#""name":"Bash""#)
+    );
+
+    // 2. Streaming SSE: Bypass skips SSE hook (keeps "Bash") + preserves Content-Encoding.
+    let sse_transform = Arc::new(UnchangedSseTransform::default());
+    let sse_plain = complete_message_sse_body();
+    let sse_gzip = gzip_bytes(&sse_plain);
+    let mut sse_headers = HeaderMap::new();
+    sse_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    sse_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    let sse_dispatch = Arc::new(CountingInspectDispatch {
+        status: StatusCode::OK,
+        headers: sse_headers,
+        body: sse_gzip.clone(),
+    });
+    let sse_lifecycle = make_bypass_lifecycle(
+        None,
+        Some(sse_transform.clone()),
+        sse_dispatch,
+        default_upstream_record(),
+    );
+    let sse_resp = handle_authenticated(
+        &sse_lifecycle,
+        messages_request(Bytes::from_static(
+            br#"{"model":"claude-test","messages":[],"stream":true}"#,
+        )),
+    )
+    .await
+    .expect("sse bypass");
+    let (_status, resp_headers, resp_body) = collect_body(sse_resp).await;
+    assert!(sse_transform.seen_events().is_empty());
+    assert_eq!(
+        resp_headers.get(CONTENT_ENCODING),
+        Some(&HeaderValue::from_static("gzip"))
+    );
+    assert_eq!(resp_body, sse_gzip);
+
+    // 3. Bypass preserves host-native Gemini OAuth unwrap while still skipping plugin hook.
+    let mut gemini_record = default_upstream_record();
+    gemini_record.kind = StorageUpstreamKind::GeminiOauth;
+    gemini_record.name = "gemini-oauth".to_owned();
+    let gemini_sse_transform = Arc::new(UnchangedSseTransform::default());
+    let wrapped_sse = Bytes::from_static(
+        b"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}}\n\n",
+    );
+    let mut g_headers = HeaderMap::new();
+    g_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    let g_dispatch = Arc::new(CountingInspectDispatch {
+        status: StatusCode::OK,
+        headers: g_headers,
+        body: wrapped_sse,
+    });
+    let g_lifecycle = make_bypass_lifecycle(
+        None,
+        Some(gemini_sse_transform.clone()),
+        g_dispatch,
+        gemini_record,
+    );
+    let mut g_req = messages_request(Bytes::from_static(
+        br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+    ));
+    *g_req.uri_mut() = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        .parse()
+        .expect("gemini uri");
+    let g_resp = handle_authenticated(&g_lifecycle, g_req)
+        .await
+        .expect("gemini sse bypass");
+    let (_status, _headers, g_body) = collect_body(g_resp).await;
+    assert!(gemini_sse_transform.seen_events().is_empty());
+    let g_text = std::str::from_utf8(&g_body).unwrap();
+    assert!(g_text.contains(r#""candidates""#));
+    assert!(!g_text.contains(r#""response""#));
 }
