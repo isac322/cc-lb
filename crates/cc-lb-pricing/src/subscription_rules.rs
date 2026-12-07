@@ -43,12 +43,14 @@ use crate::UsdPerMillion;
 /// pricing rules apply on top of the dynamic network catalog.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PricingContext {
-    /// API-key, xAI (`xai_api_key`/`xai_oauth`), Vertex, Gemini, Anthropic, or
-    /// unspecified upstream: uses dynamic catalog rates (and provider-reported
-    /// `cost_in_usd_ticks` fallback on catalog miss) without OpenAI
-    /// subscription overrides.
+    /// API-key, Vertex, Gemini, Anthropic, or unspecified upstream: uses pure
+    /// dynamic catalog rates without OpenAI subscription overrides.
     #[default]
     Api,
+    /// xAI upstream (`xai_api_key` or `xai_oauth`): uses dynamic catalog rates
+    /// with unqualified `xai/<model>` lookup, strict missing-cache-read handling,
+    /// and provider-reported `cost_in_usd_ticks` fallback on catalog miss.
+    Xai,
     /// OpenAI OAuth / ChatGPT subscription upstream (`openai_oauth`).
     OpenaiSubscription {
         /// Whether this turn drew from included plan quota or overage credits.
@@ -73,6 +75,8 @@ impl PricingContext {
     ) -> Self {
         match kind {
             cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
+            cc_lb_storage_api::UpstreamKind::XaiApiKey
+            | cc_lb_storage_api::UpstreamKind::XaiOauth => Self::Xai,
             _ => Self::Api,
         }
     }
@@ -81,6 +85,12 @@ impl PricingContext {
         match label {
             Some(kind) if kind.eq_ignore_ascii_case("openai_oauth") => {
                 Self::OpenaiSubscription { funding }
+            }
+            Some(kind)
+                if kind.eq_ignore_ascii_case("xai_api_key")
+                    || kind.eq_ignore_ascii_case("xai_oauth") =>
+            {
+                Self::Xai
             }
             _ => Self::Api,
         }
@@ -298,11 +308,11 @@ mod tests {
         ] {
             assert_eq!(
                 PricingContext::from_upstream_kind(kind, None),
-                PricingContext::Api
+                PricingContext::Xai
             );
             assert_eq!(
                 PricingContext::from_upstream_kind_label(Some(kind.as_str()), None),
-                PricingContext::Api
+                PricingContext::Xai
             );
         }
         assert!(PricingContext::openai_subscription(None).uses_included_usage_multipliers());

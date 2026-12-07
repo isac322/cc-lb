@@ -208,7 +208,9 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     pricing_context: PricingContext,
 ) -> Option<ComputedCostBreakdown> {
     let normalized = normalize_model_id(model);
-    let Some((model_key, pricing)) = snapshot.lookup_model_entry(model) else {
+    let Some((model_key, pricing)) =
+        snapshot.lookup_model_entry_for_context(model, pricing_context)
+    else {
         record_missing_price_field(&normalized, "model");
         return None;
     };
@@ -350,7 +352,10 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         }
         (0, 0)
     };
-    if native_pricing.is_some() && cache_read_input > 0 && cache_read_price.is_none() {
+    let is_xai = pricing_context == PricingContext::Xai
+        || model_key.starts_with("xai/")
+        || model.starts_with("xai/");
+    if (native_pricing.is_some() || is_xai) && cache_read_input > 0 && cache_read_price.is_none() {
         record_missing_price_field(&normalized, "cache_read_per_million_usd");
         return Some(ComputedCostBreakdown::unknown());
     }

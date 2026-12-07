@@ -172,20 +172,31 @@ async fn captured_provider_costs_match_durable_rows() {
             }
         }
     }
-    let (xai_oauth_cost, xai_oauth_metric) = run_case(
-        Provider::Xai,
-        "grok-4.7-build-fast",
-        false,
-        &XAI.replace("grok-4.7", "grok-4.7-build-fast")
-            .replace("8980000", "20360000"),
-        false,
-        65,
-        32,
-        1152,
-        Some(UpstreamKind::XaiOauth),
-    )
-    .await;
-    assert_eq!((xai_oauth_cost, xai_oauth_metric), (Some(2036), Some(2036)));
+    for xai_streaming in [false, true] {
+        let raw_unlisted = XAI
+            .replace("grok-4.7", "grok-4.7-build-fast")
+            .replace("8980000", "20360000");
+        let wire_unlisted = if xai_streaming {
+            format!(
+                "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{raw_unlisted}}}\n\n"
+            )
+        } else {
+            raw_unlisted
+        };
+        let (xai_oauth_cost, xai_oauth_metric) = run_case(
+            Provider::Xai,
+            "grok-4.7-build-fast",
+            xai_streaming,
+            &wire_unlisted,
+            false,
+            65,
+            32,
+            1152,
+            Some(UpstreamKind::XaiOauth),
+        )
+        .await;
+        assert_eq!((xai_oauth_cost, xai_oauth_metric), (Some(2036), Some(2036)));
+    }
     let (cost, metric) = run_case(
         Provider::Gemini,
         "gemini-3-flash",

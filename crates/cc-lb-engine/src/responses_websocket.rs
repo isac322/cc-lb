@@ -5235,6 +5235,8 @@ impl ResponsesWebSocketGateway {
                     .then_some(turn.matched_funding)
                     .flatten();
                     cc_lb_pricing::PricingContext::openai_subscription(matched_funding)
+                } else if self.is_xai() {
+                    cc_lb_pricing::PricingContext::Xai
                 } else {
                     cc_lb_pricing::PricingContext::Api
                 };

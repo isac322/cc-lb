@@ -4735,5 +4735,38 @@ mod tests {
             ServiceTierMergePolicy::Standard,
         );
         assert_eq!(openai_obs.usage.provider_cost_usd_ticks, None);
+
+        let mut sse_responses = UsageCounts::default();
+        let sse_resp_event = parse_sse_event(
+            br#"data: {"type":"response.completed","response":{"model":"grok-4.6","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":20},"output_tokens":10,"total_tokens":110,"cost_in_usd_ticks":1230000}}}
+
+"#,
+        );
+        accumulate_sse_usage_for_shape_with_policy(
+            &sse_resp_event,
+            &mut sse_responses,
+            UsageShape::XaiResponses,
+            ServiceTierMergePolicy::Standard,
+        );
+        assert_eq!(sse_responses.input_tokens, 80);
+        assert_eq!(sse_responses.cache_read_input_tokens, 20);
+        assert_eq!(sse_responses.output_tokens, 10);
+        assert_eq!(sse_responses.provider_cost_usd_ticks, Some(1_230_000));
+
+        let mut sse_chat = UsageCounts::default();
+        let sse_chat_event = parse_sse_event(
+            br#"data: {"id":"chatcmpl-xai-sse","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55,"cost_in_usd_ticks":450000}}
+
+"#,
+        );
+        accumulate_sse_usage_for_shape_with_policy(
+            &sse_chat_event,
+            &mut sse_chat,
+            UsageShape::XaiChatCompletions,
+            ServiceTierMergePolicy::Standard,
+        );
+        assert_eq!(sse_chat.input_tokens, 50);
+        assert_eq!(sse_chat.output_tokens, 5);
+        assert_eq!(sse_chat.provider_cost_usd_ticks, Some(450_000));
     }
 }

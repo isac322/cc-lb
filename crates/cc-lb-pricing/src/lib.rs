@@ -167,7 +167,7 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             continue;
         }
         let slice_context = match pricing_context {
-            PricingContext::Api => pricing_context,
+            PricingContext::Api | PricingContext::Xai => pricing_context,
             PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
             },
@@ -612,8 +612,23 @@ impl CatalogSnapshot {
         self.models.get_key_value(model).or_else(|| {
             let normalized = normalize_model_id(model);
             self.models.get_key_value(&normalized).or_else(|| {
-                (!normalized.contains('/'))
-                    .then(|| self.models.get_key_value(&format!("xai/{normalized}")))
+                (!model.contains('/'))
+                    .then(|| self.models.get_key_value(&format!("xai/{model}")))
+                    .flatten()
+            })
+        })
+    }
+
+    pub(crate) fn lookup_model_entry_for_context<'a>(
+        &'a self,
+        model: &str,
+        pricing_context: PricingContext,
+    ) -> Option<(&'a String, &'a Pricing)> {
+        self.models.get_key_value(model).or_else(|| {
+            let normalized = normalize_model_id(model);
+            self.models.get_key_value(&normalized).or_else(|| {
+                (pricing_context == PricingContext::Xai && !model.contains('/'))
+                    .then(|| self.models.get_key_value(&format!("xai/{model}")))
                     .flatten()
             })
         })
@@ -1234,7 +1249,9 @@ fn resolve_admission_rates_for_context<T>(
     compute_gross_input: impl FnOnce(Option<&BTreeMap<u64, ThresholdBand>>) -> (T, u64),
 ) -> Option<ResolvedAdmissionRates<T>> {
     let normalized = normalize_model_id(model);
-    let Some((model_key, base_pricing)) = snapshot.lookup_model_entry(model) else {
+    let Some((model_key, base_pricing)) =
+        snapshot.lookup_model_entry_for_context(model, pricing_context)
+    else {
         record_missing_price_field(&normalized, "model");
         return None;
     };
@@ -1801,7 +1818,19 @@ mod tests {
         global_catalog().install_snapshot(snap.clone());
 
         assert!(snap.lookup("grok-4.7", Some("default")).is_some());
+        assert!(snap.lookup("openai/grok-4.7", Some("default")).is_none());
         assert!(snap.has_routing_cache_threshold_bands("grok-4.7", Some("default")));
+        assert!(
+            resolve_admission_rates_for_context(
+                &snap,
+                "grok-4.7",
+                Some("default"),
+                PricingContext::Xai,
+                false,
+                |_| ((), 0),
+            )
+            .is_some()
+        );
         assert!(
             resolve_admission_rates_for_context(
                 &snap,
@@ -1811,7 +1840,18 @@ mod tests {
                 false,
                 |_| ((), 0),
             )
-            .is_some()
+            .is_none()
+        );
+        assert!(
+            resolve_admission_rates_for_context(
+                &snap,
+                "openai/grok-4.7",
+                Some("default"),
+                PricingContext::Xai,
+                false,
+                |_| ((), 0),
+            )
+            .is_none()
         );
 
         let listed = cc_lb_lifecycle::UsageSnapshot {
@@ -1826,7 +1866,7 @@ mod tests {
             "grok-4.7",
             &listed,
             true,
-            PricingContext::Api,
+            PricingContext::Xai,
         );
         assert_eq!(listed_cost.pricing_status, PricingStatus::Known);
         assert!(!listed_cost.total_only);
@@ -1834,6 +1874,15 @@ mod tests {
         assert_eq!(listed_cost.cache_read_micros, 576);
         assert_eq!(listed_cost.output_micros, 192);
         assert_eq!(listed_cost.total_micros, 898);
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "openai/grok-4.7",
+                &listed,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(1000)
+        );
 
         assert_eq!(xai_ticks_to_micros_usd(0), 0);
         assert_eq!(xai_ticks_to_micros_usd(8_980_000), 898);
@@ -1851,7 +1900,7 @@ mod tests {
             "grok-4.7-build-fast",
             &unlisted,
             true,
-            PricingContext::Api,
+            PricingContext::Xai,
         );
         assert_eq!(fallback_cost, ComputedCostBreakdown::known_total_only(2036));
         let log_breakdown = cc_lb_request_log::CostBreakdown::from(fallback_cost);
@@ -1869,7 +1918,7 @@ mod tests {
                 "grok-4.7-build-fast",
                 &invalid_cache,
                 true,
-                PricingContext::Api,
+                PricingContext::Xai,
             ),
             ComputedCostBreakdown::unknown()
         );
@@ -1896,10 +1945,73 @@ mod tests {
                 "grok-4.7-build-fast",
                 &fanout_slices,
                 true,
-                PricingContext::Api,
+                PricingContext::Xai,
             ),
             ComputedCostBreakdown::known_total_only(300)
         );
+
+        // Catalog entry omitting cache_read_input_token_cost must not silently price
+        // cached reads at 0 for xAI; with explicit 0.0 it stays Known zero.
+        let missing_cache_snap = crate::catalog_parser::parse_litellm_json(
+            br#"{
+                "xai/grok-4.7": {
+                    "input_cost_per_token": 0.000002,
+                    "output_cost_per_token": 0.000006,
+                    "litellm_provider": "xai",
+                    "mode": "chat"
+                },
+                "xai/grok-4.7-zero-cache": {
+                    "input_cost_per_token": 0.000002,
+                    "output_cost_per_token": 0.000006,
+                    "cache_read_input_token_cost": 0.0,
+                    "litellm_provider": "xai",
+                    "mode": "chat"
+                }
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("valid xai catalog variants");
+        global_catalog().install_snapshot(missing_cache_snap);
+
+        let missing_rate_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 65,
+            output_tokens: 32,
+            cache_read_input_tokens: 1152,
+            provider_cost_usd_ticks: Some(8_980_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &missing_rate_usage,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(898)
+        );
+        let missing_rate_no_ticks = cc_lb_lifecycle::UsageSnapshot {
+            provider_cost_usd_ticks: None,
+            ..missing_rate_usage.clone()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &missing_rate_no_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+        let explicit_zero_cache = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-zero-cache",
+            &missing_rate_usage,
+            true,
+            PricingContext::Xai,
+        );
+        assert_eq!(explicit_zero_cache.pricing_status, PricingStatus::Known);
+        assert!(!explicit_zero_cache.total_only);
+        assert_eq!(explicit_zero_cache.cache_read_micros, 0);
+        assert_eq!(explicit_zero_cache.total_micros, 322);
     }
 }
 
