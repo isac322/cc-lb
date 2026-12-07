@@ -360,6 +360,22 @@ pub fn sample_shape_request_v2(provider: ProviderFamily) -> v2::ShapeRequest {
     }
 }
 
+/// Provider-native V3 shape fixture.
+pub fn sample_shape_request_v3(provider: ProviderFamily) -> v3::ShapeRequest {
+    let v2_req = sample_shape_request_v2(provider);
+    v3::ShapeRequest {
+        request_id: v2_req.request_id,
+        method: v2_req.method,
+        path: v2_req.path,
+        query: v2_req.query,
+        headers: v2_req.headers,
+        body: v2_req.body,
+        principal: v2_req.principal,
+        upstream: v2_req.upstream,
+        upstream_identity: v2_req.upstream_identity,
+    }
+}
+
 /// Provider-native V2 realtime-frame fixture.
 ///
 /// Anthropic and xAI use synthetic payloads to exercise the wire boundary without

@@ -26,10 +26,14 @@ use cc_lb_plugin_wire::{
         UpstreamIdentity, UpstreamIdentityRef, UpstreamRef,
     },
     v3::{
-        ArchivedFilterRequest as ArchivedFilterRequestV3, FilterRequest, FilterRequestRef,
+        ArchivedFilterRequest as ArchivedFilterRequestV3,
+        ArchivedShapeRequest as ArchivedShapeRequestV3,
+        ArchivedShapeResponse as ArchivedShapeResponseV3, FilterRequest, FilterRequestRef,
         NativeCachePricing, NativeCachePricingComponent, NativeCachePricingProvider,
         NativeCachePricingRate, NativeCachePricingRateRef, NativeCachePricingRef,
-        NativeCachePricingStatus,
+        NativeCachePricingStatus, ResponseTransformDirective, ShapeContract,
+        ShapeRequest as ShapeRequestV3, ShapeRequestRef as ShapeRequestRefV3,
+        ShapeResponse as ShapeResponseV3,
     },
 };
 use rkyv::rancor::Error;
@@ -316,6 +320,113 @@ fn shape_response_round_trips() {
 }
 
 #[test]
+fn shape_v3_request_and_responses_round_trip() {
+    let req = ShapeRequestV3 {
+        request_id: Box::from("req-v3"),
+        method: Box::from("POST"),
+        path: Box::from("/v1/messages"),
+        query: Some(Box::from("beta=true")),
+        headers: Box::new([header("user-agent", "claude-cli/2.1.321 (external, cli)")]),
+        body: Box::from(&b"{\"model\":\"claude-sonnet-5\"}"[..]),
+        principal: principal(),
+        upstream: Upstream::AnthropicDirect {
+            base_url: Some(Box::from("https://api.anthropic.com")),
+        },
+        upstream_identity: upstream_identity(),
+    };
+    let bytes = rkyv::to_bytes::<Error>(&req).expect("encode v3 shape req");
+    let archived = rkyv::access::<ArchivedShapeRequestV3, Error>(&bytes).expect("access v3");
+    let owned: ShapeRequestV3 =
+        rkyv::deserialize::<ShapeRequestV3, Error>(archived).expect("deserialize v3");
+    assert_eq!(&*owned.request_id, "req-v3");
+
+    let header_refs = [HeaderRef {
+        name: "user-agent",
+        value: b"claude-cli/2.1.321 (external, cli)",
+    }];
+    let req_ref = ShapeRequestRefV3 {
+        request_id: "req-v3",
+        method: "POST",
+        path: "/v1/messages",
+        query: Some(OptionalStrRef { value: "beta=true" }),
+        headers: &header_refs,
+        body: b"{\"model\":\"claude-sonnet-5\"}",
+        principal: PrincipalRef {
+            id: "tenant-a",
+            kind: "api_key",
+            claims: &[],
+        },
+        upstream: UpstreamRef::AnthropicDirect {
+            base_url: Some(OptionalStrRef {
+                value: "https://api.anthropic.com",
+            }),
+        },
+        upstream_identity: upstream_identity_ref(),
+    };
+    let ref_bytes = rkyv::to_bytes::<Error>(&req_ref).expect("encode v3 ref");
+    let archived_ref =
+        rkyv::access::<ArchivedShapeRequestV3, Error>(&ref_bytes).expect("access ref as owned");
+    assert_eq!(&*archived_ref.request_id, "req-v3");
+
+    for (idx, resp) in [
+        ShapeResponseV3::Passthrough,
+        ShapeResponseV3::Shaped {
+            url: Box::from("https://api.anthropic.com/v1/messages"),
+            method: Box::from("POST"),
+            headers: Box::new([header("x-app", "cli")]),
+            body: None,
+            response_transform: ResponseTransformDirective::Bypass,
+        },
+        ShapeResponseV3::Shaped {
+            url: Box::from("https://api.anthropic.com/v1/messages"),
+            method: Box::from("POST"),
+            headers: Box::new([header("x-app", "cli")]),
+            body: Some(Box::from(&b"{\"ok\":true}"[..])),
+            response_transform: ResponseTransformDirective::Default,
+        },
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let resp_bytes = rkyv::to_bytes::<Error>(&resp).expect("encode v3 shape resp");
+        let archived_resp =
+            rkyv::access::<ArchivedShapeResponseV3, Error>(&resp_bytes).expect("access v3 resp");
+        let decoded: ShapeResponseV3 =
+            rkyv::deserialize::<ShapeResponseV3, Error>(archived_resp).expect("decode v3 resp");
+        match (idx, decoded) {
+            (0, ShapeResponseV3::Passthrough) => {}
+            (
+                1,
+                ShapeResponseV3::Shaped {
+                    url,
+                    method,
+                    headers,
+                    body: None,
+                    response_transform: ResponseTransformDirective::Bypass,
+                },
+            ) => {
+                assert_eq!(&*url, "https://api.anthropic.com/v1/messages");
+                assert_eq!(&*method, "POST");
+                assert_eq!(headers.len(), 1);
+                assert_eq!(&*headers[0].name, "x-app");
+                assert_eq!(&*headers[0].value, b"cli");
+            }
+            (
+                2,
+                ShapeResponseV3::Shaped {
+                    body: Some(body),
+                    response_transform: ResponseTransformDirective::Default,
+                    ..
+                },
+            ) => {
+                assert_eq!(&*body, b"{\"ok\":true}");
+            }
+            other => panic!("unexpected decoded v3 ShapeResponse variant: {other:?}"),
+        }
+    }
+}
+
+#[test]
 fn transform_response_request_ref_encodes_to_owned_wire() {
     let claim_refs = [ClaimRef {
         key: "scope",
@@ -502,6 +613,7 @@ fn schema_fingerprints_and_sections_are_distinct() {
     let fingerprints = [
         <FilterRequest as WireSchema>::FINGERPRINT,
         <ShapeRequest as WireSchema>::FINGERPRINT,
+        <ShapeContract as WireSchema>::FINGERPRINT,
         <TransformResponseRequest as WireSchema>::FINGERPRINT,
         <TransformSseEventRequest as WireSchema>::FINGERPRINT,
         <TransformRealtimeFrameRequest as WireSchema>::FINGERPRINT,

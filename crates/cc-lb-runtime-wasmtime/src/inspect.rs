@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::error::WasmtimeRuntimeError;
 use cc_lb_plugin_wire::metadata::PluginMetadata;
-use cc_lb_plugin_wire::schema::{HookKind, WireSchema, WireVersion, host_supports};
+use cc_lb_plugin_wire::schema::{HookKind, ProviderFamily, WireSchema, WireVersion, host_supports};
 use wasmtime::wasmparser::{ExternalKind, Parser, Payload};
 
 const PLUGIN_META_SECTION: &str = "cc_lb.plugin.v2";
@@ -47,8 +47,38 @@ const SHAPE_OWNED_HOOKS: [HookKind; 5] = [
 #[derive(Debug, Clone)]
 pub struct ModuleInspection {
     pub metadata: PluginMetadata,
+    /// Uniform wire version per [`HookKind`] when all declared entrypoints for that hook match.
+    /// Omitted when a hook declares mixed wire versions across providers; use
+    /// [`Self::entrypoint_versions`] or [`Self::hook_version_for`] in that case.
     pub hook_versions: BTreeMap<HookKind, WireVersion>,
+    /// Uniform schema fingerprint per [`HookKind`], omitted on mixed-version hooks.
     pub hook_fingerprints: BTreeMap<HookKind, [u8; 32]>,
+    /// Declared wire version for every provider-qualified `(HookKind, ProviderFamily)` entrypoint.
+    pub entrypoint_versions: BTreeMap<(HookKind, ProviderFamily), WireVersion>,
+    /// Validated schema fingerprint for every provider-qualified entrypoint.
+    pub entrypoint_fingerprints: BTreeMap<(HookKind, ProviderFamily), [u8; 32]>,
+}
+
+impl ModuleInspection {
+    /// Returns the declared wire version for a provider-qualified hook entrypoint.
+    #[must_use]
+    pub fn hook_version_for(
+        &self,
+        hook: HookKind,
+        provider: ProviderFamily,
+    ) -> Option<WireVersion> {
+        self.entrypoint_versions.get(&(hook, provider)).copied()
+    }
+
+    /// Returns the validated schema fingerprint for a provider-qualified hook entrypoint.
+    #[must_use]
+    pub fn hook_fingerprint_for(
+        &self,
+        hook: HookKind,
+        provider: ProviderFamily,
+    ) -> Option<[u8; 32]> {
+        self.entrypoint_fingerprints.get(&(hook, provider)).copied()
+    }
 }
 
 enum InspectionScope {
@@ -175,6 +205,9 @@ fn inspect_wasm_with_scope(
 
     let mut hook_versions = BTreeMap::new();
     let mut hook_fingerprints = BTreeMap::new();
+    let mut entrypoint_versions = BTreeMap::new();
+    let mut entrypoint_fingerprints = BTreeMap::new();
+    let mut mixed_hooks = HashSet::new();
     for (hook_name, hook_metadata) in &metadata.hooks {
         let (hook, provider) = HookKind::parse_entrypoint(hook_name).ok_or_else(|| {
             WasmtimeRuntimeError::ModuleRejected {
@@ -236,14 +269,28 @@ fn inspect_wasm_with_scope(
                 ),
             });
         }
-        hook_versions.insert(hook, wire_version);
-        hook_fingerprints.insert(hook, observed);
+        entrypoint_versions.insert((hook, provider), wire_version);
+        entrypoint_fingerprints.insert((hook, provider), observed);
+        if !mixed_hooks.contains(&hook) {
+            if let Some(&existing) = hook_versions.get(&hook) {
+                if existing != wire_version {
+                    mixed_hooks.insert(hook);
+                    hook_versions.remove(&hook);
+                    hook_fingerprints.remove(&hook);
+                }
+            } else {
+                hook_versions.insert(hook, wire_version);
+                hook_fingerprints.insert(hook, observed);
+            }
+        }
     }
 
     Ok(ModuleInspection {
         metadata,
         hook_versions,
         hook_fingerprints,
+        entrypoint_versions,
+        entrypoint_fingerprints,
     })
 }
 
@@ -363,6 +410,9 @@ pub(crate) fn expected_fingerprint(hook: HookKind, version: WireVersion) -> Opti
         }
         (HookKind::Shape, WireVersion::V2) => {
             Some(<cc_lb_plugin_wire::v2::ShapeRequest as WireSchema>::FINGERPRINT)
+        }
+        (HookKind::Shape, WireVersion::V3) => {
+            Some(<cc_lb_plugin_wire::v3::ShapeContract as WireSchema>::FINGERPRINT)
         }
         (HookKind::TransformResponse, WireVersion::V2) => {
             Some(<cc_lb_plugin_wire::v2::TransformResponseRequest as WireSchema>::FINGERPRINT)
@@ -903,5 +953,56 @@ mod tests {
         let error = require_declared_hook_contracts(&metadata)
             .expect_err("envelope cannot be admitted without shape ownership");
         assert!(format!("{error}").contains("shape"));
+    }
+
+    #[test]
+    fn mixed_wire_versions_for_same_hook_preserve_per_provider_entries_and_omit_ambiguous_aggregate()
+     {
+        let shape_v3_section = expected_fingerprint(HookKind::Shape, WireVersion::V3)
+            .expect("shape V3 schema")
+            .to_vec();
+        let metadata = br#"{"name":"mixed-shape","version":"0.1.0","description":"mixed wire versions","usage":"shape test","hooks":{"shape_anthropic":{"wire_version":2,"description":"anthropic v2","usage":"use v2","mode":"active"},"shape_openai":{"wire_version":3,"description":"openai v3","usage":"use v3","mode":"active"}}}"#;
+        let bytes = wat_with_custom_sections(
+            r#"
+            (module
+                (memory (export "memory") 1)
+                (func (export "cc_lb_alloc") (param i32 i32) (result i32) i32.const 0)
+                (func (export "cc_lb_free") (param i32 i32 i32))
+                (func (export "cc_lb_shape_anthropic") (param i32 i32) (result i64) i64.const 0)
+                (func (export "cc_lb_shape_openai") (param i32 i32) (result i64) i64.const 0)
+            )
+            "#,
+            &[
+                (
+                    &schema_section_name(HookKind::Shape, WireVersion::V2),
+                    &shape_v2_section_bytes(),
+                ),
+                (
+                    &schema_section_name(HookKind::Shape, WireVersion::V3),
+                    &shape_v3_section,
+                ),
+                ("cc_lb.plugin.v2", metadata),
+            ],
+        );
+
+        let inspection = inspect_wasm(HookKind::Shape, &bytes).expect("mixed v2/v3 shape OK");
+        assert_eq!(
+            inspection.hook_version_for(HookKind::Shape, ProviderFamily::Anthropic),
+            Some(WireVersion::V2)
+        );
+        assert_eq!(
+            inspection.hook_version_for(HookKind::Shape, ProviderFamily::Openai),
+            Some(WireVersion::V3)
+        );
+        assert_eq!(
+            inspection.hook_fingerprint_for(HookKind::Shape, ProviderFamily::Anthropic),
+            expected_fingerprint(HookKind::Shape, WireVersion::V2)
+        );
+        assert_eq!(
+            inspection.hook_fingerprint_for(HookKind::Shape, ProviderFamily::Openai),
+            expected_fingerprint(HookKind::Shape, WireVersion::V3)
+        );
+        assert!(!inspection.hook_versions.contains_key(&HookKind::Shape));
+        assert!(!inspection.hook_fingerprints.contains_key(&HookKind::Shape));
     }
 }

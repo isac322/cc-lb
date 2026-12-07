@@ -149,6 +149,13 @@ impl_wire_request!(
     WireVersion::V2
 );
 impl_wire_request!(
+    ShapeWireRequest,
+    v3::ShapeRequest,
+    v3::ShapeResponse,
+    v3::ArchivedShapeResponse,
+    WireVersion::V3
+);
+impl_wire_request!(
     TransformResponseWireRequest,
     v2::TransformResponseRequest,
     v2::TransformResponseResult,
@@ -367,7 +374,10 @@ impl<'a> ConformanceSuite<'a> {
                             let _ = session
                                 .call_shape_wire(fixtures::sample_shape_request_v2(self.provider));
                         }
-                        other => unreachable!("unsupported shape wire version: {other:?}"),
+                        WireVersion::V3 => {
+                            let _ = session
+                                .call_shape_wire(fixtures::sample_shape_request_v3(self.provider));
+                        }
                     }
                 }
                 if session.dispatch.has_realtime_frame_transform() {
@@ -515,6 +525,22 @@ impl PluginSession {
             self.dispatch.shape_wire_version(),
             Some(WireVersion::V2),
             "call_shape requires a V2 shape hook"
+        );
+        self.call_shape_wire(request)
+    }
+
+    /// Round-trip a [`v3::ShapeRequest`] through the guest boundary.
+    /// Panics if this session is not Shape-kind or does not select wire V3.
+    pub fn call_shape_v3(&self, request: v3::ShapeRequest) -> v3::ShapeResponse {
+        assert!(
+            matches!(self.kind, ConformanceKind::Shape),
+            "call_shape_v3 requires HookKind::Shape, got {:?}",
+            self.kind.slot_kind()
+        );
+        assert_eq!(
+            self.dispatch.shape_wire_version(),
+            Some(WireVersion::V3),
+            "call_shape_v3 requires a V3 shape hook"
         );
         self.call_shape_wire(request)
     }

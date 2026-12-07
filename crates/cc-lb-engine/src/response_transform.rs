@@ -30,6 +30,21 @@ pub(crate) struct ResponseTransformContext {
     pub(crate) vertex: bool,
     pub(crate) codex_backend: bool,
     pub(crate) vertex_location: Option<String>,
+    pub(crate) bypass_plugin_response_transform: bool,
+}
+
+impl ResponseTransformContext {
+    pub(crate) fn effective_response_transform_hook(&self) -> Option<&dyn ResponseTransformHook> {
+        (!self.bypass_plugin_response_transform)
+            .then(|| self.dialect.response_transform_hook())
+            .flatten()
+    }
+
+    pub(crate) fn effective_sse_event_transform_hook(&self) -> Option<&dyn SseEventTransformHook> {
+        (!self.bypass_plugin_response_transform)
+            .then(|| self.dialect.sse_event_transform_hook())
+            .flatten()
+    }
 }
 
 pub(crate) struct BufferedTransformParts {

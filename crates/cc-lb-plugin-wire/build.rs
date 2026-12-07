@@ -219,6 +219,31 @@ fn main() {
             ty: "v3::FilterRequestRef<'a>",
             descriptor: "FilterRequestRef{body:&[u8],cache_pricing:CachePricingSummaryRef,candidates:&[UpstreamCandidateRef],canonical_model_id:&str,headers:&[HeaderRef],method:&str,native_pricing:NativeCachePricingRef,path:&str,principal:PrincipalRef,query:Option<OptionalStrRef>,request_id:&str,service_tier:Option<OptionalStrRef>,thread_id:Option<OptionalStrRef>}",
         },
+        SchemaEntry {
+            impl_generics: "",
+            ty: "v3::ResponseTransformDirective",
+            descriptor: "ResponseTransformDirective[Default,Bypass]",
+        },
+        SchemaEntry {
+            impl_generics: "",
+            ty: "v3::ShapeRequest",
+            descriptor: "ShapeRequest{body:Box<[u8]>,headers:Box<[Header]>,method:Box<str>,path:Box<str>,principal:Principal,query:Option<Box<str>>,request_id:Box<str>,upstream:Upstream,upstream_identity:UpstreamIdentity}",
+        },
+        SchemaEntry {
+            impl_generics: "<'a>",
+            ty: "v3::ShapeRequestRef<'a>",
+            descriptor: "ShapeRequestRef{body:&[u8],headers:&[HeaderRef],method:&str,path:&str,principal:PrincipalRef,query:Option<OptionalStrRef>,request_id:&str,upstream:UpstreamRef,upstream_identity:UpstreamIdentityRef}",
+        },
+        SchemaEntry {
+            impl_generics: "",
+            ty: "v3::ShapeResponse",
+            descriptor: "ShapeResponse[Passthrough,Shaped{body:Option<Box<[u8]>>,headers:Box<[Header]>,method:Box<str>,response_transform:ResponseTransformDirective,url:Box<str>}]",
+        },
+        SchemaEntry {
+            impl_generics: "",
+            ty: "v3::ShapeContract",
+            descriptor: "ShapeContract(ShapeRequest{body:Box<[u8]>,headers:Box<[Header]>,method:Box<str>,path:Box<str>,principal:Principal,query:Option<Box<str>>,request_id:Box<str>,upstream:Upstream,upstream_identity:UpstreamIdentity},ShapeResponse[Passthrough,Shaped{body:Option<Box<[u8]>>,headers:Box<[Header]>,method:Box<str>,response_transform:ResponseTransformDirective[Default,Bypass],url:Box<str>}])",
+        },
     ];
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));

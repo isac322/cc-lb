@@ -25,7 +25,7 @@ pub use crate::{
         sample_openai_chat_completions_transform_sse_event_request,
         sample_openai_responses_shape_request, sample_openai_responses_transform_response_request,
         sample_openai_responses_transform_sse_event_request, sample_shape_request,
-        sample_shape_request_for, sample_shape_request_v2,
+        sample_shape_request_for, sample_shape_request_v2, sample_shape_request_v3,
         sample_transform_realtime_frame_request_v2, sample_transform_response_request,
         sample_transform_response_request_for, sample_transform_response_request_v2,
         sample_transform_sse_event_request, sample_transform_sse_event_request_for,
@@ -56,7 +56,8 @@ pub use cc_lb_plugin_wire::{
         NativeCachePricingLifetime as NativeCachePricingLifetimeV3, NativeCachePricingProvider,
         NativeCachePricingProvider as NativeCachePricingProviderV3, NativeCachePricingRate,
         NativeCachePricingRate as NativeCachePricingRateV3, NativeCachePricingStatus,
-        NativeCachePricingStatus as NativeCachePricingStatusV3, UpstreamCandidate,
+        NativeCachePricingStatus as NativeCachePricingStatusV3, ResponseTransformDirective,
+        ShapeRequest as ShapeRequestV3, ShapeResponse as ShapeResponseV3, UpstreamCandidate,
     },
 };
 pub use cc_lb_runtime_wasmtime::{HookKind, HotEngineConfig};

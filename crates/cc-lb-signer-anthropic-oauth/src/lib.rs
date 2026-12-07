@@ -750,6 +750,8 @@ impl Signer for PersistedAnthropicOAuthSigner {
         let headers = shaped.headers_mut();
         headers.remove("x-api-key");
         headers.remove("x-openai-actor-authorization");
+        // Cloudflare edge rejects Anthropic requests carrying an inbound `request-id` header.
+        headers.remove("request-id");
         // A workspace only scopes API keys; an OAuth request never carries one.
         headers.remove(cc_lb_domain::ANTHROPIC_WORKSPACE_ID_HEADER);
         headers.insert(AUTHORIZATION, header_value);
@@ -2014,6 +2016,47 @@ mod tests {
 
         let updated = store.get_by_id(record.id).await.unwrap().unwrap();
         assert_eq!(updated.last_apply_error.as_deref(), Some("status_401"));
+    }
+
+    #[tokio::test]
+    async fn sign_strips_request_id_and_preserves_other_headers() {
+        let clock = test_clock();
+        let store = Arc::new(MemoryUpstreamStore::default());
+        let record = create_upstream(&store, "primary").await;
+        let service = aead();
+        store
+            .store_oauth_tokens(
+                record.id,
+                record.revision,
+                encrypted_tokens(&service, record.id, now_secs(clock.as_ref()) + 600),
+                false,
+            )
+            .await
+            .unwrap();
+        let factory =
+            AnthropicOAuthSignerFactory::for_upstream_name(store, service, "primary", clock);
+        let signer = factory
+            .build(&Upstream::AnthropicDirect { base_url: None })
+            .await
+            .unwrap();
+
+        let mut shaped = shaped_request();
+        shaped
+            .headers_mut()
+            .insert("request-id", HeaderValue::from_static("req-inbound-1"));
+        shaped
+            .headers_mut()
+            .insert("x-custom-trace", HeaderValue::from_static("keep-me"));
+
+        let signed = sign_request(signer.as_ref(), shaped).await.unwrap();
+        assert!(!signed.headers().contains_key("request-id"));
+        assert_eq!(
+            signed
+                .headers()
+                .get("x-custom-trace")
+                .and_then(|value| value.to_str().ok()),
+            Some("keep-me")
+        );
     }
 
     fn now_secs(clock: &dyn Clock) -> u64 {

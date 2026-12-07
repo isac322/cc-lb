@@ -100,7 +100,11 @@ pub mod __private {
             TransformSseEventRequest as TransformSseEventRequestV2,
             TransformSseEventResult as TransformSseEventResultV2,
         },
-        v3::{ArchivedFilterRequest as ArchivedFilterRequestV3, FilterRequest as FilterRequestV3},
+        v3::{
+            ArchivedFilterRequest as ArchivedFilterRequestV3,
+            ArchivedShapeRequest as ArchivedShapeRequestV3, FilterRequest as FilterRequestV3,
+            ShapeRequest as ShapeRequestV3, ShapeResponse as ShapeResponseV3,
+        },
     };
     use rkyv::rancor::Error;
 
@@ -349,6 +353,36 @@ pub mod __private {
         let response = handler(archived);
         free_bytes(in_ptr, in_len, DEFAULT_ALIGN);
         encode_and_pack::<ShapeResponseV2>(&response, "v2::ShapeResponse")
+    }
+
+    #[allow(unsafe_code)]
+    pub fn run_shape_v3<F>(in_ptr: u32, in_len: u32, handler: F) -> u64
+    where
+        F: FnOnce(ShapeRequestV3) -> ShapeResponseV3,
+    {
+        let in_bytes = unsafe { slice::from_raw_parts(in_ptr as *const u8, in_len as usize) };
+        let archived: &ArchivedShapeRequestV3 =
+            rkyv::access::<ArchivedShapeRequestV3, Error>(in_bytes)
+                .expect("rkyv::access(v3::ShapeRequest) failed");
+        let owned: ShapeRequestV3 = rkyv::deserialize::<ShapeRequestV3, Error>(archived)
+            .expect("rkyv::deserialize(v3::ShapeRequest) failed");
+        free_bytes(in_ptr, in_len, DEFAULT_ALIGN);
+        let response = handler(owned);
+        encode_and_pack::<ShapeResponseV3>(&response, "v3::ShapeResponse")
+    }
+
+    #[allow(unsafe_code)]
+    pub fn run_shape_v3_view<F>(in_ptr: u32, in_len: u32, handler: F) -> u64
+    where
+        F: FnOnce(&ArchivedShapeRequestV3) -> ShapeResponseV3,
+    {
+        let in_bytes = unsafe { slice::from_raw_parts(in_ptr as *const u8, in_len as usize) };
+        let archived: &ArchivedShapeRequestV3 =
+            rkyv::access::<ArchivedShapeRequestV3, Error>(in_bytes)
+                .expect("rkyv::access(v3::ShapeRequest) failed");
+        let response = handler(archived);
+        free_bytes(in_ptr, in_len, DEFAULT_ALIGN);
+        encode_and_pack::<ShapeResponseV3>(&response, "v3::ShapeResponse")
     }
 
     #[allow(unsafe_code)]

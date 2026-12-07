@@ -62,7 +62,7 @@ fn v2_cache_pricing() -> v2::CachePricingSummary {
 }
 
 #[test]
-fn v3_wire_version_is_parseable_and_host_supported_for_filter_only() {
+fn v3_wire_version_is_parseable_and_host_supported_for_filter_and_shape() {
     assert_eq!(
         cc_lb_plugin_wire::WireVersion::from_u8(3),
         Some(cc_lb_plugin_wire::WireVersion::V3)
@@ -72,8 +72,16 @@ fn v3_wire_version_is_parseable_and_host_supported_for_filter_only() {
         cc_lb_plugin_wire::HookKind::Filter,
         cc_lb_plugin_wire::WireVersion::V3
     ));
-    assert!(!cc_lb_plugin_wire::schema::host_supports(
+    assert!(cc_lb_plugin_wire::schema::host_supports(
         cc_lb_plugin_wire::HookKind::Shape,
+        cc_lb_plugin_wire::WireVersion::V3
+    ));
+    assert!(!cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::TransformResponse,
+        cc_lb_plugin_wire::WireVersion::V3
+    ));
+    assert!(!cc_lb_plugin_wire::schema::host_supports(
+        cc_lb_plugin_wire::HookKind::TransformSseEvent,
         cc_lb_plugin_wire::WireVersion::V3
     ));
 }

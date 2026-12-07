@@ -11,9 +11,11 @@ Create a Rust library crate for `wasm32-unknown-unknown` and depend on the publi
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-plugin-wire = "0.9"
-cc-lb-pdk-wasmtime = "0.2"
+cc-lb-plugin-wire = "0.10"
+cc-lb-pdk-wasmtime = "0.3"
 ```
+
+> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata and use Filter V3 (`wire = 3`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. Shape V3 support and these matching `WireSchema` fingerprints require a `cc-lb` server built from `master` commit `708dfdf2` or later (or an upcoming server release including it); on other development builds, verify supported hook versions and fingerprints before deploying. If you target `cc-lb-v2.2.1`, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md) (Wire V1 and `cc_lb.plugin.v1`).
 
 ## Declare plugin metadata
 
@@ -83,15 +85,17 @@ Wire versions are independent per hook slot. `cc_lb_plugin_wire::schema::host_su
 | Hook | Host-supported wire versions |
 | --- | --- |
 | `filter` | `v3` |
-| `shape` | `v2` |
+| `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provider = "gemini"`, or `provider = "xai"`. `filter` uses `wire = 3`; all shape-family hooks use `wire = 2`. `shape_envelope_gemini` is Gemini-only (`provider = "gemini"`) and requires a declared Gemini `shape` hook.
+Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provider = "gemini"`, or `provider = "xai"`. `filter` uses `wire = 3`; `shape` supports `wire = 2` or `wire = 3` (`v3::ShapeResponse` adds `Passthrough` and `ResponseTransformDirective::Bypass`); `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use `wire = 2`. `shape_envelope_gemini` is Gemini-only (`provider = "gemini"`) and requires a declared Gemini `shape` hook.
 
 ## Build and upload
+
+> Upload requires a `cc-lb` server supporting `cc_lb.plugin.v2` metadata, Filter V3, Shape V2/V3, and matching `WireSchema` fingerprints (`master` commit `708dfdf2` or later; on earlier builds verify supported hook versions and fingerprints first). Servers tagged `cc-lb-v2.2.1` or earlier enforce V1 and reject these uploads.
 
 ```bash
 cargo build --release --target wasm32-unknown-unknown

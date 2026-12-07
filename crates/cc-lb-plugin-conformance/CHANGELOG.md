@@ -7,14 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-conformance-v0.4.0...cc-lb-plugin-conformance-v0.5.0) - 2026-12-07
+
 ### Added
 
-- Typed V2 Realtime/Live frame calls and provider-native frame fixtures, including boundary smoke coverage for frame-only Shape plugins.
-- Exercise one provider-qualified module in both Filter and Shape slots on the same runtime, including request-byte preservation and independent eviction.
+- *(plugins)* add Shape Wire V3 passthrough and response-transform bypass ([#1462](https://github.com/isac322/cc-lb/pull/1462))
+- add the xAI (Grok) provider with API-key and subscription upstreams ([#1444](https://github.com/isac322/cc-lb/pull/1444))
+- *(router)* add provider-native prompt-cache locality and pricing ([#1152](https://github.com/isac322/cc-lb/pull/1152))
+- *(plugins)* add provider-qualified conformance coverage
 
-### Changed
+### Fixed
 
-- **Breaking:** runtime slot keys exposed by conformance sessions now include `RuntimeSlotRole`; integrations constructing keys must pass Filter or Shape explicitly.
+- *(plugins)* [**breaking**] isolate router and shape registrations ([#1303](https://github.com/isac322/cc-lb/pull/1303))
+- *(plugins)* select frame-only Shape hooks for native providers ([#1195](https://github.com/isac322/cc-lb/pull/1195))
+
+### Other
+
+- remove dead code, unused deps, and stale configs (wave 3) ([#1404](https://github.com/isac322/cc-lb/pull/1404))
+- *(wasm,admin,engine)* consolidate Wasm to Filter V3/Shape V2 and remove dead code ([#1386](https://github.com/isac322/cc-lb/pull/1386))
+
+### Breaking
+
+- Replace V1 request inputs with Filter Wire V3 and Shape Wire V2/V3 across session calls: `PluginSession::call_filter` now takes `cc_lb_plugin_wire::v3::FilterRequest`, `PluginSession::call_shape` takes `v2::ShapeRequest`, and `PluginSession::call_shape_v3` accepts `v3::ShapeRequest`.
+- Upgrade exposed `cc-lb-runtime-wasmtime` types (`ConformanceSuite::with_engine_config` / `HotEngineConfig` and `PluginSession::runtime` / `&WasmtimeRuntime`) from `0.3.0` to `0.4.0`; downstream integrations retaining a direct `cc-lb-runtime-wasmtime` dependency must also upgrade to `0.4`.
+- Runtime slot keys exposed by conformance sessions now include `RuntimeSlotRole`; integrations constructing keys must pass `Filter` or `Shape` explicitly.
 
 ## [0.4.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-conformance-v0.3.0...cc-lb-plugin-conformance-v0.4.0) - 2026-10-31
 

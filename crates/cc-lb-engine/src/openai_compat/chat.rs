@@ -1019,9 +1019,9 @@ pub(crate) fn sse_event_bytes(event: &cc_lb_upstream::SseEvent) -> Bytes {
 #[derive(Debug)]
 pub(crate) enum ChatSseMergeError {
     /// A provider emitted a failure event.
-    Failed(Value),
-    /// A provider body ended without a terminal event.
-    Truncated,
+    Failed { attempt_index: usize, event: Value },
+    /// A provider body ended without a terminal event or failed serialization.
+    Truncated { attempt_index: Option<usize> },
 }
 
 /// Merges one buffered Responses SSE body per chat choice.
@@ -1048,11 +1048,16 @@ pub(crate) fn chat_completions_from_sse_bodies(
                 stream_chunks.extend(translator.push(&event));
             }
             if translator.failure().is_some() {
-                return Err(ChatSseMergeError::Failed(event));
+                return Err(ChatSseMergeError::Failed {
+                    attempt_index: index,
+                    event,
+                });
             }
         }
         if !translator.terminal_seen() && !translator.stopped() {
-            return Err(ChatSseMergeError::Truncated);
+            return Err(ChatSseMergeError::Truncated {
+                attempt_index: Some(index),
+            });
         }
         stopped |= translator.stopped();
         if let Some(choice_usage) = translator.usage() {
@@ -1067,12 +1072,16 @@ pub(crate) fn chat_completions_from_sse_bodies(
 
     if !plan.stream {
         let completion = chat_completion_from_streams(plan, id, created, choices);
-        return serde_json::to_vec(&completion).map_err(|_| ChatSseMergeError::Truncated);
+        return serde_json::to_vec(&completion).map_err(|_| ChatSseMergeError::Truncated {
+            attempt_index: None,
+        });
     }
 
     let mut output = Vec::new();
     for chunk in stream_chunks {
-        let data = serde_json::to_vec(&chunk).map_err(|_| ChatSseMergeError::Truncated)?;
+        let data = serde_json::to_vec(&chunk).map_err(|_| ChatSseMergeError::Truncated {
+            attempt_index: None,
+        })?;
         output.extend_from_slice(b"data: ");
         output.extend_from_slice(&data);
         output.extend_from_slice(b"\n\n");
@@ -1082,7 +1091,9 @@ pub(crate) fn chat_completions_from_sse_bodies(
         && let Some(usage) = usage
     {
         let chunk = usage_chunk(&id, created, &plan.model, &usage);
-        let data = serde_json::to_vec(&chunk).map_err(|_| ChatSseMergeError::Truncated)?;
+        let data = serde_json::to_vec(&chunk).map_err(|_| ChatSseMergeError::Truncated {
+            attempt_index: None,
+        })?;
         output.extend_from_slice(b"data: ");
         output.extend_from_slice(&data);
         output.extend_from_slice(b"\n\n");
