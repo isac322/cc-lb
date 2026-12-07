@@ -7,13 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.10.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-wire-v0.9.0...cc-lb-plugin-wire-v0.10.0) - 2026-12-07
+
 ### Added
 
-- Add `xai` to provider-qualified hook exports without changing wire versions or fingerprints.
-- Add `ProviderFamily`, provider-qualified hook export names, and metadata
-  entrypoint parsing for `cc_lb.plugin.v2`. V1 layouts and fingerprints remain
-  unchanged; bare legacy keys map to Anthropic only.
-- Add V2 provider-qualified request schemas for upstream identity, quota samples, and the optional Gemini Code Assist envelope hook.
+- *(plugins)* add Shape Wire V3 passthrough and response-transform bypass ([#1462](https://github.com/isac322/cc-lb/pull/1462))
+- add the xAI (Grok) provider with API-key and subscription upstreams ([#1444](https://github.com/isac322/cc-lb/pull/1444))
+- *(proxy)* add lifecycle observability and plugin parity for provider WebSockets ([#1147](https://github.com/isac322/cc-lb/pull/1147))
+- *(router)* add provider-native prompt-cache locality and pricing ([#1152](https://github.com/isac322/cc-lb/pull/1152))
+- [**breaking**] add OpenAI and Gemini upstream support ([#1069](https://github.com/isac322/cc-lb/pull/1069))
+- [**breaking**] add native OpenAI Responses and Gemini proxy lifecycles ([#969](https://github.com/isac322/cc-lb/pull/969))
+
+### Fixed
+
+- *(plugins)* [**breaking**] isolate router and shape registrations ([#1303](https://github.com/isac322/cc-lb/pull/1303))
+- *(engine)* type prompt-cache prefix sizes and reject other-estimator observations ([#925](https://github.com/isac322/cc-lb/pull/925))
+
+### Other
+
+- remove dead code, unused deps, and stale configs (wave 3) ([#1404](https://github.com/isac322/cc-lb/pull/1404))
+- *(wasm,admin,engine)* consolidate Wasm to Filter V3/Shape V2 and remove dead code ([#1386](https://github.com/isac322/cc-lb/pull/1386))
+- *(ci)* speed up CI, web, and publish-check workflows without reducing coverage ([#1361](https://github.com/isac322/cc-lb/pull/1361))
+
+### Breaking
+
+- Removed the legacy `v1` wire module, V1 schema fingerprints, and unqualified hook entrypoint keys; added `ProviderFamily` (including `xai`), `v2` provider-qualified schemas, `v3::FilterRequest`, and `v3` `ShapeRequest` / `ShapeResponse` / `ResponseTransformDirective`. Rebuild existing guests with provider-qualified `cc_lb.plugin.v2` metadata using Filter V3, Shape V2 or V3, and V2 transform hooks.
 
 ## [0.9.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-wire-v0.8.0...cc-lb-plugin-wire-v0.9.0) - 2026-10-06
 

@@ -7,14 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/isac322/cc-lb/compare/cc-lb-pdk-wasmtime-macros-v0.2.0...cc-lb-pdk-wasmtime-macros-v0.3.0) - 2026-12-07
+
 ### Added
 
-- Accept `provider = "xai"` on provider-qualified handlers.
-- Add provider-qualified handler exports and V2 metadata through
-  `provider = "anthropic"`, `"openai"`, or `"gemini"`. Reject duplicate
-  `(hook, provider)` entrypoints and emit shared wire fingerprints once.
-- Preserve the legacy macro syntax, export names, and V1 metadata. Legacy
-  entrypoints map to Anthropic only on the host.
+- *(plugins)* add Shape Wire V3 passthrough and response-transform bypass ([#1462](https://github.com/isac322/cc-lb/pull/1462))
+- add the xAI (Grok) provider with API-key and subscription upstreams ([#1444](https://github.com/isac322/cc-lb/pull/1444))
+- *(proxy)* add lifecycle observability and plugin parity for provider WebSockets ([#1147](https://github.com/isac322/cc-lb/pull/1147))
+- [**breaking**] add OpenAI and Gemini upstream support ([#1069](https://github.com/isac322/cc-lb/pull/1069))
+
+### Other
+
+- remove dead code, unused deps, and stale configs (wave 3) ([#1404](https://github.com/isac322/cc-lb/pull/1404))
+- *(wasm,admin,engine)* consolidate Wasm to Filter V3/Shape V2 and remove dead code ([#1386](https://github.com/isac322/cc-lb/pull/1386))
+
+### Breaking
+
+- Removed legacy unqualified macro syntax and `cc_lb.plugin.v1` metadata generation; `#[handler(...)]` requires `provider = "anthropic" | "openai" | "gemini" | "xai"`, rejects duplicate `(hook, provider)` entrypoints, and emits provider-qualified exports with `cc_lb.plugin.v2` metadata (Filter V3, Shape V2 or V3, and V2 transform hooks). Rebuild existing guests accordingly.
 
 ## [0.2.0](https://github.com/isac322/cc-lb/compare/cc-lb-pdk-wasmtime-macros-v0.1.2...cc-lb-pdk-wasmtime-macros-v0.2.0) - 2026-10-06
 
