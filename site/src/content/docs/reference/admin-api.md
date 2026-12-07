@@ -106,7 +106,7 @@ Warm-up runs in lanes, one per quota group. Every supported upstream has a `prim
 
 ## Plugin chains
 
-A principal receives the built-in `subscription-preference` router entry at creation. Use the plugin-chain endpoints to add, remove, or reorder additional entries. Registry reference counts include principal chains and upstream warm-up dialect bindings.
+Newly created principals (both manual admin creation and Federation JIT provisioning) copy the configured template from `default_principal_plugin_chains_v1` (seeded initially with the built-in `subscription-preference` router entry). Manage the template via `/admin/v1/plugins/default-chains` and per-principal bindings via `/admin/v1/principals/{principal_id}/plugin-chain`. Registry reference counts include principal chains, default principal plugin-chain templates, and upstream warm-up dialect bindings.
 
 ## Federated proxy authentication
 

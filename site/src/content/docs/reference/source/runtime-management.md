@@ -865,9 +865,14 @@ The `cache_keepalive` field mirrors whatever was persisted on the
 principal, or `null` when unset. `PATCH /admin/v1/principals/{id}` with
 `"cache_keepalive": null` clears the config.
 
-Each principal receives a built-in `subscription-preference` Router chain
-entry at creation, with order `0`. Use the plugin-chain endpoints below to
-remove the entry or change its position among other router plugins.
+By default, newly created principals (both manual admin creation and Federation
+JIT provisioning) copy the configured template from
+`default_principal_plugin_chains_v1` (seeded once by migration with the
+built-in `subscription-preference` Router entry at order `0`). Use the
+`default-chains` endpoints below to customize the template for future
+principals without modifying existing ones, or use the per-principal
+plugin-chain endpoints to add, remove, or reorder entries on an individual
+principal.
 
 #### Subscription preference
 
@@ -905,6 +910,11 @@ already-pinned sole candidate retains the existing preservation behavior.
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision` |
 | GET | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | PluginChainEntry | `unknown_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
+| GET | `/admin/v1/plugins/default-chains?slot={slot}` | Bearer | None | DefaultChainListResponse | None |
+| POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `conflict` |
+| POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
+| GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
+| DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
 
 #### InsertChainBody
 
@@ -917,7 +927,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 }
 ```
 
-`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from both principal plugin-chain bindings and upstream warmup dialect plugin bindings.
+`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from principal plugin-chain bindings, default principal plugin-chain templates, and upstream warmup dialect plugin bindings.
 
 `GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` plus the concrete chain and warmup resources that currently reference the plugin. Use that fingerprint when intentionally deleting a referenced plugin with `?cascade=references`; stale fingerprints are rejected with `409 references_changed` so operators see a fresh impact list before removing bindings.
 

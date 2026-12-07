@@ -245,6 +245,17 @@ export interface PluginChainEntry {
 interface PluginChainResp {
   entries: PluginChainEntry[];
 }
+export interface DefaultPluginChainEntry {
+  id: string;
+  slot: ChainSlot;
+  order: number;
+  wasm_registry_id: string;
+  config: unknown;
+  revision: number;
+}
+interface DefaultPluginChainResp {
+  entries: DefaultPluginChainEntry[];
+}
 
 interface StatusUpstream {
   id: string;
@@ -371,6 +382,8 @@ export const qk = {
   pluginRegistry: ['plugins', 'registry'] as const,
   pluginChain: (pid: string, slot?: ChainSlot) =>
     ['plugin-chain', pid, slot ?? 'all'] as const,
+  defaultPluginChain: (slot: ChainSlot) =>
+    ['default-plugin-chain', slot] as const,
   pluginReferences: (id: string) => ['plugin-references', id] as const,
   events: (filters: Record<string, string | undefined>) =>
     ['events', filters] as const,
@@ -607,6 +620,15 @@ export function usePluginChain(principalId: string | null, slot?: ChainSlot) {
       );
     },
     enabled: !!principalId,
+  });
+}
+export function useDefaultPluginChain(slot: ChainSlot) {
+  return useQuery({
+    queryKey: qk.defaultPluginChain(slot),
+    queryFn: () =>
+      getJson<DefaultPluginChainResp>(
+        `/admin/v1/plugins/default-chains?slot=${slot}`,
+      ),
   });
 }
 export function useRouterTerminalStrategy(principalId: string | null) {
@@ -1731,7 +1753,10 @@ export function useUploadWasm() {
   });
 }
 export interface PluginReference {
-  kind: 'plugin_chain' | 'upstream_warmup_dialect';
+  kind:
+    | 'plugin_chain'
+    | 'upstream_warmup_dialect'
+    | 'default_principal_plugin_chain';
   chain_entry_id?: string;
   principal_id?: string;
   principal_name?: string;
@@ -1797,6 +1822,7 @@ export function useDeletePlugin() {
       if (vars.cascade) {
         invalidations.push(
           qc.invalidateQueries({ queryKey: ['plugin-chain'] }),
+          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
           qc.invalidateQueries({ queryKey: qk.upstreams }),
         );
       }
@@ -1884,6 +1910,64 @@ export function useDeleteChainEntry() {
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteJson(`/admin/v1/plugin-chain-entries/${id}`, { ifMatch: revision }),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['plugin-chain'] }),
+  });
+}
+export function useInsertDefaultChainEntry() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: {
+      slot: ChainSlot;
+      wasm_registry_id: string;
+      config?: unknown;
+      position?: 'start' | 'end' | { before: string } | { after: string };
+    }) =>
+      postJson<DefaultPluginChainEntry, typeof body>(
+        '/admin/v1/plugins/default-chains',
+        body,
+      ),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+      ]),
+  });
+}
+export function useReorderDefaultChain() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (
+      entries: {
+        id: string;
+        order: number;
+        expected_revision: number;
+      }[],
+    ) =>
+      postJson<
+        { entries: DefaultPluginChainEntry[] },
+        { entries: typeof entries }
+      >('/admin/v1/plugins/default-chains/reorder', { entries }),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+      ]),
+  });
+}
+export function useDeleteDefaultChainEntry() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, revision }: { id: string; revision: number }) =>
+      deleteJson(`/admin/v1/plugins/default-chain-entries/${id}`, {
+        ifMatch: revision,
+      }),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+      ]),
   });
 }
 export function useUpdateRouterTerminalStrategy() {
