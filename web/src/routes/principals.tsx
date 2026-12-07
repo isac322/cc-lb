@@ -29,6 +29,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import * as z from 'zod';
 import { PrincipalsListEmpty } from '../components/onboarding/ListEmptyStates';
+import { DefaultPluginChainsSummary } from '../components/plugins/DefaultPluginChainsEditor';
 import { CacheKeepaliveCard } from '../components/principals/cache-keepalive/CacheKeepaliveCard';
 import { OpenaiOauthCompatCard } from '../components/principals/openai-oauth-compat/OpenaiOauthCompatCard';
 import {
@@ -58,6 +59,7 @@ import {
   IconButton,
   INPUT_CLASS,
   Modal,
+  SECTION_LINK_CLASS,
   Skeleton,
   SkeletonRow,
   Spinner,
@@ -3269,6 +3271,30 @@ function CreatePrincipalModal({
             />
           ) : null}
         </div>
+        <DefaultPluginChainsSummary
+          editAction={
+            <Link
+              to="/plugins"
+              search={{
+                plugin: undefined,
+                action: undefined,
+                tab: 'defaults',
+              }}
+              aria-disabled={creating || undefined}
+              onClick={(e) => {
+                if (creating) {
+                  e.preventDefault();
+                  return;
+                }
+                requestClose();
+              }}
+              className={cx(SECTION_LINK_CLASS, creating && 'control-disabled')}
+            >
+              <span>Edit defaults</span>
+              <ArrowUpRight className="size-3.5" aria-hidden="true" />
+            </Link>
+          }
+        />
       </div>
     </Modal>
   );

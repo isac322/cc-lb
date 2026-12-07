@@ -16,6 +16,7 @@ import {
   type FederationLiveStatus,
   FederationSetupPanel,
 } from '../components/federation/FederationSetupPanel';
+import { DefaultPluginChainsSummary } from '../components/plugins/DefaultPluginChainsEditor';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   Badge,
@@ -2023,6 +2024,36 @@ export function FederationPage() {
                 </Field>
               </div>
             )}
+
+            {ruleModal.mappingMode === 'jit_human' ? (
+              <DefaultPluginChainsSummary
+                editAction={
+                  <Link
+                    to="/plugins"
+                    search={{
+                      plugin: undefined,
+                      action: undefined,
+                      tab: 'defaults',
+                    }}
+                    aria-disabled={rulePending || undefined}
+                    onClick={(e) => {
+                      if (rulePending) {
+                        e.preventDefault();
+                        return;
+                      }
+                      setRuleModalSession(null);
+                    }}
+                    className={cx(
+                      SECTION_LINK_CLASS,
+                      rulePending && 'control-disabled',
+                    )}
+                  >
+                    <span>Edit defaults</span>
+                    <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                  </Link>
+                }
+              />
+            ) : null}
 
             <div className="grid gap-4 sm:grid-cols-2">
               <Field label="sub exact">

@@ -159,8 +159,35 @@ impl ConformanceBackend for PostgresPrincipalBackend {
             .execute(&existing.pool)
             .await?;
             sqlx::query(
+                "DELETE FROM default_principal_plugin_chains_v1 \
+                 WHERE id != '00000000-0000-0000-0000-000000000102'::uuid",
+            )
+            .execute(&existing.pool)
+            .await?;
+            sqlx::query(
                 "DELETE FROM wasm_registry_v2 \
                  WHERE original_filename != 'builtin://subscription-preference'",
+            )
+            .execute(&existing.pool)
+            .await?;
+            sqlx::query(
+                "INSERT INTO default_principal_plugin_chains_v1 ( \
+                     id, slot, order_value, wasm_registry_id, config, revision, created_at, updated_at \
+                 ) \
+                 SELECT \
+                     '00000000-0000-0000-0000-000000000102'::uuid, \
+                     'router', \
+                     0, \
+                     '00000000-0000-0000-0000-000000000002'::uuid, \
+                     '{}'::jsonb, \
+                     0, \
+                     to_timestamp(0), \
+                     to_timestamp(0) \
+                 WHERE EXISTS ( \
+                     SELECT 1 FROM wasm_registry_v2 \
+                     WHERE id = '00000000-0000-0000-0000-000000000002'::uuid \
+                 ) \
+                 ON CONFLICT (id) DO NOTHING",
             )
             .execute(&existing.pool)
             .await?;

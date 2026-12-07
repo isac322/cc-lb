@@ -129,6 +129,23 @@ export function PluginDetail({
                                   slot
                                 </span>
                               </>
+                            ) : r.kind === 'default_principal_plugin_chain' ? (
+                              <>
+                                <span className={USED_BY_NAME}>
+                                  <a
+                                    href="/plugins?tab=defaults"
+                                    className={REFERENCE_LINK_CLASS}
+                                  >
+                                    New principal defaults
+                                  </a>
+                                </span>
+                                <span className={USED_BY_FACT}>
+                                  <span className="sm:hidden">Template · </span>
+                                  {SLOTS.find((s) => s.id === r.slot)?.label ??
+                                    r.slot}{' '}
+                                  slot
+                                </span>
+                              </>
                             ) : (
                               <>
                                 <span className={USED_BY_NAME}>

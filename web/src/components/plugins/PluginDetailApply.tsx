@@ -22,6 +22,9 @@ export function PluginDetailApply({ plugin }: { plugin: PluginEntry }) {
         <a href="/principals" className={SECONDARY_LINK_CLASS}>
           Configure on Principals
         </a>
+        <a href="/plugins?tab=defaults" className={SECONDARY_LINK_CLASS}>
+          Configure new principal defaults
+        </a>
         {hasShape && (
           <a href="/upstreams" className={SECONDARY_LINK_CLASS}>
             Apply to warmup dialect

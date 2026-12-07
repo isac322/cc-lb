@@ -727,6 +727,30 @@ plugin_registry_sqlite_test!(
     plugin_registry_cascade_delete_registry_entry_rejects_changed_fingerprint_sqlite,
     cascade_delete_registry_entry_rejects_changed_fingerprint
 );
+plugin_registry_sqlite_test!(
+    plugin_registry_default_chain_concurrent_shape_singleton_sqlite,
+    default_principal_plugin_chain_concurrent_distinct_shape_enforces_singleton
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_default_chain_replace_shape_atomic_sqlite,
+    replace_default_principal_shape_is_atomic
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_default_chain_tied_max_sequence_sqlite,
+    default_principal_plugin_chain_tied_template_orders_preserve_sequence_on_seed
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_default_chain_depth_limit_sqlite,
+    default_principal_plugin_chain_rejects_excess_router_depth
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_default_chain_duplicate_builtin_sqlite,
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference
+);
+plugin_registry_sqlite_test!(
+    plugin_registry_default_chain_upgrade_slot_compat_sqlite,
+    replace_wasm_entry_rejects_removing_default_template_slot
+);
 
 #[test]
 fn price_catalog_roundtrip_smoke_sqlite() {

@@ -5,10 +5,10 @@ use anyhow::{Result, ensure};
 use cc_lb_plugin_wire::metadata::HookMetadata;
 use cc_lb_storage_api::{
     BUILTIN_SUBSCRIPTION_PREFERENCE_ID, BUILTIN_SUBSCRIPTION_PREFERENCE_NAME,
-    BUILTIN_SUBSCRIPTION_PREFERENCE_SHA256, PluginChainConflictReason, PluginChainEntryInput,
-    PluginRegistryStore, PluginSlotKind, PrincipalStore, StorageError, UpstreamCreate,
-    UpstreamStore, UpstreamWarmupDialectPlugin, WasmBlob, WasmRegistryEntryInput,
-    default_wire_version,
+    BUILTIN_SUBSCRIPTION_PREFERENCE_SHA256, DefaultPrincipalPluginChainEntryInput,
+    PluginChainConflictReason, PluginChainEntryInput, PluginRegistryStore, PluginSlotKind,
+    PrincipalStore, StorageError, UpstreamCreate, UpstreamStore, UpstreamWarmupDialectPlugin,
+    WasmBlob, WasmRegistryEntryInput, WasmRegistryReference, default_wire_version,
     principal::{Limit, LimitKind, PrincipalCreate, PrincipalKind},
     sparse_order,
 };
@@ -79,6 +79,24 @@ where
     same_sha_metadata_mismatch_conflicts_on_storage(storage).await?;
     validate_identifier_rejects_bad_name(storage).await?;
     fk_on_delete_restrict(storage).await?;
+    default_principal_plugin_chain_seeds_new_principals_and_preserves_existing_on_storage(storage)
+        .await?;
+    default_principal_plugin_chain_empty_creates_empty_principals_on_storage(storage).await?;
+    default_principal_plugin_chain_shape_singleton_references_and_cascade_on_storage(storage)
+        .await?;
+    default_principal_plugin_chain_concurrent_distinct_shape_enforces_singleton_on_storage(storage)
+        .await?;
+    replace_default_principal_shape_is_atomic_on_storage(storage).await?;
+    default_principal_plugin_chain_tied_template_orders_preserve_sequence_on_seed_on_storage(
+        storage,
+    )
+    .await?;
+    default_principal_plugin_chain_rejects_excess_router_depth_on_storage(storage).await?;
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference_on_storage(
+        storage,
+    )
+    .await?;
+    replace_wasm_entry_rejects_removing_default_template_slot_on_storage(storage).await?;
     Ok(())
 }
 
@@ -137,6 +155,30 @@ plugin_registry_upstream_scenario!(
 plugin_registry_upstream_scenario!(
     cascade_delete_registry_entry_rejects_changed_fingerprint,
     cascade_delete_registry_entry_rejects_changed_fingerprint_on_storage
+);
+plugin_registry_scenario!(
+    default_principal_plugin_chain_concurrent_distinct_shape_enforces_singleton,
+    default_principal_plugin_chain_concurrent_distinct_shape_enforces_singleton_on_storage
+);
+plugin_registry_scenario!(
+    replace_default_principal_shape_is_atomic,
+    replace_default_principal_shape_is_atomic_impl
+);
+plugin_registry_scenario!(
+    default_principal_plugin_chain_tied_template_orders_preserve_sequence_on_seed,
+    default_principal_plugin_chain_tied_template_orders_preserve_sequence_on_seed_on_storage
+);
+plugin_registry_scenario!(
+    default_principal_plugin_chain_rejects_excess_router_depth,
+    default_principal_plugin_chain_rejects_excess_router_depth_on_storage
+);
+plugin_registry_scenario!(
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference,
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference_on_storage
+);
+plugin_registry_scenario!(
+    replace_wasm_entry_rejects_removing_default_template_slot,
+    replace_wasm_entry_rejects_removing_default_template_slot_on_storage
 );
 
 pub async fn registry_label_update_with_correct_revision_bumps_and_persists<
@@ -1678,6 +1720,10 @@ fn blob(seed: u8, bytes: Vec<u8>) -> WasmBlob {
 }
 
 fn entry(name: &str) -> WasmRegistryEntryInput {
+    entry_with_slots(name, Vec::new())
+}
+
+fn entry_with_slots(name: &str, supported_slots: Vec<PluginSlotKind>) -> WasmRegistryEntryInput {
     WasmRegistryEntryInput {
         name: name.to_owned(),
         version: None,
@@ -1688,7 +1734,7 @@ fn entry(name: &str) -> WasmRegistryEntryInput {
         description: format!("{name} description"),
         usage: format!("{name} usage"),
         hook_metadata: filter_hook_metadata(),
-        supported_slots: Vec::new(),
+        supported_slots,
     }
 }
 
@@ -1748,4 +1794,747 @@ fn filter_hook_metadata() -> BTreeMap<String, HookMetadata> {
             mode: cc_lb_plugin_wire::metadata::HookMode::Active,
         },
     )])
+}
+
+pub async fn default_principal_plugin_chain_seeds_new_principals_and_preserves_existing_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let initial_router = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    ensure!(
+        initial_router.len() == 1
+            && initial_router[0].wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+        "migration seeds subscription-preference in default router chain"
+    );
+    let existing = PrincipalStore::create(storage, principal_create(191), BASE_TS + 191).await?;
+
+    let (router_extra, _) = storage
+        .persist_wasm_upload(
+            blob(181, b"default-router-extra".to_vec()),
+            entry_with_slots("default-router-extra", vec![PluginSlotKind::Router]),
+        )
+        .await?;
+    let (shape_default, _) = storage
+        .persist_wasm_upload(
+            blob(182, b"default-shape".to_vec()),
+            entry_with_slots("default-shape", vec![PluginSlotKind::Shape]),
+        )
+        .await?;
+
+    let extra_entry = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP,
+            wasm_registry_id: router_extra.id,
+            config: json!({ "tier": "fast" }),
+        })
+        .await?;
+    let shape_entry = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Shape,
+            order: sparse_order::STEP,
+            wasm_registry_id: shape_default.id,
+            config: json!({ "mode": "strict" }),
+        })
+        .await?;
+
+    // Reorder so extra_entry runs before builtin subscription-preference.
+    let builtin_entry = &initial_router[0];
+    let reordered = storage
+        .reorder_default_principal_chain(
+            PluginSlotKind::Router,
+            vec![
+                (extra_entry.id, 100, extra_entry.revision),
+                (builtin_entry.id, 200, builtin_entry.revision),
+            ],
+        )
+        .await?;
+    ensure!(reordered.len() == 2 && reordered[0].id == extra_entry.id);
+
+    let created = PrincipalStore::create(storage, principal_create(192), BASE_TS + 192).await?;
+    let created_router = storage
+        .list_chain_for_principal(created.id, PluginSlotKind::Router)
+        .await?;
+    ensure!(
+        created_router.len() == 2,
+        "new principal copies 2 router defaults"
+    );
+    ensure!(created_router[0].wasm_registry_id == router_extra.id);
+    ensure!(created_router[0].config == json!({ "tier": "fast" }));
+    ensure!(created_router[1].wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
+
+    let created_shape = storage
+        .list_chain_for_principal(created.id, PluginSlotKind::Shape)
+        .await?;
+    ensure!(created_shape.len() == 1);
+    ensure!(created_shape[0].wasm_registry_id == shape_default.id);
+    ensure!(created_shape[0].config == json!({ "mode": "strict" }));
+
+    // Existing principal remains untouched.
+    let existing_router = storage
+        .list_chain_for_principal(existing.id, PluginSlotKind::Router)
+        .await?;
+    ensure!(existing_router.len() == 1);
+    ensure!(existing_router[0].wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
+    let existing_shape = storage
+        .list_chain_for_principal(existing.id, PluginSlotKind::Shape)
+        .await?;
+    ensure!(existing_shape.is_empty());
+
+    // Cleanup default additions to avoid affecting subsequent scenario checks.
+    storage
+        .delete_default_principal_chain_entry(reordered[0].id, reordered[0].revision)
+        .await?;
+    storage
+        .delete_default_principal_chain_entry(shape_entry.id, shape_entry.revision)
+        .await?;
+    Ok(())
+}
+
+pub async fn default_principal_plugin_chain_empty_creates_empty_principals_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let router_entries = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    for item in &router_entries {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+    let shape_entries = storage
+        .list_default_principal_chain(PluginSlotKind::Shape)
+        .await?;
+    for item in &shape_entries {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+
+    let empty_principal =
+        PrincipalStore::create(storage, principal_create(193), BASE_TS + 193).await?;
+    ensure!(
+        storage
+            .list_chain_for_principal(empty_principal.id, PluginSlotKind::Router)
+            .await?
+            .is_empty(),
+        "emptying default chain creates principal with zero router plugins"
+    );
+    ensure!(
+        storage
+            .list_chain_for_principal(empty_principal.id, PluginSlotKind::Shape)
+            .await?
+            .is_empty()
+    );
+
+    // Restore builtin subscription-preference default for subsequent tests.
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: 0,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn default_principal_plugin_chain_shape_singleton_references_and_cascade_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let (plugin_a, _) = storage
+        .persist_wasm_upload(
+            blob(183, b"default-shape-a".to_vec()),
+            entry_with_slots("default-shape-a", vec![PluginSlotKind::Shape]),
+        )
+        .await?;
+    let (plugin_b, _) = storage
+        .persist_wasm_upload(
+            blob(184, b"default-shape-b".to_vec()),
+            entry_with_slots("default-shape-b", vec![PluginSlotKind::Shape]),
+        )
+        .await?;
+
+    let first = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Shape,
+            order: sparse_order::STEP,
+            wasm_registry_id: plugin_a.id,
+            config: json!({}),
+        })
+        .await?;
+    let second_res = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Shape,
+            order: sparse_order::STEP * 2,
+            wasm_registry_id: plugin_b.id,
+            config: json!({}),
+        })
+        .await;
+    ensure!(
+        matches!(
+            second_res,
+            Err(StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id }
+            }) if existing_entry_id == first.id
+        ),
+        "second default shape entry must fail with SlotIsSingleton"
+    );
+
+    let reg = storage
+        .get_registry_entry_by_id(plugin_a.id)
+        .await?
+        .expect("registry exists");
+    ensure!(reg.refcount == 1, "default chain increments refcount");
+    let refs = storage.list_registry_references(plugin_a.id).await?;
+    ensure!(
+        refs.references.iter().any(|r| matches!(
+            r,
+            WasmRegistryReference::DefaultPrincipalPluginChain {
+                chain_entry_id,
+                slot: PluginSlotKind::Shape,
+                revision,
+            } if *chain_entry_id == first.id && *revision == first.revision
+        )),
+        "references list includes DefaultPrincipalPluginChain"
+    );
+
+    let del_blocked = storage
+        .delete_registry_entry(plugin_a.id, plugin_a.revision)
+        .await;
+    ensure!(matches!(
+        del_blocked,
+        Err(StorageError::PluginRegistryReferenced { .. })
+    ));
+
+    let cascaded = storage
+        .cascade_delete_registry_entry(plugin_a.id, plugin_a.revision, refs.fingerprint)
+        .await?
+        .expect("cascade delete succeeds");
+    ensure!(cascaded.references.len() == 1);
+    ensure!(
+        storage
+            .list_default_principal_chain(PluginSlotKind::Shape)
+            .await?
+            .is_empty(),
+        "cascade delete removes default chain reference"
+    );
+    Ok(())
+}
+
+pub async fn default_principal_plugin_chain_concurrent_distinct_shape_enforces_singleton_on_storage<
+    S: PluginRegistryStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    for item in storage
+        .list_default_principal_chain(PluginSlotKind::Shape)
+        .await?
+    {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+    let (plugin_a, _) = storage
+        .persist_wasm_upload(
+            blob(185, b"default-concurrent-shape-a".to_vec()),
+            entry_with_slots("default-concurrent-shape-a", vec![PluginSlotKind::Shape]),
+        )
+        .await?;
+    let (plugin_b, _) = storage
+        .persist_wasm_upload(
+            blob(186, b"default-concurrent-shape-b".to_vec()),
+            entry_with_slots("default-concurrent-shape-b", vec![PluginSlotKind::Shape]),
+        )
+        .await?;
+
+    let (res_a, res_b) = tokio::join!(
+        storage.insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Shape,
+            order: sparse_order::STEP,
+            wasm_registry_id: plugin_a.id,
+            config: json!({}),
+        }),
+        storage.insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Shape,
+            order: sparse_order::STEP,
+            wasm_registry_id: plugin_b.id,
+            config: json!({}),
+        }),
+    );
+
+    let (winner, loser) = match (res_a, res_b) {
+        (Ok(winner), Err(loser)) | (Err(loser), Ok(winner)) => (winner, loser),
+        (Ok(_), Ok(_)) => {
+            anyhow::bail!("concurrent shape inserts with distinct IDs both succeeded")
+        }
+        (Err(e1), Err(e2)) => {
+            anyhow::bail!("both concurrent shape inserts failed: {e1}; {e2}")
+        }
+    };
+    ensure!(
+        matches!(
+            loser,
+            StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id }
+            } if existing_entry_id == winner.id
+        ),
+        "losing concurrent shape insert must report SlotIsSingleton for winner"
+    );
+    let shape_list = storage
+        .list_default_principal_chain(PluginSlotKind::Shape)
+        .await?;
+    ensure!(shape_list.len() == 1 && shape_list[0].id == winner.id);
+    storage
+        .delete_default_principal_chain_entry(winner.id, winner.revision)
+        .await?;
+    Ok(())
+}
+
+pub async fn replace_default_principal_shape_is_atomic_impl<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    replace_default_principal_shape_is_atomic_on_storage(storage).await
+}
+
+pub async fn replace_default_principal_shape_is_atomic_on_storage<S: PluginRegistryStore>(
+    storage: &S,
+) -> Result<()> {
+    for item in storage
+        .list_default_principal_chain(PluginSlotKind::Shape)
+        .await?
+    {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+    let (plugin_a, _) = storage
+        .persist_wasm_upload(
+            blob(187, b"default-replace-shape-a".to_vec()),
+            entry_with_slots("default-replace-shape-a", vec![PluginSlotKind::Shape]),
+        )
+        .await?;
+    let (plugin_b, _) = storage
+        .persist_wasm_upload(
+            blob(188, b"default-replace-shape-b".to_vec()),
+            entry_with_slots("default-replace-shape-b", vec![PluginSlotKind::Shape]),
+        )
+        .await?;
+
+    let first = storage
+        .replace_default_principal_shape(cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput {
+            expected_entry_id: None,
+            expected_revision: None,
+            wasm_registry_id: Some(plugin_a.id),
+            config: json!({ "v": 1 }),
+        })
+        .await?
+        .expect("set shape entry");
+    ensure!(first.wasm_registry_id == plugin_a.id);
+
+    // Failed replacement with unknown registry rejects with PluginRegistryNotFound and preserves existing shape.
+    let missing_err = storage
+        .replace_default_principal_shape(cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput {
+            expected_entry_id: Some(first.id),
+            expected_revision: Some(first.revision),
+            wasm_registry_id: Some(Uuid::new_v4()),
+            config: json!({}),
+        })
+        .await;
+    ensure!(matches!(
+        missing_err,
+        Err(StorageError::PluginRegistryNotFound { .. })
+    ));
+    let missing_insert_err = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP,
+            wasm_registry_id: Uuid::new_v4(),
+            config: json!({}),
+        })
+        .await;
+    ensure!(matches!(
+        missing_insert_err,
+        Err(StorageError::PluginRegistryNotFound { .. })
+    ));
+    let still_first = storage
+        .list_default_principal_chain(PluginSlotKind::Shape)
+        .await?;
+    ensure!(still_first.len() == 1 && still_first[0].id == first.id);
+
+    // Atomic replacement A -> B succeeds and removes A in the same transaction.
+    let second = storage
+        .replace_default_principal_shape(cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput {
+            expected_entry_id: Some(first.id),
+            expected_revision: Some(first.revision),
+            wasm_registry_id: Some(plugin_b.id),
+            config: json!({ "v": 2 }),
+        })
+        .await?
+        .expect("replaced shape entry");
+    ensure!(second.wasm_registry_id == plugin_b.id && second.id != first.id);
+
+    // Stale revision rejects and preserves B.
+    let stale_err = storage
+        .replace_default_principal_shape(cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput {
+            expected_entry_id: Some(second.id),
+            expected_revision: Some(second.revision + 99),
+            wasm_registry_id: None,
+            config: json!({}),
+        })
+        .await;
+    ensure!(matches!(
+        stale_err,
+        Err(StorageError::StalePluginChainRevision { .. })
+    ));
+    ensure!(
+        storage
+            .list_default_principal_chain(PluginSlotKind::Shape)
+            .await?
+            .len()
+            == 1
+    );
+
+    // Clearing to None succeeds.
+    let cleared = storage
+        .replace_default_principal_shape(cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput {
+            expected_entry_id: Some(second.id),
+            expected_revision: Some(second.revision),
+            wasm_registry_id: None,
+            config: json!({}),
+        })
+        .await?;
+    ensure!(cleared.is_none());
+    ensure!(
+        storage
+            .list_default_principal_chain(PluginSlotKind::Shape)
+            .await?
+            .is_empty()
+    );
+    Ok(())
+}
+
+pub async fn default_principal_plugin_chain_tied_template_orders_preserve_sequence_on_seed_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    for item in storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?
+    {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+    let (plugin_1, _) = storage
+        .persist_wasm_upload(
+            blob(189, b"tied-template-1".to_vec()),
+            entry_with_slots("tied-template-1", vec![PluginSlotKind::Router]),
+        )
+        .await?;
+    let (plugin_2, _) = storage
+        .persist_wasm_upload(
+            blob(190, b"tied-template-2".to_vec()),
+            entry_with_slots("tied-template-2", vec![PluginSlotKind::Router]),
+        )
+        .await?;
+
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: 500,
+            wasm_registry_id: plugin_1.id,
+            config: json!({}),
+        })
+        .await?;
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: 500,
+            wasm_registry_id: plugin_2.id,
+            config: json!({}),
+        })
+        .await?;
+
+    let template = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    ensure!(template.len() == 2 && template[0].order == template[1].order);
+    let expected_order: Vec<Uuid> = template.iter().map(|e| e.wasm_registry_id).collect();
+
+    for idx in 0..8 {
+        let p = PrincipalStore::create(storage, principal_create(220 + idx), BASE_TS + 220).await?;
+        let copied = storage
+            .list_chain_for_principal(p.id, PluginSlotKind::Router)
+            .await?;
+        let copied_ids: Vec<Uuid> = copied.iter().map(|e| e.wasm_registry_id).collect();
+        ensure!(
+            copied_ids == expected_order,
+            "seeded principal router order drifted from template"
+        );
+        ensure!(
+            copied[0].order < copied[1].order,
+            "seeded entries must receive strictly increasing distinct orders"
+        );
+    }
+
+    for item in template {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+
+    // Tied entries at i64::MAX must still copy in sorted sequence with strictly increasing orders.
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: i64::MAX,
+            wasm_registry_id: plugin_1.id,
+            config: json!({}),
+        })
+        .await?;
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: i64::MAX,
+            wasm_registry_id: plugin_2.id,
+            config: json!({}),
+        })
+        .await?;
+    let max_template = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    let expected_max_order: Vec<Uuid> = max_template.iter().map(|e| e.wasm_registry_id).collect();
+    for idx in 0..8 {
+        let p = PrincipalStore::create(storage, principal_create(230 + idx), BASE_TS + 230).await?;
+        let copied = storage
+            .list_chain_for_principal(p.id, PluginSlotKind::Router)
+            .await?;
+        let copied_ids: Vec<Uuid> = copied.iter().map(|e| e.wasm_registry_id).collect();
+        ensure!(
+            copied_ids == expected_max_order,
+            "seeded principal router order drifted from i64::MAX tied template"
+        );
+        ensure!(
+            copied[0].order < copied[1].order,
+            "seeded i64::MAX tied entries must receive strictly increasing distinct orders"
+        );
+    }
+    for item in max_template {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: 0,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        })
+        .await?;
+    Ok(())
+}
+
+pub async fn default_principal_plugin_chain_rejects_excess_router_depth_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let mut created_entries = Vec::new();
+    let max_depth = cc_lb_storage_api::MAX_ROUTER_CHAIN_DEPTH;
+    for idx in 0..max_depth {
+        let seed = 200u8.wrapping_add(idx as u8);
+        let (plugin, _) = storage
+            .persist_wasm_upload(
+                blob(seed, format!("depth-router-{idx}").into_bytes()),
+                entry_with_slots(&format!("depth-router-{idx}"), vec![PluginSlotKind::Router]),
+            )
+            .await?;
+        let inserted = storage
+            .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+                slot: PluginSlotKind::Router,
+                order: ((idx + 1) as i64) * sparse_order::STEP,
+                wasm_registry_id: plugin.id,
+                config: json!({}),
+            })
+            .await?;
+        created_entries.push(inserted);
+    }
+
+    let (overflow_plugin, _) = storage
+        .persist_wasm_upload(
+            blob(239, b"depth-router-overflow".to_vec()),
+            entry_with_slots("depth-router-overflow", vec![PluginSlotKind::Router]),
+        )
+        .await?;
+    let overflow_err = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: ((max_depth + 1) as i64) * sparse_order::STEP,
+            wasm_registry_id: overflow_plugin.id,
+            config: json!({}),
+        })
+        .await;
+    ensure!(
+        matches!(
+            overflow_err,
+            Err(StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::RouterDepthExceeded { max_depth: m }
+            }) if m == max_depth
+        ),
+        "exceeding MAX_ROUTER_CHAIN_DEPTH must return RouterDepthExceeded"
+    );
+
+    for item in created_entries {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+    Ok(())
+}
+
+pub async fn replace_wasm_entry_rejects_removing_default_template_slot_on_storage<
+    S: PluginRegistryStore + PrincipalStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let (router_plugin, _) = storage
+        .persist_wasm_upload(
+            blob(240, b"upgrade-slot-compat-v1".to_vec()),
+            entry_with_slots("upgrade-slot-compat", vec![PluginSlotKind::Router]),
+        )
+        .await?;
+    let default_entry = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP * 5,
+            wasm_registry_id: router_plugin.id,
+            config: json!({}),
+        })
+        .await?;
+
+    let mut shape_only_input = entry("upgrade-slot-compat");
+    shape_only_input.version = Some("2.0.0".to_owned());
+    shape_only_input.supported_slots = vec![PluginSlotKind::Shape];
+    let err = storage
+        .replace_wasm_entry(
+            blob(241, b"upgrade-slot-compat-v2".to_vec()),
+            shape_only_input,
+            router_plugin.revision,
+        )
+        .await;
+    ensure!(
+        matches!(err, Err(StorageError::Conflict { .. })),
+        "in-place upgrade must reject removing slot referenced by default chain"
+    );
+
+    let mut compatible_input = entry_with_slots(
+        "upgrade-slot-compat",
+        vec![PluginSlotKind::Router, PluginSlotKind::Shape],
+    );
+    compatible_input.version = Some("2.0.1".to_owned());
+    let upgraded = storage
+        .replace_wasm_entry(
+            blob(242, b"upgrade-slot-compat-v2-compat".to_vec()),
+            compatible_input,
+            router_plugin.revision,
+        )
+        .await?;
+    ensure!(upgraded.revision == router_plugin.revision + 1);
+
+    storage
+        .delete_default_principal_chain_entry(default_entry.id, default_entry.revision)
+        .await?;
+    Ok(())
+}
+
+pub async fn default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference_on_storage<
+    S: PluginRegistryStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let initial = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    let existing = initial
+        .iter()
+        .find(|entry| entry.wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+        .cloned();
+    let existing_entry = match existing {
+        Some(entry) => entry,
+        None => {
+            storage
+                .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+                    slot: PluginSlotKind::Router,
+                    order: 0,
+                    wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+                    config: json!({}),
+                })
+                .await?
+        }
+    };
+
+    let dup_err = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP * 10,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        })
+        .await;
+    ensure!(
+        matches!(
+            dup_err,
+            Err(StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::DuplicateBuiltinEntry { existing_entry_id }
+            }) if existing_entry_id == existing_entry.id
+        ),
+        "duplicate builtin subscription-preference in default router chain must fail"
+    );
+
+    storage
+        .delete_default_principal_chain_entry(existing_entry.id, existing_entry.revision)
+        .await?;
+
+    let (res_a, res_b) = tokio::join!(
+        storage.insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: 0,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        }),
+        storage.insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        }),
+    );
+    let (winner, loser) = match (res_a, res_b) {
+        (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
+        (Ok(_), Ok(_)) => anyhow::bail!("concurrent builtin inserts both succeeded"),
+        (Err(e1), Err(e2)) => anyhow::bail!("both concurrent builtin inserts failed: {e1}; {e2}"),
+    };
+    ensure!(
+        matches!(
+            loser,
+            StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::DuplicateBuiltinEntry { existing_entry_id }
+            } if existing_entry_id == winner.id
+        ),
+        "concurrent duplicate builtin insert must report DuplicateBuiltinEntry"
+    );
+    Ok(())
 }

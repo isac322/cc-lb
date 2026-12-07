@@ -59,10 +59,8 @@ use crate::PluginManifest;
 use crate::reconcile::collect_revision_hash_for_scope;
 use crate::subscription_quota_cache::SubscriptionQuotaCache;
 use cc_lb_control::PromptCacheObservationSinkLike;
+use cc_lb_storage_api::MAX_ROUTER_CHAIN_DEPTH;
 
-/// Maximum number of user-supplied router filters. The built-in
-/// `subscription-preference` entry is structural router-chain state.
-const MAX_ROUTER_CHAIN_DEPTH: usize = 16;
 static VERTEX_TOKEN_TRANSPORT: LazyLock<Arc<dyn TokenTransport>> =
     LazyLock::new(production_transport);
 

@@ -6,14 +6,22 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginChainConflictReason {
     InvalidOrderGap,
+    NeedsRebalance,
     SlotIsSingleton { existing_entry_id: Uuid },
+    DuplicateBuiltinEntry { existing_entry_id: Uuid },
+    RouterDepthExceeded { max_depth: usize },
+    UnsupportedSlot,
 }
 
 impl fmt::Display for PluginChainConflictReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidOrderGap => formatter.write_str("invalid_order_gap"),
+            Self::NeedsRebalance => formatter.write_str("needs_rebalance"),
             Self::SlotIsSingleton { .. } => formatter.write_str("slot_is_singleton"),
+            Self::DuplicateBuiltinEntry { .. } => formatter.write_str("duplicate_builtin_entry"),
+            Self::RouterDepthExceeded { .. } => formatter.write_str("router_depth_exceeded"),
+            Self::UnsupportedSlot => formatter.write_str("unsupported_slot"),
         }
     }
 }
@@ -52,6 +60,8 @@ pub enum StorageError {
     StalePluginChainRevision { current: u64 },
     #[error("plugin chain conflict: {reason}")]
     PluginChainConflict { reason: PluginChainConflictReason },
+    #[error("plugin registry entry not found: {id}")]
+    PluginRegistryNotFound { id: Uuid },
     #[error("principal not found: {id}")]
     PrincipalNotFound { id: String },
 }
@@ -69,3 +79,21 @@ impl StorageError {
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;
+
+impl From<crate::sparse_order::OrderError> for StorageError {
+    fn from(error: crate::sparse_order::OrderError) -> Self {
+        match error {
+            crate::sparse_order::OrderError::UnknownBeforeEntry => Self::InvalidInput {
+                field: "position".to_owned(),
+                reason: "unknown_before_entry".to_owned(),
+            },
+            crate::sparse_order::OrderError::UnknownAfterEntry => Self::InvalidInput {
+                field: "position".to_owned(),
+                reason: "unknown_after_entry".to_owned(),
+            },
+            crate::sparse_order::OrderError::NeedsRebalance => Self::PluginChainConflict {
+                reason: PluginChainConflictReason::NeedsRebalance,
+            },
+        }
+    }
+}

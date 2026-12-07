@@ -865,9 +865,14 @@ The `cache_keepalive` field mirrors whatever was persisted on the
 principal, or `null` when unset. `PATCH /admin/v1/principals/{id}` with
 `"cache_keepalive": null` clears the config.
 
-Each principal receives a built-in `subscription-preference` Router chain
-entry at creation, with order `0`. Use the plugin-chain endpoints below to
-remove the entry or change its position among other router plugins.
+By default, newly created principals (both manual admin creation and Federation
+JIT provisioning) copy the configured template from
+`default_principal_plugin_chains_v1` (seeded once by migration with the
+built-in `subscription-preference` Router entry at order `0`). Use the
+`default-chains` endpoints below to customize the template for future
+principals without modifying existing ones, or use the per-principal
+plugin-chain endpoints to add, remove, or reorder entries on an individual
+principal.
 
 #### Subscription preference
 
@@ -905,6 +910,12 @@ already-pinned sole candidate retains the existing preservation behavior.
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision` |
 | GET | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | PluginChainEntry | `unknown_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
+| GET | `/admin/v1/plugins/default-chains?slot={slot}` | Bearer | None | DefaultChainListResponse | None |
+| POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `duplicate_builtin_entry`, `router_chain_depth_exceeded`, `slot_singleton`, `unsupported_slot`, `unknown_registry_entry`, `conflict` |
+| PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `missing_wasm_registry_id`, `invalid_replace_precondition`, `unsupported_slot`, `unknown_registry_entry`, `slot_singleton`, `storage_conflict`, `stale_revision` |
+| POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
+| GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
+| DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
 
 #### InsertChainBody
 
@@ -917,7 +928,53 @@ already-pinned sole candidate retains the existing preservation behavior.
 }
 ```
 
-`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from both principal plugin-chain bindings and upstream warmup dialect plugin bindings.
+`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from principal plugin-chain bindings, default principal plugin-chain templates, and upstream warmup dialect plugin bindings. When upgrading a plugin in place, removing a slot still referenced by a default template fails with `409 wasm_upload_conflict`.
+
+`POST /admin/v1/plugins/default-chains` returns `409 duplicate_builtin_entry` (with `existing_entry_id`) if `subscription-preference` is already bound in the Router template, `409 router_chain_depth_exceeded` (with `max_depth`) above 16 non-builtin Router entries, and `409 slot_singleton` (with `existing_entry_id`) when a singleton slot is already populated.
+
+#### ReplaceDefaultShapeBody
+
+Set the default Shape plugin when the slot is empty (`expected_entry_id` and `expected_revision` set to `null`, or both omitted):
+
+```json
+{
+  "expected_entry_id": null,
+  "expected_revision": null,
+  "wasm_registry_id": "<PLUGIN_ID>",
+  "config": {}
+}
+```
+
+Replace the active Shape plugin when the slot is occupied:
+
+```json
+{
+  "expected_entry_id": "<CURRENT_DEFAULT_SHAPE_ENTRY_ID>",
+  "expected_revision": 0,
+  "wasm_registry_id": "<PLUGIN_ID>",
+  "config": {}
+}
+```
+
+Clear the active Shape plugin by passing literal `null` for `wasm_registry_id`:
+
+```json
+{
+  "expected_entry_id": "<CURRENT_DEFAULT_SHAPE_ENTRY_ID>",
+  "expected_revision": 0,
+  "wasm_registry_id": null
+}
+```
+
+When replacing or clearing an occupied default Shape slot, supply both `expected_entry_id` and `expected_revision` from the active entry; when setting an empty slot, pass both as `null` or omit both fields. Providing only one of the two precondition fields returns `400 invalid_replace_precondition`. Precondition mismatches return:
+
+- `409 slot_singleton` (with `existing_entry_id`) when the slot holds an entry whose `id` differs from `expected_entry_id` (including when `null` or omitted was sent while occupied).
+- `409 storage_conflict` when `expected_entry_id` and `expected_revision` were provided, but the slot was already cleared by another write.
+- `412 stale_revision` when `expected_entry_id` matches the active entry, but `expected_revision` is stale.
+
+`PUT /admin/v1/plugins/default-chains/shape` requires an explicit `wasm_registry_id` field: pass a UUID to set or replace the singleton Shape template, or pass explicit `null` to clear it; omitting `wasm_registry_id` returns `400 missing_wasm_registry_id`.
+
+Database migrations in `cc-lb` are forward-only (see [request diagnostics runbook](https://github.com/isac322/cc-lb/blob/master/docs/runbook/request-diagnostics.md)): once an upgraded replica applies PostgreSQL migration `0185`, older binaries fail embedded SQLx migration verification with `VersionMissing` if restarted or rolled back against that database. Upgrade all replicas forward-only to `0185+` before editing default principal chains on a shared PostgreSQL deployment.
 
 `GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` plus the concrete chain and warmup resources that currently reference the plugin. Use that fingerprint when intentionally deleting a referenced plugin with `?cascade=references`; stale fingerprints are rejected with `409 references_changed` so operators see a fresh impact list before removing bindings.
 

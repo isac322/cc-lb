@@ -64,7 +64,9 @@ export function PluginDeleteDialog({
                       <span key={i} role="listitem" className="list-item">
                         {r.kind === 'plugin_chain'
                           ? `Principal ${r.principal_name ?? r.principal_id} (${r.slot})`
-                          : `Upstream ${r.upstream_name ?? r.upstream_id} warmup`}
+                          : r.kind === 'default_principal_plugin_chain'
+                            ? `New principal defaults (${r.slot})`
+                            : `Upstream ${r.upstream_name ?? r.upstream_id} warmup`}
                       </span>
                     ))}
                   </span>

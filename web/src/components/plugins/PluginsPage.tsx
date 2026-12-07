@@ -1,19 +1,28 @@
 import { useNavigate } from '@tanstack/react-router';
+import { ArrowUpRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { usePluginRegistry, useUploadWasm } from '../../lib/queries';
+import {
+  useDefaultPluginChain,
+  usePluginRegistry,
+  useUploadWasm,
+} from '../../lib/queries';
 import { Route } from '../../routes/plugins';
 import { HelpIcon } from '../ui/HelpIcon';
 import {
   Badge,
   Button,
+  cx,
   Modal,
   Notice,
   PageContainer,
   PageHeader,
+  SECTION_LINK_CLASS,
   Section,
   Skeleton,
 } from '../ui/primitives';
+import { Tabs, tabPanelProps } from '../ui/Tabs';
 import { BackToCatalogLink } from './BackToCatalogLink';
+import { DefaultPluginChainsEditor } from './DefaultPluginChainsEditor';
 import { PluginCatalog } from './PluginCatalog';
 import { PluginDetail } from './PluginDetail';
 import { PluginUploadCard } from './PluginUploadCard';
@@ -101,13 +110,84 @@ function PluginDetailSkeleton() {
   );
 }
 
+function PluginsTabbedBody({
+  activeTab,
+  libraryCount,
+  onSelectPlugin,
+  onUpload,
+  onChangeTab,
+}: {
+  activeTab: 'library' | 'defaults';
+  libraryCount: number | undefined;
+  onSelectPlugin: (id: string) => void;
+  onUpload: () => void;
+  onChangeTab: (next: 'library' | 'defaults') => void;
+}) {
+  const defaultRouterChain = useDefaultPluginChain('router');
+  const defaultShapeChain = useDefaultPluginChain('shape');
+  const defaultCount =
+    (defaultRouterChain.data?.entries.length ?? 0) +
+    (defaultShapeChain.data?.entries.length ?? 0);
+
+  return (
+    <div className="space-y-8">
+      <Tabs
+        idPrefix="plugins"
+        ariaLabel="Plugins views"
+        value={activeTab}
+        onChange={onChangeTab}
+        trailing={
+          <a
+            href="/principals"
+            className={cx(SECTION_LINK_CLASS, 'max-md:min-h-10 md:h-9')}
+          >
+            <span>Principals</span>
+            <ArrowUpRight className="size-3.5" aria-hidden="true" />
+          </a>
+        }
+        items={[
+          {
+            value: 'library',
+            label: 'Library',
+            trailing:
+              libraryCount !== undefined ? (
+                <Badge tone="neutral">{libraryCount}</Badge>
+              ) : undefined,
+          },
+          {
+            value: 'defaults',
+            label: 'Default chains',
+            trailing:
+              defaultRouterChain.data !== undefined &&
+              defaultShapeChain.data !== undefined ? (
+                <Badge tone="neutral">{defaultCount}</Badge>
+              ) : undefined,
+          },
+        ]}
+      />
+      {activeTab === 'defaults' ? (
+        <div {...tabPanelProps('plugins', 'defaults')}>
+          <DefaultPluginChainsEditor onNavigateToPlugin={onSelectPlugin} />
+        </div>
+      ) : (
+        <div {...tabPanelProps('plugins', 'library')}>
+          <PluginCatalog onSelectPlugin={onSelectPlugin} onUpload={onUpload} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function PluginsPage() {
-  const { plugin: selectedPluginId, action } = Route.useSearch();
+  const { plugin: selectedPluginId, action, tab } = Route.useSearch();
   const navigate = useNavigate({ from: Route.id });
   const reg = usePluginRegistry();
   const upload = useUploadWasm();
   const handledUploadAction = useRef(false);
   const [uploadOpen, setUploadOpen] = useState(false);
+
+  const activeTab = tab === 'defaults' ? 'defaults' : 'library';
+  const libraryCount = reg.data?.entries.length;
 
   const setSelectedPluginId = (id: string | null) => {
     navigate({
@@ -203,9 +283,19 @@ export function PluginsPage() {
       ) : selectedPlugin ? (
         <PluginDetail plugin={selectedPlugin} onBack={backToCatalog} />
       ) : (
-        <PluginCatalog
+        <PluginsTabbedBody
+          activeTab={activeTab}
+          libraryCount={libraryCount}
           onSelectPlugin={setSelectedPluginId}
           onUpload={() => setUploadOpen(true)}
+          onChangeTab={(nextTab) => {
+            void navigate({
+              search: (previous) => ({
+                ...previous,
+                tab: nextTab === 'defaults' ? 'defaults' : undefined,
+              }),
+            });
+          }}
         />
       )}
       <Modal

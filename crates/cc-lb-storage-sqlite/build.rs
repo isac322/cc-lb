@@ -94,10 +94,18 @@ def without_trailing_semicolon(sql):
     return sql.rstrip().rstrip(";")
 
 lines = []
-for table_name, ddl in connection.execute(
+tables = list(connection.execute(
     "SELECT name, sql FROM sqlite_master WHERE type = 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+))
+for _table_name, ddl in tables:
+    lines.append(without_trailing_semicolon(ddl) + ";")
+
+for (ddl,) in connection.execute(
+    "SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
 ):
     lines.append(without_trailing_semicolon(ddl) + ";")
+
+for table_name, _ddl in tables:
     columns = [row[1] for row in connection.execute(f"PRAGMA table_info({identifier(table_name)})")]
     if not columns:
         continue
@@ -111,7 +119,7 @@ for table_name, ddl in connection.execute(
         )
 
 for (ddl,) in connection.execute(
-    "SELECT sql FROM sqlite_master WHERE type != 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
+    "SELECT sql FROM sqlite_master WHERE type NOT IN ('table', 'index') AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid"
 ):
     lines.append(without_trailing_semicolon(ddl) + ";")
 

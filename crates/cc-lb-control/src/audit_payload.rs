@@ -94,6 +94,12 @@ pub enum AuditPayload {
         sha256_hex: String,
         supported_slots: Vec<String>,
     },
+    DefaultPrincipalPluginChainUpdate {
+        slots_changed: Vec<&'static str>,
+        wasm_registry_id: String,
+        sha256_hex: String,
+        supported_slots: Vec<String>,
+    },
     PluginRegistryLabelUpdate {
         wasm_registry_id: String,
         label: Option<String>,
@@ -255,6 +261,11 @@ impl fmt::Display for AuditPayload {
                 f,
                 "plugin_chain_update(principal={}, slots={})",
                 principal_id,
+                slots_changed.join(",")
+            ),
+            AuditPayload::DefaultPrincipalPluginChainUpdate { slots_changed, .. } => write!(
+                f,
+                "default_principal_plugin_chain_update(slots={})",
                 slots_changed.join(",")
             ),
             AuditPayload::PluginRegistryLabelUpdate {

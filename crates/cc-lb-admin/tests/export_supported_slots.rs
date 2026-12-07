@@ -49,4 +49,8 @@ async fn export_supported_slots_serializes_registry_entry_slots_as_snake_case() 
         .find(|entry| entry["name"] == "plugin-slots")
         .expect("uploaded plugin is included in export registry");
     assert_eq!(plugin["supported_slots"], json!(["router", "shape"]));
+    assert_eq!(
+        body["plugins"]["default_chains"]["Router"][0]["wasm_registry_name"],
+        "subscription-preference"
+    );
 }

@@ -136,6 +136,9 @@ export async function installFixtures(
         ? json({ error: { code: 'unavailable', message: 'Service unavailable' } }, 503)
         : json({ entries: state.registry === 'populated' ? plugins : [] });
     }
+    if (pathname === '/admin/v1/plugins/default-chains') {
+      return json({ entries: [] });
+    }
     if (pathname === '/admin/v1/plugins/registry/plugin-1/references') {
       return state.referencesFail
         ? json({ error: { code: 'unavailable', message: 'Service unavailable' } }, 503)

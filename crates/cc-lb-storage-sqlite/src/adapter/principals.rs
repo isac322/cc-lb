@@ -2,9 +2,8 @@ use async_trait::async_trait;
 use cc_lb_domain::OpenaiOauthCompatOverride;
 use cc_lb_domain::TerminalStrategy;
 use cc_lb_storage_api::{
-    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, CacheKeepaliveConfig, PrincipalCreate, PrincipalKind,
-    PrincipalRecord, PrincipalStore, PrincipalUpdate, StorageError, StorageResult,
-    validate_identifier, validate_limits,
+    CacheKeepaliveConfig, PrincipalCreate, PrincipalKind, PrincipalRecord, PrincipalStore,
+    PrincipalUpdate, StorageError, StorageResult, validate_identifier, validate_limits,
 };
 use serde_json::Value;
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
@@ -53,16 +52,7 @@ impl PrincipalStore for SqliteStorage {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlite_error)?;
-        sqlx::query(
-            "INSERT INTO plugin_chains_v2 (id, principal_id, slot, wasm_registry_id, order_value, config, revision, created_at, updated_at) VALUES (?, ?, 'router', ?, ?, '{}', 0, unixepoch(), unixepoch())",
-        )
-        .bind(Uuid::new_v4().to_string())
-        .bind(id.to_string())
-        .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string())
-        .bind(0_i64)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlite_error)?;
+        super::plugin_registry::seed_default_principal_chains_in_tx(&mut tx, id).await?;
         let record = principal_from_row(row)?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(record)

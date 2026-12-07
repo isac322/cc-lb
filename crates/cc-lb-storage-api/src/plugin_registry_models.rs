@@ -162,6 +162,8 @@ pub const MAX_PLUGIN_CHAIN_CLAIM_VALUE_BYTES: usize = 16 * 1024;
 /// Maximum aggregate byte length (keys + projected values) for all claims in
 /// one plugin chain entry config.
 pub const MAX_PLUGIN_CHAIN_CONFIG_TOTAL_BYTES: usize = 32 * 1024;
+/// Maximum number of non-built-in user filters permitted in a router chain.
+pub const MAX_ROUTER_CHAIN_DEPTH: usize = 16;
 
 /// Serializes one JSON claim value into deterministic claim bytes.
 ///
@@ -291,6 +293,53 @@ pub struct PluginChainEntry {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefaultPrincipalPluginChainEntryInput {
+    pub slot: PluginSlotKind,
+    pub order: i64,
+    pub wasm_registry_id: Uuid,
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefaultPrincipalPluginChainPositionInput {
+    pub slot: PluginSlotKind,
+    pub wasm_registry_id: Uuid,
+    pub config: Value,
+    pub position: Option<crate::sparse_order::ChainInsertPosition>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplaceDefaultPrincipalShapeInput {
+    pub expected_entry_id: Option<Uuid>,
+    pub expected_revision: Option<u64>,
+    pub wasm_registry_id: Option<Uuid>,
+    pub config: Value,
+}
+
+impl ReplaceDefaultPrincipalShapeInput {
+    pub fn validated_expected(&self) -> crate::StorageResult<Option<(Uuid, u64)>> {
+        match (self.expected_entry_id, self.expected_revision) {
+            (None, None) => Ok(None),
+            (Some(entry_id), Some(revision)) => Ok(Some((entry_id, revision))),
+            _ => Err(crate::StorageError::InvalidInput {
+                field: "expected_revision".to_owned(),
+                reason: "invalid_replace_precondition".to_owned(),
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefaultPrincipalPluginChainEntry {
+    pub id: Uuid,
+    pub slot: PluginSlotKind,
+    pub order: i64,
+    pub wasm_registry_id: Uuid,
+    pub config: Value,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WasmRegistryReferenceFingerprint([u8; 32]);
 
@@ -332,6 +381,16 @@ impl WasmRegistryReferenceFingerprint {
                     update_fingerprint_bytes(&mut hasher, upstream_name.as_bytes());
                     hasher.update(&revision.to_be_bytes());
                 }
+                WasmRegistryReference::DefaultPrincipalPluginChain {
+                    chain_entry_id,
+                    slot,
+                    revision,
+                } => {
+                    hasher.update(&[2]);
+                    hasher.update(chain_entry_id.as_bytes());
+                    update_fingerprint_bytes(&mut hasher, slot.as_str().as_bytes());
+                    hasher.update(&revision.to_be_bytes());
+                }
             }
         }
         Self(*hasher.finalize().as_bytes())
@@ -356,6 +415,11 @@ pub enum WasmRegistryReference {
     UpstreamWarmupDialect {
         upstream_id: Uuid,
         upstream_name: String,
+        revision: u64,
+    },
+    DefaultPrincipalPluginChain {
+        chain_entry_id: Uuid,
+        slot: PluginSlotKind,
         revision: u64,
     },
 }
