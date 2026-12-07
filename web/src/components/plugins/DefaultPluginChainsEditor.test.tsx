@@ -277,7 +277,7 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
   expect(insertCall?.body).toEqual({
     slot: 'router',
     wasm_registry_id: CACHE_AWARE.id,
-    position: 'end',
+    position: 'last',
   });
 
   const upButtons = screen.getAllByRole('button', { name: 'Move filter up' });
@@ -342,7 +342,7 @@ test('selects and clears default shape plugin', async () => {
     expect(insertShapeCall?.body).toEqual({
       slot: 'shape',
       wasm_registry_id: MULTI_SLOT.id,
-      position: 'end',
+      position: 'last',
     });
   });
 

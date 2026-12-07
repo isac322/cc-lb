@@ -798,31 +798,27 @@ impl PluginRegistryStore for SqliteStorage {
         id: Uuid,
         expected_revision: u64,
     ) -> StorageResult<Option<DefaultPrincipalPluginChainEntry>> {
-        let Some(entry) = self.get_default_principal_chain_entry(id).await? else {
+        let mut tx = self.begin_immediate().await?;
+        let Some(row) =
+            sqlx::query("SELECT * FROM default_principal_plugin_chains_v1 WHERE id = ?")
+                .bind(id.to_string())
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?
+        else {
             return Ok(None);
         };
+        let entry = default_chain_from_row(row)?;
         if entry.revision != expected_revision {
             return Err(StorageError::StalePluginChainRevision {
                 current: entry.revision,
             });
         }
-        let mut tx = self.begin_immediate().await?;
-        let result = sqlx::query(
-            "DELETE FROM default_principal_plugin_chains_v1 WHERE id = ? AND revision = ?",
-        )
-        .bind(id.to_string())
-        .bind(u64_to_i64(
-            expected_revision,
-            "default_principal_plugin_chain.revision",
-        )?)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlite_error)?;
-        if result.rows_affected() == 0 {
-            return Err(StorageError::StalePluginChainRevision {
-                current: entry.revision,
-            });
-        }
+        sqlx::query("DELETE FROM default_principal_plugin_chains_v1 WHERE id = ?")
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlite_error)?;
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(Some(entry))
     }

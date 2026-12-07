@@ -1919,7 +1919,7 @@ export function useInsertDefaultChainEntry() {
       slot: ChainSlot;
       wasm_registry_id: string;
       config?: unknown;
-      position?: 'start' | 'end' | { before: string } | { after: string };
+      position?: 'first' | 'last' | { before: string } | { after: string };
     }) =>
       postJson<DefaultPluginChainEntry, typeof body>(
         '/admin/v1/plugins/default-chains',

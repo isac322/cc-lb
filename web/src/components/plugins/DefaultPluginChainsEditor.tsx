@@ -158,7 +158,7 @@ function DefaultRouterChainEditor({
       {
         slot: 'router',
         wasm_registry_id: plugin.id,
-        position: 'end',
+        position: 'last',
       },
       {
         onSuccess: (created) => {
@@ -193,7 +193,7 @@ function DefaultRouterChainEditor({
                   slot: 'router',
                   wasm_registry_id: entry.wasm_registry_id,
                   config: entry.config,
-                  position: 'end',
+                  position: 'last',
                 },
                 {
                   onSuccess: () =>
@@ -503,7 +503,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
             await insert.mutateAsync({
               slot: 'shape',
               wasm_registry_id: pluginId,
-              position: 'end',
+              position: 'last',
             });
           }
           const pluginName =
@@ -650,6 +650,10 @@ export function DefaultPluginChainsSummary({
 
   const loading =
     routerChain.isLoading || shapeChain.isLoading || registry.isLoading;
+  const hasError =
+    (routerChain.isError && routerChain.data === undefined) ||
+    (shapeChain.isError && shapeChain.data === undefined) ||
+    (registry.isError && registry.data === undefined);
   const registryEntries = registry.data?.entries ?? [];
   const nameOf = (id: string) =>
     registryEntries.find((entry) => entry.id === id)?.name ?? id;
@@ -674,6 +678,8 @@ export function DefaultPluginChainsSummary({
         <div className="mt-0.5 text-body-sm text-text-muted">
           {loading ? (
             <Skeleton className="mt-1 h-4 w-48" />
+          ) : hasError ? (
+            <span>Unavailable</span>
           ) : (
             <>
               <span>
