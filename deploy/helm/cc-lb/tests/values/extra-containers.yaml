@@ -15,11 +15,12 @@ extraInitContainers:
       - --port=5432
       - --health-check
       - --http-address=0.0.0.0
+      - --http-port=9801
       - project:region:instance
     startupProbe:
       httpGet:
         path: /startup
-        port: 9090
+        port: 9801
     securityContext:
       runAsNonRoot: true
 extraContainers:

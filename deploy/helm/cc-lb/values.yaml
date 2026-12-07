@@ -252,7 +252,9 @@ extraVolumeMounts: []
 # -- Init containers added to the pod as `spec.initContainers`, rendered as-is.
 # Native sidecars (an init container with `restartPolicy: Always`, Kubernetes
 # 1.29+) start before cc-lb and keep running next to it, e.g. a Cloud SQL Auth
-# Proxy that lets cc-lb connect to 127.0.0.1 with IAM authentication:
+# Proxy that lets cc-lb connect to 127.0.0.1 with IAM authentication. All
+# containers share the pod network, so keep sidecar ports off `ports.*` (the
+# proxy's health server defaults to 9090, cc-lb's admin port):
 #   extraInitContainers:
 #     - name: cloud-sql-proxy
 #       image: gcr.io/cloud-sql-connectors/cloud-sql-proxy:2.28.2
@@ -262,11 +264,12 @@ extraVolumeMounts: []
 #         - --port=5432
 #         - --health-check
 #         - --http-address=0.0.0.0
+#         - --http-port=9801
 #         - PROJECT:REGION:INSTANCE
 #       startupProbe:
 #         httpGet:
 #           path: /startup
-#           port: 9090
+#           port: 9801
 #       securityContext:
 #         runAsNonRoot: true
 extraInitContainers: []
