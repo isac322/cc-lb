@@ -2839,6 +2839,15 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
 
 #[tokio::test]
 async fn xai_websocket_relays_native_errors_and_accepts_the_next_turn() {
+    assert_xai_websocket_idle_error_closes(false).await;
+}
+
+#[tokio::test]
+async fn xai_websocket_idle_malformed_frame_sends_error_and_closes() {
+    assert_xai_websocket_idle_error_closes(true).await;
+}
+
+async fn assert_xai_websocket_idle_error_closes(malformed: bool) {
     use axum::extract::ws::{Message, WebSocketUpgrade};
 
     const CREATE: &str = r#"{"type":"response.create","model":"grok-4","input":[],"store":false}"#;
@@ -2847,10 +2856,17 @@ async fn xai_websocket_relays_native_errors_and_accepts_the_next_turn() {
         r#"{"type":"response.created","response":{"id":"resp_xai_ephemeral","store":false}}"#;
     const COMPLETED: &str =
         r#"{"type":"response.completed","response":{"id":"resp_xai_ephemeral","store":false}}"#;
+    const CONNECTION_LIMIT: &str =
+        r#"{"type":"websocket_connection_limit_reached","message":"Connection limit reached"}"#;
     const RECOVERED: [&str; 2] = [
         r#"{"type":"response.created","response":{"id":"resp_xai_recovered","store":false}}"#,
         r#"{"type":"response.completed","response":{"id":"resp_xai_recovered","store":false}}"#,
     ];
+    let idle_frame = if malformed {
+        "not JSON"
+    } else {
+        CONNECTION_LIMIT
+    };
 
     for native_error in [
         r#"{ "message":"gRPC error: Response with id=resp_xai_ephemeral not found", "type":"api_error" }"#,
@@ -2874,6 +2890,10 @@ async fn xai_websocket_relays_native_errors_and_accepts_the_next_turn() {
                             socket.send(Message::Text((*frame).into())).await.unwrap();
                         }
                     }
+                    assert!(
+                        socket.send(Message::Text(idle_frame.into())).await.is_ok(),
+                        "provider sends its terminal connection error while idle"
+                    );
                 })
             }),
         );
@@ -2919,6 +2939,31 @@ async fn xai_websocket_relays_native_errors_and_accepts_the_next_turn() {
                     );
                 }
             }
+            let terminal = client.next().await;
+            if malformed {
+                let Some(Ok(UpstreamMessage::Text(error))) = terminal else {
+                    panic!("expected a synthetic error before close, got {terminal:?}");
+                };
+                let Ok(error) = serde_json::from_str::<Value>(&error) else {
+                    panic!("expected a JSON error, got {error:?}");
+                };
+                assert_eq!(error.get("status").and_then(Value::as_u64), Some(502));
+                assert_eq!(
+                    error.pointer("/error/code").and_then(Value::as_str),
+                    Some("invalid_upstream_response")
+                );
+            } else {
+                assert_eq!(
+                    terminal.and_then(Result::ok),
+                    Some(UpstreamMessage::Text(CONNECTION_LIMIT.into())),
+                    "a pinned xAI session still delivers the native connection error"
+                );
+            }
+            let closure = client.next().await;
+            assert!(
+                matches!(closure, Some(Ok(UpstreamMessage::Close(_)))),
+                "the downstream must close with the pinned xAI connection: {closure:?}"
+            );
             let mut statuses = Vec::new();
             while statuses.len() < 3 {
                 if let LifecycleEvent::RequestTerminated {
@@ -4035,6 +4080,479 @@ async fn websocket_connection_limit_preserves_native_error_without_generated_dup
         .expect("provider task completes");
     let _ = client.close(None).await;
     proxy_task.abort();
+}
+
+const RESPONSES_WS_CONNECTION_LIMIT: &str = r#"{"type":"error","status":400,"error":{"type":"invalid_request_error","code":"websocket_connection_limit_reached","message":"Maximum connection duration reached","param":null}}"#;
+const RESPONSES_WS_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[tokio::test]
+async fn responses_websocket_idle_connection_limit_retires_upstream_silently() -> anyhow::Result<()>
+{
+    assert_idle_responses_websocket_error_retires_upstream_silently(UpstreamMessage::Text(
+        RESPONSES_WS_CONNECTION_LIMIT.into(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn responses_websocket_idle_unattributed_error_retires_upstream_silently()
+-> anyhow::Result<()> {
+    assert_idle_responses_websocket_error_retires_upstream_silently(
+        UpstreamMessage::Text(
+            r#"{"type":"error","status":500,"error":{"type":"server_error","message":"Upstream connection failed"}}"#.into(),
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn responses_websocket_idle_malformed_frame_retires_upstream_silently() -> anyhow::Result<()>
+{
+    assert_idle_responses_websocket_error_retires_upstream_silently(UpstreamMessage::Text(
+        "not JSON".into(),
+    ))
+    .await
+}
+
+#[tokio::test]
+async fn responses_websocket_idle_binary_error_retires_upstream_silently() -> anyhow::Result<()> {
+    assert_idle_responses_websocket_error_retires_upstream_silently(UpstreamMessage::Binary(
+        Bytes::from_static(RESPONSES_WS_CONNECTION_LIMIT.as_bytes()),
+    ))
+    .await
+}
+
+async fn assert_idle_responses_websocket_error_retires_upstream_silently(
+    idle_frame: UpstreamMessage,
+) -> anyhow::Result<()> {
+    const CREATE: &str = r#"{"type":"response.create","model":"gpt-4.1","store":false,"input":[]}"#;
+    const RESPONSES: [[&str; 2]; 2] = [
+        [
+            r#"{"type":"response.created","response":{"id":"first-socket","store":false}}"#,
+            r#"{"type":"response.completed","response":{"id":"first-socket","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        ],
+        [
+            r#"{"type":"response.created","response":{"id":"fresh-socket","store":false}}"#,
+            r#"{"type":"response.completed","response":{"id":"fresh-socket","status":"completed","usage":{"input_tokens":1,"output_tokens":1}}}"#,
+        ],
+    ];
+    let deadline = Duration::from_secs(5);
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let (inject_tx, inject_rx) = tokio::sync::oneshot::channel();
+    let (retired_tx, retired_rx) = tokio::sync::oneshot::channel();
+    let provider_task = tokio::spawn(async move {
+        let mut idle_failure = Some((inject_rx, retired_tx, idle_frame));
+        for frames in RESPONSES {
+            let (socket, _) = listener.accept().await?;
+            let mut provider = accept_async(socket).await?;
+            let create = provider
+                .next()
+                .await
+                .transpose()?
+                .ok_or_else(|| anyhow::anyhow!("provider closed before the create"))?;
+            let create: Value = serde_json::from_str(create.to_text()?)?;
+            assert_eq!(
+                create.get("type").and_then(Value::as_str),
+                Some("response.create")
+            );
+            for frame in frames {
+                provider.send(UpstreamMessage::Text(frame.into())).await?;
+            }
+            if let Some((inject, retired, idle_frame)) = idle_failure.take() {
+                inject.await?;
+                provider.send(idle_frame).await?;
+                assert_responses_ws_test_retired(&mut provider).await?;
+                retired
+                    .send(())
+                    .map_err(|()| anyhow::anyhow!("client stopped waiting for retirement"))?;
+            } else {
+                while provider.next().await.is_some() {}
+            }
+        }
+        Ok::<_, anyhow::Error>(())
+    });
+
+    let mut state = websocket_test_state(
+        vec![websocket_upstream(
+            1,
+            "openai",
+            Url::parse(&format!("http://{address}/"))?,
+        )],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(WebSocketTestSignerFactory),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+    )
+    .await;
+    let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+    let mut events = bus.subscribe_lifecycle();
+    let lifecycle = Arc::try_unwrap(state.lifecycle)
+        .map_err(|_| anyhow::anyhow!("test lifecycle must have one owner"))?;
+    state.lifecycle = Arc::new(lifecycle.with_event_bus(bus));
+    let (proxy_address, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
+    let mut request = websocket_request(proxy_address);
+    *request.uri_mut() = format!("ws://{proxy_address}/openai/v1/responses").parse()?;
+    let (mut client, _) = tokio::time::timeout(deadline, connect_async(request)).await??;
+    let mut idle_failure = Some((inject_tx, retired_rx));
+    for frames in RESPONSES {
+        client.send(UpstreamMessage::Text(CREATE.into())).await?;
+        for frame in frames {
+            let actual = tokio::time::timeout(deadline, client.next())
+                .await?
+                .transpose()?;
+            assert_eq!(
+                actual,
+                Some(UpstreamMessage::Text(frame.into())),
+                "downstream must receive only the current turn's frames on the reused socket"
+            );
+        }
+        if let Some((inject, retired)) = idle_failure.take() {
+            inject
+                .send(())
+                .map_err(|()| anyhow::anyhow!("provider stopped before idle error injection"))?;
+            // The provider must already be retired before the next create. The
+            // next read cannot skip an error queued while no turn was active.
+            tokio::time::timeout(deadline, retired).await??;
+        }
+    }
+    client.close(None).await?;
+    tokio::time::timeout(deadline, provider_task).await???;
+    proxy_task.abort();
+
+    let mut started = Vec::new();
+    let mut terminated = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            LifecycleEvent::RequestStarted { event_id, .. } => started.push(event_id),
+            LifecycleEvent::RequestTerminated {
+                event_id, reason, ..
+            } => {
+                assert_eq!(reason, cc_lb_lifecycle::TerminationReason::Success);
+                terminated.push(event_id);
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(started.len(), 2, "the idle frame must not start a request");
+    assert_eq!(
+        started, terminated,
+        "only the two admitted turns may emit request terminal events"
+    );
+    Ok(())
+}
+
+async fn open_responses_ws_test_client(
+    router: Router,
+    path: &str,
+) -> anyhow::Result<(
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    JoinHandle<()>,
+)> {
+    let (address, proxy) = spawn_proxy_router(router).await;
+    let mut request = websocket_request(address);
+    *request.uri_mut() = format!("ws://{address}{path}").parse()?;
+    let (client, _) =
+        tokio::time::timeout(RESPONSES_WS_TEST_TIMEOUT, connect_async(request)).await??;
+    Ok((client, proxy))
+}
+
+async fn responses_ws_test_next<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+) -> anyhow::Result<UpstreamMessage>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    tokio::time::timeout(RESPONSES_WS_TEST_TIMEOUT, socket.next())
+        .await?
+        .transpose()?
+        .ok_or_else(|| anyhow::anyhow!("WebSocket closed before the expected frame"))
+}
+
+async fn assert_responses_ws_test_text<S>(
+    socket: &mut tokio_tungstenite::WebSocketStream<S>,
+    expected: &str,
+) -> anyhow::Result<()>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let actual = responses_ws_test_next(socket).await?;
+    assert!(
+        matches!(&actual, UpstreamMessage::Text(text) if text.as_str() == expected),
+        "expected text {expected}, got {actual:?}"
+    );
+    Ok(())
+}
+
+async fn assert_responses_ws_test_retired(
+    upstream: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+) -> anyhow::Result<()> {
+    let closure = tokio::time::timeout(RESPONSES_WS_TEST_TIMEOUT, upstream.next()).await?;
+    assert!(
+        matches!(
+            closure,
+            None | Some(Err(_)) | Some(Ok(UpstreamMessage::Close(_)))
+        ),
+        "expected the old upstream socket to retire, got {closure:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn responses_websocket_queued_turn_survives_native_connection_limit() -> anyhow::Result<()> {
+    assert_responses_ws_native_limit_with_followup(true).await
+}
+
+#[tokio::test]
+async fn responses_websocket_reused_turn_receives_native_connection_limit() -> anyhow::Result<()> {
+    assert_responses_ws_native_limit_with_followup(false).await
+}
+
+async fn assert_responses_ws_native_limit_with_followup(queued: bool) -> anyhow::Result<()> {
+    const CREATE_FIRST: &str = r#"{"type":"response.create","model":"gpt-4.1","stream_id":"lane","store":false,"input":"first"}"#;
+    const CREATE_SECOND: &str = r#"{"type":"response.create","model":"gpt-4.1","stream_id":"lane","store":false,"input":"second"}"#;
+    const CREATE_THIRD: &str = r#"{"type":"response.create","model":"gpt-4.1","stream_id":"lane","store":false,"input":"third"}"#;
+    const FIRST_CREATED: &str =
+        r#"{"type":"response.created","stream_id":"lane","response":{"id":"first","store":false}}"#;
+    const FIRST_COMPLETED: &str = r#"{"type":"response.completed","stream_id":"lane","response":{"id":"first","store":false}}"#;
+    const RECOVERED: [&str; 2] = [
+        r#"{"type":"response.created","stream_id":"lane","response":{"id":"recovered","store":false}}"#,
+        r#"{"type":"response.completed","stream_id":"lane","response":{"id":"recovered","store":false}}"#,
+    ];
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let up = websocket_upstream(
+        1,
+        "openai",
+        Url::parse(&format!("http://{}/", listener.local_addr()?))?,
+    );
+    let (admitted_tx, admitted_rx) = tokio::sync::oneshot::channel();
+    let provider = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut old = accept_async(socket).await?;
+        assert_responses_ws_test_text(&mut old, CREATE_FIRST).await?;
+        old.send(UpstreamMessage::Text(FIRST_CREATED.into()))
+            .await?;
+        if queued {
+            admitted_rx.await?;
+        } else {
+            old.send(UpstreamMessage::Text(FIRST_COMPLETED.into()))
+                .await?;
+            // Receiving Turn 2 on this socket proves it was assigned and sent
+            // before this connection-level frame could enter the relay.
+            assert_responses_ws_test_text(&mut old, CREATE_SECOND).await?;
+        }
+        old.send(UpstreamMessage::Text(RESPONSES_WS_CONNECTION_LIMIT.into()))
+            .await?;
+        assert_responses_ws_test_retired(&mut old).await?;
+        let (socket, _) = listener.accept().await?;
+        let mut fresh = accept_async(socket).await?;
+        assert_responses_ws_test_text(
+            &mut fresh,
+            if queued { CREATE_SECOND } else { CREATE_THIRD },
+        )
+        .await?;
+        for frame in RECOVERED {
+            fresh.send(UpstreamMessage::Text(frame.into())).await?;
+        }
+        assert_responses_ws_test_retired(&mut fresh).await
+    });
+    let router = websocket_test_router(vec![up], TerminalStrategy::FirstPick).await;
+    let (mut client, proxy) = open_responses_ws_test_client(router, "/openai/v1/responses").await?;
+    client
+        .send(UpstreamMessage::Text(CREATE_FIRST.into()))
+        .await?;
+    assert_responses_ws_test_text(&mut client, FIRST_CREATED).await?;
+    if queued {
+        client
+            .send(UpstreamMessage::Text(CREATE_SECOND.into()))
+            .await?;
+        // A rejected control, unlike an automatic Pong, proves the owner loop
+        // has processed the preceding same-lane create before injecting failure.
+        client.send(UpstreamMessage::Binary(Bytes::new())).await?;
+        let barrier = responses_ws_test_next(&mut client).await?;
+        let barrier: Value = serde_json::from_str(barrier.to_text()?)?;
+        assert_eq!(
+            barrier.pointer("/error/code").and_then(Value::as_str),
+            Some("invalid_request_error")
+        );
+        admitted_tx
+            .send(())
+            .map_err(|()| anyhow::anyhow!("provider stopped before the queued-turn barrier"))?;
+    } else {
+        assert_responses_ws_test_text(&mut client, FIRST_COMPLETED).await?;
+        client
+            .send(UpstreamMessage::Text(CREATE_SECOND.into()))
+            .await?;
+    }
+    assert_responses_ws_test_text(&mut client, RESPONSES_WS_CONNECTION_LIMIT).await?;
+    if !queued {
+        client
+            .send(UpstreamMessage::Text(CREATE_THIRD.into()))
+            .await?;
+    }
+    for expected in RECOVERED {
+        assert_responses_ws_test_text(&mut client, expected).await?;
+    }
+    client.close(None).await?;
+    tokio::time::timeout(RESPONSES_WS_TEST_TIMEOUT, provider).await???;
+    proxy.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn responses_websocket_idle_retirement_matches_close_for_continuation() -> anyhow::Result<()>
+{
+    const CREATE: &str = r#"{"type":"response.create","model":"gpt-5.4","store":false,"input":[{"role":"user","content":"first"}]}"#;
+    const CONTINUE: &str = r#"{"type":"response.create","model":"gpt-5.4","store":false,"previous_response_id":"old","input":[{"role":"user","content":"next"}]}"#;
+    const REPLAY: &str = r#"{"type":"response.create","model":"gpt-5.4","store":false,"input":[{"role":"user","content":"first"},{"role":"user","content":"next"}]}"#;
+    const CREATED: &str = r#"{"type":"response.created","response":{"id":"old","store":false}}"#;
+    const COMPLETED: &str =
+        r#"{"type":"response.completed","response":{"id":"old","store":false}}"#;
+    const RECOVERED: [&str; 2] = [
+        r#"{"type":"response.created","response":{"id":"replayed","store":false}}"#,
+        r#"{"type":"response.completed","response":{"id":"replayed","store":false}}"#,
+    ];
+    let mut close_error = None;
+    for retirement in [
+        UpstreamMessage::Close(None),
+        UpstreamMessage::Text(RESPONSES_WS_CONNECTION_LIMIT.into()),
+    ] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let mut up = websocket_upstream(
+            1,
+            "oauth",
+            Url::parse(&format!("http://{}/", listener.local_addr()?))?,
+        );
+        up.kind = UpstreamKind::OpenaiOauth;
+        up.oauth_never_refresh = true;
+        let (fail_tx, fail_rx) = tokio::sync::oneshot::channel();
+        let (retired_tx, retired_rx) = tokio::sync::oneshot::channel();
+        let provider = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await?;
+            let mut old = accept_async(socket).await?;
+            responses_ws_test_next(&mut old).await?;
+            old.send(UpstreamMessage::Text(CREATED.into())).await?;
+            old.send(UpstreamMessage::Text(COMPLETED.into())).await?;
+            fail_rx.await?;
+            old.send(retirement).await?;
+            assert_responses_ws_test_retired(&mut old).await?;
+            retired_tx
+                .send(())
+                .map_err(|()| anyhow::anyhow!("client stopped waiting for retirement"))?;
+            let (socket, _) = listener.accept().await?;
+            let mut fresh = accept_async(socket).await?;
+            let create = responses_ws_test_next(&mut fresh).await?;
+            let create: Value = serde_json::from_str(create.to_text()?)?;
+            let replay: Value = serde_json::from_str(REPLAY)?;
+            assert!(
+                create.get("previous_response_id").is_none(),
+                "a connection-local continuation must never reach the fresh socket: {create}"
+            );
+            assert_eq!(create.get("input"), replay.get("input"));
+            for frame in RECOVERED {
+                fresh.send(UpstreamMessage::Text(frame.into())).await?;
+            }
+            assert_responses_ws_test_retired(&mut fresh).await
+        });
+        let router = websocket_test_router(vec![up], TerminalStrategy::FirstPick).await;
+        let (mut client, proxy) =
+            open_responses_ws_test_client(router, "/openai/backend-api/codex/responses").await?;
+        client.send(UpstreamMessage::Text(CREATE.into())).await?;
+        for expected in [CREATED, COMPLETED] {
+            assert_responses_ws_test_text(&mut client, expected).await?;
+        }
+        fail_tx
+            .send(())
+            .map_err(|()| anyhow::anyhow!("provider stopped before retirement"))?;
+        tokio::time::timeout(RESPONSES_WS_TEST_TIMEOUT, retired_rx).await??;
+        client.send(UpstreamMessage::Text(CONTINUE.into())).await?;
+        let error = responses_ws_test_next(&mut client).await?;
+        let error: Value = serde_json::from_str(error.to_text()?)?;
+        assert_eq!(error.get("status").and_then(Value::as_u64), Some(400));
+        assert_eq!(
+            error.pointer("/error/code").and_then(Value::as_str),
+            Some("previous_response_not_found")
+        );
+        if let Some(expected) = &close_error {
+            assert_eq!(
+                &error, expected,
+                "idle error must retire the owner just like Close"
+            );
+        } else {
+            close_error = Some(error);
+        }
+        client.send(UpstreamMessage::Text(REPLAY.into())).await?;
+        for expected in RECOVERED {
+            assert_responses_ws_test_text(&mut client, expected).await?;
+        }
+        client.close(None).await?;
+        tokio::time::timeout(RESPONSES_WS_TEST_TIMEOUT, provider).await???;
+        proxy.abort();
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn responses_websocket_idle_error_does_not_interrupt_other_lane() -> anyhow::Result<()> {
+    const A_CREATE: &str =
+        r#"{"type":"response.create","model":"gpt-4.1","stream_id":"a","store":false,"input":[]}"#;
+    const B_CREATE: &str =
+        r#"{"type":"response.create","model":"gpt-4.1","stream_id":"b","store":false,"input":[]}"#;
+    const A_CREATED: &str = r#"{"type":"response.created","response":{"id":"a","store":false}}"#;
+    const A_COMPLETED: &str =
+        r#"{"type":"response.completed","response":{"id":"a","store":false}}"#;
+    const B_CREATED: &str = r#"{"type":"response.created","response":{"id":"b","store":false}}"#;
+    const B_COMPLETED: &str =
+        r#"{"type":"response.completed","response":{"id":"b","store":false}}"#;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut up = websocket_upstream(
+        1,
+        "oauth",
+        Url::parse(&format!("http://{}/", listener.local_addr()?))?,
+    );
+    up.kind = UpstreamKind::OpenaiOauth;
+    let provider = tokio::spawn(async move {
+        let (socket, _) = listener.accept().await?;
+        let mut a = accept_async(socket).await?;
+        responses_ws_test_next(&mut a).await?;
+        a.send(UpstreamMessage::Text(A_CREATED.into())).await?;
+        a.send(UpstreamMessage::Text(A_COMPLETED.into())).await?;
+        let (socket, _) = listener.accept().await?;
+        let mut b = accept_async(socket).await?;
+        responses_ws_test_next(&mut b).await?;
+        b.send(UpstreamMessage::Text(B_CREATED.into())).await?;
+        a.send(UpstreamMessage::Text(RESPONSES_WS_CONNECTION_LIMIT.into()))
+            .await?;
+        // B is already active even if the relay handles A's error before B's
+        // first response frame. Confirm A retires before allowing B to finish.
+        assert_responses_ws_test_retired(&mut a).await?;
+        b.send(UpstreamMessage::Text(B_COMPLETED.into())).await?;
+        assert_responses_ws_test_retired(&mut b).await
+    });
+    let router = websocket_test_router(vec![up], TerminalStrategy::FirstPick).await;
+    let (mut client, proxy) = open_responses_ws_test_client(router, "/openai/v1/responses").await?;
+    for (create, lane) in [(A_CREATE, "a"), (B_CREATE, "b")] {
+        client.send(UpstreamMessage::Text(create.into())).await?;
+        for kind in ["response.created", "response.completed"] {
+            let frame = responses_ws_test_next(&mut client).await?;
+            let frame: Value = serde_json::from_str(frame.to_text()?)?;
+            assert_eq!(
+                frame.get("type").and_then(Value::as_str),
+                Some(kind),
+                "{frame}"
+            );
+            assert_eq!(frame.get("stream_id").and_then(Value::as_str), Some(lane));
+            assert_eq!(
+                frame.pointer("/response/id").and_then(Value::as_str),
+                Some(lane)
+            );
+        }
+    }
+    client.close(None).await?;
+    tokio::time::timeout(RESPONSES_WS_TEST_TIMEOUT, provider).await???;
+    proxy.abort();
+    Ok(())
 }
 
 async fn ws1296_assert_client_close_echo(code: u16, completed_turn: bool) {
