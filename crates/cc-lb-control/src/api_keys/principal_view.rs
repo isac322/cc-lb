@@ -99,6 +99,8 @@ pub struct PrincipalView {
     specs: HashMap<String, PrincipalSpecCached>,
     name_aliases: HashMap<String, String>,
     federation_verifier: Option<Arc<cc_lb_oidc::FederatedTokenVerifier>>,
+    proxy_auth_headers: Arc<[http::HeaderName]>,
+    federation_fingerprint: u64,
 }
 
 pub struct PrincipalSpecCached {
@@ -215,6 +217,8 @@ impl PrincipalView {
             specs,
             name_aliases,
             federation_verifier: None,
+            proxy_auth_headers: Arc::from([]),
+            federation_fingerprint: 0,
         }
     }
 
@@ -226,8 +230,26 @@ impl PrincipalView {
         self
     }
 
+    pub fn with_proxy_auth_headers(
+        mut self,
+        headers: Vec<http::HeaderName>,
+        federation_fingerprint: u64,
+    ) -> Self {
+        self.proxy_auth_headers = Arc::from(headers);
+        self.federation_fingerprint = federation_fingerprint;
+        self
+    }
+
     pub fn federation_verifier(&self) -> Option<&cc_lb_oidc::FederatedTokenVerifier> {
         self.federation_verifier.as_deref()
+    }
+
+    pub fn proxy_auth_headers(&self) -> &[http::HeaderName] {
+        &self.proxy_auth_headers
+    }
+
+    pub fn federation_fingerprint(&self) -> u64 {
+        self.federation_fingerprint
     }
 
     pub fn get(&self, principal_id: &str) -> Option<&PrincipalSpecCached> {

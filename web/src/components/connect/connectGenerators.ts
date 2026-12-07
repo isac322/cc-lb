@@ -111,6 +111,32 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
     input.proxyOrigin,
     'https://proxy.example.com',
   );
+  const issuerLabel = input.federation.issuer
+    ? `${input.federation.issuer.name} (${input.federation.issuer.issuer_url})`
+    : 'configured federation issuer';
+  const ruleLabel = input.federation.rule
+    ? `${input.federation.rule.name} (${input.federation.rule.id})`
+    : 'auto-matched server rule';
+
+  if (input.federation.authMode === 'proxy_header') {
+    const headerName =
+      input.federation.issuer?.proxy_header?.trim() ||
+      'cf-access-jwt-assertion';
+    return {
+      contextLines: [
+        `- Proxy Origin: \`${origin}\``,
+        `- Authentication: Direct IAP proxy header (\`${headerName}\`, Zero-CLI — no \`cc-lb-auth\` or static key required)`,
+        `- Issuer: ${issuerLabel} · Rule: ${ruleLabel}`,
+      ],
+      setupSteps: [
+        `1. Confirm requests to \`${origin}\` traverse your IAP / WARP tunnel so upstream injects \`${headerName}\`.`,
+      ],
+      tokenCmd: '',
+      statusCmd: '',
+      configToml: '',
+    };
+  }
+
   const profileName = normalizeProfileName(input.federation.profileName);
   const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.federation.configPath);
@@ -129,12 +155,6 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
   const configToml = buildAuthCliConfigToml(fedInput).trimEnd();
   const tokenCmd = `cc-lb-auth token --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}`;
   const statusCmd = `cc-lb-auth status --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}`;
-  const issuerLabel = input.federation.issuer
-    ? `${input.federation.issuer.name} (${input.federation.issuer.issuer_url})`
-    : 'configured federation issuer';
-  const ruleLabel = input.federation.rule
-    ? `${input.federation.rule.name} (${input.federation.rule.id})`
-    : 'auto-matched server rule';
 
   const loginStep =
     input.federation.authMode === 'oidc'
@@ -204,10 +224,23 @@ function buildClientPathsAndMergeBlock(
   const geminiUrl = `${origin}/gemini`;
   const xaiUrl = `${origin}/xai/v1`;
 
+  const isProxyHeader =
+    input.authKind === 'federation' &&
+    input.federation.authMode === 'proxy_header';
   const helperCmd = tokenCommand ?? 'cat "$HOME/.config/cc-lb/proxy-key"';
-  const credExpr = tokenCommand
-    ? `$(${tokenCommand})`
-    : '$(cat "$HOME/.config/cc-lb/proxy-key")';
+  const credExpr = isProxyHeader
+    ? 'warp'
+    : tokenCommand
+      ? `$(${tokenCommand})`
+      : '$(cat "$HOME/.config/cc-lb/proxy-key")';
+  const verifyAuthHeaderFlag = isProxyHeader
+    ? '-H "x-api-key: warp"'
+    : '-H "Authorization: Bearer $TOKEN"';
+  const verifyGeminiHeaderFlag = isProxyHeader
+    ? '-H "x-goog-api-key: warp"'
+    : '-H "x-goog-api-key: $TOKEN"';
+  const verifyPrefix = isProxyHeader ? '' : `TOKEN="${credExpr}" && `;
+  const ompApiKeyValue = isProxyHeader ? 'warp' : `!${helperCmd}`;
 
   switch (input.client) {
     case 'claude':
@@ -215,13 +248,19 @@ function buildClientPathsAndMergeBlock(
         providerPaths: [
           `- Anthropic base URL: \`${anthropicUrl}\` (never bare \`${origin}\`; unprefixed \`/v1/models\` returns 404)`,
         ],
-        mergeInstructions: [
-          `Merge into \`~/.claude/settings.json\` WITHOUT overwriting unrelated settings:`,
-          `- Set \`"apiKeyHelper"\` to \`${JSON.stringify(helperCmd)}\` (uses \`"$HOME"\` so it resolves cleanly across subshells)`,
-          `- Set \`"env"."ANTHROPIC_BASE_URL"\` to \`${JSON.stringify(anthropicUrl)}\``,
-          `- Do NOT export a conflicting \`ANTHROPIC_API_KEY\` in shell rc files; clear it if present so \`apiKeyHelper\` takes precedence cleanly.`,
-        ],
-        verifyCommand: `TOKEN="${credExpr}" && curl -fsS -H "Authorization: Bearer $TOKEN" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && echo "OK"`,
+        mergeInstructions: isProxyHeader
+          ? [
+              `Merge into \`~/.claude/settings.json\` WITHOUT overwriting unrelated settings:`,
+              `- Set \`"env"."ANTHROPIC_BASE_URL"\` to \`${JSON.stringify(anthropicUrl)}\``,
+              `- Set \`"env"."ANTHROPIC_API_KEY"\` to \`"warp"\` (placeholder key; omit \`apiKeyHelper\` — the IAP / WARP proxy supplies the identity header).`,
+            ]
+          : [
+              `Merge into \`~/.claude/settings.json\` WITHOUT overwriting unrelated settings:`,
+              `- Set \`"apiKeyHelper"\` to \`${JSON.stringify(helperCmd)}\` (uses \`"$HOME"\` so it resolves cleanly across subshells)`,
+              `- Set \`"env"."ANTHROPIC_BASE_URL"\` to \`${JSON.stringify(anthropicUrl)}\``,
+              `- Do NOT export a conflicting \`ANTHROPIC_API_KEY\` in shell rc files; clear it if present so \`apiKeyHelper\` takes precedence cleanly.`,
+            ],
+        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && echo "OK"`,
       };
 
     case 'codex':
@@ -257,7 +296,7 @@ function buildClientPathsAndMergeBlock(
           `\`\`\``,
           `- Ensure the shell/wrapper launching \`codex\` exports \`export CC_LB_PROXY_KEY="${credExpr}"\` (keep it out of \`config.toml\`; \`OPENAI_BASE_URL\` is ignored by Codex).`,
         ],
-        verifyCommand: `TOKEN="${credExpr}" && curl -fsS -H "Authorization: Bearer $TOKEN" -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null && echo "OK"`,
+        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null && echo "OK"`,
       };
 
     case 'gemini':
@@ -270,7 +309,7 @@ function buildClientPathsAndMergeBlock(
           `- \`export GOOGLE_GEMINI_BASE_URL=${shellSingleQuote(geminiUrl)}\` (note: variable name is \`GOOGLE_GEMINI_BASE_URL\`, not \`GEMINI_API_BASE_URL\`)`,
           `- \`export GEMINI_API_KEY="${credExpr}"\` (cc-lb accepts both static keys and federated Ed25519 JWTs via \`x-goog-api-key\` / \`Authorization: Bearer\`).`,
         ],
-        verifyCommand: `TOKEN="${credExpr}" && curl -fsS -H "x-goog-api-key: $TOKEN" ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null && echo "OK"`,
+        verifyCommand: `${verifyPrefix}curl -fsS ${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null && echo "OK"`,
       };
 
     case 'omp':
@@ -283,40 +322,42 @@ function buildClientPathsAndMergeBlock(
           `- xAI (Grok) path: \`${xaiUrl}\` (\`api: openai-responses\`)`,
         ],
         mergeInstructions: [
-          `Merge provider overrides into \`~/.omp/agent/models.yml\` WITHOUT deleting unrelated entries, using command-backed credentials (\`!...\`) with \`"$HOME"\` so oh-my-pi never persists raw secrets:`,
+          isProxyHeader
+            ? `Merge provider overrides into \`~/.omp/agent/models.yml\` WITHOUT deleting unrelated entries, using placeholder key \`"warp"\` (IAP proxy injects the identity header):`
+            : `Merge provider overrides into \`~/.omp/agent/models.yml\` WITHOUT deleting unrelated entries, using command-backed credentials (\`!...\`) with \`"$HOME"\` so oh-my-pi never persists raw secrets:`,
           `\`\`\`yaml`,
           `providers:`,
           `  anthropic:`,
           `    baseUrl: ${tomlQuote(anthropicUrl)}`,
-          `    apiKey: ${tomlQuote(`!${helperCmd}`)}`,
+          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
           `    compat:`,
           `      replayUnsignedThinking: false`,
           `    serverSideFallback: true`,
           `  openai-codex:`,
           `    baseUrl: ${tomlQuote(codexOmpUrl)}`,
-          `    apiKey: ${tomlQuote(`!${helperCmd}`)}`,
+          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
           `    auth: apiKey`,
           `    api: openai-codex-responses`,
           `  openai:`,
           `    baseUrl: ${tomlQuote(openaiV1Url)}`,
-          `    apiKey: ${tomlQuote(`!${helperCmd}`)}`,
+          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
           `    api: openai-responses`,
           `  google:`,
           `    baseUrl: ${tomlQuote(geminiUrl)}`,
-          `    apiKey: ${tomlQuote(`!${helperCmd}`)}`,
+          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
           `  xai:`,
           `    baseUrl: ${tomlQuote(xaiUrl)}`,
-          `    apiKey: ${tomlQuote(`!${helperCmd}`)}`,
+          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
           `    api: openai-responses`,
           `\`\`\``,
         ],
         verifyCommand: [
-          `TOKEN="${credExpr}"`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" ${shellSingleQuote(`${geminiUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
+          ...(isProxyHeader ? [] : [`TOKEN="${credExpr}"`]),
+          `curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
+          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
+          `curl -fsS ${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null`,
+          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1/models`)} >/dev/null`,
+          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
         ].join(' && \\\n  '),
       };
 
@@ -367,7 +408,7 @@ function buildClientPathsAndMergeBlock(
           `\`\`\``,
           `Ensure the launch environment exports \`export CC_LB_PROXY_KEY="${credExpr}"\`.`,
         ],
-        verifyCommand: `TOKEN="${credExpr}" && curl -fsS -H "Authorization: Bearer $TOKEN" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && curl -fsS -H "Authorization: Bearer $TOKEN" ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
+        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
       };
 
     case 'sdk':
@@ -378,16 +419,21 @@ function buildClientPathsAndMergeBlock(
           `- Google Gemini SDK: \`GOOGLE_GEMINI_BASE_URL=${geminiUrl}\` (\`x-goog-api-key\` or \`Authorization: Bearer\`)`,
           `- xAI (OpenAI-compatible) SDK: \`base_url=${xaiUrl}\` (\`Authorization: Bearer\`)`,
         ],
-        mergeInstructions: [
-          `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,
-          `- Load credentials dynamically via \`${helperCmd}\` rather than hardcoding secrets.`,
-        ],
+        mergeInstructions: isProxyHeader
+          ? [
+              `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,
+              `- Use placeholder key \`warp\` (\`ANTHROPIC_API_KEY=warp\`, \`OPENAI_API_KEY=warp\`, \`GEMINI_API_KEY=warp\`); the IAP / WARP reverse proxy supplies the identity header.`,
+            ]
+          : [
+              `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,
+              `- Load credentials dynamically via \`${helperCmd}\` rather than hardcoding secrets.`,
+            ],
         verifyCommand: [
-          `TOKEN="${credExpr}"`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
-          `curl -fsS -H "x-goog-api-key: $TOKEN" ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null`,
-          `curl -fsS -H "Authorization: Bearer $TOKEN" ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
+          ...(isProxyHeader ? [] : [`TOKEN="${credExpr}"`]),
+          `curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
+          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
+          `curl -fsS ${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null`,
+          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
         ].join(' && \\\n  '),
       };
   }
@@ -406,7 +452,7 @@ export function buildConnectAgentPrompt(input: ConnectGeneratorInput): string {
   const { providerPaths, mergeInstructions, verifyCommand } =
     buildClientPathsAndMergeBlock(input, tokenCmd);
 
-  const clientStepNum = input.authKind === 'federation' ? 4 : 2;
+  const clientStepNum = prep.setupSteps.length + 1;
   const verifyStepNum = clientStepNum + 1;
 
   const clientTitleMap: Record<ConnectClientId, string> = {
@@ -446,10 +492,16 @@ export function buildConnectManualSnippets(
   );
   const snippets: ConnectSnippet[] = [];
 
-  let helperCmd = 'cat "$HOME/.config/cc-lb/proxy-key"';
-  let credExpr = '$(cat "$HOME/.config/cc-lb/proxy-key")';
+  const isProxyHeader =
+    input.authKind === 'federation' &&
+    input.federation.authMode === 'proxy_header';
 
-  if (input.authKind === 'federation') {
+  let helperCmd = 'cat "$HOME/.config/cc-lb/proxy-key"';
+  let credExpr = isProxyHeader
+    ? 'warp'
+    : '$(cat "$HOME/.config/cc-lb/proxy-key")';
+
+  if (input.authKind === 'federation' && !isProxyHeader) {
     const profileName = normalizeProfileName(input.federation.profileName);
     const configPath = normalizeUnixConfigPath(input.federation.configPath);
     const cfgExpr = unixShellConfigExpr(configPath);
@@ -480,7 +532,7 @@ export function buildConnectManualSnippets(
       subtitle: `Profile [${tomlKey(profileName)}] for ${input.federation.authMode} — creates atomically if absent or preserves existing profiles with a non-destructive merge block.`,
       code: buildUnixAuthConfigSnippetCode(fedInput),
     });
-  } else {
+  } else if (input.authKind !== 'federation') {
     snippets.push({
       id: 'save-static-key',
       title: '1. Store proxy key safely (chmod 600)',
@@ -494,9 +546,9 @@ export function buildConnectManualSnippets(
 
   const { mergeInstructions, verifyCommand } = buildClientPathsAndMergeBlock(
     input,
-    input.authKind === 'federation' ? helperCmd : null,
+    input.authKind === 'federation' && !isProxyHeader ? helperCmd : null,
   );
-  const stepNum = input.authKind === 'federation' ? 3 : 2;
+  const stepNum = snippets.length + 1;
   const codexBackendUrl = `${origin}/openai/backend-api/codex`;
 
   if (input.client === 'claude') {
@@ -505,10 +557,17 @@ export function buildConnectManualSnippets(
       title: `${stepNum}. ~/.claude/settings.json`,
       subtitle: `Anthropic endpoint ${origin}/anthropic (verified with Claude Code).`,
       code: JSON.stringify(
-        {
-          apiKeyHelper: helperCmd,
-          env: { ANTHROPIC_BASE_URL: `${origin}/anthropic` },
-        },
+        isProxyHeader
+          ? {
+              env: {
+                ANTHROPIC_BASE_URL: `${origin}/anthropic`,
+                ANTHROPIC_API_KEY: 'warp',
+              },
+            }
+          : {
+              apiKeyHelper: helperCmd,
+              env: { ANTHROPIC_BASE_URL: `${origin}/anthropic` },
+            },
         null,
         2,
       ),

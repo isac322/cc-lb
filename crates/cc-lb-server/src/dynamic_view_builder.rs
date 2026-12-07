@@ -559,7 +559,31 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
             federation.token_issuer.clone(),
             verifying_keys,
         ));
-        principal_view = principal_view.with_federation_verifier(verifier);
+        let issuers = federation.store.list_federation_issuers().await?;
+        let mut header_names = std::collections::BTreeSet::new();
+        for issuer in issuers {
+            if issuer.enabled
+                && let Some(raw_header) = issuer.proxy_header.as_deref()
+                && let Ok(parsed) = http::HeaderName::from_bytes(raw_header.as_bytes())
+            {
+                header_names.insert(parsed.as_str().to_owned());
+            }
+        }
+        let proxy_auth_headers: Vec<http::HeaderName> = header_names
+            .into_iter()
+            .filter_map(|raw| http::HeaderName::from_bytes(raw.as_bytes()).ok())
+            .collect();
+        let fingerprint_digest = {
+            use sha2::{Digest, Sha256};
+            let raw_fp = federation.store.federation_revision_fingerprint().await?;
+            let bytes = Sha256::digest(raw_fp.as_bytes());
+            u64::from_le_bytes([
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ])
+        };
+        principal_view = principal_view
+            .with_federation_verifier(verifier)
+            .with_proxy_auth_headers(proxy_auth_headers, fingerprint_digest);
     }
     let principal_view = Arc::new(principal_view);
     let now = unix_secs(clock.now());

@@ -179,6 +179,7 @@ interface IssuerFormState {
   issuerUrl: string;
   audiencesText: string;
   jwksUri: string;
+  proxyHeader: string;
   inlineJwks: string;
   enabled: boolean;
 }
@@ -360,6 +361,7 @@ export function FederationPage() {
       issuerUrl: '',
       audiencesText: '',
       jwksUri: '',
+      proxyHeader: '',
       inlineJwks: '',
       enabled: true,
     });
@@ -375,6 +377,7 @@ export function FederationPage() {
       issuerUrl: issuer.issuer_url,
       audiencesText: issuer.audiences.join(', '),
       jwksUri: issuer.jwks_uri ?? '',
+      proxyHeader: issuer.proxy_header ?? '',
       inlineJwks: issuer.inline_jwks ?? '',
       enabled: issuer.enabled,
     });
@@ -422,6 +425,7 @@ export function FederationPage() {
       issuerUrl: latest.issuer_url,
       audiencesText: latest.audiences.join(', '),
       jwksUri: latest.jwks_uri ?? '',
+      proxyHeader: latest.proxy_header ?? '',
       inlineJwks: latest.inline_jwks ?? '',
       enabled: latest.enabled,
     });
@@ -438,6 +442,7 @@ export function FederationPage() {
     const issuerUrl = issuerModal.issuerUrl.trim();
     const audiences = splitCsv(issuerModal.audiencesText);
     const jwksUri = issuerModal.jwksUri.trim();
+    const proxyHeader = issuerModal.proxyHeader.trim();
     const inlineJwks = issuerModal.inlineJwks.trim();
 
     if (!name || !issuerUrl || audiences.length === 0) {
@@ -455,6 +460,7 @@ export function FederationPage() {
           issuer_url: issuerUrl,
           audiences,
           jwks_uri: jwksUri || null,
+          proxy_header: proxyHeader || null,
           inline_jwks: inlineJwks || null,
           enabled: issuerModal.enabled,
         });
@@ -468,6 +474,7 @@ export function FederationPage() {
             issuer_url: issuerUrl,
             audiences,
             jwks_uri: jwksUri || null,
+            proxy_header: proxyHeader || null,
             inline_jwks: inlineJwks || null,
             enabled: issuerModal.enabled,
           },
@@ -978,7 +985,7 @@ export function FederationPage() {
               titleAddon={
                 <HelpIcon
                   label="OIDC issuers info"
-                  text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer)."
+                  text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer) or via an optional reverse-proxy IAP header."
                 />
               }
               action={
@@ -1079,6 +1086,11 @@ export function FederationPage() {
                               </span>
                               {issuer.seeded_by_config ? (
                                 <Badge tone="neutral">config</Badge>
+                              ) : null}
+                              {issuer.proxy_header ? (
+                                <Badge tone="mono">
+                                  header: {issuer.proxy_header}
+                                </Badge>
                               ) : null}
                             </div>
                           </TableCell>
@@ -1784,6 +1796,23 @@ export function FederationPage() {
                 value={issuerModal.jwksUri}
                 onChange={(e) =>
                   setIssuerModal({ ...issuerModal, jwksUri: e.target.value })
+                }
+              />
+            </Field>
+            <Field
+              label="Proxy header (optional)"
+              hint="Optional reverse-proxy IAP JWT header (for example cf-access-jwt-assertion or x-goog-iap-jwt-assertion) to authenticate proxy requests directly without token exchange."
+            >
+              <input
+                id="fed-issuer-proxy-header"
+                className={`${INPUT_CLASS} font-mono`}
+                placeholder="cf-access-jwt-assertion"
+                value={issuerModal.proxyHeader}
+                onChange={(e) =>
+                  setIssuerModal({
+                    ...issuerModal,
+                    proxyHeader: e.target.value,
+                  })
                 }
               />
             </Field>

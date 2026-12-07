@@ -5,7 +5,11 @@ import type {
 } from '../../lib/api';
 
 export type SetupAudience = 'user' | 'admin';
-export type UserAuthMode = 'cloudflare_access' | 'oidc' | 'workload_file';
+export type UserAuthMode =
+  | 'proxy_header'
+  | 'cloudflare_access'
+  | 'oidc'
+  | 'workload_file';
 export type AdminIdpPreset =
   | 'cloudflare_access'
   | 'google_workspace'
@@ -33,6 +37,7 @@ export interface AdminSetupInput {
   mappingMode: FederationMappingMode;
   customIssuerUrl?: string;
   customAudiences?: string;
+  proxyHeader?: string;
   matchHint?: string;
   allowUnrestricted?: boolean;
 }
@@ -306,6 +311,7 @@ export function inferAuthModeForIssuer(
   issuer?: FederationIssuer | null,
 ): UserAuthMode {
   if (!issuer) return 'cloudflare_access';
+  if (issuer.proxy_header?.trim()) return 'proxy_header';
   const url = issuer.issuer_url.toLowerCase();
   if (url.includes('cloudflareaccess.com')) return 'cloudflare_access';
   if (
@@ -624,18 +630,40 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     input.proxyUrl,
     'https://<your-cc-lb-host>',
   );
-  const profileName = normalizeProfileName(input.profileName);
-  const profileKey = tomlKey(profileName);
-  const configPath = normalizeUnixConfigPath(input.configPath);
-  const cfgShellExpr = shellConfigPathExpr(configPath);
-  const winCfg = resolveWindowsConfigPath(configPath);
-  const configToml = buildAuthCliConfigToml(input).trimEnd();
   const issuerSummary = input.issuer
     ? `${input.issuer.name} (${input.issuer.issuer_url})`
     : 'configured cc-lb federation issuer';
   const ruleSummary = input.rule
     ? `${input.rule.name} (${input.rule.id}, mode: ${input.rule.mapping_mode}, ttl: ${input.rule.token_ttl_secs}s)`
     : 'matching server rule (auto-selected on exchange if omitted)';
+
+  if (input.authMode === 'proxy_header') {
+    const headerName =
+      input.issuer?.proxy_header?.trim() || 'cf-access-jwt-assertion';
+    return [
+      'Configure my local coding agent(s) to connect to cc-lb through trusted proxy-header federation (Zero-CLI IAP / Cloudflare Access WARP mode, no `cc-lb-auth` CLI or static proxy keys needed).',
+      '',
+      'Target cc-lb federation context:',
+      `- Proxy base URL: \`${proxyUrl}\``,
+      `- Auth mode: \`proxy_header\` (reverse proxy injects signed JWT in \`${headerName}\`)`,
+      `- Issuer: ${issuerSummary}`,
+      `- Mapping rule: ${ruleSummary}`,
+      '',
+      'Steps:',
+      `1. Verify your workstation reaches \`proxy_url\` through the identity-aware proxy / WARP tunnel so upstream injects \`${headerName}\`.`,
+      '2. Configure client base URLs using explicit provider prefixes and a non-managed placeholder API key (`warp`):',
+      `   - Claude Code (\`~/.claude/settings.json\`): set \`env.ANTHROPIC_BASE_URL\` to \`${JSON.stringify(`${proxyUrl}/anthropic`)}\` and \`env.ANTHROPIC_API_KEY\` to \`"warp"\` (omit \`apiKeyHelper\`).`,
+      `   - oh-my-pi (\`~/.omp/agent/models.yml\`): set \`baseUrl\` (for example \`${tomlQuote(`${proxyUrl}/anthropic`)}\`) and \`apiKey: "warp"\` with \`authHeader: true\`.`,
+      `3. Verify end-to-end readiness with \`curl -fsS -H "x-api-key: warp" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${proxyUrl}/anthropic/v1/models`)} >/dev/null && echo "OK"\` and report which files were changed.`,
+    ].join('\n');
+  }
+
+  const profileName = normalizeProfileName(input.profileName);
+  const profileKey = tomlKey(profileName);
+  const configPath = normalizeUnixConfigPath(input.configPath);
+  const cfgShellExpr = shellConfigPathExpr(configPath);
+  const winCfg = resolveWindowsConfigPath(configPath);
+  const configToml = buildAuthCliConfigToml(input).trimEnd();
 
   const tokenCmd = `cc-lb-auth token --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
   const winTokenCmd = `cc-lb-auth token --config "${winCfg.cmdPath}" --profile "${profileName}"`;
@@ -708,11 +736,13 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     .filter(Boolean);
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
+  const proxyHeader = input.proxyHeader?.trim().toLowerCase() || null;
 
   const issuerPayload = {
     name: `${preset.id}-default`,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
+    ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
     audiences,
     enabled: true,
   };
@@ -912,6 +942,55 @@ export function buildUserManualSnippets(
     input.proxyUrl,
     'https://<your-cc-lb-host>',
   );
+  const pingPayload =
+    '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}';
+
+  if (input.authMode === 'proxy_header') {
+    const headerName =
+      input.issuer?.proxy_header?.trim() || 'cf-access-jwt-assertion';
+    return [
+      {
+        id: 'claude-code',
+        title: '1a. Claude Code (~/.claude/settings.json)',
+        subtitle: `Zero-CLI setup — your IAP/WARP tunnel injects ${headerName}; placeholder key satisfies client SDK checks.`,
+        code: JSON.stringify(
+          {
+            env: {
+              ANTHROPIC_BASE_URL: `${proxyUrl}/anthropic`,
+              ANTHROPIC_API_KEY: 'warp',
+            },
+          },
+          null,
+          2,
+        ),
+      },
+      {
+        id: 'omp',
+        title: '1b. oh-my-pi (~/.omp/agent/models.yml)',
+        subtitle: `Direct proxy URL without running cc-lb-auth (${headerName}).`,
+        code: [
+          'providers:',
+          '  anthropic:',
+          `    baseUrl: ${tomlQuote(`${proxyUrl}/anthropic`)}`,
+          '    apiKey: "warp"',
+          '    authHeader: true',
+        ].join('\n'),
+      },
+      {
+        id: 'curl',
+        title: '2. Smoke check (curl)',
+        subtitle: `Run behind your IAP/WARP tunnel; reverse proxy supplies ${headerName}.`,
+        code: [
+          `curl -fsS --globoff ${shellSingleQuote(`${proxyUrl}/anthropic/v1/messages`)} \\`,
+          '  -H "x-api-key: warp" \\',
+          '  -H "anthropic-version: 2023-06-01" \\',
+          '  -H "content-type: application/json" \\',
+          `  -d ${shellSingleQuote(pingPayload)}`,
+        ].join('\n'),
+      },
+    ];
+  }
+
   const profileName = normalizeProfileName(input.profileName);
   const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.configPath);
@@ -988,8 +1067,6 @@ export function buildUserManualSnippets(
     '#     authHeader: true',
   ].join('\n');
 
-  const pingPayload =
-    '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}';
   const curlSnippet = [
     `tok="$(${explicitTokenCmd})" && \\`,
     `  curl -fsS --globoff ${shellSingleQuote(`${proxyUrl}/v1/messages`)} \\`,
@@ -1132,10 +1209,12 @@ export function buildAdminManualSnippets(
   );
 
   const issuerName = `${preset.id}-default`;
+  const proxyHeader = input.proxyHeader?.trim().toLowerCase() || null;
   const issuerPayload = {
     name: issuerName,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
+    ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
     audiences,
     enabled: true,
   };
@@ -1219,6 +1298,7 @@ export function buildAdminManualSnippets(
     `name = ${tomlQuote(issuerName)}`,
     `issuer_url = ${tomlQuote(issuerUrl)}`,
     ...(effectiveJwksUri ? [`jwks_uri = ${tomlQuote(effectiveJwksUri)}`] : []),
+    ...(proxyHeader ? [`proxy_header = ${tomlQuote(proxyHeader)}`] : []),
     `audiences = [${audiences.map((a) => tomlQuote(a)).join(', ')}]`,
     'enabled = true',
     '',

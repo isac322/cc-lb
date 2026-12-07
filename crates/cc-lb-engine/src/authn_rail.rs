@@ -233,6 +233,7 @@ fn key_auth_failure_reason(source: &BuiltinAuthError) -> &'static str {
         BuiltinAuthError::Expired => "Expired",
         BuiltinAuthError::KeyRevoked => "Revoked",
         BuiltinAuthError::PrincipalDisabled => "PrincipalDisabled",
+        BuiltinAuthError::AccessDenied => "AccessDenied",
         BuiltinAuthError::Unavailable => "Unavailable",
         BuiltinAuthError::MissingHeader
         | BuiltinAuthError::InvalidFormat

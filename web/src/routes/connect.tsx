@@ -91,6 +91,7 @@ const CLIENT_OPTIONS: readonly { value: ConnectClientId; label: string }[] = [
 
 const FED_AUTH_MODE_OPTIONS: readonly { value: UserAuthMode; label: string }[] =
   [
+    { value: 'proxy_header', label: 'Proxy header (Zero-CLI)' },
     { value: 'cloudflare_access', label: 'Cloudflare Access (cloudflared)' },
     { value: 'oidc', label: 'OIDC browser SSO (PKCE / Device)' },
     { value: 'workload_file', label: 'Workload token file (WIF)' },
@@ -316,7 +317,7 @@ function ConnectPage() {
       }
       return originErr;
     }
-    if (hasWorkingFederation) {
+    if (hasWorkingFederation && effectiveAuthMode !== 'proxy_header') {
       const profileErr = validateProfileName(profileName);
       if (profileErr) return profileErr;
       const cfgErr = validateConfigPath(configPath);
@@ -609,7 +610,22 @@ function ConnectPage() {
                   />
                 </Field>
 
-                {effectiveAuthMode === 'cloudflare_access' ? (
+                {effectiveAuthMode === 'proxy_header' ? (
+                  <Field label="Proxy header">
+                    <input
+                      type="text"
+                      readOnly
+                      value={
+                        selectedIssuer?.proxy_header?.trim() ||
+                        'Not configured on selected issuer (set in Federation)'
+                      }
+                      className={cx(
+                        INPUT_CLASS,
+                        'font-mono text-data control-disabled',
+                      )}
+                    />
+                  </Field>
+                ) : effectiveAuthMode === 'cloudflare_access' ? (
                   <Field label="Access application URL">
                     <input
                       type="url"
@@ -641,23 +657,27 @@ function ConnectPage() {
                   </Field>
                 )}
 
-                <Field label="Profile name">
-                  <input
-                    type="text"
-                    value={profileName}
-                    onChange={(e) => setProfileName(e.target.value)}
-                    className={cx(INPUT_CLASS, 'font-mono text-data')}
-                  />
-                </Field>
+                {effectiveAuthMode !== 'proxy_header' ? (
+                  <>
+                    <Field label="Profile name">
+                      <input
+                        type="text"
+                        value={profileName}
+                        onChange={(e) => setProfileName(e.target.value)}
+                        className={cx(INPUT_CLASS, 'font-mono text-data')}
+                      />
+                    </Field>
 
-                <Field label="Config path (Unix)">
-                  <input
-                    type="text"
-                    value={configPath}
-                    onChange={(e) => setConfigPath(e.target.value)}
-                    className={cx(INPUT_CLASS, 'font-mono text-data')}
-                  />
-                </Field>
+                    <Field label="Config path (Unix)">
+                      <input
+                        type="text"
+                        value={configPath}
+                        onChange={(e) => setConfigPath(e.target.value)}
+                        className={cx(INPUT_CLASS, 'font-mono text-data')}
+                      />
+                    </Field>
+                  </>
+                ) : null}
               </div>
             ) : null}
           </div>

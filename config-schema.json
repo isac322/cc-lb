@@ -693,6 +693,13 @@
         "name": {
           "type": "string",
           "default": ""
+        },
+        "proxy_header": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
         }
       },
       "additionalProperties": false

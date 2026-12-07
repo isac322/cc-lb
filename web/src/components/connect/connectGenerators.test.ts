@@ -183,4 +183,56 @@ describe('connectGenerators', () => {
     expect(claudeJson?.code).toContain('cc-lb-auth token');
     expect(claudeJson?.code).toContain('https://proxy.example.com/anthropic');
   });
+
+  test('proxy_header mode generates Zero-CLI prompts and manual snippets across clients', () => {
+    const proxyIssuer: FederationIssuer = {
+      ...sampleIssuer,
+      id: 'fdis_cf',
+      name: 'cloudflare-access',
+      issuer_url: 'https://runbear.cloudflareaccess.com',
+      proxy_header: 'cf-access-jwt-assertion',
+    };
+    const proxyFed = {
+      ...baseFederation,
+      authMode: 'proxy_header' as const,
+      issuer: proxyIssuer,
+    };
+
+    const clients: ConnectClientId[] = [
+      'claude',
+      'codex',
+      'gemini',
+      'omp',
+      'opencode',
+      'sdk',
+    ];
+    for (const client of clients) {
+      const prompt = buildConnectAgentPrompt({
+        authKind: 'federation',
+        client,
+        proxyOrigin: 'https://cc-lb-proxy.runbear.io',
+        federation: proxyFed,
+      });
+      expect(prompt).toContain('cf-access-jwt-assertion');
+      expect(prompt).toContain('2. ');
+      expect(prompt).toContain('3. Verify connectivity');
+      expect(prompt).toContain('warp');
+      expect(prompt).not.toContain('cc-lb-auth token');
+    }
+
+    const claudeManual = buildConnectManualSnippets({
+      authKind: 'federation',
+      client: 'claude',
+      proxyOrigin: 'https://cc-lb-proxy.runbear.io',
+      federation: proxyFed,
+    });
+    expect(claudeManual.map((s) => s.id)).toEqual([
+      'claude-json',
+      'verify-zero-token',
+    ]);
+    expect(claudeManual[0]?.title).toBe('1. ~/.claude/settings.json');
+    expect(claudeManual[1]?.title).toBe('2. 0-token endpoint check');
+    expect(claudeManual[0]?.code).toContain('"ANTHROPIC_API_KEY": "warp"');
+    expect(claudeManual[0]?.code).not.toContain('apiKeyHelper');
+  });
 });

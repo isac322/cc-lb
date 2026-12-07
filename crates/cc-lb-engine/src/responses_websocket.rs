@@ -2495,7 +2495,7 @@ impl ResponsesWebSocketGateway {
             .map_or_else(
                 || {
                     let mut fallback = self.headers.clone();
-                    crate::hop_by_hop::strip_ingress_proxy_headers(&mut fallback);
+                    self.lifecycle.strip_ingress_headers(&mut fallback);
                     fallback
                 },
                 |(_, request)| request.headers.clone(),

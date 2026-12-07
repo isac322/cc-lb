@@ -133,3 +133,28 @@ test('distinguishes loading and error live-state status instead of asserting emp
     screen.getByText('Live state: 2 issuers · rules unavailable.'),
   ).toBeDefined();
 });
+
+test('includes optional proxy_header in admin setup output and rejects invalid header names', () => {
+  render(
+    <FederationSetupPanel
+      issuerCount={0}
+      ruleCount={0}
+      onOpenConfiguration={() => {}}
+    />,
+  );
+
+  const headerInput = screen.getByLabelText('Proxy header (optional)');
+  fireEvent.change(headerInput, {
+    target: { value: 'invalid header!' },
+  });
+  expect(
+    screen.getByText(/Proxy header must contain only ASCII letters/),
+  ).toBeDefined();
+
+  fireEvent.change(headerInput, {
+    target: { value: 'cf-access-jwt-assertion' },
+  });
+  expect(
+    screen.getByText(/"proxy_header": "cf-access-jwt-assertion"/),
+  ).toBeDefined();
+});

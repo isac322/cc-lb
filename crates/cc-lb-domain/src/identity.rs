@@ -39,3 +39,58 @@ pub struct ReplicaIdentity {
     /// Replica UUID persisted across process restarts.
     pub id: Uuid,
 }
+
+const RESERVED_PROXY_HEADERS: &[&str] = &[
+    "accept",
+    "api-key",
+    "authorization",
+    "connection",
+    "content-length",
+    "content-type",
+    "cookie",
+    "host",
+    "keep-alive",
+    "origin",
+    "proxy-authorization",
+    "proxy-connection",
+    "referer",
+    "set-cookie",
+    "te",
+    "trailer",
+    "transfer-encoding",
+    "upgrade",
+    "user-agent",
+    "x-api-key",
+    "x-goog-api-key",
+];
+
+/// Validates and lowercases an optional proxy-injected identity header name.
+pub fn normalize_and_validate_proxy_header(raw: Option<&str>) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("proxy_header cannot be empty");
+    }
+    if trimmed.len() > 128 {
+        return Err("proxy_header cannot exceed 128 characters");
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    let bytes = normalized.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric()
+        || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+        || !bytes
+            .iter()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+        || !bytes.iter().any(|b| b.is_ascii_alphabetic())
+    {
+        return Err(
+            "proxy_header must be an HTTP header name using ASCII letters, digits, or '-'",
+        );
+    }
+    if RESERVED_PROXY_HEADERS.contains(&normalized.as_str()) {
+        return Err("proxy_header cannot use a reserved auth or protocol header");
+    }
+    Ok(Some(normalized))
+}

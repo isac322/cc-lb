@@ -52,6 +52,12 @@ pub type PrincipalMissRebindCallback =
 
 pub type PrincipalViewLoadCallback = Arc<dyn Fn() -> Arc<PrincipalView> + Send + Sync>;
 
+pub type ProxyHeaderAuthCallback = Arc<
+    dyn Fn(String, String, u64) -> Pin<Box<dyn Future<Output = Result<AuthnSuccess, BuiltinAuthError>> + Send>>
+        + Send
+        + Sync,
+>;
+
 #[derive(Clone)]
 struct PrincipalMissFallback {
     store: Arc<dyn PrincipalStore>,
@@ -64,6 +70,7 @@ pub struct BuiltinAuthn {
     key_store: Arc<KeyStore>,
     clock: ClockHandle,
     principal_miss_fallback: Arc<OnceLock<PrincipalMissFallback>>,
+    proxy_header_authenticator: Arc<OnceLock<ProxyHeaderAuthCallback>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +119,8 @@ pub enum BuiltinAuthError {
     PrincipalMissing,
     #[error("principal disabled")]
     PrincipalDisabled,
+    #[error("access denied")]
+    AccessDenied,
     #[error("api key storage unavailable")]
     Unavailable,
 }
@@ -120,7 +129,7 @@ impl BuiltinAuthError {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Unavailable => 503,
-            Self::PrincipalDisabled => 403,
+            Self::PrincipalDisabled | Self::AccessDenied => 403,
             Self::MissingHeader
             | Self::InvalidFormat
             | Self::NotFound
@@ -138,7 +147,12 @@ impl BuiltinAuthn {
             key_store,
             clock,
             principal_miss_fallback: Arc::new(OnceLock::new()),
+            proxy_header_authenticator: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn set_proxy_header_authenticator(&self, callback: ProxyHeaderAuthCallback) {
+        let _ = self.proxy_header_authenticator.set(callback);
     }
 
     /// Registers a bounded storage lookup + view-rebind hook used only when a
@@ -163,7 +177,23 @@ impl BuiltinAuthn {
         headers: &http::HeaderMap,
         view: &PrincipalView,
     ) -> Result<AuthnSuccess, BuiltinAuthError> {
-        let input = extract_credential(headers)?;
+        let explicit = extract_credential(headers);
+        match explicit {
+            Ok(input) if !is_real_credential_shape(input) => {
+                if let Some(result) = self.try_authenticate_proxy_header(headers, view).await {
+                    return result;
+                }
+            }
+            Err(BuiltinAuthError::MissingHeader) => {
+                if let Some(result) = self.try_authenticate_proxy_header(headers, view).await {
+                    return result;
+                }
+                return Err(BuiltinAuthError::MissingHeader);
+            }
+            Err(err) => return Err(err),
+            Ok(_) => {}
+        }
+        let input = explicit?;
         if is_compact_jwt_candidate(input) {
             return self.authenticate_federated(input, view).await;
         }
@@ -289,6 +319,42 @@ impl BuiltinAuthn {
                 principal_kind,
             }),
         })
+    }
+
+    async fn try_authenticate_proxy_header(
+        &self,
+        headers: &http::HeaderMap,
+        view: &PrincipalView,
+    ) -> Option<Result<AuthnSuccess, BuiltinAuthError>> {
+        let configured_headers = view.proxy_auth_headers();
+        if configured_headers.is_empty() {
+            return None;
+        }
+        let mut matched: Option<(&str, &str)> = None;
+        for header_name in configured_headers {
+            let value = match single_distinct_header(headers, header_name) {
+                Ok(Some(v)) => v.trim(),
+                Ok(None) => continue,
+                Err(_) => return Some(Err(BuiltinAuthError::InvalidFormat)),
+            };
+            if value.is_empty() {
+                continue;
+            }
+            if matched.is_some() {
+                return Some(Err(BuiltinAuthError::InvalidFormat));
+            }
+            matched = Some((header_name.as_str(), value));
+        }
+        let (header_name, raw_token) = matched?;
+        let authenticator = self.proxy_header_authenticator.get()?;
+        Some(
+            authenticator(
+                header_name.to_owned(),
+                raw_token.to_owned(),
+                view.federation_fingerprint(),
+            )
+            .await,
+        )
     }
 }
 
@@ -1324,5 +1390,69 @@ mod tests {
             .await
             .expect("matching multi-space federated JWT Bearer should authenticate");
         assert_eq!(auth_ok.principal_id, "principal-1");
+    }
+
+    #[tokio::test]
+    async fn proxy_header_auth_precedence_is_fail_closed() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (authn, _) = api_key_authn(LookupAction::Return(Box::new(None)));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        authn.set_proxy_header_authenticator(Arc::new(move |hdr, tok, fp| {
+            calls_cb.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                assert_eq!(hdr, "cf-access-jwt-assertion");
+                assert_eq!(tok, "edge.jwt.token");
+                assert_eq!(fp, 42);
+                Ok(AuthnSuccess {
+                    principal_id: "jit-user".to_owned(),
+                    key_id: "fed:jit-user".to_owned(),
+                    record: synthetic_federated_key_record("fed:jit-user", "fed".to_owned(), 1, Some(99)),
+                    last_4: "jwt".to_owned(),
+                    api_key: None,
+                    federation: None,
+                })
+            })
+        }));
+
+        let view = principal_view(true).with_proxy_auth_headers(
+            vec![http::HeaderName::from_static("cf-access-jwt-assertion")],
+            42,
+        );
+
+        // 1. Missing primary key + valid proxy header -> authenticates via callback.
+        let mut h = HeaderMap::new();
+        h.insert("cf-access-jwt-assertion", HeaderValue::from_static("edge.jwt.token"));
+        let res = authn.authenticate(&h, &view).await.expect("no-key proxy header");
+        assert_eq!(res.principal_id, "jit-user");
+
+        // 2. Placeholder dummy x-api-key + valid proxy header -> authenticates via callback.
+        h.insert("x-api-key", HeaderValue::from_static("warp"));
+        let res = authn.authenticate(&h, &view).await.expect("placeholder key proxy header");
+        assert_eq!(res.principal_id, "jit-user");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 3. Invalid real-shaped cclb_ key + valid proxy header -> fails closed without calling callback.
+        h.insert("x-api-key", HeaderValue::from_static("cclb_deadbeef_secret"));
+        let err = authn_error(authn.authenticate(&h, &view).await);
+        assert_eq!(err, BuiltinAuthError::InvalidFormat);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 4. Multiple distinct configured proxy headers simultaneously -> rejected as ambiguous.
+        let two_view = principal_view(true).with_proxy_auth_headers(
+            vec![
+                http::HeaderName::from_static("cf-access-jwt-assertion"),
+                http::HeaderName::from_static("x-goog-iap-jwt-assertion"),
+            ],
+            42,
+        );
+        let mut both = HeaderMap::new();
+        both.insert("cf-access-jwt-assertion", HeaderValue::from_static("edge.jwt.token"));
+        both.insert("x-goog-iap-jwt-assertion", HeaderValue::from_static("iap.jwt.token"));
+        assert_eq!(
+            authn_error(authn.authenticate(&both, &two_view).await),
+            BuiltinAuthError::InvalidFormat
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

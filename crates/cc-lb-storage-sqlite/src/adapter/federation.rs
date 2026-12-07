@@ -4,9 +4,9 @@ use cc_lb_storage_api::{
     FederationMatchClaims, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
     FederationSigningKeyCreate, FederationSigningKeyRecord, FederationStore, JitIdentityOutcome,
     PrincipalCreate, PrincipalExternalIdentityRecord, PrincipalKind, PrincipalRecord,
-    SigningKeyStatus, StorageError, StorageResult, validate_federation_id,
-    validate_federation_issuer_fields, validate_federation_rule_fields, validate_identifier,
-    validate_limits,
+    SigningKeyStatus, StorageError, StorageResult, normalize_and_validate_proxy_header,
+    validate_federation_id, validate_federation_issuer_fields, validate_federation_rule_fields,
+    validate_identifier, validate_limits,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
@@ -24,18 +24,20 @@ impl FederationStore for SqliteStorage {
         now_unix_secs: u64,
     ) -> StorageResult<FederationIssuerRecord> {
         validate_federation_issuer_fields(&input.name, &input.issuer_url, &input.audiences)?;
+        let proxy_header = normalize_and_validate_proxy_header(input.proxy_header.as_deref())?;
         let id = resolve_record_id(input.id.as_deref(), "federation_issuer.id")?;
         let now = u64_to_i64(now_unix_secs, "federation_issuer.created_at")?;
         let audiences_json = serde_json::to_string(&input.audiences)?;
         let mut tx = self.begin_immediate().await?;
         let row = sqlx::query(
-            "INSERT INTO federation_issuers_v1 (id, name, issuer_url, jwks_uri, inline_jwks, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) RETURNING id, name, issuer_url, jwks_uri, inline_jwks, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at",
+            "INSERT INTO federation_issuers_v1 (id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?) RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at",
         )
         .bind(id)
         .bind(input.name)
         .bind(input.issuer_url)
         .bind(input.jwks_uri)
         .bind(input.inline_jwks)
+        .bind(proxy_header)
         .bind(audiences_json)
         .bind(input.enabled)
         .bind(input.seeded_by_config)
@@ -54,7 +56,7 @@ impl FederationStore for SqliteStorage {
         id: &str,
     ) -> StorageResult<Option<FederationIssuerRecord>> {
         let row = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = ?",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(self.pool())
@@ -68,7 +70,7 @@ impl FederationStore for SqliteStorage {
         issuer_url: &str,
     ) -> StorageResult<Option<FederationIssuerRecord>> {
         let row = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE issuer_url = ?",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE issuer_url = ?",
         )
         .bind(issuer_url)
         .fetch_optional(self.pool())
@@ -79,7 +81,7 @@ impl FederationStore for SqliteStorage {
 
     async fn list_federation_issuers(&self) -> StorageResult<Vec<FederationIssuerRecord>> {
         let rows = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 ORDER BY name ASC, id ASC",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 ORDER BY name ASC, id ASC",
         )
         .fetch_all(self.pool())
         .await
@@ -97,7 +99,7 @@ impl FederationStore for SqliteStorage {
         let now = u64_to_i64(now_unix_secs, "federation_issuer.updated_at")?;
         let mut tx = self.begin_immediate().await?;
         let Some(existing_row) = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = ?",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = ?",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -115,6 +117,10 @@ impl FederationStore for SqliteStorage {
         let issuer_url = update.issuer_url.unwrap_or(current.issuer_url);
         let jwks_uri = update.jwks_uri.unwrap_or(current.jwks_uri);
         let inline_jwks = update.inline_jwks.unwrap_or(current.inline_jwks);
+        let proxy_header = match update.proxy_header {
+            Some(next) => normalize_and_validate_proxy_header(next.as_deref())?,
+            None => current.proxy_header,
+        };
         let audiences = update.audiences.unwrap_or(current.audiences);
         let enabled = update.enabled.unwrap_or(current.enabled);
         let seeded_by_config = update.seeded_by_config.unwrap_or(current.seeded_by_config);
@@ -122,12 +128,13 @@ impl FederationStore for SqliteStorage {
         let audiences_json = serde_json::to_string(&audiences)?;
 
         let row = sqlx::query(
-            "UPDATE federation_issuers_v1 SET name = ?, issuer_url = ?, jwks_uri = ?, inline_jwks = ?, audiences_json = ?, enabled = ?, seeded_by_config = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ? RETURNING id, name, issuer_url, jwks_uri, inline_jwks, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at",
+            "UPDATE federation_issuers_v1 SET name = ?, issuer_url = ?, jwks_uri = ?, inline_jwks = ?, proxy_header = ?, audiences_json = ?, enabled = ?, seeded_by_config = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ? RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at",
         )
         .bind(name)
         .bind(issuer_url)
         .bind(jwks_uri)
         .bind(inline_jwks)
+        .bind(proxy_header)
         .bind(audiences_json)
         .bind(enabled)
         .bind(seeded_by_config)
@@ -893,6 +900,7 @@ fn issuer_from_row(row: SqliteRow) -> StorageResult<FederationIssuerRecord> {
         issuer_url: row.try_get("issuer_url").map_err(map_sqlx_error)?,
         jwks_uri: row.try_get("jwks_uri").map_err(map_sqlx_error)?,
         inline_jwks: row.try_get("inline_jwks").map_err(map_sqlx_error)?,
+        proxy_header: row.try_get("proxy_header").map_err(map_sqlx_error)?,
         audiences: serde_json::from_str(&audiences_json)?,
         enabled: row.try_get("enabled").map_err(map_sqlx_error)?,
         seeded_by_config: row.try_get("seeded_by_config").map_err(map_sqlx_error)?,

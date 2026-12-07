@@ -1945,6 +1945,7 @@ export interface FederationIssuer {
   issuer_url: string;
   jwks_uri?: string | null;
   inline_jwks?: string | null;
+  proxy_header?: string | null;
   audiences: string[];
   enabled: boolean;
   seeded_by_config: boolean;
@@ -1959,6 +1960,7 @@ export interface CreateFederationIssuerInput {
   issuer_url: string;
   jwks_uri?: string | null;
   inline_jwks?: string | null;
+  proxy_header?: string | null;
   audiences: string[];
   enabled: boolean;
 }
@@ -1968,6 +1970,7 @@ export interface UpdateFederationIssuerInput {
   issuer_url?: string;
   jwks_uri?: string | null;
   inline_jwks?: string | null;
+  proxy_header?: string | null;
   audiences?: string[];
   enabled?: boolean;
 }

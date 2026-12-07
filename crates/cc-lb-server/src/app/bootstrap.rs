@@ -1548,6 +1548,13 @@ pub(super) async fn build_runtime_with_storage_core(
         .with_serving_view_loader(serving_view_loader),
     );
     {
+        let federation_for_proxy_headers = Arc::clone(&federation_service);
+        builtin_authn.set_proxy_header_authenticator(Arc::new(move |hdr, tok, fp| {
+            let fed = Arc::clone(&federation_for_proxy_headers);
+            Box::pin(async move { fed.authenticate_proxy_header(&hdr, &tok, fp).await })
+        }));
+    }
+    {
         let federation_for_shutdown = Arc::clone(&federation_service);
         signals.add_shutdown_hook(move || {
             let federation = Arc::clone(&federation_for_shutdown);
