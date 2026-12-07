@@ -88,6 +88,8 @@ pub(crate) struct UsageCounts {
     pub(crate) funding: Option<cc_lb_request_log::RequestFunding>,
     pub(crate) pricing_slices: Vec<cc_lb_lifecycle::UsagePricingSlice>,
     pub(crate) iterations: Option<Value>,
+    /// Provider-reported total cost in 1e-10 USD ticks (xAI `usage.cost_in_usd_ticks`).
+    pub(crate) provider_cost_usd_ticks: Option<u64>,
     /// Accumulator for the per-frame `delta.estimated_tokens` field surfaced by
     /// the beta `thinking-token-count-2026-05-13` header on
     /// `content_block_delta` events whose `delta.type == "thinking_delta"`.
@@ -1224,6 +1226,13 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     }
     if let Some(iterations) = reported.get("iterations").filter(|v| !v.is_null()) {
         usage.iterations = Some(iterations.clone());
+    }
+    if matches!(
+        shape,
+        Some(UsageShape::XaiResponses | UsageShape::XaiChatCompletions)
+    ) && let Some(ticks) = reported.get("cost_in_usd_ticks").and_then(Value::as_u64)
+    {
+        usage.provider_cost_usd_ticks = Some(ticks);
     }
 }
 
@@ -4660,5 +4669,104 @@ mod tests {
             ServiceTierMergePolicy::Standard,
         );
         assert_eq!(standard.usage.service_tier.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn xai_responses_and_chat_completions_extract_cost_in_usd_ticks() {
+        let responses = serde_json::json!({
+            "object": "response",
+            "status": "completed",
+            "model": "grok-4.7",
+            "usage": {
+                "input_tokens": 1217,
+                "input_tokens_details": {"cached_tokens": 1152},
+                "output_tokens": 32,
+                "output_tokens_details": {"reasoning_tokens": 0},
+                "total_tokens": 1249,
+                "cost_in_usd_ticks": 8_980_000u64
+            },
+            "service_tier": "default"
+        });
+        let resp_obs = observe_non_stream_json_value_for_shape_with_policy(
+            &responses,
+            UsageShape::XaiResponses,
+            ServiceTierMergePolicy::Standard,
+        );
+        assert_eq!(resp_obs.usage.input_tokens, 65);
+        assert_eq!(resp_obs.usage.cache_read_input_tokens, 1152);
+        assert_eq!(resp_obs.usage.output_tokens, 32);
+        assert_eq!(resp_obs.usage.provider_cost_usd_ticks, Some(8_980_000));
+
+        let chat = serde_json::json!({
+            "id": "chatcmpl-xai",
+            "object": "chat.completion",
+            "model": "grok-4.5",
+            "usage": {
+                "prompt_tokens": 200,
+                "prompt_tokens_details": {"cached_tokens": 50},
+                "completion_tokens": 10,
+                "total_tokens": 210,
+                "cost_in_usd_ticks": 33_256_000u64
+            }
+        });
+        let chat_obs = observe_non_stream_json_value_for_shape_with_policy(
+            &chat,
+            UsageShape::XaiChatCompletions,
+            ServiceTierMergePolicy::Standard,
+        );
+        assert_eq!(chat_obs.usage.input_tokens, 150);
+        assert_eq!(chat_obs.usage.cache_read_input_tokens, 50);
+        assert_eq!(chat_obs.usage.output_tokens, 10);
+        assert_eq!(chat_obs.usage.provider_cost_usd_ticks, Some(33_256_000));
+
+        let openai = serde_json::json!({
+            "object": "response",
+            "status": "completed",
+            "model": "gpt-6.1-sol",
+            "usage": {
+                "input_tokens": 10,
+                "output_tokens": 5,
+                "cost_in_usd_ticks": 999u64
+            }
+        });
+        let openai_obs = observe_non_stream_json_value_for_shape_with_policy(
+            &openai,
+            UsageShape::OpenaiResponses,
+            ServiceTierMergePolicy::Standard,
+        );
+        assert_eq!(openai_obs.usage.provider_cost_usd_ticks, None);
+
+        let mut sse_responses = UsageCounts::default();
+        let sse_resp_event = parse_sse_event(
+            br#"data: {"type":"response.completed","response":{"model":"grok-4.6","usage":{"input_tokens":100,"input_tokens_details":{"cached_tokens":20},"output_tokens":10,"total_tokens":110,"cost_in_usd_ticks":1230000}}}
+
+"#,
+        );
+        accumulate_sse_usage_for_shape_with_policy(
+            &sse_resp_event,
+            &mut sse_responses,
+            UsageShape::XaiResponses,
+            ServiceTierMergePolicy::Standard,
+        );
+        assert_eq!(sse_responses.input_tokens, 80);
+        assert_eq!(sse_responses.cache_read_input_tokens, 20);
+        assert_eq!(sse_responses.output_tokens, 10);
+        assert_eq!(sse_responses.provider_cost_usd_ticks, Some(1_230_000));
+
+        let mut sse_chat = UsageCounts::default();
+        let sse_chat_event = parse_sse_event(
+            br#"data: {"id":"chatcmpl-xai-sse","choices":[],"usage":{"prompt_tokens":50,"completion_tokens":5,"total_tokens":55,"cost_in_usd_ticks":450000}}
+
+"#,
+        );
+        accumulate_sse_usage_for_shape_with_policy(
+            &sse_chat_event,
+            &mut sse_chat,
+            UsageShape::XaiChatCompletions,
+            ServiceTierMergePolicy::Standard,
+        );
+        assert_eq!(sse_chat.input_tokens, 50);
+        assert_eq!(sse_chat.output_tokens, 5);
+        assert_eq!(sse_chat.provider_cost_usd_ticks, Some(450_000));
     }
 }

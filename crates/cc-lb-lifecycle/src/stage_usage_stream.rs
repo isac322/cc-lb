@@ -34,6 +34,9 @@ pub struct UsagePricingSlice {
     /// when sequential or concurrent sub-calls straddle included vs credit quota.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub funding: Option<cc_lb_request_log::RequestFunding>,
+    /// Provider-reported total cost in 1e-10 USD ticks (xAI `usage.cost_in_usd_ticks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_cost_usd_ticks: Option<u64>,
 }
 
 /// Compact snapshot of the Anthropic usage counters observed so far.
@@ -83,6 +86,9 @@ pub struct UsageSnapshot {
     /// different tiers.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pricing_slices: Vec<UsagePricingSlice>,
+    /// Provider-reported total cost in 1e-10 USD ticks (xAI `usage.cost_in_usd_ticks`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_cost_usd_ticks: Option<u64>,
 }
 
 /// Where a usage snapshot was observed or finalized.

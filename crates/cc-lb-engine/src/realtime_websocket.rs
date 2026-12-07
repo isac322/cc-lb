@@ -1179,6 +1179,7 @@ impl RealtimeUsage {
                 service_tier: counts.service_tier.clone(),
                 iterations: counts.iterations.clone(),
                 pricing_slices: counts.pricing_slices.clone(),
+                provider_cost_usd_ticks: counts.provider_cost_usd_ticks,
             })
             .unwrap_or_default()
     }

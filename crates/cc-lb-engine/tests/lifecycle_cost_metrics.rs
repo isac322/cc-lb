@@ -26,10 +26,13 @@ use crate::common::{
 const OPENAI: &str = r#"{"id":"resp_cost_oracle","object":"response","status":"completed","model":"gpt-6.1-sol","output":[],"usage":{"input_tokens":309,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0,"cache_write_tokens_details":{"ttl_12h_tokens":0,"ttl_30m_tokens":0}},"output_tokens":8,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":317}}"#;
 // Captured Gemini API generateContent fixture: prompt 13, output 7.
 const GEMINI: &str = r#"{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":7,"totalTokenCount":20},"modelVersion":"gemini-3-flash"}"#;
+// Captured xAI Responses fixture: 1217 gross input (1152 cached -> 65 uncached), 32 output, 898 uUSD.
+const XAI: &str = r#"{"id":"resp_xai_oracle","object":"response","status":"completed","model":"grok-4.7","output":[],"service_tier":"default","usage":{"input_tokens":1217,"input_tokens_details":{"cached_tokens":1152},"output_tokens":32,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":1249,"cost_in_usd_ticks":8980000}}"#;
 // Existing Messages protocol fixture is the unaffected request/token control.
 const ANTHROPIC: &str = r#"{"id":"msg_cost_oracle","type":"message","role":"assistant","model":"claude-test","content":[{"type":"text","text":"OK"}],"stop_reason":"end_turn","usage":{"input_tokens":13,"output_tokens":7,"cache_read_input_tokens":12000}}"#;
 const PRICES: &[u8] = br#"{
   "gpt-6.1-sol":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002,"cache_read_input_token_cost":0.0000005,"litellm_provider":"openai","mode":"chat"},
+  "xai/grok-4.7":{"input_cost_per_token":0.000002,"output_cost_per_token":0.000006,"cache_read_input_token_cost":0.0000005,"litellm_provider":"xai","mode":"chat"},
   "gemini-3-flash":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002,"litellm_provider":"gemini","mode":"chat"},
   "claude-test":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000002,"cache_read_input_token_cost":0.0000005,"litellm_provider":"anthropic","mode":"chat"}
 }"#;
@@ -112,6 +115,7 @@ async fn captured_provider_costs_match_durable_rows() {
     assert_eq!(vertex_lifecycle_cost.0, Some(27));
     for (provider, model, input, output, cached, expected_cost) in [
         (Provider::Openai, "gpt-6.1-sol", 309, 8, 0, 325),
+        (Provider::Xai, "grok-4.7", 65, 32, 1152, 898),
         (Provider::Gemini, "gemini-3-flash", 13, 7, 0, 27),
         (Provider::Anthropic, "claude-test", 13, 7, 12000, 6027),
     ] {
@@ -122,21 +126,23 @@ async fn captured_provider_costs_match_durable_rows() {
                 } else {
                     format!("{model}-unpriced-oracle")
                 };
-                let raw = match provider {
+                let mut raw = match provider {
                     Provider::Openai => OPENAI,
-                    Provider::Xai => unreachable!("fixture covers priced providers"),
+                    Provider::Xai => XAI,
                     Provider::Gemini => GEMINI,
                     _ => ANTHROPIC,
                 }
                 .replace(model, &actual_model);
+                if provider == Provider::Xai && !priced {
+                    raw = raw.replace(",\"cost_in_usd_ticks\":8980000", "");
+                }
                 let wire = if !streaming {
                     raw
                 } else {
                     match provider {
-                        Provider::Openai => format!(
+                        Provider::Openai | Provider::Xai => format!(
                             "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{raw}}}\n\n"
                         ),
-                        Provider::Xai => unreachable!("fixture covers priced providers"),
                         Provider::Gemini => format!("data: {raw}\n\n"),
                         _ => format!(
                             "event: message_start\ndata: {{\"type\":\"message_start\",\"message\":{raw}}}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"delta\":{{\"stop_reason\":\"end_turn\"}},\"usage\":{{\"output_tokens\":7}}}}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
@@ -165,6 +171,31 @@ async fn captured_provider_costs_match_durable_rows() {
                 }
             }
         }
+    }
+    for xai_streaming in [false, true] {
+        let raw_unlisted = XAI
+            .replace("grok-4.7", "grok-4.7-build-fast")
+            .replace("8980000", "20360000");
+        let wire_unlisted = if xai_streaming {
+            format!(
+                "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{raw_unlisted}}}\n\n"
+            )
+        } else {
+            raw_unlisted
+        };
+        let (xai_oauth_cost, xai_oauth_metric) = run_case(
+            Provider::Xai,
+            "grok-4.7-build-fast",
+            xai_streaming,
+            &wire_unlisted,
+            false,
+            65,
+            32,
+            1152,
+            Some(UpstreamKind::XaiOauth),
+        )
+        .await;
+        assert_eq!((xai_oauth_cost, xai_oauth_metric), (Some(2036), Some(2036)));
     }
     let (cost, metric) = run_case(
         Provider::Gemini,
@@ -272,11 +303,10 @@ async fn run_case(
     .with_event_bus(bus.bus_arc())
     .with_upstream_affinity_store(storage.clone());
     let (path, body) = match provider {
-        Provider::Openai => (
+        Provider::Openai | Provider::Xai => (
             "/v1/responses".to_owned(),
             serde_json::json!({"model":model,"input":"Reply OK","stream":streaming}),
         ),
-        Provider::Xai => unreachable!("fixture covers priced providers"),
         Provider::Gemini => (
             format!(
                 "/v1beta/models/{model}:{}",

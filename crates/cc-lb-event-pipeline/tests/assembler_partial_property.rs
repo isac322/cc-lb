@@ -207,6 +207,7 @@ fn usage(profile: Profile) -> UsageSnapshot {
         input_image_tokens: None,
         output_image_tokens: None,
         pricing_slices: Vec::new(),
+        provider_cost_usd_ticks: None,
     }
 }
 
