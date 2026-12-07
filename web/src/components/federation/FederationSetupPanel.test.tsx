@@ -148,8 +148,18 @@ test('includes optional proxy_header in admin setup output and rejects invalid h
     target: { value: 'invalid header!' },
   });
   expect(
-    screen.getByText(/Proxy header must contain only ASCII letters/),
+    screen.getByText(/Proxy header must be an HTTP header name/),
   ).toBeDefined();
+
+  fireEvent.change(headerInput, {
+    target: { value: 'Authorization' },
+  });
+  expect(screen.getByText(/reserved auth or protocol header/)).toBeDefined();
+
+  fireEvent.change(headerInput, {
+    target: { value: '123' },
+  });
+  expect(screen.getByText(/at least one ASCII letter/)).toBeDefined();
 
   fireEvent.change(headerInput, {
     target: { value: 'cf-access-jwt-assertion' },

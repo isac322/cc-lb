@@ -498,6 +498,28 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
     (screen.getByDisplayValue('cf-access-jwt-assertion') as HTMLInputElement)
       .readOnly,
   ).toBe(true);
+  expect(screen.queryByRole('combobox', { name: 'Mapping rule' })).toBeNull();
   expect(screen.queryByText('Profile name')).toBeNull();
   expect(screen.queryByText('Assertion token file path')).toBeNull();
+
+  // Switching to an exchange-only issuer removes Proxy header (Zero-CLI) option and clears mode.
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [ISSUER] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [RULE] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  // Render a fresh exchange-only Connect view
+  cleanup();
+  renderConnect();
+  await user.click(
+    screen.getByRole('combobox', { name: 'Federation auth mode' }),
+  );
+  expect(
+    screen.queryByRole('option', { name: 'Proxy header (Zero-CLI)' }),
+  ).toBeNull();
 });

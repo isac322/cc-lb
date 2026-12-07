@@ -126,7 +126,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       contextLines: [
         `- Proxy Origin: \`${origin}\``,
         `- Authentication: Direct IAP proxy header (\`${headerName}\`, Zero-CLI — no \`cc-lb-auth\` or static key required)`,
-        `- Issuer: ${issuerLabel} · Rule: ${ruleLabel}`,
+        `- Issuer: ${issuerLabel} · Rule matching: Automatic (matched by server on request)`,
       ],
       setupSteps: [
         `1. Confirm requests to \`${origin}\` traverse your IAP / WARP tunnel so upstream injects \`${headerName}\`.`,

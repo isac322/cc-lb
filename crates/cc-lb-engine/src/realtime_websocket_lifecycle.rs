@@ -209,7 +209,7 @@ impl Lifecycle {
             strip_hop_by_hop(&mut clean_headers);
             strip_ingress_proxy_headers_with_extra(
                 &mut clean_headers,
-                view.principal_view.proxy_auth_headers(),
+                view.principal_view.strip_proxy_headers(),
             );
             let query = query
                 .map(cc_lb_upstream::scrub_query_api_key)

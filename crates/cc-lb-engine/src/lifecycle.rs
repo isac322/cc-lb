@@ -1661,7 +1661,19 @@ impl Lifecycle {
 
     pub(crate) fn strip_ingress_headers(&self, headers: &mut HeaderMap) {
         let view = self.dynamic_view.load();
-        strip_ingress_proxy_headers_with_extra(headers, view.principal_view.proxy_auth_headers());
+        strip_ingress_proxy_headers_with_extra(headers, view.principal_view.strip_proxy_headers());
+    }
+
+    pub(crate) fn strip_ingress_headers_with_extra(
+        &self,
+        headers: &mut HeaderMap,
+        extra: &[http::HeaderName],
+    ) {
+        let view = self.dynamic_view.load();
+        strip_ingress_proxy_headers_with_extra(headers, view.principal_view.strip_proxy_headers());
+        if !extra.is_empty() {
+            strip_ingress_proxy_headers_with_extra(headers, extra);
+        }
     }
 
     fn build_websocket_request_context(
@@ -1881,7 +1893,7 @@ impl Lifecycle {
             next_request_id(),
             true,
             ProviderCapability::OpenaiResponses,
-            view.principal_view.proxy_auth_headers(),
+            view.principal_view.strip_proxy_headers(),
         );
         let principal = Principal {
             id: auth.principal_id().to_owned(),
@@ -1984,7 +1996,7 @@ impl Lifecycle {
             next_request_id(),
             codex_backend,
             ProviderCapability::OpenaiResponses,
-            view.principal_view.proxy_auth_headers(),
+            view.principal_view.strip_proxy_headers(),
         );
         let principal = Principal {
             id: auth.principal_id().to_owned(),
@@ -2515,7 +2527,7 @@ impl Lifecycle {
             request_id,
             codex_backend,
             capability,
-            view.principal_view.proxy_auth_headers(),
+            view.principal_view.strip_proxy_headers(),
         );
         let principal = Principal {
             id: auth.principal_id().to_owned(),
@@ -3472,8 +3484,9 @@ impl Lifecycle {
         strip_hop_by_hop(&mut downstream_headers);
         strip_ingress_proxy_headers_with_extra(
             &mut downstream_headers,
-            view.principal_view.proxy_auth_headers(),
+            view.principal_view.strip_proxy_headers(),
         );
+        strip_ingress_proxy_headers_with_extra(&mut downstream_headers, auth.strip_proxy_headers());
         // BuiltinAuthn authenticates managed cc-lb keys, not provider keys or
         // OAuth subjects. Human/machine/admin is a separate storage taxonomy.
         let principal = Principal {
@@ -3868,7 +3881,7 @@ impl Lifecycle {
         let principal_view = Arc::clone(&view.principal_view);
         let started = Instant::now();
         let observer_from_ext = req.extensions().get::<LifecycleContext>().cloned();
-        let (mut ctx, body_too_large) = self.parse(req);
+        let (mut ctx, body_too_large) = self.parse(req, auth.strip_proxy_headers());
         let content_mime = ctx
             .downstream_headers
             .get(http::header::CONTENT_TYPE)
@@ -8272,7 +8285,11 @@ impl Lifecycle {
         }
     }
 
-    fn parse(&self, req: Request<Bytes>) -> (RequestContext, Option<Box<Response<Body>>>) {
+    fn parse(
+        &self,
+        req: Request<Bytes>,
+        extra_strip_headers: &[http::HeaderName],
+    ) -> (RequestContext, Option<Box<Response<Body>>>) {
         let (mut parts, body) = req.into_parts();
         let provider_scope = parts.extensions.get::<ProviderScope>().copied();
         let path = parts.uri.path().to_owned();
@@ -8291,7 +8308,7 @@ impl Lifecycle {
 
         let downstream_headers = {
             strip_hop_by_hop(&mut parts.headers);
-            self.strip_ingress_headers(&mut parts.headers);
+            self.strip_ingress_headers_with_extra(&mut parts.headers, extra_strip_headers);
             parts.headers.remove("x-cc-lb-emulate");
             parts.headers
         };

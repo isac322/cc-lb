@@ -17,6 +17,7 @@ import {
   buildAdminManualSnippets,
   buildAdminSetupPrompt,
   IDP_PRESETS,
+  normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   validateEndpointInput,
 } from './setupGenerators';
@@ -138,13 +139,8 @@ export function FederationSetupPanel({
     );
     if (issuerErr) return issuerErr;
 
-    const trimmedHeader = proxyHeader.trim();
-    if (
-      trimmedHeader &&
-      (trimmedHeader.length > 128 || !/^[A-Za-z0-9-]+$/.test(trimmedHeader))
-    ) {
-      return 'Proxy header must contain only ASCII letters, digits, and hyphens (<= 128 chars).';
-    }
+    const headerErr = normalizeAndValidateProxyHeader(proxyHeader).error;
+    if (headerErr) return headerErr;
 
     return parseAndValidateMatchClaims(matchHint, idpPreset, allowUnrestricted)
       .error;
@@ -295,7 +291,7 @@ export function FederationSetupPanel({
 
                 <Field
                   label="Proxy header (optional)"
-                  labelHelp="IAP header carrying the signed JWT (e.g. cf-access-jwt-assertion) for direct proxy auth."
+                  labelHelp="IAP header carrying the signed JWT (e.g. cf-access-jwt-assertion) for direct proxy auth. For Google IAP, configure issuer https://cloud.google.com/iap and jwks_uri https://www.gstatic.com/iap/verify/public_key-jwk in Configuration -> Add issuer."
                 >
                   <input
                     type="text"

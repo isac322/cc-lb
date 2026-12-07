@@ -7,6 +7,7 @@ import {
   buildUserManualSnippets,
   buildUserOnboardingPrompt,
   inferAuthModeForIssuer,
+  normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   shellSingleQuote,
   tomlQuote,
@@ -418,8 +419,33 @@ describe('federation setupGenerators', () => {
     expect(adminSnippets[0]?.code).toContain(
       '"proxy_header": "cf-access-jwt-assertion"',
     );
+    expect(adminSnippets[0]?.code).toContain('cur_hdr');
     expect(adminSnippets[1]?.code).toContain(
       'proxy_header = "cf-access-jwt-assertion"',
     );
+  });
+
+  test('normalizeAndValidateProxyHeader matches server validation rules', () => {
+    expect(
+      normalizeAndValidateProxyHeader('  X-Goog-IAP-Jwt-Assertion '),
+    ).toEqual({
+      value: 'x-goog-iap-jwt-assertion',
+      error: null,
+    });
+    for (const invalid of [
+      'Authorization',
+      'request-id',
+      'x-request-id',
+      'x-forwarded-for',
+      '123',
+      '-bad',
+      'bad-',
+      'invalid header!',
+    ]) {
+      expect(
+        normalizeAndValidateProxyHeader(invalid).error,
+        `${invalid} should fail`,
+      ).not.toBeNull();
+    }
   });
 });

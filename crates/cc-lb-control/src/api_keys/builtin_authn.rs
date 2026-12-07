@@ -53,7 +53,11 @@ pub type PrincipalMissRebindCallback =
 pub type PrincipalViewLoadCallback = Arc<dyn Fn() -> Arc<PrincipalView> + Send + Sync>;
 
 pub type ProxyHeaderAuthCallback = Arc<
-    dyn Fn(String, String, u64) -> Pin<Box<dyn Future<Output = Result<AuthnSuccess, BuiltinAuthError>> + Send>>
+    dyn Fn(
+            String,
+            String,
+            u64,
+        ) -> Pin<Box<dyn Future<Output = Result<AuthnSuccess, BuiltinAuthError>> + Send>>
         + Send
         + Sync,
 >;
@@ -1407,7 +1411,12 @@ mod tests {
                 Ok(AuthnSuccess {
                     principal_id: "jit-user".to_owned(),
                     key_id: "fed:jit-user".to_owned(),
-                    record: synthetic_federated_key_record("fed:jit-user", "fed".to_owned(), 1, Some(99)),
+                    record: synthetic_federated_key_record(
+                        "fed:jit-user",
+                        "fed".to_owned(),
+                        1,
+                        Some(99),
+                    ),
                     last_4: "jwt".to_owned(),
                     api_key: None,
                     federation: None,
@@ -1422,18 +1431,30 @@ mod tests {
 
         // 1. Missing primary key + valid proxy header -> authenticates via callback.
         let mut h = HeaderMap::new();
-        h.insert("cf-access-jwt-assertion", HeaderValue::from_static("edge.jwt.token"));
-        let res = authn.authenticate(&h, &view).await.expect("no-key proxy header");
+        h.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_static("edge.jwt.token"),
+        );
+        let res = authn
+            .authenticate(&h, &view)
+            .await
+            .expect("no-key proxy header");
         assert_eq!(res.principal_id, "jit-user");
 
         // 2. Placeholder dummy x-api-key + valid proxy header -> authenticates via callback.
         h.insert("x-api-key", HeaderValue::from_static("warp"));
-        let res = authn.authenticate(&h, &view).await.expect("placeholder key proxy header");
+        let res = authn
+            .authenticate(&h, &view)
+            .await
+            .expect("placeholder key proxy header");
         assert_eq!(res.principal_id, "jit-user");
         assert_eq!(calls.load(Ordering::SeqCst), 2);
 
         // 3. Invalid real-shaped cclb_ key + valid proxy header -> fails closed without calling callback.
-        h.insert("x-api-key", HeaderValue::from_static("cclb_deadbeef_secret"));
+        h.insert(
+            "x-api-key",
+            HeaderValue::from_static("cclb_deadbeef_secret"),
+        );
         let err = authn_error(authn.authenticate(&h, &view).await);
         assert_eq!(err, BuiltinAuthError::InvalidFormat);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -1447,8 +1468,14 @@ mod tests {
             42,
         );
         let mut both = HeaderMap::new();
-        both.insert("cf-access-jwt-assertion", HeaderValue::from_static("edge.jwt.token"));
-        both.insert("x-goog-iap-jwt-assertion", HeaderValue::from_static("iap.jwt.token"));
+        both.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_static("edge.jwt.token"),
+        );
+        both.insert(
+            "x-goog-iap-jwt-assertion",
+            HeaderValue::from_static("iap.jwt.token"),
+        );
         assert_eq!(
             authn_error(authn.authenticate(&both, &two_view).await),
             BuiltinAuthError::InvalidFormat

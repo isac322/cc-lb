@@ -2329,7 +2329,10 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
         .post(format!("http://{}/v1/messages", server.proxy_addr))
         .header("anthropic-version", "2023-06-01")
         .header("content-type", "application/json")
-        .header("authorization", "Bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ4In0.bogus")
+        .header(
+            "authorization",
+            "Bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ4In0.bogus",
+        )
         .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
         .body(MESSAGE_BODY)
         .send()
@@ -2473,14 +2476,94 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
     assert_eq!(recovered.status(), 200);
     assert_eq!(recorder.count("/v1/messages"), 4);
 
-    let clear_header_resp = client
+    // 10. Unlinking the external identity invalidates the warm cache and triggers re-provisioning.
+    let alice_identity_id = alice_identity["id"].as_str().unwrap();
+    let unlink_resp = client
+        .delete(format!(
+            "http://{}/admin/v1/federation/identities/{alice_identity_id}",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .expect("unlink external identity");
+    assert_eq!(unlink_resp.status(), 204);
+
+    let after_unlink = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("call after identity unlink");
+    assert_eq!(after_unlink.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 5);
+
+    let identities_after_unlink: Value = client
+        .get(format!(
+            "http://{}/admin/v1/federation/identities",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rebound = identities_after_unlink["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|id| id["subject"] == "alice-sub-1" && id["issuer_id"] == "iap-proxy-idp")
+        .expect("new external identity after unlink");
+    assert_ne!(rebound["principal_id"], jit_principal_id);
+
+    // 11. Disabling the issuer still strips its configured proxy_header on static key requests.
+    let disable_issuer_resp = client
         .patch(format!(
             "http://{}/admin/v1/federation/issuers/iap-proxy-idp",
             server.admin_addr
         ))
         .bearer_auth(server.admin_token)
         .header("if-match", "W/\"0\"")
-        .json(&json!({ "proxy_header": null }))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable iap issuer");
+    assert_eq!(disable_issuer_resp.status(), 200);
+
+    let static_with_disabled_issuer_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-api-key", &static_key)
+        .header("x-goog-iap-jwt-assertion", "should-be-stripped")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("static key while issuer disabled");
+    assert_eq!(static_with_disabled_issuer_hdr.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 6);
+    for req in recorder.snapshot() {
+        if req.path.starts_with("/v1/messages") {
+            assert!(
+                req.header("x-goog-iap-jwt-assertion").is_none(),
+                "disabled issuer's proxy_header must still be stripped upstream"
+            );
+        }
+    }
+
+    let clear_header_resp = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/iap-proxy-idp",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", "W/\"1\"")
+        .json(&json!({ "enabled": true, "proxy_header": null }))
         .send()
         .await
         .expect("clear proxy_header");
@@ -2496,5 +2579,5 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
         .await
         .expect("after proxy_header cleared");
     assert_eq!(after_clear.status(), 401);
-    assert_eq!(recorder.count("/v1/messages"), 4);
+    assert_eq!(recorder.count("/v1/messages"), 6);
 }

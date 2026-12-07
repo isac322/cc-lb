@@ -560,16 +560,24 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
             verifying_keys,
         ));
         let issuers = federation.store.list_federation_issuers().await?;
-        let mut header_names = std::collections::BTreeSet::new();
+        let mut auth_header_names = std::collections::BTreeSet::new();
+        let mut strip_header_names = std::collections::BTreeSet::new();
         for issuer in issuers {
-            if issuer.enabled
-                && let Some(raw_header) = issuer.proxy_header.as_deref()
+            if let Some(raw_header) = issuer.proxy_header.as_deref()
                 && let Ok(parsed) = http::HeaderName::from_bytes(raw_header.as_bytes())
             {
-                header_names.insert(parsed.as_str().to_owned());
+                let name = parsed.as_str().to_owned();
+                strip_header_names.insert(name.clone());
+                if issuer.enabled {
+                    auth_header_names.insert(name);
+                }
             }
         }
-        let proxy_auth_headers: Vec<http::HeaderName> = header_names
+        let proxy_auth_headers: Vec<http::HeaderName> = auth_header_names
+            .into_iter()
+            .filter_map(|raw| http::HeaderName::from_bytes(raw.as_bytes()).ok())
+            .collect();
+        let strip_proxy_headers: Vec<http::HeaderName> = strip_header_names
             .into_iter()
             .filter_map(|raw| http::HeaderName::from_bytes(raw.as_bytes()).ok())
             .collect();
@@ -583,7 +591,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
         };
         principal_view = principal_view
             .with_federation_verifier(verifier)
-            .with_proxy_auth_headers(proxy_auth_headers, fingerprint_digest);
+            .with_proxy_headers(proxy_auth_headers, strip_proxy_headers, fingerprint_digest);
     }
     let principal_view = Arc::new(principal_view);
     let now = unix_secs(clock.now());

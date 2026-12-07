@@ -83,6 +83,82 @@ const STRING_MATCH_KEYS = [
 
 const PROFILE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
 
+const RESERVED_PROXY_HEADERS = new Set([
+  'accept',
+  'api-key',
+  'authorization',
+  'cf-connecting-ip',
+  'cf-connecting-ipv6',
+  'cf-ray',
+  'connection',
+  'content-length',
+  'content-type',
+  'cookie',
+  'forwarded',
+  'host',
+  'keep-alive',
+  'origin',
+  'proxy-authorization',
+  'proxy-connection',
+  'referer',
+  'request-id',
+  'set-cookie',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'true-client-ip',
+  'upgrade',
+  'user-agent',
+  'x-api-key',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-goog-api-key',
+  'x-real-ip',
+  'x-request-id',
+]);
+
+export function normalizeAndValidateProxyHeader(raw?: string): {
+  value: string | null;
+  error: string | null;
+} {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    return { value: null, error: null };
+  }
+  if (trimmed.length > 128) {
+    return {
+      value: null,
+      error: 'Proxy header cannot exceed 128 characters.',
+    };
+  }
+  const normalized = trimmed.toLowerCase();
+  if (
+    !/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(normalized) &&
+    !/^[a-z]$/.test(normalized)
+  ) {
+    return {
+      value: null,
+      error:
+        'Proxy header must be an HTTP header name using ASCII letters, digits, or hyphens.',
+    };
+  }
+  if (!/[a-z]/.test(normalized)) {
+    return {
+      value: null,
+      error:
+        'Proxy header must be an HTTP header name containing at least one ASCII letter.',
+    };
+  }
+  if (RESERVED_PROXY_HEADERS.has(normalized)) {
+    return {
+      value: null,
+      error: `Proxy header "${normalized}" is a reserved auth or protocol header.`,
+    };
+  }
+  return { value: normalized, error: null };
+}
+
 export const IDP_PRESETS: Record<AdminIdpPreset, IdpPresetDefaults> = {
   cloudflare_access: {
     id: 'cloudflare_access',
@@ -790,7 +866,7 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     'Steps:',
     `1. Inspect current state with \`GET ${adminUrl}/admin/v1/federation/issuers\`, \`/rules\`, and \`/signing-keys\` (on a fresh deployment, the first active Ed25519 key is minted on demand during the first token exchange or via explicit \`POST /admin/v1/federation/signing-keys/rotate\`).`,
     `2. Resolve the OIDC issuer safely without repointing unrelated trust configurations:`,
-    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (or confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`).`,
+    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/${proxyHeader ? `\`proxy_header\` (\`"${proxyHeader}"\`)/` : ''}\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`; direct proxy-header auth stays inactive until \`proxy_header\` matches).`,
     `   - If the target \`name\` already belongs to a DIFFERENT \`issuer_url\`, STOP and ask the operator for a distinct issuer \`name\` or explicit migration rather than overwriting existing rules' issuer trust.`,
     `   - Otherwise create the issuer with \`POST ${adminUrl}/admin/v1/federation/issuers\`:`,
     '```json',
@@ -1266,6 +1342,21 @@ export function buildAdminManualSnippets(
     '    -H "content-type: application/json" \\',
     `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))})"`,
     '  ISSUER_ID="$(printf \'%s\\n\' "$create_resp" | jq -er .id)"',
+    ...(proxyHeader
+      ? [
+          'else',
+          `  TARGET_PROXY_HEADER=${shellSingleQuote(proxyHeader)}`,
+          '  cur_hdr="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.proxy_header // "")\')"',
+          '  cur_rev="$(printf \'%s\\n\' "$existing_json" | jq -er --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | .revision\')"',
+          '  if [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ]; then',
+          '    curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
+          '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+          '      -H "If-Match: W/\\"$cur_rev\\"" \\',
+          '      -H "content-type: application/json" \\',
+          '      -d "$(jq -nc --arg hdr "$TARGET_PROXY_HEADER" \'{proxy_header: $hdr}\')" >/dev/null',
+          '  fi',
+        ]
+      : []),
     'fi',
     'if [ -z "$ISSUER_ID" ]; then',
     '  echo "Failed to resolve ISSUER_ID; aborting before creating mapping rule." >&2',

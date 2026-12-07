@@ -207,7 +207,10 @@ pub fn strip_ingress_proxy_headers(headers: &mut HeaderMap) {
 
 /// Variant of [`strip_ingress_proxy_headers`] that also removes any custom
 /// federation `proxy_header` names configured on active issuers.
-pub fn strip_ingress_proxy_headers_with_extra(headers: &mut HeaderMap, extra_headers: &[HeaderName]) {
+pub fn strip_ingress_proxy_headers_with_extra(
+    headers: &mut HeaderMap,
+    extra_headers: &[HeaderName],
+) {
     let mut removal_targets = Vec::new();
     for (name, _) in headers.iter() {
         if is_ingress_proxy_header(name)

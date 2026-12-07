@@ -814,6 +814,16 @@ impl FederationStore for PostgresStorage {
             hasher.update(rot.to_le_bytes());
             hasher.update(ret.to_le_bytes());
         }
+        let identity_ids = sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT id FROM principal_external_identities_v1 ORDER BY id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(map_sqlx_error)?;
+        for id in identity_ids {
+            hasher.update(b"X:");
+            hasher.update(id.to_string().as_bytes());
+        }
         let digest = hasher.finalize();
         let mut out = String::with_capacity(digest.len() * 2);
         for byte in digest {

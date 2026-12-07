@@ -298,8 +298,19 @@ function ConnectPage() {
     }
   }, [matchingRules, selectedRuleId]);
 
+  const supportsProxyHeader = Boolean(selectedIssuer?.proxy_header?.trim());
+  const authModeOptions = useMemo(
+    () =>
+      supportsProxyHeader
+        ? FED_AUTH_MODE_OPTIONS
+        : FED_AUTH_MODE_OPTIONS.filter((opt) => opt.value !== 'proxy_header'),
+    [supportsProxyHeader],
+  );
   const effectiveAuthMode: UserAuthMode =
-    authModeOverride ?? inferAuthModeForIssuer(selectedIssuer);
+    authModeOverride &&
+    (authModeOverride !== 'proxy_header' || supportsProxyHeader)
+      ? authModeOverride
+      : inferAuthModeForIssuer(selectedIssuer);
 
   const adminOrigin =
     typeof window !== 'undefined' && window.location?.origin
@@ -348,7 +359,7 @@ function ConnectPage() {
         profileName,
         configPath,
         issuer: selectedIssuer,
-        rule: selectedRule,
+        rule: effectiveAuthMode === 'proxy_header' ? null : selectedRule,
         cfAppUrl,
         oidcClientId,
         assertionFilePath,
@@ -569,7 +580,7 @@ function ConnectPage() {
                 <Select
                   aria-label="Federation auth mode"
                   value={effectiveAuthMode}
-                  options={FED_AUTH_MODE_OPTIONS}
+                  options={authModeOptions}
                   onChange={(next) => setAuthModeOverride(next as UserAuthMode)}
                 />
               </Field>
@@ -600,32 +611,33 @@ function ConnectPage() {
 
             {showAdvanced ? (
               <div className="grid grid-cols-1 gap-3 pt-2 border-t border-subtle md:grid-cols-2">
-                <Field label="Mapping rule (optional)">
-                  <Select
-                    aria-label="Mapping rule"
-                    value={selectedRuleId}
-                    allLabel="Auto-match on exchange"
-                    options={ruleSelectOptions}
-                    onChange={setSelectedRuleId}
-                  />
-                </Field>
-
                 {effectiveAuthMode === 'proxy_header' ? (
                   <Field label="Proxy header">
                     <input
                       type="text"
                       readOnly
-                      value={
-                        selectedIssuer?.proxy_header?.trim() ||
-                        'Not configured on selected issuer (set in Federation)'
-                      }
+                      value={selectedIssuer?.proxy_header?.trim() ?? ''}
                       className={cx(
                         INPUT_CLASS,
                         'font-mono text-data control-disabled',
                       )}
                     />
                   </Field>
-                ) : effectiveAuthMode === 'cloudflare_access' ? (
+                ) : (
+                  <Field label="Mapping rule (optional)">
+                    <Select
+                      aria-label="Mapping rule"
+                      value={selectedRuleId}
+                      allLabel="Auto-match on exchange"
+                      options={ruleSelectOptions}
+                      onChange={setSelectedRuleId}
+                    />
+                  </Field>
+                )}
+
+                {effectiveAuthMode ===
+                'proxy_header' ? null : effectiveAuthMode ===
+                  'cloudflare_access' ? (
                   <Field label="Access application URL">
                     <input
                       type="url"

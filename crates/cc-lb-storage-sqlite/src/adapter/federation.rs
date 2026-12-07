@@ -705,8 +705,19 @@ impl FederationStore for SqliteStorage {
         .fetch_all(self.pool())
         .await
         .map_err(map_sqlx_error)?;
+        let identity_ids = sqlx::query_scalar::<_, String>(
+            "SELECT id FROM principal_external_identities_v1 ORDER BY id ASC",
+        )
+        .fetch_all(self.pool())
+        .await
+        .map_err(map_sqlx_error)?;
 
-        Ok(hash_federation_fingerprint(&issuers, &rules, &keys))
+        Ok(hash_federation_fingerprint(
+            &issuers,
+            &rules,
+            &keys,
+            &identity_ids,
+        ))
     }
 }
 
@@ -1044,6 +1055,7 @@ fn hash_federation_fingerprint(
     issuers: &[(String, i64, i64, bool)],
     rules: &[(String, String, i64, i64, bool)],
     keys: &[(String, String, Option<i64>, Option<i64>)],
+    identity_ids: &[String],
 ) -> String {
     let mut hasher = Sha256::new();
     for (id, rev, updated_at, enabled) in issuers {
@@ -1070,6 +1082,10 @@ fn hash_federation_fingerprint(
         hasher.update(status.as_bytes());
         hasher.update(rotated_at.unwrap_or(-1).to_le_bytes());
         hasher.update(retired_at.unwrap_or(-1).to_le_bytes());
+    }
+    for id in identity_ids {
+        hasher.update(b"X:");
+        hasher.update(id.as_bytes());
     }
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);

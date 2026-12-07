@@ -53,6 +53,7 @@ const REJECT_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVING_VIEW_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_JWKS_CACHE_ENTRIES: usize = 256;
 const MAX_PROXY_HEADER_CACHE_ENTRIES: usize = 4_096;
+const MAX_CONCURRENT_COLD_PROXY_HEADER_AUTHS: usize = 32;
 const MAX_INFLIGHT_OUTCOME_AUDITS: usize = 64;
 const OUTCOME_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -442,6 +443,8 @@ pub struct FederationService {
     jwks_caches: DashMap<JwksCacheKey, (Arc<JwksCache>, AtomicU64)>,
     jwks_cache_access_seq: AtomicU64,
     proxy_header_cache: DashMap<[u8; 32], CachedProxyHeaderAuth>,
+    proxy_header_cache_write_lock: parking_lot::Mutex<()>,
+    cold_proxy_header_sem: Arc<tokio::sync::Semaphore>,
     active_signing_key: RwLock<Option<Arc<FederatedSigningKeyPair>>>,
     rate_limiter: ExchangeRateLimiter,
     rejection_guard: ExchangeRejectionGuard,
@@ -472,6 +475,10 @@ impl FederationService {
             jwks_caches: DashMap::new(),
             jwks_cache_access_seq: AtomicU64::new(0),
             proxy_header_cache: DashMap::new(),
+            proxy_header_cache_write_lock: parking_lot::Mutex::new(()),
+            cold_proxy_header_sem: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_COLD_PROXY_HEADER_AUTHS,
+            )),
             active_signing_key: RwLock::new(None),
             rate_limiter: ExchangeRateLimiter::default(),
             rejection_guard: ExchangeRejectionGuard::new(DEFAULT_REJECT_DELAY),
@@ -553,6 +560,18 @@ impl FederationService {
             }
         }
 
+        let _cold_permit = self
+            .cold_proxy_header_sem
+            .try_acquire()
+            .map_err(|_| BuiltinAuthError::Unavailable)?;
+
+        let evaluated_fp = self
+            .serving_view_loader
+            .as_ref()
+            .map_or(federation_fingerprint, |loader| {
+                loader().federation_fingerprint()
+            });
+
         let unverified_iss = peek_unverified_issuer(token).map_err(map_exchange_err_to_authn)?;
         let issuer = match self
             .storage
@@ -602,6 +621,11 @@ impl FederationService {
             return Err(BuiltinAuthError::AccessDenied);
         };
 
+        let issuer_id = issuer.id.clone();
+        let issuer_rev = issuer.revision;
+        let rule_id = matched_rule.id.clone();
+        let rule_rev = matched_rule.revision;
+
         let resolve_now = unix_secs(self.clock.now());
         let (principal, created_new_principal) = self
             .resolve_principal(&issuer.issuer_url, matched_rule, &claims, resolve_now)
@@ -613,22 +637,51 @@ impl FederationService {
             self.ensure_serving_view_ready_with_kid(&principal_id_str, None)
                 .await
                 .map_err(map_exchange_err_to_authn)?;
-        } else if created_new_principal
-            && let Some(trigger) = self.reconcile_trigger.as_ref()
-        {
+        } else if created_new_principal && let Some(trigger) = self.reconcile_trigger.as_ref() {
             trigger().await;
         }
 
-        let live_fp = self
+        // Verify the issuer & rule were not modified/disabled while awaiting principal resolution or
+        // DynamicView reconciliation, and bind the cache entry to the exact evaluated fingerprint.
+        let post_eval_fp = self
             .serving_view_loader
             .as_ref()
             .map_or(federation_fingerprint, |loader| {
                 loader().federation_fingerprint()
             });
+        let evaluated_unchanged = post_eval_fp == evaluated_fp;
+        if !evaluated_unchanged {
+            let current_issuer = self
+                .storage
+                .get_federation_issuer(&issuer_id)
+                .await
+                .map_err(|_| BuiltinAuthError::Unavailable)?;
+            let Some(current_issuer) = current_issuer else {
+                return Err(BuiltinAuthError::SignatureMismatch);
+            };
+            if !current_issuer.enabled
+                || current_issuer.proxy_header.as_deref() != Some(header_name)
+                || current_issuer.revision != issuer_rev
+            {
+                return Err(BuiltinAuthError::SignatureMismatch);
+            }
+            let current_rule = self
+                .storage
+                .get_federation_rule(&rule_id)
+                .await
+                .map_err(|_| BuiltinAuthError::Unavailable)?;
+            let Some(current_rule) = current_rule else {
+                return Err(BuiltinAuthError::AccessDenied);
+            };
+            if !current_rule.enabled || current_rule.revision != rule_rev {
+                return Err(BuiltinAuthError::AccessDenied);
+            }
+        }
+
         let cached_entry = CachedProxyHeaderAuth {
             principal_id: principal_id_str,
             principal_kind: principal.kind,
-            rule_id: matched_rule.id.clone(),
+            rule_id,
             authority: issuer.issuer_url,
             ext_sub: claims.sub,
             iat: claims.iat.unwrap_or(resolve_now),
@@ -636,17 +689,14 @@ impl FederationService {
             kid: format!("hdr:{header_name}"),
             jti: format!(
                 "hdr:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-                cache_key[0],
-                cache_key[1],
-                cache_key[2],
-                cache_key[3],
-                cache_key[4],
-                cache_key[5]
+                cache_key[0], cache_key[1], cache_key[2], cache_key[3], cache_key[4], cache_key[5]
             ),
-            federation_fingerprint: live_fp,
+            federation_fingerprint: evaluated_fp,
         };
         let authn_success = cached_entry.to_authn_success();
-        self.insert_proxy_header_cache(cache_key, cached_entry, resolve_now, live_fp);
+        if evaluated_unchanged {
+            self.insert_proxy_header_cache(cache_key, cached_entry, resolve_now, evaluated_fp);
+        }
         Ok(authn_success)
     }
 
@@ -657,11 +707,13 @@ impl FederationService {
         now: u64,
         live_fp: u64,
     ) {
+        let _guard = self.proxy_header_cache_write_lock.lock();
         if self.proxy_header_cache.len() >= MAX_PROXY_HEADER_CACHE_ENTRIES {
             self.proxy_header_cache
-                .retain(|_, v| v.federation_fingerprint == live_fp && v.exp >= now);
+                .retain(|_, v| v.federation_fingerprint == live_fp && v.exp > now);
             while self.proxy_header_cache.len() >= MAX_PROXY_HEADER_CACHE_ENTRIES {
-                let Some(evict_key) = self.proxy_header_cache.iter().next().map(|e| *e.key()) else {
+                let Some(evict_key) = self.proxy_header_cache.iter().next().map(|e| *e.key())
+                else {
                     break;
                 };
                 self.proxy_header_cache.remove(&evict_key);
