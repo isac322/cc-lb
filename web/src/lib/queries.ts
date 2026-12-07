@@ -1924,6 +1924,9 @@ function isDefaultChainStaleError(err: unknown): boolean {
   if (err.status === 404 || err.status === 409 || err.status === 412) {
     return true;
   }
+  if (err.status === 500 && err.code === 'audit_write_failed') {
+    return true;
+  }
   return (
     err.status === 400 &&
     (err.code === 'entry_not_in_chain' ||

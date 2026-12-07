@@ -912,7 +912,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 | DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chains?slot={slot}` | Bearer | None | DefaultChainListResponse | None |
 | POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `duplicate_builtin_entry`, `router_chain_depth_exceeded`, `slot_singleton`, `unsupported_slot`, `unknown_registry_entry`, `conflict` |
-| PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `missing_wasm_registry_id`, `invalid_replace_precondition`, `unsupported_slot`, `unknown_registry_entry`, `slot_singleton`, `stale_revision` |
+| PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `missing_wasm_registry_id`, `invalid_replace_precondition`, `unsupported_slot`, `unknown_registry_entry`, `slot_singleton`, `storage_conflict`, `stale_revision` |
 | POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
@@ -935,17 +935,32 @@ already-pinned sole candidate retains the existing preservation behavior.
 #### ReplaceDefaultShapeBody
 
 ```json
+// Set default Shape when slot is empty (both preconditions null or omitted)
 {
-  "expected_entry_id": "<CURRENT_DEFAULT_SHAPE_ENTRY_ID_OR_NULL>",
+  "expected_entry_id": null,
+  "expected_revision": null,
+  "wasm_registry_id": "<PLUGIN_ID>",
+  "config": {}
+}
+
+// Replace or clear active Shape when slot is occupied
+{
+  "expected_entry_id": "<CURRENT_DEFAULT_SHAPE_ENTRY_ID>",
   "expected_revision": 0,
   "wasm_registry_id": "<PLUGIN_ID_OR_NULL>",
   "config": {}
 }
 ```
 
-When setting or clearing an occupied default Shape slot, supply both `expected_entry_id` and `expected_revision` from the active entry; omitting them while a default Shape exists returns `409 slot_singleton`, and supplying stale values returns `412 stale_revision`. When the default Shape slot is empty, pass `null` or omit both precondition fields. Providing only one of `expected_entry_id` or `expected_revision` returns `400 invalid_replace_precondition`.
+When replacing or clearing an occupied default Shape slot, supply both `expected_entry_id` and `expected_revision` from the active entry; when setting an empty slot, pass both as `null` or omit both fields. Providing only one of the two precondition fields returns `400 invalid_replace_precondition`. Precondition mismatches return:
 
-`PUT /admin/v1/plugins/default-chains/shape` requires an explicit `wasm_registry_id` field: pass a UUID to set or replace the singleton Shape template, or pass explicit `null` to clear it; omitting `wasm_registry_id` returns `400 missing_wasm_registry_id`. During a rolling rollout on shared PostgreSQL, deploy all upgraded replicas before editing default principal chains so every provisioning replica reads the same template table.
+- `409 slot_singleton` (with `existing_entry_id`) when the slot holds an entry whose `id` differs from `expected_entry_id` (including when `null` or omitted was sent while occupied).
+- `409 storage_conflict` when `expected_entry_id` and `expected_revision` were provided, but the slot was already cleared by another write.
+- `412 stale_revision` when `expected_entry_id` matches the active entry, but `expected_revision` is stale.
+
+`PUT /admin/v1/plugins/default-chains/shape` requires an explicit `wasm_registry_id` field: pass a UUID to set or replace the singleton Shape template, or pass explicit `null` to clear it; omitting `wasm_registry_id` returns `400 missing_wasm_registry_id`.
+
+For shared PostgreSQL deployments, deploy all upgraded replicas before editing default principal chains so every provisioning replica reads the same template table. Because database migrations are forward-only, once a new replica applies migration `0185`, restarting an older replica or rolling back against that database fails embedded SQLx migration verification with `VersionMissing`; if older replicas must remain restartable during rollout, roll out a compatible predecessor first before applying `0185`.
 
 `GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` plus the concrete chain and warmup resources that currently reference the plugin. Use that fingerprint when intentionally deleting a referenced plugin with `?cascade=references`; stale fingerprints are rejected with `409 references_changed` so operators see a fresh impact list before removing bindings.
 

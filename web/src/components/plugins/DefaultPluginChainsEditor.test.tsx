@@ -880,3 +880,84 @@ test('surfaces global errors on Router write failure and refreshes on concurrent
     expect(screen.queryByText('subscription-preference')).toBeNull();
   });
 });
+
+test('refreshes default chains and keeps error toast on 500 audit_write_failed', async () => {
+  shapeEntries = [
+    {
+      id: 'default-s1',
+      slot: 'shape',
+      order: 0,
+      wasm_registry_id: MULTI_SLOT.id,
+      config: {},
+      revision: 0,
+    },
+  ];
+  const client = makeClient();
+  render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  const shapeHeading = await screen.findByRole('heading', { name: 'Shape' });
+  const shapeSection = shapeHeading.closest('section');
+  expect(shapeSection).toBeTruthy();
+  if (!shapeSection) return;
+  await within(shapeSection).findAllByText('multi-slot-shaper');
+
+  // Committed shape clear returns 500 audit_write_failed: keep error toast and refresh GET.
+  const shapeGetsBefore = recordedCalls.filter(
+    (c) =>
+      c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
+      c.method === 'GET',
+  ).length;
+  nextShapeReplaceError = {
+    status: 500,
+    body: { error: 'audit_write_failed' },
+  };
+  shapeEntries = [];
+
+  fireEvent.click(within(shapeSection).getByText('None'));
+
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    const shapeGetsAfter = recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
+        c.method === 'GET',
+    ).length;
+    expect(shapeGetsAfter).toBeGreaterThan(shapeGetsBefore);
+  });
+  await waitFor(() => {
+    expect(within(shapeSection).getByText('Active default:')).toBeTruthy();
+    expect(
+      within(shapeSection)
+        .getAllByRole('radio')[0]
+        ?.getAttribute('aria-checked'),
+    ).toBe('true');
+  });
+
+  // Committed Router delete returning 500 audit_write_failed keeps global error toast and refetches.
+  const routerGetsBefore = recordedCalls.filter(
+    (c) =>
+      c.url === '/admin/v1/plugins/default-chains?slot=router' &&
+      c.method === 'GET',
+  ).length;
+  nextRouterDeleteError = {
+    status: 500,
+    body: { error: 'audit_write_failed' },
+  };
+  routerEntries = [];
+
+  fireEvent.click(screen.getByRole('button', { name: 'Remove filter' }));
+
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalledTimes(2);
+    const routerGetsAfter = recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains?slot=router' &&
+        c.method === 'GET',
+    ).length;
+    expect(routerGetsAfter).toBeGreaterThan(routerGetsBefore);
+  });
+});
