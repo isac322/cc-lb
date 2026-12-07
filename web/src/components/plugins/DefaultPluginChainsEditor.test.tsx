@@ -31,6 +31,7 @@ import {
   DefaultPluginChainsEditor,
   DefaultPluginChainsSummary,
 } from './DefaultPluginChainsEditor';
+import { PluginDeleteDialog } from './PluginDeleteDialog';
 import { PluginDetail } from './PluginDetail';
 
 const SUB_PREF: PluginEntry = {
@@ -118,6 +119,8 @@ let nextRouterDeleteError: { status: number; body: unknown } | null = null;
 let nextShapeReplaceError: { status: number; body: unknown } | null = null;
 let nextShapeGetError: { status: number; body: unknown } | null = null;
 let nextRouterGetError: { status: number; body: unknown } | null = null;
+let routerGetDeferred: { promise: Promise<void>; resolve: () => void } | null =
+  null;
 let nextCascadeError: { status: number; body: unknown } | null = null;
 let shapeGetDeferred: { promise: Promise<void>; resolve: () => void } | null =
   null;
@@ -149,6 +152,7 @@ beforeEach(() => {
   nextShapeReplaceError = null;
   nextShapeGetError = null;
   nextRouterGetError = null;
+  routerGetDeferred = null;
   nextCascadeError = null;
   shapeGetDeferred = null;
   vi.clearAllMocks();
@@ -192,12 +196,34 @@ beforeEach(() => {
         url === '/admin/v1/plugins/default-chains?slot=router' &&
         method === 'GET'
       ) {
+        if (routerGetDeferred) {
+          const gate = routerGetDeferred;
+          routerGetDeferred = null;
+          await gate.promise;
+        }
         if (nextRouterGetError) {
           const err = nextRouterGetError;
           nextRouterGetError = null;
           return makeResponse(err.body, err.status);
         }
         return makeResponse({ entries: routerEntries });
+      }
+      if (
+        url === `/admin/v1/plugins/registry/${CACHE_AWARE.id}/references` &&
+        method === 'GET'
+      ) {
+        return makeResponse({
+          plugin_id: CACHE_AWARE.id,
+          reference_fingerprint: 'fp-cascade',
+          references: [
+            {
+              kind: 'default_principal_plugin_chain',
+              chain_entry_id: 'default-r2',
+              slot: 'router',
+              revision: 0,
+            },
+          ],
+        });
       }
       if (
         url.startsWith('/admin/v1/plugins/registry/') &&
@@ -1109,5 +1135,118 @@ test('keeps Router writes disabled across remount after failed refresh and refre
     ).length;
     expect(getsAfterCascade).toBeGreaterThan(getsBeforeCascade);
     expect(screen.queryByText('cache-aware-router')).toBeNull();
+  });
+});
+
+test('keeps Router writes blocked across unmount and remount while recovery GET is pending after audit_write_failed', async () => {
+  const client = makeClient();
+  const { unmount } = render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  await screen.findByText('subscription-preference');
+
+  let resolveDeferred!: () => void;
+  routerGetDeferred = {
+    promise: new Promise<void>((resolve) => {
+      resolveDeferred = resolve;
+    }),
+    resolve: () => resolveDeferred(),
+  };
+  nextUndoError = { status: 500, body: { error: 'audit_write_failed' } };
+  routerEntries = [
+    ...routerEntries,
+    {
+      id: 'default-r2',
+      slot: 'router',
+      order: 100,
+      wasm_registry_id: CACHE_AWARE.id,
+      config: {},
+      revision: 0,
+    },
+  ];
+
+  fireEvent.click(screen.getByRole('button', { name: /add filter/i }));
+  fireEvent.click(await screen.findByText('cache-aware-router'));
+
+  await waitFor(() => {
+    expect(
+      recordedCalls.some(
+        (c) =>
+          c.url === '/admin/v1/plugins/default-chains?slot=router' &&
+          c.method === 'GET',
+      ),
+    ).toBe(true);
+    expect(toast.error).toHaveBeenCalled();
+  });
+
+  // Switch away and back while the recovery GET is still in flight.
+  unmount();
+  render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  const addButtonAfterRemount = await screen.findByRole('button', {
+    name: /add filter/i,
+  });
+  expect(addButtonAfterRemount.hasAttribute('disabled')).toBe(true);
+
+  resolveDeferred();
+
+  await screen.findByText('cache-aware-router');
+  await waitFor(() => {
+    expect(
+      screen
+        .getByRole('button', { name: /add filter/i })
+        .hasAttribute('disabled'),
+    ).toBe(false);
+  });
+});
+
+test('closes PluginDeleteDialog after committed cascade audit error and stays open on 409 references_changed', async () => {
+  const onClose = vi.fn();
+  const onDeleted = vi.fn();
+  const client = makeClient();
+  render(
+    <QueryClientProvider client={client}>
+      <PluginDeleteDialog
+        pendingDelete={{
+          id: CACHE_AWARE.id,
+          revision: 1,
+          name: CACHE_AWARE.name,
+          refcount: 1,
+        }}
+        onClose={onClose}
+        onDeleted={onDeleted}
+      />
+    </QueryClientProvider>,
+  );
+
+  const confirmBtn = await screen.findByRole('button', {
+    name: 'Delete and remove uses',
+  });
+  await waitFor(() => {
+    expect(confirmBtn.hasAttribute('disabled')).toBe(false);
+  });
+
+  // Non-committed conflict keeps dialog open.
+  nextCascadeError = { status: 409, body: { error: 'references_changed' } };
+  fireEvent.click(confirmBtn);
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalledTimes(1);
+  });
+  expect(onClose).not.toHaveBeenCalled();
+  expect(onDeleted).not.toHaveBeenCalled();
+
+  // Committed 500 audit_write_failed closes the dialog while preserving the error toast.
+  nextCascadeError = { status: 500, body: { error: 'audit_write_failed' } };
+  fireEvent.click(confirmBtn);
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalledTimes(2);
+    expect(onDeleted).toHaveBeenCalledTimes(1);
   });
 });

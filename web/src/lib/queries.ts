@@ -1785,6 +1785,8 @@ export function usePluginReferences(id: string | null) {
   });
 }
 
+export const DEFAULT_CHAIN_MUTATION_KEY = ['default-plugin-chain'] as const;
+
 export function useDeletePlugin() {
   const qc = useQueryClient();
   return useMutation({
@@ -1920,7 +1922,7 @@ function invalidateDefaultPluginChain(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: ['plugin-references'] }),
   ]);
 }
-function isCommittedWriteAuditError(err: unknown): boolean {
+export function isCommittedWriteAuditError(err: unknown): boolean {
   return (
     err instanceof ApiError &&
     err.status === 500 &&
@@ -1948,6 +1950,7 @@ export function useInsertDefaultChainEntry(options?: {
 }) {
   const qc = useQueryClient();
   return useMutation({
+    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
     meta: options?.suppressErrorToast ? { inlineError: true } : undefined,
     mutationFn: (body: {
       slot: ChainSlot;
@@ -1969,6 +1972,7 @@ export function useInsertDefaultChainEntry(options?: {
 export function useReorderDefaultChain() {
   const qc = useQueryClient();
   return useMutation({
+    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
     mutationFn: (
       entries: {
         id: string;
@@ -1990,6 +1994,7 @@ export function useReorderDefaultChain() {
 export function useDeleteDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
+    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteJson(`/admin/v1/plugins/default-chain-entries/${id}`, {
         ifMatch: revision,
@@ -2004,6 +2009,7 @@ export function useDeleteDefaultChainEntry() {
 export function useReplaceDefaultShape() {
   const qc = useQueryClient();
   return useMutation({
+    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
     // DefaultShapeSlotEditor shows its own toast.error for replace failures.
     meta: { inlineError: true },
     mutationFn: (body: {
