@@ -257,7 +257,9 @@ or sends an error that cannot be assigned to a response, cc-lb retires that prov
 connection. A native connection error that affects in-flight turns is forwarded unchanged
 once. If no turn is affected, nothing is sent downstream, and the downstream connection
 remains available for new turns on a fresh provider connection. xAI sessions are pinned to
-one provider connection, so they receive the error and then close.
+one provider connection and close when it is lost. A provider error frame, or the error for
+a malformed frame, is sent before that close. A plain disconnect sends errors only for
+in-flight turns, so an idle xAI session closes without an error frame.
 
 #### OpenAI Responses streaming failures
 
