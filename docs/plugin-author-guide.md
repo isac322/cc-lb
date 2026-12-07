@@ -84,11 +84,12 @@ cc-lb-pdk-wasmtime = "0.3"
 
 > **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and
 > `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata with Filter V3
-> (`wire = 3`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. They load
-> on any `cc-lb` server supporting that ABI and matching `WireSchema` fingerprints
-> (available on `master` at commits such as `708dfdf2` and post-`cc-lb-v2.2.1`
-> server builds). If you target `cc-lb-v2.2.1`, follow the
-> [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md)
+> (`wire = 3`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. Shape
+> V3 support and these matching `WireSchema` fingerprints require a `cc-lb`
+> server built from `master` commit `708dfdf2` or later (or an upcoming server
+> release including it); on other development builds, verify supported hook
+> versions and fingerprints before deploying. If you target `cc-lb-v2.2.1`, follow
+> the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md)
 > (Filter/Shape Wire V1 and `cc_lb.plugin.v1`).
 
 Minimal Anthropic filter plugin:
@@ -615,9 +616,9 @@ target/wasm32-unknown-unknown/release/<crate_name>.wasm
 
 > Uploading `cc_lb.plugin.v2` / Filter V3 / Shape V2–V3 plugins requires a
 > `cc-lb` server supporting those hook versions and matching `WireSchema`
-> fingerprints (`master` commits such as `708dfdf2` or post-`cc-lb-v2.2.1`
-> server releases). Tagged `cc-lb-v2.2.1` servers enforce V1 and reject these
-> uploads.
+> fingerprints (`master` commit `708dfdf2` or later; on earlier builds verify
+> supported hook versions and fingerprints first). Tagged `cc-lb-v2.2.1` servers
+> enforce V1 and reject these uploads.
 
 Upload through the admin API:
 
