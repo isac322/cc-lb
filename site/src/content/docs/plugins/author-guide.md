@@ -15,7 +15,7 @@ cc-lb-plugin-wire = "0.10"
 cc-lb-pdk-wasmtime = "0.3"
 ```
 
-> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata with Filter V3 and Shape V2/V3 contracts, which require a `cc-lb` server built from `master` (or a server release newer than `cc-lb-v2.2.1` embedding `cc-lb-runtime-wasmtime` `0.4`). If you target `cc-lb-v2.2.1`, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md) (Wire V1 and `cc_lb.plugin.v1`).
+> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata and use Filter V3 (`wire = 3`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. They load on any `cc-lb` server supporting that ABI and matching `WireSchema` fingerprints (available on `master` at commits such as `708dfdf2` and post-`cc-lb-v2.2.1` server builds). If you target `cc-lb-v2.2.1`, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md) (Wire V1 and `cc_lb.plugin.v1`).
 
 ## Declare plugin metadata
 
@@ -95,7 +95,7 @@ Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provide
 
 ## Build and upload
 
-> Upload requires a `cc-lb` server built with `cc-lb-runtime-wasmtime` `0.4` (`master` or post-`cc-lb-v2.2.1` releases). Servers tagged `cc-lb-v2.2.1` or earlier reject `cc_lb.plugin.v2` and Filter V3/Shape V2–V3 plugins.
+> Upload requires a `cc-lb` server supporting `cc_lb.plugin.v2` metadata, Filter V3, Shape V2/V3, and matching `WireSchema` fingerprints (`master` commits such as `708dfdf2` or post-`cc-lb-v2.2.1` server releases). Servers tagged `cc-lb-v2.2.1` or earlier enforce V1 and reject these uploads.
 
 ```bash
 cargo build --release --target wasm32-unknown-unknown

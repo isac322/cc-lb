@@ -17,6 +17,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(router)* add provider-native prompt-cache locality and pricing ([#1152](https://github.com/isac322/cc-lb/pull/1152))
 - [**breaking**] add OpenAI and Gemini upstream support ([#1069](https://github.com/isac322/cc-lb/pull/1069))
 
+### Breaking
+
+- Replaced the re-exported `types` crate with `cc-lb-plugin-wire` `0.10`, removing `cc_lb_pdk_wasmtime::types::v1` and legacy unqualified handler signatures. Existing guests using `types::v1` or unqualified hooks must migrate to provider-qualified `#[handler(...)]` exports (`cc_lb.plugin.v2`) using `types::v3::FilterRequest`, `types::v2` / `types::v3` `ShapeRequest`/`ShapeResponse`, and `types::v2` transform types.
+
 ### Other
 
 - *(wasm,admin,engine)* consolidate Wasm to Filter V3/Shape V2 and remove dead code ([#1386](https://github.com/isac322/cc-lb/pull/1386))

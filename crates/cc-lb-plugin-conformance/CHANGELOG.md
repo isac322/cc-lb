@@ -28,8 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking
 
-- Replace V1 request inputs with Filter Wire V3 and Shape Wire V2/V3 across session calls: `PluginSession::call_filter` now takes `cc_lb_plugin_wire::v3::FilterRequest`, and `PluginSession::call_shape` takes `v2::ShapeRequest` or `v3::ShapeRequest`.
-- Upgrade exposed `cc-lb-runtime-wasmtime` types (`ConformanceSuiteBuilder::with_engine_config` / `HotEngineConfig` and `PluginSession::runtime` / `&WasmtimeRuntime`) from `0.3.0` to `0.4.0`; downstream integrations retaining a direct `cc-lb-runtime-wasmtime` dependency must also upgrade to `0.4`.
+- Replace V1 request inputs with Filter Wire V3 and Shape Wire V2/V3 across session calls: `PluginSession::call_filter` now takes `cc_lb_plugin_wire::v3::FilterRequest`, `PluginSession::call_shape` takes `v2::ShapeRequest`, and `PluginSession::call_shape_v3` accepts `v3::ShapeRequest`.
+- Upgrade exposed `cc-lb-runtime-wasmtime` types (`ConformanceSuite::with_engine_config` / `HotEngineConfig` and `PluginSession::runtime` / `&WasmtimeRuntime`) from `0.3.0` to `0.4.0`; downstream integrations retaining a direct `cc-lb-runtime-wasmtime` dependency must also upgrade to `0.4`.
 - Runtime slot keys exposed by conformance sessions now include `RuntimeSlotRole`; integrations constructing keys must pass `Filter` or `Shape` explicitly.
 
 ## [0.4.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-conformance-v0.3.0...cc-lb-plugin-conformance-v0.4.0) - 2026-10-31
