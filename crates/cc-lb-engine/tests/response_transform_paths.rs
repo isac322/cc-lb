@@ -6275,14 +6275,15 @@ async fn fanout_response_directives_cover_error_and_merged_paths() {
     }
 
     let make_fanout_lifecycle =
-        |response_transform: Arc<dyn ResponseTransformHook>,
+        |response_transform: Option<Arc<dyn ResponseTransformHook>>,
+         sse_transform: Option<Arc<dyn SseEventTransformHook>>,
          directives: [ResponseTransformDirective; 2],
          dispatcher: Arc<dyn UpstreamDispatch>| {
             let mut record = default_upstream_record();
             record.kind = StorageUpstreamKind::OpenaiOauth;
             record.name = "openai-oauth-fanout".to_owned();
             let dialect = Arc::new(
-                ShapeTransformDialect::new(Some(response_transform), None)
+                ShapeTransformDialect::new(response_transform, sse_transform)
                     .with_directives(directives),
             );
             let state = TestState::default();
@@ -6342,20 +6343,21 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
     let err_json = Bytes::from_static(br#"{"error":{"message":"upstream failure"}}"#);
     let err_hdrs = json_headers(err_json.len(), false);
 
-    let build_chat_req = || {
+    let build_chat_req_stream = |stream: bool| {
         let mut req = http::Request::builder()
             .method("POST")
             .uri("/v1/chat/completions")
             .header("x-api-key", common::managed_api_key())
             .header(CONTENT_TYPE, "application/json")
-            .body(Bytes::from_static(
-                br#"{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"n":2,"stream":false}"#,
-            ))
+            .body(Bytes::from(format!(
+                r#"{{"model":"gpt-5.4","messages":[{{"role":"user","content":"hi"}}],"n":2,"stream":{stream}}}"#
+            )))
             .expect("chat uri");
         req.extensions_mut()
             .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Openai));
         req
     };
+    let build_chat_req = || build_chat_req_stream(false);
 
     // 1. Attempt 1 succeeds with Default; attempt 2 fails with Bypass -> error response must bypass hook.
     let err_transform = Arc::new(BufferedToolNameTransform::default());
@@ -6366,7 +6368,8 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         ])),
     });
     let err_lifecycle = make_fanout_lifecycle(
-        err_transform.clone(),
+        Some(err_transform.clone()),
+        None,
         [
             ResponseTransformDirective::Default,
             ResponseTransformDirective::Bypass,
@@ -6393,7 +6396,8 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         ])),
     });
     let merged_lifecycle = make_fanout_lifecycle(
-        merged_transform.clone(),
+        Some(merged_transform.clone()),
+        None,
         [
             ResponseTransformDirective::Bypass,
             ResponseTransformDirective::Default,
@@ -6418,12 +6422,13 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
     let sse_err_transform = Arc::new(BufferedToolNameTransform::default());
     let sse_err_dispatch = Arc::new(QueueDispatch {
         responses: Mutex::new(std::collections::VecDeque::from([
-            (StatusCode::OK, sse_hdrs.clone(), ok_sse),
-            (StatusCode::OK, sse_hdrs, failed_sse),
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs.clone(), failed_sse),
         ])),
     });
     let sse_err_lifecycle = make_fanout_lifecycle(
-        sse_err_transform.clone(),
+        Some(sse_err_transform.clone()),
+        None,
         [
             ResponseTransformDirective::Default,
             ResponseTransformDirective::Bypass,
@@ -6442,5 +6447,59 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         sse_err_transform.seen_bodies().is_empty(),
         "Bypass on HTTP 200 SSE response.failed attempt must skip transform_response hook: body={}",
         String::from_utf8_lossy(&sse_err_body)
+    );
+
+    // 4. Streaming n=2 merged SSE with mixed [Bypass, Default] retains Default and invokes SSE hook.
+    let sse_mixed_hook = Arc::new(UnchangedSseTransform::default());
+    let sse_mixed_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+        ])),
+    });
+    let sse_mixed_lifecycle = make_fanout_lifecycle(
+        None,
+        Some(sse_mixed_hook.clone()),
+        [
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Default,
+        ],
+        sse_mixed_dispatch,
+    );
+    let sse_mixed_resp = handle_authenticated(&sse_mixed_lifecycle, build_chat_req_stream(true))
+        .await
+        .expect("fanout mixed streaming response");
+    let (sse_mixed_status, _headers, _sse_mixed_body) = collect_body(sse_mixed_resp).await;
+    assert_eq!(sse_mixed_status, StatusCode::OK);
+    assert!(
+        !sse_mixed_hook.seen_events().is_empty(),
+        "Mixed Bypass + Default on merged stream:true fanout must retain Default and invoke SSE hook"
+    );
+
+    // 5. Streaming n=2 merged SSE with [Bypass, Bypass] skips SSE hook.
+    let sse_bypass_hook = Arc::new(UnchangedSseTransform::default());
+    let sse_bypass_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs, ok_sse),
+        ])),
+    });
+    let sse_bypass_lifecycle = make_fanout_lifecycle(
+        None,
+        Some(sse_bypass_hook.clone()),
+        [
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Bypass,
+        ],
+        sse_bypass_dispatch,
+    );
+    let sse_bypass_resp = handle_authenticated(&sse_bypass_lifecycle, build_chat_req_stream(true))
+        .await
+        .expect("fanout bypass streaming response");
+    let (sse_bypass_status, _headers, _sse_bypass_body) = collect_body(sse_bypass_resp).await;
+    assert_eq!(sse_bypass_status, StatusCode::OK);
+    assert!(
+        sse_bypass_hook.seen_events().is_empty(),
+        "All-Bypass stream:true fanout must bypass SSE hook"
     );
 }

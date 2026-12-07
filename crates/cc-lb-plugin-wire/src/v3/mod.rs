@@ -156,10 +156,11 @@ pub enum ResponseTransformDirective {
     /// Skip downstream `transform_response` / `transform_sse_event` plugin hooks for this attempt.
     ///
     /// Exception: when an OpenAI OAuth Chat `n > 1` fan-out merges multiple successful attempts
-    /// into a single `ChatCompletions` JSON response, one response-level directive applies to the
-    /// merged response (`Bypass` only if every merged attempt returned `Bypass`, and `Default`
-    /// when any merged attempt returned `Default`). If a single attempt replaces the response with
-    /// an error or buffer failure, that attempt's directive still applies.
+    /// into a single `ChatCompletions` response (buffered JSON or streamed SSE), one response-level
+    /// directive applies to the merged response (`Bypass` only if every merged attempt returned
+    /// `Bypass`, and `Default` when any merged attempt returned `Default`). If a single attempt
+    /// replaces the response with an error or buffer failure, that attempt's directive still
+    /// applies.
     Bypass,
 }
 
