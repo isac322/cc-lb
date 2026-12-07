@@ -1900,6 +1900,9 @@ fn is_loopback_jwks_source(source: &JwksSource) -> bool {
     })
 }
 
+const MAX_JIT_NAME_LEN: usize = 128;
+const MAX_JIT_PREFIX_LEN: usize = 32;
+
 fn jit_principal_name(
     name_prefix: Option<&str>,
     name_source: FederationJitNameSource,
@@ -1909,6 +1912,10 @@ fn jit_principal_name(
 ) -> String {
     let prefix = name_prefix
         .map(sanitize_name_fragment)
+        .map(|s| {
+            let clipped: String = s.chars().take(MAX_JIT_PREFIX_LEN).collect();
+            clipped.trim_end_matches('-').to_owned()
+        })
         .filter(|s| !s.is_empty());
     let base = match name_source {
         FederationJitNameSource::Email => email
@@ -1934,12 +1941,25 @@ fn jit_principal_name(
             None => base,
         }
     };
-    let guarded = if candidate.starts_with("system.") {
+    let guarded = if candidate.starts_with("system.") || Uuid::parse_str(&candidate).is_ok() {
         format!("user-{candidate}")
     } else {
         candidate
     };
-    guarded.chars().take(128).collect()
+    if guarded.chars().count() <= MAX_JIT_NAME_LEN {
+        return guarded;
+    }
+
+    // Reserve `-{8hex}` so long names retain an identifiable head without colliding or ending on `.`/`-`.
+    let hash = short_identity_hash(authority, sub);
+    let max_head_len = MAX_JIT_NAME_LEN - (1 + hash.len());
+    let head: String = guarded.chars().take(max_head_len).collect();
+    let trimmed_head = head.trim_end_matches(['-', '.']);
+    if trimmed_head.is_empty() {
+        format!("user-{hash}")
+    } else {
+        format!("{trimmed_head}-{hash}")
+    }
 }
 
 fn short_identity_hash(authority: &str, sub: &str) -> String {
@@ -2842,5 +2862,50 @@ mod tests {
             None,
         );
         assert!(fallback.starts_with("user-") && fallback.len() == 13);
+
+        let uuid_sub = "550e8400-e29b-41d4-a716-446655440000";
+        let uuid_guarded = jit_principal_name(
+            None,
+            FederationJitNameSource::Sub,
+            "https://idp.example.com",
+            uuid_sub,
+            None,
+        );
+        assert_eq!(uuid_guarded, format!("user-{uuid_sub}"));
+        assert!(Uuid::parse_str(&uuid_guarded).is_err());
+
+        let long_prefix = "p".repeat(128);
+        let with_long_prefix = jit_principal_name(
+            Some(&long_prefix),
+            FederationJitNameSource::Email,
+            "https://idp.example.com",
+            "sub-long-prefix",
+            Some("alice@runbear.io"),
+        );
+        assert!(with_long_prefix.len() <= 128);
+        assert_eq!(
+            with_long_prefix,
+            format!("{}-alice@runbear.io", "p".repeat(32))
+        );
+
+        let dot_boundary_domain = format!("{}.{}", "a".repeat(100), "b".repeat(40));
+        let long_email = format!("alice+team@{dot_boundary_domain}");
+        let truncated_email = jit_principal_name(
+            None,
+            FederationJitNameSource::Email,
+            "https://idp.example.com",
+            "sub-long-email",
+            Some(&long_email),
+        );
+        assert!(truncated_email.len() <= 128);
+        assert!(truncated_email.starts_with("alice+team@"));
+        assert!(!truncated_email.ends_with('.'));
+        assert!(!truncated_email.ends_with('-'));
+        assert!(
+            truncated_email
+                .rsplit_once('-')
+                .is_some_and(|(head, h)| !head.ends_with(['.', '-']) && h.len() == 8),
+            "truncated long email must retain identifiable head + 8hex suffix, got {truncated_email}"
+        );
     }
 }

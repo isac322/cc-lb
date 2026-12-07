@@ -270,11 +270,10 @@ impl PrincipalView {
     }
 
     pub fn get(&self, principal_id: &str) -> Option<&PrincipalSpecCached> {
-        self.specs.get(principal_id).or_else(|| {
-            self.name_aliases
-                .get(principal_id)
-                .and_then(|canonical_id| self.specs.get(canonical_id))
-        })
+        self.name_aliases
+            .get(principal_id)
+            .and_then(|canonical_id| self.specs.get(canonical_id))
+            .or_else(|| self.specs.get(principal_id))
     }
 
     pub fn is_model_allowed(&self, principal_id: &str, model: &str) -> bool {
@@ -470,5 +469,54 @@ mod tests {
 
         assert!(Arc::ptr_eq(&resolved, &explicit));
         assert!(!Arc::ptr_eq(&resolved, &global));
+    }
+
+    #[test]
+    fn principal_view_get_prefers_uuid_alias_over_colliding_display_name() {
+        let u1 = Uuid::new_v4();
+        let u2 = Uuid::new_v4();
+        let principal_a = PrincipalRecord {
+            id: u1,
+            name: "alice".to_owned(),
+            kind: DbPrincipalKind::Machine,
+            allowed_models: vec!["claude-a".to_owned()],
+            allowed_upstreams: vec![],
+            default_limits: vec![],
+            enabled: true,
+            deleted_at_unix_secs: None,
+            revision: 1,
+            created_at_unix_secs: 0,
+            updated_at_unix_secs: 0,
+            router_terminal_strategy: Default::default(),
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        };
+        let principal_b = PrincipalRecord {
+            id: u2,
+            name: u1.to_string(),
+            kind: DbPrincipalKind::Human,
+            allowed_models: vec!["claude-b".to_owned()],
+            allowed_upstreams: vec![],
+            default_limits: vec![],
+            enabled: false,
+            deleted_at_unix_secs: None,
+            revision: 1,
+            created_at_unix_secs: 0,
+            updated_at_unix_secs: 0,
+            router_terminal_strategy: Default::default(),
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        };
+
+        let view = PrincipalView::from_db(&[principal_a, principal_b], HashMap::new());
+        let resolved_a = view.get(&u1.to_string()).expect("uuid alias must resolve");
+        assert_eq!(resolved_a.id(), "alice");
+        assert!(resolved_a.enabled);
+        assert!(view.is_model_allowed(&u1.to_string(), "claude-a"));
+        assert!(!view.is_model_allowed(&u1.to_string(), "claude-b"));
+
+        let resolved_b = view.get(&u2.to_string()).expect("second uuid must resolve");
+        assert_eq!(resolved_b.id(), u1.to_string());
+        assert!(!resolved_b.enabled);
     }
 }
