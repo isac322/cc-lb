@@ -1671,6 +1671,25 @@ impl Lifecycle {
         }
     }
 
+    pub(crate) fn strip_configured_proxy_headers_from_ingress(
+        &self,
+        headers: &mut HeaderMap,
+        ingress_headers: &HeaderMap,
+        extra: &[http::HeaderName],
+    ) {
+        let view = self.dynamic_view.load();
+        for name in view
+            .principal_view
+            .strip_proxy_headers()
+            .iter()
+            .chain(extra.iter())
+        {
+            if ingress_headers.contains_key(name) {
+                headers.remove(name);
+            }
+        }
+    }
+
     fn build_websocket_request_context(
         ingress: WebSocketIngress<'_>,
         body: &Value,
@@ -3663,6 +3682,14 @@ impl Lifecycle {
         })?;
         let mut downstream_headers = headers.clone();
         strip_hop_by_hop(&mut downstream_headers);
+        for name in view
+            .principal_view
+            .strip_proxy_headers()
+            .iter()
+            .chain(auth.strip_proxy_headers().iter())
+        {
+            downstream_headers.remove(name);
+        }
         let ctx = RequestContext::builder()
             .request_id(next_request_id())
             .downstream_headers(downstream_headers)
