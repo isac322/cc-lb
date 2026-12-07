@@ -904,18 +904,18 @@ already-pinned sole candidate retains the existing preservation behavior.
 | GET | `/admin/v1/plugins/registry/{id}/references` | Bearer | None | RegistryReferencesResponse | `unknown_registry_entry` |
 | PATCH | `/admin/v1/plugins/registry/{id}` | Bearer | PatchRegistryBody | RegistryEntryResponse | `stale_revision` |
 | DELETE | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | None | None | `referenced_by`, `stale_revision` |
-| DELETE | `/admin/v1/plugins/registry/{id}?cascade=references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
+| DELETE | `/admin/v1/plugins/registry/{id}?cascade=references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision`, `audit_metadata_read_failed`, `audit_write_failed` |
 | GET | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | None | ChainListResponse | None |
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | InsertChainBody | PluginChainEntry | `conflict` |
-| POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision` |
+| POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision`, `audit_metadata_read_failed` |
 | GET | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | PluginChainEntry | `unknown_plugin_chain_entry` |
-| DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
+| DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision`, `audit_metadata_read_failed` |
 | GET | `/admin/v1/plugins/default-chains?slot={slot}` | Bearer | None | DefaultChainListResponse | None |
 | POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `duplicate_builtin_entry`, `router_chain_depth_exceeded`, `slot_singleton`, `unsupported_slot`, `unknown_registry_entry`, `conflict` |
 | PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `missing_wasm_registry_id`, `invalid_replace_precondition`, `unsupported_slot`, `unknown_registry_entry`, `slot_singleton`, `storage_conflict`, `stale_revision` |
-| POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
+| POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision`, `audit_metadata_read_failed` |
 | GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
-| DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
+| DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision`, `audit_metadata_read_failed` |
 
 #### InsertChainBody
 
@@ -934,21 +934,35 @@ already-pinned sole candidate retains the existing preservation behavior.
 
 #### ReplaceDefaultShapeBody
 
+Set the default Shape plugin when the slot is empty (`expected_entry_id` and `expected_revision` set to `null`, or both omitted):
+
 ```json
-// Set default Shape when slot is empty (both preconditions null or omitted)
 {
   "expected_entry_id": null,
   "expected_revision": null,
   "wasm_registry_id": "<PLUGIN_ID>",
   "config": {}
 }
+```
 
-// Replace or clear active Shape when slot is occupied
+Replace the active Shape plugin when the slot is occupied:
+
+```json
 {
   "expected_entry_id": "<CURRENT_DEFAULT_SHAPE_ENTRY_ID>",
   "expected_revision": 0,
-  "wasm_registry_id": "<PLUGIN_ID_OR_NULL>",
+  "wasm_registry_id": "<PLUGIN_ID>",
   "config": {}
+}
+```
+
+Clear the active Shape plugin by passing literal `null` for `wasm_registry_id`:
+
+```json
+{
+  "expected_entry_id": "<CURRENT_DEFAULT_SHAPE_ENTRY_ID>",
+  "expected_revision": 0,
+  "wasm_registry_id": null
 }
 ```
 
@@ -960,7 +974,7 @@ When replacing or clearing an occupied default Shape slot, supply both `expected
 
 `PUT /admin/v1/plugins/default-chains/shape` requires an explicit `wasm_registry_id` field: pass a UUID to set or replace the singleton Shape template, or pass explicit `null` to clear it; omitting `wasm_registry_id` returns `400 missing_wasm_registry_id`.
 
-For shared PostgreSQL deployments, deploy all upgraded replicas before editing default principal chains so every provisioning replica reads the same template table. Because database migrations are forward-only, once a new replica applies migration `0185`, restarting an older replica or rolling back against that database fails embedded SQLx migration verification with `VersionMissing`; if older replicas must remain restartable during rollout, roll out a compatible predecessor first before applying `0185`.
+Database migrations in `cc-lb` are forward-only (see [request diagnostics runbook](https://github.com/isac322/cc-lb/blob/master/docs/runbook/request-diagnostics.md)): once an upgraded replica applies PostgreSQL migration `0185`, older binaries fail embedded SQLx migration verification with `VersionMissing` if restarted or rolled back against that database. Upgrade all replicas forward-only to `0185+` before editing default principal chains on a shared PostgreSQL deployment.
 
 `GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` plus the concrete chain and warmup resources that currently reference the plugin. Use that fingerprint when intentionally deleting a referenced plugin with `?cascade=references`; stale fingerprints are rejected with `409 references_changed` so operators see a fresh impact list before removing bindings.
 

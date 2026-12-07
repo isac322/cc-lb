@@ -139,10 +139,12 @@ function DefaultRouterChainEditor({
     : null;
   const deletingEntryId = del.isPending ? (del.variables?.id ?? null) : null;
   const initialError = chain.isError && chain.data === undefined;
+  const staleRefreshError = chain.isError && chain.data !== undefined;
+  const routerWriteBlocked = isBusy || staleRefreshError;
   const loading = chain.isLoading && chain.data === undefined;
 
   const swapAndReorder = (indexA: number, indexB: number) => {
-    if (isBusy) return;
+    if (routerWriteBlocked) return;
     const itemA = entries[indexA];
     const itemB = entries[indexB];
     if (!itemA || !itemB) return;
@@ -159,7 +161,7 @@ function DefaultRouterChainEditor({
   };
 
   const addFilter = (plugin: PluginEntry) => {
-    if (isBusy) return;
+    if (routerWriteBlocked) return;
     insert.mutate(
       {
         slot: 'router',
@@ -188,7 +190,7 @@ function DefaultRouterChainEditor({
   };
 
   const removeFilter = (entry: DefaultPluginChainEntry, name: string) => {
-    if (isBusy) return;
+    if (routerWriteBlocked) return;
     const index = entries.findIndex((item) => item.id === entry.id);
     const beforeId =
       index >= 0 && index + 1 < entries.length
@@ -252,10 +254,10 @@ function DefaultRouterChainEditor({
         }}
       >
         <BasePopover.Trigger
-          disabled={isBusy}
+          disabled={routerWriteBlocked}
           className={cx(
             buttonClassName('secondary', 'sm'),
-            isBusy && 'control-disabled',
+            routerWriteBlocked && 'control-disabled',
           )}
           onClick={(e) => e.stopPropagation()}
         >
@@ -288,7 +290,7 @@ function DefaultRouterChainEditor({
                     (e) => e.wasm_registry_id === plugin.id,
                   );
                   const isInserting = insertingPluginId === plugin.id;
-                  const disabled = inChain || isBusy;
+                  const disabled = inChain || routerWriteBlocked;
                   return (
                     <button
                       key={plugin.id}
@@ -367,112 +369,134 @@ function DefaultRouterChainEditor({
           </div>
         </Card>
       ) : (
-        <Card>
-          {isBusy ? (
-            <div
-              role="status"
-              className="flex items-center gap-2 border-b border-row px-4 py-2 text-caption text-text-faint"
+        <div className="space-y-3">
+          {staleRefreshError && (
+            <Notice
+              tone="danger"
+              title="Could not refresh default router chain"
+              action={
+                <Button
+                  size="sm"
+                  disabled={chain.isFetching}
+                  onClick={() => void chain.refetch()}
+                >
+                  {chain.isFetching ? 'Retrying…' : 'Retry'}
+                </Button>
+              }
             >
-              <Spinner className="size-3" />
-              {insert.isPending
-                ? 'Adding filter...'
-                : del.isPending
-                  ? 'Removing filter...'
-                  : 'Reordering steps...'}
-            </div>
-          ) : null}
-
-          {entries.length === 0 ? (
-            <div className="px-4 py-8 text-center text-body-sm text-text-muted">
-              No default router filters — newly created principals start without
-              router filters.
-            </div>
-          ) : (
-            <ul className="divide-y divide-row">
-              {entries.map((entry, idx) => {
-                const reg = registryEntries.find(
-                  (candidate) => candidate.id === entry.wasm_registry_id,
-                );
-                const pluginName = reg?.name ?? entry.wasm_registry_id;
-                const purpose =
-                  reg?.metadata?.purpose ??
-                  reg?.description ??
-                  reg?.label ??
-                  'User-uploaded filter.';
-                return (
-                  <li
-                    key={entry.id}
-                    className="flex items-center gap-3 px-4 py-3.5 max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-0.5"
-                  >
-                    <div className="w-12 shrink-0 text-caption tabular-nums text-text-faint max-md:col-start-1 max-md:row-start-1 max-md:w-auto">
-                      Step {idx + 1}
-                    </div>
-                    <div className="min-w-0 flex-1 max-md:col-start-1 max-md:row-start-2">
-                      <div className="flex items-center gap-2">
-                        {onNavigateToPlugin && reg ? (
-                          <button
-                            type="button"
-                            className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                            onClick={() => onNavigateToPlugin(reg.id)}
-                          >
-                            {pluginName}
-                          </button>
-                        ) : reg ? (
-                          <a
-                            href={`/plugins?plugin=${reg.id}`}
-                            className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                          >
-                            {pluginName}
-                          </a>
-                        ) : (
-                          <span className="truncate text-body font-medium text-text">
-                            {pluginName}
-                          </span>
-                        )}
-                        {reg?.is_builtin ? (
-                          <Badge className="shrink-0" tone="neutral">
-                            Built-in
-                          </Badge>
-                        ) : null}
-                      </div>
-                      <div className="mt-0.5 truncate text-body-sm text-text-muted max-md:line-clamp-2 max-md:whitespace-normal">
-                        {purpose}
-                      </div>
-                    </div>
-                    <div className="flex shrink-0 items-center gap-1 max-md:col-start-2 max-md:row-span-2 max-md:row-start-1">
-                      <IconButton
-                        label="Move filter up"
-                        disabled={idx === 0 || isBusy}
-                        onClick={() => swapAndReorder(idx, idx - 1)}
-                      >
-                        <ArrowUp />
-                      </IconButton>
-                      <IconButton
-                        label="Move filter down"
-                        disabled={idx === entries.length - 1 || isBusy}
-                        onClick={() => swapAndReorder(idx, idx + 1)}
-                      >
-                        <ArrowDown />
-                      </IconButton>
-                      <IconButton
-                        label="Remove filter"
-                        className="hover:text-danger-text"
-                        disabled={isBusy}
-                        onClick={() => removeFilter(entry, pluginName)}
-                      >
-                        {deletingEntryId === entry.id ? (
-                          <Spinner className="text-danger-text" />
-                        ) : (
-                          <Trash2 />
-                        )}
-                      </IconButton>
-                    </div>
-                  </li>
-                );
-              })}
-            </ul>
+              The default router chain may have changed on the server. Reload
+              before saving another change.
+            </Notice>
           )}
-        </Card>
+          <Card>
+            {isBusy ? (
+              <div
+                role="status"
+                className="flex items-center gap-2 border-b border-row px-4 py-2 text-caption text-text-faint"
+              >
+                <Spinner className="size-3" />
+                {insert.isPending
+                  ? 'Adding filter...'
+                  : del.isPending
+                    ? 'Removing filter...'
+                    : 'Reordering steps...'}
+              </div>
+            ) : null}
+
+            {entries.length === 0 ? (
+              <div className="px-4 py-8 text-center text-body-sm text-text-muted">
+                No default router filters — newly created principals start
+                without router filters.
+              </div>
+            ) : (
+              <ul className="divide-y divide-row">
+                {entries.map((entry, idx) => {
+                  const reg = registryEntries.find(
+                    (candidate) => candidate.id === entry.wasm_registry_id,
+                  );
+                  const pluginName = reg?.name ?? entry.wasm_registry_id;
+                  const purpose =
+                    reg?.metadata?.purpose ??
+                    reg?.description ??
+                    reg?.label ??
+                    'User-uploaded filter.';
+                  return (
+                    <li
+                      key={entry.id}
+                      className="flex items-center gap-3 px-4 py-3.5 max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-0.5"
+                    >
+                      <div className="w-12 shrink-0 text-caption tabular-nums text-text-faint max-md:col-start-1 max-md:row-start-1 max-md:w-auto">
+                        Step {idx + 1}
+                      </div>
+                      <div className="min-w-0 flex-1 max-md:col-start-1 max-md:row-start-2">
+                        <div className="flex items-center gap-2">
+                          {onNavigateToPlugin && reg ? (
+                            <button
+                              type="button"
+                              className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                              onClick={() => onNavigateToPlugin(reg.id)}
+                            >
+                              {pluginName}
+                            </button>
+                          ) : reg ? (
+                            <a
+                              href={`/plugins?plugin=${reg.id}`}
+                              className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            >
+                              {pluginName}
+                            </a>
+                          ) : (
+                            <span className="truncate text-body font-medium text-text">
+                              {pluginName}
+                            </span>
+                          )}
+                          {reg?.is_builtin ? (
+                            <Badge className="shrink-0" tone="neutral">
+                              Built-in
+                            </Badge>
+                          ) : null}
+                        </div>
+                        <div className="mt-0.5 truncate text-body-sm text-text-muted max-md:line-clamp-2 max-md:whitespace-normal">
+                          {purpose}
+                        </div>
+                      </div>
+                      <div className="flex shrink-0 items-center gap-1 max-md:col-start-2 max-md:row-span-2 max-md:row-start-1">
+                        <IconButton
+                          label="Move filter up"
+                          disabled={idx === 0 || routerWriteBlocked}
+                          onClick={() => swapAndReorder(idx, idx - 1)}
+                        >
+                          <ArrowUp />
+                        </IconButton>
+                        <IconButton
+                          label="Move filter down"
+                          disabled={
+                            idx === entries.length - 1 || routerWriteBlocked
+                          }
+                          onClick={() => swapAndReorder(idx, idx + 1)}
+                        >
+                          <ArrowDown />
+                        </IconButton>
+                        <IconButton
+                          label="Remove filter"
+                          className="hover:text-danger-text"
+                          disabled={routerWriteBlocked}
+                          onClick={() => removeFilter(entry, pluginName)}
+                        >
+                          {deletingEntryId === entry.id ? (
+                            <Spinner className="text-danger-text" />
+                          ) : (
+                            <Trash2 />
+                          )}
+                        </IconButton>
+                      </div>
+                    </li>
+                  );
+                })}
+              </ul>
+            )}
+          </Card>
+        </div>
       )}
     </Section>
   );

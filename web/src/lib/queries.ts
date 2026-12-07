@@ -1815,7 +1815,8 @@ export function useDeletePlugin() {
         headers,
       });
     },
-    onSuccess: async (_data, vars) => {
+    onSettled: async (_data, err, vars) => {
+      if (err && !isCommittedWriteAuditError(err)) return;
       const invalidations = [
         qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
       ];
@@ -1919,12 +1920,20 @@ function invalidateDefaultPluginChain(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: ['plugin-references'] }),
   ]);
 }
+function isCommittedWriteAuditError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 500 &&
+    (err.code === 'audit_write_failed' ||
+      err.code === 'audit_metadata_read_failed')
+  );
+}
 function isDefaultChainStaleError(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
   if (err.status === 404 || err.status === 409 || err.status === 412) {
     return true;
   }
-  if (err.status === 500 && err.code === 'audit_write_failed') {
+  if (isCommittedWriteAuditError(err)) {
     return true;
   }
   return (

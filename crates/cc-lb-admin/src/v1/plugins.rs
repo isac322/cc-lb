@@ -1849,13 +1849,21 @@ async fn audit_committed_change(
     }
 }
 
-/// Returns the error of a failed post-commit read after rebuilding the serving
-/// view, because the domain change it follows has already committed.
+/// Returns a distinct committed-write error when a post-commit audit metadata
+/// lookup fails after rebuilding the serving view, so clients refresh state
+/// before retrying.
 async fn post_commit_storage_error(
     state: &AdminState,
     storage_error_value: StorageError,
 ) -> axum::response::Response {
-    let response = storage_error(storage_error_value);
+    tracing::error!(
+        error = %storage_error_value,
+        "admin v1 plugin post-commit audit metadata lookup failed"
+    );
+    let response = error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "audit_metadata_read_failed",
+    );
     if let Err(error) = super::apply_dynamic_view_after_mutation(state).await {
         tracing::error!(
             error = %error,
