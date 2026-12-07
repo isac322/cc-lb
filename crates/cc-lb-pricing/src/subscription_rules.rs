@@ -43,12 +43,12 @@ use crate::UsdPerMillion;
 /// pricing rules apply on top of the dynamic network catalog.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum PricingContext {
-    /// API-key, Vertex, Gemini, Anthropic, or unspecified upstream: uses pure
-    /// dynamic catalog rates without OpenAI subscription overrides.
+    /// API-key, xAI (`xai_api_key`/`xai_oauth`), Vertex, Gemini, Anthropic, or
+    /// unspecified upstream: uses dynamic catalog rates (and provider-reported
+    /// `cost_in_usd_ticks` fallback on catalog miss) without OpenAI
+    /// subscription overrides.
     #[default]
     Api,
-    /// No catalog or cost conversion is available for this provider.
-    Unpriced,
     /// OpenAI OAuth / ChatGPT subscription upstream (`openai_oauth`).
     OpenaiSubscription {
         /// Whether this turn drew from included plan quota or overage credits.
@@ -73,8 +73,6 @@ impl PricingContext {
     ) -> Self {
         match kind {
             cc_lb_storage_api::UpstreamKind::OpenaiOauth => Self::OpenaiSubscription { funding },
-            cc_lb_storage_api::UpstreamKind::XaiApiKey
-            | cc_lb_storage_api::UpstreamKind::XaiOauth => Self::Unpriced,
             _ => Self::Api,
         }
     }
@@ -83,12 +81,6 @@ impl PricingContext {
         match label {
             Some(kind) if kind.eq_ignore_ascii_case("openai_oauth") => {
                 Self::OpenaiSubscription { funding }
-            }
-            Some(kind)
-                if kind.eq_ignore_ascii_case("xai_api_key")
-                    || kind.eq_ignore_ascii_case("xai_oauth") =>
-            {
-                Self::Unpriced
             }
             _ => Self::Api,
         }
@@ -300,6 +292,19 @@ mod tests {
             PricingContext::from_upstream_kind_label(Some("openai_api_key"), None),
             PricingContext::Api
         );
+        for kind in [
+            cc_lb_storage_api::UpstreamKind::XaiApiKey,
+            cc_lb_storage_api::UpstreamKind::XaiOauth,
+        ] {
+            assert_eq!(
+                PricingContext::from_upstream_kind(kind, None),
+                PricingContext::Api
+            );
+            assert_eq!(
+                PricingContext::from_upstream_kind_label(Some(kind.as_str()), None),
+                PricingContext::Api
+            );
+        }
         assert!(PricingContext::openai_subscription(None).uses_included_usage_multipliers());
         assert!(
             PricingContext::openai_subscription(Some(RequestFunding::IncludedEstimated))

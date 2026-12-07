@@ -147,15 +147,27 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
         cache_write_12h_micros: None,
         total_micros: 0,
         pricing_status: PricingStatus::Known,
+        total_only: false,
     };
     let add_opt = |acc: &mut Option<i64>, add: Option<i64>| {
         if let Some(value) = add {
             *acc = Some(acc.unwrap_or_default().saturating_add(value));
         }
     };
+    let mut all_slices_catalog_priced = true;
+    let mut total_ticks: Option<u128> = Some(0);
     for slice in slices {
+        if slice.cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid) {
+            return ComputedCostBreakdown::unknown();
+        }
+        total_ticks = total_ticks
+            .zip(slice.provider_cost_usd_ticks)
+            .map(|(acc, ticks)| acc.saturating_add(u128::from(ticks)));
+        if !all_slices_catalog_priced {
+            continue;
+        }
         let slice_context = match pricing_context {
-            PricingContext::Api | PricingContext::Unpriced => pricing_context,
+            PricingContext::Api => pricing_context,
             PricingContext::OpenaiSubscription { .. } => PricingContext::OpenaiSubscription {
                 funding: slice.funding,
             },
@@ -180,7 +192,8 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
             slice_context,
         );
         if slice_cost.pricing_status == PricingStatus::Unknown {
-            return ComputedCostBreakdown::unknown();
+            all_slices_catalog_priced = false;
+            continue;
         }
         total.input_micros = total.input_micros.saturating_add(slice_cost.input_micros);
         total.output_micros = total.output_micros.saturating_add(slice_cost.output_micros);
@@ -204,7 +217,13 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
         );
         total.total_micros = total.total_micros.saturating_add(slice_cost.total_micros);
     }
-    total
+    if all_slices_catalog_priced {
+        total
+    } else if let Some(ticks) = total_ticks {
+        ComputedCostBreakdown::known_total_only(xai_ticks_to_micros_usd_u128(ticks))
+    } else {
+        ComputedCostBreakdown::unknown()
+    }
 }
 
 /// Prices each upstream call slice independently against a single catalog snapshot.
@@ -236,13 +255,15 @@ pub fn compute_usage_snapshot_cost_with_context(
     usage_present: bool,
     pricing_context: PricingContext,
 ) -> ComputedCostBreakdown {
-    if usage_present
-        && usage.cache_write_evidence != Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
-        && !usage.pricing_slices.is_empty()
+    if !usage_present
+        || usage.cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid)
     {
+        return ComputedCostBreakdown::unknown();
+    }
+    if !usage.pricing_slices.is_empty() {
         return compute_usage_slices_cost(model, &usage.pricing_slices, pricing_context);
     }
-    compute_usage_fields_cost(
+    let breakdown = compute_usage_fields_cost(
         model,
         usage.input_tokens,
         usage.output_tokens,
@@ -259,7 +280,15 @@ pub fn compute_usage_snapshot_cost_with_context(
         usage.service_tier.as_deref(),
         usage_present,
         pricing_context,
-    )
+    );
+    if breakdown.pricing_status == PricingStatus::Known {
+        return breakdown;
+    }
+    usage
+        .provider_cost_usd_ticks
+        .map(xai_ticks_to_micros_usd)
+        .map(ComputedCostBreakdown::known_total_only)
+        .unwrap_or_else(ComputedCostBreakdown::unknown)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -447,6 +476,10 @@ pub struct ComputedCostBreakdown {
     pub cache_write_12h_micros: Option<i64>,
     pub total_micros: i64,
     pub pricing_status: PricingStatus,
+    /// True when only the total cost is known (e.g. converted from xAI
+    /// `usage.cost_in_usd_ticks` for an unlisted model without per-component rates).
+    #[serde(default)]
+    pub total_only: bool,
 }
 
 impl ComputedCostBreakdown {
@@ -462,13 +495,45 @@ impl ComputedCostBreakdown {
             cache_write_12h_micros: None,
             total_micros: 0,
             pricing_status: PricingStatus::Unknown,
+            total_only: false,
         }
     }
+
+    pub const fn known_total_only(total_micros: i64) -> Self {
+        Self {
+            input_micros: 0,
+            output_micros: 0,
+            cache_creation_5m_micros: 0,
+            cache_creation_1h_micros: 0,
+            cache_read_micros: 0,
+            cache_write_micros: None,
+            cache_write_30m_micros: None,
+            cache_write_12h_micros: None,
+            total_micros,
+            pricing_status: PricingStatus::Known,
+            total_only: true,
+        }
+    }
+}
+
+/// Converts xAI `usage.cost_in_usd_ticks` (`1 USD = 10_000_000_000 ticks`,
+/// `1 micro-USD = 10_000 ticks`) into integer micro-USD rounded half-up.
+pub fn xai_ticks_to_micros_usd(ticks: u64) -> i64 {
+    xai_ticks_to_micros_usd_u128(u128::from(ticks))
+}
+
+fn xai_ticks_to_micros_usd_u128(ticks: u128) -> i64 {
+    let rounded = ticks.saturating_add(5_000) / 10_000;
+    i64::try_from(rounded).unwrap_or(i64::MAX)
 }
 
 impl From<ComputedCostBreakdown> for cc_lb_request_log::CostBreakdown {
     fn from(breakdown: ComputedCostBreakdown) -> Self {
         match breakdown.pricing_status {
+            PricingStatus::Known if breakdown.total_only => Self {
+                total_micros: Some(breakdown.total_micros),
+                ..Self::default()
+            },
             PricingStatus::Known => Self {
                 total_micros: Some(breakdown.total_micros),
                 input_micros: Some(breakdown.input_micros),
@@ -540,12 +605,24 @@ impl CatalogSnapshot {
             status: CatalogStatus::CostDisabled,
         }
     }
+    pub(crate) fn lookup_model_entry<'a>(
+        &'a self,
+        model: &str,
+    ) -> Option<(&'a String, &'a Pricing)> {
+        self.models.get_key_value(model).or_else(|| {
+            let normalized = normalize_model_id(model);
+            self.models.get_key_value(&normalized).or_else(|| {
+                (!normalized.contains('/'))
+                    .then(|| self.models.get_key_value(&format!("xai/{normalized}")))
+                    .flatten()
+            })
+        })
+    }
+
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {
         let mut pricing = self
-            .models
-            .get(model)
-            .or_else(|| self.models.get(&normalize_model_id(model)))
-            .cloned()?;
+            .lookup_model_entry(model)
+            .map(|(_, pricing)| pricing.clone())?;
         let tier = canonical_service_tier(service_tier);
         let resolved = resolve_tier_rate(&pricing, tier.as_deref());
         pricing.input_per_million_usd = resolved.input_per_million_usd;
@@ -575,11 +652,7 @@ impl CatalogSnapshot {
         model: &str,
         service_tier: Option<&str>,
     ) -> bool {
-        let Some((model_key, _)) = self
-            .models
-            .get_key_value(model)
-            .or_else(|| self.models.get_key_value(&normalize_model_id(model)))
-        else {
+        let Some((model_key, _)) = self.lookup_model_entry(model) else {
             return false;
         };
         let tier = canonical_service_tier(service_tier);
@@ -593,10 +666,7 @@ impl CatalogSnapshot {
         model: &str,
         service_tier: Option<&str>,
     ) -> Option<BaseCacheRates<'a>> {
-        let (model_key, pricing) = self
-            .models
-            .get_key_value(model)
-            .or_else(|| self.models.get_key_value(&normalize_model_id(model)))?;
+        let (model_key, pricing) = self.lookup_model_entry(model)?;
         let tier = canonical_service_tier(service_tier);
         let rate = resolve_tier_rate(pricing, tier.as_deref());
         let cache_creation_5m_per_million_usd = resolve_optional_price(
@@ -1163,15 +1233,8 @@ fn resolve_admission_rates_for_context<T>(
     use_image_rates: bool,
     compute_gross_input: impl FnOnce(Option<&BTreeMap<u64, ThresholdBand>>) -> (T, u64),
 ) -> Option<ResolvedAdmissionRates<T>> {
-    if pricing_context == PricingContext::Unpriced {
-        return None;
-    }
     let normalized = normalize_model_id(model);
-    let Some((model_key, base_pricing)) = snapshot
-        .models
-        .get_key_value(model)
-        .or_else(|| snapshot.models.get_key_value(&normalized))
-    else {
+    let Some((model_key, base_pricing)) = snapshot.lookup_model_entry(model) else {
         record_missing_price_field(&normalized, "model");
         return None;
     };
@@ -1273,6 +1336,7 @@ pub fn normalize_model_id(model: &str) -> String {
         .strip_prefix("openai/")
         .or_else(|| model.strip_prefix("google/"))
         .or_else(|| model.strip_prefix("models/"))
+        .or_else(|| model.strip_prefix("xai/"))
         .unwrap_or(model);
     match model {
         "claude-opus-4-8-20250514" => "claude-opus-4-8".to_owned(),
@@ -1712,6 +1776,130 @@ mod tests {
             + breakdown.cache_creation_1h_micros
             + breakdown.cache_read_micros;
         assert_eq!(breakdown.total_micros, expected_sum);
+    }
+
+    #[test]
+    fn xai_namespace_lookup_and_ticks_fallback_behave_cleanly() {
+        let _guard = GLOBAL_TEST_LOCK.lock().expect("global catalog test lock");
+        assert_eq!(normalize_model_id("xai/grok-4.7"), "grok-4.7");
+        let snap = crate::catalog_parser::parse_litellm_json(
+            br#"{
+                "xai/grok-4.7": {
+                    "input_cost_per_token": 0.000002,
+                    "output_cost_per_token": 0.000006,
+                    "cache_read_input_token_cost": 0.0000005,
+                    "input_cost_per_token_above_200k_tokens": 0.000004,
+                    "output_cost_per_token_above_200k_tokens": 0.000012,
+                    "cache_read_input_token_cost_above_200k_tokens": 0.000001,
+                    "litellm_provider": "xai",
+                    "mode": "chat"
+                }
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("valid xai catalog entry");
+        global_catalog().install_snapshot(snap.clone());
+
+        assert!(snap.lookup("grok-4.7", Some("default")).is_some());
+        assert!(snap.has_routing_cache_threshold_bands("grok-4.7", Some("default")));
+        assert!(
+            resolve_admission_rates_for_context(
+                &snap,
+                "grok-4.7",
+                Some("default"),
+                PricingContext::Api,
+                false,
+                |_| ((), 0),
+            )
+            .is_some()
+        );
+
+        let listed = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 65,
+            output_tokens: 32,
+            cache_read_input_tokens: 1152,
+            service_tier: Some("default".to_owned()),
+            provider_cost_usd_ticks: Some(9_999_999),
+            ..Default::default()
+        };
+        let listed_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7",
+            &listed,
+            true,
+            PricingContext::Api,
+        );
+        assert_eq!(listed_cost.pricing_status, PricingStatus::Known);
+        assert!(!listed_cost.total_only);
+        assert_eq!(listed_cost.input_micros, 130);
+        assert_eq!(listed_cost.cache_read_micros, 576);
+        assert_eq!(listed_cost.output_micros, 192);
+        assert_eq!(listed_cost.total_micros, 898);
+
+        assert_eq!(xai_ticks_to_micros_usd(0), 0);
+        assert_eq!(xai_ticks_to_micros_usd(8_980_000), 898);
+        assert_eq!(xai_ticks_to_micros_usd(20_360_000), 2036);
+        assert_eq!(xai_ticks_to_micros_usd(14_999), 1);
+        assert_eq!(xai_ticks_to_micros_usd(15_000), 2);
+
+        let unlisted = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 100,
+            output_tokens: 20,
+            provider_cost_usd_ticks: Some(20_360_000),
+            ..Default::default()
+        };
+        let fallback_cost = compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &unlisted,
+            true,
+            PricingContext::Api,
+        );
+        assert_eq!(fallback_cost, ComputedCostBreakdown::known_total_only(2036));
+        let log_breakdown = cc_lb_request_log::CostBreakdown::from(fallback_cost);
+        assert_eq!(log_breakdown.total_micros, Some(2036));
+        assert_eq!(log_breakdown.input_micros, None);
+        assert_eq!(log_breakdown.output_micros, None);
+        assert_eq!(log_breakdown.cache_read_micros, None);
+
+        let invalid_cache = cc_lb_lifecycle::UsageSnapshot {
+            cache_write_evidence: Some(cc_lb_request_log::RequestCacheEvidence::Invalid),
+            ..unlisted.clone()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7-build-fast",
+                &invalid_cache,
+                true,
+                PricingContext::Api,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        let fanout_slices = cc_lb_lifecycle::UsageSnapshot {
+            pricing_slices: vec![
+                cc_lb_lifecycle::UsagePricingSlice {
+                    input_tokens: 10,
+                    output_tokens: 5,
+                    provider_cost_usd_ticks: Some(1_000_000),
+                    ..Default::default()
+                },
+                cc_lb_lifecycle::UsagePricingSlice {
+                    input_tokens: 20,
+                    output_tokens: 10,
+                    provider_cost_usd_ticks: Some(2_000_000),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7-build-fast",
+                &fanout_slices,
+                true,
+                PricingContext::Api,
+            ),
+            ComputedCostBreakdown::known_total_only(300)
+        );
     }
 }
 

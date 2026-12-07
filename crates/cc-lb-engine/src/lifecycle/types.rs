@@ -1115,6 +1115,7 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         cache_write_input_tokens_12h: u.cache_write_input_tokens_12h,
         service_tier: u.service_tier.clone(),
         funding: u.funding,
+        provider_cost_usd_ticks: u.provider_cost_usd_ticks,
     }
 }
 
@@ -1187,6 +1188,10 @@ pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<Usa
         combined.cache_write_evidence =
             merge_fanout_evidence(combined.cache_write_evidence, call.cache_write_evidence);
     }
+    combined.provider_cost_usd_ticks = calls.iter().try_fold(0u64, |acc, call| {
+        call.provider_cost_usd_ticks
+            .map(|ticks| acc.saturating_add(ticks))
+    });
     Some(combined)
 }
 
@@ -1625,6 +1630,7 @@ pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapsh
         service_tier: u.service_tier.clone(),
         iterations: u.iterations.clone(),
         pricing_slices: u.pricing_slices.clone(),
+        provider_cost_usd_ticks: u.provider_cost_usd_ticks,
     }
 }
 

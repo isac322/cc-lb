@@ -207,15 +207,8 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     service_tier: Option<&str>,
     pricing_context: PricingContext,
 ) -> Option<ComputedCostBreakdown> {
-    if pricing_context == PricingContext::Unpriced {
-        return None;
-    }
     let normalized = normalize_model_id(model);
-    let Some((model_key, pricing)) = snapshot
-        .models
-        .get_key_value(model)
-        .or_else(|| snapshot.models.get_key_value(&normalized))
-    else {
+    let Some((model_key, pricing)) = snapshot.lookup_model_entry(model) else {
         record_missing_price_field(&normalized, "model");
         return None;
     };
@@ -438,6 +431,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         cache_write_12h_micros: write_12h_i,
         total_micros: total,
         pricing_status: PricingStatus::Known,
+        total_only: false,
     })
 }
 
@@ -588,16 +582,29 @@ mod tests {
             cc_lb_storage_api::UpstreamKind::XaiApiKey,
             cc_lb_storage_api::UpstreamKind::XaiOauth,
         ] {
-            assert_eq!(
-                crate::compute_usage_snapshot_cost_with_context(
-                    "gpt-6.1-sol",
-                    &usage,
-                    true,
-                    PricingContext::from_upstream_kind_label(Some(kind.as_str()), None),
-                ),
-                ComputedCostBreakdown::unknown(),
+            let xai_cost = crate::compute_usage_snapshot_cost_with_context(
+                "gpt-6.1-sol",
+                &usage,
+                true,
+                PricingContext::from_upstream_kind_label(Some(kind.as_str()), None),
             );
+            assert_eq!(xai_cost.pricing_status, PricingStatus::Known);
+            assert!(!xai_cost.total_only);
+            assert!(xai_cost.total_micros > 0);
         }
+        let unlisted_with_ticks = UsageSnapshot {
+            input_tokens: 1024,
+            output_tokens: 16,
+            provider_cost_usd_ticks: Some(20_360_000),
+            ..UsageSnapshot::default()
+        };
+        let fallback_cost = crate::compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &unlisted_with_ticks,
+            true,
+            PricingContext::from_upstream_kind(cc_lb_storage_api::UpstreamKind::XaiOauth, None),
+        );
+        assert_eq!(fallback_cost, ComputedCostBreakdown::known_total_only(2036));
     }
     use crate::{
         CatalogSnapshot, CatalogStatus, GLOBAL_TEST_LOCK, LocalCacheInputEstimate, Pricing,

@@ -5235,29 +5235,15 @@ impl ResponsesWebSocketGateway {
                     .then_some(turn.matched_funding)
                     .flatten();
                     cc_lb_pricing::PricingContext::openai_subscription(matched_funding)
-                } else if self.is_xai() {
-                    cc_lb_pricing::PricingContext::Unpriced
                 } else {
                     cc_lb_pricing::PricingContext::Api
                 };
-                let cost =
-                    cc_lb_pricing::virtual_cost_micros_full_with_context_and_provider_writes_for_context(
-                        &turn.prepared.model,
-                        usage.input_tokens,
-                        usage.output_tokens,
-                        usage.input_image_tokens.unwrap_or(0),
-                        usage.output_image_tokens.unwrap_or(0),
-                        usage.cache_creation_input_tokens,
-                        usage.cache_creation_input_tokens_5m,
-                        usage.cache_creation_input_tokens_1h,
-                        usage.cache_read_input_tokens,
-                        usage.cache_write_input_tokens,
-                        usage.cache_write_input_tokens_30m,
-                        usage.cache_write_input_tokens_12h,
-                        usage.service_tier.as_deref(),
-                        pricing_context,
-                    )
-                    .unwrap_or_else(cc_lb_pricing::ComputedCostBreakdown::unknown);
+                let cost = cc_lb_pricing::compute_usage_snapshot_cost_with_context(
+                    &turn.prepared.model,
+                    &usage_snapshot(usage.clone()),
+                    true,
+                    pricing_context,
+                );
                 engine.reconcile(
                     reservation,
                     usage.input_tokens,
@@ -6686,6 +6672,7 @@ fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
         service_tier: usage.service_tier,
         iterations: usage.iterations,
         pricing_slices: usage.pricing_slices,
+        provider_cost_usd_ticks: usage.provider_cost_usd_ticks,
     }
 }
 

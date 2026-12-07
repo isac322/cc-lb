@@ -198,7 +198,7 @@ Responses WebSocket handshakes follow the same policy as OpenAI WebSockets. cc-l
 
 API-key preflight and recheck probe `/v1/models`, then send a minimal `/v1/responses` request with `store: false`. A spending-limit `403` or a `429` reporting zero requests per minute on `api.x.ai` means the key is not funded there.
 
-Metrics and dashboard filters label this provider `xai`. cc-lb records standard request and token rate-limit headers when present. Token-bearing requests are `Unpriced`: cc-lb has no xAI pricing catalog and does not convert `cost_in_usd_ticks`.
+Metrics and dashboard filters label this provider `xai`. cc-lb records standard request and token rate-limit headers when present. For cost calculation, cc-lb resolves xAI models against the LiteLLM price catalog (`xai/<model>` or bare model name) for API-equivalent virtual cost and component breakdowns, and falls back to `usage.cost_in_usd_ticks` (`1e-10` USD per tick) as a total-only cost when a model (such as `grok-4.7-build-fast`) is absent from the catalog.
 
 For `xai_oauth`, cc-lb reads the Grok subscription plan, account, team, and billing data when you connect or reconnect an account and on the OAuth usage poll schedule (every 60 seconds by default). These reads use the Grok CLI auxiliary host even when inference uses `api.x.ai`. An upstream with another custom host uses that host for the auxiliary reads. The requests run outside the proxy request path.
 
