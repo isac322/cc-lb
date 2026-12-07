@@ -395,6 +395,7 @@ impl ResponsesDispatchTimings {
 pub(crate) struct WebSocketPluginRequest {
     pub frame: Bytes,
     pub headers: HeaderMap,
+    pub provenance_headers: HeaderMap,
     pub context: ResponseTransformContext,
     pub oauth_compat: bool,
     pub echo_metadata: Option<Value>,
@@ -924,6 +925,7 @@ pub struct PreparedWsConnectJob {
     turn_id: u64,
     candidate: WebSocketCandidate,
     ingress_headers: HeaderMap,
+    provenance_headers: HeaderMap,
     strip_proxy_headers: Arc<[http::HeaderName]>,
     sign_headers: HeaderMap,
     query: Option<String>,
@@ -1002,11 +1004,13 @@ impl PreparedWsConnectJob {
                 )
                 .await?;
         }
+        let extra_sets: [&[http::HeaderName]; 2] =
+            [&self.strip_proxy_headers, auth.strip_proxy_headers()];
         let mut sign_headers = self.sign_headers;
         self.lifecycle.strip_configured_proxy_headers_from_ingress(
             &mut sign_headers,
-            &self.ingress_headers,
-            &self.strip_proxy_headers,
+            &self.provenance_headers,
+            &extra_sets,
         );
         let (url, mut headers, signer, prepare_signer_ms, sign_ms) = self
             .lifecycle
@@ -1020,8 +1024,8 @@ impl PreparedWsConnectJob {
             .await?;
         self.lifecycle.strip_configured_proxy_headers_from_ingress(
             &mut headers,
-            &self.ingress_headers,
-            &self.strip_proxy_headers,
+            &self.provenance_headers,
+            &extra_sets,
         );
         Ok(SignedWsConnection {
             url,
@@ -2502,7 +2506,7 @@ impl ResponsesWebSocketGateway {
             )
         };
         self.prepare_plugin_request(dispatch.turn_id, candidate.upstream_id)?;
-        let sign_headers = self
+        let (sign_headers, provenance_headers) = self
             .turns
             .get(&dispatch.turn_id)
             .and_then(|turn| turn.plugin_request.as_ref())
@@ -2511,16 +2515,17 @@ impl ResponsesWebSocketGateway {
                     let mut fallback = self.headers.clone();
                     self.lifecycle
                         .strip_ingress_headers_with_extra(&mut fallback, &self.strip_proxy_headers);
-                    fallback
+                    (fallback.clone(), fallback)
                 },
                 |(_, request)| {
+                    let extra_sets: [&[http::HeaderName]; 1] = [&self.strip_proxy_headers];
                     let mut shaped = request.headers.clone();
                     self.lifecycle.strip_configured_proxy_headers_from_ingress(
                         &mut shaped,
-                        &self.headers,
-                        &self.strip_proxy_headers,
+                        &request.provenance_headers,
+                        &extra_sets,
                     );
-                    shaped
+                    (shaped, request.provenance_headers.clone())
                 },
             );
         Ok(PreparedWsConnectJob {
@@ -2528,6 +2533,7 @@ impl ResponsesWebSocketGateway {
             turn_id: dispatch.turn_id,
             candidate: candidate.clone(),
             ingress_headers: self.headers.clone(),
+            provenance_headers,
             strip_proxy_headers: Arc::clone(&self.strip_proxy_headers),
             sign_headers,
             query: self.query.clone(),
@@ -8935,6 +8941,7 @@ pub(crate) mod tests {
                 WebSocketPluginRequest {
                     frame: Bytes::new(),
                     headers: HeaderMap::new(),
+                    provenance_headers: HeaderMap::new(),
                     context: ResponseTransformContext {
                         principal: cc_lb_domain::Principal {
                             id: DIRECT_PRINCIPAL.to_owned(),
@@ -9133,6 +9140,7 @@ pub(crate) mod tests {
             WebSocketPluginRequest {
                 frame: Bytes::new(),
                 headers: HeaderMap::new(),
+                provenance_headers: HeaderMap::new(),
                 context: ResponseTransformContext {
                     principal: cc_lb_domain::Principal {
                         id: DIRECT_PRINCIPAL.to_owned(),
@@ -16435,6 +16443,7 @@ pub(crate) mod tests {
                 WebSocketPluginRequest {
                     frame: plugin_req_bytes,
                     headers: HeaderMap::new(),
+                    provenance_headers: HeaderMap::new(),
                     context: ResponseTransformContext {
                         principal: cc_lb_domain::Principal {
                             id: auth_drop.principal_id().to_owned(),
@@ -21308,10 +21317,17 @@ pub(crate) mod tests {
                 _principal: &cc_lb_domain::Principal,
                 builder: &mut cc_lb_upstream::ShapedRequestBuilder,
             ) -> Result<cc_lb_upstream::ShapedRequest, cc_lb_upstream::DialectError> {
+                assert!(
+                    context
+                        .downstream_headers
+                        .get("cf-access-client-id")
+                        .is_none(),
+                    "ingress cf-* headers must already be stripped before dialect shaping"
+                );
                 let mut out_headers = context.downstream_headers.clone();
-                out_headers.append(
+                out_headers.insert(
                     "cf-access-client-id",
-                    http::HeaderValue::from_static("plugin-client-id"),
+                    http::HeaderValue::from_static("shared-plugin-client-id"),
                 );
                 out_headers.insert(
                     "cf-access-client-secret",
@@ -21395,12 +21411,16 @@ pub(crate) mod tests {
             http::HeaderValue::from_static("old-secret"),
         );
         client_headers.insert(
+            "x-reauth-only-iap-jwt",
+            http::HeaderValue::from_static("reauth-secret"),
+        );
+        client_headers.insert(
             "x-during-sign-iap-jwt",
             http::HeaderValue::from_static("sign-secret"),
         );
         client_headers.insert(
             "cf-access-client-id",
-            http::HeaderValue::from_static("spoofed-client-id"),
+            http::HeaderValue::from_static("shared-plugin-client-id"),
         );
 
         let auth = crate::authenticate_first(&authn, &client_headers, &view_v1)
@@ -21423,6 +21443,27 @@ pub(crate) mod tests {
                 true,
                 vec!["*".to_owned()],
                 Vec::new(),
+                chains.clone(),
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![http::header::HeaderName::from_static(
+                    "x-reauth-only-iap-jwt",
+                )],
+                2,
+            ),
+        );
+        let dynamic_v2 = DynamicViewBuilder::new(1)
+            .signer_factory(signer_factory.clone())
+            .principal_view(view_v2)
+            .upstream_records(vec![upstream.clone()])
+            .build();
+        let view_v3 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
                 chains,
             )
             .with_proxy_headers(
@@ -21431,19 +21472,19 @@ pub(crate) mod tests {
                     http::header::HeaderName::from_static("x-during-sign-iap-jwt"),
                     http::header::HeaderName::from_static("cf-access-client-id"),
                 ],
-                2,
+                3,
             ),
         );
-        let dynamic_v2 = DynamicViewBuilder::new(1)
+        let dynamic_v3 = DynamicViewBuilder::new(2)
             .signer_factory(signer_factory)
-            .principal_view(view_v2)
+            .principal_view(view_v3)
             .upstream_records(vec![upstream])
             .build();
-        *pending_swap.lock().expect("pending_swap lock") = Some((Arc::clone(&holder), dynamic_v2));
+        *pending_swap.lock().expect("pending_swap lock") = Some((Arc::clone(&holder), dynamic_v3));
 
         let lifecycle = Arc::new(Lifecycle::new_with_dynamic_view(
             authn,
-            holder,
+            Arc::clone(&holder),
             Arc::new(UnusedDispatcher),
             crate::LifecycleConfig::default(),
             clock,
@@ -21463,8 +21504,13 @@ pub(crate) mod tests {
             .begin_connection_prepare(&dispatch, &candidate)
             .expect("begin_connection_prepare succeeds");
 
+        // Publish view_v2 so job.run() reauthentication captures x-reauth-only-iap-jwt before
+        // async signing swaps to view_v3 (which drops x-reauth-only-iap-jwt and adds cf-access-client-id).
+        holder.store(dynamic_v2);
+
         let signed = job.run().await.expect("job.run succeeds");
         assert!(signed.headers.get("x-old-iap-jwt").is_none());
+        assert!(signed.headers.get("x-reauth-only-iap-jwt").is_none());
         assert!(signed.headers.get("x-during-sign-iap-jwt").is_none());
         let client_ids: Vec<&str> = signed
             .headers
@@ -21474,8 +21520,8 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(
             client_ids,
-            vec!["plugin-client-id"],
-            "ingress spoofed value must be stripped while plugin-generated credential survives even when cf-access-client-id is configured"
+            vec!["shared-plugin-client-id"],
+            "plugin-generated credential equal in value to stripped ingress header must survive even when cf-access-client-id is configured"
         );
         assert_eq!(
             signed

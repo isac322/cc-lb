@@ -1674,24 +1674,24 @@ impl Lifecycle {
     pub(crate) fn strip_configured_proxy_headers_from_ingress(
         &self,
         headers: &mut HeaderMap,
-        ingress_headers: &HeaderMap,
-        extra: &[http::HeaderName],
+        provenance_headers: &HeaderMap,
+        extra_sets: &[&[http::HeaderName]],
     ) {
         let view = self.dynamic_view.load();
         for name in view
             .principal_view
             .strip_proxy_headers()
             .iter()
-            .chain(extra.iter())
+            .chain(extra_sets.iter().flat_map(|set| set.iter()))
         {
-            if !ingress_headers.contains_key(name) {
+            if !provenance_headers.contains_key(name) {
                 continue;
             }
             let retained: Vec<http::HeaderValue> = headers
                 .get_all(name)
                 .iter()
                 .filter(|val| {
-                    !ingress_headers
+                    !provenance_headers
                         .get_all(name)
                         .iter()
                         .any(|orig| orig == *val)
@@ -3516,6 +3516,7 @@ impl Lifecycle {
             view.principal_view.strip_proxy_headers(),
         );
         strip_ingress_proxy_headers_with_extra(&mut downstream_headers, auth.strip_proxy_headers());
+        let provenance_headers = downstream_headers.clone();
         // BuiltinAuthn authenticates managed cc-lb keys, not provider keys or
         // OAuth subjects. Human/machine/admin is a separate storage taxonomy.
         let principal = Principal {
@@ -3571,6 +3572,7 @@ impl Lifecycle {
             echo_metadata,
             frame,
             headers,
+            provenance_headers,
             oauth_compat,
             sent_service_tier,
             context: ResponseTransformContext {
