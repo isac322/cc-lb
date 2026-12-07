@@ -1283,8 +1283,8 @@ async fn verify_default_registry_entry_and_slot_in_tx(
         .await?
         .is_none()
     {
-        return Err(StorageError::PluginRegistryConflict {
-            message: "unknown plugin registry entry".to_owned(),
+        return Err(StorageError::PluginRegistryNotFound {
+            id: wasm_registry_id,
         });
     }
     let supported = if wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {

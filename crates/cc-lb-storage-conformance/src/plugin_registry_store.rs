@@ -2141,7 +2141,7 @@ pub async fn replace_default_principal_shape_is_atomic_on_storage<S: PluginRegis
         .expect("set shape entry");
     ensure!(first.wasm_registry_id == plugin_a.id);
 
-    // Failed replacement with unknown registry preserves existing active shape.
+    // Failed replacement with unknown registry rejects with PluginRegistryNotFound and preserves existing shape.
     let missing_err = storage
         .replace_default_principal_shape(cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput {
             expected_entry_id: Some(first.id),
@@ -2150,7 +2150,22 @@ pub async fn replace_default_principal_shape_is_atomic_on_storage<S: PluginRegis
             config: json!({}),
         })
         .await;
-    ensure!(missing_err.is_err());
+    ensure!(matches!(
+        missing_err,
+        Err(StorageError::PluginRegistryNotFound { .. })
+    ));
+    let missing_insert_err = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP,
+            wasm_registry_id: Uuid::new_v4(),
+            config: json!({}),
+        })
+        .await;
+    ensure!(matches!(
+        missing_insert_err,
+        Err(StorageError::PluginRegistryNotFound { .. })
+    ));
     let still_first = storage
         .list_default_principal_chain(PluginSlotKind::Shape)
         .await?;

@@ -1323,8 +1323,8 @@ async fn verify_registry_and_blob_in_tx(
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)?
-    .ok_or_else(|| StorageError::PluginRegistryConflict {
-        message: "unknown plugin registry entry".to_owned(),
+    .ok_or_else(|| StorageError::PluginRegistryNotFound {
+        id: wasm_registry_id,
     })?;
     let sha: Vec<u8> = row.try_get("sha256").map_err(map_sqlx_error)?;
     let supported_slots: Vec<String> = row.try_get("supported_slots").map_err(map_sqlx_error)?;
@@ -1468,32 +1468,31 @@ pub(crate) async fn seed_default_principal_chains_in_tx(
     principal_id: Uuid,
 ) -> StorageResult<()> {
     const MAX_TEMPLATE_SNAPSHOT_ATTEMPTS: usize = 16;
+    sqlx::query("SAVEPOINT cclb_seed_default_chain")
+        .execute(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
     let mut parsed_rows = Vec::new();
+    let mut resolved = false;
     for _ in 0..MAX_TEMPLATE_SNAPSHOT_ATTEMPTS {
-        let initial_rows = sqlx::query(
-            "SELECT id, wasm_registry_id FROM default_principal_plugin_chains_v1 ORDER BY id ASC",
+        let mut registry_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT DISTINCT wasm_registry_id FROM default_principal_plugin_chains_v1 ORDER BY wasm_registry_id ASC",
         )
         .fetch_all(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
-        if initial_rows.is_empty() {
+        if registry_ids.is_empty() {
+            sqlx::query("RELEASE SAVEPOINT cclb_seed_default_chain")
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
             return Ok(());
-        }
-
-        let mut initial_pairs = Vec::with_capacity(initial_rows.len());
-        let mut registry_ids = Vec::with_capacity(initial_rows.len());
-        for row in initial_rows {
-            let id: Uuid = row.try_get("id").map_err(map_sqlx_error)?;
-            let wasm_registry_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
-            initial_pairs.push((id, wasm_registry_id));
-            registry_ids.push(wasm_registry_id);
         }
         registry_ids.sort_unstable();
         registry_ids.dedup();
 
-        // Lock referenced wasm_registry_v2 rows in ascending UUID order before locking
-        // default_principal_plugin_chains_v1 so cascade deletions serialize cleanly and
-        // cannot delete a Shape registry row out from under this READ COMMITTED snapshot.
+        // Lock candidate wasm_registry_v2 rows in ascending UUID order so concurrent
+        // cascade deletions serialize behind this attempt and cannot vanish before INSERT.
         let locked_registry_ids: Vec<Uuid> = sqlx::query_scalar(
             "SELECT id FROM wasm_registry_v2 WHERE id = ANY($1) ORDER BY id ASC FOR SHARE",
         )
@@ -1502,16 +1501,22 @@ pub(crate) async fn seed_default_principal_chains_in_tx(
         .await
         .map_err(map_sqlx_error)?;
         if locked_registry_ids.len() != registry_ids.len() {
+            sqlx::query("ROLLBACK TO SAVEPOINT cclb_seed_default_chain")
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
             continue;
         }
 
+        // Ordinary non-locking MVCC SELECT: guaranteed to read one atomic committed snapshot
+        // without EPQ partial re-evaluation or locking default_principal_plugin_chains_v1.
         let verified_rows = sqlx::query(
-            "SELECT id, slot, order_value, wasm_registry_id, config FROM default_principal_plugin_chains_v1 ORDER BY id ASC FOR SHARE",
+            "SELECT id, slot, order_value, wasm_registry_id, config FROM default_principal_plugin_chains_v1 ORDER BY slot ASC, order_value ASC, id ASC",
         )
         .fetch_all(&mut **tx)
         .await
         .map_err(map_sqlx_error)?;
-        let mut verified_pairs = Vec::with_capacity(verified_rows.len());
+        let mut all_covered = true;
         let mut candidate_rows = Vec::with_capacity(verified_rows.len());
         for row in verified_rows {
             let id: Uuid = row.try_get("id").map_err(map_sqlx_error)?;
@@ -1519,16 +1524,35 @@ pub(crate) async fn seed_default_principal_chains_in_tx(
             let order_value: i64 = row.try_get("order_value").map_err(map_sqlx_error)?;
             let wasm_registry_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
             let config: Value = row.try_get("config").map_err(map_sqlx_error)?;
-            verified_pairs.push((id, wasm_registry_id));
+            if registry_ids.binary_search(&wasm_registry_id).is_err() {
+                all_covered = false;
+                break;
+            }
             candidate_rows.push((id, slot, order_value, wasm_registry_id, config));
         }
-        if verified_pairs != initial_pairs {
+        if !all_covered {
+            sqlx::query("ROLLBACK TO SAVEPOINT cclb_seed_default_chain")
+                .execute(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
             continue;
         }
+        sqlx::query("RELEASE SAVEPOINT cclb_seed_default_chain")
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        if candidate_rows.is_empty() {
+            return Ok(());
+        }
         parsed_rows = candidate_rows;
+        resolved = true;
         break;
     }
-    if parsed_rows.is_empty() {
+    if !resolved {
+        sqlx::query("RELEASE SAVEPOINT cclb_seed_default_chain")
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx_error)?;
         return Err(conflict(
             "default principal plugin chain template changed concurrently during provisioning",
         ));

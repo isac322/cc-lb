@@ -620,6 +620,9 @@ async fn insert_chain(
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
+        Err(StorageError::PluginRegistryNotFound { .. }) => {
+            error(StatusCode::NOT_FOUND, "unknown_registry_entry")
+        }
         Err(error) => storage_error(error),
     }
 }
@@ -915,6 +918,9 @@ async fn insert_default_chain(
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
+        Err(StorageError::PluginRegistryNotFound { .. }) => {
+            error(StatusCode::NOT_FOUND, "unknown_registry_entry")
+        }
         Err(error) => storage_error(error),
     }
 }
@@ -1023,7 +1029,7 @@ async fn replace_default_shape(
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) => slot_singleton(existing_entry_id),
-        Err(StorageError::PluginRegistryConflict { .. }) => {
+        Err(StorageError::PluginRegistryNotFound { .. }) => {
             error(StatusCode::NOT_FOUND, "unknown_registry_entry")
         }
         Err(error) => storage_error(error),

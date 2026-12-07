@@ -60,6 +60,8 @@ pub enum StorageError {
     StalePluginChainRevision { current: u64 },
     #[error("plugin chain conflict: {reason}")]
     PluginChainConflict { reason: PluginChainConflictReason },
+    #[error("plugin registry entry not found: {id}")]
+    PluginRegistryNotFound { id: Uuid },
     #[error("principal not found: {id}")]
     PrincipalNotFound { id: String },
 }

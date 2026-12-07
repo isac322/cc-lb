@@ -1554,7 +1554,7 @@ async fn default_chains_atomic_shape_replace_bounds_and_concurrency() {
         .find(|e| e.wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
         .expect("builtin subscription-preference seeded in default router chain");
     let (dup_builtin_status, _, dup_builtin_body) = request_json(
-        app,
+        app.clone(),
         "POST",
         "/admin/v1/plugins/default-chains",
         Some(json!({
@@ -1571,4 +1571,20 @@ async fn default_chains_atomic_shape_replace_bounds_and_concurrency() {
         dup_builtin_body["existing_entry_id"],
         existing_builtin.id.to_string()
     );
+
+    // 7. Rejects unknown registry ID on POST /default-chains with 404 unknown_registry_entry.
+    let (missing_reg_status, _, missing_reg_body) = request_json(
+        app,
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "router",
+            "wasm_registry_id": Uuid::new_v4(),
+            "position": "last"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(missing_reg_status, StatusCode::NOT_FOUND);
+    assert_eq!(missing_reg_body["error"], "unknown_registry_entry");
 }
