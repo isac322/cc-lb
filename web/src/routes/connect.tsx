@@ -91,6 +91,7 @@ const CLIENT_OPTIONS: readonly { value: ConnectClientId; label: string }[] = [
 
 const FED_AUTH_MODE_OPTIONS: readonly { value: UserAuthMode; label: string }[] =
   [
+    { value: 'proxy_header', label: 'Proxy header (Zero-CLI)' },
     { value: 'cloudflare_access', label: 'Cloudflare Access (cloudflared)' },
     { value: 'oidc', label: 'OIDC browser SSO (PKCE / Device)' },
     { value: 'workload_file', label: 'Workload token file (WIF)' },
@@ -297,8 +298,25 @@ function ConnectPage() {
     }
   }, [matchingRules, selectedRuleId]);
 
+  const selectedIssuerHasEnabledRule = matchingRules.length > 0;
+  const supportsProxyHeader =
+    Boolean(selectedIssuer?.proxy_header?.trim()) &&
+    selectedIssuerHasEnabledRule;
+  const authModeOptions = useMemo(
+    () =>
+      supportsProxyHeader
+        ? FED_AUTH_MODE_OPTIONS
+        : FED_AUTH_MODE_OPTIONS.filter((opt) => opt.value !== 'proxy_header'),
+    [supportsProxyHeader],
+  );
+  const inferredAuthMode = inferAuthModeForIssuer(selectedIssuer);
   const effectiveAuthMode: UserAuthMode =
-    authModeOverride ?? inferAuthModeForIssuer(selectedIssuer);
+    authModeOverride &&
+    (authModeOverride !== 'proxy_header' || supportsProxyHeader)
+      ? authModeOverride
+      : inferredAuthMode === 'proxy_header' && !selectedIssuerHasEnabledRule
+        ? 'cloudflare_access'
+        : inferredAuthMode;
 
   const adminOrigin =
     typeof window !== 'undefined' && window.location?.origin
@@ -316,7 +334,7 @@ function ConnectPage() {
       }
       return originErr;
     }
-    if (hasWorkingFederation) {
+    if (hasWorkingFederation && effectiveAuthMode !== 'proxy_header') {
       const profileErr = validateProfileName(profileName);
       if (profileErr) return profileErr;
       const cfgErr = validateConfigPath(configPath);
@@ -347,7 +365,7 @@ function ConnectPage() {
         profileName,
         configPath,
         issuer: selectedIssuer,
-        rule: selectedRule,
+        rule: effectiveAuthMode === 'proxy_header' ? null : selectedRule,
         cfAppUrl,
         oidcClientId,
         assertionFilePath,
@@ -551,6 +569,27 @@ function ConnectPage() {
           </Notice>
         ) : authKind === 'federation' ? (
           <div className="well space-y-3 p-3.5">
+            {!selectedIssuerHasEnabledRule ? (
+              <Notice
+                tone="warning"
+                title="Selected issuer has no enabled mapping rule"
+              >
+                Enable or create a mapping rule for{' '}
+                <span className="font-medium">
+                  {selectedIssuer?.name ?? 'this issuer'}
+                </span>{' '}
+                in{' '}
+                <Link
+                  to="/federation"
+                  className="inline-flex items-center gap-0.5 font-medium text-accent-text underline"
+                >
+                  <span>Federation</span>
+                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                </Link>{' '}
+                before users authenticate (requests without a matching enabled
+                rule are rejected with 403).
+              </Notice>
+            ) : null}
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <Field label="Federation Issuer">
                 <Select
@@ -568,7 +607,7 @@ function ConnectPage() {
                 <Select
                   aria-label="Federation auth mode"
                   value={effectiveAuthMode}
-                  options={FED_AUTH_MODE_OPTIONS}
+                  options={authModeOptions}
                   onChange={(next) => setAuthModeOverride(next as UserAuthMode)}
                 />
               </Field>
@@ -599,17 +638,33 @@ function ConnectPage() {
 
             {showAdvanced ? (
               <div className="grid grid-cols-1 gap-3 pt-2 border-t border-subtle md:grid-cols-2">
-                <Field label="Mapping rule (optional)">
-                  <Select
-                    aria-label="Mapping rule"
-                    value={selectedRuleId}
-                    allLabel="Auto-match on exchange"
-                    options={ruleSelectOptions}
-                    onChange={setSelectedRuleId}
-                  />
-                </Field>
+                {effectiveAuthMode === 'proxy_header' ? (
+                  <Field label="Proxy header">
+                    <input
+                      type="text"
+                      readOnly
+                      value={selectedIssuer?.proxy_header?.trim() ?? ''}
+                      className={cx(
+                        INPUT_CLASS,
+                        'font-mono text-data control-disabled',
+                      )}
+                    />
+                  </Field>
+                ) : (
+                  <Field label="Mapping rule (optional)">
+                    <Select
+                      aria-label="Mapping rule"
+                      value={selectedRuleId}
+                      allLabel="Auto-match on exchange"
+                      options={ruleSelectOptions}
+                      onChange={setSelectedRuleId}
+                    />
+                  </Field>
+                )}
 
-                {effectiveAuthMode === 'cloudflare_access' ? (
+                {effectiveAuthMode ===
+                'proxy_header' ? null : effectiveAuthMode ===
+                  'cloudflare_access' ? (
                   <Field label="Access application URL">
                     <input
                       type="url"
@@ -641,23 +696,27 @@ function ConnectPage() {
                   </Field>
                 )}
 
-                <Field label="Profile name">
-                  <input
-                    type="text"
-                    value={profileName}
-                    onChange={(e) => setProfileName(e.target.value)}
-                    className={cx(INPUT_CLASS, 'font-mono text-data')}
-                  />
-                </Field>
+                {effectiveAuthMode !== 'proxy_header' ? (
+                  <>
+                    <Field label="Profile name">
+                      <input
+                        type="text"
+                        value={profileName}
+                        onChange={(e) => setProfileName(e.target.value)}
+                        className={cx(INPUT_CLASS, 'font-mono text-data')}
+                      />
+                    </Field>
 
-                <Field label="Config path (Unix)">
-                  <input
-                    type="text"
-                    value={configPath}
-                    onChange={(e) => setConfigPath(e.target.value)}
-                    className={cx(INPUT_CLASS, 'font-mono text-data')}
-                  />
-                </Field>
+                    <Field label="Config path (Unix)">
+                      <input
+                        type="text"
+                        value={configPath}
+                        onChange={(e) => setConfigPath(e.target.value)}
+                        className={cx(INPUT_CLASS, 'font-mono text-data')}
+                      />
+                    </Field>
+                  </>
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -692,7 +751,12 @@ function ConnectPage() {
           </div>
         )}
 
-        {!federationBlocked ? (
+        {!federationBlocked &&
+        !(
+          authKind === 'federation' &&
+          hasWorkingFederation &&
+          !selectedIssuerHasEnabledRule
+        ) ? (
           <div className="space-y-4">
             <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
               <div className="min-w-0 flex-1">

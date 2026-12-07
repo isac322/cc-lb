@@ -112,6 +112,7 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
                 issuer_url: idp.issuer.clone(),
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
+                proxy_header: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -624,6 +625,7 @@ async fn federated_qa_protocol_abuse_scrubbing_sse_and_audit() {
                 issuer_url: idp.issuer.clone(),
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
+                proxy_header: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -1163,6 +1165,7 @@ async fn federated_websocket_handshake_and_revocation() {
                 issuer_url: idp.issuer.clone(),
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
+                proxy_header: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -1347,6 +1350,7 @@ async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
             issuer_url: idp.issuer.clone(),
             jwks_uri: None,
             inline_jwks: Some(idp.inline_jwks_json()),
+            proxy_header: None,
             audiences: vec!["cc-lb".to_owned()],
             enabled: true,
         }],
@@ -2076,4 +2080,504 @@ async fn federation_disabled_flag_disables_existing_proxy_tokens_and_exchange() 
         .unwrap();
     assert_eq!(proxy_resp.status(), 401);
     srv.abort();
+}
+
+#[tokio::test]
+async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
+    let recorder = fake_anthropic::RequestRecorder::new();
+    let server = common::spawn_inprocess_server_with_fake_config(
+        "",
+        fake_anthropic::AppConfig {
+            recorder: recorder.clone(),
+            ..fake_anthropic::AppConfig::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+
+    // Create a static principal + managed `cclb_` key to verify precedence & coexistence.
+    let static_principal_resp = client
+        .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "static-service-caller",
+            "kind": "machine",
+        }))
+        .send()
+        .await
+        .expect("create static principal");
+    assert_eq!(static_principal_resp.status(), 201);
+    let static_principal: Value = static_principal_resp.json().await.unwrap();
+    let static_principal_id = static_principal["id"].as_str().unwrap().to_owned();
+
+    let static_key_resp = client
+        .post(format!(
+            "http://{}/admin/v1/principals/{static_principal_id}/keys",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({ "label": "static-ci" }))
+        .send()
+        .await
+        .expect("issue static key");
+    assert_eq!(static_key_resp.status(), 201);
+    let static_key_body: Value = static_key_resp.json().await.unwrap();
+    let static_key = static_key_body["plaintext_key"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Register IAP issuer with custom non-cf header (`x-goog-iap-jwt-assertion`) via Admin API so
+    // DynamicView rebuilds synchronously with `proxy_auth_headers`.
+    let iap_idp = MockOidcIdp::new("iap-kid-1", "https://iap.example.test");
+    let issuer_resp = client
+        .post(format!(
+            "http://{}/admin/v1/federation/issuers",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "id": "iap-proxy-idp",
+            "name": "iap-proxy-idp",
+            "issuer_url": iap_idp.issuer,
+            "inline_jwks": iap_idp.inline_jwks_json(),
+            "audiences": ["https://cc-lb-proxy.example.test"],
+            "proxy_header": "X-Goog-IAP-Jwt-Assertion",
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .expect("create iap issuer");
+    assert_eq!(issuer_resp.status(), 201);
+
+    let rule_resp = client
+        .post(format!(
+            "http://{}/admin/v1/federation/rules",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "id": "iap-jit-rule",
+            "issuer_id": "iap-proxy-idp",
+            "name": "01-iap-jit-users",
+            "match_claims": {
+                "email_domain": "runbear.test",
+                "allow_unverified_email": true,
+            },
+            "mapping_mode": "jit_human",
+            "jit_template": {
+                "name_prefix": "iap",
+                "allowed_models": [],
+                "allowed_upstreams": [],
+                "default_limits": [],
+            },
+            "token_ttl_secs": 900,
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .expect("create iap jit rule");
+    assert_eq!(rule_resp.status(), 201);
+
+    // Also create an exchange-only issuer (no proxy_header) + matching rule to confirm it cannot be
+    // abused via proxy headers.
+    let exchange_idp = MockOidcIdp::new("ex-kid-1", "https://exchange-only.example.test");
+    let ex_issuer_resp = client
+        .post(format!(
+            "http://{}/admin/v1/federation/issuers",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "id": "exchange-only-idp",
+            "name": "exchange-only-idp",
+            "issuer_url": exchange_idp.issuer,
+            "inline_jwks": exchange_idp.inline_jwks_json(),
+            "audiences": ["https://cc-lb-proxy.example.test"],
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .expect("create exchange-only issuer");
+    assert_eq!(ex_issuer_resp.status(), 201);
+
+    let alice_iap_jwt = iap_idp.sign_assertion(json!({
+        "iss": iap_idp.issuer,
+        "aud": "https://cc-lb-proxy.example.test",
+        "sub": "alice-sub-1",
+        "email": "alice@runbear.test",
+        "exp": now + 900,
+        "iat": now,
+    }));
+
+    // 1. Valid IAP header with NO API key authenticates, JIT-creates principal with default plugins,
+    //    and strips the custom `x-goog-iap-jwt-assertion` header before forwarding upstream.
+    let ok_no_key = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("iap proxy call without key");
+    assert_eq!(ok_no_key.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 1);
+
+    // Inspect created JIT principal via federation identities & verify default plugin inheritance.
+    let identities_resp = client
+        .get(format!(
+            "http://{}/admin/v1/federation/identities",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .expect("list identities");
+    assert_eq!(identities_resp.status(), 200);
+    let identities_body: Value = identities_resp.json().await.unwrap();
+    let alice_identity = identities_body["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|id| id["subject"] == "alice-sub-1" && id["issuer_id"] == "iap-proxy-idp")
+        .expect("JIT external identity created via proxy header");
+    assert_eq!(alice_identity["email_snapshot"], "alice@runbear.test");
+    let jit_principal_id = alice_identity["principal_id"].as_str().unwrap().to_owned();
+
+    let principals_resp = client
+        .get(format!("http://{}/admin/v1/principals", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .expect("list principals");
+    assert_eq!(principals_resp.status(), 200);
+    let principals_body: Value = principals_resp.json().await.unwrap();
+    assert!(
+        principals_body["principals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == jit_principal_id && p["kind"] == "human"),
+        "JIT human principal must exist in principals list"
+    );
+
+    let default_chains_resp = client
+        .get(format!(
+            "http://{}/admin/v1/plugins/default-chains?slot=router",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .expect("get default chains");
+    assert_eq!(default_chains_resp.status(), 200);
+    let default_chains: Value = default_chains_resp.json().await.unwrap();
+    let jit_chains_resp = client
+        .get(format!(
+            "http://{}/admin/v1/principals/{jit_principal_id}/plugin-chain?slot=router",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .expect("get jit plugin chain");
+    assert_eq!(jit_chains_resp.status(), 200);
+    let jit_chains: Value = jit_chains_resp.json().await.unwrap();
+    assert_eq!(
+        jit_chains["entries"].as_array().unwrap().len(),
+        default_chains["entries"].as_array().unwrap().len()
+    );
+    if !default_chains["entries"].as_array().unwrap().is_empty() {
+        assert_eq!(
+            jit_chains["entries"][0]["wasm_registry_id"],
+            default_chains["entries"][0]["wasm_registry_id"]
+        );
+    }
+
+    // 2. Placeholder key ("warp") falls back to `proxy_header` and hits the warm cache without
+    //    creating another principal.
+    let ok_placeholder = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-api-key", "warp")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("iap proxy call with warp placeholder");
+    assert_eq!(ok_placeholder.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 2);
+
+    // 3. Invalid `cclb_` key fails closed with 401 EVEN when a valid IAP header is present.
+    let invalid_cclb = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-api-key", "cclb_invalid_should_never_fallback")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("invalid cclb fails closed");
+    assert_eq!(invalid_cclb.status(), 401);
+
+    // 4. Invalid compact JWT in Authorization/x-api-key also fails closed with 401.
+    let invalid_jwt_key = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header(
+            "authorization",
+            "Bearer eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJ4In0.bogus",
+        )
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("invalid jwt bearer fails closed");
+    assert_eq!(invalid_jwt_key.status(), 401);
+
+    // 5. Valid static `cclb_` key takes precedence over a malformed IAP header and succeeds.
+    let valid_cclb = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-api-key", &static_key)
+        .header("x-goog-iap-jwt-assertion", "not-a-valid-jwt")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("valid cclb key wins precedence");
+    assert_eq!(valid_cclb.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 3);
+
+    // 6. Verify none of the 3 forwarded upstream requests leaked `x-goog-iap-jwt-assertion`.
+    for req in recorder.snapshot() {
+        if req.path.starts_with("/v1/messages") {
+            assert!(
+                req.header("x-goog-iap-jwt-assertion").is_none(),
+                "custom proxy_header must be stripped before upstream dispatch"
+            );
+        }
+    }
+
+    // 7. Wrong-aud, expired, forged, and exchange-only-issuer JWTs reject with 401.
+    let wrong_aud_jwt = iap_idp.sign_assertion(json!({
+        "iss": iap_idp.issuer,
+        "aud": "https://wrong-audience.example.test",
+        "sub": "alice-sub-1",
+        "email": "alice@runbear.test",
+        "exp": now + 900,
+        "iat": now,
+    }));
+    let expired_jwt = iap_idp.sign_assertion(json!({
+        "iss": iap_idp.issuer,
+        "aud": "https://cc-lb-proxy.example.test",
+        "sub": "alice-sub-1",
+        "email": "alice@runbear.test",
+        "exp": now.saturating_sub(3600),
+        "iat": now.saturating_sub(7200),
+    }));
+    let exchange_only_jwt = exchange_idp.sign_assertion(json!({
+        "iss": exchange_idp.issuer,
+        "aud": "https://cc-lb-proxy.example.test",
+        "sub": "alice-sub-1",
+        "email": "alice@runbear.test",
+        "exp": now + 900,
+        "iat": now,
+    }));
+    for (label, bad_jwt) in [
+        ("forged", "eyJhbGciOiJFZERTQSJ9.eyJzdWIiOiJmYWtlIn0.invalid"),
+        ("wrong-aud", wrong_aud_jwt.as_str()),
+        ("expired", expired_jwt.as_str()),
+        ("exchange-only-issuer", exchange_only_jwt.as_str()),
+    ] {
+        let resp = client
+            .post(format!("http://{}/v1/messages", server.proxy_addr))
+            .header("anthropic-version", "2023-06-01")
+            .header("content-type", "application/json")
+            .header("x-goog-iap-jwt-assertion", bad_jwt)
+            .body(MESSAGE_BODY)
+            .send()
+            .await
+            .expect("invalid assertion response");
+        assert_eq!(resp.status(), 401, "{label} must return 401");
+    }
+
+    // 8. Valid JWT whose claims match no rule returns 403.
+    let unmatched_jwt = iap_idp.sign_assertion(json!({
+        "iss": iap_idp.issuer,
+        "aud": "https://cc-lb-proxy.example.test",
+        "sub": "bob-sub-2",
+        "email": "bob@other.test",
+        "exp": now + 900,
+        "iat": now,
+    }));
+    let unmatched_resp = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &unmatched_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("unmatched rule response");
+    assert_eq!(unmatched_resp.status(), 403);
+
+    // 9. Disabling the JIT principal takes effect immediately even with warm cache (`403`).
+    let disable_resp = client
+        .post(format!(
+            "http://{}/admin/v1/principals/{jit_principal_id}/disable",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", "0")
+        .send()
+        .await
+        .expect("disable jit principal");
+    assert_eq!(disable_resp.status(), 200);
+
+    let blocked_disabled = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("disabled principal call");
+    assert_eq!(blocked_disabled.status(), 403);
+
+    // Re-enable principal (`200`), then clear `proxy_header` via PATCH (`401`).
+    let enable_resp = client
+        .post(format!(
+            "http://{}/admin/v1/principals/{jit_principal_id}/enable",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", "1")
+        .send()
+        .await
+        .expect("re-enable jit principal");
+    assert_eq!(enable_resp.status(), 200);
+
+    let recovered = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("re-enabled principal call");
+    assert_eq!(recovered.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 4);
+
+    // 10. Unlinking the external identity invalidates the warm cache and triggers re-provisioning.
+    let alice_identity_id = alice_identity["id"].as_str().unwrap();
+    let unlink_resp = client
+        .delete(format!(
+            "http://{}/admin/v1/federation/identities/{alice_identity_id}",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .expect("unlink external identity");
+    assert_eq!(unlink_resp.status(), 204);
+
+    let after_unlink = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("call after identity unlink");
+    assert_eq!(after_unlink.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 5);
+
+    let identities_after_unlink: Value = client
+        .get(format!(
+            "http://{}/admin/v1/federation/identities",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let rebound = identities_after_unlink["identities"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|id| id["subject"] == "alice-sub-1" && id["issuer_id"] == "iap-proxy-idp")
+        .expect("new external identity after unlink");
+    assert_ne!(rebound["principal_id"], jit_principal_id);
+
+    // 11. Disabling the issuer still strips its configured proxy_header on static key requests.
+    let disable_issuer_resp = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/iap-proxy-idp",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", "W/\"0\"")
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .expect("disable iap issuer");
+    assert_eq!(disable_issuer_resp.status(), 200);
+
+    let static_with_disabled_issuer_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-api-key", &static_key)
+        .header("x-goog-iap-jwt-assertion", "should-be-stripped")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("static key while issuer disabled");
+    assert_eq!(static_with_disabled_issuer_hdr.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 6);
+    for req in recorder.snapshot() {
+        if req.path.starts_with("/v1/messages") {
+            assert!(
+                req.header("x-goog-iap-jwt-assertion").is_none(),
+                "disabled issuer's proxy_header must still be stripped upstream"
+            );
+        }
+    }
+
+    let clear_header_resp = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/iap-proxy-idp",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", "W/\"1\"")
+        .json(&json!({ "enabled": true, "proxy_header": null }))
+        .send()
+        .await
+        .expect("clear proxy_header");
+    assert_eq!(clear_header_resp.status(), 200);
+
+    let after_clear = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &alice_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("after proxy_header cleared");
+    assert_eq!(after_clear.status(), 401);
+    assert_eq!(recorder.count("/v1/messages"), 6);
 }

@@ -711,10 +711,11 @@ pub(super) async fn build_runtime_with_storage_core(
         prompt_cache_observations: storage_for_dynamic.clone(),
         anthropic_compatibility_kv: storage_for_dynamic.clone(),
         audit: Some(storage_for_dynamic.clone()),
-        federation: config.federation.enabled.then(|| {
+        federation: Some(
             crate::dynamic_view_builder::FederationStores::new(storage_for_dynamic.clone())
                 .with_token_issuer(config.federation.token_issuer.clone())
-        }),
+                .with_enabled(config.federation.enabled),
+        ),
     });
     if let Some(startup_preflight) = startup_preflight {
         let report = preflight::run_preflight(&stores, &data_dir, &config, aead.as_ref()).await?;
@@ -1547,6 +1548,13 @@ pub(super) async fn build_runtime_with_storage_core(
         )
         .with_serving_view_loader(serving_view_loader),
     );
+    {
+        let federation_for_proxy_headers = Arc::clone(&federation_service);
+        builtin_authn.set_proxy_header_authenticator(Arc::new(move |hdr, tok, fp| {
+            let fed = Arc::clone(&federation_for_proxy_headers);
+            Box::pin(async move { fed.authenticate_proxy_header(&hdr, &tok, fp).await })
+        }));
+    }
     {
         let federation_for_shutdown = Arc::clone(&federation_service);
         signals.add_shutdown_hook(move || {

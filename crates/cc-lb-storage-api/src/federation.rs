@@ -21,6 +21,8 @@ pub struct FederationIssuerRecord {
     pub jwks_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_jwks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_header: Option<String>,
     pub audiences: Vec<String>,
     pub enabled: bool,
     pub seeded_by_config: bool,
@@ -39,6 +41,8 @@ pub struct FederationIssuerCreate {
     pub jwks_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_jwks: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_header: Option<String>,
     pub audiences: Vec<String>,
     pub enabled: bool,
     #[serde(default)]
@@ -53,6 +57,12 @@ pub struct FederationIssuerUpdate {
     pub jwks_uri: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_jwks: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub proxy_header: Option<Option<String>>,
     pub audiences: Option<Vec<String>>,
     pub enabled: Option<bool>,
     pub seeded_by_config: Option<bool>,
@@ -426,6 +436,15 @@ pub fn validate_federation_audiences(audiences: &[String]) -> StorageResult<()> 
         }
     }
     Ok(())
+}
+
+pub fn normalize_and_validate_proxy_header(raw: Option<&str>) -> StorageResult<Option<String>> {
+    cc_lb_domain::normalize_and_validate_proxy_header(raw).map_err(|reason| {
+        StorageError::InvalidInput {
+            field: "federation_issuer.proxy_header".to_owned(),
+            reason: reason.to_owned(),
+        }
+    })
 }
 
 pub fn validate_federation_issuer_fields(

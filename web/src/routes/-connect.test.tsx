@@ -455,3 +455,98 @@ test('filters disabled issuers/rules out of selects, omits Any enabled issuer, a
   expect(panelAfter?.textContent).not.toContain('secondary-github');
   expect(panelAfter?.textContent).not.toContain('fdrl_secondary');
 });
+
+test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures proxy_header', async () => {
+  const proxyIssuer: FederationIssuer = {
+    ...ISSUER,
+    id: 'fdis_cf',
+    name: 'cloudflare-warp',
+    issuer_url: 'https://runbear.cloudflareaccess.com',
+    proxy_header: 'cf-access-jwt-assertion',
+  };
+  const proxyRule: FederationRule = {
+    ...RULE,
+    issuer_id: 'fdis_cf',
+  };
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [proxyIssuer] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [proxyRule] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.usePrincipals).mockReturnValue({
+    data: { principals: [] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  const user = userEvent.setup();
+  renderConnect();
+
+  const panel = screen
+    .getByText('Claude Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(panel?.textContent).toContain('cf-access-jwt-assertion');
+  expect(panel?.textContent).not.toContain('cc-lb-auth token');
+
+  await user.click(screen.getByRole('button', { name: 'Advanced options' }));
+  expect(
+    (screen.getByDisplayValue('cf-access-jwt-assertion') as HTMLInputElement)
+      .readOnly,
+  ).toBe(true);
+  expect(screen.queryByRole('combobox', { name: 'Mapping rule' })).toBeNull();
+  expect(screen.queryByText('Profile name')).toBeNull();
+  expect(screen.queryByText('Assertion token file path')).toBeNull();
+
+  // Zero-CLI option is hidden when the selected issuer has no enabled mapping rule.
+  cleanup();
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [proxyIssuer, ISSUER] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [RULE] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  renderConnect();
+  await user.click(screen.getByRole('combobox', { name: 'Federation issuer' }));
+  await user.click(
+    await screen.findByRole('option', { name: 'cloudflare-warp' }),
+  );
+  expect(
+    screen.getByText('Selected issuer has no enabled mapping rule'),
+  ).toBeDefined();
+  expect(screen.queryByText('Claude Code prompt')).toBeNull();
+  await user.click(
+    screen.getByRole('combobox', { name: 'Federation auth mode' }),
+  );
+  expect(
+    screen.queryByRole('option', { name: 'Proxy header (Zero-CLI)' }),
+  ).toBeNull();
+
+  // Switching to an exchange-only issuer removes Proxy header (Zero-CLI) option and clears mode.
+  cleanup();
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [ISSUER] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [RULE] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  renderConnect();
+  await user.click(
+    screen.getByRole('combobox', { name: 'Federation auth mode' }),
+  );
+  expect(
+    screen.queryByRole('option', { name: 'Proxy header (Zero-CLI)' }),
+  ).toBeNull();
+});

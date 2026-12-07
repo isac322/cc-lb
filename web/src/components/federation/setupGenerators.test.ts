@@ -7,6 +7,7 @@ import {
   buildUserManualSnippets,
   buildUserOnboardingPrompt,
   inferAuthModeForIssuer,
+  normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   shellSingleQuote,
   tomlQuote,
@@ -78,7 +79,13 @@ const sampleRule: FederationRule = {
 };
 
 describe('federation setupGenerators', () => {
-  test('inferAuthModeForIssuer maps issuer URLs to expected client mode', () => {
+  test('inferAuthModeForIssuer maps issuer URLs and proxy_header to expected client mode', () => {
+    expect(
+      inferAuthModeForIssuer({
+        ...cfIssuer,
+        proxy_header: 'cf-access-jwt-assertion',
+      }),
+    ).toBe('proxy_header');
     expect(inferAuthModeForIssuer(cfIssuer)).toBe('cloudflare_access');
     expect(inferAuthModeForIssuer(googleIssuer)).toBe('oidc');
     expect(inferAuthModeForIssuer(ghaIssuer)).toBe('workload_file');
@@ -363,5 +370,86 @@ describe('federation setupGenerators', () => {
     // Deliberate rotation lives in its own snippet
     expect(adminSnippets[3]?.code).toContain('curl -fsS --globoff -X POST');
     expect(adminSnippets[3]?.code).toContain('/signing-keys/rotate');
+  });
+
+  test('proxy_header mode emits Zero-CLI onboarding outputs and admin proxy_header payload/TOML', () => {
+    const proxyIssuer = {
+      ...cfIssuer,
+      proxy_header: 'cf-access-jwt-assertion',
+    };
+    const zeroCliPrompt = buildUserOnboardingPrompt({
+      proxyUrl: 'https://cc-lb-proxy.runbear.io',
+      authMode: 'proxy_header',
+      issuer: proxyIssuer,
+    });
+    expect(zeroCliPrompt).toContain('Zero-CLI');
+    expect(zeroCliPrompt).toContain('cf-access-jwt-assertion');
+    expect(zeroCliPrompt).toContain('"warp"');
+    expect(zeroCliPrompt).not.toContain('cc-lb-auth token');
+
+    const zeroCliSnippets = buildUserManualSnippets({
+      proxyUrl: 'https://cc-lb-proxy.runbear.io',
+      authMode: 'proxy_header',
+      issuer: proxyIssuer,
+    });
+    expect(zeroCliSnippets.map((s) => s.id)).toEqual([
+      'claude-code',
+      'omp',
+      'curl',
+    ]);
+    expect(zeroCliSnippets[0]?.code).toContain('"ANTHROPIC_API_KEY": "warp"');
+    expect(zeroCliSnippets[0]?.code).not.toContain('apiKeyHelper');
+
+    const adminPrompt = buildAdminSetupPrompt({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      mappingMode: 'jit_human',
+      proxyHeader: 'X-Goog-IAP-Jwt-Assertion',
+    });
+    expect(adminPrompt).toContain('"proxy_header": "x-goog-iap-jwt-assertion"');
+
+    const adminSnippets = buildAdminManualSnippets({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      mappingMode: 'jit_human',
+      proxyHeader: 'cf-access-jwt-assertion',
+    });
+    expect(adminSnippets[0]?.code).toContain(
+      '"proxy_header": "cf-access-jwt-assertion"',
+    );
+    expect(adminSnippets[0]?.code).toContain('cur_hdr');
+    expect(adminSnippets[0]?.code).toContain('REPLACE_PROXY_HEADER');
+    expect(adminSnippets[1]?.code).toContain(
+      'proxy_header = "cf-access-jwt-assertion"',
+    );
+  });
+
+  test('normalizeAndValidateProxyHeader matches server validation rules', () => {
+    expect(
+      normalizeAndValidateProxyHeader('  X-Goog-IAP-Jwt-Assertion '),
+    ).toEqual({
+      value: 'x-goog-iap-jwt-assertion',
+      error: null,
+    });
+    for (const invalid of [
+      'Authorization',
+      'request-id',
+      'x-request-id',
+      'x-forwarded-for',
+      'x-session-id',
+      'x-app',
+      'x-custom-\u212aey',
+      '123',
+      '-bad',
+      'bad-',
+      'invalid header!',
+    ]) {
+      expect(
+        normalizeAndValidateProxyHeader(invalid).error,
+        `${invalid} should fail`,
+      ).not.toBeNull();
+    }
   });
 });

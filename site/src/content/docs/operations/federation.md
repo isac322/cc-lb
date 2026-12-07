@@ -10,17 +10,27 @@ For the full CLI flags, Windows PowerShell setup, TOML bootstrap schema, and cop
 
 ## When to use federation vs. static proxy keys
 
-- **Federated authentication (`POST /v1/oauth/token` + `cc-lb-auth`)**: Developer laptops (Cloudflare Access, Google Workspace, Okta, Entra ID) and OIDC workloads (GitHub Actions, Kubernetes) where MFA, device posture, JIT human provisioning, and fast principal revocation matter.
+- **Direct proxy-header federation (`proxy_header` Zero-CLI mode)**: Workstations behind an identity-aware reverse proxy (such as Cloudflare Access / WARP or Google IAP) where the trusted edge injects a signed JWT header (`cf-access-jwt-assertion`, `x-goog-iap-jwt-assertion`) on every request, removing the need for `cc-lb-auth` or static keys.
+- **Token-exchange federation (`POST /v1/oauth/token` + `cc-lb-auth`)**: Developer laptops (Cloudflare Access, Google Workspace, Okta, Entra ID) and OIDC workloads (GitHub Actions, Kubernetes) where MFA, device posture, JIT human provisioning, and fast principal revocation matter.
 - **Static proxy keys (`/admin/v1/principals/{id}/keys`)**: Environments without an OIDC issuer or when following the [minimal quickstart](/docs/getting-started/install/).
 
 ## Server setup
 
 1. Open `/federation` in the Admin Web UI — use the **Configuration** tab for manual management (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`) or switch to the **Automated setup** tab (`?tab=setup`) for generated AI-agent prompts and `curl` snippets (you can also call `/admin/v1/federation/*` directly or seed `[federation]` in `cc-lb.toml`).
-2. Register your OIDC **issuer** (`issuer_url`, `audiences`, and for Cloudflare Access, explicit `jwks_uri` `/cdn-cgi/access/certs`).
-3. Create a **mapping rule** selecting `jit_human` (auto-provisions human principals with template models/limits on first token exchange) or `explicit_principal`, claim filters (`sub_exact`, `sub_prefix`, `email`, `email_domain`, `groups_any`, `exact_claims`), and `token_ttl_secs` (1–3600).
+2. Register your OIDC **issuer** (`issuer_url`, `audiences`, explicit `jwks_uri` such as `/cdn-cgi/access/certs` for Cloudflare Access or `https://www.gstatic.com/iap/verify/public_key-jwk` for Google IAP, and optional `proxy_header` when authenticating directly from an edge-injected IAP JWT header).
+   - Ensure the reverse proxy strips/overwrites any client-supplied `proxy_header` at the ingress edge so untrusted callers cannot spoof it.
+   - Credential precedence is fail-closed: real `cclb_` / `sk-cclb-` keys and compact JWTs authenticate normally without falling back to `proxy_header`, whereas missing credentials or non-managed placeholder keys (e.g. `"warp"`) use `proxy_header`.
+3. Create a **mapping rule** selecting `jit_human` (auto-provisions human principals with template models/limits on first request) or `explicit_principal`, claim filters (`sub_exact`, `sub_prefix`, `email`, `email_domain`, `groups_any`, `exact_claims`), and `token_ttl_secs` (1–3600).
    - Claims matching `email` or `email_domain` require `email_verified == true` unless `allow_unverified_email` is explicitly enabled on the rule (required for Cloudflare Access application JWTs when matching by email).
 4. On a fresh deployment, the first active Ed25519 signing key is minted on demand during the first exchange or proactively via `POST /admin/v1/federation/signing-keys/rotate`.
-5. Follow **User onboarding in Connect** (`/connect`) and select **Federation** to copy a pre-populated agent onboarding prompt or manual shell commands.
+5. Follow **User onboarding in Connect** (`/connect`) and select **Federation** to copy a pre-populated agent onboarding prompt or manual shell commands (`Proxy header (Zero-CLI)` when the issuer configures `proxy_header`, or `cc-lb-auth` otherwise).
+
+## Direct proxy-header setup (Zero-CLI)
+
+When an issuer configures `proxy_header` and traffic passes through the trusted IAP/WARP edge:
+
+- **Clients need no `cc-lb-auth` binary**: Set explicit provider base URLs (`/anthropic`, `/openai/backend-api/codex`, `/gemini`, `/xai/v1`) and a non-managed placeholder API key such as `"warp"`.
+- **Upstream protection**: `cc-lb` automatically strips configured `proxy_header` values before forwarding requests upstream.
 
 ## Client setup (`cc-lb-auth`)
 

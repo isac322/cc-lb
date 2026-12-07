@@ -5,7 +5,11 @@ import type {
 } from '../../lib/api';
 
 export type SetupAudience = 'user' | 'admin';
-export type UserAuthMode = 'cloudflare_access' | 'oidc' | 'workload_file';
+export type UserAuthMode =
+  | 'proxy_header'
+  | 'cloudflare_access'
+  | 'oidc'
+  | 'workload_file';
 export type AdminIdpPreset =
   | 'cloudflare_access'
   | 'google_workspace'
@@ -33,6 +37,7 @@ export interface AdminSetupInput {
   mappingMode: FederationMappingMode;
   customIssuerUrl?: string;
   customAudiences?: string;
+  proxyHeader?: string;
   matchHint?: string;
   allowUnrestricted?: boolean;
 }
@@ -77,6 +82,95 @@ const STRING_MATCH_KEYS = [
 ] as const;
 
 const PROFILE_NAME_PATTERN = /^[A-Za-z0-9._-]+$/;
+
+const RESERVED_PROXY_HEADERS = new Set([
+  'accept',
+  'api-key',
+  'authorization',
+  'cf-connecting-ip',
+  'cf-connecting-ipv6',
+  'cf-ray',
+  'connection',
+  'content-length',
+  'content-type',
+  'conversation_id',
+  'cookie',
+  'forwarded',
+  'host',
+  'keep-alive',
+  'origin',
+  'originator',
+  'proxy-authorization',
+  'proxy-connection',
+  'referer',
+  'request-id',
+  'session-id',
+  'session_id',
+  'set-cookie',
+  'te',
+  'trailer',
+  'transfer-encoding',
+  'true-client-ip',
+  'upgrade',
+  'user-agent',
+  'x-api-key',
+  'x-app',
+  'x-aside-provider-session-id',
+  'x-aside-session-id',
+  'x-claude-code-agent-id',
+  'x-claude-code-parent-agent-id',
+  'x-claude-code-session-id',
+  'x-claude-session-id',
+  'x-codex-parent-thread-id',
+  'x-codex-turn-metadata',
+  'x-forwarded-for',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-goog-api-key',
+  'x-hermes-session-id',
+  'x-opencode-parent-session-id',
+  'x-opencode-session',
+  'x-opencode-session-id',
+  'x-parent-session-id',
+  'x-real-ip',
+  'x-request-id',
+  'x-session-affinity',
+  'x-session-id',
+]);
+
+export function normalizeAndValidateProxyHeader(raw?: string): {
+  value: string | null;
+  error: string | null;
+} {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    return { value: null, error: null };
+  }
+  if (trimmed.length > 128) {
+    return {
+      value: null,
+      error: 'Proxy header cannot exceed 128 characters.',
+    };
+  }
+  if (
+    !/^(?:[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]|[A-Za-z])$/.test(trimmed) ||
+    !/[A-Za-z]/.test(trimmed)
+  ) {
+    return {
+      value: null,
+      error:
+        'Proxy header must be an HTTP header name using ASCII letters, digits, or hyphens (containing at least one ASCII letter).',
+    };
+  }
+  const normalized = trimmed.toLowerCase();
+  if (RESERVED_PROXY_HEADERS.has(normalized)) {
+    return {
+      value: null,
+      error: `Proxy header "${normalized}" is a reserved auth or protocol header.`,
+    };
+  }
+  return { value: normalized, error: null };
+}
 
 export const IDP_PRESETS: Record<AdminIdpPreset, IdpPresetDefaults> = {
   cloudflare_access: {
@@ -306,6 +400,7 @@ export function inferAuthModeForIssuer(
   issuer?: FederationIssuer | null,
 ): UserAuthMode {
   if (!issuer) return 'cloudflare_access';
+  if (issuer.proxy_header?.trim()) return 'proxy_header';
   const url = issuer.issuer_url.toLowerCase();
   if (url.includes('cloudflareaccess.com')) return 'cloudflare_access';
   if (
@@ -624,18 +719,40 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
     input.proxyUrl,
     'https://<your-cc-lb-host>',
   );
-  const profileName = normalizeProfileName(input.profileName);
-  const profileKey = tomlKey(profileName);
-  const configPath = normalizeUnixConfigPath(input.configPath);
-  const cfgShellExpr = shellConfigPathExpr(configPath);
-  const winCfg = resolveWindowsConfigPath(configPath);
-  const configToml = buildAuthCliConfigToml(input).trimEnd();
   const issuerSummary = input.issuer
     ? `${input.issuer.name} (${input.issuer.issuer_url})`
     : 'configured cc-lb federation issuer';
   const ruleSummary = input.rule
     ? `${input.rule.name} (${input.rule.id}, mode: ${input.rule.mapping_mode}, ttl: ${input.rule.token_ttl_secs}s)`
     : 'matching server rule (auto-selected on exchange if omitted)';
+
+  if (input.authMode === 'proxy_header') {
+    const headerName =
+      input.issuer?.proxy_header?.trim() || 'cf-access-jwt-assertion';
+    return [
+      'Configure my local coding agent(s) to connect to cc-lb through trusted proxy-header federation (Zero-CLI IAP / Cloudflare Access WARP mode, no `cc-lb-auth` CLI or static proxy keys needed).',
+      '',
+      'Target cc-lb federation context:',
+      `- Proxy base URL: \`${proxyUrl}\``,
+      `- Auth mode: \`proxy_header\` (reverse proxy injects signed JWT in \`${headerName}\`)`,
+      `- Issuer: ${issuerSummary}`,
+      `- Mapping rule: ${ruleSummary}`,
+      '',
+      'Steps:',
+      `1. Verify your workstation reaches \`proxy_url\` through the identity-aware proxy / WARP tunnel so upstream injects \`${headerName}\`.`,
+      '2. Configure client base URLs using explicit provider prefixes and a non-managed placeholder API key (`warp`):',
+      `   - Claude Code (\`~/.claude/settings.json\`): set \`env.ANTHROPIC_BASE_URL\` to \`${JSON.stringify(`${proxyUrl}/anthropic`)}\` and \`env.ANTHROPIC_API_KEY\` to \`"warp"\` (omit \`apiKeyHelper\`).`,
+      `   - oh-my-pi (\`~/.omp/agent/models.yml\`): set \`baseUrl\` (for example \`${tomlQuote(`${proxyUrl}/anthropic`)}\`) and \`apiKey: "warp"\` with \`authHeader: true\`.`,
+      `3. Verify end-to-end readiness with \`curl -fsS -H "x-api-key: warp" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${proxyUrl}/anthropic/v1/models`)} >/dev/null && echo "OK"\` and report which files were changed.`,
+    ].join('\n');
+  }
+
+  const profileName = normalizeProfileName(input.profileName);
+  const profileKey = tomlKey(profileName);
+  const configPath = normalizeUnixConfigPath(input.configPath);
+  const cfgShellExpr = shellConfigPathExpr(configPath);
+  const winCfg = resolveWindowsConfigPath(configPath);
+  const configToml = buildAuthCliConfigToml(input).trimEnd();
 
   const tokenCmd = `cc-lb-auth token --config ${cfgShellExpr} --profile ${shellSingleQuote(profileName)}`;
   const winTokenCmd = `cc-lb-auth token --config "${winCfg.cmdPath}" --profile "${profileName}"`;
@@ -708,11 +825,13 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     .filter(Boolean);
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
+  const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
 
   const issuerPayload = {
     name: `${preset.id}-default`,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
+    ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
     audiences,
     enabled: true,
   };
@@ -760,7 +879,7 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     'Steps:',
     `1. Inspect current state with \`GET ${adminUrl}/admin/v1/federation/issuers\`, \`/rules\`, and \`/signing-keys\` (on a fresh deployment, the first active Ed25519 key is minted on demand during the first token exchange or via explicit \`POST /admin/v1/federation/signing-keys/rotate\`).`,
     `2. Resolve the OIDC issuer safely without repointing unrelated trust configurations:`,
-    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (or confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`).`,
+    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/${proxyHeader ? `\`proxy_header\` (\`"${proxyHeader}"\`)/` : ''}\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`; direct proxy-header auth stays inactive until \`proxy_header\` matches).`,
     `   - If the target \`name\` already belongs to a DIFFERENT \`issuer_url\`, STOP and ask the operator for a distinct issuer \`name\` or explicit migration rather than overwriting existing rules' issuer trust.`,
     `   - Otherwise create the issuer with \`POST ${adminUrl}/admin/v1/federation/issuers\`:`,
     '```json',
@@ -912,6 +1031,55 @@ export function buildUserManualSnippets(
     input.proxyUrl,
     'https://<your-cc-lb-host>',
   );
+  const pingPayload =
+    '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}';
+
+  if (input.authMode === 'proxy_header') {
+    const headerName =
+      input.issuer?.proxy_header?.trim() || 'cf-access-jwt-assertion';
+    return [
+      {
+        id: 'claude-code',
+        title: '1a. Claude Code (~/.claude/settings.json)',
+        subtitle: `Zero-CLI setup — your IAP/WARP tunnel injects ${headerName}; placeholder key satisfies client SDK checks.`,
+        code: JSON.stringify(
+          {
+            env: {
+              ANTHROPIC_BASE_URL: `${proxyUrl}/anthropic`,
+              ANTHROPIC_API_KEY: 'warp',
+            },
+          },
+          null,
+          2,
+        ),
+      },
+      {
+        id: 'omp',
+        title: '1b. oh-my-pi (~/.omp/agent/models.yml)',
+        subtitle: `Direct proxy URL without running cc-lb-auth (${headerName}).`,
+        code: [
+          'providers:',
+          '  anthropic:',
+          `    baseUrl: ${tomlQuote(`${proxyUrl}/anthropic`)}`,
+          '    apiKey: "warp"',
+          '    authHeader: true',
+        ].join('\n'),
+      },
+      {
+        id: 'curl',
+        title: '2. Smoke check (curl)',
+        subtitle: `Run behind your IAP/WARP tunnel; reverse proxy supplies ${headerName}.`,
+        code: [
+          `curl -fsS --globoff ${shellSingleQuote(`${proxyUrl}/anthropic/v1/messages`)} \\`,
+          '  -H "x-api-key: warp" \\',
+          '  -H "anthropic-version: 2023-06-01" \\',
+          '  -H "content-type: application/json" \\',
+          `  -d ${shellSingleQuote(pingPayload)}`,
+        ].join('\n'),
+      },
+    ];
+  }
+
   const profileName = normalizeProfileName(input.profileName);
   const profileKey = tomlKey(profileName);
   const configPath = normalizeUnixConfigPath(input.configPath);
@@ -988,8 +1156,6 @@ export function buildUserManualSnippets(
     '#     authHeader: true',
   ].join('\n');
 
-  const pingPayload =
-    '{"model":"claude-sonnet-4-5-20250929","max_tokens":16,"messages":[{"role":"user","content":"ping"}]}';
   const curlSnippet = [
     `tok="$(${explicitTokenCmd})" && \\`,
     `  curl -fsS --globoff ${shellSingleQuote(`${proxyUrl}/v1/messages`)} \\`,
@@ -1132,10 +1298,12 @@ export function buildAdminManualSnippets(
   );
 
   const issuerName = `${preset.id}-default`;
+  const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
   const issuerPayload = {
     name: issuerName,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
+    ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
     audiences,
     enabled: true,
   };
@@ -1187,6 +1355,25 @@ export function buildAdminManualSnippets(
     '    -H "content-type: application/json" \\',
     `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))})"`,
     '  ISSUER_ID="$(printf \'%s\\n\' "$create_resp" | jq -er .id)"',
+    ...(proxyHeader
+      ? [
+          'else',
+          `  TARGET_PROXY_HEADER=${shellSingleQuote(proxyHeader)}`,
+          '  cur_hdr="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.proxy_header // "")\')"',
+          '  cur_rev="$(printf \'%s\\n\' "$existing_json" | jq -er --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | .revision\')"',
+          '  if [ -n "$cur_hdr" ] && [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ] && [ "${REPLACE_PROXY_HEADER:-0}" != "1" ]; then',
+          '    echo "Issuer $ISSUER_ID already configures proxy_header=$cur_hdr; set REPLACE_PROXY_HEADER=1 to replace with $TARGET_PROXY_HEADER." >&2',
+          '    exit 1',
+          '  fi',
+          '  if [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ]; then',
+          '    curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
+          '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+          '      -H "If-Match: W/\\"$cur_rev\\"" \\',
+          '      -H "content-type: application/json" \\',
+          '      -d "$(jq -nc --arg hdr "$TARGET_PROXY_HEADER" \'{proxy_header: $hdr}\')" >/dev/null',
+          '  fi',
+        ]
+      : []),
     'fi',
     'if [ -z "$ISSUER_ID" ]; then',
     '  echo "Failed to resolve ISSUER_ID; aborting before creating mapping rule." >&2',
@@ -1219,6 +1406,7 @@ export function buildAdminManualSnippets(
     `name = ${tomlQuote(issuerName)}`,
     `issuer_url = ${tomlQuote(issuerUrl)}`,
     ...(effectiveJwksUri ? [`jwks_uri = ${tomlQuote(effectiveJwksUri)}`] : []),
+    ...(proxyHeader ? [`proxy_header = ${tomlQuote(proxyHeader)}`] : []),
     `audiences = [${audiences.map((a) => tomlQuote(a)).join(', ')}]`,
     'enabled = true',
     '',

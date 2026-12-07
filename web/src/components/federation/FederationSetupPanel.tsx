@@ -17,6 +17,7 @@ import {
   buildAdminManualSnippets,
   buildAdminSetupPrompt,
   IDP_PRESETS,
+  normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   validateEndpointInput,
 } from './setupGenerators';
@@ -121,6 +122,7 @@ export function FederationSetupPanel({
     useState<FederationMappingMode>('jit_human');
   const [customIssuerUrl, setCustomIssuerUrl] = useState('');
   const [customAudiences, setCustomAudiences] = useState('');
+  const [proxyHeader, setProxyHeader] = useState('');
   const [matchHint, setMatchHint] = useState('');
   const [allowUnrestricted, setAllowUnrestricted] = useState(false);
 
@@ -137,12 +139,16 @@ export function FederationSetupPanel({
     );
     if (issuerErr) return issuerErr;
 
+    const headerErr = normalizeAndValidateProxyHeader(proxyHeader).error;
+    if (headerErr) return headerErr;
+
     return parseAndValidateMatchClaims(matchHint, idpPreset, allowUnrestricted)
       .error;
   }, [
     proxyUrl,
     adminUrl,
     customIssuerUrl,
+    proxyHeader,
     matchHint,
     idpPreset,
     allowUnrestricted,
@@ -156,6 +162,7 @@ export function FederationSetupPanel({
       mappingMode,
       customIssuerUrl,
       customAudiences,
+      proxyHeader,
       matchHint,
       allowUnrestricted,
     }),
@@ -166,6 +173,7 @@ export function FederationSetupPanel({
       mappingMode,
       customIssuerUrl,
       customAudiences,
+      proxyHeader,
       matchHint,
       allowUnrestricted,
     ],
@@ -238,6 +246,7 @@ export function FederationSetupPanel({
               Boolean(
                 customIssuerUrl.trim() ||
                   customAudiences.trim() ||
+                  proxyHeader.trim() ||
                   matchHint.trim() ||
                   allowUnrestricted,
               ) || undefined
@@ -253,7 +262,7 @@ export function FederationSetupPanel({
               <span>Optional overrides</span>
             </summary>
             <div className="well mt-2 space-y-3 p-3.5">
-              <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+              <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
                 <Field
                   label="Issuer URL override (optional)"
                   labelHelp="Leave blank to use preset default."
@@ -276,6 +285,23 @@ export function FederationSetupPanel({
                     value={customAudiences}
                     onChange={(e) => setCustomAudiences(e.target.value)}
                     placeholder={IDP_PRESETS[idpPreset].audienceExample}
+                    className={cx(INPUT_CLASS, 'font-mono text-data')}
+                  />
+                </Field>
+
+                <Field
+                  label="Proxy header (optional)"
+                  labelHelp="IAP header carrying the signed JWT (e.g. cf-access-jwt-assertion) for direct proxy auth. For Google IAP, configure issuer https://cloud.google.com/iap and jwks_uri https://www.gstatic.com/iap/verify/public_key-jwk in Configuration -> Add issuer."
+                >
+                  <input
+                    type="text"
+                    value={proxyHeader}
+                    onChange={(e) => setProxyHeader(e.target.value)}
+                    placeholder={
+                      idpPreset === 'cloudflare_access'
+                        ? 'cf-access-jwt-assertion'
+                        : 'x-goog-iap-jwt-assertion'
+                    }
                     className={cx(INPUT_CLASS, 'font-mono text-data')}
                   />
                 </Field>

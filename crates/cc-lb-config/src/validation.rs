@@ -432,6 +432,8 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
                 fed.allow_loopback_jwks_http,
             )?;
         }
+        cc_lb_domain::normalize_and_validate_proxy_header(issuer.proxy_header.as_deref())
+            .map_err(|reason| ValidationError::new(format!("{prefix}.proxy_header"), reason))?;
         if issuer.audiences.is_empty()
             || issuer
                 .audiences

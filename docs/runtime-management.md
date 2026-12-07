@@ -1203,7 +1203,7 @@ The federation REST endpoints are mounted under `/admin/v1/federation`:
 - `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`
 - `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire`
 
-All mutating federation routes use `If-Match` / `expected_revision` optimistic concurrency where specified, persist synchronous audit rows, and rebuild the serving replica's dynamic view (`add_dynamic_rebind_headers`). Clients exchange IdP tokens at the unauthenticated `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` endpoints; see [Federated Proxy Authentication](./federation.md) and [Consistency Contract](./consistency-contract.md).
+All mutating federation routes use `If-Match` / `expected_revision` optimistic concurrency where specified, persist synchronous audit rows, and rebuild the serving replica's dynamic view (`add_dynamic_rebind_headers`). Clients exchange IdP tokens at the unauthenticated `POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token` endpoints, or authenticate directly on proxy routes when an enabled issuer specifies an IAP `proxy_header`; see [Federated Proxy Authentication](./federation.md) and [Consistency Contract](./consistency-contract.md).
 
 ## OAuth Subscription Flow
 

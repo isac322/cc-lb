@@ -1004,6 +1004,8 @@ pub struct FederationIssuerBootstrapConfig {
     #[serde(default)]
     pub inline_jwks: Option<String>,
     #[serde(default)]
+    pub proxy_header: Option<String>,
+    #[serde(default)]
     pub audiences: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -1017,6 +1019,7 @@ impl Default for FederationIssuerBootstrapConfig {
             issuer_url: String::new(),
             jwks_uri: None,
             inline_jwks: None,
+            proxy_header: None,
             audiences: Vec::new(),
             enabled: true,
         }

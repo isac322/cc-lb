@@ -12,7 +12,7 @@ Choose an IdP and gather its issuer and audience settings before registering it 
 
 | IdP | `issuer_url` | `jwks_uri` override | `audiences` | Typical client mode |
 |---|---|---|---|---|
-| **Cloudflare Access** | `https://<team>.cloudflareaccess.com` | `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` | Access Application Audience (`AUD`) tag | `assertion_command` (`cloudflared`) |
+| **Cloudflare Access** | `https://<team>.cloudflareaccess.com` | `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs` | Access Application Audience (`AUD`) tag | `proxy_header` (`cf-access-jwt-assertion` via WARP) or `assertion_command` (`cloudflared`) |
 | **Google Workspace** | `https://accounts.google.com` | Discovery (none) | Desktop/Native OAuth client ID | `oidc` (`cc-lb-auth login`) |
 | **Okta** | `https://<tenant>.okta.com/oauth2/default` | Discovery (none) | Native OIDC app client ID (matches ID token `aud` default) | `oidc` (`cc-lb-auth login`) |
 | **Microsoft Entra ID** | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Discovery (none) | App registration client ID (public client enabled) | `oidc` (`cc-lb-auth login`) |
@@ -69,6 +69,7 @@ if [ -z "$ISSUER_ID" ]; then
         "name": "cloudflare-access",
         "issuer_url": "https://<team>.cloudflareaccess.com",
         "jwks_uri": "https://<team>.cloudflareaccess.com/cdn-cgi/access/certs",
+        "proxy_header": "cf-access-jwt-assertion",
         "audiences": ["<cloudflare-access-aud-tag>"],
         "enabled": true
       }'
@@ -143,6 +144,15 @@ allowed_upstreams = []
 ```
 
 For `explicit_principal` rules in `cc-lb.toml`, set `target_principal_name = "<existing-principal-name>"` (or `target_principal_id = "<uuid>"`). For loopback OIDC integration testing over `http://127.0.0.1`, set `allow_loopback_jwks_http = true` under `[federation]`.
+
+### Option D: Direct reverse-proxy IAP header (`proxy_header`, Zero-CLI)
+
+When an identity-aware reverse proxy (such as Cloudflare Access / WARP or Google IAP) already validates the caller session and injects a signed JWT header on every request, set optional `proxy_header` on the issuer (for example `"cf-access-jwt-assertion"` or `"x-goog-iap-jwt-assertion"`):
+
+- **Fail-closed credential precedence**: If the request presents a real managed key (`cclb_` / `sk-cclb-`) or compact JWT, `cc-lb` validates that explicit credential and never falls back to `proxy_header`. Missing credentials or non-managed placeholder values (such as `"warp"`) authenticate directly from the configured `proxy_header` if present.
+- **Warm bounded verification cache**: Verified tokens cache `(header_name, raw_token)` bounded to `4,096` entries until `exp` or any `federation_revision_fingerprint` change, while enforcing the principal's live `Active`/`Disabled` status on every request.
+- **Upstream stripping & reserved names**: Every configured `proxy_header` is automatically stripped before upstream forwarding across all proxy paths; reserved auth/protocol headers (`authorization`, `x-api-key`, `x-goog-api-key`, `cookie`, `host`, etc.) cannot be configured.
+- **Exchange-only isolation**: Issuers without `proxy_header` accept assertions only on `POST /v1/oauth/token` / `POST /anthropic/v1/oauth/token`.
 
 ---
 

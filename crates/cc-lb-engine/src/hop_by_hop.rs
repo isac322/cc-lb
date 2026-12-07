@@ -202,9 +202,22 @@ pub fn scrub_ingress_auth_cookie_bytes(raw: &[u8]) -> Option<Cow<'_, [u8]>> {
 /// forwarding headers) and Cloudflare Access session cookies (`CF_Authorization`,
 /// `CF_AppSession`) from downstream-derived headers after authentication.
 pub fn strip_ingress_proxy_headers(headers: &mut HeaderMap) {
+    strip_ingress_proxy_headers_with_extra(headers, &[]);
+}
+
+/// Variant of [`strip_ingress_proxy_headers`] that also removes any custom
+/// federation `proxy_header` names configured on active issuers.
+pub fn strip_ingress_proxy_headers_with_extra(
+    headers: &mut HeaderMap,
+    extra_headers: &[HeaderName],
+) {
     let mut removal_targets = Vec::new();
     for (name, _) in headers.iter() {
-        if is_ingress_proxy_header(name) {
+        if is_ingress_proxy_header(name)
+            || extra_headers
+                .iter()
+                .any(|configured| configured.as_str().eq_ignore_ascii_case(name.as_str()))
+        {
             removal_targets.push(name.clone());
         }
     }
@@ -385,5 +398,32 @@ mod tests {
             .map(HeaderValue::as_bytes)
             .collect();
         assert_eq!(remaining, vec![b"theme=dark; raw=\xff; keep=1".as_slice()]);
+    }
+
+    #[test]
+    fn strip_ingress_proxy_headers_with_extra_strips_custom_headers_and_preserves_siblings() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("x-goog-iap-jwt-assertion"),
+            HeaderValue::from_static("eyJ.iap.jwt"),
+        );
+        headers.insert(
+            HeaderName::from_static("x-custom-corp-auth"),
+            HeaderValue::from_static("secret-assertion"),
+        );
+        headers.insert(
+            HeaderName::from_static("anthropic-version"),
+            HeaderValue::from_static("2023-06-01"),
+        );
+        let extra = vec![
+            HeaderName::from_static("x-goog-iap-jwt-assertion"),
+            HeaderName::from_static("x-custom-corp-auth"),
+        ];
+
+        strip_ingress_proxy_headers_with_extra(&mut headers, &extra);
+
+        assert!(!headers.contains_key("x-goog-iap-jwt-assertion"));
+        assert!(!headers.contains_key("x-custom-corp-auth"));
+        assert!(headers.contains_key("anthropic-version"));
     }
 }

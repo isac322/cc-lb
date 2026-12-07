@@ -206,6 +206,11 @@ impl Authenticated {
     pub fn success(&self) -> &AuthnSuccess {
         &self.success
     }
+
+    /// Snapshot of custom proxy-auth headers captured when this request was authenticated.
+    pub fn strip_proxy_headers(&self) -> &[http::HeaderName] {
+        &self.success.strip_proxy_headers
+    }
 }
 
 /// Authenticate a request from its headers, before anything else happens to it.
@@ -233,6 +238,7 @@ fn key_auth_failure_reason(source: &BuiltinAuthError) -> &'static str {
         BuiltinAuthError::Expired => "Expired",
         BuiltinAuthError::KeyRevoked => "Revoked",
         BuiltinAuthError::PrincipalDisabled => "PrincipalDisabled",
+        BuiltinAuthError::AccessDenied => "AccessDenied",
         BuiltinAuthError::Unavailable => "Unavailable",
         BuiltinAuthError::MissingHeader
         | BuiltinAuthError::InvalidFormat

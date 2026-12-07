@@ -211,6 +211,7 @@ test('renders populated federation tables and submits create issuer modal', asyn
       issuer_url: 'https://example.okta.com',
       audiences: ['cc-lb', 'mcp'],
       jwks_uri: null,
+      proxy_header: null,
       inline_jwks: null,
       enabled: true,
     });
@@ -954,4 +955,72 @@ test('suppresses Empty/zero claims on error or paused pending state, keeps unfil
   expect(
     screen.getByText('Live state: 2 issuers · 2 rules currently registered.'),
   ).toBeDefined();
+});
+
+test('renders proxy_header badge on issuer row and submits proxy_header on create', async () => {
+  const createMutateAsync = vi.fn().mockResolvedValue({
+    id: 'fdis_cf',
+    name: 'Cloudflare Access',
+    issuer_url: 'https://runbear.cloudflareaccess.com',
+    proxy_header: 'cf-access-jwt-assertion',
+    audiences: ['aud-cf'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue({
+    mutateAsync: createMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_existing',
+          name: 'CF WARP',
+          issuer_url: 'https://team.cloudflareaccess.com',
+          proxy_header: 'cf-access-jwt-assertion',
+          audiences: ['aud-1'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+
+  expect(screen.getByText('header: cf-access-jwt-assertion')).toBeDefined();
+
+  fireEvent.click(screen.getByRole('button', { name: 'Add issuer' }));
+  fireEvent.change(screen.getByLabelText('Display name'), {
+    target: { value: 'Cloudflare Access' },
+  });
+  fireEvent.change(screen.getByLabelText('Issuer URL'), {
+    target: { value: 'https://runbear.cloudflareaccess.com' },
+  });
+  fireEvent.change(screen.getByLabelText('Accepted audiences'), {
+    target: { value: 'aud-cf' },
+  });
+  fireEvent.change(screen.getByLabelText('Proxy header (optional)'), {
+    target: { value: 'cf-access-jwt-assertion' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Create issuer' }));
+
+  await waitFor(() => {
+    expect(createMutateAsync).toHaveBeenCalledWith({
+      name: 'Cloudflare Access',
+      issuer_url: 'https://runbear.cloudflareaccess.com',
+      audiences: ['aud-cf'],
+      jwks_uri: null,
+      proxy_header: 'cf-access-jwt-assertion',
+      inline_jwks: null,
+      enabled: true,
+    });
+  });
 });

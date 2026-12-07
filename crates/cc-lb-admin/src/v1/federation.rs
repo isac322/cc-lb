@@ -69,6 +69,7 @@ struct CreateIssuerBody {
     issuer_url: String,
     jwks_uri: Option<String>,
     inline_jwks: Option<String>,
+    proxy_header: Option<String>,
     audiences: Vec<String>,
     #[serde(default = "default_true")]
     enabled: bool,
@@ -91,6 +92,12 @@ struct UpdateIssuerBody {
         skip_serializing_if = "Option::is_none"
     )]
     inline_jwks: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    proxy_header: Option<Option<String>>,
     audiences: Option<Vec<String>>,
     enabled: Option<bool>,
 }
@@ -240,6 +247,7 @@ async fn create_issuer(
         issuer_url: body.issuer_url,
         jwks_uri: body.jwks_uri,
         inline_jwks: body.inline_jwks,
+        proxy_header: body.proxy_header,
         audiences: body.audiences,
         enabled: body.enabled,
         seeded_by_config: false,
@@ -253,6 +261,7 @@ async fn create_issuer(
                 payload: Some(json!({
                     "issuer_id": record.id,
                     "issuer_url": record.issuer_url,
+                    "proxy_header": record.proxy_header,
                     "enabled": record.enabled,
                 })),
             };
@@ -290,6 +299,7 @@ async fn update_issuer(
         issuer_url: body.issuer_url,
         jwks_uri: body.jwks_uri,
         inline_jwks: body.inline_jwks,
+        proxy_header: body.proxy_header,
         audiences: body.audiences,
         enabled: body.enabled,
         seeded_by_config: None,
@@ -307,6 +317,7 @@ async fn update_issuer(
                 payload: Some(json!({
                     "issuer_id": record.id,
                     "revision": record.revision,
+                    "proxy_header": record.proxy_header,
                     "enabled": record.enabled,
                 })),
             };

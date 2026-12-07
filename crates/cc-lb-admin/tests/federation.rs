@@ -33,6 +33,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
                 "name": "google-corp",
                 "issuer_url": "https://accounts.google.com",
                 "jwks_uri": "https://www.googleapis.com/oauth2/v3/certs",
+                "proxy_header": "Cf-Access-Jwt-Assertion",
                 "audiences": ["cc-lb"],
                 "enabled": true
             }),
@@ -40,6 +41,24 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
         .await;
     assert_eq!(status, StatusCode::CREATED, "create issuer: {issuer}");
     assert!(headers.get("etag").is_some());
+    assert_eq!(issuer["proxy_header"], "cf-access-jwt-assertion");
+
+    // 1b. Invalid/reserved proxy_header -> 400
+    let (bad_status, _, _) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/issuers",
+            json!({
+                "id": "bad-hdr",
+                "name": "bad-hdr",
+                "issuer_url": "https://bad.example.com",
+                "proxy_header": "Authorization",
+                "audiences": ["cc-lb"],
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(bad_status, StatusCode::BAD_REQUEST);
 
     // 2. Patch issuer with stale revision -> 409, valid revision -> 200
     let (status, _, _) = server
@@ -58,12 +77,13 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
         .json(
             "PATCH",
             "/admin/v1/federation/issuers/google-corp",
-            Some(json!({ "audiences": ["cc-lb", "cc-lb-2"] })),
+            Some(json!({ "audiences": ["cc-lb", "cc-lb-2"], "proxy_header": null })),
             &[("if-match", "W/\"0\"")],
         )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated_issuer["revision"], 1);
+    assert!(updated_issuer.get("proxy_header").is_none());
 
     // 3. Create mapping rule
     let (status, _, rule) = server

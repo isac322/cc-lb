@@ -9,6 +9,10 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cc_lb_aead::AeadService;
 use cc_lb_clock::{ClockHandle, unix_secs};
+use cc_lb_control::api_keys::builtin_authn::{
+    AuthnSuccess, BuiltinAuthError, FederatedAuthContext, federated_subject_id,
+    synthetic_federated_key_record,
+};
 use cc_lb_control::api_keys::principal_view::{PrincipalStatus, PrincipalView};
 use cc_lb_oidc::{
     FEDERATED_AUTH_KIND, FederatedAccessClaims, FederatedSigningKeyPair, FederatedTokenError,
@@ -48,6 +52,8 @@ const MAX_CONCURRENT_REJECT_AUDITS: usize = 4;
 const REJECT_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVING_VIEW_RECONCILE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_JWKS_CACHE_ENTRIES: usize = 256;
+const MAX_PROXY_HEADER_CACHE_ENTRIES: usize = 4_096;
+const MAX_CONCURRENT_COLD_PROXY_HEADER_AUTHS: usize = 32;
 const MAX_INFLIGHT_OUTCOME_AUDITS: usize = 64;
 const OUTCOME_AUDIT_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -388,6 +394,48 @@ impl Drop for ClaimedExchangeRejectAudit<'_> {
     }
 }
 
+pub struct CachedProxyHeaderAuth {
+    principal_id: String,
+    principal_kind: PrincipalKind,
+    rule_id: String,
+    authority: String,
+    ext_sub: String,
+    iat: u64,
+    exp: u64,
+    kid: String,
+    jti: String,
+    federation_fingerprint: u64,
+}
+
+impl CachedProxyHeaderAuth {
+    fn to_authn_success(&self) -> AuthnSuccess {
+        let synthetic_key_id = federated_subject_id(&self.principal_id);
+        let record = synthetic_federated_key_record(
+            &synthetic_key_id,
+            format!("federated:{}", self.rule_id),
+            self.iat,
+            Some(self.exp),
+        );
+        AuthnSuccess {
+            principal_id: self.principal_id.clone(),
+            key_id: synthetic_key_id,
+            record,
+            last_4: "jwt".to_owned(),
+            api_key: None,
+            federation: Some(FederatedAuthContext {
+                kid: self.kid.clone(),
+                jti: self.jti.clone(),
+                rule_id: self.rule_id.clone(),
+                authority: self.authority.clone(),
+                ext_sub: self.ext_sub.clone(),
+                exp: self.exp,
+                principal_kind: self.principal_kind,
+            }),
+            strip_proxy_headers: Arc::from([]),
+        }
+    }
+}
+
 pub struct FederationService {
     storage: Arc<dyn Storage>,
     aead: Arc<AeadService>,
@@ -395,6 +443,9 @@ pub struct FederationService {
     config: RwLock<FederationServiceConfig>,
     jwks_caches: DashMap<JwksCacheKey, (Arc<JwksCache>, AtomicU64)>,
     jwks_cache_access_seq: AtomicU64,
+    proxy_header_cache: DashMap<[u8; 32], CachedProxyHeaderAuth>,
+    proxy_header_cache_write_lock: parking_lot::Mutex<()>,
+    cold_proxy_header_sem: Arc<tokio::sync::Semaphore>,
     active_signing_key: RwLock<Option<Arc<FederatedSigningKeyPair>>>,
     rate_limiter: ExchangeRateLimiter,
     rejection_guard: ExchangeRejectionGuard,
@@ -424,6 +475,11 @@ impl FederationService {
             config: RwLock::new(config),
             jwks_caches: DashMap::new(),
             jwks_cache_access_seq: AtomicU64::new(0),
+            proxy_header_cache: DashMap::new(),
+            proxy_header_cache_write_lock: parking_lot::Mutex::new(()),
+            cold_proxy_header_sem: Arc::new(tokio::sync::Semaphore::new(
+                MAX_CONCURRENT_COLD_PROXY_HEADER_AUTHS,
+            )),
             active_signing_key: RwLock::new(None),
             rate_limiter: ExchangeRateLimiter::default(),
             rejection_guard: ExchangeRejectionGuard::new(DEFAULT_REJECT_DELAY),
@@ -458,10 +514,221 @@ impl FederationService {
 
     pub fn update_config(&self, config: FederationServiceConfig) {
         let mut guard = self.config.write();
+        if !config.enabled {
+            self.proxy_header_cache.clear();
+        }
         if guard.allow_loopback_jwks_http != config.allow_loopback_jwks_http {
             self.jwks_caches.clear();
         }
         *guard = config;
+    }
+
+    pub async fn authenticate_proxy_header(
+        &self,
+        header_name: &str,
+        token: &str,
+        federation_fingerprint: u64,
+    ) -> Result<AuthnSuccess, BuiltinAuthError> {
+        let config = self.config.read().clone();
+        if !config.enabled {
+            return Err(BuiltinAuthError::InvalidFormat);
+        }
+        if token.len() > MAX_COMPACT_JWT_BYTES {
+            return Err(BuiltinAuthError::InvalidFormat);
+        }
+        let now = unix_secs(self.clock.now());
+        let cache_key: [u8; 32] = {
+            let mut hasher = Sha256::new();
+            hasher.update(b"proxy-hdr\0");
+            hasher.update(header_name.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(token.as_bytes());
+            hasher.finalize().into()
+        };
+
+        if let Some(cached) = self.proxy_header_cache.get(&cache_key)
+            && cached.federation_fingerprint == federation_fingerprint
+            && now < cached.exp
+        {
+            if let Some(loader) = self.serving_view_loader.as_ref() {
+                match loader().principal_status(&cached.principal_id) {
+                    PrincipalStatus::Active => return Ok(cached.to_authn_success()),
+                    PrincipalStatus::Disabled => return Err(BuiltinAuthError::PrincipalDisabled),
+                    PrincipalStatus::Missing => {}
+                }
+            } else {
+                return Ok(cached.to_authn_success());
+            }
+        }
+
+        let _cold_permit = self
+            .cold_proxy_header_sem
+            .try_acquire()
+            .map_err(|_| BuiltinAuthError::Unavailable)?;
+
+        let evaluated_fp = self
+            .serving_view_loader
+            .as_ref()
+            .map_or(federation_fingerprint, |loader| {
+                loader().federation_fingerprint()
+            });
+
+        let unverified_iss = peek_unverified_issuer(token).map_err(map_exchange_err_to_authn)?;
+        let issuer = match self
+            .storage
+            .get_federation_issuer_by_url(&unverified_iss)
+            .await
+        {
+            Ok(Some(issuer))
+                if issuer.enabled && issuer.proxy_header.as_deref() == Some(header_name) =>
+            {
+                issuer
+            }
+            Ok(_) => return Err(BuiltinAuthError::SignatureMismatch),
+            Err(err) => {
+                tracing::warn!(%err, "failed to load federation issuer for proxy header auth");
+                return Err(BuiltinAuthError::Unavailable);
+            }
+        };
+
+        let jwks = self.jwks_cache_for_issuer(&issuer, config.allow_loopback_jwks_http);
+        let verifier = OidcVerifier::new(
+            OidcVerificationConfig::new(issuer.issuer_url.clone(), issuer.audiences.clone()),
+            jwks,
+        );
+        let clock = Arc::clone(&self.clock);
+        let claims = match verifier
+            .verify_with_clock(token, || Some(unix_secs(clock.now())))
+            .await
+        {
+            Ok(claims) => claims,
+            Err(OidcVerificationError::InvalidToken) => {
+                return Err(BuiltinAuthError::SignatureMismatch);
+            }
+            Err(OidcVerificationError::JwksUnavailable) => {
+                return Err(BuiltinAuthError::Unavailable);
+            }
+        };
+
+        let rules = self
+            .storage
+            .list_federation_rules(Some(&issuer.id))
+            .await
+            .map_err(|err| {
+                tracing::warn!(%err, issuer_id = %issuer.id, "failed to list federation rules");
+                BuiltinAuthError::Unavailable
+            })?;
+        let Some(matched_rule) = select_matching_rule_with_hint(&rules, &claims, None) else {
+            return Err(BuiltinAuthError::AccessDenied);
+        };
+
+        let issuer_id = issuer.id.clone();
+        let issuer_rev = issuer.revision;
+        let rule_id = matched_rule.id.clone();
+        let rule_rev = matched_rule.revision;
+
+        if self
+            .serving_view_loader
+            .as_ref()
+            .is_some_and(|loader| loader().federation_fingerprint() != evaluated_fp)
+        {
+            return Err(BuiltinAuthError::Unavailable);
+        }
+
+        let resolve_now = unix_secs(self.clock.now());
+        let (principal, created_new_principal) = self
+            .resolve_principal(&issuer.issuer_url, matched_rule, &claims, resolve_now)
+            .await
+            .map_err(map_exchange_err_to_authn)?;
+        let principal_id_str = principal.id.to_string();
+
+        if self.serving_view_loader.is_some() {
+            self.ensure_serving_view_ready_with_kid(&principal_id_str, None)
+                .await
+                .map_err(map_exchange_err_to_authn)?;
+        } else if created_new_principal && let Some(trigger) = self.reconcile_trigger.as_ref() {
+            trigger().await;
+        }
+
+        // Verify the issuer & rule were not modified/disabled while awaiting principal resolution or
+        // DynamicView reconciliation, and bind the cache entry to the exact evaluated fingerprint.
+        let post_eval_fp = self
+            .serving_view_loader
+            .as_ref()
+            .map_or(federation_fingerprint, |loader| {
+                loader().federation_fingerprint()
+            });
+        let evaluated_unchanged = post_eval_fp == evaluated_fp;
+        if !evaluated_unchanged {
+            let current_issuer = self
+                .storage
+                .get_federation_issuer(&issuer_id)
+                .await
+                .map_err(|_| BuiltinAuthError::Unavailable)?;
+            let Some(current_issuer) = current_issuer else {
+                return Err(BuiltinAuthError::SignatureMismatch);
+            };
+            if !current_issuer.enabled
+                || current_issuer.proxy_header.as_deref() != Some(header_name)
+                || current_issuer.revision != issuer_rev
+            {
+                return Err(BuiltinAuthError::SignatureMismatch);
+            }
+            let current_rule = self
+                .storage
+                .get_federation_rule(&rule_id)
+                .await
+                .map_err(|_| BuiltinAuthError::Unavailable)?;
+            let Some(current_rule) = current_rule else {
+                return Err(BuiltinAuthError::AccessDenied);
+            };
+            if !current_rule.enabled || current_rule.revision != rule_rev {
+                return Err(BuiltinAuthError::AccessDenied);
+            }
+        }
+
+        let cached_entry = CachedProxyHeaderAuth {
+            principal_id: principal_id_str,
+            principal_kind: principal.kind,
+            rule_id,
+            authority: issuer.issuer_url,
+            ext_sub: claims.sub,
+            iat: claims.iat.unwrap_or(resolve_now),
+            exp: claims.exp,
+            kid: format!("hdr:{header_name}"),
+            jti: format!(
+                "hdr:{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+                cache_key[0], cache_key[1], cache_key[2], cache_key[3], cache_key[4], cache_key[5]
+            ),
+            federation_fingerprint: evaluated_fp,
+        };
+        let authn_success = cached_entry.to_authn_success();
+        if evaluated_unchanged {
+            self.insert_proxy_header_cache(cache_key, cached_entry, resolve_now, evaluated_fp);
+        }
+        Ok(authn_success)
+    }
+
+    fn insert_proxy_header_cache(
+        &self,
+        key: [u8; 32],
+        entry: CachedProxyHeaderAuth,
+        now: u64,
+        live_fp: u64,
+    ) {
+        let _guard = self.proxy_header_cache_write_lock.lock();
+        if self.proxy_header_cache.len() >= MAX_PROXY_HEADER_CACHE_ENTRIES {
+            self.proxy_header_cache
+                .retain(|_, v| v.federation_fingerprint == live_fp && v.exp > now);
+            while self.proxy_header_cache.len() >= MAX_PROXY_HEADER_CACHE_ENTRIES {
+                let Some(evict_key) = self.proxy_header_cache.iter().next().map(|e| *e.key())
+                else {
+                    break;
+                };
+                self.proxy_header_cache.remove(&evict_key);
+            }
+        }
+        self.proxy_header_cache.insert(key, entry);
     }
 
     pub async fn admit_exchange(&self, peer_ip: Option<IpAddr>) -> Result<(), TokenExchangeError> {
@@ -856,10 +1123,19 @@ impl FederationService {
         principal_id: &str,
         kid: &str,
     ) -> Result<(), TokenExchangeError> {
+        self.ensure_serving_view_ready_with_kid(principal_id, Some(kid))
+            .await
+    }
+
+    async fn ensure_serving_view_ready_with_kid(
+        &self,
+        principal_id: &str,
+        required_kid: Option<&str>,
+    ) -> Result<(), TokenExchangeError> {
         let Some(loader) = self.serving_view_loader.as_ref() else {
             return Ok(());
         };
-        match inspect_serving_view(&loader(), principal_id, kid) {
+        match inspect_serving_view(&loader(), principal_id, required_kid) {
             ServingViewState::Ready => return Ok(()),
             ServingViewState::PrincipalDisabled => {
                 return Err(TokenExchangeError::AccessDenied(
@@ -877,7 +1153,7 @@ impl FederationService {
 
         let role = {
             let mut slot = self.reconcile_inflight.lock();
-            match inspect_serving_view(&loader(), principal_id, kid) {
+            match inspect_serving_view(&loader(), principal_id, required_kid) {
                 ServingViewState::Ready => return Ok(()),
                 ServingViewState::PrincipalDisabled => {
                     return Err(TokenExchangeError::AccessDenied(
@@ -913,7 +1189,7 @@ impl FederationService {
             }
         }
 
-        match inspect_serving_view(&loader(), principal_id, kid) {
+        match inspect_serving_view(&loader(), principal_id, required_kid) {
             ServingViewState::Ready => Ok(()),
             ServingViewState::PrincipalDisabled => Err(TokenExchangeError::AccessDenied(
                 "federated principal is disabled",
@@ -1567,20 +1843,45 @@ enum ServingViewState {
     NotReady,
 }
 
-fn inspect_serving_view(view: &PrincipalView, principal_id: &str, kid: &str) -> ServingViewState {
+fn map_exchange_err_to_authn(err: TokenExchangeError) -> BuiltinAuthError {
+    match err {
+        TokenExchangeError::TemporarilyUnavailable(_) => BuiltinAuthError::Unavailable,
+        TokenExchangeError::AccessDenied(msg)
+            if msg.contains("disabled") || msg.contains("deleted") =>
+        {
+            BuiltinAuthError::PrincipalDisabled
+        }
+        TokenExchangeError::AccessDenied(_) => BuiltinAuthError::AccessDenied,
+        TokenExchangeError::InvalidGrant(_) => BuiltinAuthError::SignatureMismatch,
+        TokenExchangeError::Disabled
+        | TokenExchangeError::RateLimited { .. }
+        | TokenExchangeError::UnsupportedGrantType
+        | TokenExchangeError::PayloadTooLarge(_)
+        | TokenExchangeError::InvalidRequest(_) => BuiltinAuthError::InvalidFormat,
+    }
+}
+
+fn inspect_serving_view(
+    view: &PrincipalView,
+    principal_id: &str,
+    required_kid: Option<&str>,
+) -> ServingViewState {
     match view.principal_status(principal_id) {
         PrincipalStatus::Disabled => ServingViewState::PrincipalDisabled,
         PrincipalStatus::Missing => ServingViewState::NotReady,
-        PrincipalStatus::Active => {
-            if view
-                .federation_verifier()
-                .is_some_and(|verifier| verifier.has_kid(kid))
-            {
-                ServingViewState::Ready
-            } else {
-                ServingViewState::NotReady
+        PrincipalStatus::Active => match required_kid {
+            Some(kid) => {
+                if view
+                    .federation_verifier()
+                    .is_some_and(|verifier| verifier.has_kid(kid))
+                {
+                    ServingViewState::Ready
+                } else {
+                    ServingViewState::NotReady
+                }
             }
-        }
+            None => ServingViewState::Ready,
+        },
     }
 }
 
@@ -1804,6 +2105,7 @@ mod tests {
             issuer_url: "https://idp.example.com".to_owned(),
             jwks_uri: None,
             inline_jwks: Some(jwks1),
+            proxy_header: None,
             audiences: vec!["cc-lb".to_owned()],
             enabled: true,
             seeded_by_config: false,
@@ -1843,6 +2145,7 @@ mod tests {
                     issuer_url: "https://idp.example.com".to_owned(),
                     jwks_uri: None,
                     inline_jwks: Some(jwks),
+                    proxy_header: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,
@@ -2043,6 +2346,7 @@ mod tests {
             issuer_url: "https://gen.example.com".to_owned(),
             jwks_uri: None,
             inline_jwks: Some(jwks_old),
+            proxy_header: None,
             audiences: vec!["cc-lb".to_owned()],
             enabled: true,
             seeded_by_config: false,
@@ -2149,6 +2453,7 @@ mod tests {
                     issuer_url: "https://idp.example.com".to_owned(),
                     jwks_uri: None,
                     inline_jwks: Some(jwks),
+                    proxy_header: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,

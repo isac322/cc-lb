@@ -395,6 +395,7 @@ impl ResponsesDispatchTimings {
 pub(crate) struct WebSocketPluginRequest {
     pub frame: Bytes,
     pub headers: HeaderMap,
+    pub provenance_headers: HeaderMap,
     pub context: ResponseTransformContext,
     pub oauth_compat: bool,
     pub echo_metadata: Option<Value>,
@@ -924,6 +925,8 @@ pub struct PreparedWsConnectJob {
     turn_id: u64,
     candidate: WebSocketCandidate,
     ingress_headers: HeaderMap,
+    provenance_headers: HeaderMap,
+    strip_proxy_headers: Arc<[http::HeaderName]>,
     sign_headers: HeaderMap,
     query: Option<String>,
     frame: Bytes,
@@ -1001,16 +1004,29 @@ impl PreparedWsConnectJob {
                 )
                 .await?;
         }
-        let (url, headers, signer, prepare_signer_ms, sign_ms) = self
+        let extra_sets: [&[http::HeaderName]; 2] =
+            [&self.strip_proxy_headers, auth.strip_proxy_headers()];
+        let mut sign_headers = self.sign_headers;
+        self.lifecycle.strip_configured_proxy_headers_from_ingress(
+            &mut sign_headers,
+            &self.provenance_headers,
+            &extra_sets,
+        );
+        let (url, mut headers, signer, prepare_signer_ms, sign_ms) = self
             .lifecycle
             .sign_websocket_connection_with_signer(
                 &auth,
-                &self.sign_headers,
+                &sign_headers,
                 &self.candidate,
                 self.query.as_deref(),
                 self.capability,
             )
             .await?;
+        self.lifecycle.strip_configured_proxy_headers_from_ingress(
+            &mut headers,
+            &self.provenance_headers,
+            &extra_sets,
+        );
         Ok(SignedWsConnection {
             url,
             headers,
@@ -1029,6 +1045,7 @@ pub struct ResponsesWebSocketGateway {
     provider: Option<cc_lb_domain::Provider>,
     codex_backend: bool,
     headers: HeaderMap,
+    strip_proxy_headers: Arc<[http::HeaderName]>,
     query: Option<String>,
     byte_cap: usize,
     slot_cap: usize,
@@ -1056,7 +1073,7 @@ pub struct ResponsesWebSocketGateway {
 impl ResponsesWebSocketGateway {
     pub fn new(
         lifecycle: Arc<Lifecycle>,
-        _authenticated: &Authenticated,
+        authenticated: &Authenticated,
         original_headers: HeaderMap,
         budget_bytes: usize,
         slots: usize,
@@ -1066,6 +1083,7 @@ impl ResponsesWebSocketGateway {
             provider: None,
             codex_backend: false,
             headers: original_headers,
+            strip_proxy_headers: Arc::from(authenticated.strip_proxy_headers()),
             query: None,
             byte_cap: budget_bytes,
             slot_cap: slots,
@@ -2488,23 +2506,35 @@ impl ResponsesWebSocketGateway {
             )
         };
         self.prepare_plugin_request(dispatch.turn_id, candidate.upstream_id)?;
-        let sign_headers = self
+        let (sign_headers, provenance_headers) = self
             .turns
             .get(&dispatch.turn_id)
             .and_then(|turn| turn.plugin_request.as_ref())
             .map_or_else(
                 || {
                     let mut fallback = self.headers.clone();
-                    crate::hop_by_hop::strip_ingress_proxy_headers(&mut fallback);
-                    fallback
+                    self.lifecycle
+                        .strip_ingress_headers_with_extra(&mut fallback, &self.strip_proxy_headers);
+                    (fallback.clone(), fallback)
                 },
-                |(_, request)| request.headers.clone(),
+                |(_, request)| {
+                    let extra_sets: [&[http::HeaderName]; 1] = [&self.strip_proxy_headers];
+                    let mut shaped = request.headers.clone();
+                    self.lifecycle.strip_configured_proxy_headers_from_ingress(
+                        &mut shaped,
+                        &request.provenance_headers,
+                        &extra_sets,
+                    );
+                    (shaped, request.provenance_headers.clone())
+                },
             );
         Ok(PreparedWsConnectJob {
             lifecycle: self.lifecycle.clone(),
             turn_id: dispatch.turn_id,
             candidate: candidate.clone(),
             ingress_headers: self.headers.clone(),
+            provenance_headers,
+            strip_proxy_headers: Arc::clone(&self.strip_proxy_headers),
             sign_headers,
             query: self.query.clone(),
             frame: turn_frame,
@@ -2594,10 +2624,13 @@ impl ResponsesWebSocketGateway {
             )
         };
         let shape_started = std::time::Instant::now();
+        let mut sanitized_headers = self.headers.clone();
+        self.lifecycle
+            .strip_ingress_headers_with_extra(&mut sanitized_headers, &self.strip_proxy_headers);
         let mut request = self.lifecycle.shape_websocket_frame_with_surface(
             &auth,
             WebSocketIngress {
-                headers: &self.headers,
+                headers: &sanitized_headers,
                 frame: &frame,
                 query: self.query.as_deref(),
             },
@@ -8908,6 +8941,7 @@ pub(crate) mod tests {
                 WebSocketPluginRequest {
                     frame: Bytes::new(),
                     headers: HeaderMap::new(),
+                    provenance_headers: HeaderMap::new(),
                     context: ResponseTransformContext {
                         principal: cc_lb_domain::Principal {
                             id: DIRECT_PRINCIPAL.to_owned(),
@@ -9106,6 +9140,7 @@ pub(crate) mod tests {
             WebSocketPluginRequest {
                 frame: Bytes::new(),
                 headers: HeaderMap::new(),
+                provenance_headers: HeaderMap::new(),
                 context: ResponseTransformContext {
                     principal: cc_lb_domain::Principal {
                         id: DIRECT_PRINCIPAL.to_owned(),
@@ -16408,6 +16443,7 @@ pub(crate) mod tests {
                 WebSocketPluginRequest {
                     frame: plugin_req_bytes,
                     headers: HeaderMap::new(),
+                    provenance_headers: HeaderMap::new(),
                     context: ResponseTransformContext {
                         principal: cc_lb_domain::Principal {
                             id: auth_drop.principal_id().to_owned(),
@@ -20666,6 +20702,833 @@ pub(crate) mod tests {
                 None,
                 Some("openai_oauth".to_owned()),
             ))
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_connection_prepare_strips_renamed_proxy_headers_and_preserves_plugin_cf_access_headers()
+     {
+        use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
+        use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
+        use cc_lb_control::api_keys::principal_view::{
+            DialectCache, PrincipalView, ShapePluginCache,
+        };
+        use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+        use cc_lb_upstream::{
+            ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer,
+            SignerError, SignerFactory, SigningCapability, UpstreamError,
+        };
+
+        struct DummySignerFactory;
+        impl ApiKeyAwareSignerFactory for DummySignerFactory {
+            fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+                Arc::new(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl SignerFactory for DummySignerFactory {
+            async fn build(
+                &self,
+                _upstream: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn Signer>, SignerError> {
+                Ok(Arc::new(DummySigner))
+            }
+        }
+        struct DummySigner;
+        #[async_trait::async_trait]
+        impl Signer for DummySigner {
+            async fn sign(
+                &self,
+                shaped: ShapedRequest,
+                capability: &mut SigningCapability,
+            ) -> Result<SignedRequest, SignerError> {
+                Ok(SignedRequest::from_shaped(shaped, capability))
+            }
+            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+                RetryDecision::Fail
+            }
+        }
+        struct UnusedDispatcher;
+        #[async_trait::async_trait]
+        impl crate::UpstreamDispatch for UnusedDispatcher {
+            async fn dispatch(
+                &self,
+                _request: SignedRequest,
+            ) -> Result<http::Response<crate::Body>, crate::DispatchError> {
+                unreachable!("unused dispatcher in begin_connection_prepare test")
+            }
+        }
+        struct CfAccessInjectingDialect {
+            seen_headers: Arc<std::sync::Mutex<Option<HeaderMap>>>,
+        }
+        impl cc_lb_upstream::UpstreamDialect for CfAccessInjectingDialect {
+            fn shape(
+                &self,
+                context: &cc_lb_upstream::DialectShapeContext,
+                _upstream: &cc_lb_domain::Upstream,
+                _principal: &cc_lb_domain::Principal,
+                builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+            ) -> Result<cc_lb_upstream::ShapedRequest, cc_lb_upstream::DialectError> {
+                *self.seen_headers.lock().expect("seen_headers lock") =
+                    Some(context.downstream_headers.clone());
+                let mut out_headers = context.downstream_headers.clone();
+                out_headers.insert(
+                    "cf-access-client-id",
+                    http::HeaderValue::from_static("plugin-client-id"),
+                );
+                out_headers.insert(
+                    "cf-access-client-secret",
+                    http::HeaderValue::from_static("plugin-client-secret"),
+                );
+                let url =
+                    url::Url::parse("https://gateway.example/responses").expect("valid test URL");
+                Ok(builder.shaped_request(
+                    url,
+                    context.method.clone(),
+                    out_headers,
+                    context.body_bytes.clone(),
+                ))
+            }
+        }
+
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .expect("open in-memory db"),
+        );
+        storage.initialize().await.expect("migrate db");
+        let keys = Arc::new(KeyStore::new(storage));
+        let (_rec, secret) = keys
+            .create(
+                DIRECT_PRINCIPAL,
+                CreateParams {
+                    label: "ws-proxy-header-shape-test".to_owned(),
+                    description: None,
+                    expires_at_unix_secs: None,
+                    limit_overrides: Vec::new(),
+                },
+            )
+            .await
+            .expect("issue test key");
+
+        let upstream_id = Uuid::from_u128(0xCAFE_BEEF);
+        let upstream = UpstreamRecord {
+            id: upstream_id,
+            name: "gateway".to_owned(),
+            kind: StorageRecordKind::OpenaiApiKey,
+            enabled: true,
+            base_url: Some(url::Url::parse("https://gateway.example/").expect("valid test URL")),
+            ..Default::default()
+        };
+
+        let seen_headers = Arc::new(std::sync::Mutex::new(None));
+        let dialect = Arc::new(CfAccessInjectingDialect {
+            seen_headers: Arc::clone(&seen_headers),
+        });
+        let mut chains = HashMap::new();
+        chains.insert(
+            DIRECT_PRINCIPAL.to_owned(),
+            (None, DialectCache::Explicit(ShapePluginCache { dialect })),
+        );
+
+        let view_v1 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                chains.clone(),
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![http::header::HeaderName::from_static("x-old-iap-jwt")],
+                1,
+            ),
+        );
+        let authn = Arc::new(BuiltinAuthn::new(keys, clock.clone()));
+        let mut client_headers = HeaderMap::new();
+        client_headers.insert(
+            "x-api-key",
+            secret.expose().parse().expect("valid auth header"),
+        );
+        client_headers.insert(
+            "x-old-iap-jwt",
+            http::HeaderValue::from_static("old-secret"),
+        );
+        client_headers.insert(
+            "x-new-iap-jwt",
+            http::HeaderValue::from_static("new-secret"),
+        );
+        client_headers.insert(
+            "cf-access-jwt-assertion",
+            http::HeaderValue::from_static("cf-secret"),
+        );
+
+        let auth = crate::authenticate_first(&authn, &client_headers, &view_v1)
+            .await
+            .expect("authenticate at upgrade");
+
+        let dynamic_v1 = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(view_v1)
+            .upstream_records(vec![upstream.clone()])
+            .build();
+        let holder = Arc::new(DynamicViewHolder::new(dynamic_v1));
+        let lifecycle = Arc::new(Lifecycle::new_with_dynamic_view(
+            authn,
+            Arc::clone(&holder),
+            Arc::new(UnusedDispatcher),
+            crate::LifecycleConfig::default(),
+            clock,
+        ));
+
+        // Rotate proxy_header config after WebSocket upgrade so current view only names x-new-iap-jwt.
+        let view_v2 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                chains,
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![http::header::HeaderName::from_static("x-new-iap-jwt")],
+                2,
+            ),
+        );
+        let dynamic_v2 = DynamicViewBuilder::new(1)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(view_v2)
+            .upstream_records(vec![upstream])
+            .build();
+        holder.store(dynamic_v2);
+
+        let mut gw =
+            ResponsesWebSocketGateway::new(lifecycle, &auth, client_headers, 1_024 * 1_024, 16);
+        let frame = Bytes::from_static(
+            br#"{"type":"response.create","model":"gpt-5","store":false,"input":[{"role":"user","content":"hi"}]}"#,
+        );
+        let dispatch = gw
+            .client_message(auth, frame)
+            .await
+            .expect("admit ok")
+            .expect("dispatch returned");
+        let candidate = dispatch.candidates[0].clone();
+        let job = gw
+            .begin_connection_prepare(&dispatch, &candidate)
+            .expect("begin_connection_prepare succeeds");
+
+        let plugin_input = seen_headers
+            .lock()
+            .expect("seen_headers lock")
+            .clone()
+            .expect("dialect shape invoked");
+        assert!(plugin_input.get("x-old-iap-jwt").is_none());
+        assert!(plugin_input.get("x-new-iap-jwt").is_none());
+        assert!(plugin_input.get("cf-access-jwt-assertion").is_none());
+
+        assert!(job.sign_headers.get("x-old-iap-jwt").is_none());
+        assert!(job.sign_headers.get("x-new-iap-jwt").is_none());
+        assert!(job.sign_headers.get("cf-access-jwt-assertion").is_none());
+        assert_eq!(
+            job.sign_headers
+                .get("cf-access-client-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-id")
+        );
+        assert_eq!(
+            job.sign_headers
+                .get("cf-access-client-secret")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-secret")
+        );
+
+        let signed = job.run().await.expect("job.run succeeds");
+        assert!(signed.headers.get("x-old-iap-jwt").is_none());
+        assert!(signed.headers.get("x-new-iap-jwt").is_none());
+        assert!(signed.headers.get("cf-access-jwt-assertion").is_none());
+        assert_eq!(
+            signed
+                .headers
+                .get("cf-access-client-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-id")
+        );
+        assert_eq!(
+            signed
+                .headers
+                .get("cf-access-client-secret")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn begin_connection_prepare_strips_proxy_header_registered_during_shaping_while_preserving_plugin_cf_access_headers()
+     {
+        use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
+        use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
+        use cc_lb_control::api_keys::principal_view::{
+            DialectCache, PrincipalView, ShapePluginCache,
+        };
+        use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+        use cc_lb_upstream::{
+            ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer,
+            SignerError, SignerFactory, SigningCapability, UpstreamError,
+        };
+
+        struct DummySignerFactory;
+        impl ApiKeyAwareSignerFactory for DummySignerFactory {
+            fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+                Arc::new(Self)
+            }
+        }
+        #[async_trait::async_trait]
+        impl SignerFactory for DummySignerFactory {
+            async fn build(
+                &self,
+                _upstream: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn Signer>, SignerError> {
+                Ok(Arc::new(DummySigner))
+            }
+        }
+        struct DummySigner;
+        #[async_trait::async_trait]
+        impl Signer for DummySigner {
+            async fn sign(
+                &self,
+                shaped: ShapedRequest,
+                capability: &mut SigningCapability,
+            ) -> Result<SignedRequest, SignerError> {
+                Ok(SignedRequest::from_shaped(shaped, capability))
+            }
+            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+                RetryDecision::Fail
+            }
+        }
+        struct UnusedDispatcher;
+        #[async_trait::async_trait]
+        impl crate::UpstreamDispatch for UnusedDispatcher {
+            async fn dispatch(
+                &self,
+                _request: SignedRequest,
+            ) -> Result<http::Response<crate::Body>, crate::DispatchError> {
+                unreachable!("unused dispatcher in during-shaping proxy header test")
+            }
+        }
+        struct SwapDuringShapeDialect {
+            pending_swap: std::sync::Mutex<
+                Option<(
+                    Arc<DynamicViewHolder>,
+                    Arc<cc_lb_control::dynamic_view::DynamicView>,
+                )>,
+            >,
+        }
+        impl cc_lb_upstream::UpstreamDialect for SwapDuringShapeDialect {
+            fn shape(
+                &self,
+                context: &cc_lb_upstream::DialectShapeContext,
+                _upstream: &cc_lb_domain::Upstream,
+                _principal: &cc_lb_domain::Principal,
+                builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+            ) -> Result<cc_lb_upstream::ShapedRequest, cc_lb_upstream::DialectError> {
+                if let Some((holder, next_view)) =
+                    self.pending_swap.lock().expect("pending_swap lock").take()
+                {
+                    holder.store(next_view);
+                }
+                let mut out_headers = context.downstream_headers.clone();
+                out_headers.insert(
+                    "cf-access-client-id",
+                    http::HeaderValue::from_static("plugin-client-id"),
+                );
+                out_headers.insert(
+                    "cf-access-client-secret",
+                    http::HeaderValue::from_static("plugin-client-secret"),
+                );
+                let url =
+                    url::Url::parse("https://gateway.example/responses").expect("valid test URL");
+                Ok(builder.shaped_request(
+                    url,
+                    context.method.clone(),
+                    out_headers,
+                    context.body_bytes.clone(),
+                ))
+            }
+        }
+
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .expect("open in-memory db"),
+        );
+        storage.initialize().await.expect("migrate db");
+        let keys = Arc::new(KeyStore::new(storage));
+        let (_rec, secret) = keys
+            .create(
+                DIRECT_PRINCIPAL,
+                CreateParams {
+                    label: "ws-during-shape-proxy-header-test".to_owned(),
+                    description: None,
+                    expires_at_unix_secs: None,
+                    limit_overrides: Vec::new(),
+                },
+            )
+            .await
+            .expect("issue test key");
+
+        let upstream_id = Uuid::from_u128(0xCAFE_BABE);
+        let upstream = UpstreamRecord {
+            id: upstream_id,
+            name: "gateway".to_owned(),
+            kind: StorageRecordKind::OpenaiApiKey,
+            enabled: true,
+            base_url: Some(url::Url::parse("https://gateway.example/").expect("valid test URL")),
+            ..Default::default()
+        };
+
+        let dialect = Arc::new(SwapDuringShapeDialect {
+            pending_swap: std::sync::Mutex::new(None),
+        });
+        let mut chains = HashMap::new();
+        chains.insert(
+            DIRECT_PRINCIPAL.to_owned(),
+            (
+                None,
+                DialectCache::Explicit(ShapePluginCache {
+                    dialect: dialect.clone(),
+                }),
+            ),
+        );
+
+        let view_v1 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                chains.clone(),
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![http::header::HeaderName::from_static("x-old-iap-jwt")],
+                1,
+            ),
+        );
+        let authn = Arc::new(BuiltinAuthn::new(keys, clock.clone()));
+        let mut client_headers = HeaderMap::new();
+        client_headers.insert(
+            "x-api-key",
+            secret.expose().parse().expect("valid auth header"),
+        );
+        client_headers.insert(
+            "x-old-iap-jwt",
+            http::HeaderValue::from_static("old-secret"),
+        );
+        client_headers.insert(
+            "x-during-shape-iap-jwt",
+            http::HeaderValue::from_static("during-secret"),
+        );
+        client_headers.insert(
+            "cf-access-jwt-assertion",
+            http::HeaderValue::from_static("cf-secret"),
+        );
+
+        let auth = crate::authenticate_first(&authn, &client_headers, &view_v1)
+            .await
+            .expect("authenticate at upgrade");
+
+        let dynamic_v1 = DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(view_v1)
+            .upstream_records(vec![upstream.clone()])
+            .build();
+        let holder = Arc::new(DynamicViewHolder::new(dynamic_v1));
+        let view_v2 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                chains,
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![http::header::HeaderName::from_static(
+                    "x-during-shape-iap-jwt",
+                )],
+                2,
+            ),
+        );
+        let dynamic_v2 = DynamicViewBuilder::new(1)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(view_v2)
+            .upstream_records(vec![upstream])
+            .build();
+        *dialect.pending_swap.lock().expect("pending_swap lock") =
+            Some((Arc::clone(&holder), dynamic_v2));
+
+        let lifecycle = Arc::new(Lifecycle::new_with_dynamic_view(
+            authn,
+            holder,
+            Arc::new(UnusedDispatcher),
+            crate::LifecycleConfig::default(),
+            clock,
+        ));
+        let mut gw =
+            ResponsesWebSocketGateway::new(lifecycle, &auth, client_headers, 1_024 * 1_024, 16);
+        let frame = Bytes::from_static(
+            br#"{"type":"response.create","model":"gpt-5","store":false,"input":[{"role":"user","content":"hi"}]}"#,
+        );
+        let dispatch = gw
+            .client_message(auth, frame)
+            .await
+            .expect("admit ok")
+            .expect("dispatch returned");
+        let candidate = dispatch.candidates[0].clone();
+        let job = gw
+            .begin_connection_prepare(&dispatch, &candidate)
+            .expect("begin_connection_prepare succeeds");
+
+        assert!(job.sign_headers.get("x-old-iap-jwt").is_none());
+        assert!(job.sign_headers.get("x-during-shape-iap-jwt").is_none());
+        assert!(job.sign_headers.get("cf-access-jwt-assertion").is_none());
+        assert_eq!(
+            job.sign_headers
+                .get("cf-access-client-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-id")
+        );
+        assert_eq!(
+            job.sign_headers
+                .get("cf-access-client-secret")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-secret")
+        );
+
+        let signed = job.run().await.expect("job.run succeeds");
+        assert!(signed.headers.get("x-old-iap-jwt").is_none());
+        assert!(signed.headers.get("x-during-shape-iap-jwt").is_none());
+        assert!(signed.headers.get("cf-access-jwt-assertion").is_none());
+        assert_eq!(
+            signed
+                .headers
+                .get("cf-access-client-id")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-id")
+        );
+        assert_eq!(
+            signed
+                .headers
+                .get("cf-access-client-secret")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn prepared_ws_connect_job_strips_proxy_header_registered_during_async_signing_and_preserves_plugin_credentials()
+     {
+        use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
+        use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
+        use cc_lb_control::api_keys::principal_view::{
+            DialectCache, PrincipalView, ShapePluginCache,
+        };
+        use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+        use cc_lb_upstream::{
+            ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer,
+            SignerError, SignerFactory, SigningCapability, UpstreamError,
+        };
+
+        type PendingViewSwap = Arc<
+            std::sync::Mutex<
+                Option<(
+                    Arc<DynamicViewHolder>,
+                    Arc<cc_lb_control::dynamic_view::DynamicView>,
+                )>,
+            >,
+        >;
+
+        struct SwapDuringSignSignerFactory {
+            pending_swap: PendingViewSwap,
+        }
+        impl ApiKeyAwareSignerFactory for SwapDuringSignSignerFactory {
+            fn with_router_choice(&self, _name: String) -> Arc<dyn SignerFactory> {
+                Arc::new(Self {
+                    pending_swap: Arc::clone(&self.pending_swap),
+                })
+            }
+        }
+        #[async_trait::async_trait]
+        impl SignerFactory for SwapDuringSignSignerFactory {
+            async fn build(
+                &self,
+                _upstream: &cc_lb_domain::Upstream,
+            ) -> Result<Arc<dyn Signer>, SignerError> {
+                Ok(Arc::new(SwapDuringSignSigner {
+                    pending_swap: Arc::clone(&self.pending_swap),
+                }))
+            }
+        }
+        struct SwapDuringSignSigner {
+            pending_swap: PendingViewSwap,
+        }
+        #[async_trait::async_trait]
+        impl Signer for SwapDuringSignSigner {
+            async fn sign(
+                &self,
+                shaped: ShapedRequest,
+                capability: &mut SigningCapability,
+            ) -> Result<SignedRequest, SignerError> {
+                tokio::task::yield_now().await;
+                if let Some((holder, next_view)) =
+                    self.pending_swap.lock().expect("pending_swap lock").take()
+                {
+                    holder.store(next_view);
+                }
+                Ok(SignedRequest::from_shaped(shaped, capability))
+            }
+            async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+                RetryDecision::Fail
+            }
+        }
+        struct UnusedDispatcher;
+        #[async_trait::async_trait]
+        impl crate::UpstreamDispatch for UnusedDispatcher {
+            async fn dispatch(
+                &self,
+                _request: SignedRequest,
+            ) -> Result<http::Response<crate::Body>, crate::DispatchError> {
+                unreachable!("unused dispatcher in during-async-signing proxy header test")
+            }
+        }
+        struct PluginCredsAppendDialect;
+        impl cc_lb_upstream::UpstreamDialect for PluginCredsAppendDialect {
+            fn shape(
+                &self,
+                context: &cc_lb_upstream::DialectShapeContext,
+                _upstream: &cc_lb_domain::Upstream,
+                _principal: &cc_lb_domain::Principal,
+                builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+            ) -> Result<cc_lb_upstream::ShapedRequest, cc_lb_upstream::DialectError> {
+                assert!(
+                    context
+                        .downstream_headers
+                        .get("cf-access-client-id")
+                        .is_none(),
+                    "ingress cf-* headers must already be stripped before dialect shaping"
+                );
+                let mut out_headers = context.downstream_headers.clone();
+                out_headers.insert(
+                    "cf-access-client-id",
+                    http::HeaderValue::from_static("shared-plugin-client-id"),
+                );
+                out_headers.insert(
+                    "cf-access-client-secret",
+                    http::HeaderValue::from_static("plugin-client-secret"),
+                );
+                let url =
+                    url::Url::parse("https://gateway.example/responses").expect("valid test URL");
+                Ok(builder.shaped_request(
+                    url,
+                    context.method.clone(),
+                    out_headers,
+                    context.body_bytes.clone(),
+                ))
+            }
+        }
+
+        let clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(1_800_000_000));
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", clock.clone())
+                .await
+                .expect("open in-memory db"),
+        );
+        storage.initialize().await.expect("migrate db");
+        let keys = Arc::new(KeyStore::new(storage));
+        let (_rec, secret) = keys
+            .create(
+                DIRECT_PRINCIPAL,
+                CreateParams {
+                    label: "ws-during-sign-proxy-header-test".to_owned(),
+                    description: None,
+                    expires_at_unix_secs: None,
+                    limit_overrides: Vec::new(),
+                },
+            )
+            .await
+            .expect("issue test key");
+
+        let upstream_id = Uuid::from_u128(0xCAFE_F00D);
+        let upstream = UpstreamRecord {
+            id: upstream_id,
+            name: "gateway".to_owned(),
+            kind: StorageRecordKind::OpenaiApiKey,
+            enabled: true,
+            base_url: Some(url::Url::parse("https://gateway.example/").expect("valid test URL")),
+            ..Default::default()
+        };
+
+        let mut chains = HashMap::new();
+        chains.insert(
+            DIRECT_PRINCIPAL.to_owned(),
+            (
+                None,
+                DialectCache::Explicit(ShapePluginCache {
+                    dialect: Arc::new(PluginCredsAppendDialect),
+                }),
+            ),
+        );
+
+        let view_v1 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                chains.clone(),
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![http::header::HeaderName::from_static("x-old-iap-jwt")],
+                1,
+            ),
+        );
+        let authn = Arc::new(BuiltinAuthn::new(keys, clock.clone()));
+        let mut client_headers = HeaderMap::new();
+        client_headers.insert(
+            "x-api-key",
+            secret.expose().parse().expect("valid auth header"),
+        );
+        client_headers.insert(
+            "x-old-iap-jwt",
+            http::HeaderValue::from_static("old-secret"),
+        );
+        client_headers.insert(
+            "x-reauth-only-iap-jwt",
+            http::HeaderValue::from_static("reauth-secret"),
+        );
+        client_headers.insert(
+            "x-during-sign-iap-jwt",
+            http::HeaderValue::from_static("sign-secret"),
+        );
+        client_headers.insert(
+            "cf-access-client-id",
+            http::HeaderValue::from_static("shared-plugin-client-id"),
+        );
+
+        let auth = crate::authenticate_first(&authn, &client_headers, &view_v1)
+            .await
+            .expect("authenticate at upgrade");
+
+        let pending_swap = Arc::new(std::sync::Mutex::new(None));
+        let signer_factory = Arc::new(SwapDuringSignSignerFactory {
+            pending_swap: Arc::clone(&pending_swap),
+        });
+        let dynamic_v1 = DynamicViewBuilder::new(0)
+            .signer_factory(signer_factory.clone())
+            .principal_view(view_v1)
+            .upstream_records(vec![upstream.clone()])
+            .build();
+        let holder = Arc::new(DynamicViewHolder::new(dynamic_v1));
+        let view_v2 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                chains.clone(),
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![http::header::HeaderName::from_static(
+                    "x-reauth-only-iap-jwt",
+                )],
+                2,
+            ),
+        );
+        let dynamic_v2 = DynamicViewBuilder::new(1)
+            .signer_factory(signer_factory.clone())
+            .principal_view(view_v2)
+            .upstream_records(vec![upstream.clone()])
+            .build();
+        let view_v3 = Arc::new(
+            PrincipalView::for_tests(
+                DIRECT_PRINCIPAL,
+                true,
+                vec!["*".to_owned()],
+                Vec::new(),
+                chains,
+            )
+            .with_proxy_headers(
+                Vec::new(),
+                vec![
+                    http::header::HeaderName::from_static("x-during-sign-iap-jwt"),
+                    http::header::HeaderName::from_static("cf-access-client-id"),
+                ],
+                3,
+            ),
+        );
+        let dynamic_v3 = DynamicViewBuilder::new(2)
+            .signer_factory(signer_factory)
+            .principal_view(view_v3)
+            .upstream_records(vec![upstream])
+            .build();
+        *pending_swap.lock().expect("pending_swap lock") = Some((Arc::clone(&holder), dynamic_v3));
+
+        let lifecycle = Arc::new(Lifecycle::new_with_dynamic_view(
+            authn,
+            Arc::clone(&holder),
+            Arc::new(UnusedDispatcher),
+            crate::LifecycleConfig::default(),
+            clock,
+        ));
+        let mut gw =
+            ResponsesWebSocketGateway::new(lifecycle, &auth, client_headers, 1_024 * 1_024, 16);
+        let frame = Bytes::from_static(
+            br#"{"type":"response.create","model":"gpt-5","store":false,"input":[{"role":"user","content":"hi"}]}"#,
+        );
+        let dispatch = gw
+            .client_message(auth, frame)
+            .await
+            .expect("admit ok")
+            .expect("dispatch returned");
+        let candidate = dispatch.candidates[0].clone();
+        let job = gw
+            .begin_connection_prepare(&dispatch, &candidate)
+            .expect("begin_connection_prepare succeeds");
+
+        // Publish view_v2 so job.run() reauthentication captures x-reauth-only-iap-jwt before
+        // async signing swaps to view_v3 (which drops x-reauth-only-iap-jwt and adds cf-access-client-id).
+        holder.store(dynamic_v2);
+
+        let signed = job.run().await.expect("job.run succeeds");
+        assert!(signed.headers.get("x-old-iap-jwt").is_none());
+        assert!(signed.headers.get("x-reauth-only-iap-jwt").is_none());
+        assert!(signed.headers.get("x-during-sign-iap-jwt").is_none());
+        let client_ids: Vec<&str> = signed
+            .headers
+            .get_all("cf-access-client-id")
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .collect();
+        assert_eq!(
+            client_ids,
+            vec!["shared-plugin-client-id"],
+            "plugin-generated credential equal in value to stripped ingress header must survive even when cf-access-client-id is configured"
+        );
+        assert_eq!(
+            signed
+                .headers
+                .get("cf-access-client-secret")
+                .and_then(|v| v.to_str().ok()),
+            Some("plugin-client-secret")
         );
     }
 }

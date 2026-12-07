@@ -26,7 +26,10 @@ pub use credits::{
     CreditObservation, CreditObservations, CreditRequestOrder, CreditSource, is_credit_balance,
 };
 pub use error::{InternalError, InternalErrorKind, InternalErrorStage};
-pub use identity::{Principal, PrincipalKind, PrincipalKindLite, ReplicaIdentity};
+pub use identity::{
+    Principal, PrincipalKind, PrincipalKindLite, ReplicaIdentity,
+    normalize_and_validate_proxy_header,
+};
 pub use openai_oauth_compat::{
     CoerceOrReject, DropOrReject, EmulateDropOrReject, EmulateOrReject, EnabledOrDisabled,
     HostedToolHandling, MetadataHandling, OpenaiOauthCompatOverride, OpenaiOauthCompatPolicy,

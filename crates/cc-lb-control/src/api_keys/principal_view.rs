@@ -99,6 +99,9 @@ pub struct PrincipalView {
     specs: HashMap<String, PrincipalSpecCached>,
     name_aliases: HashMap<String, String>,
     federation_verifier: Option<Arc<cc_lb_oidc::FederatedTokenVerifier>>,
+    proxy_auth_headers: Arc<[http::HeaderName]>,
+    strip_proxy_headers: Arc<[http::HeaderName]>,
+    federation_fingerprint: u64,
 }
 
 pub struct PrincipalSpecCached {
@@ -215,6 +218,9 @@ impl PrincipalView {
             specs,
             name_aliases,
             federation_verifier: None,
+            proxy_auth_headers: Arc::from([]),
+            strip_proxy_headers: Arc::from([]),
+            federation_fingerprint: 0,
         }
     }
 
@@ -226,8 +232,41 @@ impl PrincipalView {
         self
     }
 
+    pub fn with_proxy_auth_headers(
+        self,
+        headers: Vec<http::HeaderName>,
+        federation_fingerprint: u64,
+    ) -> Self {
+        let strip_headers = headers.clone();
+        self.with_proxy_headers(headers, strip_headers, federation_fingerprint)
+    }
+
+    pub fn with_proxy_headers(
+        mut self,
+        auth_headers: Vec<http::HeaderName>,
+        strip_headers: Vec<http::HeaderName>,
+        federation_fingerprint: u64,
+    ) -> Self {
+        self.proxy_auth_headers = Arc::from(auth_headers);
+        self.strip_proxy_headers = Arc::from(strip_headers);
+        self.federation_fingerprint = federation_fingerprint;
+        self
+    }
+
     pub fn federation_verifier(&self) -> Option<&cc_lb_oidc::FederatedTokenVerifier> {
         self.federation_verifier.as_deref()
+    }
+
+    pub fn proxy_auth_headers(&self) -> &[http::HeaderName] {
+        &self.proxy_auth_headers
+    }
+
+    pub fn strip_proxy_headers(&self) -> &[http::HeaderName] {
+        &self.strip_proxy_headers
+    }
+
+    pub fn federation_fingerprint(&self) -> u64 {
+        self.federation_fingerprint
     }
 
     pub fn get(&self, principal_id: &str) -> Option<&PrincipalSpecCached> {
