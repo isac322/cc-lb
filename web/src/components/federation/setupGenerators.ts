@@ -849,7 +849,6 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
           match_claims: matchClaims,
           mapping_mode: 'jit_human',
           jit_template: {
-            name_prefix: 'fed-',
             allowed_models: [],
             allowed_upstreams: [],
             default_limits: [],
@@ -1316,7 +1315,6 @@ export function buildAdminManualSnippets(
           match_claims: matchClaims,
           mapping_mode: 'jit_human',
           jit_template: {
-            name_prefix: 'fed-',
             allowed_models: [],
             allowed_upstreams: [],
             default_limits: [],
@@ -1392,7 +1390,6 @@ export function buildAdminManualSnippets(
     input.mappingMode === 'jit_human'
       ? [
           '[federation.rules.jit_template]',
-          'name_prefix = "fed-"',
           'allowed_models = []',
           'allowed_upstreams = []',
         ]

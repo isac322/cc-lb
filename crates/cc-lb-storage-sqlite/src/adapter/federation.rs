@@ -867,7 +867,7 @@ async fn try_insert_principal_row(
 
 fn disambiguate_principal_name(base: &str, id: Uuid) -> String {
     let suffix = &id.simple().to_string()[..8];
-    let prefix: String = base.chars().take(55).collect();
+    let prefix: String = base.chars().take(119).collect();
     format!("{prefix}-{suffix}")
 }
 

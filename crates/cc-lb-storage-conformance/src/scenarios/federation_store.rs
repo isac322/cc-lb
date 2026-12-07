@@ -198,6 +198,7 @@ where
                     target_principal_id: None,
                     jit_template: Some(FederationJitTemplate {
                         name_prefix: Some("before-".to_owned()),
+                        name_source: cc_lb_storage_api::FederationJitNameSource::Email,
                         allowed_models: vec!["claude-sonnet-4-5".to_owned()],
                         allowed_upstreams: vec![upstream_id],
                         default_limits: vec![cc_lb_storage_api::Limit {
@@ -225,6 +226,7 @@ where
                     }),
                     jit_template_patch: Some(Some(cc_lb_storage_api::FederationJitTemplatePatch {
                         name_prefix: Some(Some("after-".to_owned())),
+                        name_source: Some(cc_lb_storage_api::FederationJitNameSource::EmailLocal),
                         ..Default::default()
                     })),
                     ..Default::default()
@@ -245,6 +247,7 @@ where
         ensure!(patched_jit.match_claims.groups_any == vec!["eng"]);
         let tpl = patched_jit.jit_template.expect("jit template preserved");
         ensure!(tpl.name_prefix.as_deref() == Some("after-"));
+        ensure!(tpl.name_source == cc_lb_storage_api::FederationJitNameSource::EmailLocal);
         ensure!(tpl.allowed_models == vec!["claude-sonnet-4-5"]);
         ensure!(tpl.allowed_upstreams == vec![upstream_id]);
         ensure!(

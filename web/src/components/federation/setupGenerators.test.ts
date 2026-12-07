@@ -358,6 +358,8 @@ describe('federation setupGenerators', () => {
     expect(adminSnippets[0]?.code).toContain('curl -fsS --globoff');
     expect(adminSnippets[0]?.code).toContain('jq -er .id');
     expect(adminSnippets[0]?.code).toContain('select(.issuer_url == $url)');
+    expect(adminSnippets[0]?.code).not.toContain('"name_prefix": "fed-"');
+    expect(adminSnippets[1]?.code).not.toContain('name_prefix = "fed-"');
     expect(adminSnippets[0]?.code).toContain(
       'select(.name == $name and .issuer_url != $url)',
     );

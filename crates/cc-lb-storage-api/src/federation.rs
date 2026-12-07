@@ -93,11 +93,22 @@ pub enum FederationMappingMode {
     JitHuman,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationJitNameSource {
+    #[default]
+    Email,
+    EmailLocal,
+    Sub,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct FederationJitTemplate {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_prefix: Option<String>,
+    #[serde(default)]
+    pub name_source: FederationJitNameSource,
     pub allowed_models: Vec<String>,
     pub allowed_upstreams: Vec<Uuid>,
     pub default_limits: Vec<Limit>,
@@ -212,6 +223,8 @@ pub struct FederationJitTemplatePatch {
     )]
     pub name_prefix: Option<Option<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_source: Option<FederationJitNameSource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_models: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_upstreams: Option<Vec<Uuid>>,
@@ -225,6 +238,9 @@ impl FederationJitTemplate {
     pub fn apply_patch(mut self, patch: FederationJitTemplatePatch) -> Self {
         if let Some(name_prefix) = patch.name_prefix {
             self.name_prefix = name_prefix;
+        }
+        if let Some(name_source) = patch.name_source {
+            self.name_source = name_source;
         }
         if let Some(allowed_models) = patch.allowed_models {
             self.allowed_models = allowed_models;

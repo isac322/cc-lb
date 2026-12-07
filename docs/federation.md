@@ -92,7 +92,7 @@ curl -fsS --globoff -X POST "$ADMIN_URL/admin/v1/federation/rules" \
     },
     \"mapping_mode\": \"jit_human\",
     \"jit_template\": {
-      \"name_prefix\": \"fed-\",
+      \"name_source\": \"email\",
       \"allowed_models\": [],
       \"allowed_upstreams\": [],
       \"default_limits\": []
@@ -138,7 +138,11 @@ enabled = true
 email_domain = "example.com"
 
 [federation.rules.jit_template]
-name_prefix = "fed-"
+# name_source defaults to "email" (e.g. alice@example.com); set "email_local" or "sub" to override,
+# and optional name_prefix (for example "warp-") to prepend a prefix.
+# Storage automatically appends an 8-char suffix only when an active principal already holds that name.
+# Upgrade all admin replicas before switching an existing deployment to a non-default name_source
+# so older replicas do not overwrite the setting during a rule PATCH.
 allowed_models = []
 allowed_upstreams = []
 ```

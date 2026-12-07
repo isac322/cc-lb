@@ -1024,3 +1024,137 @@ test('renders proxy_header badge on issuer row and submits proxy_header on creat
     });
   });
 });
+
+test('supports selecting JIT principal name source on create/edit and displays non-default source quietly', async () => {
+  const createRuleMutate = vi.fn().mockResolvedValue({
+    id: 'rule_new',
+    issuer_id: 'fdis_1',
+    name: 'warp-users',
+    match_claims: { email_domain: 'runbear.io', allow_unverified_email: true },
+    mapping_mode: 'jit_human',
+    jit_template: {
+      name_source: 'email_local',
+      allowed_models: [],
+      allowed_upstreams: [],
+      default_limits: [],
+    },
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+  vi.mocked(queries.useCreateFederationRule).mockReturnValue({
+    mutateAsync: createRuleMutate,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Cloudflare Access',
+          issuer_url: 'https://runbear.cloudflareaccess.com',
+          proxy_header: 'cf-access-jwt-assertion',
+          audiences: ['aud-1'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({
+      rules: [
+        {
+          id: 'rule_email_default',
+          issuer_id: 'fdis_1',
+          name: 'Default email rule',
+          match_claims: {
+            email_domain: 'example.com',
+            allow_unverified_email: false,
+          },
+          mapping_mode: 'jit_human',
+          jit_template: {
+            name_source: 'email',
+            allowed_models: [],
+            allowed_upstreams: [],
+            default_limits: [],
+          },
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+        {
+          id: 'rule_local_prefixed',
+          issuer_id: 'fdis_1',
+          name: 'Prefixed local rule',
+          match_claims: {
+            email_domain: 'example.org',
+            allow_unverified_email: false,
+          },
+          mapping_mode: 'jit_human',
+          jit_template: {
+            name_prefix: 'warp',
+            name_source: 'email_local',
+            allowed_models: [],
+            allowed_upstreams: [],
+            default_limits: [],
+          },
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+
+  // Default email source without prefix does not print redundant name metadata.
+  expect(screen.queryByText(/name: email\b/)).toBeNull();
+  expect(screen.getByText('prefix: warp · name: email_local')).toBeDefined();
+
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: 'Add rule' }));
+  fireEvent.change(screen.getByLabelText('Rule name'), {
+    target: { value: 'warp-users' },
+  });
+  fireEvent.change(screen.getByLabelText('email domain'), {
+    target: { value: 'runbear.io' },
+  });
+  // Select Email local part (user) via Base UI Select trigger + option
+  const sourceTrigger = document.getElementById('fed-rule-jit-name-source');
+  expect(sourceTrigger).not.toBeNull();
+  await user.click(sourceTrigger as HTMLElement);
+  await user.click(
+    await screen.findByRole('option', { name: 'Email local part (user)' }),
+  );
+  await user.click(screen.getByRole('button', { name: 'Create rule' }));
+
+  await waitFor(() => {
+    expect(createRuleMutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'warp-users',
+        mapping_mode: 'jit_human',
+        jit_template: {
+          name_prefix: null,
+          name_source: 'email_local',
+          allowed_models: [],
+          allowed_upstreams: [],
+          default_limits: [],
+        },
+      }),
+    );
+  });
+});

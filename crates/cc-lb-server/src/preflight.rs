@@ -76,7 +76,6 @@ pub async fn run_preflight(
         }
         tracing::info!(
             principal_id = %principal.id,
-            principal_name = principal.name.as_str(),
             allowed_models_count = principal.allowed_models.len(),
             enabled = principal.enabled,
             "preflight principal summary"

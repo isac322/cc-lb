@@ -50,6 +50,7 @@ import { Tabs, tabPanelProps } from '../components/ui/Tabs';
 import {
   ApiError,
   apiErrorDetail,
+  type FederationJitNameSource,
   type FederationMatchClaims,
 } from '../lib/api';
 import {
@@ -191,6 +192,7 @@ interface RuleFormState {
   name: string;
   mappingMode: 'explicit_principal' | 'jit_human';
   targetPrincipalId: string;
+  jitNameSource: FederationJitNameSource;
   jitNamePrefix: string;
   jitAllowedModelsText: string;
   subExact: string;
@@ -559,6 +561,7 @@ export function FederationPage() {
       name: '',
       mappingMode: 'jit_human',
       targetPrincipalId: principals[0]?.id ?? '',
+      jitNameSource: 'email',
       jitNamePrefix: '',
       jitAllowedModelsText: '',
       subExact: '',
@@ -584,6 +587,7 @@ export function FederationPage() {
       name: rule.name,
       mappingMode: rule.mapping_mode,
       targetPrincipalId: rule.target_principal_id ?? principals[0]?.id ?? '',
+      jitNameSource: rule.jit_template?.name_source ?? 'email',
       jitNamePrefix: rule.jit_template?.name_prefix ?? '',
       jitAllowedModelsText: (rule.jit_template?.allowed_models ?? []).join(
         ', ',
@@ -647,6 +651,7 @@ export function FederationPage() {
       name: latest.name,
       mappingMode: latest.mapping_mode,
       targetPrincipalId: latest.target_principal_id ?? principals[0]?.id ?? '',
+      jitNameSource: latest.jit_template?.name_source ?? 'email',
       jitNamePrefix: latest.jit_template?.name_prefix ?? '',
       jitAllowedModelsText: (latest.jit_template?.allowed_models ?? []).join(
         ', ',
@@ -751,6 +756,7 @@ export function FederationPage() {
           ruleModal.mappingMode === 'jit_human'
             ? {
                 name_prefix: ruleModal.jitNamePrefix.trim() || null,
+                name_source: ruleModal.jitNameSource,
                 allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
                 allowed_upstreams: [],
                 default_limits: [],
@@ -772,6 +778,7 @@ export function FederationPage() {
           ruleModal.mappingMode === 'jit_human'
             ? {
                 name_prefix: ruleModal.jitNamePrefix.trim() || null,
+                name_source: ruleModal.jitNameSource,
                 allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
               }
             : null;
@@ -1311,9 +1318,21 @@ export function FederationPage() {
                                 <div className="mt-0.5 text-caption text-text-muted break-all">
                                   → {targetName}
                                 </div>
-                              ) : rule.jit_template?.name_prefix ? (
+                              ) : rule.jit_template?.name_prefix ||
+                                (rule.jit_template?.name_source &&
+                                  rule.jit_template.name_source !== 'email') ? (
                                 <div className="mt-0.5 text-caption text-text-muted @max-3xl:[overflow-wrap:anywhere]">
-                                  prefix: {rule.jit_template.name_prefix}
+                                  {[
+                                    rule.jit_template.name_prefix
+                                      ? `prefix: ${rule.jit_template.name_prefix}`
+                                      : null,
+                                    rule.jit_template.name_source &&
+                                    rule.jit_template.name_source !== 'email'
+                                      ? `name: ${rule.jit_template.name_source}`
+                                      : null,
+                                  ]
+                                    .filter(Boolean)
+                                    .join(' · ')}
                                 </div>
                               ) : null}
                             </TableCell>
@@ -2019,21 +2038,56 @@ export function FederationPage() {
                 />
               </Field>
             ) : (
-              <div className="grid gap-4 sm:grid-cols-2">
-                <Field label="JIT name prefix (optional)">
-                  <input
-                    id="fed-rule-jit-prefix"
-                    className={INPUT_CLASS}
-                    placeholder="jit-"
-                    value={ruleModal.jitNamePrefix}
-                    onChange={(e) =>
-                      setRuleModal({
-                        ...ruleModal,
-                        jitNamePrefix: e.target.value,
-                      })
-                    }
-                  />
-                </Field>
+              <div className="space-y-4">
+                <div className="grid gap-4 sm:grid-cols-2">
+                  <Field
+                    label="JIT principal name"
+                    hint="Adds an 8-char suffix automatically only when an active principal already uses that name."
+                  >
+                    <Select
+                      id="fed-rule-jit-name-source"
+                      className="w-full"
+                      value={ruleModal.jitNameSource}
+                      options={[
+                        {
+                          value: 'email',
+                          label: 'Email address (user@domain.com)',
+                        },
+                        {
+                          value: 'email_local',
+                          label: 'Email local part (user)',
+                        },
+                        {
+                          value: 'sub',
+                          label: 'Subject claim (sub)',
+                        },
+                      ]}
+                      onChange={(value) =>
+                        setRuleModal({
+                          ...ruleModal,
+                          jitNameSource:
+                            value === 'email_local' || value === 'sub'
+                              ? value
+                              : 'email',
+                        })
+                      }
+                    />
+                  </Field>
+                  <Field label="JIT name prefix (optional)">
+                    <input
+                      id="fed-rule-jit-prefix"
+                      className={INPUT_CLASS}
+                      placeholder="warp-"
+                      value={ruleModal.jitNamePrefix}
+                      onChange={(e) =>
+                        setRuleModal({
+                          ...ruleModal,
+                          jitNamePrefix: e.target.value,
+                        })
+                      }
+                    />
+                  </Field>
+                </div>
                 <Field
                   label="Default allowed models (optional)"
                   hint="Comma-separated model globs; empty inherits unrestricted."
