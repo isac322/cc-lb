@@ -1,5 +1,6 @@
 import {
   MutationCache,
+  onlineManager,
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query';
@@ -1249,4 +1250,170 @@ test('closes PluginDeleteDialog after committed cascade audit error and stays op
     expect(toast.error).toHaveBeenCalledTimes(2);
     expect(onDeleted).toHaveBeenCalledTimes(1);
   });
+});
+
+test('keeps Router and Shape writes blocked while recovery refresh is paused offline and re-enables online', async () => {
+  const client = makeClient();
+  const { unmount } = render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  await screen.findByText('subscription-preference');
+
+  try {
+    // Unmount and invalidate while offline before returning to the editor:
+    // TanStack Query pauses recovery GETs (`fetchStatus === 'paused'`) and retains stale data.
+    unmount();
+    onlineManager.setOnline(false);
+    routerEntries = [
+      ...routerEntries,
+      {
+        id: 'default-r2',
+        slot: 'router',
+        order: 100,
+        wasm_registry_id: CACHE_AWARE.id,
+        config: {},
+        revision: 0,
+      },
+    ];
+    shapeEntries = [
+      {
+        id: 'default-s1',
+        slot: 'shape',
+        order: 0,
+        wasm_registry_id: MULTI_SLOT.id,
+        config: {},
+        revision: 0,
+      },
+    ];
+    await client.invalidateQueries({ queryKey: ['default-plugin-chain'] });
+
+    render(
+      <QueryClientProvider client={client}>
+        <DefaultPluginChainsEditor />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByText(
+      'Waiting for connection to refresh default chain...',
+    );
+    expect(
+      screen
+        .getByRole('button', { name: /add filter/i })
+        .hasAttribute('disabled'),
+    ).toBe(true);
+    const remountedShapeHeading = await screen.findByRole('heading', {
+      name: 'Shape',
+    });
+    const remountedShapeSection = remountedShapeHeading.closest('section');
+    expect(remountedShapeSection).toBeTruthy();
+    if (remountedShapeSection) {
+      for (const radio of within(remountedShapeSection).getAllByRole('radio')) {
+        expect(radio.hasAttribute('data-disabled')).toBe(true);
+      }
+    }
+
+    // Reconnecting completes paused refreshes and unlocks controls with server state.
+    onlineManager.setOnline(true);
+    await screen.findByText('cache-aware-router');
+    await waitFor(() => {
+      expect(
+        screen
+          .getByRole('button', { name: /add filter/i })
+          .hasAttribute('disabled'),
+      ).toBe(false);
+    });
+    if (remountedShapeSection) {
+      await waitFor(() => {
+        for (const radio of within(remountedShapeSection).getAllByRole(
+          'radio',
+        )) {
+          expect(radio.hasAttribute('data-disabled')).toBe(false);
+        }
+      });
+    }
+  } finally {
+    onlineManager.setOnline(true);
+  }
+});
+
+test('prevents Router Undo from duplicating a custom filter that was already re-added', async () => {
+  routerEntries = [
+    {
+      id: 'default-r1',
+      slot: 'router',
+      order: 100,
+      wasm_registry_id: SUB_PREF.id,
+      config: {},
+      revision: 0,
+    },
+    {
+      id: 'default-r2',
+      slot: 'router',
+      order: 200,
+      wasm_registry_id: CACHE_AWARE.id,
+      config: {},
+      revision: 0,
+    },
+  ];
+  const client = makeClient();
+  render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  await screen.findByText('cache-aware-router');
+
+  const removeButtons = screen.getAllByRole('button', {
+    name: 'Remove filter',
+  });
+  const secondRemove = removeButtons[1];
+  expect(secondRemove).toBeTruthy();
+  if (secondRemove) fireEvent.click(secondRemove);
+
+  await waitFor(() => {
+    expect(toast.success).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText('cache-aware-router')).toBeNull();
+  });
+
+  // Re-add cache-aware-router through the picker while the earlier Undo toast stays active.
+  fireEvent.click(screen.getByRole('button', { name: /add filter/i }));
+  fireEvent.click(await screen.findByText('cache-aware-router'));
+  await waitFor(() => {
+    expect(toast.success).toHaveBeenCalledTimes(2);
+  });
+
+  const postsBeforeUndo = recordedCalls.filter(
+    (c) => c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
+  ).length;
+
+  // Clicking the first (stale) Undo toast must not post a duplicate filter.
+  const firstUndoAction = vi.mocked(toast.success).mock.calls[0]?.[1]?.action;
+  if (
+    !firstUndoAction ||
+    typeof firstUndoAction !== 'object' ||
+    !('onClick' in firstUndoAction)
+  ) {
+    throw new Error('Expected first Undo action');
+  }
+  const undoBtn = render(
+    <button type="button" onClick={(e) => firstUndoAction.onClick(e)}>
+      Invoke Stale Undo
+    </button>,
+  );
+  fireEvent.click(undoBtn.getByRole('button', { name: 'Invoke Stale Undo' }));
+  undoBtn.unmount();
+
+  expect(toast.error).toHaveBeenCalledWith(
+    'cache-aware-router is already in the default router chain',
+  );
+  expect(
+    recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
+    ).length,
+  ).toBe(postsBeforeUndo);
 });

@@ -1950,7 +1950,7 @@ export function useInsertDefaultChainEntry(options?: {
 }) {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
+    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'insert'] as const,
     meta: options?.suppressErrorToast ? { inlineError: true } : undefined,
     mutationFn: (body: {
       slot: ChainSlot;
@@ -1972,7 +1972,7 @@ export function useInsertDefaultChainEntry(options?: {
 export function useReorderDefaultChain() {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
+    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'reorder'] as const,
     mutationFn: (
       entries: {
         id: string;
@@ -1994,7 +1994,7 @@ export function useReorderDefaultChain() {
 export function useDeleteDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
+    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'delete'] as const,
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteJson(`/admin/v1/plugins/default-chain-entries/${id}`, {
         ifMatch: revision,
@@ -2009,7 +2009,7 @@ export function useDeleteDefaultChainEntry() {
 export function useReplaceDefaultShape() {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
+    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'shape'] as const,
     // DefaultShapeSlotEditor shows its own toast.error for replace failures.
     meta: { inlineError: true },
     mutationFn: (body: {

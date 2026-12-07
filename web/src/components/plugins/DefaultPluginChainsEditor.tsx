@@ -1,7 +1,7 @@
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Radio as BaseRadio } from '@base-ui/react/radio';
 import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
-import { useIsMutating } from '@tanstack/react-query';
+import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
 import { toast } from 'sonner';
@@ -10,6 +10,7 @@ import {
   DEFAULT_CHAIN_MUTATION_KEY,
   type DefaultPluginChainEntry,
   type PluginEntry,
+  qk,
   useDefaultPluginChain,
   useDeleteDefaultChainEntry,
   useInsertDefaultChainEntry,
@@ -113,6 +114,7 @@ function DefaultRouterChainEditor({
   onNavigateToPlugin?: (id: string) => void;
   className?: string;
 }) {
+  const qc = useQueryClient();
   const chain = useDefaultPluginChain('router');
   const registry = usePluginRegistry();
   const insert = useInsertDefaultChainEntry();
@@ -146,7 +148,8 @@ function DefaultRouterChainEditor({
   const deletingEntryId = del.isPending ? (del.variables?.id ?? null) : null;
   const initialError = chain.isError && chain.data === undefined;
   const staleRefreshError = chain.isError && chain.data !== undefined;
-  const routerWriteBlocked = isBusy || staleRefreshError || chain.isFetching;
+  const routerWriteBlocked =
+    isBusy || staleRefreshError || chain.isFetching || chain.isPaused;
   const loading = chain.isLoading && chain.data === undefined;
 
   const swapAndReorder = (indexA: number, indexB: number) => {
@@ -213,6 +216,39 @@ function DefaultRouterChainEditor({
           undoToast({
             message: `Removed ${name} from default router chain`,
             onUndo: () => {
+              if (
+                qc.isMutating({
+                  mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'insert'],
+                }) > 0
+              ) {
+                toast.error(
+                  `Cannot restore ${name} while another filter is being added`,
+                );
+                return;
+              }
+              const routerState = qc.getQueryState<{
+                entries: DefaultPluginChainEntry[];
+              }>(qk.defaultPluginChain('router'));
+              if (
+                routerState?.status === 'error' ||
+                routerState?.fetchStatus === 'paused' ||
+                routerState?.fetchStatus === 'fetching'
+              ) {
+                toast.error(
+                  `Cannot restore ${name} until the default router chain finishes refreshing`,
+                );
+                return;
+              }
+              if (
+                routerState?.data?.entries.some(
+                  (item) =>
+                    item.id !== entry.id &&
+                    item.wasm_registry_id === entry.wasm_registry_id,
+                )
+              ) {
+                toast.error(`${name} is already in the default router chain`);
+                return;
+              }
               void undoInsert
                 .mutateAsync({
                   slot: 'router',
@@ -395,7 +431,7 @@ function DefaultRouterChainEditor({
             </Notice>
           )}
           <Card>
-            {isBusy || chain.isFetching ? (
+            {isBusy || chain.isFetching || chain.isPaused ? (
               <div
                 role="status"
                 className="flex items-center gap-2 border-b border-row px-4 py-2 text-caption text-text-faint"
@@ -407,7 +443,9 @@ function DefaultRouterChainEditor({
                     ? 'Updating filter...'
                     : reorder.isPending
                       ? 'Reordering steps...'
-                      : 'Refreshing default chain...'}
+                      : chain.isPaused
+                        ? 'Waiting for connection to refresh default chain...'
+                        : 'Refreshing default chain...'}
               </div>
             ) : null}
 
@@ -544,7 +582,10 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
   const initialError = chain.isError && chain.data === undefined;
   const staleRefreshError = chain.isError && chain.data !== undefined;
   const shapeWriteBlocked =
-    shapeWritePending || staleRefreshError || chain.isFetching;
+    shapeWritePending ||
+    staleRefreshError ||
+    chain.isFetching ||
+    chain.isPaused;
   const loading = chain.isLoading && chain.data === undefined;
 
   const handleSelect = async (pluginId: string | null) => {
@@ -640,7 +681,12 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
           <Card>
             <BaseRadioGroup
               className="divide-y divide-row"
-              aria-busy={shapeWritePending || chain.isFetching || undefined}
+              aria-busy={
+                shapeWritePending ||
+                chain.isFetching ||
+                chain.isPaused ||
+                undefined
+              }
               disabled={shapeWriteBlocked}
               name="default-shape-slot"
               onValueChange={(nextValue) => {
