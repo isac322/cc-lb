@@ -164,7 +164,7 @@ impl fmt::Display for HookKind {
     }
 }
 pub const HOST_SUPPORTED_FILTER_VERSIONS: &[WireVersion] = &[WireVersion::V3];
-pub const HOST_SUPPORTED_SHAPE_VERSIONS: &[WireVersion] = &[WireVersion::V2];
+pub const HOST_SUPPORTED_SHAPE_VERSIONS: &[WireVersion] = &[WireVersion::V2, WireVersion::V3];
 pub const HOST_SUPPORTED_TRANSFORM_RESPONSE_VERSIONS: &[WireVersion] = &[WireVersion::V2];
 pub const HOST_SUPPORTED_TRANSFORM_SSE_EVENT_VERSIONS: &[WireVersion] = &[WireVersion::V2];
 pub const HOST_SUPPORTED_TRANSFORM_REALTIME_FRAME_VERSIONS: &[WireVersion] = &[WireVersion::V2];

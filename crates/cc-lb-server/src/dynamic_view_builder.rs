@@ -1055,7 +1055,10 @@ async fn build_principal_chains_with_scope(
                                             .with_claims(crate::wasm_host::project_config_claims(
                                                 &entry.config,
                                             ));
-                                    if selected.shape_wire_version().is_none() {
+                                    if selected.shape_wire_version().is_none()
+                                        || selected.shape_wire_version()
+                                            == Some(cc_lb_plugin_wire::schema::WireVersion::V3)
+                                    {
                                         dialect = dialect.with_native_request(
                                             cc_lb_engine::lifecycle::native_route_dialect(record),
                                         );

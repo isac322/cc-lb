@@ -93,6 +93,8 @@ impl Signer for AnthropicKeySigner {
         let headers = shaped.headers_mut();
         // provider credential below is the only credential sent upstream.
         strip_provider_credential_headers(headers);
+        // Cloudflare edge rejects Anthropic requests carrying an inbound `request-id` header.
+        headers.remove("request-id");
         headers.insert(API_KEY_HEADER, self.api_key_header.clone());
         // The workspace is upstream configuration: a downstream caller can
         // never choose it. `insert` replaces every downstream value.
@@ -1158,12 +1160,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sign_preserves_unrelated_headers() {
+    async fn sign_preserves_unrelated_headers_and_strips_request_id() {
         let mut shaped = shaped_request();
         shaped.headers_mut().insert(
             "anthropic-beta",
             HeaderValue::from_static("prompt-caching-2024-07-31"),
         );
+        shaped
+            .headers_mut()
+            .insert("request-id", HeaderValue::from_static("req-inbound-1"));
         let signer = AnthropicKeySigner::new("sk-ant-configured", None).expect("signer");
 
         let signed = sign_request(&signer, shaped).await.expect("sign request");
@@ -1175,6 +1180,7 @@ mod tests {
                 .and_then(|value| value.to_str().ok()),
             Some("prompt-caching-2024-07-31")
         );
+        assert!(!signed.headers().contains_key("request-id"));
     }
 
     /// SGN-01 (T0) + SGN-02 (b): a workspace upstream sends exactly one

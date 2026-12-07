@@ -12,6 +12,7 @@ use crate::error::WasmtimeRuntimeError;
 
 mod filter;
 mod v2;
+mod v3;
 
 use filter::probe_filter_v3;
 use v2::{
@@ -20,6 +21,7 @@ use v2::{
     probe_response as probe_transform_response_v2, probe_shape as probe_shape_v2,
     probe_sse as probe_transform_sse_event_v2,
 };
+use v3::probe_shape_v3;
 
 pub(crate) fn probe_hook_dispatch(
     instance_pre: Arc<InstancePre<HostState>>,
@@ -60,6 +62,7 @@ pub(crate) fn probe_hook_dispatch(
     match (hook, wire_version) {
         (HookKind::Filter, WireVersion::V3) => probe_filter_v3(&cell, provider, export),
         (HookKind::Shape, WireVersion::V2) => probe_shape_v2(&cell, provider, export),
+        (HookKind::Shape, WireVersion::V3) => probe_shape_v3(&cell, provider, export),
         (HookKind::TransformResponse, WireVersion::V2) => {
             probe_transform_response_v2(&cell, provider, export)
         }

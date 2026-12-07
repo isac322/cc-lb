@@ -17,21 +17,56 @@ runs:
       shell: bash
       env:
         STABLE_META: ${{ inputs.stable-build-metadata }}
-        DEPS_HASH: ${{ hashFiles('crates/cc-lb-runtime-wasmtime/Cargo.toml', 'crates/cc-lb-plugin-conformance/Cargo.toml', 'crates/cc-lb-plugin-wire/Cargo.toml') }}
+        DEPS_HASH: ${{ hashFiles('crates/cc-lb-plugin-wire/Cargo.toml', 'crates/cc-lb-pdk-wasmtime-macros/Cargo.toml', 'crates/cc-lb-pdk-wasmtime/Cargo.toml', 'crates/cc-lb-plugin-conformance/Cargo.toml', 'crates/cc-lb-runtime-wasmtime/Cargo.toml') }}
       run: |
         set -euo pipefail
         tmp_idx="$(mktemp -d)"
         trap 'rm -rf "$tmp_idx"' EXIT
 
-        curl -fsSL https://index.crates.io/cc/-l/cc-lb-runtime-wasmtime -o "$tmp_idx/rw.json" || true &
-        pid_1=$!
-        curl -fsSL https://index.crates.io/cc/-l/cc-lb-plugin-conformance -o "$tmp_idx/pc.json" || true &
-        pid_2=$!
-        wait "$pid_1" || true
-        wait "$pid_2" || true
+        readarray -t release_crates < <(python3 - <<'PY'
+        import sys
+        import tomllib
+
+        with open("release-plz.toml", "rb") as f:
+            data = tomllib.load(f)
+
+        crates = []
+        for pkg in data.get("package", []):
+            if not isinstance(pkg, dict):
+                sys.exit("Invalid [[package]] table in release-plz.toml")
+            if pkg.get("release") is True:
+                name = pkg.get("name")
+                if not isinstance(name, str) or not name:
+                    sys.exit("Invalid package name in release-plz.toml")
+                crates.append(name)
+
+        if not crates:
+            sys.exit("No release = true crates found in release-plz.toml")
+
+        for crate in crates:
+            print(crate)
+        PY
+        )
+
+        pids=()
+        for crate in "${release_crates[@]}"; do
+          lower="$(printf '%s' "$crate" | tr '[:upper:]' '[:lower:]')"
+          case "${#lower}" in
+            1) idx_path="1/$lower" ;;
+            2) idx_path="2/$lower" ;;
+            3) idx_path="3/${lower:0:1}/$lower" ;;
+            *) idx_path="${lower:0:2}/${lower:2:2}/$lower" ;;
+          esac
+          (curl -fsSL "https://index.crates.io/$idx_path" -o "$tmp_idx/$crate.json" || true) &
+          pids+=("$!")
+        done
+        for pid in "${pids[@]}"; do
+          wait "$pid" || true
+        done
 
         baseline_versions="$(node -e '
           const fs = require("node:fs");
+          const path = require("node:path");
           function latest(p) {
             if (!fs.existsSync(p)) return "unknown";
             const lines = fs.readFileSync(p, "utf8").trim().split(/\r?\n/).filter(Boolean);
@@ -43,8 +78,10 @@ runs:
             }
             return "unknown";
           }
-          process.stdout.write(`${latest(process.argv[1])}_${latest(process.argv[2])}`);
-        ' "$tmp_idx/rw.json" "$tmp_idx/pc.json")"
+          const dir = process.argv[1];
+          const crates = process.argv.slice(2);
+          process.stdout.write(crates.map((c) => latest(path.join(dir, `${c}.json`))).join("_"));
+        ' "$tmp_idx" "${release_crates[@]}")"
 
         {
           echo "CARGO_TARGET_DIR=${GITHUB_WORKSPACE}/target/semver-target"
@@ -60,6 +97,7 @@ runs:
         {
           echo "baseline_versions=$baseline_versions"
           echo "deps_manifest_hash=$DEPS_HASH"
+          echo "release_crates=${release_crates[*]}"
         } >> "$GITHUB_OUTPUT"
 
     - name: Cache crates.io semver baseline rustdoc artifacts
@@ -94,6 +132,8 @@ runs:
 
     - name: Check published crates
       shell: bash
+      env:
+        RELEASE_CRATES: ${{ steps.meta.outputs.release_crates }}
       run: |
         set -uo pipefail
         status=0
@@ -129,29 +169,40 @@ runs:
           fi
         }
 
-        rt_wasmtime="$(resolve_release_type cc-lb-runtime-wasmtime)" || status=1
-        rt_conformance="$(resolve_release_type cc-lb-plugin-conformance)" || status=1
+        read -r -a release_crates <<< "$RELEASE_CRATES"
+        if [ "${#release_crates[@]}" -eq 0 ]; then
+          echo "::error::No release = true crates passed from metadata step"
+          status=1
+        fi
+
+        normal_crates=()
+        major_crates=()
+        for crate in "${release_crates[@]}"; do
+          rt="$(resolve_release_type "$crate")" || { status=1; continue; }
+          if [ "$rt" = "major" ]; then
+            major_crates+=("$crate")
+          else
+            normal_crates+=("$crate")
+          fi
+        done
 
         if [ "$status" -eq 0 ]; then
-          if [ "$rt_wasmtime" = "$rt_conformance" ]; then
-            args=(--package cc-lb-runtime-wasmtime --package cc-lb-plugin-conformance)
-            if [ "$rt_wasmtime" = "major" ]; then
-              echo "Declared breaking change to both crates; checking both as major releases."
-              args+=(--release-type major)
-            fi
-            run_check "cargo semver-checks cc-lb-runtime-wasmtime + cc-lb-plugin-conformance ($rt_wasmtime)" \
-              cargo semver-checks "${args[@]}"
-          else
-            for pair in "cc-lb-runtime-wasmtime:$rt_wasmtime" "cc-lb-plugin-conformance:$rt_conformance"; do
-              crate="${pair%%:*}"
-              rt="${pair##*:}"
-              args=(--package "$crate")
-              if [ "$rt" = "major" ]; then
-                echo "Declared breaking change to $crate; checking as a major release."
-                args+=(--release-type major)
-              fi
-              run_check "cargo semver-checks $crate ($rt)" cargo semver-checks "${args[@]}"
+          if [ "${#major_crates[@]}" -gt 0 ]; then
+            args=()
+            for crate in "${major_crates[@]}"; do
+              args+=(--package "$crate")
             done
+            args+=(--release-type major)
+            run_check "cargo semver-checks (major: ${major_crates[*]})" \
+              cargo semver-checks "${args[@]}"
+          fi
+          if [ "${#normal_crates[@]}" -gt 0 ]; then
+            args=()
+            for crate in "${normal_crates[@]}"; do
+              args+=(--package "$crate")
+            done
+            run_check "cargo semver-checks (normal: ${normal_crates[*]})" \
+              cargo semver-checks "${args[@]}"
           fi
         fi
 

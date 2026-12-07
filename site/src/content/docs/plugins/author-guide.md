@@ -83,13 +83,13 @@ Wire versions are independent per hook slot. `cc_lb_plugin_wire::schema::host_su
 | Hook | Host-supported wire versions |
 | --- | --- |
 | `filter` | `v3` |
-| `shape` | `v2` |
+| `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provider = "gemini"`, or `provider = "xai"`. `filter` uses `wire = 3`; all shape-family hooks use `wire = 2`. `shape_envelope_gemini` is Gemini-only (`provider = "gemini"`) and requires a declared Gemini `shape` hook.
+Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provider = "gemini"`, or `provider = "xai"`. `filter` uses `wire = 3`; `shape` supports `wire = 2` or `wire = 3` (`v3::ShapeResponse` adds `Passthrough` and `ResponseTransformDirective::Bypass`); `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use `wire = 2`. `shape_envelope_gemini` is Gemini-only (`provider = "gemini"`) and requires a declared Gemini `shape` hook.
 
 ## Build and upload
 

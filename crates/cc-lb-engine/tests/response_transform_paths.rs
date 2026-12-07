@@ -24,10 +24,10 @@ use cc_lb_storage_api::{KeyStatus, StoredApiKeyRecord};
 use cc_lb_storage_api::{RequestEventStore, Storage as StorageTrait};
 use cc_lb_storage_sqlite::SqliteStorage;
 use cc_lb_upstream::{
-    DialectError, DialectShapeContext, ResponseTransformError, ResponseTransformHook,
-    ShapedRequest, ShapedRequestBuilder, SignedRequest, SseEvent, SseEventTransformHook,
-    TransformResponseRequest, TransformResponseResult, TransformSseEventRequest,
-    TransformSseEventResult, UpstreamDialect,
+    DialectError, DialectShapeContext, ResponseTransformDirective, ResponseTransformError,
+    ResponseTransformHook, ShapedRequest, ShapedRequestBuilder, SignedRequest, SseEvent,
+    SseEventTransformHook, TransformResponseRequest, TransformResponseResult,
+    TransformSseEventRequest, TransformSseEventResult, UpstreamDialect,
 };
 use http::header::{CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, Response, StatusCode};
@@ -4917,6 +4917,8 @@ fn with_test_limit_subject(lifecycle: Lifecycle) -> Lifecycle {
 struct ShapeTransformDialect {
     response_transform: Option<Arc<dyn ResponseTransformHook>>,
     sse_transform: Option<Arc<dyn SseEventTransformHook>>,
+    directives: Mutex<std::collections::VecDeque<ResponseTransformDirective>>,
+    fallback_directive: ResponseTransformDirective,
 }
 
 impl ShapeTransformDialect {
@@ -4927,7 +4929,22 @@ impl ShapeTransformDialect {
         Self {
             response_transform,
             sse_transform,
+            directives: Mutex::new(std::collections::VecDeque::new()),
+            fallback_directive: ResponseTransformDirective::Default,
         }
+    }
+
+    fn with_directive(mut self, directive: ResponseTransformDirective) -> Self {
+        self.fallback_directive = directive;
+        self
+    }
+
+    fn with_directives(
+        mut self,
+        directives: impl IntoIterator<Item = ResponseTransformDirective>,
+    ) -> Self {
+        self.directives = Mutex::new(directives.into_iter().collect());
+        self
     }
 }
 
@@ -4942,12 +4959,20 @@ impl UpstreamDialect for ShapeTransformDialect {
         let mut url = Url::parse("http://upstream.local/").expect("test URL parses");
         url.set_path(context.path.trim_start_matches('/'));
         url.set_query(context.query.as_deref());
-        Ok(builder.shaped_request(
+        let mut shaped = builder.shaped_request(
             url,
             context.method.clone(),
             context.downstream_headers.clone(),
             context.body_bytes.clone(),
-        ))
+        );
+        let directive = self
+            .directives
+            .lock()
+            .expect("directive lock")
+            .pop_front()
+            .unwrap_or(self.fallback_directive);
+        shaped.set_response_transform_directive(directive);
+        Ok(shaped)
     }
 
     fn response_transform_hook(&self) -> Option<&dyn ResponseTransformHook> {
@@ -6046,4 +6071,435 @@ async fn response_transform_paths_suite_part_5() {
     opaque_openai_file_content_download_streams_past_buffered_cap()
         .await
         .unwrap();
+    bypass_directive_skips_plugin_hooks_and_preserves_native().await;
+    fanout_response_directives_cover_error_and_merged_paths().await;
+}
+
+async fn bypass_directive_skips_plugin_hooks_and_preserves_native() {
+    #[derive(Default)]
+    struct CountingInspectDispatch {
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+    }
+
+    #[async_trait]
+    impl UpstreamDispatch for CountingInspectDispatch {
+        async fn dispatch(&self, _request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+            let mut builder = Response::builder().status(self.status);
+            for (name, value) in &self.headers {
+                builder = builder.header(name, value);
+            }
+            Ok(builder
+                .body(Body::from(self.body.clone()))
+                .expect("dispatch response"))
+        }
+    }
+
+    let make_bypass_lifecycle = |response_transform: Option<Arc<dyn ResponseTransformHook>>,
+                                 sse_transform: Option<Arc<dyn SseEventTransformHook>>,
+                                 dispatcher: Arc<dyn UpstreamDispatch>,
+                                 record: UpstreamRecord| {
+        let dialect = Arc::new(
+            ShapeTransformDialect::new(response_transform, sse_transform)
+                .with_directive(ResponseTransformDirective::Bypass),
+        );
+        let state = TestState::default();
+        let mut chains: HashMap<String, PrincipalRoutingArtifacts> = HashMap::new();
+        chains.insert(
+            "principal-test".to_owned(),
+            (
+                Some(Arc::new(RouterPipelineCache::empty(
+                    TerminalStrategy::FirstPick,
+                ))),
+                DialectCache::Explicit(ShapePluginCache { dialect }),
+            ),
+        );
+        let principal = PrincipalRecord {
+            id: Uuid::new_v4(),
+            name: "principal-test".to_owned(),
+            kind: cc_lb_storage_api::PrincipalKind::Machine,
+            allowed_models: vec!["*".to_owned()],
+            allowed_upstreams: vec![record.id],
+            default_limits: Vec::new(),
+            enabled: true,
+            deleted_at_unix_secs: None,
+            revision: 1,
+            created_at_unix_secs: 0,
+            updated_at_unix_secs: 0,
+            router_terminal_strategy: Default::default(),
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        };
+        let mut authn = TestAuthn::with_principal_view(
+            state,
+            Arc::new(PrincipalView::from_db(&[principal], chains)),
+        );
+        authn.refresh_allowed = true;
+        let signer_factory: Arc<dyn cc_lb_upstream::ApiKeyAwareSignerFactory> =
+            Arc::new(authn.clone());
+        let view = DynamicViewBuilder::new(0)
+            .signer_factory(signer_factory)
+            .principal_view(authn.principal_view.clone())
+            .upstream_records(vec![record])
+            .build();
+        Lifecycle::new_with_dynamic_view(
+            authn.authn,
+            Arc::new(DynamicViewHolder::new(view)),
+            dispatcher,
+            LifecycleConfig::default(),
+            Arc::new(cc_lb_clock::SystemClock),
+        )
+    };
+
+    // 1. Buffered JSON: Bypass skips BufferedToolNameTransform (keeps "Bash").
+    let buf_transform = Arc::new(BufferedToolNameTransform::default());
+    let buf_dispatch = Arc::new(CountingInspectDispatch {
+        status: StatusCode::OK,
+        headers: json_headers(buffered_upstream_body().len(), false),
+        body: buffered_upstream_body(),
+    });
+    let buf_lifecycle = make_bypass_lifecycle(
+        Some(buf_transform.clone()),
+        None,
+        buf_dispatch,
+        default_upstream_record(),
+    );
+    let req = messages_request(Bytes::from_static(
+        br#"{"model":"claude-test","messages":[],"stream":false}"#,
+    ));
+    let buf_resp = handle_authenticated(&buf_lifecycle, req)
+        .await
+        .expect("buffered bypass");
+    let (_status, _headers, buf_body) = collect_body(buf_resp).await;
+    assert!(buf_transform.seen_bodies().is_empty());
+    assert!(
+        std::str::from_utf8(&buf_body)
+            .unwrap()
+            .contains(r#""name":"Bash""#)
+    );
+
+    // 2. Streaming SSE: Bypass skips SSE hook (keeps "Bash") + preserves Content-Encoding.
+    let sse_transform = Arc::new(UnchangedSseTransform::default());
+    let sse_plain = complete_message_sse_body();
+    let sse_gzip = gzip_bytes(&sse_plain);
+    let mut sse_headers = HeaderMap::new();
+    sse_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    sse_headers.insert(CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+    let sse_dispatch = Arc::new(CountingInspectDispatch {
+        status: StatusCode::OK,
+        headers: sse_headers,
+        body: sse_gzip.clone(),
+    });
+    let sse_lifecycle = make_bypass_lifecycle(
+        None,
+        Some(sse_transform.clone()),
+        sse_dispatch,
+        default_upstream_record(),
+    );
+    let sse_resp = handle_authenticated(
+        &sse_lifecycle,
+        messages_request(Bytes::from_static(
+            br#"{"model":"claude-test","messages":[],"stream":true}"#,
+        )),
+    )
+    .await
+    .expect("sse bypass");
+    let (_status, resp_headers, resp_body) = collect_body(sse_resp).await;
+    assert!(sse_transform.seen_events().is_empty());
+    assert_eq!(
+        resp_headers.get(CONTENT_ENCODING),
+        Some(&HeaderValue::from_static("gzip"))
+    );
+    assert_eq!(resp_body, sse_gzip);
+
+    // 3. Bypass preserves host-native Gemini OAuth unwrap while still skipping plugin hook.
+    let mut gemini_record = default_upstream_record();
+    gemini_record.kind = StorageUpstreamKind::GeminiOauth;
+    gemini_record.name = "gemini-oauth".to_owned();
+    let gemini_sse_transform = Arc::new(UnchangedSseTransform::default());
+    let wrapped_sse = Bytes::from_static(
+        b"data: {\"response\":{\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hi\"}]}}]}}\n\n",
+    );
+    let mut g_headers = HeaderMap::new();
+    g_headers.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    let g_dispatch = Arc::new(CountingInspectDispatch {
+        status: StatusCode::OK,
+        headers: g_headers,
+        body: wrapped_sse,
+    });
+    let g_lifecycle = make_bypass_lifecycle(
+        None,
+        Some(gemini_sse_transform.clone()),
+        g_dispatch,
+        gemini_record,
+    );
+    let mut g_req = messages_request(Bytes::from_static(
+        br#"{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}"#,
+    ));
+    *g_req.uri_mut() = "/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse"
+        .parse()
+        .expect("gemini uri");
+    let g_resp = handle_authenticated(&g_lifecycle, g_req)
+        .await
+        .expect("gemini sse bypass");
+    let (_status, _headers, g_body) = collect_body(g_resp).await;
+    assert!(gemini_sse_transform.seen_events().is_empty());
+    let g_text = std::str::from_utf8(&g_body).unwrap();
+    assert!(g_text.contains(r#""candidates""#));
+    assert!(!g_text.contains(r#""response""#));
+}
+
+async fn fanout_response_directives_cover_error_and_merged_paths() {
+    struct QueueDispatch {
+        responses: Mutex<std::collections::VecDeque<(StatusCode, HeaderMap, Bytes)>>,
+    }
+
+    #[async_trait]
+    impl UpstreamDispatch for QueueDispatch {
+        async fn dispatch(&self, _request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+            let (status, headers, body) = self
+                .responses
+                .lock()
+                .expect("dispatch queue lock")
+                .pop_front()
+                .expect("queued fanout response");
+            let mut builder = Response::builder().status(status);
+            for (name, value) in &headers {
+                builder = builder.header(name, value);
+            }
+            Ok(builder
+                .body(Body::from(body))
+                .expect("fanout response builds"))
+        }
+    }
+
+    let make_fanout_lifecycle =
+        |response_transform: Option<Arc<dyn ResponseTransformHook>>,
+         sse_transform: Option<Arc<dyn SseEventTransformHook>>,
+         directives: [ResponseTransformDirective; 2],
+         dispatcher: Arc<dyn UpstreamDispatch>| {
+            let mut record = default_upstream_record();
+            record.kind = StorageUpstreamKind::OpenaiOauth;
+            record.name = "openai-oauth-fanout".to_owned();
+            let dialect = Arc::new(
+                ShapeTransformDialect::new(response_transform, sse_transform)
+                    .with_directives(directives),
+            );
+            let state = TestState::default();
+            let mut chains: HashMap<String, PrincipalRoutingArtifacts> = HashMap::new();
+            chains.insert(
+                "principal-test".to_owned(),
+                (
+                    Some(Arc::new(RouterPipelineCache::empty(
+                        TerminalStrategy::FirstPick,
+                    ))),
+                    DialectCache::Explicit(ShapePluginCache { dialect }),
+                ),
+            );
+            let principal = PrincipalRecord {
+                id: Uuid::new_v4(),
+                name: "principal-test".to_owned(),
+                kind: cc_lb_storage_api::PrincipalKind::Machine,
+                allowed_models: vec!["*".to_owned()],
+                allowed_upstreams: vec![record.id],
+                default_limits: Vec::new(),
+                enabled: true,
+                deleted_at_unix_secs: None,
+                revision: 1,
+                created_at_unix_secs: 0,
+                updated_at_unix_secs: 0,
+                router_terminal_strategy: Default::default(),
+                cache_keepalive: None,
+                openai_oauth_compat: None,
+            };
+            let mut authn = TestAuthn::with_principal_view(
+                state,
+                Arc::new(PrincipalView::from_db(&[principal], chains)),
+            );
+            authn.refresh_allowed = true;
+            let signer_factory: Arc<dyn cc_lb_upstream::ApiKeyAwareSignerFactory> =
+                Arc::new(authn.clone());
+            let view = DynamicViewBuilder::new(0)
+                .signer_factory(signer_factory)
+                .principal_view(authn.principal_view.clone())
+                .upstream_records(vec![record])
+                .build();
+            Lifecycle::new_with_dynamic_view(
+                authn.authn,
+                Arc::new(DynamicViewHolder::new(view)),
+                dispatcher,
+                LifecycleConfig::default(),
+                Arc::new(cc_lb_clock::SystemClock),
+            )
+        };
+
+    let mut sse_hdrs = HeaderMap::new();
+    sse_hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    let ok_sse = Bytes::from_static(
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Bash\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+    );
+    let err_json = Bytes::from_static(br#"{"error":{"message":"upstream failure"}}"#);
+    let err_hdrs = json_headers(err_json.len(), false);
+
+    let build_chat_req_stream = |stream: bool| {
+        let mut req = http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("x-api-key", common::managed_api_key())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Bytes::from(format!(
+                r#"{{"model":"gpt-5.4","messages":[{{"role":"user","content":"hi"}}],"n":2,"stream":{stream}}}"#
+            )))
+            .expect("chat uri");
+        req.extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Openai));
+        req
+    };
+    let build_chat_req = || build_chat_req_stream(false);
+
+    // 1. Attempt 1 succeeds with Default; attempt 2 fails with Bypass -> error response must bypass hook.
+    let err_transform = Arc::new(BufferedToolNameTransform::default());
+    let err_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::INTERNAL_SERVER_ERROR, err_hdrs, err_json),
+        ])),
+    });
+    let err_lifecycle = make_fanout_lifecycle(
+        Some(err_transform.clone()),
+        None,
+        [
+            ResponseTransformDirective::Default,
+            ResponseTransformDirective::Bypass,
+        ],
+        err_dispatch,
+    );
+    let err_resp = handle_authenticated(&err_lifecycle, build_chat_req())
+        .await
+        .expect("fanout error response");
+    let (status, _headers, err_body) = collect_body(err_resp).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        err_transform.seen_bodies().is_empty(),
+        "Bypass on replacing error attempt must skip transform_response hook: body={}",
+        String::from_utf8_lossy(&err_body)
+    );
+
+    // 2. Attempt 1 succeeds with Bypass; attempt 2 succeeds with Default -> merged response must run hook.
+    let merged_transform = Arc::new(BufferedToolNameTransform::default());
+    let merged_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+        ])),
+    });
+    let merged_lifecycle = make_fanout_lifecycle(
+        Some(merged_transform.clone()),
+        None,
+        [
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Default,
+        ],
+        merged_dispatch,
+    );
+    let merged_resp = handle_authenticated(&merged_lifecycle, build_chat_req())
+        .await
+        .expect("fanout merged response");
+    let (merged_status, _headers, _merged_body) = collect_body(merged_resp).await;
+    assert_eq!(merged_status, StatusCode::OK);
+    assert_eq!(
+        merged_transform.seen_bodies().len(),
+        1,
+        "Mixed Bypass + Default on merged fanout must retain Default and invoke transform_response"
+    );
+
+    // 3. Attempt 1 returns HTTP 200 SSE completed (Default); attempt 2 returns HTTP 200 SSE response.failed (Bypass) -> relayed JSON error must bypass hook.
+    let failed_sse = Bytes::from_static(
+        b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"fanout sse failure\"}}}\n\n",
+    );
+    let sse_err_transform = Arc::new(BufferedToolNameTransform::default());
+    let sse_err_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs.clone(), failed_sse),
+        ])),
+    });
+    let sse_err_lifecycle = make_fanout_lifecycle(
+        Some(sse_err_transform.clone()),
+        None,
+        [
+            ResponseTransformDirective::Default,
+            ResponseTransformDirective::Bypass,
+        ],
+        sse_err_dispatch,
+    );
+    let sse_err_resp = handle_authenticated(&sse_err_lifecycle, build_chat_req())
+        .await
+        .expect("fanout sse failed response");
+    let (sse_err_status, _headers, sse_err_body) = collect_body(sse_err_resp).await;
+    assert!(
+        !sse_err_status.is_success(),
+        "expected error status, got {sse_err_status}"
+    );
+    assert!(
+        sse_err_transform.seen_bodies().is_empty(),
+        "Bypass on HTTP 200 SSE response.failed attempt must skip transform_response hook: body={}",
+        String::from_utf8_lossy(&sse_err_body)
+    );
+
+    // 4. Streaming n=2 merged SSE with mixed [Bypass, Default] retains Default and invokes SSE hook.
+    let sse_mixed_hook = Arc::new(UnchangedSseTransform::default());
+    let sse_mixed_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+        ])),
+    });
+    let sse_mixed_lifecycle = make_fanout_lifecycle(
+        None,
+        Some(sse_mixed_hook.clone()),
+        [
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Default,
+        ],
+        sse_mixed_dispatch,
+    );
+    let sse_mixed_resp = handle_authenticated(&sse_mixed_lifecycle, build_chat_req_stream(true))
+        .await
+        .expect("fanout mixed streaming response");
+    let (sse_mixed_status, _headers, _sse_mixed_body) = collect_body(sse_mixed_resp).await;
+    assert_eq!(sse_mixed_status, StatusCode::OK);
+    assert!(
+        !sse_mixed_hook.seen_events().is_empty(),
+        "Mixed Bypass + Default on merged stream:true fanout must retain Default and invoke SSE hook"
+    );
+
+    // 5. Streaming n=2 merged SSE with [Bypass, Bypass] skips SSE hook.
+    let sse_bypass_hook = Arc::new(UnchangedSseTransform::default());
+    let sse_bypass_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs, ok_sse),
+        ])),
+    });
+    let sse_bypass_lifecycle = make_fanout_lifecycle(
+        None,
+        Some(sse_bypass_hook.clone()),
+        [
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Bypass,
+        ],
+        sse_bypass_dispatch,
+    );
+    let sse_bypass_resp = handle_authenticated(&sse_bypass_lifecycle, build_chat_req_stream(true))
+        .await
+        .expect("fanout bypass streaming response");
+    let (sse_bypass_status, _headers, _sse_bypass_body) = collect_body(sse_bypass_resp).await;
+    assert_eq!(sse_bypass_status, StatusCode::OK);
+    assert!(
+        sse_bypass_hook.seen_events().is_empty(),
+        "All-Bypass stream:true fanout must bypass SSE hook"
+    );
 }
