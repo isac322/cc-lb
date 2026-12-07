@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
-    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, FederationIssuerCreate, FederationIssuerRecord,
-    FederationIssuerUpdate, FederationMappingMode, FederationMatchClaims, FederationRuleCreate,
-    FederationRuleRecord, FederationRuleUpdate, FederationSigningKeyCreate,
-    FederationSigningKeyRecord, FederationStore, JitIdentityOutcome, PrincipalCreate,
-    PrincipalExternalIdentityRecord, PrincipalKind, PrincipalRecord, SigningKeyStatus,
-    StorageError, StorageResult, validate_federation_id, validate_federation_issuer_fields,
-    validate_federation_rule_fields, validate_identifier, validate_limits,
+    FederationIssuerCreate, FederationIssuerRecord, FederationIssuerUpdate, FederationMappingMode,
+    FederationMatchClaims, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
+    FederationSigningKeyCreate, FederationSigningKeyRecord, FederationStore, JitIdentityOutcome,
+    PrincipalCreate, PrincipalExternalIdentityRecord, PrincipalKind, PrincipalRecord,
+    SigningKeyStatus, StorageError, StorageResult, validate_federation_id,
+    validate_federation_issuer_fields, validate_federation_rule_fields, validate_identifier,
+    validate_limits,
 };
 use sha2::{Digest, Sha256};
 use sqlx::{Row, Sqlite, Transaction, sqlite::SqliteRow};
@@ -797,15 +797,7 @@ async fn insert_jit_principal_in_tx(
         Err(err) => return Err(err),
     };
 
-    sqlx::query(
-        "INSERT INTO plugin_chains_v2 (id, principal_id, slot, wasm_registry_id, order_value, config, revision, created_at, updated_at) VALUES (?, ?, 'router', ?, 0, '{}', 0, unixepoch(), unixepoch())",
-    )
-    .bind(Uuid::new_v4().to_string())
-    .bind(id.to_string())
-    .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string())
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlite_federation_error)?;
+    super::plugin_registry::seed_default_principal_chains_in_tx(tx, id).await?;
 
     principal_from_row(row)
 }

@@ -1,12 +1,12 @@
 use async_trait::async_trait;
 use cc_lb_storage_api::{
-    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, FederationIssuerCreate, FederationIssuerRecord,
-    FederationIssuerUpdate, FederationMappingMode, FederationMatchClaims, FederationRuleCreate,
-    FederationRuleRecord, FederationRuleUpdate, FederationSigningKeyCreate,
-    FederationSigningKeyRecord, FederationStore, JitIdentityOutcome, PrincipalCreate,
-    PrincipalExternalIdentityRecord, PrincipalKind, PrincipalRecord, SigningKeyStatus,
-    StorageError, StorageResult, validate_federation_id, validate_federation_issuer_fields,
-    validate_federation_rule_fields, validate_identifier, validate_limits,
+    FederationIssuerCreate, FederationIssuerRecord, FederationIssuerUpdate, FederationMappingMode,
+    FederationMatchClaims, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
+    FederationSigningKeyCreate, FederationSigningKeyRecord, FederationStore, JitIdentityOutcome,
+    PrincipalCreate, PrincipalExternalIdentityRecord, PrincipalKind, PrincipalRecord,
+    SigningKeyStatus, StorageError, StorageResult, validate_federation_id,
+    validate_federation_issuer_fields, validate_federation_rule_fields, validate_identifier,
+    validate_limits,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -970,15 +970,7 @@ async fn insert_jit_principal_in_tx(
         Err(err) => return Err(err),
     };
 
-    sqlx::query(
-        "INSERT INTO plugin_chains_v2 (id, principal_id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1, $2, 'router', 0, $3, '{}'::jsonb, 0)",
-    )
-    .bind(Uuid::new_v4())
-    .bind(id)
-    .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
-    .execute(&mut **tx)
-    .await
-    .map_err(map_sqlx_error)?;
+    super::plugin_registry::seed_default_principal_chains_in_tx(tx, id).await?;
 
     principal_from_row(row)
 }

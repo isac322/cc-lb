@@ -28,6 +28,15 @@ expression: body
         ]
       }
     },
+    "default_chains": {
+      "Router": [
+        {
+          "config": {},
+          "order": 0,
+          "wasm_registry_name": "subscription-preference"
+        }
+      ]
+    },
     "registry": [
       {
         "label": "fixture",
@@ -42,7 +51,7 @@ expression: body
         "label": "Built-in subscription preference filter",
         "name": "subscription-preference",
         "original_filename": "builtin://subscription-preference",
-        "refcount": 1,
+        "refcount": 2,
         "sha256_hex": "737562736372697074696f6e2d707265666572656e6365000000000000000000",
         "size_bytes": 0,
         "supported_slots": [

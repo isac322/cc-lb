@@ -291,6 +291,24 @@ pub struct PluginChainEntry {
     pub revision: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefaultPrincipalPluginChainEntryInput {
+    pub slot: PluginSlotKind,
+    pub order: i64,
+    pub wasm_registry_id: Uuid,
+    pub config: Value,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DefaultPrincipalPluginChainEntry {
+    pub id: Uuid,
+    pub slot: PluginSlotKind,
+    pub order: i64,
+    pub wasm_registry_id: Uuid,
+    pub config: Value,
+    pub revision: u64,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WasmRegistryReferenceFingerprint([u8; 32]);
 
@@ -332,6 +350,16 @@ impl WasmRegistryReferenceFingerprint {
                     update_fingerprint_bytes(&mut hasher, upstream_name.as_bytes());
                     hasher.update(&revision.to_be_bytes());
                 }
+                WasmRegistryReference::DefaultPrincipalPluginChain {
+                    chain_entry_id,
+                    slot,
+                    revision,
+                } => {
+                    hasher.update(&[2]);
+                    hasher.update(chain_entry_id.as_bytes());
+                    update_fingerprint_bytes(&mut hasher, slot.as_str().as_bytes());
+                    hasher.update(&revision.to_be_bytes());
+                }
             }
         }
         Self(*hasher.finalize().as_bytes())
@@ -356,6 +384,11 @@ pub enum WasmRegistryReference {
     UpstreamWarmupDialect {
         upstream_id: Uuid,
         upstream_name: String,
+        revision: u64,
+    },
+    DefaultPrincipalPluginChain {
+        chain_entry_id: Uuid,
+        slot: PluginSlotKind,
         revision: u64,
     },
 }

@@ -67,6 +67,18 @@ async fn get_or_build_fast_init_sql() -> Result<&'static String, StorageError> {
         script.push_str(";\n");
     }
 
+    let indexes: Vec<(String,)> = sqlx::query_as(
+        "SELECT sql FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
+    )
+    .fetch_all(&mem_pool)
+    .await
+    .map_err(map_sqlx_error)?;
+
+    for (ddl,) in indexes {
+        script.push_str(&ddl);
+        script.push_str(";\n");
+    }
+
     for (table_name, _) in &tables {
         let col_info: Vec<(String,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT name FROM pragma_table_info('{table_name}') ORDER BY cid"
@@ -98,7 +110,7 @@ async fn get_or_build_fast_init_sql() -> Result<&'static String, StorageError> {
     }
 
     let other_objects: Vec<(String,)> = sqlx::query_as(
-        "SELECT sql FROM sqlite_master WHERE type != 'table' AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
+        "SELECT sql FROM sqlite_master WHERE type NOT IN ('table', 'index') AND sql IS NOT NULL AND name NOT LIKE 'sqlite_%' ORDER BY rowid",
     )
     .fetch_all(&mem_pool)
     .await

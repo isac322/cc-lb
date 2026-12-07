@@ -245,6 +245,42 @@ impl PluginRegistryStore for GatedRegistry {
     ) -> StorageResult<Option<PluginChainEntry>> {
         self.inner.delete_chain_entry(id, expected_revision).await
     }
+    async fn insert_default_principal_chain_entry(
+        &self,
+        entry: cc_lb_storage_api::DefaultPrincipalPluginChainEntryInput,
+    ) -> StorageResult<cc_lb_storage_api::DefaultPrincipalPluginChainEntry> {
+        self.inner.insert_default_principal_chain_entry(entry).await
+    }
+    async fn list_default_principal_chain(
+        &self,
+        slot: PluginSlotKind,
+    ) -> StorageResult<Vec<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        self.inner.list_default_principal_chain(slot).await
+    }
+    async fn get_default_principal_chain_entry(
+        &self,
+        id: Uuid,
+    ) -> StorageResult<Option<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        self.inner.get_default_principal_chain_entry(id).await
+    }
+    async fn reorder_default_principal_chain(
+        &self,
+        slot: PluginSlotKind,
+        new_orders: Vec<(Uuid, i64, u64)>,
+    ) -> StorageResult<Vec<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        self.inner
+            .reorder_default_principal_chain(slot, new_orders)
+            .await
+    }
+    async fn delete_default_principal_chain_entry(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+    ) -> StorageResult<Option<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        self.inner
+            .delete_default_principal_chain_entry(id, expected_revision)
+            .await
+    }
 }
 
 // ---------------------------------------------------------------- rebinder

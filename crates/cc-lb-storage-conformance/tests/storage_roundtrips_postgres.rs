@@ -96,8 +96,27 @@ impl ConformanceBackend for PostgresConformanceBackend {
                  upstream_api_usage_v1, upstream_oauth_token_v1, upstream_status_v1, \
                  warmup_attempts_v1 RESTART IDENTITY CASCADE; \
                  DELETE FROM meta WHERE key NOT IN ('contract_version', 'backend_kind'); \
+                 DELETE FROM default_principal_plugin_chains_v1 \
+                 WHERE id != '00000000-0000-0000-0000-000000000102'::uuid; \
                  DELETE FROM wasm_registry_v2 \
                  WHERE original_filename != 'builtin://subscription-preference'; \
+                 INSERT INTO default_principal_plugin_chains_v1 ( \
+                     id, slot, order_value, wasm_registry_id, config, revision, created_at, updated_at \
+                 ) \
+                 SELECT \
+                     '00000000-0000-0000-0000-000000000102'::uuid, \
+                     'router', \
+                     0, \
+                     '00000000-0000-0000-0000-000000000002'::uuid, \
+                     '{}'::jsonb, \
+                     0, \
+                     to_timestamp(0), \
+                     to_timestamp(0) \
+                 WHERE EXISTS ( \
+                     SELECT 1 FROM wasm_registry_v2 \
+                     WHERE id = '00000000-0000-0000-0000-000000000002'::uuid \
+                 ) \
+                 ON CONFLICT (id) DO NOTHING; \
                  DELETE FROM wasm_blobs_v2 \
                  WHERE NOT EXISTS (SELECT 1 FROM wasm_registry_v2 r \
                                    WHERE r.sha256 = wasm_blobs_v2.sha256); \

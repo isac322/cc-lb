@@ -89,6 +89,7 @@ struct ExportPrincipal {
 struct ExportPlugins {
     registry: Vec<ExportRegistryEntry>,
     chains: BTreeMap<String, ExportPrincipalChains>,
+    default_chains: ExportPrincipalChains,
 }
 
 #[derive(Debug, Serialize)]
@@ -245,6 +246,7 @@ async fn build_export(
         .map(|entry| (entry.id, entry.name.clone()))
         .collect::<BTreeMap<_, _>>();
     let chains = export_chains(storage, &principals, &registry_by_id).await?;
+    let default_chains = export_default_chains(storage, &registry_by_id).await?;
 
     Ok(ExportResponse {
         exported_at_unix_secs,
@@ -254,6 +256,7 @@ async fn build_export(
         plugins: ExportPlugins {
             registry: registry_export,
             chains,
+            default_chains,
         },
     })
 }
@@ -347,6 +350,41 @@ async fn export_chains(
         );
     }
     Ok(chains)
+}
+
+async fn export_default_chains(
+    storage: &dyn Storage,
+    registry_by_id: &BTreeMap<uuid::Uuid, String>,
+) -> Result<ExportPrincipalChains, StorageError> {
+    let router = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    let shape = storage
+        .list_default_principal_chain(PluginSlotKind::Shape)
+        .await?;
+    Ok(ExportPrincipalChains {
+        router: export_default_chain_entries(router, registry_by_id),
+        shape: export_default_chain_entries(shape, registry_by_id),
+    })
+}
+
+fn export_default_chain_entries(
+    entries: Vec<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>,
+    registry_by_id: &BTreeMap<uuid::Uuid, String>,
+) -> Vec<ExportChainEntry> {
+    let mut exported = entries
+        .into_iter()
+        .map(|entry| ExportChainEntry {
+            wasm_registry_name: registry_by_id
+                .get(&entry.wasm_registry_id)
+                .cloned()
+                .unwrap_or_default(),
+            order: entry.order,
+            config: normalize_json(entry.config),
+        })
+        .collect::<Vec<_>>();
+    exported.sort_by_key(|entry| entry.order);
+    exported
 }
 
 fn export_chain_entries(

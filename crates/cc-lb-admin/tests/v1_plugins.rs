@@ -1018,3 +1018,273 @@ async fn v1_plugins_suite_part_4() {
     chain_reorder_then_needs_rebalance_returns_409().await;
     reorder_invalid_order_after_stage_returns_409().await;
 }
+
+async fn default_chains_crud_reorder_and_principal_inheritance() {
+    let (_dir, storage) = temp_storage().await;
+    let router_only = seed_registry_with_slots(
+        &storage,
+        191,
+        "default-router-only",
+        vec![PluginSlotKind::Router],
+    )
+    .await;
+    let shape_only = seed_registry_with_slots(
+        &storage,
+        192,
+        "default-shape-only",
+        vec![PluginSlotKind::Shape],
+    )
+    .await;
+    let app = app(test_state(Config::default(), Some(storage.clone())));
+
+    // Initial seeded router default is subscription-preference.
+    let (status, _, initial_router) = request_json(
+        app.clone(),
+        "GET",
+        "/admin/v1/plugins/default-chains?slot=router",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let initial_entries = initial_router["entries"].as_array().unwrap();
+    assert_eq!(initial_entries.len(), 1);
+    assert_eq!(
+        initial_entries[0]["wasm_registry_id"],
+        BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string()
+    );
+    let builtin_entry_id = initial_entries[0]["id"].as_str().unwrap().to_owned();
+    let builtin_revision = initial_entries[0]["revision"].as_u64().unwrap();
+
+    // Unsupported slot fails with 400 unsupported_slot.
+    let (bad_slot_status, _, bad_slot_body) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "shape",
+            "wasm_registry_id": router_only.id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(bad_slot_status, StatusCode::BAD_REQUEST);
+    assert_eq!(bad_slot_body["error"], "unsupported_slot");
+
+    // Add router plugin with custom config and reorder ahead of builtin.
+    let (add_router_status, headers, added_router) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "router",
+            "wasm_registry_id": router_only.id,
+            "config": { "prefer": "eu" },
+            "position": "last",
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(add_router_status, StatusCode::CREATED);
+    assert_eq!(headers.get("etag").unwrap(), "W/\"0\"");
+    let added_router_id = added_router["id"].as_str().unwrap().to_owned();
+
+    let (get_status, get_headers, got_entry) = request_json(
+        app.clone(),
+        "GET",
+        &format!("/admin/v1/plugins/default-chain-entries/{added_router_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(get_status, StatusCode::OK);
+    assert_eq!(get_headers.get("etag").unwrap(), "W/\"0\"");
+    assert_eq!(got_entry["config"], json!({ "prefer": "eu" }));
+
+    let (reorder_status, _, reordered) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains/reorder",
+        Some(json!({
+            "entries": [
+                { "id": added_router_id, "order": 100, "expected_revision": 0 },
+                { "id": builtin_entry_id, "order": 200, "expected_revision": builtin_revision }
+            ]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(reorder_status, StatusCode::OK);
+    let reordered_entries = reordered["entries"].as_array().unwrap();
+    assert_eq!(
+        reordered_entries[0]["wasm_registry_id"],
+        router_only.id.to_string()
+    );
+    assert_eq!(
+        reordered_entries[1]["wasm_registry_id"],
+        BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string()
+    );
+
+    // Add shape plugin and verify second shape plugin returns 409 slot_singleton.
+    let (add_shape_status, _, added_shape) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "shape",
+            "wasm_registry_id": shape_only.id,
+            "config": { "strict": true },
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(add_shape_status, StatusCode::CREATED);
+    let (dup_shape_status, _, dup_shape_body) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "shape",
+            "wasm_registry_id": shape_only.id,
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(dup_shape_status, StatusCode::CONFLICT);
+    assert_eq!(dup_shape_body["error"], "slot_singleton");
+    assert_eq!(dup_shape_body["existing_entry_id"], added_shape["id"]);
+
+    // Manual POST /admin/v1/principals copies updated default chains in exact order.
+    let (create_principal_status, _, created_principal) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/principals",
+        Some(json!({
+            "name": "inherits-defaults",
+            "kind": "human"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(create_principal_status, StatusCode::CREATED);
+    let pid = created_principal["id"].as_str().unwrap();
+
+    let (p_router_status, _, p_router) = request_json(
+        app.clone(),
+        "GET",
+        &format!("/admin/v1/principals/{pid}/plugin-chain?slot=router"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(p_router_status, StatusCode::OK);
+    let p_router_entries = p_router["entries"].as_array().unwrap();
+    assert_eq!(p_router_entries.len(), 2);
+    assert_eq!(
+        p_router_entries[0]["wasm_registry_id"],
+        router_only.id.to_string()
+    );
+    assert_eq!(p_router_entries[0]["config"], json!({ "prefer": "eu" }));
+    assert_eq!(
+        p_router_entries[1]["wasm_registry_id"],
+        BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string()
+    );
+
+    let (p_shape_status, _, p_shape) = request_json(
+        app.clone(),
+        "GET",
+        &format!("/admin/v1/principals/{pid}/plugin-chain?slot=shape"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(p_shape_status, StatusCode::OK);
+    let p_shape_entries = p_shape["entries"].as_array().unwrap();
+    assert_eq!(p_shape_entries.len(), 1);
+    assert_eq!(
+        p_shape_entries[0]["wasm_registry_id"],
+        shape_only.id.to_string()
+    );
+    assert_eq!(p_shape_entries[0]["config"], json!({ "strict": true }));
+
+    // Registry references endpoint exposes default_principal_plugin_chain and blocks normal DELETE.
+    let (refs_status, _, refs_body) = request_json(
+        app.clone(),
+        "GET",
+        &format!("/admin/v1/plugins/registry/{}/references", shape_only.id),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(refs_status, StatusCode::OK);
+    assert!(refs_body["references"].as_array().unwrap().iter().any(|r| {
+        r["kind"] == "default_principal_plugin_chain"
+            && r["chain_entry_id"] == added_shape["id"]
+            && r["slot"] == "shape"
+    }));
+    let (del_blocked_status, _, del_blocked_body) = request_json(
+        app.clone(),
+        "DELETE",
+        &format!("/admin/v1/plugins/registry/{}", shape_only.id),
+        None,
+        Some("W/\"0\""),
+    )
+    .await;
+    assert_eq!(del_blocked_status, StatusCode::CONFLICT);
+    assert_eq!(del_blocked_body["error"], "plugin_registry_referenced");
+
+    // Delete all default router entries and confirm a newly created principal starts with zero router plugins.
+    for entry in reordered_entries {
+        let entry_id = entry["id"].as_str().unwrap();
+        let entry_rev = entry["revision"].as_u64().unwrap();
+        let (del_status, _, _) = request_bytes(
+            app.clone(),
+            "DELETE",
+            &format!("/admin/v1/plugins/default-chain-entries/{entry_id}"),
+            None,
+            Some(&format!("W/\"{entry_rev}\"")),
+        )
+        .await;
+        assert_eq!(del_status, StatusCode::NO_CONTENT);
+    }
+    let (create_empty_status, _, empty_principal) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/principals",
+        Some(json!({
+            "name": "empty-router-defaults",
+            "kind": "human"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(create_empty_status, StatusCode::CREATED);
+    let empty_pid = empty_principal["id"].as_str().unwrap();
+    let (empty_chain_status, _, empty_chain) = request_json(
+        app.clone(),
+        "GET",
+        &format!("/admin/v1/principals/{empty_pid}/plugin-chain?slot=router"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(empty_chain_status, StatusCode::OK);
+    assert!(empty_chain["entries"].as_array().unwrap().is_empty());
+
+    // Previously created principal keeps its 2 router entries unchanged.
+    let (prev_status, _, prev_chain) = request_json(
+        app,
+        "GET",
+        &format!("/admin/v1/principals/{pid}/plugin-chain?slot=router"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(prev_status, StatusCode::OK);
+    assert_eq!(prev_chain["entries"].as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn v1_plugins_suite_part_5_default_chains() {
+    default_chains_crud_reorder_and_principal_inheritance().await;
+}

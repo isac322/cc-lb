@@ -106,4 +106,31 @@ pub trait PluginRegistryStore: Send + Sync {
         id: Uuid,
         expected_revision: u64,
     ) -> StorageResult<Option<PluginChainEntry>>;
+
+    async fn insert_default_principal_chain_entry(
+        &self,
+        entry: DefaultPrincipalPluginChainEntryInput,
+    ) -> StorageResult<DefaultPrincipalPluginChainEntry>;
+
+    async fn list_default_principal_chain(
+        &self,
+        slot: PluginSlotKind,
+    ) -> StorageResult<Vec<DefaultPrincipalPluginChainEntry>>;
+
+    async fn get_default_principal_chain_entry(
+        &self,
+        id: Uuid,
+    ) -> StorageResult<Option<DefaultPrincipalPluginChainEntry>>;
+
+    async fn reorder_default_principal_chain(
+        &self,
+        slot: PluginSlotKind,
+        new_orders: Vec<(Uuid, i64, u64)>,
+    ) -> StorageResult<Vec<DefaultPrincipalPluginChainEntry>>;
+
+    async fn delete_default_principal_chain_entry(
+        &self,
+        id: Uuid,
+        expected_revision: u64,
+    ) -> StorageResult<Option<DefaultPrincipalPluginChainEntry>>;
 }

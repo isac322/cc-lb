@@ -129,10 +129,17 @@ impl ConformanceBackend for PostgresFederationBackend {
     async fn create_fixture(&self) -> Result<Self::Fixture> {
         let mut reused = self.reused.lock().await;
         if let Some(existing) = reused.as_ref() {
-            sqlx::query(
+            sqlx::raw_sql(
                 "TRUNCATE TABLE principal_external_identities_v1, federation_rules_v1, \
                  federation_issuers_v1, federation_signing_keys_v1, principals_v1, plugin_chains_v2 \
-                 RESTART IDENTITY CASCADE",
+                 RESTART IDENTITY CASCADE; \
+                 DELETE FROM default_principal_plugin_chains_v1 \
+                 WHERE id != '00000000-0000-0000-0000-000000000102'::uuid; \
+                 DELETE FROM wasm_registry_v2 \
+                 WHERE original_filename != 'builtin://subscription-preference'; \
+                 DELETE FROM wasm_blobs_v2 \
+                 WHERE NOT EXISTS (SELECT 1 FROM wasm_registry_v2 r \
+                                   WHERE r.sha256 = wasm_blobs_v2.sha256);",
             )
             .execute(&existing.pool)
             .await?;

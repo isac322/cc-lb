@@ -1032,4 +1032,36 @@ impl PluginRegistryStore for EmptyPluginRegistryStore {
     ) -> StorageResult<Option<PluginChainEntry>> {
         unimplemented!()
     }
+    async fn insert_default_principal_chain_entry(
+        &self,
+        _entry: cc_lb_storage_api::DefaultPrincipalPluginChainEntryInput,
+    ) -> StorageResult<cc_lb_storage_api::DefaultPrincipalPluginChainEntry> {
+        unimplemented!()
+    }
+    async fn list_default_principal_chain(
+        &self,
+        _slot: PluginSlotKind,
+    ) -> StorageResult<Vec<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        Ok(Vec::new())
+    }
+    async fn get_default_principal_chain_entry(
+        &self,
+        _id: Uuid,
+    ) -> StorageResult<Option<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        unimplemented!()
+    }
+    async fn reorder_default_principal_chain(
+        &self,
+        _slot: PluginSlotKind,
+        _new_orders: Vec<(Uuid, i64, u64)>,
+    ) -> StorageResult<Vec<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        unimplemented!()
+    }
+    async fn delete_default_principal_chain_entry(
+        &self,
+        _id: Uuid,
+        _expected_revision: u64,
+    ) -> StorageResult<Option<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        unimplemented!()
+    }
 }

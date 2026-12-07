@@ -2,11 +2,13 @@ use std::sync::Arc;
 
 use anyhow::{Result, ensure};
 use cc_lb_storage_api::{
-    FederationIssuerCreate, FederationIssuerUpdate, FederationJitTemplate, FederationMappingMode,
-    FederationMatchClaims, FederationRuleCreate, FederationRuleUpdate, FederationSigningKeyCreate,
-    FederationStore, PrincipalCreate, PrincipalKind, PrincipalStore, SigningKeyStatus,
-    StorageError,
+    DefaultPrincipalPluginChainEntryInput, FederationIssuerCreate, FederationIssuerUpdate,
+    FederationJitTemplate, FederationMappingMode, FederationMatchClaims, FederationRuleCreate,
+    FederationRuleUpdate, FederationSigningKeyCreate, FederationStore, PluginRegistryStore,
+    PluginSlotKind, PrincipalCreate, PrincipalKind, PrincipalStore, SigningKeyStatus, StorageError,
+    WasmBlob, WasmRegistryEntryInput, sparse_order,
 };
+use serde_json::json;
 use tokio::task::JoinSet;
 use uuid::Uuid;
 
@@ -17,12 +19,13 @@ const BASE_TS: u64 = 1_950_000_000;
 pub async fn run_all<B>(backend: Arc<B>) -> Result<()>
 where
     B: ConformanceBackend,
-    B::Storage: FederationStore + PrincipalStore + 'static,
+    B::Storage: FederationStore + PrincipalStore + PluginRegistryStore + 'static,
 {
     issuer_and_rule_crud_and_revision_conflicts(Arc::clone(&backend)).await?;
     delete_issuer_with_rules_is_restricted(Arc::clone(&backend)).await?;
     external_identity_cross_authority_isolation(Arc::clone(&backend)).await?;
     jit_identity_concurrent_race_and_non_resurrection(Arc::clone(&backend)).await?;
+    jit_principal_inherits_default_plugin_chains(Arc::clone(&backend)).await?;
     signing_key_bootstrap_rotate_and_retire(Arc::clone(&backend)).await?;
     revision_fingerprint_tracks_mutations(backend).await?;
     Ok(())
@@ -295,6 +298,134 @@ where
 
         ensure!(storage.delete_federation_rule(&rule.id, 0).await?);
         ensure!(storage.delete_federation_issuer(&issuer.id, 0).await?);
+        Ok(())
+    })
+    .await
+}
+
+async fn jit_principal_inherits_default_plugin_chains<B>(backend: Arc<B>) -> Result<()>
+where
+    B: ConformanceBackend,
+    B::Storage: FederationStore + PrincipalStore + PluginRegistryStore,
+{
+    with_conformance_fixture(backend, |storage| async move {
+        let issuer = storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("jit-default-plugins".to_owned()),
+                    name: "jit-default-plugins".to_owned(),
+                    issuer_url: "https://jit-plugins.example.test".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                BASE_TS,
+            )
+            .await?;
+        let rule = storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some("jit-default-plugins-rule".to_owned()),
+                    issuer_id: issuer.id.clone(),
+                    name: "jit-default-plugins-rule".to_owned(),
+                    match_claims: FederationMatchClaims::default(),
+                    mapping_mode: FederationMappingMode::JitHuman,
+                    target_principal_id: None,
+                    jit_template: Some(FederationJitTemplate::default()),
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                BASE_TS,
+            )
+            .await?;
+        let (custom_router, _) = storage
+            .persist_wasm_upload(
+                WasmBlob {
+                    sha256: [189; 32],
+                    bytes: vec![189; 16],
+                    size_bytes: 16,
+                },
+                WasmRegistryEntryInput {
+                    name: "jit-custom-router".to_owned(),
+                    version: None,
+                    original_filename: "jit-custom-router.wasm".to_owned(),
+                    label: None,
+                    uploaded_at_unix_secs: BASE_TS,
+                    uploaded_by_admin_id: Uuid::nil(),
+                    description: "test".to_owned(),
+                    usage: "test".to_owned(),
+                    hook_metadata: Default::default(),
+                    supported_slots: vec![PluginSlotKind::Router, PluginSlotKind::Shape],
+                },
+            )
+            .await?;
+        let router_entry = storage
+            .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+                slot: PluginSlotKind::Router,
+                order: sparse_order::STEP,
+                wasm_registry_id: custom_router.id,
+                config: json!({ "source": "jit" }),
+            })
+            .await?;
+        let shape_entry = storage
+            .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+                slot: PluginSlotKind::Shape,
+                order: sparse_order::STEP,
+                wasm_registry_id: custom_router.id,
+                config: json!({ "shape": true }),
+            })
+            .await?;
+
+        let outcome = storage
+            .ensure_or_get_jit_principal_identity(
+                "https://jit-plugins.example.test",
+                "jit-user-1",
+                &issuer.id,
+                &rule.id,
+                Some("jit-user-1@example.test"),
+                PrincipalCreate {
+                    name: "fed-jit-user-1".to_owned(),
+                    kind: PrincipalKind::Human,
+                    allowed_models: vec![],
+                    allowed_upstreams: vec![],
+                    default_limits: vec![],
+                    cache_keepalive: None,
+                    openai_oauth_compat: None,
+                },
+                BASE_TS + 1,
+            )
+            .await?;
+        ensure!(outcome.created_new);
+
+        let router_chain = storage
+            .list_chain_for_principal(outcome.principal.id, PluginSlotKind::Router)
+            .await?;
+        ensure!(
+            router_chain.iter().any(|entry| {
+                entry.wasm_registry_id == custom_router.id
+                    && entry.config == json!({ "source": "jit" })
+            }),
+            "JIT principal must inherit default router plugin chain"
+        );
+        let shape_chain = storage
+            .list_chain_for_principal(outcome.principal.id, PluginSlotKind::Shape)
+            .await?;
+        ensure!(
+            shape_chain.len() == 1
+                && shape_chain[0].wasm_registry_id == custom_router.id
+                && shape_chain[0].config == json!({ "shape": true }),
+            "JIT principal must inherit default shape plugin chain"
+        );
+
+        storage
+            .delete_default_principal_chain_entry(router_entry.id, router_entry.revision)
+            .await?;
+        storage
+            .delete_default_principal_chain_entry(shape_entry.id, shape_entry.revision)
+            .await?;
         Ok(())
     })
     .await

@@ -10,7 +10,8 @@ use axum::{
 use cc_lb_control::AuditPayload;
 use cc_lb_plugin_wire::metadata::HookMetadata;
 use cc_lb_storage_api::{
-    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, PluginChainConflictReason, PluginChainEntry,
+    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, DefaultPrincipalPluginChainEntry,
+    DefaultPrincipalPluginChainEntryInput, PluginChainConflictReason, PluginChainEntry,
     PluginChainEntryInput, PluginMetadata, PluginSlotKind, PrincipalStore, Storage, StorageError,
     WasmRegistryEntry, WasmRegistryReference, WasmRegistryReferenceFingerprint, sparse_order,
     validate_plugin_chain_config,
@@ -56,6 +57,18 @@ pub fn router() -> Router<AdminState> {
             "/admin/v1/plugin-chain-entries/{id}",
             get(get_chain).delete(delete_chain),
         )
+        .route(
+            "/admin/v1/plugins/default-chains",
+            get(list_default_chain).post(insert_default_chain),
+        )
+        .route(
+            "/admin/v1/plugins/default-chains/reorder",
+            post(reorder_default_chain),
+        )
+        .route(
+            "/admin/v1/plugins/default-chain-entries/{id}",
+            get(get_default_chain).delete(delete_default_chain),
+        )
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +106,14 @@ enum Position {
     Named(String),
     Before { before: Uuid },
     After { after: Uuid },
+}
+
+#[derive(Debug, Deserialize)]
+struct InsertDefaultChainBody {
+    slot: PluginSlotKind,
+    wasm_registry_id: Uuid,
+    config: Option<Value>,
+    position: Option<Position>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -160,6 +181,11 @@ struct RegistryCascadeDeleteResponse {
 #[derive(Debug, Serialize)]
 struct ChainListResponse {
     entries: Vec<PluginChainEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct DefaultChainListResponse {
+    entries: Vec<DefaultPrincipalPluginChainEntry>,
 }
 
 struct PluginChainAuditMetadata {
@@ -489,7 +515,13 @@ async fn insert_chain(
         Ok(entries) => entries,
         Err(error) => return storage_error(error),
     };
-    let order = match compute_order(&existing, body.position.as_ref()) {
+    let order = match compute_order_from_pairs(
+        &existing
+            .iter()
+            .map(|entry| (entry.id, entry.order))
+            .collect::<Vec<_>>(),
+        body.position.as_ref(),
+    ) {
         Ok(order) => order,
         Err(response) => return *response,
     };
@@ -733,6 +765,296 @@ async fn delete_chain(
     }
 }
 
+async fn list_default_chain(
+    State(state): State<AdminState>,
+    Query(query): Query<SlotQuery>,
+) -> axum::response::Response {
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.list_default_principal_chain(query.slot).await {
+        Ok(entries) => Json(DefaultChainListResponse { entries }).into_response(),
+        Err(error) => storage_error(error),
+    }
+}
+
+async fn insert_default_chain(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Json(body): Json<InsertDefaultChainBody>,
+) -> axum::response::Response {
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    let slot = body.slot;
+    let audit_metadata = match storage
+        .get_registry_entry_by_id(body.wasm_registry_id)
+        .await
+    {
+        Ok(Some(entry)) => {
+            if !entry.supported_slots.contains(&slot) {
+                return unsupported_slot(&entry.name, slot);
+            }
+            plugin_chain_audit_metadata(&entry)
+        }
+        Ok(None) => return error(StatusCode::NOT_FOUND, "unknown_registry_entry"),
+        Err(error) => return storage_error(error),
+    };
+    let existing = match storage.list_default_principal_chain(slot).await {
+        Ok(entries) => entries,
+        Err(error) => return storage_error(error),
+    };
+    let order = match compute_order_from_pairs(
+        &existing
+            .iter()
+            .map(|entry| (entry.id, entry.order))
+            .collect::<Vec<_>>(),
+        body.position.as_ref(),
+    ) {
+        Ok(order) => order,
+        Err(response) => return *response,
+    };
+    let config = body.config.unwrap_or_else(|| json!({}));
+    if let Err(err) = validate_plugin_chain_config(&config) {
+        return storage_error(err);
+    }
+    let input = DefaultPrincipalPluginChainEntryInput {
+        slot,
+        order,
+        wasm_registry_id: body.wasm_registry_id,
+        config,
+    };
+    match storage.insert_default_principal_chain_entry(input).await {
+        Ok(entry) => {
+            let state = state.clone();
+            let post_commit_tracker = state.post_commit_tracker.clone();
+            finish_after_commit(&post_commit_tracker, async move {
+                let payload = AuditPayload::DefaultPrincipalPluginChainUpdate {
+                    slots_changed: vec![slot.as_str()],
+                    wasm_registry_id: audit_metadata.wasm_registry_id,
+                    sha256_hex: audit_metadata.sha256_hex,
+                    supported_slots: audit_metadata.supported_slots,
+                };
+                let action = payload.to_string();
+                let route = "/admin/v1/plugins/default-chains";
+                if let Some(response) = audit_committed_change(
+                    &state,
+                    AdminAuditEvent {
+                        identity: Some(&identity),
+                        system_component: None,
+                        action: &action,
+                        route,
+                        target_principal_id: None,
+                        target_upstream: None,
+                        api_key_id: None,
+                        status: StatusCode::CREATED.as_u16(),
+                        payload: None,
+                    },
+                )
+                .await
+                {
+                    return response;
+                }
+                let mut headers = HeaderMap::new();
+                insert_header(
+                    &mut headers,
+                    header::LOCATION,
+                    &format!("/admin/v1/plugins/default-chain-entries/{}", entry.id),
+                );
+                insert_header(&mut headers, header::ETAG, &etag(entry.revision));
+                let mut response = (StatusCode::CREATED, headers, Json(entry)).into_response();
+                add_dynamic_rebind_headers(&mut response, &state).await;
+                response
+            })
+            .await
+        }
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::InvalidOrderGap,
+        }) => invalid_order(),
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
+        }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
+        Err(error) => storage_error(error),
+    }
+}
+
+async fn get_default_chain(
+    State(state): State<AdminState>,
+    Path(id): Path<Uuid>,
+) -> axum::response::Response {
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    match storage.get_default_principal_chain_entry(id).await {
+        Ok(Some(entry)) => default_chain_with_etag(entry),
+        Ok(None) => error(StatusCode::NOT_FOUND, "unknown_default_plugin_chain_entry"),
+        Err(error) => storage_error(error),
+    }
+}
+
+async fn reorder_default_chain(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Json(body): Json<ReorderBody>,
+) -> axum::response::Response {
+    let Some(storage_handle) = state.storage.clone() else {
+        return storage_unavailable();
+    };
+    let storage: &dyn Storage = &*storage_handle;
+    let orders = body
+        .entries
+        .iter()
+        .map(|entry| entry.order)
+        .collect::<Vec<_>>();
+    if sparse_order::needs_rebalance(&orders) {
+        return needs_rebalance();
+    }
+    let (slot, existing) = match infer_default_reorder_chain(storage, &body.entries).await {
+        Ok(result) => result,
+        Err(response) => return *response,
+    };
+    if let Err(response) = revalidate_default_chain_registry_slots(storage, &existing).await {
+        return *response;
+    }
+    let new_orders = body
+        .entries
+        .into_iter()
+        .map(|entry| (entry.id, entry.order, entry.expected_revision))
+        .collect();
+    match storage
+        .reorder_default_principal_chain(slot, new_orders)
+        .await
+    {
+        Ok(entries) => {
+            let state = state.clone();
+            let post_commit_tracker = state.post_commit_tracker.clone();
+            let storage_handle = Arc::clone(&storage_handle);
+            finish_after_commit(&post_commit_tracker, async move {
+                let audit_metadata = match entries.first() {
+                    Some(first) => {
+                        match fetch_plugin_chain_audit_metadata(
+                            &*storage_handle,
+                            first.wasm_registry_id,
+                        )
+                        .await
+                        {
+                            Ok(metadata) => metadata,
+                            Err(error) => return post_commit_storage_error(&state, error).await,
+                        }
+                    }
+                    None => empty_plugin_chain_audit_metadata(Uuid::nil()),
+                };
+                let payload = AuditPayload::DefaultPrincipalPluginChainUpdate {
+                    slots_changed: vec![slot.as_str()],
+                    wasm_registry_id: audit_metadata.wasm_registry_id,
+                    sha256_hex: audit_metadata.sha256_hex,
+                    supported_slots: audit_metadata.supported_slots,
+                };
+                let action = payload.to_string();
+                let route = "/admin/v1/plugins/default-chains/reorder";
+                if let Some(response) = audit_committed_change(
+                    &state,
+                    AdminAuditEvent {
+                        identity: Some(&identity),
+                        system_component: None,
+                        action: &action,
+                        route,
+                        target_principal_id: None,
+                        target_upstream: None,
+                        api_key_id: None,
+                        status: StatusCode::OK.as_u16(),
+                        payload: None,
+                    },
+                )
+                .await
+                {
+                    return response;
+                }
+                let mut response = Json(DefaultChainListResponse { entries }).into_response();
+                add_dynamic_rebind_headers(&mut response, &state).await;
+                response
+            })
+            .await
+        }
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::InvalidOrderGap,
+        }) => invalid_order(),
+        Err(error) => storage_mutation_error(error),
+    }
+}
+
+async fn delete_default_chain(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let expected_revision = match required_if_match_revision(&headers) {
+        Ok(revision) => revision,
+        Err(IfMatchError::Missing) => {
+            return error(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
+        }
+        Err(IfMatchError::Malformed) => return error(StatusCode::BAD_REQUEST, "invalid_if_match"),
+    };
+    let Some(storage_handle) = state.storage.clone() else {
+        return storage_unavailable();
+    };
+    match storage_handle
+        .delete_default_principal_chain_entry(id, expected_revision)
+        .await
+    {
+        Ok(Some(entry)) => {
+            let state = state.clone();
+            let post_commit_tracker = state.post_commit_tracker.clone();
+            let storage_handle = Arc::clone(&storage_handle);
+            finish_after_commit(&post_commit_tracker, async move {
+                let audit_metadata = match fetch_plugin_chain_audit_metadata(
+                    &*storage_handle,
+                    entry.wasm_registry_id,
+                )
+                .await
+                {
+                    Ok(metadata) => metadata,
+                    Err(error) => return post_commit_storage_error(&state, error).await,
+                };
+                let payload = AuditPayload::DefaultPrincipalPluginChainUpdate {
+                    slots_changed: vec![entry.slot.as_str()],
+                    wasm_registry_id: audit_metadata.wasm_registry_id,
+                    sha256_hex: audit_metadata.sha256_hex,
+                    supported_slots: audit_metadata.supported_slots,
+                };
+                let action = payload.to_string();
+                let route = format!("/admin/v1/plugins/default-chain-entries/{id}");
+                if let Some(response) = audit_committed_change(
+                    &state,
+                    AdminAuditEvent {
+                        identity: Some(&identity),
+                        system_component: None,
+                        action: &action,
+                        route: &route,
+                        target_principal_id: None,
+                        target_upstream: None,
+                        api_key_id: None,
+                        status: StatusCode::NO_CONTENT.as_u16(),
+                        payload: None,
+                    },
+                )
+                .await
+                {
+                    return response;
+                }
+                let mut response = StatusCode::NO_CONTENT.into_response();
+                add_dynamic_rebind_headers(&mut response, &state).await;
+                response
+            })
+            .await
+        }
+        Ok(None) => error(StatusCode::NOT_FOUND, "unknown_default_plugin_chain_entry"),
+        Err(StorageError::StalePluginChainRevision { current }) => stale_revision(current),
+        Err(error) => storage_error(error),
+    }
+}
+
 async fn all_registry_entries(
     storage: &dyn Storage,
 ) -> Result<Vec<WasmRegistryEntry>, StorageError> {
@@ -815,7 +1137,8 @@ async fn revalidate_chain_registry_slots(
                 if registry_entry_unsupported_slot(&registry_entry, entry.slot) {
                     return Err(Box::new(chain_drift_detected(
                         principal_id,
-                        entry,
+                        entry.wasm_registry_id,
+                        entry.slot,
                         &registry_entry,
                     )));
                 }
@@ -827,45 +1150,94 @@ async fn revalidate_chain_registry_slots(
     Ok(())
 }
 
-fn compute_order(
-    entries: &[PluginChainEntry],
+async fn infer_default_reorder_chain(
+    storage: &dyn Storage,
+    entries: &[ReorderEntry],
+) -> Result<(PluginSlotKind, Vec<DefaultPrincipalPluginChainEntry>), Box<axum::response::Response>>
+{
+    for slot in [PluginSlotKind::Router, PluginSlotKind::Shape] {
+        let chain = storage
+            .list_default_principal_chain(slot)
+            .await
+            .map_err(|error| Box::new(storage_error(error)))?;
+        if entries
+            .iter()
+            .all(|entry| chain.iter().any(|candidate| candidate.id == entry.id))
+        {
+            return Ok((slot, chain));
+        }
+    }
+    Err(Box::new(error(
+        StatusCode::BAD_REQUEST,
+        "entry_not_in_chain",
+    )))
+}
+
+async fn revalidate_default_chain_registry_slots(
+    storage: &dyn Storage,
+    entries: &[DefaultPrincipalPluginChainEntry],
+) -> Result<(), Box<axum::response::Response>> {
+    for entry in entries {
+        match storage
+            .get_registry_entry_by_id(entry.wasm_registry_id)
+            .await
+        {
+            Ok(Some(registry_entry)) => {
+                if registry_entry_unsupported_slot(&registry_entry, entry.slot) {
+                    return Err(Box::new(chain_drift_detected(
+                        Uuid::nil(),
+                        entry.wasm_registry_id,
+                        entry.slot,
+                        &registry_entry,
+                    )));
+                }
+            }
+            Ok(None) => {}
+            Err(error) => return Err(Box::new(storage_error(error))),
+        }
+    }
+    Ok(())
+}
+
+fn compute_order_from_pairs(
+    entries: &[(Uuid, i64)],
     position: Option<&Position>,
 ) -> Result<i64, Box<axum::response::Response>> {
     match position.unwrap_or(&Position::Named("last".to_owned())) {
         Position::Named(value) if value == "last" => Ok(sparse_order::next_after(
-            &entries.iter().map(|entry| entry.order).collect::<Vec<_>>(),
+            &entries.iter().map(|(_, order)| *order).collect::<Vec<_>>(),
         )),
         Position::Named(value) if value == "first" => Ok(entries
             .iter()
-            .map(|entry| entry.order)
+            .map(|(_, order)| *order)
             .min()
             .map(|order| order - sparse_order::STEP)
             .unwrap_or(sparse_order::STEP)),
         Position::Before { before } => {
-            let Some(index) = entries.iter().position(|entry| entry.id == *before) else {
+            let Some(index) = entries.iter().position(|(id, _)| id == before) else {
                 return Err(Box::new(error(
                     StatusCode::BAD_REQUEST,
                     "unknown_before_entry",
                 )));
             };
-            let upper = entries[index].order;
+            let upper = entries[index].1;
             let lower = index
                 .checked_sub(1)
-                .map(|idx| entries[idx].order)
+                .map(|idx| entries[idx].1)
                 .unwrap_or(upper - sparse_order::STEP * 2);
             between_or_rebalance(lower, upper)
         }
         Position::After { after } => {
-            let Some(index) = entries.iter().position(|entry| entry.id == *after) else {
+            let Some(index) = entries.iter().position(|(id, _)| id == after) else {
                 return Err(Box::new(error(
                     StatusCode::BAD_REQUEST,
                     "unknown_after_entry",
                 )));
             };
-            let lower = entries[index].order;
+            let lower = entries[index].1;
             let upper = entries
                 .get(index + 1)
-                .map(|entry| entry.order)
+                .map(|(_, order)| *order)
                 .unwrap_or(lower + sparse_order::STEP * 2);
             between_or_rebalance(lower, upper)
         }
@@ -894,6 +1266,12 @@ async fn registry_with_etag(
 }
 
 fn chain_with_etag(entry: PluginChainEntry) -> axum::response::Response {
+    let mut headers = HeaderMap::new();
+    insert_header(&mut headers, header::ETAG, &etag(entry.revision));
+    (headers, Json(entry)).into_response()
+}
+
+fn default_chain_with_etag(entry: DefaultPrincipalPluginChainEntry) -> axum::response::Response {
     let mut headers = HeaderMap::new();
     insert_header(&mut headers, header::ETAG, &etag(entry.revision));
     (headers, Json(entry)).into_response()
@@ -1193,7 +1571,8 @@ fn slot_singleton(existing_entry_id: Uuid) -> axum::response::Response {
 
 fn chain_drift_detected(
     principal_id: Uuid,
-    entry: &PluginChainEntry,
+    wasm_registry_id: Uuid,
+    slot: PluginSlotKind,
     registry_entry: &WasmRegistryEntry,
 ) -> axum::response::Response {
     (
@@ -1201,8 +1580,8 @@ fn chain_drift_detected(
         Json(json!({
             "error": "chain_drift_detected",
             "principal_id": principal_id,
-            "wasm_registry_id": entry.wasm_registry_id,
-            "chain_slot": entry.slot.as_str(),
+            "wasm_registry_id": wasm_registry_id,
+            "chain_slot": slot.as_str(),
             "supported_slots": supported_slot_strings(&registry_entry.supported_slots),
         })),
     )

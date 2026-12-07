@@ -2,9 +2,8 @@ use async_trait::async_trait;
 use cc_lb_domain::OpenaiOauthCompatOverride;
 use cc_lb_domain::TerminalStrategy;
 use cc_lb_storage_api::{
-    BUILTIN_SUBSCRIPTION_PREFERENCE_ID, CacheKeepaliveConfig, PrincipalCreate, PrincipalKind,
-    PrincipalRecord, PrincipalStore, PrincipalUpdate, StorageError, StorageResult,
-    validate_identifier, validate_limits,
+    CacheKeepaliveConfig, PrincipalCreate, PrincipalKind, PrincipalRecord, PrincipalStore,
+    PrincipalUpdate, StorageError, StorageResult, validate_identifier, validate_limits,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -59,16 +58,7 @@ impl PrincipalStore for PostgresStorage {
         .fetch_one(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
-        sqlx::query(
-            "INSERT INTO plugin_chains_v2 (id, principal_id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1, $2, 'router', $3, $4, '{}'::jsonb, 0)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(id)
-        .bind(0_i64)
-        .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
-        .execute(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
+        super::plugin_registry::seed_default_principal_chains_in_tx(&mut tx, id).await?;
         let record = principal_from_row(row)?;
         notify_principal_changed(&mut tx, record.id).await?;
         tx.commit().await.map_err(map_sqlx_error)?;
