@@ -59,6 +59,14 @@ cc-lb-plugin-wire = "0.10"
 cc-lb-pdk-wasmtime = "0.3"
 ```
 
+> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and
+> `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata (Filter V3 and Shape
+> V2/V3), which requires a `cc-lb` server built from `master` (or a server
+> release newer than `cc-lb-v2.2.1` embedding `cc-lb-runtime-wasmtime` `0.4`).
+> If you target `cc-lb-v2.2.1`, follow the
+> [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md)
+> (Filter/Shape Wire V1 and `cc_lb.plugin.v1`).
+
 Minimal Anthropic filter plugin:
 
 ```rust

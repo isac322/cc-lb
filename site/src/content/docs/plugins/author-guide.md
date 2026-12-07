@@ -15,6 +15,8 @@ cc-lb-plugin-wire = "0.10"
 cc-lb-pdk-wasmtime = "0.3"
 ```
 
+> **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata with Filter V3 and Shape V2/V3 contracts, which require a `cc-lb` server built from `master` (or a server release newer than `cc-lb-v2.2.1` embedding `cc-lb-runtime-wasmtime` `0.4`). If you target `cc-lb-v2.2.1`, follow the [cc-lb-v2.2.1 plugin author guide](https://github.com/isac322/cc-lb/blob/cc-lb-v2.2.1/docs/plugin-author-guide.md) (Wire V1 and `cc_lb.plugin.v1`).
+
 ## Declare plugin metadata
 
 The PDK expects one module annotated with `#[cc_lb_plugin(...)]`:
@@ -92,6 +94,8 @@ Wire versions are independent per hook slot. `cc_lb_plugin_wire::schema::host_su
 Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provider = "gemini"`, or `provider = "xai"`. `filter` uses `wire = 3`; `shape` supports `wire = 2` or `wire = 3` (`v3::ShapeResponse` adds `Passthrough` and `ResponseTransformDirective::Bypass`); `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use `wire = 2`. `shape_envelope_gemini` is Gemini-only (`provider = "gemini"`) and requires a declared Gemini `shape` hook.
 
 ## Build and upload
+
+> Upload requires a `cc-lb` server built with `cc-lb-runtime-wasmtime` `0.4` (`master` or post-`cc-lb-v2.2.1` releases). Servers tagged `cc-lb-v2.2.1` or earlier reject `cc_lb.plugin.v2` and Filter V3/Shape V2–V3 plugins.
 
 ```bash
 cargo build --release --target wasm32-unknown-unknown
