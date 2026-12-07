@@ -125,7 +125,7 @@ evidence:
       source: release-plz.toml:15-38
       shown_on: [/docs/plugins/]
     - key: release_track_crates
-      value: 2
+      value: 5
       source: release-plz.toml:15-38
       shown_on: []
   validation:
