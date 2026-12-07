@@ -93,15 +93,19 @@ const RESERVED_PROXY_HEADERS = new Set([
   'connection',
   'content-length',
   'content-type',
+  'conversation_id',
   'cookie',
   'forwarded',
   'host',
   'keep-alive',
   'origin',
+  'originator',
   'proxy-authorization',
   'proxy-connection',
   'referer',
   'request-id',
+  'session-id',
+  'session_id',
   'set-cookie',
   'te',
   'trailer',
@@ -110,12 +114,28 @@ const RESERVED_PROXY_HEADERS = new Set([
   'upgrade',
   'user-agent',
   'x-api-key',
+  'x-app',
+  'x-aside-provider-session-id',
+  'x-aside-session-id',
+  'x-claude-code-agent-id',
+  'x-claude-code-parent-agent-id',
+  'x-claude-code-session-id',
+  'x-claude-session-id',
+  'x-codex-parent-thread-id',
+  'x-codex-turn-metadata',
   'x-forwarded-for',
   'x-forwarded-host',
   'x-forwarded-proto',
   'x-goog-api-key',
+  'x-hermes-session-id',
+  'x-opencode-parent-session-id',
+  'x-opencode-session',
+  'x-opencode-session-id',
+  'x-parent-session-id',
   'x-real-ip',
   'x-request-id',
+  'x-session-affinity',
+  'x-session-id',
 ]);
 
 export function normalizeAndValidateProxyHeader(raw?: string): {
@@ -132,24 +152,17 @@ export function normalizeAndValidateProxyHeader(raw?: string): {
       error: 'Proxy header cannot exceed 128 characters.',
     };
   }
-  const normalized = trimmed.toLowerCase();
   if (
-    !/^[a-z0-9][a-z0-9-]*[a-z0-9]$/.test(normalized) &&
-    !/^[a-z]$/.test(normalized)
+    !/^(?:[A-Za-z0-9][A-Za-z0-9-]*[A-Za-z0-9]|[A-Za-z])$/.test(trimmed) ||
+    !/[A-Za-z]/.test(trimmed)
   ) {
     return {
       value: null,
       error:
-        'Proxy header must be an HTTP header name using ASCII letters, digits, or hyphens.',
+        'Proxy header must be an HTTP header name using ASCII letters, digits, or hyphens (containing at least one ASCII letter).',
     };
   }
-  if (!/[a-z]/.test(normalized)) {
-    return {
-      value: null,
-      error:
-        'Proxy header must be an HTTP header name containing at least one ASCII letter.',
-    };
-  }
+  const normalized = trimmed.toLowerCase();
   if (RESERVED_PROXY_HEADERS.has(normalized)) {
     return {
       value: null,
@@ -812,7 +825,7 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     .filter(Boolean);
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
-  const proxyHeader = input.proxyHeader?.trim().toLowerCase() || null;
+  const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
 
   const issuerPayload = {
     name: `${preset.id}-default`,
@@ -1285,7 +1298,7 @@ export function buildAdminManualSnippets(
   );
 
   const issuerName = `${preset.id}-default`;
-  const proxyHeader = input.proxyHeader?.trim().toLowerCase() || null;
+  const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
   const issuerPayload = {
     name: issuerName,
     issuer_url: issuerUrl,
@@ -1348,6 +1361,10 @@ export function buildAdminManualSnippets(
           `  TARGET_PROXY_HEADER=${shellSingleQuote(proxyHeader)}`,
           '  cur_hdr="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.proxy_header // "")\')"',
           '  cur_rev="$(printf \'%s\\n\' "$existing_json" | jq -er --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | .revision\')"',
+          '  if [ -n "$cur_hdr" ] && [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ] && [ "${REPLACE_PROXY_HEADER:-0}" != "1" ]; then',
+          '    echo "Issuer $ISSUER_ID already configures proxy_header=$cur_hdr; set REPLACE_PROXY_HEADER=1 to replace with $TARGET_PROXY_HEADER." >&2',
+          '    exit 1',
+          '  fi',
           '  if [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ]; then',
           '    curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
           '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',

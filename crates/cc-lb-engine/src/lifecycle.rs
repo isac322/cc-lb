@@ -1659,11 +1659,6 @@ impl Lifecycle {
         .map(|_| ())
     }
 
-    pub(crate) fn strip_ingress_headers(&self, headers: &mut HeaderMap) {
-        let view = self.dynamic_view.load();
-        strip_ingress_proxy_headers_with_extra(headers, view.principal_view.strip_proxy_headers());
-    }
-
     pub(crate) fn strip_ingress_headers_with_extra(
         &self,
         headers: &mut HeaderMap,
@@ -1690,7 +1685,7 @@ impl Lifecycle {
         strip_ingress_proxy_headers_with_extra(&mut downstream_headers, extra_proxy_headers);
         let canonical_model = canonical_model_id(capability.provider(), model).to_owned();
         let service_tier = body.get("service_tier").and_then(Value::as_str);
-        let identity = request_identity_metadata(ingress.headers, Some(body), Some(capability));
+        let identity = request_identity_metadata(&downstream_headers, Some(body), Some(capability));
         let observed_session_id = identity.observed_session_id;
         let cache_pricing = cache_pricing_summary_for_model_with_estimator(
             cc_lb_pricing::global_catalog(),

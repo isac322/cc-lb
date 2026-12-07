@@ -298,7 +298,10 @@ function ConnectPage() {
     }
   }, [matchingRules, selectedRuleId]);
 
-  const supportsProxyHeader = Boolean(selectedIssuer?.proxy_header?.trim());
+  const selectedIssuerHasEnabledRule = matchingRules.length > 0;
+  const supportsProxyHeader =
+    Boolean(selectedIssuer?.proxy_header?.trim()) &&
+    selectedIssuerHasEnabledRule;
   const authModeOptions = useMemo(
     () =>
       supportsProxyHeader
@@ -306,11 +309,14 @@ function ConnectPage() {
         : FED_AUTH_MODE_OPTIONS.filter((opt) => opt.value !== 'proxy_header'),
     [supportsProxyHeader],
   );
+  const inferredAuthMode = inferAuthModeForIssuer(selectedIssuer);
   const effectiveAuthMode: UserAuthMode =
     authModeOverride &&
     (authModeOverride !== 'proxy_header' || supportsProxyHeader)
       ? authModeOverride
-      : inferAuthModeForIssuer(selectedIssuer);
+      : inferredAuthMode === 'proxy_header' && !selectedIssuerHasEnabledRule
+        ? 'cloudflare_access'
+        : inferredAuthMode;
 
   const adminOrigin =
     typeof window !== 'undefined' && window.location?.origin
@@ -563,6 +569,27 @@ function ConnectPage() {
           </Notice>
         ) : authKind === 'federation' ? (
           <div className="well space-y-3 p-3.5">
+            {!selectedIssuerHasEnabledRule ? (
+              <Notice
+                tone="warning"
+                title="Selected issuer has no enabled mapping rule"
+              >
+                Enable or create a mapping rule for{' '}
+                <span className="font-medium">
+                  {selectedIssuer?.name ?? 'this issuer'}
+                </span>{' '}
+                in{' '}
+                <Link
+                  to="/federation"
+                  className="inline-flex items-center gap-0.5 font-medium text-accent-text underline"
+                >
+                  <span>Federation</span>
+                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                </Link>{' '}
+                before users authenticate (requests without a matching enabled
+                rule are rejected with 403).
+              </Notice>
+            ) : null}
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <Field label="Federation Issuer">
                 <Select

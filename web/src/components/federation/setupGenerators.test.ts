@@ -420,6 +420,7 @@ describe('federation setupGenerators', () => {
       '"proxy_header": "cf-access-jwt-assertion"',
     );
     expect(adminSnippets[0]?.code).toContain('cur_hdr');
+    expect(adminSnippets[0]?.code).toContain('REPLACE_PROXY_HEADER');
     expect(adminSnippets[1]?.code).toContain(
       'proxy_header = "cf-access-jwt-assertion"',
     );
@@ -437,6 +438,9 @@ describe('federation setupGenerators', () => {
       'request-id',
       'x-request-id',
       'x-forwarded-for',
+      'x-session-id',
+      'x-app',
+      'x-custom-\u212aey',
       '123',
       '-bad',
       'bad-',

@@ -96,6 +96,7 @@ pub struct AuthnSuccess {
     pub last_4: String,
     pub api_key: Option<String>,
     pub federation: Option<FederatedAuthContext>,
+    pub strip_proxy_headers: Arc<[http::HeaderName]>,
 }
 
 impl AuthnSuccess {
@@ -181,6 +182,16 @@ impl BuiltinAuthn {
         headers: &http::HeaderMap,
         view: &PrincipalView,
     ) -> Result<AuthnSuccess, BuiltinAuthError> {
+        let mut success = self.authenticate_inner(headers, view).await?;
+        success.strip_proxy_headers = Arc::from(view.strip_proxy_headers());
+        Ok(success)
+    }
+
+    async fn authenticate_inner(
+        &self,
+        headers: &http::HeaderMap,
+        view: &PrincipalView,
+    ) -> Result<AuthnSuccess, BuiltinAuthError> {
         let explicit = extract_credential(headers);
         match explicit {
             Ok(input) if !is_real_credential_shape(input) => {
@@ -239,6 +250,7 @@ impl BuiltinAuthn {
             last_4,
             api_key: Some(input.to_owned()),
             federation: None,
+            strip_proxy_headers: Arc::from([]),
         })
     }
 
@@ -322,6 +334,7 @@ impl BuiltinAuthn {
                 exp: verified.claims.exp,
                 principal_kind,
             }),
+            strip_proxy_headers: Arc::from([]),
         })
     }
 
@@ -1420,6 +1433,7 @@ mod tests {
                     last_4: "jwt".to_owned(),
                     api_key: None,
                     federation: None,
+                    strip_proxy_headers: Arc::from([]),
                 })
             })
         }));

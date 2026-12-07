@@ -514,6 +514,7 @@ async fn collect_plan_metadata_hash(stores: &Stores) -> StorageResult<u64> {
 
     if let Some(federation) = &stores.federation {
         let fingerprint = federation.store.federation_revision_fingerprint().await?;
+        bytes.push(u8::from(federation.enabled));
         push_str(&mut bytes, &federation.token_issuer);
         push_str(&mut bytes, &fingerprint);
     }

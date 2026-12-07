@@ -431,6 +431,7 @@ impl CachedProxyHeaderAuth {
                 exp: self.exp,
                 principal_kind: self.principal_kind,
             }),
+            strip_proxy_headers: Arc::from([]),
         }
     }
 }
@@ -625,6 +626,14 @@ impl FederationService {
         let issuer_rev = issuer.revision;
         let rule_id = matched_rule.id.clone();
         let rule_rev = matched_rule.revision;
+
+        if self
+            .serving_view_loader
+            .as_ref()
+            .is_some_and(|loader| loader().federation_fingerprint() != evaluated_fp)
+        {
+            return Err(BuiltinAuthError::Unavailable);
+        }
 
         let resolve_now = unix_secs(self.clock.now());
         let (principal, created_new_principal) = self

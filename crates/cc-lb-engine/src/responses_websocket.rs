@@ -1029,6 +1029,7 @@ pub struct ResponsesWebSocketGateway {
     provider: Option<cc_lb_domain::Provider>,
     codex_backend: bool,
     headers: HeaderMap,
+    strip_proxy_headers: Arc<[http::HeaderName]>,
     query: Option<String>,
     byte_cap: usize,
     slot_cap: usize,
@@ -1056,7 +1057,7 @@ pub struct ResponsesWebSocketGateway {
 impl ResponsesWebSocketGateway {
     pub fn new(
         lifecycle: Arc<Lifecycle>,
-        _authenticated: &Authenticated,
+        authenticated: &Authenticated,
         original_headers: HeaderMap,
         budget_bytes: usize,
         slots: usize,
@@ -1066,6 +1067,7 @@ impl ResponsesWebSocketGateway {
             provider: None,
             codex_backend: false,
             headers: original_headers,
+            strip_proxy_headers: Arc::from(authenticated.strip_proxy_headers()),
             query: None,
             byte_cap: budget_bytes,
             slot_cap: slots,
@@ -2495,7 +2497,8 @@ impl ResponsesWebSocketGateway {
             .map_or_else(
                 || {
                     let mut fallback = self.headers.clone();
-                    self.lifecycle.strip_ingress_headers(&mut fallback);
+                    self.lifecycle
+                        .strip_ingress_headers_with_extra(&mut fallback, &self.strip_proxy_headers);
                     fallback
                 },
                 |(_, request)| request.headers.clone(),

@@ -179,7 +179,6 @@ pub fn reject_unauthenticated_for_route(
 pub struct Authenticated {
     success: AuthnSuccess,
     auth_ms: u64,
-    strip_proxy_headers: std::sync::Arc<[http::HeaderName]>,
 }
 
 impl Authenticated {
@@ -210,7 +209,7 @@ impl Authenticated {
 
     /// Snapshot of custom proxy-auth headers captured when this request was authenticated.
     pub fn strip_proxy_headers(&self) -> &[http::HeaderName] {
-        &self.strip_proxy_headers
+        &self.success.strip_proxy_headers
     }
 }
 
@@ -225,14 +224,9 @@ pub async fn authenticate_first(
     view: &PrincipalView,
 ) -> Result<Authenticated, BuiltinAuthError> {
     let started = std::time::Instant::now();
-    let strip_proxy_headers = std::sync::Arc::from(view.strip_proxy_headers());
     let success = authn.authenticate(headers, view).await?;
     let auth_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
-    Ok(Authenticated {
-        success,
-        auth_ms,
-        strip_proxy_headers,
-    })
+    Ok(Authenticated { success, auth_ms })
 }
 
 /// Coarse reason label consumed by the api-key metrics subscriber to tag

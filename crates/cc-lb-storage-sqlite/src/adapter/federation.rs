@@ -481,6 +481,15 @@ impl FederationStore for SqliteStorage {
             .execute(&mut *tx)
             .await
             .map_err(map_sqlx_error)?;
+        if result.rows_affected() > 0 {
+            sqlx::query(
+                "INSERT INTO meta_v1 (key, value) VALUES ('federation_unlink_seq', '1') \
+                 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(meta_v1.value AS INTEGER) + 1 AS TEXT)",
+            )
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(result.rows_affected() > 0)
     }
@@ -705,18 +714,19 @@ impl FederationStore for SqliteStorage {
         .fetch_all(self.pool())
         .await
         .map_err(map_sqlx_error)?;
-        let identity_ids = sqlx::query_scalar::<_, String>(
-            "SELECT id FROM principal_external_identities_v1 ORDER BY id ASC",
+        let unlink_seq = sqlx::query_scalar::<_, String>(
+            "SELECT value FROM meta_v1 WHERE key = 'federation_unlink_seq'",
         )
-        .fetch_all(self.pool())
+        .fetch_optional(self.pool())
         .await
-        .map_err(map_sqlx_error)?;
+        .map_err(map_sqlx_error)?
+        .unwrap_or_default();
 
         Ok(hash_federation_fingerprint(
             &issuers,
             &rules,
             &keys,
-            &identity_ids,
+            &unlink_seq,
         ))
     }
 }
@@ -1055,7 +1065,7 @@ fn hash_federation_fingerprint(
     issuers: &[(String, i64, i64, bool)],
     rules: &[(String, String, i64, i64, bool)],
     keys: &[(String, String, Option<i64>, Option<i64>)],
-    identity_ids: &[String],
+    unlink_seq: &str,
 ) -> String {
     let mut hasher = Sha256::new();
     for (id, rev, updated_at, enabled) in issuers {
@@ -1083,10 +1093,8 @@ fn hash_federation_fingerprint(
         hasher.update(rotated_at.unwrap_or(-1).to_le_bytes());
         hasher.update(retired_at.unwrap_or(-1).to_le_bytes());
     }
-    for id in identity_ids {
-        hasher.update(b"X:");
-        hasher.update(id.as_bytes());
-    }
+    hasher.update(b"U:");
+    hasher.update(unlink_seq.as_bytes());
     let digest = hasher.finalize();
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {

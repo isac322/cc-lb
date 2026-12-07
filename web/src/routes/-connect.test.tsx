@@ -502,7 +502,35 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
   expect(screen.queryByText('Profile name')).toBeNull();
   expect(screen.queryByText('Assertion token file path')).toBeNull();
 
+  // Zero-CLI option is hidden when the selected issuer has no enabled mapping rule.
+  cleanup();
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [proxyIssuer, ISSUER] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [RULE] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  renderConnect();
+  await user.click(screen.getByRole('combobox', { name: 'Federation issuer' }));
+  await user.click(
+    await screen.findByRole('option', { name: 'cloudflare-warp' }),
+  );
+  expect(
+    screen.getByText('Selected issuer has no enabled mapping rule'),
+  ).toBeDefined();
+  await user.click(
+    screen.getByRole('combobox', { name: 'Federation auth mode' }),
+  );
+  expect(
+    screen.queryByRole('option', { name: 'Proxy header (Zero-CLI)' }),
+  ).toBeNull();
+
   // Switching to an exchange-only issuer removes Proxy header (Zero-CLI) option and clears mode.
+  cleanup();
   vi.mocked(queries.useFederationIssuers).mockReturnValue({
     data: { issuers: [ISSUER] },
     isPending: false,
@@ -513,8 +541,6 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
     isPending: false,
     isLoading: false,
   } as never);
-  // Render a fresh exchange-only Connect view
-  cleanup();
   renderConnect();
   await user.click(
     screen.getByRole('combobox', { name: 'Federation auth mode' }),

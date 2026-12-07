@@ -119,6 +119,7 @@ impl VertexState {
 pub struct FederationStores {
     pub store: Arc<dyn FederationStore>,
     pub token_issuer: String,
+    pub enabled: bool,
 }
 
 impl FederationStores {
@@ -126,11 +127,17 @@ impl FederationStores {
         Self {
             store,
             token_issuer: crate::federation::DEFAULT_FEDERATED_TOKEN_ISSUER.to_owned(),
+            enabled: true,
         }
     }
 
     pub fn with_token_issuer(mut self, token_issuer: impl Into<String>) -> Self {
         self.token_issuer = token_issuer.into();
+        self
+    }
+
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 }
@@ -530,35 +537,6 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     }
     let mut principal_view = PrincipalView::from_db(&principals, principal_chains);
     if let Some(federation) = &stores.federation {
-        let keys = federation.store.list_federation_signing_keys().await?;
-        let mut verifying_keys = HashMap::new();
-        for record in keys {
-            if !matches!(
-                record.status,
-                SigningKeyStatus::Active | SigningKeyStatus::VerifyOnly
-            ) {
-                continue;
-            }
-            match cc_lb_oidc::FederatedVerifyingKey::from_b64(
-                record.kid.clone(),
-                &record.public_key_b64,
-            ) {
-                Ok(key) => {
-                    verifying_keys.insert(record.kid, Arc::new(key));
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        kid = %record.kid,
-                        ?error,
-                        "skipping invalid federation verifying key in storage"
-                    );
-                }
-            }
-        }
-        let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys(
-            federation.token_issuer.clone(),
-            verifying_keys,
-        ));
         let issuers = federation.store.list_federation_issuers().await?;
         let mut auth_header_names = std::collections::BTreeSet::new();
         let mut strip_header_names = std::collections::BTreeSet::new();
@@ -568,30 +546,64 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
             {
                 let name = parsed.as_str().to_owned();
                 strip_header_names.insert(name.clone());
-                if issuer.enabled {
+                if federation.enabled && issuer.enabled {
                     auth_header_names.insert(name);
                 }
             }
         }
-        let proxy_auth_headers: Vec<http::HeaderName> = auth_header_names
-            .into_iter()
-            .filter_map(|raw| http::HeaderName::from_bytes(raw.as_bytes()).ok())
-            .collect();
         let strip_proxy_headers: Vec<http::HeaderName> = strip_header_names
             .into_iter()
             .filter_map(|raw| http::HeaderName::from_bytes(raw.as_bytes()).ok())
             .collect();
-        let fingerprint_digest = {
-            use sha2::{Digest, Sha256};
-            let raw_fp = federation.store.federation_revision_fingerprint().await?;
-            let bytes = Sha256::digest(raw_fp.as_bytes());
-            u64::from_le_bytes([
-                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-            ])
-        };
-        principal_view = principal_view
-            .with_federation_verifier(verifier)
-            .with_proxy_headers(proxy_auth_headers, strip_proxy_headers, fingerprint_digest);
+        let proxy_auth_headers: Vec<http::HeaderName> = auth_header_names
+            .into_iter()
+            .filter_map(|raw| http::HeaderName::from_bytes(raw.as_bytes()).ok())
+            .collect();
+
+        if federation.enabled {
+            let keys = federation.store.list_federation_signing_keys().await?;
+            let mut verifying_keys = HashMap::new();
+            for record in keys {
+                if !matches!(
+                    record.status,
+                    SigningKeyStatus::Active | SigningKeyStatus::VerifyOnly
+                ) {
+                    continue;
+                }
+                match cc_lb_oidc::FederatedVerifyingKey::from_b64(
+                    record.kid.clone(),
+                    &record.public_key_b64,
+                ) {
+                    Ok(key) => {
+                        verifying_keys.insert(record.kid, Arc::new(key));
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            kid = %record.kid,
+                            ?error,
+                            "skipping invalid federation verifying key in storage"
+                        );
+                    }
+                }
+            }
+            let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys(
+                federation.token_issuer.clone(),
+                verifying_keys,
+            ));
+            let fingerprint_digest = {
+                use sha2::{Digest, Sha256};
+                let raw_fp = federation.store.federation_revision_fingerprint().await?;
+                let bytes = Sha256::digest(raw_fp.as_bytes());
+                u64::from_le_bytes([
+                    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+                ])
+            };
+            principal_view = principal_view
+                .with_federation_verifier(verifier)
+                .with_proxy_headers(proxy_auth_headers, strip_proxy_headers, fingerprint_digest);
+        } else {
+            principal_view = principal_view.with_proxy_headers(Vec::new(), strip_proxy_headers, 0);
+        }
     }
     let principal_view = Arc::new(principal_view);
     let now = unix_secs(clock.now());

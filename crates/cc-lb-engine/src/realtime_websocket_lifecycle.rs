@@ -68,11 +68,14 @@ impl Lifecycle {
             completion_observer,
             request_id,
         } = observation;
+        let mut sanitized_headers = headers.clone();
+        strip_hop_by_hop(&mut sanitized_headers);
+        self.strip_ingress_headers_with_extra(&mut sanitized_headers, auth.strip_proxy_headers());
         // Realtime setup frames are provider control payloads, not the
         // request-body formats handled by the shared metadata fallbacks.
-        // Header identity is still parsed after authentication, with the
-        // canonical twelve-header precedence and 512-byte bounds.
-        let identity = request_identity_metadata(headers, None, None);
+        // Header identity is still parsed after authentication and sanitization,
+        // with canonical precedence and 512-byte bounds.
+        let identity = request_identity_metadata(&sanitized_headers, None, None);
         let thread_id = identity.thread_id.clone();
         let observed_session_id = identity.observed_session_id.clone();
         let client_app = identity.client_app.clone();
@@ -205,12 +208,8 @@ impl Lifecycle {
             } else {
                 None
             };
-            let mut clean_headers = headers.clone();
-            strip_hop_by_hop(&mut clean_headers);
-            strip_ingress_proxy_headers_with_extra(
-                &mut clean_headers,
-                view.principal_view.strip_proxy_headers(),
-            );
+            let mut clean_headers = sanitized_headers.clone();
+            self.strip_ingress_headers_with_extra(&mut clean_headers, auth.strip_proxy_headers());
             let query = query
                 .map(cc_lb_upstream::scrub_query_api_key)
                 .filter(|query| !query.is_empty())
