@@ -20,6 +20,7 @@ vi.mock('sonner', () => ({
   }),
 }));
 
+import { toast } from 'sonner';
 import type { DefaultPluginChainEntry, PluginEntry } from '../../lib/queries';
 import {
   DefaultPluginChainsEditor,
@@ -99,6 +100,8 @@ function makeClient() {
 
 let routerEntries: DefaultPluginChainEntry[] = [];
 let shapeEntries: DefaultPluginChainEntry[] = [];
+let nextUndoError: { status: number; body: unknown } | null = null;
+let nextShapeReplaceError: { status: number; body: unknown } | null = null;
 const recordedCalls: Array<{
   url: string;
   method: string;
@@ -121,6 +124,9 @@ function headerValue(headers: HeadersInit | undefined, name: string) {
 
 beforeEach(() => {
   recordedCalls.length = 0;
+  nextUndoError = null;
+  nextShapeReplaceError = null;
+  vi.clearAllMocks();
   routerEntries = [
     {
       id: 'default-r1',
@@ -170,9 +176,15 @@ beforeEach(() => {
         return makeResponse({ entries: shapeEntries });
       }
       if (url === '/admin/v1/plugins/default-chains' && method === 'POST') {
+        if (nextUndoError) {
+          const err = nextUndoError;
+          nextUndoError = null;
+          return makeResponse(err.body, err.status);
+        }
         const req = body as {
           slot: 'router' | 'shape';
           wasm_registry_id: string;
+          position?: 'first' | 'last' | { before: string } | { after: string };
         };
         const created: DefaultPluginChainEntry = {
           id:
@@ -180,17 +192,85 @@ beforeEach(() => {
               ? `default-s-${Date.now()}`
               : `default-r-${routerEntries.length + 1}`,
           slot: req.slot,
-          order: req.slot === 'router' ? routerEntries.length * 100 : 0,
+          order: 0,
           wasm_registry_id: req.wasm_registry_id,
           config: {},
           revision: 1,
         };
         if (req.slot === 'router') {
-          routerEntries = [...routerEntries, created];
+          let nextList = [...routerEntries];
+          if (req.position === 'first') {
+            created.order = (nextList[0]?.order ?? 1000) - 100;
+            nextList.unshift(created);
+          } else if (
+            req.position &&
+            typeof req.position === 'object' &&
+            'before' in req.position
+          ) {
+            const targetId = req.position.before;
+            const idx = nextList.findIndex((e) => e.id === targetId);
+            if (idx === -1) {
+              return makeResponse({ error: 'unknown_before_entry' }, 400);
+            }
+            created.order = nextList[idx].order - 10;
+            nextList.splice(idx, 0, created);
+          } else if (
+            req.position &&
+            typeof req.position === 'object' &&
+            'after' in req.position
+          ) {
+            const targetId = req.position.after;
+            const idx = nextList.findIndex((e) => e.id === targetId);
+            if (idx === -1) {
+              return makeResponse({ error: 'unknown_after_entry' }, 400);
+            }
+            created.order = nextList[idx].order + 10;
+            nextList.splice(idx + 1, 0, created);
+          } else {
+            created.order = nextList.length * 100;
+            nextList = [...nextList, created];
+          }
+          routerEntries = nextList;
         } else {
           shapeEntries = [created];
         }
         return makeResponse(created, 201);
+      }
+      if (
+        url === '/admin/v1/plugins/default-chains/shape' &&
+        method === 'PUT'
+      ) {
+        if (nextShapeReplaceError) {
+          const err = nextShapeReplaceError;
+          nextShapeReplaceError = null;
+          return makeResponse(err.body, err.status);
+        }
+        const req = body as {
+          expected_entry_id: string | null;
+          expected_revision: number | null;
+          wasm_registry_id: string | null;
+        };
+        const current = shapeEntries[0] ?? null;
+        if (
+          (current?.id ?? null) !== req.expected_entry_id ||
+          (current?.revision ?? null) !== req.expected_revision
+        ) {
+          return makeResponse({ error: 'stale_revision' }, 412);
+        }
+        if (req.wasm_registry_id === null) {
+          shapeEntries = [];
+          return makeResponse({ entry: null });
+        }
+        const created: DefaultPluginChainEntry = {
+          id: `default-s-${Date.now()}`,
+          slot: 'shape',
+          order: 1000,
+          wasm_registry_id: req.wasm_registry_id,
+          config: {},
+          revision: 0,
+        };
+        shapeEntries = [created];
+        return makeResponse({ entry: created });
       }
       if (
         url === '/admin/v1/plugins/default-chains/reorder' &&
@@ -316,7 +396,7 @@ test('renders Router and Shape sections and inserts, reorders, and removes defau
   });
 });
 
-test('selects and clears default shape plugin', async () => {
+test('selects, replaces, and clears default shape plugin atomically via PUT', async () => {
   const client = makeClient();
   render(
     <QueryClientProvider client={client}>
@@ -333,16 +413,15 @@ test('selects and clears default shape plugin', async () => {
   fireEvent.click(multiRadio);
 
   await waitFor(() => {
-    const insertShapeCall = recordedCalls.find(
+    const putCall = recordedCalls.find(
       (c) =>
-        c.url === '/admin/v1/plugins/default-chains' &&
-        c.method === 'POST' &&
-        (c.body as { slot?: string })?.slot === 'shape',
+        c.url === '/admin/v1/plugins/default-chains/shape' &&
+        c.method === 'PUT',
     );
-    expect(insertShapeCall?.body).toEqual({
-      slot: 'shape',
+    expect(putCall?.body).toEqual({
+      expected_entry_id: null,
+      expected_revision: null,
       wasm_registry_id: MULTI_SLOT.id,
-      position: 'last',
     });
   });
 
@@ -350,16 +429,137 @@ test('selects and clears default shape plugin', async () => {
     expect(shapeEntries).toHaveLength(1);
   });
 
+  const activeEntry = shapeEntries[0];
+  expect(
+    recordedCalls.some(
+      (c) =>
+        c.url.startsWith('/admin/v1/plugins/default-chain-entries/') &&
+        c.method === 'DELETE',
+    ),
+  ).toBe(false);
+
+  // If clearing fails, active entry remains intact.
+  nextShapeReplaceError = { status: 412, body: { error: 'stale_revision' } };
   const noneRadio = within(shapeSection).getByText('None');
   fireEvent.click(noneRadio);
 
   await waitFor(() => {
-    const deleteShapeCall = recordedCalls.find(
+    expect(toast.error).toHaveBeenCalled();
+  });
+  expect(shapeEntries).toHaveLength(1);
+
+  // Successful clear uses PUT with expected_entry_id & expected_revision, no DELETE.
+  fireEvent.click(noneRadio);
+
+  await waitFor(() => {
+    const putCalls = recordedCalls.filter(
       (c) =>
-        c.url.startsWith('/admin/v1/plugins/default-chain-entries/') &&
-        c.method === 'DELETE',
+        c.url === '/admin/v1/plugins/default-chains/shape' &&
+        c.method === 'PUT',
     );
-    expect(deleteShapeCall).toBeTruthy();
+    expect(putCalls.at(-1)?.body).toEqual({
+      expected_entry_id: activeEntry?.id,
+      expected_revision: activeEntry?.revision,
+      wasm_registry_id: null,
+    });
+    expect(shapeEntries).toHaveLength(0);
+  });
+});
+
+test('restores removed router filter at original neighbor position on Undo and reports conflict', async () => {
+  routerEntries = [
+    {
+      id: 'default-r1',
+      slot: 'router',
+      order: 100,
+      wasm_registry_id: SUB_PREF.id,
+      config: {},
+      revision: 0,
+    },
+    {
+      id: 'default-r2',
+      slot: 'router',
+      order: 200,
+      wasm_registry_id: CACHE_AWARE.id,
+      config: {},
+      revision: 0,
+    },
+    {
+      id: 'default-r3',
+      slot: 'router',
+      order: 300,
+      wasm_registry_id: MULTI_SLOT.id,
+      config: {},
+      revision: 0,
+    },
+  ];
+  const client = makeClient();
+  render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  await screen.findByText('subscription-preference');
+  const removeButtons = screen.getAllByRole('button', {
+    name: 'Remove filter',
+  });
+  // Remove the first entry (`subscription-preference`).
+  const firstBtn = removeButtons[0];
+  expect(firstBtn).toBeTruthy();
+  if (firstBtn) fireEvent.click(firstBtn);
+
+  const undoSuccessMock = toast.success as unknown as {
+    mock: {
+      calls: Array<[string, { action?: { onClick?: () => void } }?]>;
+    };
+  };
+  await waitFor(() => {
+    expect(undoSuccessMock.mock.calls.length).toBeGreaterThan(0);
+  });
+  const undoAction = undoSuccessMock.mock.calls.at(-1)?.[1]?.action?.onClick;
+  expect(undoAction).toBeTypeOf('function');
+  undoAction?.();
+
+  await waitFor(() => {
+    const restoreCall = recordedCalls.find(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
+    );
+    expect(restoreCall?.body).toEqual({
+      slot: 'router',
+      wasm_registry_id: SUB_PREF.id,
+      config: {},
+      position: { before: 'default-r2' },
+    });
+  });
+
+  await waitFor(() => {
+    expect(routerEntries.map((e) => e.wasm_registry_id)).toEqual([
+      SUB_PREF.id,
+      CACHE_AWARE.id,
+      MULTI_SLOT.id,
+    ]);
+  });
+
+  // Remove the last entry and simulate concurrent conflict when Undo runs.
+  const latestRemoves = screen.getAllByRole('button', {
+    name: 'Remove filter',
+  });
+  const lastBtn = latestRemoves[2];
+  expect(lastBtn).toBeTruthy();
+  const prevUndoCount = undoSuccessMock.mock.calls.length;
+  if (lastBtn) fireEvent.click(lastBtn);
+
+  await waitFor(() => {
+    expect(undoSuccessMock.mock.calls.length).toBeGreaterThan(prevUndoCount);
+  });
+  nextUndoError = { status: 400, body: { error: 'unknown_after_entry' } };
+  const lastUndo = undoSuccessMock.mock.calls.at(-1)?.[1]?.action?.onClick;
+  lastUndo?.();
+
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalled();
   });
 });
 

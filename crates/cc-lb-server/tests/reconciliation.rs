@@ -1038,6 +1038,18 @@ impl PluginRegistryStore for EmptyPluginRegistryStore {
     ) -> StorageResult<cc_lb_storage_api::DefaultPrincipalPluginChainEntry> {
         unimplemented!()
     }
+    async fn insert_default_principal_chain_entry_at(
+        &self,
+        _entry: cc_lb_storage_api::DefaultPrincipalPluginChainPositionInput,
+    ) -> StorageResult<cc_lb_storage_api::DefaultPrincipalPluginChainEntry> {
+        unimplemented!()
+    }
+    async fn replace_default_principal_shape(
+        &self,
+        _input: cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput,
+    ) -> StorageResult<Option<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        unimplemented!()
+    }
     async fn list_default_principal_chain(
         &self,
         _slot: PluginSlotKind,

@@ -1287,4 +1287,201 @@ async fn default_chains_crud_reorder_and_principal_inheritance() {
 #[tokio::test]
 async fn v1_plugins_suite_part_5_default_chains() {
     default_chains_crud_reorder_and_principal_inheritance().await;
+    default_chains_atomic_shape_replace_bounds_and_concurrency().await;
+}
+
+async fn default_chains_atomic_shape_replace_bounds_and_concurrency() {
+    let (_dir, storage) = temp_storage().await;
+    let router_a =
+        seed_registry_with_slots(&storage, 193, "router-a", vec![PluginSlotKind::Router]).await;
+    let router_b =
+        seed_registry_with_slots(&storage, 194, "router-b", vec![PluginSlotKind::Router]).await;
+    let shape_a =
+        seed_registry_with_slots(&storage, 195, "shape-a", vec![PluginSlotKind::Shape]).await;
+    let shape_b =
+        seed_registry_with_slots(&storage, 196, "shape-b", vec![PluginSlotKind::Shape]).await;
+    let app = app(test_state(Config::default(), Some(storage.clone())));
+
+    // 1. Atomic PUT /admin/v1/plugins/default-chains/shape: set, replace, stale check, clear.
+    let (set_status, _, set_body) = request_json(
+        app.clone(),
+        "PUT",
+        "/admin/v1/plugins/default-chains/shape",
+        Some(json!({
+            "expected_entry_id": null,
+            "expected_revision": null,
+            "wasm_registry_id": shape_a.id
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(set_status, StatusCode::OK);
+    let shape_entry_a = &set_body["entry"];
+    assert_eq!(shape_entry_a["wasm_registry_id"], shape_a.id.to_string());
+
+    let (stale_status, _, _) = request_json(
+        app.clone(),
+        "PUT",
+        "/admin/v1/plugins/default-chains/shape",
+        Some(json!({
+            "expected_entry_id": shape_entry_a["id"],
+            "expected_revision": 999,
+            "wasm_registry_id": shape_b.id
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(stale_status, StatusCode::PRECONDITION_FAILED);
+
+    let (replace_status, _, replace_body) = request_json(
+        app.clone(),
+        "PUT",
+        "/admin/v1/plugins/default-chains/shape",
+        Some(json!({
+            "expected_entry_id": shape_entry_a["id"],
+            "expected_revision": shape_entry_a["revision"],
+            "wasm_registry_id": shape_b.id
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(replace_status, StatusCode::OK);
+    let shape_entry_b = &replace_body["entry"];
+    assert_eq!(shape_entry_b["wasm_registry_id"], shape_b.id.to_string());
+
+    let (clear_status, _, clear_body) = request_json(
+        app.clone(),
+        "PUT",
+        "/admin/v1/plugins/default-chains/shape",
+        Some(json!({
+            "expected_entry_id": shape_entry_b["id"],
+            "expected_revision": shape_entry_b["revision"],
+            "wasm_registry_id": null
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(clear_status, StatusCode::OK);
+    assert!(clear_body["entry"].is_null());
+
+    // 2. Checked order arithmetic on singleton near i64::MAX / i64::MIN returns needs_rebalance.
+    let initial_router = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await
+        .unwrap();
+    assert_eq!(initial_router.len(), 1);
+    let singleton = &initial_router[0];
+
+    let (max_reorder_status, _, max_reordered) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains/reorder",
+        Some(json!({
+            "entries": [{
+                "id": singleton.id,
+                "order": i64::MAX,
+                "expected_revision": singleton.revision
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(max_reorder_status, StatusCode::OK);
+    let singleton_max_rev = max_reordered["entries"][0]["revision"].as_u64().unwrap();
+
+    let (overflow_last_status, _, overflow_last_body) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "router",
+            "wasm_registry_id": router_a.id,
+            "position": "last"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(overflow_last_status, StatusCode::CONFLICT);
+    assert_eq!(overflow_last_body["error"], "needs_rebalance");
+
+    let (min_reorder_status, _, _) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains/reorder",
+        Some(json!({
+            "entries": [{
+                "id": singleton.id,
+                "order": i64::MIN,
+                "expected_revision": singleton_max_rev
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(min_reorder_status, StatusCode::OK);
+
+    let (underflow_first_status, _, underflow_first_body) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "router",
+            "wasm_registry_id": router_a.id,
+            "position": "first"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(underflow_first_status, StatusCode::CONFLICT);
+    assert_eq!(underflow_first_body["error"], "needs_rebalance");
+
+    // 3. Concurrent appends assign distinct monotonic orders without tying.
+    let current_rev = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await
+        .unwrap()[0]
+        .revision;
+    let (reset_status, _, _) = request_json(
+        app.clone(),
+        "POST",
+        "/admin/v1/plugins/default-chains/reorder",
+        Some(json!({
+            "entries": [{
+                "id": singleton.id,
+                "order": 0,
+                "expected_revision": current_rev
+            }]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(reset_status, StatusCode::OK);
+
+    let ((s1, _, b1), (s2, _, b2)) = tokio::join!(
+        request_json(
+            app.clone(),
+            "POST",
+            "/admin/v1/plugins/default-chains",
+            Some(json!({
+                "slot": "router",
+                "wasm_registry_id": router_a.id,
+                "position": "last"
+            })),
+            None,
+        ),
+        request_json(
+            app.clone(),
+            "POST",
+            "/admin/v1/plugins/default-chains",
+            Some(json!({
+                "slot": "router",
+                "wasm_registry_id": router_b.id,
+                "position": "last"
+            })),
+            None,
+        ),
+    );
+    assert_eq!(s1, StatusCode::CREATED);
+    assert_eq!(s2, StatusCode::CREATED);
+    assert_ne!(b1["order"], b2["order"]);
 }

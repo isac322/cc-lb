@@ -915,6 +915,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 | DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chains?slot={slot}` | Bearer | None | DefaultChainListResponse | None |
 | POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `conflict` |
+| PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `slot_singleton`, `stale_revision` |
 | POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |

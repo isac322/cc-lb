@@ -6,6 +6,7 @@ use uuid::Uuid;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PluginChainConflictReason {
     InvalidOrderGap,
+    NeedsRebalance,
     SlotIsSingleton { existing_entry_id: Uuid },
 }
 
@@ -13,6 +14,7 @@ impl fmt::Display for PluginChainConflictReason {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidOrderGap => formatter.write_str("invalid_order_gap"),
+            Self::NeedsRebalance => formatter.write_str("needs_rebalance"),
             Self::SlotIsSingleton { .. } => formatter.write_str("slot_is_singleton"),
         }
     }
@@ -69,3 +71,21 @@ impl StorageError {
 }
 
 pub type StorageResult<T> = Result<T, StorageError>;
+
+impl From<crate::sparse_order::OrderError> for StorageError {
+    fn from(error: crate::sparse_order::OrderError) -> Self {
+        match error {
+            crate::sparse_order::OrderError::UnknownBeforeEntry => Self::InvalidInput {
+                field: "position".to_owned(),
+                reason: "unknown_before_entry".to_owned(),
+            },
+            crate::sparse_order::OrderError::UnknownAfterEntry => Self::InvalidInput {
+                field: "position".to_owned(),
+                reason: "unknown_after_entry".to_owned(),
+            },
+            crate::sparse_order::OrderError::NeedsRebalance => Self::PluginChainConflict {
+                reason: PluginChainConflictReason::NeedsRebalance,
+            },
+        }
+    }
+}

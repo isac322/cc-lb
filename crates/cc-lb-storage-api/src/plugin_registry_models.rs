@@ -299,6 +299,35 @@ pub struct DefaultPrincipalPluginChainEntryInput {
     pub config: Value,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct DefaultPrincipalPluginChainPositionInput {
+    pub slot: PluginSlotKind,
+    pub wasm_registry_id: Uuid,
+    pub config: Value,
+    pub position: Option<crate::sparse_order::ChainInsertPosition>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplaceDefaultPrincipalShapeInput {
+    pub expected_entry_id: Option<Uuid>,
+    pub expected_revision: Option<u64>,
+    pub wasm_registry_id: Option<Uuid>,
+    pub config: Value,
+}
+
+impl ReplaceDefaultPrincipalShapeInput {
+    pub fn validated_expected(&self) -> crate::StorageResult<Option<(Uuid, u64)>> {
+        match (self.expected_entry_id, self.expected_revision) {
+            (None, None) => Ok(None),
+            (Some(entry_id), Some(revision)) => Ok(Some((entry_id, revision))),
+            _ => Err(crate::StorageError::InvalidInput {
+                field: "expected_revision".to_owned(),
+                reason: "invalid_replace_precondition".to_owned(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DefaultPrincipalPluginChainEntry {
     pub id: Uuid,

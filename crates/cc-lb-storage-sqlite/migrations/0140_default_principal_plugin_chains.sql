@@ -15,6 +15,10 @@ CREATE INDEX IF NOT EXISTS default_principal_plugin_chains_v1_slot_order_idx
 CREATE INDEX IF NOT EXISTS default_principal_plugin_chains_v1_wasm_registry_idx
     ON default_principal_plugin_chains_v1 (wasm_registry_id);
 
+CREATE UNIQUE INDEX IF NOT EXISTS default_principal_plugin_chains_v1_singleton_slot_idx
+    ON default_principal_plugin_chains_v1 (slot)
+    WHERE slot = 'shape';
+
 INSERT INTO default_principal_plugin_chains_v1 (
     id,
     slot,

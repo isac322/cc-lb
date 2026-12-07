@@ -251,6 +251,20 @@ impl PluginRegistryStore for GatedRegistry {
     ) -> StorageResult<cc_lb_storage_api::DefaultPrincipalPluginChainEntry> {
         self.inner.insert_default_principal_chain_entry(entry).await
     }
+    async fn insert_default_principal_chain_entry_at(
+        &self,
+        entry: cc_lb_storage_api::DefaultPrincipalPluginChainPositionInput,
+    ) -> StorageResult<cc_lb_storage_api::DefaultPrincipalPluginChainEntry> {
+        self.inner
+            .insert_default_principal_chain_entry_at(entry)
+            .await
+    }
+    async fn replace_default_principal_shape(
+        &self,
+        input: cc_lb_storage_api::ReplaceDefaultPrincipalShapeInput,
+    ) -> StorageResult<Option<cc_lb_storage_api::DefaultPrincipalPluginChainEntry>> {
+        self.inner.replace_default_principal_shape(input).await
+    }
     async fn list_default_principal_chain(
         &self,
         slot: PluginSlotKind,

@@ -4,11 +4,14 @@ use async_trait::async_trait;
 use cc_lb_plugin_wire::metadata::HookMetadata;
 use cc_lb_storage_api::{
     BUILTIN_SUBSCRIPTION_PREFERENCE_ID, DefaultPrincipalPluginChainEntry,
-    DefaultPrincipalPluginChainEntryInput, MAX_WASM_BLOB_BYTES, PluginChainConflictReason,
-    PluginChainEntry, PluginChainEntryInput, PluginRegistryStore, PluginSlotKind, StorageError,
+    DefaultPrincipalPluginChainEntryInput, DefaultPrincipalPluginChainPositionInput,
+    MAX_WASM_BLOB_BYTES, PluginChainConflictReason, PluginChainEntry, PluginChainEntryInput,
+    PluginRegistryStore, PluginSlotKind, ReplaceDefaultPrincipalShapeInput, StorageError,
     StorageResult, WasmBlob, WasmBlobRecord, WasmRegistryCascadeDelete, WasmRegistryEntry,
     WasmRegistryEntryInput, WasmRegistryReference, WasmRegistryReferenceFingerprint,
-    WasmRegistryReferences, validate_identifier,
+    WasmRegistryReferences,
+    sparse_order::{self, ChainInsertPosition},
+    validate_identifier,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -627,55 +630,107 @@ impl PluginRegistryStore for PostgresStorage {
         &self,
         input: DefaultPrincipalPluginChainEntryInput,
     ) -> StorageResult<DefaultPrincipalPluginChainEntry> {
-        cc_lb_storage_api::validate_plugin_chain_config(&input.config)?;
-        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
-        let sha: Vec<u8> =
-            sqlx::query_scalar("SELECT sha256 FROM wasm_registry_v2 WHERE id = $1 FOR UPDATE")
-                .bind(input.wasm_registry_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?
-                .ok_or_else(|| StorageError::PluginRegistryConflict {
-                    message: "unknown plugin registry entry".to_owned(),
-                })?;
-        let blob_present: Option<Vec<u8>> =
-            sqlx::query_scalar("SELECT sha256 FROM wasm_blobs_v2 WHERE sha256 = $1")
-                .bind(&sha)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(map_sqlx_error)?;
-        if blob_present.is_none() {
-            return Err(StorageError::PluginRegistryConflict {
-                message: "missing wasm blob".to_owned(),
-            });
-        }
-        if is_singleton_slot(input.slot)
-            && let Some(existing_entry_id) = sqlx::query_scalar::<_, Uuid>(
-                "SELECT id FROM default_principal_plugin_chains_v1 WHERE slot = $1 ORDER BY id ASC LIMIT 1",
-            )
-            .bind(input.slot.as_str())
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?
-        {
-            return Err(StorageError::PluginChainConflict {
-                reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
-            });
-        }
-        let id = Uuid::new_v4();
-        let row = sqlx::query(
-            "INSERT INTO default_principal_plugin_chains_v1 (id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1,$2,$3,$4,$5,0) RETURNING *",
+        insert_default_principal_chain_entry_impl(
+            self,
+            input.slot,
+            input.wasm_registry_id,
+            input.config,
+            DefaultOrderSpec::Fixed(input.order),
         )
-        .bind(id)
-        .bind(input.slot.as_str())
-        .bind(input.order)
-        .bind(input.wasm_registry_id)
-        .bind(input.config)
-        .fetch_one(&mut *tx)
+        .await
+    }
+
+    async fn insert_default_principal_chain_entry_at(
+        &self,
+        input: DefaultPrincipalPluginChainPositionInput,
+    ) -> StorageResult<DefaultPrincipalPluginChainEntry> {
+        insert_default_principal_chain_entry_impl(
+            self,
+            input.slot,
+            input.wasm_registry_id,
+            input.config,
+            DefaultOrderSpec::Position(input.position),
+        )
+        .await
+    }
+
+    async fn replace_default_principal_shape(
+        &self,
+        input: ReplaceDefaultPrincipalShapeInput,
+    ) -> StorageResult<Option<DefaultPrincipalPluginChainEntry>> {
+        cc_lb_storage_api::validate_plugin_chain_config(&input.config)?;
+        let expected = input.validated_expected()?;
+        let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        // Acquire registry FOR UPDATE before the slot lock to match cascade_delete_registry_entry.
+        if let Some(wasm_registry_id) = input.wasm_registry_id {
+            verify_registry_and_blob_in_tx(&mut tx, wasm_registry_id).await?;
+        }
+        lock_default_chain_slot(&mut tx, PluginSlotKind::Shape).await?;
+        let existing_rows = sqlx::query(
+            "SELECT * FROM default_principal_plugin_chains_v1 WHERE slot = $1 ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(PluginSlotKind::Shape.as_str())
+        .fetch_all(&mut *tx)
         .await
         .map_err(map_sqlx_error)?;
+        let existing = existing_rows
+            .into_iter()
+            .map(default_chain_from_row)
+            .collect::<StorageResult<Vec<_>>>()?;
+        match expected {
+            None => {
+                if let Some(first) = existing.first() {
+                    return Err(StorageError::PluginChainConflict {
+                        reason: PluginChainConflictReason::SlotIsSingleton {
+                            existing_entry_id: first.id,
+                        },
+                    });
+                }
+            }
+            Some((exp_id, exp_rev)) => {
+                let Some(first) = existing.first() else {
+                    return Err(StorageError::Conflict {
+                        message: "unknown default plugin chain entry".to_owned(),
+                    });
+                };
+                let Some(matched) = existing.iter().find(|entry| entry.id == exp_id) else {
+                    return Err(StorageError::PluginChainConflict {
+                        reason: PluginChainConflictReason::SlotIsSingleton {
+                            existing_entry_id: first.id,
+                        },
+                    });
+                };
+                if matched.revision != exp_rev {
+                    return Err(StorageError::StalePluginChainRevision {
+                        current: matched.revision,
+                    });
+                }
+            }
+        }
+        sqlx::query("DELETE FROM default_principal_plugin_chains_v1 WHERE slot = $1")
+            .bind(PluginSlotKind::Shape.as_str())
+            .execute(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        let created = if let Some(wasm_registry_id) = input.wasm_registry_id {
+            let id = Uuid::new_v4();
+            let row = sqlx::query(
+                "INSERT INTO default_principal_plugin_chains_v1 (id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1,$2,$3,$4,$5,0) RETURNING *",
+            )
+            .bind(id)
+            .bind(PluginSlotKind::Shape.as_str())
+            .bind(sparse_order::STEP)
+            .bind(wasm_registry_id)
+            .bind(input.config)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            Some(default_chain_from_row(row)?)
+        } else {
+            None
+        };
         tx.commit().await.map_err(map_sqlx_error)?;
-        default_chain_from_row(row)
+        Ok(created)
     }
 
     async fn list_default_principal_chain(
@@ -710,6 +765,20 @@ impl PluginRegistryStore for PostgresStorage {
         new_orders: Vec<(Uuid, i64, u64)>,
     ) -> StorageResult<Vec<DefaultPrincipalPluginChainEntry>> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        lock_default_chain_slot(&mut tx, slot).await?;
+        let rows = sqlx::query(
+            "SELECT * FROM default_principal_plugin_chains_v1 WHERE slot = $1 ORDER BY id ASC FOR UPDATE",
+        )
+        .bind(slot.as_str())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut entries = rows
+            .into_iter()
+            .map(default_chain_from_row)
+            .collect::<StorageResult<Vec<_>>>()?;
+        let locked_by_id: HashMap<Uuid, &DefaultPrincipalPluginChainEntry> =
+            entries.iter().map(|entry| (entry.id, entry)).collect();
         let mut staged_orders = HashMap::with_capacity(new_orders.len());
         let mut staged_ids = Vec::with_capacity(new_orders.len());
         let mut staged_order_values = Vec::with_capacity(new_orders.len());
@@ -721,24 +790,22 @@ impl PluginRegistryStore for PostgresStorage {
                     message: "duplicate_plugin_chain_entry".to_owned(),
                 });
             }
-            let row = sqlx::query(
-                "SELECT * FROM default_principal_plugin_chains_v1 WHERE id = $1 FOR UPDATE",
-            )
-            .bind(*id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
-            let Some(row) = row else {
+            let Some(entry) = locked_by_id.get(id) else {
+                let exists_other_slot: Option<String> = sqlx::query_scalar(
+                    "SELECT slot FROM default_principal_plugin_chains_v1 WHERE id = $1",
+                )
+                .bind(*id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(map_sqlx_error)?;
                 return Err(StorageError::Conflict {
-                    message: "unknown default plugin chain entry".to_owned(),
+                    message: if exists_other_slot.is_some() {
+                        "default plugin chain entry is not in requested slot".to_owned()
+                    } else {
+                        "unknown default plugin chain entry".to_owned()
+                    },
                 });
             };
-            let entry = default_chain_from_row(row)?;
-            if entry.slot != slot {
-                return Err(StorageError::Conflict {
-                    message: "default plugin chain entry is not in requested slot".to_owned(),
-                });
-            }
             if entry.revision != *expected_revision {
                 return Err(StorageError::StalePluginChainRevision {
                     current: entry.revision,
@@ -752,17 +819,6 @@ impl PluginRegistryStore for PostgresStorage {
                 "default_principal_plugin_chain.revision",
             )?);
         }
-        let rows = sqlx::query(
-            "SELECT * FROM default_principal_plugin_chains_v1 WHERE slot = $1 ORDER BY order_value ASC, id ASC FOR UPDATE",
-        )
-        .bind(slot.as_str())
-        .fetch_all(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-        let mut entries = rows
-            .into_iter()
-            .map(default_chain_from_row)
-            .collect::<StorageResult<Vec<_>>>()?;
         for entry in &mut entries {
             if let Some(order) = staged_orders.get(&entry.id) {
                 entry.order = *order;
@@ -771,7 +827,7 @@ impl PluginRegistryStore for PostgresStorage {
         entries.sort_by_key(|entry| (entry.order, entry.id));
         if entries
             .windows(2)
-            .any(|pair| pair[1].order.checked_sub(pair[0].order).unwrap_or(i64::MAX) < 2)
+            .any(|pair| i128::from(pair[1].order) - i128::from(pair[0].order) < 2)
         {
             return Err(StorageError::PluginChainConflict {
                 reason: PluginChainConflictReason::InvalidOrderGap,
@@ -1214,6 +1270,135 @@ fn default_chain_from_row(
     })
 }
 
+enum DefaultOrderSpec {
+    Fixed(i64),
+    Position(Option<ChainInsertPosition>),
+}
+
+async fn lock_default_chain_slot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    slot: PluginSlotKind,
+) -> StorageResult<()> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('default_principal_plugin_chains_v1:' || $1))",
+    )
+    .bind(slot.as_str())
+    .execute(&mut **tx)
+    .await
+    .map_err(map_sqlx_error)?;
+    Ok(())
+}
+
+async fn verify_registry_and_blob_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    wasm_registry_id: Uuid,
+) -> StorageResult<()> {
+    let sha: Vec<u8> =
+        sqlx::query_scalar("SELECT sha256 FROM wasm_registry_v2 WHERE id = $1 FOR UPDATE")
+            .bind(wasm_registry_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| StorageError::PluginRegistryConflict {
+                message: "unknown plugin registry entry".to_owned(),
+            })?;
+    let blob_present: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT sha256 FROM wasm_blobs_v2 WHERE sha256 = $1")
+            .bind(&sha)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(map_sqlx_error)?;
+    if blob_present.is_none() {
+        return Err(StorageError::PluginRegistryConflict {
+            message: "missing wasm blob".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+async fn insert_default_principal_chain_entry_impl(
+    storage: &PostgresStorage,
+    slot: PluginSlotKind,
+    wasm_registry_id: Uuid,
+    config: Value,
+    order_spec: DefaultOrderSpec,
+) -> StorageResult<DefaultPrincipalPluginChainEntry> {
+    cc_lb_storage_api::validate_plugin_chain_config(&config)?;
+    let mut tx = storage.pool.begin().await.map_err(map_sqlx_error)?;
+    // Lock wasm_registry_v2 BEFORE acquiring the slot advisory lock to preserve global lock order.
+    verify_registry_and_blob_in_tx(&mut tx, wasm_registry_id).await?;
+    lock_default_chain_slot(&mut tx, slot).await?;
+    if is_singleton_slot(slot)
+        && let Some(existing_entry_id) = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM default_principal_plugin_chains_v1 WHERE slot = $1 ORDER BY id ASC LIMIT 1",
+        )
+        .bind(slot.as_str())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+    {
+        return Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
+        });
+    }
+    let order = match order_spec {
+        DefaultOrderSpec::Fixed(order) => order,
+        DefaultOrderSpec::Position(position) => {
+            let rows = sqlx::query(
+                "SELECT id, order_value FROM default_principal_plugin_chains_v1 WHERE slot = $1 ORDER BY order_value ASC, id ASC FOR UPDATE",
+            )
+            .bind(slot.as_str())
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            let mut pairs = Vec::with_capacity(rows.len());
+            for row in rows {
+                pairs.push((
+                    row.try_get::<Uuid, _>("id").map_err(map_sqlx_error)?,
+                    row.try_get::<i64, _>("order_value")
+                        .map_err(map_sqlx_error)?,
+                ));
+            }
+            sparse_order::compute_insert_order(&pairs, position.as_ref())?
+        }
+    };
+    let id = Uuid::new_v4();
+    let row = sqlx::query(
+        "INSERT INTO default_principal_plugin_chains_v1 (id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1,$2,$3,$4,$5,0) RETURNING *",
+    )
+    .bind(id)
+    .bind(slot.as_str())
+    .bind(order)
+    .bind(wasm_registry_id)
+    .bind(config)
+    .fetch_one(&mut *tx)
+    .await;
+    let row = match row {
+        Ok(row) => row,
+        Err(err)
+            if is_singleton_slot(slot)
+                && err.as_database_error().and_then(|db| db.code()).as_deref() == Some("23505") =>
+        {
+            drop(tx);
+            if let Ok(Some(existing_entry_id)) = sqlx::query_scalar::<_, Uuid>(
+                "SELECT id FROM default_principal_plugin_chains_v1 WHERE slot = $1 ORDER BY id ASC LIMIT 1",
+            )
+            .bind(slot.as_str())
+            .fetch_optional(&storage.pool)
+            .await
+            {
+                return Err(StorageError::PluginChainConflict {
+                    reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
+                });
+            }
+            return Err(map_sqlx_error(err));
+        }
+        Err(err) => return Err(map_sqlx_error(err)),
+    };
+    tx.commit().await.map_err(map_sqlx_error)?;
+    default_chain_from_row(row)
+}
+
 pub(crate) async fn seed_default_principal_chains_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     principal_id: Uuid,
@@ -1227,18 +1412,31 @@ pub(crate) async fn seed_default_principal_chains_in_tx(
     if rows.is_empty() {
         return Ok(());
     }
+    let mut current_slot: Option<String> = None;
+    let mut prev_order: Option<i64> = None;
     for row in rows {
         let slot: String = row.try_get("slot").map_err(map_sqlx_error)?;
         let order_value: i64 = row.try_get("order_value").map_err(map_sqlx_error)?;
         let wasm_registry_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
         let config: Value = row.try_get("config").map_err(map_sqlx_error)?;
+        if current_slot.as_deref() != Some(slot.as_str()) {
+            current_slot = Some(slot.clone());
+            prev_order = None;
+        }
+        let effective_order = match prev_order {
+            Some(prev) if order_value <= prev => prev
+                .checked_add(sparse_order::STEP)
+                .unwrap_or_else(|| prev.saturating_add(1)),
+            _ => order_value,
+        };
+        prev_order = Some(effective_order);
         sqlx::query(
             "INSERT INTO plugin_chains_v2 (id, principal_id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1, $2, $3, $4, $5, $6, 0)",
         )
         .bind(Uuid::new_v4())
         .bind(principal_id)
         .bind(slot)
-        .bind(order_value)
+        .bind(effective_order)
         .bind(wasm_registry_id)
         .bind(config)
         .execute(&mut **tx)

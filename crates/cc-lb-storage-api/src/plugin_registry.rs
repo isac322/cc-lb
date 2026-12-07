@@ -112,6 +112,16 @@ pub trait PluginRegistryStore: Send + Sync {
         entry: DefaultPrincipalPluginChainEntryInput,
     ) -> StorageResult<DefaultPrincipalPluginChainEntry>;
 
+    async fn insert_default_principal_chain_entry_at(
+        &self,
+        entry: DefaultPrincipalPluginChainPositionInput,
+    ) -> StorageResult<DefaultPrincipalPluginChainEntry>;
+
+    async fn replace_default_principal_shape(
+        &self,
+        input: ReplaceDefaultPrincipalShapeInput,
+    ) -> StorageResult<Option<DefaultPrincipalPluginChainEntry>>;
+
     async fn list_default_principal_chain(
         &self,
         slot: PluginSlotKind,

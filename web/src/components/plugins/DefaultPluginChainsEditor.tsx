@@ -13,6 +13,7 @@ import {
   useInsertDefaultChainEntry,
   usePluginRegistry,
   useReorderDefaultChain,
+  useReplaceDefaultShape,
 } from '../../lib/queries';
 import { undoToast } from '../../lib/undoToast';
 import { HelpIcon } from '../ui/HelpIcon';
@@ -181,6 +182,15 @@ function DefaultRouterChainEditor({
 
   const removeFilter = (entry: DefaultPluginChainEntry, name: string) => {
     if (isBusy) return;
+    const index = entries.findIndex((item) => item.id === entry.id);
+    const beforeId =
+      index >= 0 && index + 1 < entries.length
+        ? entries[index + 1]?.id
+        : undefined;
+    const afterId = index > 0 ? entries[index - 1]?.id : undefined;
+    const restorePosition: 'first' | { before: string } | { after: string } =
+      beforeId ? { before: beforeId } : afterId ? { after: afterId } : 'first';
+
     del.mutate(
       { id: entry.id, revision: entry.revision },
       {
@@ -193,11 +203,17 @@ function DefaultRouterChainEditor({
                   slot: 'router',
                   wasm_registry_id: entry.wasm_registry_id,
                   config: entry.config,
-                  position: 'last',
+                  position: restorePosition,
                 },
                 {
                   onSuccess: () =>
                     toast.success(`Restored ${name} to default router chain`),
+                  onError: (err) => {
+                    const error = err as { message?: string };
+                    toast.error(
+                      `Could not restore ${name} at original position: ${error?.message ?? 'Conflict'}`,
+                    );
+                  },
                 },
               ),
           }),
@@ -457,8 +473,7 @@ function DefaultRouterChainEditor({
 function DefaultShapeSlotEditor({ className }: { className?: string }) {
   const chain = useDefaultPluginChain('shape');
   const registry = usePluginRegistry();
-  const insert = useInsertDefaultChainEntry();
-  const del = useDeleteDefaultChainEntry();
+  const replaceShape = useReplaceDefaultShape();
   const [mutatingId, setMutatingId] = useState<string | null>(null);
 
   const entries = useMemo<DefaultPluginChainEntry[]>(
@@ -479,8 +494,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
         ?.name ?? activeEntry.wasm_registry_id)
     : 'None';
 
-  const shapeWritePending =
-    mutatingId !== null || insert.isPending || del.isPending;
+  const shapeWritePending = mutatingId !== null || replaceShape.isPending;
   const initialError = chain.isError && chain.data === undefined;
   const loading = chain.isLoading && chain.data === undefined;
 
@@ -491,46 +505,18 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
 
     setMutatingId(pluginId ?? 'none');
     try {
-      let currentEntries = entries;
-      let retryCount = 0;
-
-      while (retryCount < 2) {
-        try {
-          for (const entry of currentEntries) {
-            await del.mutateAsync({ id: entry.id, revision: entry.revision });
-          }
-          if (pluginId) {
-            await insert.mutateAsync({
-              slot: 'shape',
-              wasm_registry_id: pluginId,
-              position: 'last',
-            });
-          }
-          const pluginName =
-            shapeCandidates.find((c) => c.id === pluginId)?.name ?? pluginId;
-          toast.success(
-            pluginId
-              ? `Default shape set to ${pluginName}`
-              : 'Default shape cleared',
-          );
-          break;
-        } catch (err) {
-          const error = err as { status?: number; message?: string };
-          const isConflict =
-            error?.status === 409 ||
-            error?.message?.includes('revision_conflict') ||
-            error?.message?.includes('slot_singleton');
-          if (isConflict && retryCount === 0) {
-            retryCount += 1;
-            const refreshed = await chain.refetch();
-            currentEntries = [...(refreshed.data?.entries ?? [])].sort(
-              (a, b) => a.order - b.order,
-            );
-            continue;
-          }
-          throw err;
-        }
-      }
+      await replaceShape.mutateAsync({
+        expected_entry_id: activeEntry?.id ?? null,
+        expected_revision: activeEntry?.revision ?? null,
+        wasm_registry_id: pluginId,
+      });
+      const pluginName =
+        shapeCandidates.find((c) => c.id === pluginId)?.name ?? pluginId;
+      toast.success(
+        pluginId
+          ? `Default shape set to ${pluginName}`
+          : 'Default shape cleared',
+      );
     } catch (err) {
       const error = err as { message?: string };
       toast.error(

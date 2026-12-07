@@ -1970,6 +1970,27 @@ export function useDeleteDefaultChainEntry() {
       ]),
   });
 }
+export function useReplaceDefaultShape() {
+  const qc = useQueryClient();
+  return useMutation({
+    mutationFn: (body: {
+      expected_entry_id: string | null;
+      expected_revision: number | null;
+      wasm_registry_id: string | null;
+      config?: unknown;
+    }) =>
+      putJson<{ entry: DefaultPluginChainEntry | null }, typeof body>(
+        '/admin/v1/plugins/default-chains/shape',
+        body,
+      ),
+    onSuccess: () =>
+      Promise.all([
+        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+      ]),
+  });
+}
 export function useUpdateRouterTerminalStrategy() {
   const qc = useQueryClient();
   return useMutation({

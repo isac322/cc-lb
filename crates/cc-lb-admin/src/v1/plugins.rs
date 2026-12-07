@@ -5,15 +5,17 @@ use axum::{
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
-    routing::{get, post},
+    routing::{get, post, put},
 };
 use cc_lb_control::AuditPayload;
 use cc_lb_plugin_wire::metadata::HookMetadata;
 use cc_lb_storage_api::{
     BUILTIN_SUBSCRIPTION_PREFERENCE_ID, DefaultPrincipalPluginChainEntry,
-    DefaultPrincipalPluginChainEntryInput, PluginChainConflictReason, PluginChainEntry,
-    PluginChainEntryInput, PluginMetadata, PluginSlotKind, PrincipalStore, Storage, StorageError,
-    WasmRegistryEntry, WasmRegistryReference, WasmRegistryReferenceFingerprint, sparse_order,
+    DefaultPrincipalPluginChainPositionInput, PluginChainConflictReason, PluginChainEntry,
+    PluginChainEntryInput, PluginMetadata, PluginSlotKind, PrincipalStore,
+    ReplaceDefaultPrincipalShapeInput, Storage, StorageError, WasmRegistryEntry,
+    WasmRegistryReference, WasmRegistryReferenceFingerprint,
+    sparse_order::{self, ChainInsertPosition, OrderError},
     validate_plugin_chain_config,
 };
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,10 @@ pub fn router() -> Router<AdminState> {
         .route(
             "/admin/v1/plugins/default-chains",
             get(list_default_chain).post(insert_default_chain),
+        )
+        .route(
+            "/admin/v1/plugins/default-chains/shape",
+            put(replace_default_shape),
         )
         .route(
             "/admin/v1/plugins/default-chains/reorder",
@@ -114,6 +120,14 @@ struct InsertDefaultChainBody {
     wasm_registry_id: Uuid,
     config: Option<Value>,
     position: Option<Position>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReplaceDefaultShapeBody {
+    expected_entry_id: Option<Uuid>,
+    expected_revision: Option<u64>,
+    wasm_registry_id: Option<Uuid>,
+    config: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -186,6 +200,11 @@ struct ChainListResponse {
 #[derive(Debug, Serialize)]
 struct DefaultChainListResponse {
     entries: Vec<DefaultPrincipalPluginChainEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct DefaultShapeReplaceResponse {
+    entry: Option<DefaultPrincipalPluginChainEntry>,
 }
 
 struct PluginChainAuditMetadata {
@@ -800,31 +819,21 @@ async fn insert_default_chain(
         Ok(None) => return error(StatusCode::NOT_FOUND, "unknown_registry_entry"),
         Err(error) => return storage_error(error),
     };
-    let existing = match storage.list_default_principal_chain(slot).await {
-        Ok(entries) => entries,
-        Err(error) => return storage_error(error),
-    };
-    let order = match compute_order_from_pairs(
-        &existing
-            .iter()
-            .map(|entry| (entry.id, entry.order))
-            .collect::<Vec<_>>(),
-        body.position.as_ref(),
-    ) {
-        Ok(order) => order,
+    let position = match parse_insert_position(body.position.as_ref()) {
+        Ok(position) => position,
         Err(response) => return *response,
     };
     let config = body.config.unwrap_or_else(|| json!({}));
     if let Err(err) = validate_plugin_chain_config(&config) {
         return storage_error(err);
     }
-    let input = DefaultPrincipalPluginChainEntryInput {
+    let input = DefaultPrincipalPluginChainPositionInput {
         slot,
-        order,
         wasm_registry_id: body.wasm_registry_id,
         config,
+        position,
     };
-    match storage.insert_default_principal_chain_entry(input).await {
+    match storage.insert_default_principal_chain_entry_at(input).await {
         Ok(entry) => {
             let state = state.clone();
             let post_commit_tracker = state.post_commit_tracker.clone();
@@ -868,12 +877,110 @@ async fn insert_default_chain(
             })
             .await
         }
+        Err(StorageError::InvalidInput {
+            ref field,
+            ref reason,
+        }) if field == "position" => error(StatusCode::BAD_REQUEST, reason),
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::NeedsRebalance,
+        }) => needs_rebalance(),
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::InvalidOrderGap,
         }) => invalid_order(),
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
+        Err(error) => storage_error(error),
+    }
+}
+
+async fn replace_default_shape(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Json(body): Json<ReplaceDefaultShapeBody>,
+) -> axum::response::Response {
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
+    };
+    if body.expected_entry_id.is_some() != body.expected_revision.is_some() {
+        return error(StatusCode::BAD_REQUEST, "invalid_replace_precondition");
+    }
+    let audit_metadata = match body.wasm_registry_id {
+        Some(wasm_registry_id) => match storage.get_registry_entry_by_id(wasm_registry_id).await {
+            Ok(Some(entry)) => {
+                if !entry.supported_slots.contains(&PluginSlotKind::Shape) {
+                    return unsupported_slot(&entry.name, PluginSlotKind::Shape);
+                }
+                plugin_chain_audit_metadata(&entry)
+            }
+            Ok(None) => return error(StatusCode::NOT_FOUND, "unknown_registry_entry"),
+            Err(error) => return storage_error(error),
+        },
+        None => empty_plugin_chain_audit_metadata(Uuid::nil()),
+    };
+    let config = body.config.unwrap_or_else(|| json!({}));
+    if let Err(err) = validate_plugin_chain_config(&config) {
+        return storage_error(err);
+    }
+    let input = ReplaceDefaultPrincipalShapeInput {
+        expected_entry_id: body.expected_entry_id,
+        expected_revision: body.expected_revision,
+        wasm_registry_id: body.wasm_registry_id,
+        config,
+    };
+    match storage.replace_default_principal_shape(input).await {
+        Ok(entry) => {
+            let state = state.clone();
+            let post_commit_tracker = state.post_commit_tracker.clone();
+            finish_after_commit(&post_commit_tracker, async move {
+                let payload = AuditPayload::DefaultPrincipalPluginChainUpdate {
+                    slots_changed: vec![PluginSlotKind::Shape.as_str()],
+                    wasm_registry_id: audit_metadata.wasm_registry_id,
+                    sha256_hex: audit_metadata.sha256_hex,
+                    supported_slots: audit_metadata.supported_slots,
+                };
+                let action = payload.to_string();
+                let route = "/admin/v1/plugins/default-chains/shape";
+                if let Some(response) = audit_committed_change(
+                    &state,
+                    AdminAuditEvent {
+                        identity: Some(&identity),
+                        system_component: None,
+                        action: &action,
+                        route,
+                        target_principal_id: None,
+                        target_upstream: None,
+                        api_key_id: None,
+                        status: StatusCode::OK.as_u16(),
+                        payload: None,
+                    },
+                )
+                .await
+                {
+                    return response;
+                }
+                let mut headers = HeaderMap::new();
+                if let Some(ref created) = entry {
+                    insert_header(&mut headers, header::ETAG, &etag(created.revision));
+                }
+                let mut response = (
+                    StatusCode::OK,
+                    headers,
+                    Json(DefaultShapeReplaceResponse { entry }),
+                )
+                    .into_response();
+                add_dynamic_rebind_headers(&mut response, &state).await;
+                response
+            })
+            .await
+        }
+        Err(StorageError::StalePluginChainRevision { current }) => stale_revision(current),
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
+        }) => slot_singleton(existing_entry_id),
+        Err(StorageError::PluginRegistryConflict { .. }) => {
+            error(StatusCode::NOT_FOUND, "unknown_registry_entry")
+        }
         Err(error) => storage_error(error),
     }
 }
@@ -1199,57 +1306,35 @@ async fn revalidate_default_chain_registry_slots(
     Ok(())
 }
 
+fn parse_insert_position(
+    position: Option<&Position>,
+) -> Result<Option<ChainInsertPosition>, Box<axum::response::Response>> {
+    match position {
+        None => Ok(None),
+        Some(Position::Named(value)) if value == "last" => Ok(Some(ChainInsertPosition::Last)),
+        Some(Position::Named(value)) if value == "first" => Ok(Some(ChainInsertPosition::First)),
+        Some(Position::Before { before }) => Ok(Some(ChainInsertPosition::Before(*before))),
+        Some(Position::After { after }) => Ok(Some(ChainInsertPosition::After(*after))),
+        Some(Position::Named(_)) => {
+            Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_position")))
+        }
+    }
+}
+
 fn compute_order_from_pairs(
     entries: &[(Uuid, i64)],
     position: Option<&Position>,
 ) -> Result<i64, Box<axum::response::Response>> {
-    match position.unwrap_or(&Position::Named("last".to_owned())) {
-        Position::Named(value) if value == "last" => Ok(sparse_order::next_after(
-            &entries.iter().map(|(_, order)| *order).collect::<Vec<_>>(),
-        )),
-        Position::Named(value) if value == "first" => Ok(entries
-            .iter()
-            .map(|(_, order)| *order)
-            .min()
-            .map(|order| order - sparse_order::STEP)
-            .unwrap_or(sparse_order::STEP)),
-        Position::Before { before } => {
-            let Some(index) = entries.iter().position(|(id, _)| id == before) else {
-                return Err(Box::new(error(
-                    StatusCode::BAD_REQUEST,
-                    "unknown_before_entry",
-                )));
-            };
-            let upper = entries[index].1;
-            let lower = index
-                .checked_sub(1)
-                .map(|idx| entries[idx].1)
-                .unwrap_or(upper - sparse_order::STEP * 2);
-            between_or_rebalance(lower, upper)
+    let parsed = parse_insert_position(position)?;
+    sparse_order::compute_insert_order(entries, parsed.as_ref()).map_err(|err| match err {
+        OrderError::UnknownBeforeEntry => {
+            Box::new(error(StatusCode::BAD_REQUEST, "unknown_before_entry"))
         }
-        Position::After { after } => {
-            let Some(index) = entries.iter().position(|(id, _)| id == after) else {
-                return Err(Box::new(error(
-                    StatusCode::BAD_REQUEST,
-                    "unknown_after_entry",
-                )));
-            };
-            let lower = entries[index].1;
-            let upper = entries
-                .get(index + 1)
-                .map(|(_, order)| *order)
-                .unwrap_or(lower + sparse_order::STEP * 2);
-            between_or_rebalance(lower, upper)
+        OrderError::UnknownAfterEntry => {
+            Box::new(error(StatusCode::BAD_REQUEST, "unknown_after_entry"))
         }
-        Position::Named(_) => Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid_position"))),
-    }
-}
-
-fn between_or_rebalance(lower: i64, upper: i64) -> Result<i64, Box<axum::response::Response>> {
-    if upper - lower < 2 {
-        return Err(Box::new(needs_rebalance()));
-    }
-    Ok(sparse_order::between(lower, upper))
+        OrderError::NeedsRebalance => Box::new(needs_rebalance()),
+    })
 }
 
 async fn registry_with_etag(
