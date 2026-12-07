@@ -1684,8 +1684,23 @@ impl Lifecycle {
             .iter()
             .chain(extra.iter())
         {
-            if ingress_headers.contains_key(name) {
-                headers.remove(name);
+            if !ingress_headers.contains_key(name) {
+                continue;
+            }
+            let retained: Vec<http::HeaderValue> = headers
+                .get_all(name)
+                .iter()
+                .filter(|val| {
+                    !ingress_headers
+                        .get_all(name)
+                        .iter()
+                        .any(|orig| orig == *val)
+                })
+                .cloned()
+                .collect();
+            headers.remove(name);
+            for val in retained {
+                headers.append(name.clone(), val);
             }
         }
     }
@@ -3682,14 +3697,6 @@ impl Lifecycle {
         })?;
         let mut downstream_headers = headers.clone();
         strip_hop_by_hop(&mut downstream_headers);
-        for name in view
-            .principal_view
-            .strip_proxy_headers()
-            .iter()
-            .chain(auth.strip_proxy_headers().iter())
-        {
-            downstream_headers.remove(name);
-        }
         let ctx = RequestContext::builder()
             .request_id(next_request_id())
             .downstream_headers(downstream_headers)
