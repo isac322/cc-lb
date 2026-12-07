@@ -911,8 +911,8 @@ already-pinned sole candidate retains the existing preservation behavior.
 | GET | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | PluginChainEntry | `unknown_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chains?slot={slot}` | Bearer | None | DefaultChainListResponse | None |
-| POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `conflict` |
-| PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `slot_singleton`, `stale_revision` |
+| POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `duplicate_builtin_entry`, `router_chain_depth_exceeded`, `slot_singleton`, `unsupported_slot`, `conflict` |
+| PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `missing_wasm_registry_id`, `unsupported_slot`, `slot_singleton`, `stale_revision` |
 | POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
 | DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
@@ -929,6 +929,8 @@ already-pinned sole candidate retains the existing preservation behavior.
 ```
 
 `RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from principal plugin-chain bindings, default principal plugin-chain templates, and upstream warmup dialect plugin bindings. When upgrading a plugin in place, removing a slot still referenced by a default template fails with `409 wasm_upload_conflict`.
+
+`POST /admin/v1/plugins/default-chains` returns `409 duplicate_builtin_entry` (with `existing_entry_id`) if `subscription-preference` is already bound in the Router template, `409 router_chain_depth_exceeded` (with `max_depth`) above 16 non-builtin Router entries, and `409 slot_singleton` (with `existing_entry_id`) when a singleton slot is already populated.
 
 `PUT /admin/v1/plugins/default-chains/shape` requires an explicit `wasm_registry_id` field: pass a UUID to set or replace the singleton Shape template, or pass explicit `null` to clear it; omitting the field returns `400 missing_wasm_registry_id`. During a rolling rollout on shared PostgreSQL, deploy all upgraded replicas before editing default principal chains so every provisioning replica reads the same template table.
 

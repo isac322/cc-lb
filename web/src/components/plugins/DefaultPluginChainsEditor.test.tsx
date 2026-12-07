@@ -693,7 +693,7 @@ test('restores removed router filter at original neighbor position on Undo and r
     },
   ];
   const client = makeClient();
-  render(
+  const { unmount } = render(
     <QueryClientProvider client={client}>
       <DefaultPluginChainsEditor />
     </QueryClientProvider>,
@@ -749,6 +749,8 @@ test('restores removed router filter at original neighbor position on Undo and r
     );
   });
   nextUndoError = { status: 400, body: { error: 'unknown_after_entry' } };
+  // Simulate switching tabs away from Default chains before invoking the global Undo toast.
+  unmount();
   clickLatestToastUndo();
 
   await waitFor(() => {

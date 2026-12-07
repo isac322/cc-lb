@@ -171,14 +171,16 @@ function DefaultRouterChainEditor({
           setPickerOpen(false);
           undoToast({
             message: `Added ${plugin.name} to default router chain`,
-            onUndo: () =>
-              del.mutate(
-                { id: created.id, revision: created.revision },
-                {
-                  onSuccess: () =>
-                    toast.success(`Removed ${plugin.name} from default chain`),
-                },
-              ),
+            onUndo: () => {
+              void del
+                .mutateAsync({ id: created.id, revision: created.revision })
+                .then(
+                  () => {
+                    toast.success(`Removed ${plugin.name} from default chain`);
+                  },
+                  () => {},
+                );
+            },
           });
         },
       },
@@ -202,25 +204,26 @@ function DefaultRouterChainEditor({
         onSuccess: () =>
           undoToast({
             message: `Removed ${name} from default router chain`,
-            onUndo: () =>
-              undoInsert.mutate(
-                {
+            onUndo: () => {
+              void undoInsert
+                .mutateAsync({
                   slot: 'router',
                   wasm_registry_id: entry.wasm_registry_id,
                   config: entry.config,
                   position: restorePosition,
-                },
-                {
-                  onSuccess: () =>
-                    toast.success(`Restored ${name} to default router chain`),
-                  onError: (err) => {
+                })
+                .then(
+                  () => {
+                    toast.success(`Restored ${name} to default router chain`);
+                  },
+                  (err) => {
                     const error = err as { message?: string };
                     toast.error(
                       `Could not restore ${name} at original position: ${error?.message ?? 'Conflict'}`,
                     );
                   },
-                },
-              ),
+                );
+            },
           }),
       },
     );

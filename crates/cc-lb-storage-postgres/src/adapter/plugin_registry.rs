@@ -1467,23 +1467,71 @@ pub(crate) async fn seed_default_principal_chains_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     principal_id: Uuid,
 ) -> StorageResult<()> {
-    let rows = sqlx::query(
-        "SELECT d.id, d.slot, d.order_value, d.wasm_registry_id, d.config FROM default_principal_plugin_chains_v1 d JOIN wasm_registry_v2 r ON r.id = d.wasm_registry_id ORDER BY r.id ASC FOR SHARE OF r",
-    )
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(map_sqlx_error)?;
-    if rows.is_empty() {
-        return Ok(());
+    const MAX_TEMPLATE_SNAPSHOT_ATTEMPTS: usize = 16;
+    let mut parsed_rows = Vec::new();
+    for _ in 0..MAX_TEMPLATE_SNAPSHOT_ATTEMPTS {
+        let initial_rows = sqlx::query(
+            "SELECT id, wasm_registry_id FROM default_principal_plugin_chains_v1 ORDER BY id ASC",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if initial_rows.is_empty() {
+            return Ok(());
+        }
+
+        let mut initial_pairs = Vec::with_capacity(initial_rows.len());
+        let mut registry_ids = Vec::with_capacity(initial_rows.len());
+        for row in initial_rows {
+            let id: Uuid = row.try_get("id").map_err(map_sqlx_error)?;
+            let wasm_registry_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
+            initial_pairs.push((id, wasm_registry_id));
+            registry_ids.push(wasm_registry_id);
+        }
+        registry_ids.sort_unstable();
+        registry_ids.dedup();
+
+        // Lock referenced wasm_registry_v2 rows in ascending UUID order before locking
+        // default_principal_plugin_chains_v1 so cascade deletions serialize cleanly and
+        // cannot delete a Shape registry row out from under this READ COMMITTED snapshot.
+        let locked_registry_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM wasm_registry_v2 WHERE id = ANY($1) ORDER BY id ASC FOR SHARE",
+        )
+        .bind(&registry_ids)
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if locked_registry_ids.len() != registry_ids.len() {
+            continue;
+        }
+
+        let verified_rows = sqlx::query(
+            "SELECT id, slot, order_value, wasm_registry_id, config FROM default_principal_plugin_chains_v1 ORDER BY id ASC FOR SHARE",
+        )
+        .fetch_all(&mut **tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        let mut verified_pairs = Vec::with_capacity(verified_rows.len());
+        let mut candidate_rows = Vec::with_capacity(verified_rows.len());
+        for row in verified_rows {
+            let id: Uuid = row.try_get("id").map_err(map_sqlx_error)?;
+            let slot: String = row.try_get("slot").map_err(map_sqlx_error)?;
+            let order_value: i64 = row.try_get("order_value").map_err(map_sqlx_error)?;
+            let wasm_registry_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
+            let config: Value = row.try_get("config").map_err(map_sqlx_error)?;
+            verified_pairs.push((id, wasm_registry_id));
+            candidate_rows.push((id, slot, order_value, wasm_registry_id, config));
+        }
+        if verified_pairs != initial_pairs {
+            continue;
+        }
+        parsed_rows = candidate_rows;
+        break;
     }
-    let mut parsed_rows = Vec::with_capacity(rows.len());
-    for row in rows {
-        let id: Uuid = row.try_get("id").map_err(map_sqlx_error)?;
-        let slot: String = row.try_get("slot").map_err(map_sqlx_error)?;
-        let order_value: i64 = row.try_get("order_value").map_err(map_sqlx_error)?;
-        let wasm_registry_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
-        let config: Value = row.try_get("config").map_err(map_sqlx_error)?;
-        parsed_rows.push((id, slot, order_value, wasm_registry_id, config));
+    if parsed_rows.is_empty() {
+        return Err(conflict(
+            "default principal plugin chain template changed concurrently during provisioning",
+        ));
     }
     parsed_rows.sort_by(|a, b| (a.1.as_str(), a.2, a.0).cmp(&(b.1.as_str(), b.2, b.0)));
     let mut idx = 0;
