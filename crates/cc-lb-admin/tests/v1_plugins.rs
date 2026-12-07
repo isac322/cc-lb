@@ -1533,7 +1533,7 @@ async fn default_chains_atomic_shape_replace_bounds_and_concurrency() {
         assert_eq!(st, StatusCode::CREATED);
     }
     let (overflow_status, _, overflow_body) = request_json(
-        app,
+        app.clone(),
         "POST",
         "/admin/v1/plugins/default-chains",
         Some(json!({
@@ -1547,4 +1547,28 @@ async fn default_chains_atomic_shape_replace_bounds_and_concurrency() {
     assert_eq!(overflow_status, StatusCode::CONFLICT);
     assert_eq!(overflow_body["error"], "router_chain_depth_exceeded");
     assert_eq!(overflow_body["max_depth"], max_depth);
+
+    // 6. Rejects adding a second builtin subscription-preference entry to default router chain.
+    let existing_builtin = existing_router
+        .iter()
+        .find(|e| e.wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+        .expect("builtin subscription-preference seeded in default router chain");
+    let (dup_builtin_status, _, dup_builtin_body) = request_json(
+        app,
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "router",
+            "wasm_registry_id": BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            "position": "last"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(dup_builtin_status, StatusCode::CONFLICT);
+    assert_eq!(dup_builtin_body["error"], "duplicate_builtin_entry");
+    assert_eq!(
+        dup_builtin_body["existing_entry_id"],
+        existing_builtin.id.to_string()
+    );
 }

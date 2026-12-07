@@ -115,6 +115,7 @@ let nextUndoError: { status: number; body: unknown } | null = null;
 let nextRouterReorderError: { status: number; body: unknown } | null = null;
 let nextRouterDeleteError: { status: number; body: unknown } | null = null;
 let nextShapeReplaceError: { status: number; body: unknown } | null = null;
+let nextShapeGetError: { status: number; body: unknown } | null = null;
 let shapeGetDeferred: { promise: Promise<void>; resolve: () => void } | null =
   null;
 const recordedCalls: Array<{
@@ -143,6 +144,7 @@ beforeEach(() => {
   nextRouterReorderError = null;
   nextRouterDeleteError = null;
   nextShapeReplaceError = null;
+  nextShapeGetError = null;
   shapeGetDeferred = null;
   vi.clearAllMocks();
   routerEntries = [
@@ -195,6 +197,11 @@ beforeEach(() => {
           const gate = shapeGetDeferred;
           shapeGetDeferred = null;
           await gate.promise;
+        }
+        if (nextShapeGetError) {
+          const err = nextShapeGetError;
+          nextShapeGetError = null;
+          return makeResponse(err.body, err.status);
         }
         return makeResponse({ entries: shapeEntries });
       }
@@ -551,6 +558,96 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
   });
 });
 
+test('keeps Shape writes disabled when conflict refresh GET fails until Retry succeeds', async () => {
+  shapeEntries = [
+    {
+      id: 'default-s1',
+      slot: 'shape',
+      order: 0,
+      wasm_registry_id: MULTI_SLOT.id,
+      config: {},
+      revision: 0,
+    },
+  ];
+  const client = makeClient();
+  render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  const shapeHeading = await screen.findByRole('heading', { name: 'Shape' });
+  const shapeSection = shapeHeading.closest('section');
+  expect(shapeSection).toBeTruthy();
+  if (!shapeSection) return;
+  await within(shapeSection).findAllByText('multi-slot-shaper');
+
+  const serverUpdatedEntry: DefaultPluginChainEntry = {
+    id: 'default-s2',
+    slot: 'shape',
+    order: 0,
+    wasm_registry_id: MULTI_SLOT.id,
+    config: {},
+    revision: 4,
+  };
+  nextShapeReplaceError = { status: 412, body: { error: 'stale_revision' } };
+  nextShapeGetError = { status: 500, body: { error: 'upstream_timeout' } };
+  shapeEntries = [serverUpdatedEntry];
+
+  const noneRadio = within(shapeSection).getByText('None');
+  fireEvent.click(noneRadio);
+
+  await within(shapeSection).findByText(
+    'Could not refresh default shape plugin',
+  );
+  const retryButton = within(shapeSection).getByRole('button', {
+    name: 'Retry',
+  });
+
+  const putCountWhileBlocked = recordedCalls.filter(
+    (c) =>
+      c.url === '/admin/v1/plugins/default-chains/shape' && c.method === 'PUT',
+  ).length;
+  for (const radio of within(shapeSection).getAllByRole('radio')) {
+    expect(radio.hasAttribute('data-disabled')).toBe(true);
+  }
+  fireEvent.click(noneRadio);
+  expect(
+    recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains/shape' &&
+        c.method === 'PUT',
+    ).length,
+  ).toBe(putCountWhileBlocked);
+
+  fireEvent.click(retryButton);
+  await waitFor(() => {
+    expect(
+      within(shapeSection).queryByText(
+        'Could not refresh default shape plugin',
+      ),
+    ).toBeNull();
+    for (const radio of within(shapeSection).getAllByRole('radio')) {
+      expect(radio.hasAttribute('data-disabled')).toBe(false);
+    }
+  });
+
+  fireEvent.click(noneRadio);
+  await waitFor(() => {
+    const putCalls = recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains/shape' &&
+        c.method === 'PUT',
+    );
+    expect(putCalls.at(-1)?.body).toEqual({
+      expected_entry_id: serverUpdatedEntry.id,
+      expected_revision: serverUpdatedEntry.revision,
+      wasm_registry_id: null,
+    });
+    expect(shapeEntries).toHaveLength(0);
+  });
+});
+
 function clickLatestToastUndo() {
   const calls = vi.mocked(toast.success).mock.calls;
   const lastCall = calls.at(-1);
@@ -655,7 +752,10 @@ test('restores removed router filter at original neighbor position on Undo and r
   clickLatestToastUndo();
 
   await waitFor(() => {
-    expect(toast.error).toHaveBeenCalled();
+    expect(toast.error).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toContain(
+      'Could not restore',
+    );
   });
 });
 

@@ -8,6 +8,7 @@ pub enum PluginChainConflictReason {
     InvalidOrderGap,
     NeedsRebalance,
     SlotIsSingleton { existing_entry_id: Uuid },
+    DuplicateBuiltinEntry { existing_entry_id: Uuid },
     RouterDepthExceeded { max_depth: usize },
     UnsupportedSlot,
 }
@@ -18,6 +19,7 @@ impl fmt::Display for PluginChainConflictReason {
             Self::InvalidOrderGap => formatter.write_str("invalid_order_gap"),
             Self::NeedsRebalance => formatter.write_str("needs_rebalance"),
             Self::SlotIsSingleton { .. } => formatter.write_str("slot_is_singleton"),
+            Self::DuplicateBuiltinEntry { .. } => formatter.write_str("duplicate_builtin_entry"),
             Self::RouterDepthExceeded { .. } => formatter.write_str("router_depth_exceeded"),
             Self::UnsupportedSlot => formatter.write_str("unsupported_slot"),
         }

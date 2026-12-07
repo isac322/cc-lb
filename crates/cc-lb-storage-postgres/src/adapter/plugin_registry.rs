@@ -223,7 +223,7 @@ impl PluginRegistryStore for PostgresStorage {
         }
 
         let default_slots: Vec<String> = sqlx::query_scalar(
-            "SELECT DISTINCT slot FROM default_principal_plugin_chains_v1 WHERE wasm_registry_id = $1 FOR UPDATE",
+            "SELECT DISTINCT slot FROM default_principal_plugin_chains_v1 WHERE wasm_registry_id = $1",
         )
         .bind(current.id)
         .fetch_all(&mut *tx)
@@ -1381,20 +1381,34 @@ async fn insert_default_principal_chain_entry_impl(
     .fetch_all(&mut *tx)
     .await
     .map_err(map_sqlx_error)?;
-    if slot == PluginSlotKind::Router && wasm_registry_id != BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
-        let mut depth = 0usize;
-        for row in &locked_rows {
-            let row_reg_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
-            if row_reg_id != BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
-                depth += 1;
+    if slot == PluginSlotKind::Router {
+        if wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+            for row in &locked_rows {
+                let row_reg_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
+                if row_reg_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+                    let existing_entry_id: Uuid = row.try_get("id").map_err(map_sqlx_error)?;
+                    return Err(StorageError::PluginChainConflict {
+                        reason: PluginChainConflictReason::DuplicateBuiltinEntry {
+                            existing_entry_id,
+                        },
+                    });
+                }
             }
-        }
-        if depth >= MAX_ROUTER_CHAIN_DEPTH {
-            return Err(StorageError::PluginChainConflict {
-                reason: PluginChainConflictReason::RouterDepthExceeded {
-                    max_depth: MAX_ROUTER_CHAIN_DEPTH,
-                },
-            });
+        } else {
+            let mut depth = 0usize;
+            for row in &locked_rows {
+                let row_reg_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
+                if row_reg_id != BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+                    depth += 1;
+                }
+            }
+            if depth >= MAX_ROUTER_CHAIN_DEPTH {
+                return Err(StorageError::PluginChainConflict {
+                    reason: PluginChainConflictReason::RouterDepthExceeded {
+                        max_depth: MAX_ROUTER_CHAIN_DEPTH,
+                    },
+                });
+            }
         }
     }
     let order = match order_spec {

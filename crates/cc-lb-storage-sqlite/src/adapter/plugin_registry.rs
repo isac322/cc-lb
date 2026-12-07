@@ -1331,21 +1331,42 @@ async fn insert_default_principal_chain_entry_impl(
             },
         });
     }
-    if slot == PluginSlotKind::Router && wasm_registry_id != BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
-        let depth: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM default_principal_plugin_chains_v1 WHERE slot = ? AND wasm_registry_id != ?",
-        )
-        .bind(slot.as_str())
-        .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string())
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(map_sqlx_error)?;
-        if usize::try_from(depth).unwrap_or(usize::MAX) >= MAX_ROUTER_CHAIN_DEPTH {
-            return Err(StorageError::PluginChainConflict {
-                reason: PluginChainConflictReason::RouterDepthExceeded {
-                    max_depth: MAX_ROUTER_CHAIN_DEPTH,
-                },
-            });
+    if slot == PluginSlotKind::Router {
+        if wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+            if let Some(existing_entry_id) = sqlx::query_scalar::<_, String>(
+                "SELECT id FROM default_principal_plugin_chains_v1 WHERE slot = ? AND wasm_registry_id = ? ORDER BY id ASC LIMIT 1",
+            )
+            .bind(slot.as_str())
+            .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string())
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?
+            {
+                return Err(StorageError::PluginChainConflict {
+                    reason: PluginChainConflictReason::DuplicateBuiltinEntry {
+                        existing_entry_id: parse_uuid(
+                            &existing_entry_id,
+                            "default_principal_plugin_chain.id",
+                        )?,
+                    },
+                });
+            }
+        } else {
+            let depth: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM default_principal_plugin_chains_v1 WHERE slot = ? AND wasm_registry_id != ?",
+            )
+            .bind(slot.as_str())
+            .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string())
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(map_sqlx_error)?;
+            if usize::try_from(depth).unwrap_or(usize::MAX) >= MAX_ROUTER_CHAIN_DEPTH {
+                return Err(StorageError::PluginChainConflict {
+                    reason: PluginChainConflictReason::RouterDepthExceeded {
+                        max_depth: MAX_ROUTER_CHAIN_DEPTH,
+                    },
+                });
+            }
         }
     }
     let order = match order_spec {

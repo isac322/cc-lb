@@ -1931,9 +1931,12 @@ function isDefaultChainStaleError(err: unknown): boolean {
       err.code === 'unknown_after_entry')
   );
 }
-export function useInsertDefaultChainEntry() {
+export function useInsertDefaultChainEntry(options?: {
+  suppressErrorToast?: boolean;
+}) {
   const qc = useQueryClient();
   return useMutation({
+    meta: options?.suppressErrorToast ? { inlineError: true } : undefined,
     mutationFn: (body: {
       slot: ChainSlot;
       wasm_registry_id: string;

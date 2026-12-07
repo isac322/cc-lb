@@ -92,6 +92,10 @@ where
     )
     .await?;
     default_principal_plugin_chain_rejects_excess_router_depth_on_storage(storage).await?;
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference_on_storage(
+        storage,
+    )
+    .await?;
     replace_wasm_entry_rejects_removing_default_template_slot_on_storage(storage).await?;
     Ok(())
 }
@@ -167,6 +171,10 @@ plugin_registry_scenario!(
 plugin_registry_scenario!(
     default_principal_plugin_chain_rejects_excess_router_depth,
     default_principal_plugin_chain_rejects_excess_router_depth_on_storage
+);
+plugin_registry_scenario!(
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference,
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference_on_storage
 );
 plugin_registry_scenario!(
     replace_wasm_entry_rejects_removing_default_template_slot,
@@ -2417,8 +2425,101 @@ pub async fn replace_wasm_entry_rejects_removing_default_template_slot_on_storag
         "in-place upgrade must reject removing slot referenced by default chain"
     );
 
+    let mut compatible_input = entry_with_slots(
+        "upgrade-slot-compat",
+        vec![PluginSlotKind::Router, PluginSlotKind::Shape],
+    );
+    compatible_input.version = Some("2.0.1".to_owned());
+    let upgraded = storage
+        .replace_wasm_entry(
+            blob(242, b"upgrade-slot-compat-v2-compat".to_vec()),
+            compatible_input,
+            router_plugin.revision,
+        )
+        .await?;
+    ensure!(upgraded.revision == router_plugin.revision + 1);
+
     storage
         .delete_default_principal_chain_entry(default_entry.id, default_entry.revision)
         .await?;
+    Ok(())
+}
+
+pub async fn default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference_on_storage<
+    S: PluginRegistryStore,
+>(
+    storage: &S,
+) -> Result<()> {
+    let initial = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    let existing = initial
+        .iter()
+        .find(|entry| entry.wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+        .cloned();
+    let existing_entry = match existing {
+        Some(entry) => entry,
+        None => {
+            storage
+                .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+                    slot: PluginSlotKind::Router,
+                    order: 0,
+                    wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+                    config: json!({}),
+                })
+                .await?
+        }
+    };
+
+    let dup_err = storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP * 10,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        })
+        .await;
+    ensure!(
+        matches!(
+            dup_err,
+            Err(StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::DuplicateBuiltinEntry { existing_entry_id }
+            }) if existing_entry_id == existing_entry.id
+        ),
+        "duplicate builtin subscription-preference in default router chain must fail"
+    );
+
+    storage
+        .delete_default_principal_chain_entry(existing_entry.id, existing_entry.revision)
+        .await?;
+
+    let (res_a, res_b) = tokio::join!(
+        storage.insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: 0,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        }),
+        storage.insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: sparse_order::STEP,
+            wasm_registry_id: BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
+            config: json!({}),
+        }),
+    );
+    let (winner, loser) = match (res_a, res_b) {
+        (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
+        (Ok(_), Ok(_)) => anyhow::bail!("concurrent builtin inserts both succeeded"),
+        (Err(e1), Err(e2)) => anyhow::bail!("both concurrent builtin inserts failed: {e1}; {e2}"),
+    };
+    ensure!(
+        matches!(
+            loser,
+            StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::DuplicateBuiltinEntry { existing_entry_id }
+            } if existing_entry_id == winner.id
+        ),
+        "concurrent duplicate builtin insert must report DuplicateBuiltinEntry"
+    );
     Ok(())
 }

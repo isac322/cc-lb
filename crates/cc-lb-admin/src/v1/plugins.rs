@@ -910,6 +910,9 @@ async fn insert_default_chain(
             reason: PluginChainConflictReason::UnsupportedSlot,
         }) => unsupported_slot_conflict(slot),
         Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::DuplicateBuiltinEntry { existing_entry_id },
+        }) => duplicate_builtin_entry(existing_entry_id),
+        Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
         Err(error) => storage_error(error),
@@ -1755,6 +1758,17 @@ fn router_depth_exceeded(max_depth: usize) -> axum::response::Response {
         Json(json!({
             "error": "router_chain_depth_exceeded",
             "max_depth": max_depth,
+        })),
+    )
+        .into_response()
+}
+
+fn duplicate_builtin_entry(existing_entry_id: Uuid) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "duplicate_builtin_entry",
+            "existing_entry_id": existing_entry_id.to_string(),
         })),
     )
         .into_response()

@@ -114,6 +114,7 @@ function DefaultRouterChainEditor({
   const chain = useDefaultPluginChain('router');
   const registry = usePluginRegistry();
   const insert = useInsertDefaultChainEntry();
+  const undoInsert = useInsertDefaultChainEntry({ suppressErrorToast: true });
   const reorder = useReorderDefaultChain();
   const del = useDeleteDefaultChainEntry();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -128,7 +129,11 @@ function DefaultRouterChainEditor({
     [registryEntries],
   );
 
-  const isBusy = insert.isPending || reorder.isPending || del.isPending;
+  const isBusy =
+    insert.isPending ||
+    undoInsert.isPending ||
+    reorder.isPending ||
+    del.isPending;
   const insertingPluginId = insert.isPending
     ? (insert.variables?.wasm_registry_id ?? null)
     : null;
@@ -198,7 +203,7 @@ function DefaultRouterChainEditor({
           undoToast({
             message: `Removed ${name} from default router chain`,
             onUndo: () =>
-              insert.mutate(
+              undoInsert.mutate(
                 {
                   slot: 'router',
                   wasm_registry_id: entry.wasm_registry_id,
@@ -496,10 +501,12 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
 
   const shapeWritePending = mutatingId !== null || replaceShape.isPending;
   const initialError = chain.isError && chain.data === undefined;
+  const staleRefreshError = chain.isError && chain.data !== undefined;
+  const shapeWriteBlocked = shapeWritePending || staleRefreshError;
   const loading = chain.isLoading && chain.data === undefined;
 
   const handleSelect = async (pluginId: string | null) => {
-    if (shapeWritePending) return;
+    if (shapeWriteBlocked) return;
     const currentPluginId = activeEntry?.wasm_registry_id ?? null;
     if (pluginId === currentPluginId) return;
 
@@ -569,42 +576,66 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
           </div>
         </Card>
       ) : (
-        <Card>
-          <BaseRadioGroup
-            className="divide-y divide-row"
-            aria-busy={shapeWritePending || undefined}
-            disabled={shapeWritePending}
-            name="default-shape-slot"
-            onValueChange={(nextValue) => {
-              void handleSelect(nextValue === 'none' ? null : nextValue);
-            }}
-            render={<ul />}
-            value={activeEntry?.wasm_registry_id ?? 'none'}
-          >
-            <DefaultShapeRadioCard
-              value="none"
-              name="None"
-              desc="New principals start without a shape plugin."
-              isActive={!activeEntry}
-              isMutating={mutatingId === 'none'}
-              disabled={shapeWritePending}
-            />
-            {shapeCandidates.map((plugin) => (
+        <div className="space-y-3">
+          {staleRefreshError && (
+            <Notice
+              tone="danger"
+              title="Could not refresh default shape plugin"
+              action={
+                <Button
+                  size="sm"
+                  disabled={chain.isFetching}
+                  onClick={() => void chain.refetch()}
+                >
+                  {chain.isFetching ? 'Retrying…' : 'Retry'}
+                </Button>
+              }
+            >
+              The default shape may have changed on the server. Reload before
+              saving another change.
+            </Notice>
+          )}
+          <Card>
+            <BaseRadioGroup
+              className="divide-y divide-row"
+              aria-busy={
+                shapeWritePending ||
+                (staleRefreshError && chain.isFetching) ||
+                undefined
+              }
+              disabled={shapeWriteBlocked}
+              name="default-shape-slot"
+              onValueChange={(nextValue) => {
+                void handleSelect(nextValue === 'none' ? null : nextValue);
+              }}
+              render={<ul />}
+              value={activeEntry?.wasm_registry_id ?? 'none'}
+            >
               <DefaultShapeRadioCard
-                key={plugin.id}
-                value={plugin.id}
-                name={plugin.name}
-                desc={
-                  plugin.description || plugin.label || 'Custom shape plugin'
-                }
-                isBuiltin={plugin.is_builtin}
-                isActive={activeEntry?.wasm_registry_id === plugin.id}
-                isMutating={mutatingId === plugin.id}
-                disabled={shapeWritePending}
+                value="none"
+                name="None"
+                desc="New principals start without a shape plugin."
+                isActive={!activeEntry}
+                isMutating={mutatingId === 'none'}
+                disabled={shapeWriteBlocked}
               />
-            ))}
-          </BaseRadioGroup>
-        </Card>
+              {shapeCandidates.map((plugin) => (
+                <DefaultShapeRadioCard
+                  key={plugin.id}
+                  value={plugin.id}
+                  name={plugin.name}
+                  desc={
+                    plugin.description || plugin.label || 'Custom shape plugin'
+                  }
+                  isBuiltin={plugin.is_builtin}
+                  isActive={activeEntry?.wasm_registry_id === plugin.id}
+                  isMutating={mutatingId === plugin.id}
+                  disabled={shapeWriteBlocked}
+                />
+              ))}
+            </BaseRadioGroup>
+          </Card>
+        </div>
       )}
     </Section>
   );

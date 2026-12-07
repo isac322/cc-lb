@@ -744,6 +744,10 @@ plugin_registry_sqlite_test!(
     default_principal_plugin_chain_rejects_excess_router_depth
 );
 plugin_registry_sqlite_test!(
+    plugin_registry_default_chain_duplicate_builtin_sqlite,
+    default_principal_plugin_chain_rejects_duplicate_builtin_subscription_preference
+);
+plugin_registry_sqlite_test!(
     plugin_registry_default_chain_upgrade_slot_compat_sqlite,
     replace_wasm_entry_rejects_removing_default_template_slot
 );
