@@ -58,6 +58,11 @@ jobs:
       - uses: bmuschko/setup-kubeconform@v1
         with:
           kubeconform-version: '0.8.0'
+      - name: Install helm-unittest v1.3.0
+        # Helm 4 verifies plugin provenance; the git source publishes none.
+        run: >-
+          helm plugin install https://github.com/helm-unittest/helm-unittest.git
+          --version v1.3.0 --verify=false
 
       - name: Helm lint (sqlite defaults)
         run: >-
@@ -93,3 +98,12 @@ jobs:
             --set serviceMonitor.enabled=true \
             --set podDisruptionBudget.enabled=true \
             | kubeconform -strict -ignore-missing-schemas -kubernetes-version 1.29.0 -summary
+
+      - name: Render + validate manifests (native sidecar + extra container)
+        run: |
+          helm template rel "$CHART" \
+            --values "$CHART/tests/values/extra-containers.yaml" \
+            | kubeconform -strict -ignore-missing-schemas -kubernetes-version 1.29.0 -summary
+
+      - name: Helm unit tests
+        run: helm unittest "$CHART"
