@@ -202,6 +202,11 @@ both `wire = 2` (`v2::ShapeRequest` → `v2::ShapeResponse`) and `wire = 3`
 (`v3::ShapeRequest` → `v3::ShapeResponse::{Passthrough, Shaped { url, method, headers, body: Option<Box<[u8]>>, response_transform }}`
 with `v3::ResponseTransformDirective::{Default, Bypass}`, letting plugins avoid
 copying unchanged request bodies or bypass response/SSE hooks per request).
+For OpenAI OAuth Chat `n > 1` fan-out that merges multiple successful upstream
+attempts into a single `ChatCompletions` JSON response, `Bypass` takes effect
+only when every merged attempt returned `Bypass` (mixed `Default` and `Bypass`
+attempts retain `Default` across the merged response; if a single attempt
+replaces the response with an error, that attempt's directive applies).
 Buffered-response, SSE, Realtime/Live frame, and Gemini envelope handlers use
 `wire = 2` (`v2::*` request types carrying `Upstream` and `UpstreamIdentity`).
 For Gemini OAuth Code Assist requests, a provider-qualified shape plugin may

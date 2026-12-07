@@ -6010,6 +6010,7 @@ impl Lifecycle {
             let (mut response_parts, response_body) =
                 std::mem::replace(&mut response, Response::new(Body::empty())).into_parts();
             let mut bodies = Vec::with_capacity(plan.n as usize);
+            let mut directives = Vec::with_capacity(plan.n as usize);
             let mut fanout_call_usages = Vec::with_capacity(plan.n as usize);
             match compat_response::collect_body(
                 response_body,
@@ -6028,6 +6029,7 @@ impl Lifecycle {
                         precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
                     }
                     bodies.push(body);
+                    directives.push(response_transform_directive);
                 }
                 Err(_) => {
                     response = provider_error_response(
@@ -6122,6 +6124,7 @@ impl Lifecycle {
                         precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
                     }
                     bodies.push(body.clone());
+                    directives.push(call_directive);
                     if !status.is_success() {
                         let converted = match compat_response_plan.as_ref() {
                             Some(error_plan) => compat_response::convert_buffered_plan(
@@ -6184,7 +6187,13 @@ impl Lifecycle {
                         response = Response::from_parts(response_parts, Body::from(body));
                         compat_response_plan = None;
                     }
-                    Err(crate::openai_compat::chat::ChatSseMergeError::Failed(event)) => {
+                    Err(crate::openai_compat::chat::ChatSseMergeError::Failed {
+                        attempt_index,
+                        event,
+                    }) => {
+                        if let Some(&directive) = directives.get(attempt_index) {
+                            response_transform_directive = directive;
+                        }
                         let mut aggregator =
                             crate::openai_compat::response::SseAggregator::new(None);
                         aggregator.push(&event);
@@ -6214,7 +6223,14 @@ impl Lifecycle {
                         }
                         compat_response_plan = None;
                     }
-                    Err(crate::openai_compat::chat::ChatSseMergeError::Truncated) => {
+                    Err(crate::openai_compat::chat::ChatSseMergeError::Truncated {
+                        attempt_index,
+                    }) => {
+                        if let Some(directive) =
+                            attempt_index.and_then(|idx| directives.get(idx).copied())
+                        {
+                            response_transform_directive = directive;
+                        }
                         response = provider_error_response(
                             request_capability,
                             StatusCode::BAD_GATEWAY,

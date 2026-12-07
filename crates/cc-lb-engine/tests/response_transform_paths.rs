@@ -6389,7 +6389,7 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
     let merged_dispatch = Arc::new(QueueDispatch {
         responses: Mutex::new(std::collections::VecDeque::from([
             (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
-            (StatusCode::OK, sse_hdrs, ok_sse),
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
         ])),
     });
     let merged_lifecycle = make_fanout_lifecycle(
@@ -6409,5 +6409,38 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         merged_transform.seen_bodies().len(),
         1,
         "Mixed Bypass + Default on merged fanout must retain Default and invoke transform_response"
+    );
+
+    // 3. Attempt 1 returns HTTP 200 SSE completed (Default); attempt 2 returns HTTP 200 SSE response.failed (Bypass) -> relayed JSON error must bypass hook.
+    let failed_sse = Bytes::from_static(
+        b"event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\",\"message\":\"fanout sse failure\"}}}\n\n",
+    );
+    let sse_err_transform = Arc::new(BufferedToolNameTransform::default());
+    let sse_err_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse),
+            (StatusCode::OK, sse_hdrs, failed_sse),
+        ])),
+    });
+    let sse_err_lifecycle = make_fanout_lifecycle(
+        sse_err_transform.clone(),
+        [
+            ResponseTransformDirective::Default,
+            ResponseTransformDirective::Bypass,
+        ],
+        sse_err_dispatch,
+    );
+    let sse_err_resp = handle_authenticated(&sse_err_lifecycle, build_chat_req())
+        .await
+        .expect("fanout sse failed response");
+    let (sse_err_status, _headers, sse_err_body) = collect_body(sse_err_resp).await;
+    assert!(
+        !sse_err_status.is_success(),
+        "expected error status, got {sse_err_status}"
+    );
+    assert!(
+        sse_err_transform.seen_bodies().is_empty(),
+        "Bypass on HTTP 200 SSE response.failed attempt must skip transform_response hook: body={}",
+        String::from_utf8_lossy(&sse_err_body)
     );
 }

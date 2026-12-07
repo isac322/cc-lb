@@ -24,28 +24,28 @@ runs:
         trap 'rm -rf "$tmp_idx"' EXIT
 
         readarray -t release_crates < <(python3 - <<'PY'
-import sys
-import tomllib
+        import sys
+        import tomllib
 
-with open("release-plz.toml", "rb") as f:
-    data = tomllib.load(f)
+        with open("release-plz.toml", "rb") as f:
+            data = tomllib.load(f)
 
-crates = []
-for pkg in data.get("package", []):
-    if not isinstance(pkg, dict):
-        sys.exit("Invalid [[package]] table in release-plz.toml")
-    if pkg.get("release") is True:
-        name = pkg.get("name")
-        if not isinstance(name, str) or not name:
-            sys.exit("Invalid package name in release-plz.toml")
-        crates.append(name)
+        crates = []
+        for pkg in data.get("package", []):
+            if not isinstance(pkg, dict):
+                sys.exit("Invalid [[package]] table in release-plz.toml")
+            if pkg.get("release") is True:
+                name = pkg.get("name")
+                if not isinstance(name, str) or not name:
+                    sys.exit("Invalid package name in release-plz.toml")
+                crates.append(name)
 
-if not crates:
-    sys.exit("No release = true crates found in release-plz.toml")
+        if not crates:
+            sys.exit("No release = true crates found in release-plz.toml")
 
-for crate in crates:
-    print(crate)
-PY
+        for crate in crates:
+            print(crate)
+        PY
         )
 
         pids=()
