@@ -5,11 +5,11 @@ use cc_lb_plugin_wire::metadata::HookMetadata;
 use cc_lb_storage_api::{
     BUILTIN_SUBSCRIPTION_PREFERENCE_ID, BUILTIN_SUBSCRIPTION_PREFERENCE_SHA256,
     DefaultPrincipalPluginChainEntry, DefaultPrincipalPluginChainEntryInput,
-    DefaultPrincipalPluginChainPositionInput, MAX_WASM_BLOB_BYTES, PluginChainConflictReason,
-    PluginChainEntry, PluginChainEntryInput, PluginRegistryStore, PluginSlotKind,
-    ReplaceDefaultPrincipalShapeInput, StorageError, StorageResult, WasmBlob, WasmBlobRecord,
-    WasmRegistryCascadeDelete, WasmRegistryEntry, WasmRegistryEntryInput, WasmRegistryReference,
-    WasmRegistryReferenceFingerprint, WasmRegistryReferences,
+    DefaultPrincipalPluginChainPositionInput, MAX_ROUTER_CHAIN_DEPTH, MAX_WASM_BLOB_BYTES,
+    PluginChainConflictReason, PluginChainEntry, PluginChainEntryInput, PluginRegistryStore,
+    PluginSlotKind, ReplaceDefaultPrincipalShapeInput, StorageError, StorageResult, WasmBlob,
+    WasmBlobRecord, WasmRegistryCascadeDelete, WasmRegistryEntry, WasmRegistryEntryInput,
+    WasmRegistryReference, WasmRegistryReferenceFingerprint, WasmRegistryReferences,
     sparse_order::{self, ChainInsertPosition},
     validate_identifier,
 };
@@ -238,6 +238,27 @@ impl PluginRegistryStore for SqliteStorage {
             return Err(StorageError::StalePluginRegistryRevision {
                 current: current.revision,
             });
+        }
+
+        let default_slots: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT slot FROM default_principal_plugin_chains_v1 WHERE wasm_registry_id = ?",
+        )
+        .bind(current.id.to_string())
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        for referenced_slot in default_slots {
+            let Some(parsed_slot) = PluginSlotKind::parse(&referenced_slot) else {
+                continue;
+            };
+            if !input.supported_slots.contains(&parsed_slot) {
+                return Err(StorageError::Conflict {
+                    message: format!(
+                        "cannot remove slot `{}` referenced by default principal plugin chain",
+                        parsed_slot.as_str()
+                    ),
+                });
+            }
         }
 
         sqlx::query(
@@ -674,14 +695,13 @@ impl PluginRegistryStore for SqliteStorage {
         cc_lb_storage_api::validate_plugin_chain_config(&input.config)?;
         let expected = input.validated_expected()?;
         let mut tx = self.begin_immediate().await?;
-        if let Some(wasm_registry_id) = input.wasm_registry_id
-            && sha_for_registry_id_in_tx(&mut tx, wasm_registry_id)
-                .await?
-                .is_none()
-        {
-            return Err(StorageError::PluginRegistryConflict {
-                message: "unknown plugin registry entry".to_owned(),
-            });
+        if let Some(wasm_registry_id) = input.wasm_registry_id {
+            verify_default_registry_entry_and_slot_in_tx(
+                &mut tx,
+                wasm_registry_id,
+                PluginSlotKind::Shape,
+            )
+            .await?;
         }
         let existing_rows = sqlx::query(
             "SELECT * FROM default_principal_plugin_chains_v1 WHERE slot = ? ORDER BY id ASC",
@@ -1254,6 +1274,38 @@ enum DefaultOrderSpec {
     Position(Option<ChainInsertPosition>),
 }
 
+async fn verify_default_registry_entry_and_slot_in_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    wasm_registry_id: Uuid,
+    slot: PluginSlotKind,
+) -> StorageResult<()> {
+    if sha_for_registry_id_in_tx(tx, wasm_registry_id)
+        .await?
+        .is_none()
+    {
+        return Err(StorageError::PluginRegistryConflict {
+            message: "unknown plugin registry entry".to_owned(),
+        });
+    }
+    let supported = if wasm_registry_id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+        vec![PluginSlotKind::Router]
+    } else {
+        let slots_json: String =
+            sqlx::query_scalar("SELECT supported_slots FROM wasm_registry_v2 WHERE id = ?")
+                .bind(wasm_registry_id.to_string())
+                .fetch_one(&mut **tx)
+                .await
+                .map_err(map_sqlx_error)?;
+        slots_from_json(&slots_json)?
+    };
+    if !supported.contains(&slot) {
+        return Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::UnsupportedSlot,
+        });
+    }
+    Ok(())
+}
+
 async fn insert_default_principal_chain_entry_impl(
     storage: &SqliteStorage,
     slot: PluginSlotKind,
@@ -1263,14 +1315,7 @@ async fn insert_default_principal_chain_entry_impl(
 ) -> StorageResult<DefaultPrincipalPluginChainEntry> {
     cc_lb_storage_api::validate_plugin_chain_config(&config)?;
     let mut tx = storage.begin_immediate().await?;
-    if sha_for_registry_id_in_tx(&mut tx, wasm_registry_id)
-        .await?
-        .is_none()
-    {
-        return Err(StorageError::PluginRegistryConflict {
-            message: "unknown plugin registry entry".to_owned(),
-        });
-    }
+    verify_default_registry_entry_and_slot_in_tx(&mut tx, wasm_registry_id, slot).await?;
     if is_singleton_slot(slot)
         && let Some(existing_entry_id) = sqlx::query_scalar::<_, String>(
             "SELECT id FROM default_principal_plugin_chains_v1 WHERE slot = ? ORDER BY id ASC LIMIT 1",
@@ -1285,6 +1330,23 @@ async fn insert_default_principal_chain_entry_impl(
                 existing_entry_id: parse_uuid(&existing_entry_id, "default_principal_plugin_chain.id")?,
             },
         });
+    }
+    if slot == PluginSlotKind::Router && wasm_registry_id != BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+        let depth: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM default_principal_plugin_chains_v1 WHERE slot = ? AND wasm_registry_id != ?",
+        )
+        .bind(slot.as_str())
+        .bind(BUILTIN_SUBSCRIPTION_PREFERENCE_ID.to_string())
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        if usize::try_from(depth).unwrap_or(usize::MAX) >= MAX_ROUTER_CHAIN_DEPTH {
+            return Err(StorageError::PluginChainConflict {
+                reason: PluginChainConflictReason::RouterDepthExceeded {
+                    max_depth: MAX_ROUTER_CHAIN_DEPTH,
+                },
+            });
+        }
     }
     let order = match order_spec {
         DefaultOrderSpec::Fixed(order) => order,

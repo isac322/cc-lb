@@ -122,11 +122,21 @@ struct InsertDefaultChainBody {
     position: Option<Position>,
 }
 
+fn deserialize_present_nullable_uuid<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<Uuid>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct ReplaceDefaultShapeBody {
     expected_entry_id: Option<Uuid>,
     expected_revision: Option<u64>,
-    wasm_registry_id: Option<Uuid>,
+    #[serde(default, deserialize_with = "deserialize_present_nullable_uuid")]
+    wasm_registry_id: Option<Option<Uuid>>,
     config: Option<Value>,
 }
 
@@ -837,6 +847,12 @@ async fn insert_default_chain(
         Ok(entry) => {
             let state = state.clone();
             let post_commit_tracker = state.post_commit_tracker.clone();
+            let audit_event_payload = json!({
+                "operation": "insert",
+                "slot": slot.as_str(),
+                "entry_id": entry.id,
+                "wasm_registry_id": entry.wasm_registry_id,
+            });
             finish_after_commit(&post_commit_tracker, async move {
                 let payload = AuditPayload::DefaultPrincipalPluginChainUpdate {
                     slots_changed: vec![slot.as_str()],
@@ -857,7 +873,7 @@ async fn insert_default_chain(
                         target_upstream: None,
                         api_key_id: None,
                         status: StatusCode::CREATED.as_u16(),
-                        payload: None,
+                        payload: Some(audit_event_payload),
                     },
                 )
                 .await
@@ -888,6 +904,12 @@ async fn insert_default_chain(
             reason: PluginChainConflictReason::InvalidOrderGap,
         }) => invalid_order(),
         Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::RouterDepthExceeded { max_depth },
+        }) => router_depth_exceeded(max_depth),
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::UnsupportedSlot,
+        }) => unsupported_slot_conflict(slot),
+        Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) if slot == PluginSlotKind::Shape => slot_singleton(existing_entry_id),
         Err(error) => storage_error(error),
@@ -902,10 +924,13 @@ async fn replace_default_shape(
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
+    let Some(wasm_registry_id) = body.wasm_registry_id else {
+        return error(StatusCode::BAD_REQUEST, "missing_wasm_registry_id");
+    };
     if body.expected_entry_id.is_some() != body.expected_revision.is_some() {
         return error(StatusCode::BAD_REQUEST, "invalid_replace_precondition");
     }
-    let audit_metadata = match body.wasm_registry_id {
+    let audit_metadata = match wasm_registry_id {
         Some(wasm_registry_id) => match storage.get_registry_entry_by_id(wasm_registry_id).await {
             Ok(Some(entry)) => {
                 if !entry.supported_slots.contains(&PluginSlotKind::Shape) {
@@ -922,16 +947,30 @@ async fn replace_default_shape(
     if let Err(err) = validate_plugin_chain_config(&config) {
         return storage_error(err);
     }
+    let operation = if wasm_registry_id.is_none() {
+        "clear"
+    } else if body.expected_entry_id.is_some() {
+        "replace"
+    } else {
+        "set"
+    };
     let input = ReplaceDefaultPrincipalShapeInput {
         expected_entry_id: body.expected_entry_id,
         expected_revision: body.expected_revision,
-        wasm_registry_id: body.wasm_registry_id,
+        wasm_registry_id,
         config,
     };
     match storage.replace_default_principal_shape(input).await {
         Ok(entry) => {
             let state = state.clone();
             let post_commit_tracker = state.post_commit_tracker.clone();
+            let audit_event_payload = json!({
+                "operation": operation,
+                "slot": PluginSlotKind::Shape.as_str(),
+                "previous_entry_id": body.expected_entry_id,
+                "entry_id": entry.as_ref().map(|item| item.id),
+                "wasm_registry_id": entry.as_ref().map(|item| item.wasm_registry_id),
+            });
             finish_after_commit(&post_commit_tracker, async move {
                 let payload = AuditPayload::DefaultPrincipalPluginChainUpdate {
                     slots_changed: vec![PluginSlotKind::Shape.as_str()],
@@ -952,7 +991,7 @@ async fn replace_default_shape(
                         target_upstream: None,
                         api_key_id: None,
                         status: StatusCode::OK.as_u16(),
-                        payload: None,
+                        payload: Some(audit_event_payload),
                     },
                 )
                 .await
@@ -975,6 +1014,9 @@ async fn replace_default_shape(
             .await
         }
         Err(StorageError::StalePluginChainRevision { current }) => stale_revision(current),
+        Err(StorageError::PluginChainConflict {
+            reason: PluginChainConflictReason::UnsupportedSlot,
+        }) => unsupported_slot_conflict(PluginSlotKind::Shape),
         Err(StorageError::PluginChainConflict {
             reason: PluginChainConflictReason::SlotIsSingleton { existing_entry_id },
         }) => slot_singleton(existing_entry_id),
@@ -1036,6 +1078,11 @@ async fn reorder_default_chain(
             let state = state.clone();
             let post_commit_tracker = state.post_commit_tracker.clone();
             let storage_handle = Arc::clone(&storage_handle);
+            let audit_event_payload = json!({
+                "operation": "reorder",
+                "slot": slot.as_str(),
+                "entry_ids": entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
+            });
             finish_after_commit(&post_commit_tracker, async move {
                 let audit_metadata = match entries.first() {
                     Some(first) => {
@@ -1070,7 +1117,7 @@ async fn reorder_default_chain(
                         target_upstream: None,
                         api_key_id: None,
                         status: StatusCode::OK.as_u16(),
-                        payload: None,
+                        payload: Some(audit_event_payload),
                     },
                 )
                 .await
@@ -1114,6 +1161,12 @@ async fn delete_default_chain(
             let state = state.clone();
             let post_commit_tracker = state.post_commit_tracker.clone();
             let storage_handle = Arc::clone(&storage_handle);
+            let audit_event_payload = json!({
+                "operation": "delete",
+                "slot": entry.slot.as_str(),
+                "entry_id": entry.id,
+                "wasm_registry_id": entry.wasm_registry_id,
+            });
             finish_after_commit(&post_commit_tracker, async move {
                 let audit_metadata = match fetch_plugin_chain_audit_metadata(
                     &*storage_handle,
@@ -1143,7 +1196,7 @@ async fn delete_default_chain(
                         target_upstream: None,
                         api_key_id: None,
                         status: StatusCode::NO_CONTENT.as_u16(),
-                        payload: None,
+                        payload: Some(audit_event_payload),
                     },
                 )
                 .await
@@ -1680,6 +1733,28 @@ fn unsupported_slot(plugin_name: &str, slot: PluginSlotKind) -> axum::response::
             "error": "unsupported_slot",
             "plugin_name": plugin_name,
             "slot": slot.as_str(),
+        })),
+    )
+        .into_response()
+}
+
+fn unsupported_slot_conflict(slot: PluginSlotKind) -> axum::response::Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
+            "error": "unsupported_slot",
+            "slot": slot.as_str(),
+        })),
+    )
+        .into_response()
+}
+
+fn router_depth_exceeded(max_depth: usize) -> axum::response::Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "router_chain_depth_exceeded",
+            "max_depth": max_depth,
         })),
     )
         .into_response()

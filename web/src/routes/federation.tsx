@@ -2035,8 +2035,18 @@ export function FederationPage() {
                       action: undefined,
                       tab: 'defaults',
                     }}
-                    onClick={() => setRuleModalSession(null)}
-                    className={SECTION_LINK_CLASS}
+                    aria-disabled={rulePending || undefined}
+                    onClick={(e) => {
+                      if (rulePending) {
+                        e.preventDefault();
+                        return;
+                      }
+                      setRuleModalSession(null);
+                    }}
+                    className={cx(
+                      SECTION_LINK_CLASS,
+                      rulePending && 'control-disabled',
+                    )}
                   >
                     <span>Edit defaults</span>
                     <ArrowUpRight className="size-3.5" aria-hidden="true" />

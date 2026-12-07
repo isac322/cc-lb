@@ -1484,4 +1484,67 @@ async fn default_chains_atomic_shape_replace_bounds_and_concurrency() {
     assert_eq!(s1, StatusCode::CREATED);
     assert_eq!(s2, StatusCode::CREATED);
     assert_ne!(b1["order"], b2["order"]);
+
+    // 4. PUT /default-chains/shape requires explicit wasm_registry_id (missing field -> 400).
+    let (missing_field_status, _, missing_field_body) = request_json(
+        app.clone(),
+        "PUT",
+        "/admin/v1/plugins/default-chains/shape",
+        Some(json!({
+            "expected_entry_id": null,
+            "expected_revision": null
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(missing_field_status, StatusCode::BAD_REQUEST);
+    assert_eq!(missing_field_body["error"], "missing_wasm_registry_id");
+
+    // 5. Enforces MAX_ROUTER_CHAIN_DEPTH = 16 non-builtin filters while still keeping builtin.
+    let existing_router = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await
+        .unwrap();
+    let current_non_builtin = existing_router
+        .iter()
+        .filter(|e| e.wasm_registry_id != BUILTIN_SUBSCRIPTION_PREFERENCE_ID)
+        .count();
+    let max_depth = cc_lb_storage_api::MAX_ROUTER_CHAIN_DEPTH;
+    for idx in current_non_builtin..max_depth {
+        let plugin = seed_registry_with_slots(
+            &storage,
+            210 + idx as u8,
+            &format!("router-cap-{idx}"),
+            vec![PluginSlotKind::Router],
+        )
+        .await;
+        let (st, _, _) = request_json(
+            app.clone(),
+            "POST",
+            "/admin/v1/plugins/default-chains",
+            Some(json!({
+                "slot": "router",
+                "wasm_registry_id": plugin.id,
+                "position": "last"
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+    }
+    let (overflow_status, _, overflow_body) = request_json(
+        app,
+        "POST",
+        "/admin/v1/plugins/default-chains",
+        Some(json!({
+            "slot": "router",
+            "wasm_registry_id": router_a.id,
+            "position": "last"
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(overflow_status, StatusCode::CONFLICT);
+    assert_eq!(overflow_body["error"], "router_chain_depth_exceeded");
+    assert_eq!(overflow_body["max_depth"], max_depth);
 }

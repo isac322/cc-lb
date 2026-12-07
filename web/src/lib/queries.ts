@@ -1912,6 +1912,25 @@ export function useDeleteChainEntry() {
     onSuccess: () => qc.invalidateQueries({ queryKey: ['plugin-chain'] }),
   });
 }
+function invalidateDefaultPluginChain(qc: QueryClient) {
+  return Promise.all([
+    qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+    qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+    qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+  ]);
+}
+function isDefaultChainStaleError(err: unknown): boolean {
+  if (!(err instanceof ApiError)) return false;
+  if (err.status === 404 || err.status === 409 || err.status === 412) {
+    return true;
+  }
+  return (
+    err.status === 400 &&
+    (err.code === 'entry_not_in_chain' ||
+      err.code === 'unknown_before_entry' ||
+      err.code === 'unknown_after_entry')
+  );
+}
 export function useInsertDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
@@ -1925,22 +1944,9 @@ export function useInsertDefaultChainEntry() {
         '/admin/v1/plugins/default-chains',
         body,
       ),
-    onSuccess: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-      ]),
-    onError: (err) => {
-      if (
-        err instanceof ApiError &&
-        (err.status === 409 || err.status === 412)
-      ) {
-        void Promise.all([
-          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-        ]);
+    onSettled: async (_data, err) => {
+      if (!err || isDefaultChainStaleError(err)) {
+        await invalidateDefaultPluginChain(qc);
       }
     },
   });
@@ -1959,22 +1965,9 @@ export function useReorderDefaultChain() {
         { entries: DefaultPluginChainEntry[] },
         { entries: typeof entries }
       >('/admin/v1/plugins/default-chains/reorder', { entries }),
-    onSuccess: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-      ]),
-    onError: (err) => {
-      if (
-        err instanceof ApiError &&
-        (err.status === 409 || err.status === 412)
-      ) {
-        void Promise.all([
-          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-        ]);
+    onSettled: async (_data, err) => {
+      if (!err || isDefaultChainStaleError(err)) {
+        await invalidateDefaultPluginChain(qc);
       }
     },
   });
@@ -1986,22 +1979,9 @@ export function useDeleteDefaultChainEntry() {
       deleteJson(`/admin/v1/plugins/default-chain-entries/${id}`, {
         ifMatch: revision,
       }),
-    onSuccess: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-      ]),
-    onError: (err) => {
-      if (
-        err instanceof ApiError &&
-        (err.status === 409 || err.status === 412)
-      ) {
-        void Promise.all([
-          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-        ]);
+    onSettled: async (_data, err) => {
+      if (!err || isDefaultChainStaleError(err)) {
+        await invalidateDefaultPluginChain(qc);
       }
     },
   });
@@ -2009,6 +1989,8 @@ export function useDeleteDefaultChainEntry() {
 export function useReplaceDefaultShape() {
   const qc = useQueryClient();
   return useMutation({
+    // DefaultShapeSlotEditor shows its own toast.error for replace failures.
+    meta: { inlineError: true },
     mutationFn: (body: {
       expected_entry_id: string | null;
       expected_revision: number | null;
@@ -2019,22 +2001,9 @@ export function useReplaceDefaultShape() {
         '/admin/v1/plugins/default-chains/shape',
         body,
       ),
-    onSuccess: () =>
-      Promise.all([
-        qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-        qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-        qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-      ]),
-    onError: (err) => {
-      if (
-        err instanceof ApiError &&
-        (err.status === 409 || err.status === 412)
-      ) {
-        void Promise.all([
-          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
-          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
-          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
-        ]);
+    onSettled: async (_data, err) => {
+      if (!err || isDefaultChainStaleError(err)) {
+        await invalidateDefaultPluginChain(qc);
       }
     },
   });

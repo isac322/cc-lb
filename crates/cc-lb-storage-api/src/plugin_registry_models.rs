@@ -162,6 +162,8 @@ pub const MAX_PLUGIN_CHAIN_CLAIM_VALUE_BYTES: usize = 16 * 1024;
 /// Maximum aggregate byte length (keys + projected values) for all claims in
 /// one plugin chain entry config.
 pub const MAX_PLUGIN_CHAIN_CONFIG_TOTAL_BYTES: usize = 32 * 1024;
+/// Maximum number of non-built-in user filters permitted in a router chain.
+pub const MAX_ROUTER_CHAIN_DEPTH: usize = 16;
 
 /// Serializes one JSON claim value into deterministic claim bytes.
 ///

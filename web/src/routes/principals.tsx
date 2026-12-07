@@ -3280,8 +3280,15 @@ function CreatePrincipalModal({
                 action: undefined,
                 tab: 'defaults',
               }}
-              onClick={requestClose}
-              className={SECTION_LINK_CLASS}
+              aria-disabled={creating || undefined}
+              onClick={(e) => {
+                if (creating) {
+                  e.preventDefault();
+                  return;
+                }
+                requestClose();
+              }}
+              className={cx(SECTION_LINK_CLASS, creating && 'control-disabled')}
             >
               <span>Edit defaults</span>
               <ArrowUpRight className="size-3.5" aria-hidden="true" />

@@ -928,7 +928,9 @@ already-pinned sole candidate retains the existing preservation behavior.
 }
 ```
 
-`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from principal plugin-chain bindings, default principal plugin-chain templates, and upstream warmup dialect plugin bindings.
+`RegistryEntryResponse` includes the inspected plugin metadata name, nullable `version`, SHA-256, supported slots, revision, and a live `refcount`. The `refcount` is computed from principal plugin-chain bindings, default principal plugin-chain templates, and upstream warmup dialect plugin bindings. When upgrading a plugin in place, removing a slot still referenced by a default template fails with `409 wasm_upload_conflict`.
+
+`PUT /admin/v1/plugins/default-chains/shape` requires an explicit `wasm_registry_id` field: pass a UUID to set or replace the singleton Shape template, or pass explicit `null` to clear it; omitting the field returns `400 missing_wasm_registry_id`. During a rolling rollout on shared PostgreSQL, deploy all upgraded replicas before editing default principal chains so every provisioning replica reads the same template table.
 
 `GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` plus the concrete chain and warmup resources that currently reference the plugin. Use that fingerprint when intentionally deleting a referenced plugin with `?cascade=references`; stale fingerprints are rejected with `409 references_changed` so operators see a fresh impact list before removing bindings.
 

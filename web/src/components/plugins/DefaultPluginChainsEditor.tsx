@@ -63,7 +63,7 @@ function DefaultShapeRadioCard({
   disabled: boolean;
 }) {
   return (
-    <li role="radio" aria-checked={isActive}>
+    <li>
       <label
         className={cx(
           'flex cursor-pointer items-start gap-3 px-4 py-3.5 transition-colors',
@@ -573,6 +573,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
           <BaseRadioGroup
             className="divide-y divide-row"
             aria-busy={shapeWritePending || undefined}
+            disabled={shapeWritePending}
             name="default-shape-slot"
             onValueChange={(nextValue) => {
               void handleSelect(nextValue === 'none' ? null : nextValue);

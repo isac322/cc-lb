@@ -1,4 +1,8 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import {
+  MutationCache,
+  QueryClient,
+  QueryClientProvider,
+} from '@tanstack/react-query';
 import {
   cleanup,
   fireEvent,
@@ -95,13 +99,24 @@ function makeClient() {
       queries: { retry: false },
       mutations: { retry: false },
     },
+    mutationCache: new MutationCache({
+      onError: (error, _vars, _ctx, mutation) => {
+        if (mutation.options.meta?.inlineError === true) return;
+        if (mutation.options.onError) return;
+        toast.error(error instanceof Error ? error.message : String(error));
+      },
+    }),
   });
 }
 
 let routerEntries: DefaultPluginChainEntry[] = [];
 let shapeEntries: DefaultPluginChainEntry[] = [];
 let nextUndoError: { status: number; body: unknown } | null = null;
+let nextRouterReorderError: { status: number; body: unknown } | null = null;
+let nextRouterDeleteError: { status: number; body: unknown } | null = null;
 let nextShapeReplaceError: { status: number; body: unknown } | null = null;
+let shapeGetDeferred: { promise: Promise<void>; resolve: () => void } | null =
+  null;
 const recordedCalls: Array<{
   url: string;
   method: string;
@@ -125,7 +140,10 @@ function headerValue(headers: HeadersInit | undefined, name: string) {
 beforeEach(() => {
   recordedCalls.length = 0;
   nextUndoError = null;
+  nextRouterReorderError = null;
+  nextRouterDeleteError = null;
   nextShapeReplaceError = null;
+  shapeGetDeferred = null;
   vi.clearAllMocks();
   routerEntries = [
     {
@@ -173,6 +191,11 @@ beforeEach(() => {
         url === '/admin/v1/plugins/default-chains?slot=shape' &&
         method === 'GET'
       ) {
+        if (shapeGetDeferred) {
+          const gate = shapeGetDeferred;
+          shapeGetDeferred = null;
+          await gate.promise;
+        }
         return makeResponse({ entries: shapeEntries });
       }
       if (url === '/admin/v1/plugins/default-chains' && method === 'POST') {
@@ -276,6 +299,11 @@ beforeEach(() => {
         url === '/admin/v1/plugins/default-chains/reorder' &&
         method === 'POST'
       ) {
+        if (nextRouterReorderError) {
+          const err = nextRouterReorderError;
+          nextRouterReorderError = null;
+          return makeResponse(err.body, err.status);
+        }
         const req = body as {
           entries: Array<{
             id: string;
@@ -300,6 +328,11 @@ beforeEach(() => {
         url.startsWith('/admin/v1/plugins/default-chain-entries/') &&
         method === 'DELETE'
       ) {
+        if (nextRouterDeleteError) {
+          const err = nextRouterDeleteError;
+          nextRouterDeleteError = null;
+          return makeResponse(err.body, err.status);
+        }
         const id = url.split('/').pop() ?? '';
         routerEntries = routerEntries.filter((e) => e.id !== id);
         shapeEntries = shapeEntries.filter((e) => e.id !== id);
@@ -446,6 +479,13 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
     config: {},
     revision: 3,
   };
+  let resolveDeferred!: () => void;
+  shapeGetDeferred = {
+    promise: new Promise<void>((resolve) => {
+      resolveDeferred = resolve;
+    }),
+    resolve: () => resolveDeferred(),
+  };
   nextShapeReplaceError = { status: 412, body: { error: 'stale_revision' } };
   shapeEntries = [serverUpdatedEntry];
   const shapeGetCountBefore = recordedCalls.filter(
@@ -457,13 +497,39 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
   fireEvent.click(noneRadio);
 
   await waitFor(() => {
-    expect(toast.error).toHaveBeenCalled();
     const shapeGetCountAfter = recordedCalls.filter(
       (c) =>
         c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
         c.method === 'GET',
     ).length;
     expect(shapeGetCountAfter).toBeGreaterThan(shapeGetCountBefore);
+  });
+  // While the recovery GET is still in flight, Shape controls stay disabled and ignore clicks.
+  const putCountBefore = recordedCalls.filter(
+    (c) =>
+      c.url === '/admin/v1/plugins/default-chains/shape' && c.method === 'PUT',
+  ).length;
+  const radioGroup = within(shapeSection).getByRole('radiogroup');
+  expect(radioGroup.getAttribute('aria-busy')).toBe('true');
+  for (const radio of within(shapeSection).getAllByRole('radio')) {
+    expect(radio.hasAttribute('data-disabled')).toBe(true);
+  }
+  fireEvent.click(noneRadio);
+  expect(
+    recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains/shape' &&
+        c.method === 'PUT',
+    ).length,
+  ).toBe(putCountBefore);
+
+  resolveDeferred();
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalled();
+    expect(radioGroup.getAttribute('aria-busy')).toBeNull();
+    for (const radio of within(shapeSection).getAllByRole('radio')) {
+      expect(radio.hasAttribute('data-disabled')).toBe(false);
+    }
   });
   expect(shapeEntries).toHaveLength(1);
 
@@ -624,4 +690,91 @@ test('renders DefaultPluginChainsSummary and PluginDetail default template refer
     name: 'New principal defaults',
   });
   expect(templateLink.getAttribute('href')).toBe('/plugins?tab=defaults');
+});
+
+test('surfaces global errors on Router write failure and refreshes on concurrent removal', async () => {
+  routerEntries = [
+    {
+      id: 'default-r1',
+      slot: 'router',
+      order: 100,
+      wasm_registry_id: SUB_PREF.id,
+      config: {},
+      revision: 0,
+    },
+    {
+      id: 'default-r2',
+      slot: 'router',
+      order: 200,
+      wasm_registry_id: CACHE_AWARE.id,
+      config: {},
+      revision: 0,
+    },
+  ];
+  const client = makeClient();
+  render(
+    <QueryClientProvider client={client}>
+      <DefaultPluginChainsEditor />
+    </QueryClientProvider>,
+  );
+
+  await screen.findByText('cache-aware-router');
+
+  // Reorder rejected with 400 entry_not_in_chain: surfaces toast.error AND refetches router list.
+  const getsBeforeReorder = recordedCalls.filter(
+    (c) =>
+      c.url === '/admin/v1/plugins/default-chains?slot=router' &&
+      c.method === 'GET',
+  ).length;
+  nextRouterReorderError = {
+    status: 400,
+    body: { error: 'entry_not_in_chain' },
+  };
+  routerEntries = routerEntries.slice(0, 1);
+
+  const upButtons = screen.getAllByRole('button', { name: 'Move filter up' });
+  const secondUp = upButtons[1];
+  expect(secondUp).toBeTruthy();
+  if (secondUp) fireEvent.click(secondUp);
+
+  await waitFor(() => {
+    expect(toast.error).toHaveBeenCalled();
+    const getsAfterReorder = recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains?slot=router' &&
+        c.method === 'GET',
+    ).length;
+    expect(getsAfterReorder).toBeGreaterThan(getsBeforeReorder);
+  });
+  await waitFor(() => {
+    expect(screen.queryByText('cache-aware-router')).toBeNull();
+  });
+
+  // Delete rejected with 404 unknown_default_plugin_chain_entry: surfaces toast.error AND refetches.
+  const getsBeforeDelete = recordedCalls.filter(
+    (c) =>
+      c.url === '/admin/v1/plugins/default-chains?slot=router' &&
+      c.method === 'GET',
+  ).length;
+  nextRouterDeleteError = {
+    status: 404,
+    body: { error: 'unknown_default_plugin_chain_entry' },
+  };
+  routerEntries = [];
+
+  const removeBtn = screen.getByRole('button', { name: 'Remove filter' });
+  fireEvent.click(removeBtn);
+
+  await waitFor(() => {
+    expect(vi.mocked(toast.error).mock.calls.length).toBeGreaterThanOrEqual(2);
+    const getsAfterDelete = recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains?slot=router' &&
+        c.method === 'GET',
+    ).length;
+    expect(getsAfterDelete).toBeGreaterThan(getsBeforeDelete);
+  });
+  await waitFor(() => {
+    expect(screen.queryByText('subscription-preference')).toBeNull();
+  });
 });
