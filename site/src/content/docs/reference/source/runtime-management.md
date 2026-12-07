@@ -904,18 +904,18 @@ already-pinned sole candidate retains the existing preservation behavior.
 | GET | `/admin/v1/plugins/registry/{id}/references` | Bearer | None | RegistryReferencesResponse | `unknown_registry_entry` |
 | PATCH | `/admin/v1/plugins/registry/{id}` | Bearer | PatchRegistryBody | RegistryEntryResponse | `stale_revision` |
 | DELETE | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | None | None | `referenced_by`, `stale_revision` |
-| DELETE | `/admin/v1/plugins/registry/{id}?cascade=references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision`, `audit_metadata_read_failed`, `audit_write_failed` |
+| DELETE | `/admin/v1/plugins/registry/{id}?cascade=references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
 | GET | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | None | ChainListResponse | None |
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | InsertChainBody | PluginChainEntry | `conflict` |
-| POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision`, `audit_metadata_read_failed` |
+| POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision` |
 | GET | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | PluginChainEntry | `unknown_plugin_chain_entry` |
-| DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision`, `audit_metadata_read_failed` |
+| DELETE | `/admin/v1/plugin-chain-entries/{id}` | Bearer | None | None | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chains?slot={slot}` | Bearer | None | DefaultChainListResponse | None |
 | POST | `/admin/v1/plugins/default-chains` | Bearer | InsertDefaultChainBody | DefaultPrincipalPluginChainEntry | `duplicate_builtin_entry`, `router_chain_depth_exceeded`, `slot_singleton`, `unsupported_slot`, `unknown_registry_entry`, `conflict` |
 | PUT | `/admin/v1/plugins/default-chains/shape` | Bearer | ReplaceDefaultShapeBody | DefaultShapeReplaceResponse | `missing_wasm_registry_id`, `invalid_replace_precondition`, `unsupported_slot`, `unknown_registry_entry`, `slot_singleton`, `storage_conflict`, `stale_revision` |
-| POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision`, `audit_metadata_read_failed` |
+| POST | `/admin/v1/plugins/default-chains/reorder` | Bearer | ReorderBody | DefaultChainListResponse | `stale_revision` |
 | GET | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer | None | DefaultPrincipalPluginChainEntry | `unknown_default_plugin_chain_entry` |
-| DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision`, `audit_metadata_read_failed` |
+| DELETE | `/admin/v1/plugins/default-chain-entries/{id}` | Bearer + `If-Match` | None | None | `stale_revision` |
 
 #### InsertChainBody
 

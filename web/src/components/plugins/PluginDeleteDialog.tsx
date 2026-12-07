@@ -1,9 +1,5 @@
 import { toast } from 'sonner';
-import {
-  isCommittedWriteAuditError,
-  useDeletePlugin,
-  usePluginReferences,
-} from '../../lib/queries';
+import { useDeletePlugin, usePluginReferences } from '../../lib/queries';
 import { ConfirmDialog, Skeleton } from '../ui/primitives';
 
 export function PluginDeleteDialog({
@@ -123,15 +119,8 @@ export function PluginDeleteDialog({
             cascade,
             referenceFingerprint,
           });
-        } catch (err) {
+        } catch {
           // The shared MutationCache owns the error toast.
-          if (isCommittedWriteAuditError(err)) {
-            if (onDeleted) {
-              onDeleted();
-            } else {
-              onClose();
-            }
-          }
           return;
         }
         toast.success('Plugin deleted');

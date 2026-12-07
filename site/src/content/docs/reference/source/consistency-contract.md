@@ -56,14 +56,7 @@ A few other failures after the commit also attempt a serving-view rebuild before
 - `PUT`/`PATCH /admin/v1/upstreams/{id}`, when seeding a warmup bootstrap job fails.
 - `POST /admin/v1/upstreams/{id}/oauth/complete`, when seeding the refresh or warmup jobs fails.
 - `POST /admin/v1/upstreams/from-oauth-draft`, when deleting the PKCE flow row fails after the upstream and its metadata are stored.
-
-For the plugin routes below, if a storage read for audit metadata fails after the domain write has already committed, the handler attempts a serving-view rebuild and then returns `500` with `{"error": "audit_metadata_read_failed"}`. Because the change is already committed, clients must read current state with `GET` before retrying:
-
-- `DELETE /admin/v1/plugins/registry/{id}` (`?cascade=references`)
-- `DELETE /admin/v1/plugin-chain-entries/{id}`
-- `POST /admin/v1/principals/{principal_id}/plugin-chain/reorder`
-- `POST /admin/v1/plugins/default-chains/reorder`
-- `DELETE /admin/v1/plugins/default-chain-entries/{id}`
+- `DELETE /admin/v1/plugins/registry/{id}`, `DELETE /admin/v1/plugin-chain-entries/{id}`, `POST /admin/v1/principals/{principal_id}/plugin-chain/reorder`, `DELETE /admin/v1/plugins/default-chain-entries/{id}`, and `POST /admin/v1/plugins/default-chains/reorder`, when a storage read that follows the commit fails.
 
 Most handlers audit only the success path. Validation and storage errors return early without an audit row. Three routes audit both the success and the failure of their main operation:
 
@@ -97,11 +90,9 @@ Optimistic concurrency: principal, upstream, plugin registry, and plugin chain r
 | `POST /admin/v1/principals/{id}/keys/{key_id}/revoke` | Committed | After state | Not rebuilt (serving replica evicts `KeyStore` positive cache synchronously; Postgres peers invalidate immediately on `cclb_managed_key_changed`) |
 | `POST /admin/v1/upstreams`; `PUT`, `PATCH`, `DELETE /admin/v1/upstreams/{id}`; `DELETE /admin/v1/upstreams/{id}/warmup-dialect-plugin` | Committed (an update that turns warmup on for an OAuth upstream also enqueues one warmup job per lane the credential supports) | After state | Rebuilt |
 | `POST /admin/v1/upstreams/from-oauth-draft`; `POST /admin/v1/upstreams/{id}/oauth/complete` | Committed, and refresh/warmup jobs enqueued as applicable; for `from-oauth-draft`, a failed onboarding step triggers a hard delete that can itself fail | After state | Rebuilt |
-| `POST /admin/v1/principals/{principal_id}/plugin-chain` | Committed | After state | Rebuilt |
-| `POST /admin/v1/principals/{principal_id}/plugin-chain/reorder`; `DELETE /admin/v1/plugin-chain-entries/{id}` | Committed | After state (metadata read failure returns `500 audit_metadata_read_failed`) | Rebuilt |
-| `POST /admin/v1/plugins/default-chains`; `PUT /admin/v1/plugins/default-chains/shape` | Committed | After state | Rebuilt |
-| `POST /admin/v1/plugins/default-chains/reorder`; `DELETE /admin/v1/plugins/default-chain-entries/{id}` | Committed | After state (metadata read failure returns `500 audit_metadata_read_failed`) | Rebuilt |
-| `DELETE /admin/v1/plugins/registry/{id}`; `POST /admin/v1/plugins/wasm` | Committed | After state (`?cascade=references` metadata read failure returns `500 audit_metadata_read_failed`; upload audits failures of the upload itself, not its prechecks) | Rebuilt |
+| `POST /admin/v1/principals/{principal_id}/plugin-chain`, `/reorder`; `DELETE /admin/v1/plugin-chain-entries/{id}` | Committed | After state | Rebuilt |
+| `POST /admin/v1/plugins/default-chains`, `/reorder`; `PUT /admin/v1/plugins/default-chains/shape`; `DELETE /admin/v1/plugins/default-chain-entries/{id}` | Committed | After state | Rebuilt |
+| `DELETE /admin/v1/plugins/registry/{id}`; `POST /admin/v1/plugins/wasm` | Committed | After state (upload audits failures of the upload itself, not its prechecks) | Rebuilt |
 | `PATCH /admin/v1/plugins/registry/{id}` | Committed | After state | Rebuilt |
 | `POST /admin/v1/plugins/wasm/gc` | Reported blobs deleted from storage; cache-file deletion is best-effort | One summary row after the deletion loop, also when nothing was removed; a deletion error returns before that audit write | Not rebuilt |
 | `POST /admin/v1/oauth/draft/start`, `/admin/v1/oauth/draft/complete`; `POST /admin/v1/upstreams/{id}/oauth/start` | PKCE flow row committed | After state | Not rebuilt |

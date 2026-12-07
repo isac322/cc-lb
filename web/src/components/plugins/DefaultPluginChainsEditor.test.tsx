@@ -1,6 +1,5 @@
 import {
   MutationCache,
-  onlineManager,
   QueryClient,
   QueryClientProvider,
 } from '@tanstack/react-query';
@@ -27,12 +26,10 @@ vi.mock('sonner', () => ({
 
 import { toast } from 'sonner';
 import type { DefaultPluginChainEntry, PluginEntry } from '../../lib/queries';
-import { useDeletePlugin } from '../../lib/queries';
 import {
   DefaultPluginChainsEditor,
   DefaultPluginChainsSummary,
 } from './DefaultPluginChainsEditor';
-import { PluginDeleteDialog } from './PluginDeleteDialog';
 import { PluginDetail } from './PluginDetail';
 
 const SUB_PREF: PluginEntry = {
@@ -118,11 +115,6 @@ let nextUndoError: { status: number; body: unknown } | null = null;
 let nextRouterReorderError: { status: number; body: unknown } | null = null;
 let nextRouterDeleteError: { status: number; body: unknown } | null = null;
 let nextShapeReplaceError: { status: number; body: unknown } | null = null;
-let nextShapeGetError: { status: number; body: unknown } | null = null;
-let nextRouterGetError: { status: number; body: unknown } | null = null;
-let routerGetDeferred: { promise: Promise<void>; resolve: () => void } | null =
-  null;
-let nextCascadeError: { status: number; body: unknown } | null = null;
 let shapeGetDeferred: { promise: Promise<void>; resolve: () => void } | null =
   null;
 const recordedCalls: Array<{
@@ -151,10 +143,6 @@ beforeEach(() => {
   nextRouterReorderError = null;
   nextRouterDeleteError = null;
   nextShapeReplaceError = null;
-  nextShapeGetError = null;
-  nextRouterGetError = null;
-  routerGetDeferred = null;
-  nextCascadeError = null;
   shapeGetDeferred = null;
   vi.clearAllMocks();
   routerEntries = [
@@ -197,46 +185,7 @@ beforeEach(() => {
         url === '/admin/v1/plugins/default-chains?slot=router' &&
         method === 'GET'
       ) {
-        if (routerGetDeferred) {
-          const gate = routerGetDeferred;
-          routerGetDeferred = null;
-          await gate.promise;
-        }
-        if (nextRouterGetError) {
-          const err = nextRouterGetError;
-          nextRouterGetError = null;
-          return makeResponse(err.body, err.status);
-        }
         return makeResponse({ entries: routerEntries });
-      }
-      if (
-        url === `/admin/v1/plugins/registry/${CACHE_AWARE.id}/references` &&
-        method === 'GET'
-      ) {
-        return makeResponse({
-          plugin_id: CACHE_AWARE.id,
-          reference_fingerprint: 'fp-cascade',
-          references: [
-            {
-              kind: 'default_principal_plugin_chain',
-              chain_entry_id: 'default-r2',
-              slot: 'router',
-              revision: 0,
-            },
-          ],
-        });
-      }
-      if (
-        url.startsWith('/admin/v1/plugins/registry/') &&
-        url.endsWith('?cascade=references') &&
-        method === 'DELETE'
-      ) {
-        if (nextCascadeError) {
-          const err = nextCascadeError;
-          nextCascadeError = null;
-          return makeResponse(err.body, err.status);
-        }
-        return makeResponse({ references: [] });
       }
       if (
         url === '/admin/v1/plugins/default-chains?slot=shape' &&
@@ -246,11 +195,6 @@ beforeEach(() => {
           const gate = shapeGetDeferred;
           shapeGetDeferred = null;
           await gate.promise;
-        }
-        if (nextShapeGetError) {
-          const err = nextShapeGetError;
-          nextShapeGetError = null;
-          return makeResponse(err.body, err.status);
         }
         return makeResponse({ entries: shapeEntries });
       }
@@ -607,96 +551,6 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
   });
 });
 
-test('keeps Shape writes disabled when conflict refresh GET fails until Retry succeeds', async () => {
-  shapeEntries = [
-    {
-      id: 'default-s1',
-      slot: 'shape',
-      order: 0,
-      wasm_registry_id: MULTI_SLOT.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  const shapeHeading = await screen.findByRole('heading', { name: 'Shape' });
-  const shapeSection = shapeHeading.closest('section');
-  expect(shapeSection).toBeTruthy();
-  if (!shapeSection) return;
-  await within(shapeSection).findAllByText('multi-slot-shaper');
-
-  const serverUpdatedEntry: DefaultPluginChainEntry = {
-    id: 'default-s2',
-    slot: 'shape',
-    order: 0,
-    wasm_registry_id: MULTI_SLOT.id,
-    config: {},
-    revision: 4,
-  };
-  nextShapeReplaceError = { status: 412, body: { error: 'stale_revision' } };
-  nextShapeGetError = { status: 500, body: { error: 'upstream_timeout' } };
-  shapeEntries = [serverUpdatedEntry];
-
-  const noneRadio = within(shapeSection).getByText('None');
-  fireEvent.click(noneRadio);
-
-  await within(shapeSection).findByText(
-    'Could not refresh default shape plugin',
-  );
-  const retryButton = within(shapeSection).getByRole('button', {
-    name: 'Retry',
-  });
-
-  const putCountWhileBlocked = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains/shape' && c.method === 'PUT',
-  ).length;
-  for (const radio of within(shapeSection).getAllByRole('radio')) {
-    expect(radio.hasAttribute('data-disabled')).toBe(true);
-  }
-  fireEvent.click(noneRadio);
-  expect(
-    recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains/shape' &&
-        c.method === 'PUT',
-    ).length,
-  ).toBe(putCountWhileBlocked);
-
-  fireEvent.click(retryButton);
-  await waitFor(() => {
-    expect(
-      within(shapeSection).queryByText(
-        'Could not refresh default shape plugin',
-      ),
-    ).toBeNull();
-    for (const radio of within(shapeSection).getAllByRole('radio')) {
-      expect(radio.hasAttribute('data-disabled')).toBe(false);
-    }
-  });
-
-  fireEvent.click(noneRadio);
-  await waitFor(() => {
-    const putCalls = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains/shape' &&
-        c.method === 'PUT',
-    );
-    expect(putCalls.at(-1)?.body).toEqual({
-      expected_entry_id: serverUpdatedEntry.id,
-      expected_revision: serverUpdatedEntry.revision,
-      wasm_registry_id: null,
-    });
-    expect(shapeEntries).toHaveLength(0);
-  });
-});
-
 function clickLatestToastUndo() {
   const calls = vi.mocked(toast.success).mock.calls;
   const lastCall = calls.at(-1);
@@ -742,7 +596,7 @@ test('restores removed router filter at original neighbor position on Undo and r
     },
   ];
   const client = makeClient();
-  const { unmount } = render(
+  render(
     <QueryClientProvider client={client}>
       <DefaultPluginChainsEditor />
     </QueryClientProvider>,
@@ -798,15 +652,10 @@ test('restores removed router filter at original neighbor position on Undo and r
     );
   });
   nextUndoError = { status: 400, body: { error: 'unknown_after_entry' } };
-  // Simulate switching tabs away from Default chains before invoking the global Undo toast.
-  unmount();
   clickLatestToastUndo();
 
   await waitFor(() => {
-    expect(toast.error).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(toast.error).mock.calls[0]?.[0]).toContain(
-      'Could not restore',
-    );
+    expect(toast.error).toHaveBeenCalled();
   });
 });
 
@@ -928,492 +777,4 @@ test('surfaces global errors on Router write failure and refreshes on concurrent
   await waitFor(() => {
     expect(screen.queryByText('subscription-preference')).toBeNull();
   });
-});
-
-test('refreshes default chains and keeps error toast on 500 audit_write_failed', async () => {
-  shapeEntries = [
-    {
-      id: 'default-s1',
-      slot: 'shape',
-      order: 0,
-      wasm_registry_id: MULTI_SLOT.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  const shapeHeading = await screen.findByRole('heading', { name: 'Shape' });
-  const shapeSection = shapeHeading.closest('section');
-  expect(shapeSection).toBeTruthy();
-  if (!shapeSection) return;
-  await within(shapeSection).findAllByText('multi-slot-shaper');
-
-  // Committed shape clear returns 500 audit_write_failed: keep error toast and refresh GET.
-  const shapeGetsBefore = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
-      c.method === 'GET',
-  ).length;
-  nextShapeReplaceError = {
-    status: 500,
-    body: { error: 'audit_write_failed' },
-  };
-  shapeEntries = [];
-
-  fireEvent.click(within(shapeSection).getByText('None'));
-
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalledTimes(1);
-    const shapeGetsAfter = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
-        c.method === 'GET',
-    ).length;
-    expect(shapeGetsAfter).toBeGreaterThan(shapeGetsBefore);
-  });
-  await waitFor(() => {
-    expect(within(shapeSection).getByText('Active default:')).toBeTruthy();
-    expect(
-      within(shapeSection)
-        .getAllByRole('radio')[0]
-        ?.getAttribute('aria-checked'),
-    ).toBe('true');
-  });
-
-  // Committed Router delete returning 500 audit_write_failed keeps global error toast and refetches.
-  const routerGetsBefore = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-      c.method === 'GET',
-  ).length;
-  nextRouterDeleteError = {
-    status: 500,
-    body: { error: 'audit_write_failed' },
-  };
-  routerEntries = [];
-
-  fireEvent.click(screen.getByRole('button', { name: 'Remove filter' }));
-
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalledTimes(2);
-    const routerGetsAfter = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-        c.method === 'GET',
-    ).length;
-    expect(routerGetsAfter).toBeGreaterThan(routerGetsBefore);
-  });
-});
-
-test('keeps Router writes disabled across remount after failed refresh and refreshes default chains on cascade audit error', async () => {
-  const client = makeClient();
-  const { unmount } = render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('subscription-preference');
-
-  // Reorder fails post-commit with 500 audit_metadata_read_failed, AND recovery GET fails.
-  routerEntries = [
-    {
-      id: 'default-r1',
-      slot: 'router',
-      order: 100,
-      wasm_registry_id: SUB_PREF.id,
-      config: {},
-      revision: 1,
-    },
-    {
-      id: 'default-r2',
-      slot: 'router',
-      order: 200,
-      wasm_registry_id: CACHE_AWARE.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-  nextRouterDeleteError = {
-    status: 500,
-    body: { error: 'audit_metadata_read_failed' },
-  };
-  nextRouterGetError = { status: 500, body: { error: 'upstream_timeout' } };
-
-  fireEvent.click(screen.getByRole('button', { name: 'Remove filter' }));
-
-  await screen.findByText('Could not refresh default router chain');
-  expect(
-    screen
-      .getByRole('button', { name: /add filter/i })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-
-  // Remounting preserves the blocked state because chain.isError is stored in query state
-  // (keep refetchOnMount failing once to verify the banner & Retry survive tab switches).
-  nextRouterGetError = { status: 500, body: { error: 'upstream_timeout' } };
-  unmount();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('Could not refresh default router chain');
-  const retryButton = await screen.findByRole('button', { name: 'Retry' });
-  expect(
-    screen
-      .getByRole('button', { name: /add filter/i })
-      .hasAttribute('disabled'),
-  ).toBe(true);
-
-  // Retry succeeds and clears the blocked banner.
-  fireEvent.click(retryButton);
-  await waitFor(() => {
-    expect(
-      screen.queryByText('Could not refresh default router chain'),
-    ).toBeNull();
-    expect(
-      screen
-        .getByRole('button', { name: /add filter/i })
-        .hasAttribute('disabled'),
-    ).toBe(false);
-  });
-  await screen.findByText('cache-aware-router');
-
-  // Cascade registry delete returning 500 audit_write_failed keeps toast error and refreshes default chains.
-  const getsBeforeCascade = recordedCalls.filter(
-    (c) =>
-      c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-      c.method === 'GET',
-  ).length;
-  nextCascadeError = { status: 500, body: { error: 'audit_write_failed' } };
-  routerEntries = routerEntries.filter(
-    (e) => e.wasm_registry_id !== CACHE_AWARE.id,
-  );
-
-  function CascadeProbe() {
-    const delPlugin = useDeletePlugin();
-    return (
-      <button
-        type="button"
-        onClick={() =>
-          void delPlugin
-            .mutateAsync({
-              id: CACHE_AWARE.id,
-              revision: 1,
-              cascade: true,
-              referenceFingerprint: 'fp-1',
-            })
-            .catch(() => {})
-        }
-      >
-        Trigger cascade delete
-      </button>
-    );
-  }
-  render(
-    <QueryClientProvider client={client}>
-      <CascadeProbe />
-    </QueryClientProvider>,
-  );
-
-  fireEvent.click(
-    screen.getByRole('button', { name: 'Trigger cascade delete' }),
-  );
-
-  await waitFor(() => {
-    const getsAfterCascade = recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-        c.method === 'GET',
-    ).length;
-    expect(getsAfterCascade).toBeGreaterThan(getsBeforeCascade);
-    expect(screen.queryByText('cache-aware-router')).toBeNull();
-  });
-});
-
-test('keeps Router writes blocked across unmount and remount while recovery GET is pending after audit_write_failed', async () => {
-  const client = makeClient();
-  const { unmount } = render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('subscription-preference');
-
-  let resolveDeferred!: () => void;
-  routerGetDeferred = {
-    promise: new Promise<void>((resolve) => {
-      resolveDeferred = resolve;
-    }),
-    resolve: () => resolveDeferred(),
-  };
-  nextUndoError = { status: 500, body: { error: 'audit_write_failed' } };
-  routerEntries = [
-    ...routerEntries,
-    {
-      id: 'default-r2',
-      slot: 'router',
-      order: 100,
-      wasm_registry_id: CACHE_AWARE.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-
-  fireEvent.click(screen.getByRole('button', { name: /add filter/i }));
-  fireEvent.click(await screen.findByText('cache-aware-router'));
-
-  await waitFor(() => {
-    expect(
-      recordedCalls.some(
-        (c) =>
-          c.url === '/admin/v1/plugins/default-chains?slot=router' &&
-          c.method === 'GET',
-      ),
-    ).toBe(true);
-    expect(toast.error).toHaveBeenCalled();
-  });
-
-  // Switch away and back while the recovery GET is still in flight.
-  unmount();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  const addButtonAfterRemount = await screen.findByRole('button', {
-    name: /add filter/i,
-  });
-  expect(addButtonAfterRemount.hasAttribute('disabled')).toBe(true);
-
-  resolveDeferred();
-
-  await screen.findByText('cache-aware-router');
-  await waitFor(() => {
-    expect(
-      screen
-        .getByRole('button', { name: /add filter/i })
-        .hasAttribute('disabled'),
-    ).toBe(false);
-  });
-});
-
-test('closes PluginDeleteDialog after committed cascade audit error and stays open on 409 references_changed', async () => {
-  const onClose = vi.fn();
-  const onDeleted = vi.fn();
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <PluginDeleteDialog
-        pendingDelete={{
-          id: CACHE_AWARE.id,
-          revision: 1,
-          name: CACHE_AWARE.name,
-          refcount: 1,
-        }}
-        onClose={onClose}
-        onDeleted={onDeleted}
-      />
-    </QueryClientProvider>,
-  );
-
-  const confirmBtn = await screen.findByRole('button', {
-    name: 'Delete and remove uses',
-  });
-  await waitFor(() => {
-    expect(confirmBtn.hasAttribute('disabled')).toBe(false);
-  });
-
-  // Non-committed conflict keeps dialog open.
-  nextCascadeError = { status: 409, body: { error: 'references_changed' } };
-  fireEvent.click(confirmBtn);
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalledTimes(1);
-  });
-  expect(onClose).not.toHaveBeenCalled();
-  expect(onDeleted).not.toHaveBeenCalled();
-
-  // Committed 500 audit_write_failed closes the dialog while preserving the error toast.
-  nextCascadeError = { status: 500, body: { error: 'audit_write_failed' } };
-  fireEvent.click(confirmBtn);
-  await waitFor(() => {
-    expect(toast.error).toHaveBeenCalledTimes(2);
-    expect(onDeleted).toHaveBeenCalledTimes(1);
-  });
-});
-
-test('keeps Router and Shape writes blocked while recovery refresh is paused offline and re-enables online', async () => {
-  const client = makeClient();
-  const { unmount } = render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('subscription-preference');
-
-  try {
-    // Unmount and invalidate while offline before returning to the editor:
-    // TanStack Query pauses recovery GETs (`fetchStatus === 'paused'`) and retains stale data.
-    unmount();
-    onlineManager.setOnline(false);
-    routerEntries = [
-      ...routerEntries,
-      {
-        id: 'default-r2',
-        slot: 'router',
-        order: 100,
-        wasm_registry_id: CACHE_AWARE.id,
-        config: {},
-        revision: 0,
-      },
-    ];
-    shapeEntries = [
-      {
-        id: 'default-s1',
-        slot: 'shape',
-        order: 0,
-        wasm_registry_id: MULTI_SLOT.id,
-        config: {},
-        revision: 0,
-      },
-    ];
-    await client.invalidateQueries({ queryKey: ['default-plugin-chain'] });
-
-    render(
-      <QueryClientProvider client={client}>
-        <DefaultPluginChainsEditor />
-      </QueryClientProvider>,
-    );
-
-    await screen.findByText(
-      'Waiting for connection to refresh default chain...',
-    );
-    expect(
-      screen
-        .getByRole('button', { name: /add filter/i })
-        .hasAttribute('disabled'),
-    ).toBe(true);
-    const remountedShapeHeading = await screen.findByRole('heading', {
-      name: 'Shape',
-    });
-    const remountedShapeSection = remountedShapeHeading.closest('section');
-    expect(remountedShapeSection).toBeTruthy();
-    if (remountedShapeSection) {
-      for (const radio of within(remountedShapeSection).getAllByRole('radio')) {
-        expect(radio.hasAttribute('data-disabled')).toBe(true);
-      }
-    }
-
-    // Reconnecting completes paused refreshes and unlocks controls with server state.
-    onlineManager.setOnline(true);
-    await screen.findByText('cache-aware-router');
-    await waitFor(() => {
-      expect(
-        screen
-          .getByRole('button', { name: /add filter/i })
-          .hasAttribute('disabled'),
-      ).toBe(false);
-    });
-    if (remountedShapeSection) {
-      await waitFor(() => {
-        for (const radio of within(remountedShapeSection).getAllByRole(
-          'radio',
-        )) {
-          expect(radio.hasAttribute('data-disabled')).toBe(false);
-        }
-      });
-    }
-  } finally {
-    onlineManager.setOnline(true);
-  }
-});
-
-test('prevents Router Undo from duplicating a custom filter that was already re-added', async () => {
-  routerEntries = [
-    {
-      id: 'default-r1',
-      slot: 'router',
-      order: 100,
-      wasm_registry_id: SUB_PREF.id,
-      config: {},
-      revision: 0,
-    },
-    {
-      id: 'default-r2',
-      slot: 'router',
-      order: 200,
-      wasm_registry_id: CACHE_AWARE.id,
-      config: {},
-      revision: 0,
-    },
-  ];
-  const client = makeClient();
-  render(
-    <QueryClientProvider client={client}>
-      <DefaultPluginChainsEditor />
-    </QueryClientProvider>,
-  );
-
-  await screen.findByText('cache-aware-router');
-
-  const removeButtons = screen.getAllByRole('button', {
-    name: 'Remove filter',
-  });
-  const secondRemove = removeButtons[1];
-  expect(secondRemove).toBeTruthy();
-  if (secondRemove) fireEvent.click(secondRemove);
-
-  await waitFor(() => {
-    expect(toast.success).toHaveBeenCalledTimes(1);
-    expect(screen.queryByText('cache-aware-router')).toBeNull();
-  });
-
-  // Re-add cache-aware-router through the picker while the earlier Undo toast stays active.
-  fireEvent.click(screen.getByRole('button', { name: /add filter/i }));
-  fireEvent.click(await screen.findByText('cache-aware-router'));
-  await waitFor(() => {
-    expect(toast.success).toHaveBeenCalledTimes(2);
-  });
-
-  const postsBeforeUndo = recordedCalls.filter(
-    (c) => c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
-  ).length;
-
-  // Clicking the first (stale) Undo toast must not post a duplicate filter.
-  const firstUndoAction = vi.mocked(toast.success).mock.calls[0]?.[1]?.action;
-  if (
-    !firstUndoAction ||
-    typeof firstUndoAction !== 'object' ||
-    !('onClick' in firstUndoAction)
-  ) {
-    throw new Error('Expected first Undo action');
-  }
-  const undoBtn = render(
-    <button type="button" onClick={(e) => firstUndoAction.onClick(e)}>
-      Invoke Stale Undo
-    </button>,
-  );
-  fireEvent.click(undoBtn.getByRole('button', { name: 'Invoke Stale Undo' }));
-  undoBtn.unmount();
-
-  expect(toast.error).toHaveBeenCalledWith(
-    'cache-aware-router is already in the default router chain',
-  );
-  expect(
-    recordedCalls.filter(
-      (c) =>
-        c.url === '/admin/v1/plugins/default-chains' && c.method === 'POST',
-    ).length,
-  ).toBe(postsBeforeUndo);
 });

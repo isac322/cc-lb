@@ -1785,8 +1785,6 @@ export function usePluginReferences(id: string | null) {
   });
 }
 
-export const DEFAULT_CHAIN_MUTATION_KEY = ['default-plugin-chain'] as const;
-
 export function useDeletePlugin() {
   const qc = useQueryClient();
   return useMutation({
@@ -1817,8 +1815,7 @@ export function useDeletePlugin() {
         headers,
       });
     },
-    onSettled: async (_data, err, vars) => {
-      if (err && !isCommittedWriteAuditError(err)) return;
+    onSuccess: async (_data, vars) => {
       const invalidations = [
         qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
       ];
@@ -1922,20 +1919,9 @@ function invalidateDefaultPluginChain(qc: QueryClient) {
     qc.invalidateQueries({ queryKey: ['plugin-references'] }),
   ]);
 }
-export function isCommittedWriteAuditError(err: unknown): boolean {
-  return (
-    err instanceof ApiError &&
-    err.status === 500 &&
-    (err.code === 'audit_write_failed' ||
-      err.code === 'audit_metadata_read_failed')
-  );
-}
 function isDefaultChainStaleError(err: unknown): boolean {
   if (!(err instanceof ApiError)) return false;
   if (err.status === 404 || err.status === 409 || err.status === 412) {
-    return true;
-  }
-  if (isCommittedWriteAuditError(err)) {
     return true;
   }
   return (
@@ -1945,13 +1931,9 @@ function isDefaultChainStaleError(err: unknown): boolean {
       err.code === 'unknown_after_entry')
   );
 }
-export function useInsertDefaultChainEntry(options?: {
-  suppressErrorToast?: boolean;
-}) {
+export function useInsertDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'insert'] as const,
-    meta: options?.suppressErrorToast ? { inlineError: true } : undefined,
     mutationFn: (body: {
       slot: ChainSlot;
       wasm_registry_id: string;
@@ -1972,7 +1954,6 @@ export function useInsertDefaultChainEntry(options?: {
 export function useReorderDefaultChain() {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'reorder'] as const,
     mutationFn: (
       entries: {
         id: string;
@@ -1994,7 +1975,6 @@ export function useReorderDefaultChain() {
 export function useDeleteDefaultChainEntry() {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'delete'] as const,
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteJson(`/admin/v1/plugins/default-chain-entries/${id}`, {
         ifMatch: revision,
@@ -2009,7 +1989,6 @@ export function useDeleteDefaultChainEntry() {
 export function useReplaceDefaultShape() {
   const qc = useQueryClient();
   return useMutation({
-    mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'shape'] as const,
     // DefaultShapeSlotEditor shows its own toast.error for replace failures.
     meta: { inlineError: true },
     mutationFn: (body: {

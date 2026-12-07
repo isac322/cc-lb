@@ -1,16 +1,13 @@
 import { Popover as BasePopover } from '@base-ui/react/popover';
 import { Radio as BaseRadio } from '@base-ui/react/radio';
 import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
-import { useIsMutating, useQueryClient } from '@tanstack/react-query';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import {
   type ChainSlot,
-  DEFAULT_CHAIN_MUTATION_KEY,
   type DefaultPluginChainEntry,
   type PluginEntry,
-  qk,
   useDefaultPluginChain,
   useDeleteDefaultChainEntry,
   useInsertDefaultChainEntry,
@@ -114,11 +111,9 @@ function DefaultRouterChainEditor({
   onNavigateToPlugin?: (id: string) => void;
   className?: string;
 }) {
-  const qc = useQueryClient();
   const chain = useDefaultPluginChain('router');
   const registry = usePluginRegistry();
   const insert = useInsertDefaultChainEntry();
-  const undoInsert = useInsertDefaultChainEntry({ suppressErrorToast: true });
   const reorder = useReorderDefaultChain();
   const del = useDeleteDefaultChainEntry();
   const [pickerOpen, setPickerOpen] = useState(false);
@@ -133,27 +128,16 @@ function DefaultRouterChainEditor({
     [registryEntries],
   );
 
-  const activeDefaultChainWrites = useIsMutating({
-    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
-  });
-  const isBusy =
-    insert.isPending ||
-    undoInsert.isPending ||
-    reorder.isPending ||
-    del.isPending ||
-    activeDefaultChainWrites > 0;
+  const isBusy = insert.isPending || reorder.isPending || del.isPending;
   const insertingPluginId = insert.isPending
     ? (insert.variables?.wasm_registry_id ?? null)
     : null;
   const deletingEntryId = del.isPending ? (del.variables?.id ?? null) : null;
   const initialError = chain.isError && chain.data === undefined;
-  const staleRefreshError = chain.isError && chain.data !== undefined;
-  const routerWriteBlocked =
-    isBusy || staleRefreshError || chain.isFetching || chain.isPaused;
   const loading = chain.isLoading && chain.data === undefined;
 
   const swapAndReorder = (indexA: number, indexB: number) => {
-    if (routerWriteBlocked) return;
+    if (isBusy) return;
     const itemA = entries[indexA];
     const itemB = entries[indexB];
     if (!itemA || !itemB) return;
@@ -170,7 +154,7 @@ function DefaultRouterChainEditor({
   };
 
   const addFilter = (plugin: PluginEntry) => {
-    if (routerWriteBlocked) return;
+    if (isBusy) return;
     insert.mutate(
       {
         slot: 'router',
@@ -182,16 +166,14 @@ function DefaultRouterChainEditor({
           setPickerOpen(false);
           undoToast({
             message: `Added ${plugin.name} to default router chain`,
-            onUndo: () => {
-              void del
-                .mutateAsync({ id: created.id, revision: created.revision })
-                .then(
-                  () => {
-                    toast.success(`Removed ${plugin.name} from default chain`);
-                  },
-                  () => {},
-                );
-            },
+            onUndo: () =>
+              del.mutate(
+                { id: created.id, revision: created.revision },
+                {
+                  onSuccess: () =>
+                    toast.success(`Removed ${plugin.name} from default chain`),
+                },
+              ),
           });
         },
       },
@@ -199,7 +181,7 @@ function DefaultRouterChainEditor({
   };
 
   const removeFilter = (entry: DefaultPluginChainEntry, name: string) => {
-    if (routerWriteBlocked) return;
+    if (isBusy) return;
     const index = entries.findIndex((item) => item.id === entry.id);
     const beforeId =
       index >= 0 && index + 1 < entries.length
@@ -215,59 +197,19 @@ function DefaultRouterChainEditor({
         onSuccess: () =>
           undoToast({
             message: `Removed ${name} from default router chain`,
-            onUndo: () => {
-              if (
-                qc.isMutating({
-                  mutationKey: [...DEFAULT_CHAIN_MUTATION_KEY, 'insert'],
-                }) > 0
-              ) {
-                toast.error(
-                  `Cannot restore ${name} while another filter is being added`,
-                );
-                return;
-              }
-              const routerState = qc.getQueryState<{
-                entries: DefaultPluginChainEntry[];
-              }>(qk.defaultPluginChain('router'));
-              if (
-                routerState?.status === 'error' ||
-                routerState?.fetchStatus === 'paused' ||
-                routerState?.fetchStatus === 'fetching'
-              ) {
-                toast.error(
-                  `Cannot restore ${name} until the default router chain finishes refreshing`,
-                );
-                return;
-              }
-              if (
-                routerState?.data?.entries.some(
-                  (item) =>
-                    item.id !== entry.id &&
-                    item.wasm_registry_id === entry.wasm_registry_id,
-                )
-              ) {
-                toast.error(`${name} is already in the default router chain`);
-                return;
-              }
-              void undoInsert
-                .mutateAsync({
+            onUndo: () =>
+              insert.mutate(
+                {
                   slot: 'router',
                   wasm_registry_id: entry.wasm_registry_id,
                   config: entry.config,
                   position: restorePosition,
-                })
-                .then(
-                  () => {
-                    toast.success(`Restored ${name} to default router chain`);
-                  },
-                  (err) => {
-                    const error = err as { message?: string };
-                    toast.error(
-                      `Could not restore ${name} at original position: ${error?.message ?? 'Conflict'}`,
-                    );
-                  },
-                );
-            },
+                },
+                {
+                  onSuccess: () =>
+                    toast.success(`Restored ${name} to default router chain`),
+                },
+              ),
           }),
       },
     );
@@ -296,10 +238,10 @@ function DefaultRouterChainEditor({
         }}
       >
         <BasePopover.Trigger
-          disabled={routerWriteBlocked}
+          disabled={isBusy}
           className={cx(
             buttonClassName('secondary', 'sm'),
-            routerWriteBlocked && 'control-disabled',
+            isBusy && 'control-disabled',
           )}
           onClick={(e) => e.stopPropagation()}
         >
@@ -332,7 +274,7 @@ function DefaultRouterChainEditor({
                     (e) => e.wasm_registry_id === plugin.id,
                   );
                   const isInserting = insertingPluginId === plugin.id;
-                  const disabled = inChain || routerWriteBlocked;
+                  const disabled = inChain || isBusy;
                   return (
                     <button
                       key={plugin.id}
@@ -411,138 +353,112 @@ function DefaultRouterChainEditor({
           </div>
         </Card>
       ) : (
-        <div className="space-y-3">
-          {staleRefreshError && (
-            <Notice
-              tone="danger"
-              title="Could not refresh default router chain"
-              action={
-                <Button
-                  size="sm"
-                  disabled={chain.isFetching}
-                  onClick={() => void chain.refetch()}
-                >
-                  {chain.isFetching ? 'Retrying…' : 'Retry'}
-                </Button>
-              }
+        <Card>
+          {isBusy ? (
+            <div
+              role="status"
+              className="flex items-center gap-2 border-b border-row px-4 py-2 text-caption text-text-faint"
             >
-              The default router chain may have changed on the server. Reload
-              before saving another change.
-            </Notice>
-          )}
-          <Card>
-            {isBusy || chain.isFetching || chain.isPaused ? (
-              <div
-                role="status"
-                className="flex items-center gap-2 border-b border-row px-4 py-2 text-caption text-text-faint"
-              >
-                <Spinner className="size-3" />
-                {insert.isPending
-                  ? 'Adding filter...'
-                  : del.isPending || undoInsert.isPending
-                    ? 'Updating filter...'
-                    : reorder.isPending
-                      ? 'Reordering steps...'
-                      : chain.isPaused
-                        ? 'Waiting for connection to refresh default chain...'
-                        : 'Refreshing default chain...'}
-              </div>
-            ) : null}
+              <Spinner className="size-3" />
+              {insert.isPending
+                ? 'Adding filter...'
+                : del.isPending
+                  ? 'Removing filter...'
+                  : 'Reordering steps...'}
+            </div>
+          ) : null}
 
-            {entries.length === 0 ? (
-              <div className="px-4 py-8 text-center text-body-sm text-text-muted">
-                No default router filters — newly created principals start
-                without router filters.
-              </div>
-            ) : (
-              <ul className="divide-y divide-row">
-                {entries.map((entry, idx) => {
-                  const reg = registryEntries.find(
-                    (candidate) => candidate.id === entry.wasm_registry_id,
-                  );
-                  const pluginName = reg?.name ?? entry.wasm_registry_id;
-                  const purpose =
-                    reg?.metadata?.purpose ??
-                    reg?.description ??
-                    reg?.label ??
-                    'User-uploaded filter.';
-                  return (
-                    <li
-                      key={entry.id}
-                      className="flex items-center gap-3 px-4 py-3.5 max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-0.5"
-                    >
-                      <div className="w-12 shrink-0 text-caption tabular-nums text-text-faint max-md:col-start-1 max-md:row-start-1 max-md:w-auto">
-                        Step {idx + 1}
+          {entries.length === 0 ? (
+            <div className="px-4 py-8 text-center text-body-sm text-text-muted">
+              No default router filters — newly created principals start without
+              router filters.
+            </div>
+          ) : (
+            <ul className="divide-y divide-row">
+              {entries.map((entry, idx) => {
+                const reg = registryEntries.find(
+                  (candidate) => candidate.id === entry.wasm_registry_id,
+                );
+                const pluginName = reg?.name ?? entry.wasm_registry_id;
+                const purpose =
+                  reg?.metadata?.purpose ??
+                  reg?.description ??
+                  reg?.label ??
+                  'User-uploaded filter.';
+                return (
+                  <li
+                    key={entry.id}
+                    className="flex items-center gap-3 px-4 py-3.5 max-md:grid max-md:grid-cols-[minmax(0,1fr)_auto] max-md:gap-x-2 max-md:gap-y-0.5"
+                  >
+                    <div className="w-12 shrink-0 text-caption tabular-nums text-text-faint max-md:col-start-1 max-md:row-start-1 max-md:w-auto">
+                      Step {idx + 1}
+                    </div>
+                    <div className="min-w-0 flex-1 max-md:col-start-1 max-md:row-start-2">
+                      <div className="flex items-center gap-2">
+                        {onNavigateToPlugin && reg ? (
+                          <button
+                            type="button"
+                            className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                            onClick={() => onNavigateToPlugin(reg.id)}
+                          >
+                            {pluginName}
+                          </button>
+                        ) : reg ? (
+                          <a
+                            href={`/plugins?plugin=${reg.id}`}
+                            className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+                          >
+                            {pluginName}
+                          </a>
+                        ) : (
+                          <span className="truncate text-body font-medium text-text">
+                            {pluginName}
+                          </span>
+                        )}
+                        {reg?.is_builtin ? (
+                          <Badge className="shrink-0" tone="neutral">
+                            Built-in
+                          </Badge>
+                        ) : null}
                       </div>
-                      <div className="min-w-0 flex-1 max-md:col-start-1 max-md:row-start-2">
-                        <div className="flex items-center gap-2">
-                          {onNavigateToPlugin && reg ? (
-                            <button
-                              type="button"
-                              className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                              onClick={() => onNavigateToPlugin(reg.id)}
-                            >
-                              {pluginName}
-                            </button>
-                          ) : reg ? (
-                            <a
-                              href={`/plugins?plugin=${reg.id}`}
-                              className="truncate rounded-sm text-body font-medium text-text underline decoration-border-strong underline-offset-2 transition-colors hover:decoration-accent focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
-                            >
-                              {pluginName}
-                            </a>
-                          ) : (
-                            <span className="truncate text-body font-medium text-text">
-                              {pluginName}
-                            </span>
-                          )}
-                          {reg?.is_builtin ? (
-                            <Badge className="shrink-0" tone="neutral">
-                              Built-in
-                            </Badge>
-                          ) : null}
-                        </div>
-                        <div className="mt-0.5 truncate text-body-sm text-text-muted max-md:line-clamp-2 max-md:whitespace-normal">
-                          {purpose}
-                        </div>
+                      <div className="mt-0.5 truncate text-body-sm text-text-muted max-md:line-clamp-2 max-md:whitespace-normal">
+                        {purpose}
                       </div>
-                      <div className="flex shrink-0 items-center gap-1 max-md:col-start-2 max-md:row-span-2 max-md:row-start-1">
-                        <IconButton
-                          label="Move filter up"
-                          disabled={idx === 0 || routerWriteBlocked}
-                          onClick={() => swapAndReorder(idx, idx - 1)}
-                        >
-                          <ArrowUp />
-                        </IconButton>
-                        <IconButton
-                          label="Move filter down"
-                          disabled={
-                            idx === entries.length - 1 || routerWriteBlocked
-                          }
-                          onClick={() => swapAndReorder(idx, idx + 1)}
-                        >
-                          <ArrowDown />
-                        </IconButton>
-                        <IconButton
-                          label="Remove filter"
-                          className="hover:text-danger-text"
-                          disabled={routerWriteBlocked}
-                          onClick={() => removeFilter(entry, pluginName)}
-                        >
-                          {deletingEntryId === entry.id ? (
-                            <Spinner className="text-danger-text" />
-                          ) : (
-                            <Trash2 />
-                          )}
-                        </IconButton>
-                      </div>
-                    </li>
-                  );
-                })}
-              </ul>
-            )}
-          </Card>
-        </div>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-1 max-md:col-start-2 max-md:row-span-2 max-md:row-start-1">
+                      <IconButton
+                        label="Move filter up"
+                        disabled={idx === 0 || isBusy}
+                        onClick={() => swapAndReorder(idx, idx - 1)}
+                      >
+                        <ArrowUp />
+                      </IconButton>
+                      <IconButton
+                        label="Move filter down"
+                        disabled={idx === entries.length - 1 || isBusy}
+                        onClick={() => swapAndReorder(idx, idx + 1)}
+                      >
+                        <ArrowDown />
+                      </IconButton>
+                      <IconButton
+                        label="Remove filter"
+                        className="hover:text-danger-text"
+                        disabled={isBusy}
+                        onClick={() => removeFilter(entry, pluginName)}
+                      >
+                        {deletingEntryId === entry.id ? (
+                          <Spinner className="text-danger-text" />
+                        ) : (
+                          <Trash2 />
+                        )}
+                      </IconButton>
+                    </div>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+        </Card>
       )}
     </Section>
   );
@@ -572,24 +488,12 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
         ?.name ?? activeEntry.wasm_registry_id)
     : 'None';
 
-  const activeDefaultChainWrites = useIsMutating({
-    mutationKey: DEFAULT_CHAIN_MUTATION_KEY,
-  });
-  const shapeWritePending =
-    mutatingId !== null ||
-    replaceShape.isPending ||
-    activeDefaultChainWrites > 0;
+  const shapeWritePending = mutatingId !== null || replaceShape.isPending;
   const initialError = chain.isError && chain.data === undefined;
-  const staleRefreshError = chain.isError && chain.data !== undefined;
-  const shapeWriteBlocked =
-    shapeWritePending ||
-    staleRefreshError ||
-    chain.isFetching ||
-    chain.isPaused;
   const loading = chain.isLoading && chain.data === undefined;
 
   const handleSelect = async (pluginId: string | null) => {
-    if (shapeWriteBlocked) return;
+    if (shapeWritePending) return;
     const currentPluginId = activeEntry?.wasm_registry_id ?? null;
     if (pluginId === currentPluginId) return;
 
@@ -659,67 +563,42 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
           </div>
         </Card>
       ) : (
-        <div className="space-y-3">
-          {staleRefreshError && (
-            <Notice
-              tone="danger"
-              title="Could not refresh default shape plugin"
-              action={
-                <Button
-                  size="sm"
-                  disabled={chain.isFetching}
-                  onClick={() => void chain.refetch()}
-                >
-                  {chain.isFetching ? 'Retrying…' : 'Retry'}
-                </Button>
-              }
-            >
-              The default shape may have changed on the server. Reload before
-              saving another change.
-            </Notice>
-          )}
-          <Card>
-            <BaseRadioGroup
-              className="divide-y divide-row"
-              aria-busy={
-                shapeWritePending ||
-                chain.isFetching ||
-                chain.isPaused ||
-                undefined
-              }
-              disabled={shapeWriteBlocked}
-              name="default-shape-slot"
-              onValueChange={(nextValue) => {
-                void handleSelect(nextValue === 'none' ? null : nextValue);
-              }}
-              render={<ul />}
-              value={activeEntry?.wasm_registry_id ?? 'none'}
-            >
+        <Card>
+          <BaseRadioGroup
+            className="divide-y divide-row"
+            aria-busy={shapeWritePending || undefined}
+            disabled={shapeWritePending}
+            name="default-shape-slot"
+            onValueChange={(nextValue) => {
+              void handleSelect(nextValue === 'none' ? null : nextValue);
+            }}
+            render={<ul />}
+            value={activeEntry?.wasm_registry_id ?? 'none'}
+          >
+            <DefaultShapeRadioCard
+              value="none"
+              name="None"
+              desc="New principals start without a shape plugin."
+              isActive={!activeEntry}
+              isMutating={mutatingId === 'none'}
+              disabled={shapeWritePending}
+            />
+            {shapeCandidates.map((plugin) => (
               <DefaultShapeRadioCard
-                value="none"
-                name="None"
-                desc="New principals start without a shape plugin."
-                isActive={!activeEntry}
-                isMutating={mutatingId === 'none'}
-                disabled={shapeWriteBlocked}
+                key={plugin.id}
+                value={plugin.id}
+                name={plugin.name}
+                desc={
+                  plugin.description || plugin.label || 'Custom shape plugin'
+                }
+                isBuiltin={plugin.is_builtin}
+                isActive={activeEntry?.wasm_registry_id === plugin.id}
+                isMutating={mutatingId === plugin.id}
+                disabled={shapeWritePending}
               />
-              {shapeCandidates.map((plugin) => (
-                <DefaultShapeRadioCard
-                  key={plugin.id}
-                  value={plugin.id}
-                  name={plugin.name}
-                  desc={
-                    plugin.description || plugin.label || 'Custom shape plugin'
-                  }
-                  isBuiltin={plugin.is_builtin}
-                  isActive={activeEntry?.wasm_registry_id === plugin.id}
-                  isMutating={mutatingId === plugin.id}
-                  disabled={shapeWriteBlocked}
-                />
-              ))}
-            </BaseRadioGroup>
-          </Card>
-        </div>
+            ))}
+          </BaseRadioGroup>
+        </Card>
       )}
     </Section>
   );
