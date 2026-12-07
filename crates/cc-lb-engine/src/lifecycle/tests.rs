@@ -10678,3 +10678,80 @@ async fn openai_oauth_truncation_retry_binds_terminal_funding_to_retained_respon
         );
     }
 }
+
+#[test]
+fn reduce_fanout_and_merge_fanout_directives_preserve_per_attempt_bypass() {
+    use super::types::{AttemptResponse, merge_fanout_directives, reduce_fanout};
+    use cc_lb_upstream::ResponseTransformDirective;
+
+    let make_attempt =
+        |status: StatusCode, directive: ResponseTransformDirective| AttemptResponse {
+            response: Response::builder()
+                .status(status)
+                .body(Body::empty())
+                .expect("attempt response"),
+            compat_response_plan: None,
+            openai_oauth_sent_service_tier: None,
+            response_transform_directive: directive,
+        };
+
+    let (first, rest) = reduce_fanout(vec![
+        make_attempt(StatusCode::OK, ResponseTransformDirective::Default),
+        make_attempt(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            ResponseTransformDirective::Bypass,
+        ),
+    ]);
+    assert_eq!(
+        first.response_transform_directive,
+        ResponseTransformDirective::Default
+    );
+    let rest = rest.expect("fanout remainder");
+    assert_eq!(rest.len(), 1);
+    assert_eq!(
+        rest[0].response_transform_directive,
+        ResponseTransformDirective::Bypass
+    );
+
+    let (swapped_first, swapped_rest) = reduce_fanout(vec![
+        make_attempt(StatusCode::OK, ResponseTransformDirective::Default),
+        make_attempt(
+            StatusCode::TOO_MANY_REQUESTS,
+            ResponseTransformDirective::Bypass,
+        ),
+    ]);
+    assert_eq!(
+        swapped_first.response_transform_directive,
+        ResponseTransformDirective::Bypass
+    );
+    assert!(swapped_rest.is_none());
+
+    assert_eq!(
+        merge_fanout_directives(
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Bypass,
+        ),
+        ResponseTransformDirective::Bypass
+    );
+    assert_eq!(
+        merge_fanout_directives(
+            ResponseTransformDirective::Default,
+            ResponseTransformDirective::Bypass,
+        ),
+        ResponseTransformDirective::Default
+    );
+    assert_eq!(
+        merge_fanout_directives(
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Default,
+        ),
+        ResponseTransformDirective::Default
+    );
+    assert_eq!(
+        merge_fanout_directives(
+            ResponseTransformDirective::Default,
+            ResponseTransformDirective::Default,
+        ),
+        ResponseTransformDirective::Default
+    );
+}

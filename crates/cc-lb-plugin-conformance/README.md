@@ -58,7 +58,7 @@ This is the static gate to run in CI whenever the plugin or host crates change.
 provider-qualified hook boundary with a canonical sample payload:
 
 - `filter` uses Filter Wire V3 (`v3::FilterRequest`, with `service_tier = Some("priority")` and `NativeCachePricing`).
-- `shape`, `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use Shape Wire V2 (`v2::*` with `UpstreamIdentity`).
+- `shape` dispatches Shape Wire V2 (`v2::*`) and V3 (`v3::ShapeRequest` -> `v3::ShapeResponse` with `Passthrough` and `ResponseTransformDirective::Bypass`) with `UpstreamIdentity`; `transform_response`, `transform_sse_event`, `transform_realtime_frame`, and `shape_envelope_gemini` use Shape Wire V2 (`v2::*`).
 
 It verifies allocator exports, hook exports, and rkyv encode/decode round-trips.
 It does not verify plugin business semantics such

@@ -85,11 +85,11 @@ use self::types::{
     aggregate_fanout_usage_counts, apply_prompt_cache_timings, bind_upstream_affinity_keys,
     body_cap_for_path, canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
     gemini_model_from_path, header_snapshot_from, header_to_string, lifecycle_request_model,
-    multipart_request_model, next_request_id, principal_kind_lite, push_buffered_data,
-    raw_passthrough_request, record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
-    response_start_unix_secs, responses_usage_value_to_counts, rewrite_json_request_body_headers,
-    signer_error_kind, store_setup_timings, system_time_to_unix_millis, unix_now_ms,
-    unsupported_operation_response,
+    merge_fanout_directives, multipart_request_model, next_request_id, principal_kind_lite,
+    push_buffered_data, raw_passthrough_request, record_shape_internal_error, reduce_fanout,
+    resolve_fanout_call_usage, response_start_unix_secs, responses_usage_value_to_counts,
+    rewrite_json_request_body_headers, signer_error_kind, store_setup_timings,
+    system_time_to_unix_millis, unix_now_ms, unsupported_operation_response,
 };
 pub(crate) use self::types::{AttemptTimings, DEFAULT_MAX_INPUT_ESTIMATE, RequestEventContext};
 pub use self::types::{
@@ -6053,46 +6053,49 @@ impl Lifecycle {
                     None => None,
                 };
                 for _ in 1..plan.n {
-                    let (status, headers, body_result, call_sent_tier) =
+                    let (status, headers, body_result, call_sent_tier, call_directive) =
                         if let Some(results) = fanout_body_results.as_mut() {
                             results.remove(0)
                         } else {
-                            let (attempt_response, attempt_sent_tier) = match self
-                                .run_upstream_attempt(
-                                    auth,
-                                    reserved.as_ref(),
-                                    &ctx,
-                                    body_view.value(),
-                                    &principal,
-                                    &routed,
-                                    signer.clone(),
-                                    observer.as_ref(),
-                                    &mut attempt_timings,
-                                    &mut keepalive_shaped_body,
-                                    &cache_metadata,
-                                    &keepalive_request_started,
-                                )
-                                .await
-                            {
-                                Ok(attempt) => {
-                                    (attempt.response, attempt.openai_oauth_sent_service_tier)
-                                }
-                                Err(failure) => {
-                                    if let Some(usage) = precomputed_usage.as_ref()
-                                        && let Some(observer) = observer.as_ref()
-                                    {
-                                        observer.set_usage_counts(usage, false);
-                                    }
-                                    return Ok(self.relay_attempt_failure(
-                                        failure,
-                                        request_capability,
-                                        active_limit.as_ref(),
+                            let (attempt_response, attempt_sent_tier, attempt_directive) =
+                                match self
+                                    .run_upstream_attempt(
+                                        auth,
+                                        reserved.as_ref(),
+                                        &ctx,
+                                        body_view.value(),
+                                        &principal,
+                                        &routed,
+                                        signer.clone(),
                                         observer.as_ref(),
-                                        &attempt_timings,
-                                        request_capability.provider(),
-                                    ));
-                                }
-                            };
+                                        &mut attempt_timings,
+                                        &mut keepalive_shaped_body,
+                                        &cache_metadata,
+                                        &keepalive_request_started,
+                                    )
+                                    .await
+                                {
+                                    Ok(attempt) => (
+                                        attempt.response,
+                                        attempt.openai_oauth_sent_service_tier,
+                                        attempt.response_transform_directive,
+                                    ),
+                                    Err(failure) => {
+                                        if let Some(usage) = precomputed_usage.as_ref()
+                                            && let Some(observer) = observer.as_ref()
+                                        {
+                                            observer.set_usage_counts(usage, false);
+                                        }
+                                        return Ok(self.relay_attempt_failure(
+                                            failure,
+                                            request_capability,
+                                            active_limit.as_ref(),
+                                            observer.as_ref(),
+                                            &attempt_timings,
+                                            request_capability.provider(),
+                                        ));
+                                    }
+                                };
                             let (parts, body) = attempt_response.into_parts();
                             (
                                 parts.status,
@@ -6105,6 +6108,7 @@ impl Lifecycle {
                                 )
                                 .await,
                                 attempt_sent_tier,
+                                attempt_directive,
                             )
                         };
                     let body_failed = body_result.is_err();
@@ -6138,6 +6142,7 @@ impl Lifecycle {
                                 None,
                             )
                         });
+                        response_transform_directive = call_directive;
                         compat_response_plan = None;
                         break;
                     }
@@ -6149,9 +6154,12 @@ impl Lifecycle {
                             "upstream response exceeded the compatibility buffer",
                             None,
                         );
+                        response_transform_directive = call_directive;
                         compat_response_plan = None;
                         break;
                     }
+                    response_transform_directive =
+                        merge_fanout_directives(response_transform_directive, call_directive);
                 }
             }
             if compat_response_plan.is_some() {
@@ -7936,14 +7944,22 @@ impl Lifecycle {
         HeaderMap,
         Result<Bytes, compat_response::CollectError>,
         Option<Option<String>>,
+        ResponseTransformDirective,
     )> {
         let mut futures: Vec<ResponseBodyFuture<'_>> = Vec::with_capacity(responses.len());
         for attempt in responses {
             let (parts, body) = attempt.response.into_parts();
             let sent_service_tier = attempt.openai_oauth_sent_service_tier;
+            let directive = attempt.response_transform_directive;
             futures.push(Box::pin(async move {
                 let result = compat_response::collect_body(body, cap).await;
-                (parts.status, parts.headers, result, sent_service_tier)
+                (
+                    parts.status,
+                    parts.headers,
+                    result,
+                    sent_service_tier,
+                    directive,
+                )
             }));
         }
         Self::join_values(futures).await

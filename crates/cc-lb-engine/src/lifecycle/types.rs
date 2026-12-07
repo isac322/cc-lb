@@ -387,6 +387,7 @@ pub(super) struct AttemptResponse {
 pub(super) struct FanoutAttemptResponse {
     pub(super) response: Response<Body>,
     pub(super) openai_oauth_sent_service_tier: Option<Option<String>>,
+    pub(super) response_transform_directive: ResponseTransformDirective,
 }
 pub(super) type ConcurrentAttemptFuture<'a> =
     Pin<Box<dyn Future<Output = Result<AttemptResponse, AttemptFailure>> + Send + 'a>>;
@@ -398,6 +399,7 @@ pub(super) type ResponseBodyFuture<'a> = Pin<
                     HeaderMap,
                     Result<Bytes, compat_response::CollectError>,
                     Option<Option<String>>,
+                    ResponseTransformDirective,
                 ),
             > + Send
             + 'a,
@@ -438,10 +440,27 @@ pub(super) fn reduce_fanout(
             .map(|attempt| FanoutAttemptResponse {
                 response: attempt.response,
                 openai_oauth_sent_service_tier: attempt.openai_oauth_sent_service_tier,
+                response_transform_directive: attempt.response_transform_directive,
             })
             .collect()
     });
     (first, rest)
+}
+
+/// Combines response-transform directives across merged OpenAI OAuth chat fan-out attempts.
+///
+/// Only returns [`ResponseTransformDirective::Bypass`] when every merged attempt opted to bypass,
+/// so an attempt requiring response transformation never gets silently skipped.
+pub(super) const fn merge_fanout_directives(
+    current: ResponseTransformDirective,
+    next: ResponseTransformDirective,
+) -> ResponseTransformDirective {
+    match (current, next) {
+        (ResponseTransformDirective::Bypass, ResponseTransformDirective::Bypass) => {
+            ResponseTransformDirective::Bypass
+        }
+        _ => ResponseTransformDirective::Default,
+    }
 }
 
 impl From<RawPassthroughError> for AttemptFailure {

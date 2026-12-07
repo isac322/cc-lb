@@ -23,22 +23,30 @@ runs:
         tmp_idx="$(mktemp -d)"
         trap 'rm -rf "$tmp_idx"' EXIT
 
-        readarray -t release_crates < <(node -e '
-          const fs = require("node:fs");
-          const text = fs.readFileSync("release-plz.toml", "utf8");
-          const blocks = text.split(/^\s*\[\[package\]\]\s*$/m).slice(1);
-          for (const block of blocks) {
-            const nameMatch = block.match(/^\s*name\s*=\s*"([^"]+)"/m);
-            const relMatch = block.match(/^\s*release\s*=\s*(true|false)/m);
-            if (nameMatch && relMatch && relMatch[1] === "true") {
-              console.log(nameMatch[1]);
-            }
-          }
-        ')
-        if [ "${#release_crates[@]}" -eq 0 ]; then
-          echo "No release = true crates found in release-plz.toml" >&2
-          exit 1
-        fi
+        readarray -t release_crates < <(python3 - <<'PY'
+import sys
+import tomllib
+
+with open("release-plz.toml", "rb") as f:
+    data = tomllib.load(f)
+
+crates = []
+for pkg in data.get("package", []):
+    if not isinstance(pkg, dict):
+        sys.exit("Invalid [[package]] table in release-plz.toml")
+    if pkg.get("release") is True:
+        name = pkg.get("name")
+        if not isinstance(name, str) or not name:
+            sys.exit("Invalid package name in release-plz.toml")
+        crates.append(name)
+
+if not crates:
+    sys.exit("No release = true crates found in release-plz.toml")
+
+for crate in crates:
+    print(crate)
+PY
+        )
 
         pids=()
         for crate in "${release_crates[@]}"; do
@@ -89,6 +97,7 @@ runs:
         {
           echo "baseline_versions=$baseline_versions"
           echo "deps_manifest_hash=$DEPS_HASH"
+          echo "release_crates=${release_crates[*]}"
         } >> "$GITHUB_OUTPUT"
 
     - name: Cache crates.io semver baseline rustdoc artifacts
@@ -123,6 +132,8 @@ runs:
 
     - name: Check published crates
       shell: bash
+      env:
+        RELEASE_CRATES: ${{ steps.meta.outputs.release_crates }}
       run: |
         set -uo pipefail
         status=0
@@ -158,20 +169,9 @@ runs:
           fi
         }
 
-        readarray -t release_crates < <(node -e '
-          const fs = require("node:fs");
-          const text = fs.readFileSync("release-plz.toml", "utf8");
-          const blocks = text.split(/^\s*\[\[package\]\]\s*$/m).slice(1);
-          for (const block of blocks) {
-            const nameMatch = block.match(/^\s*name\s*=\s*"([^"]+)"/m);
-            const relMatch = block.match(/^\s*release\s*=\s*(true|false)/m);
-            if (nameMatch && relMatch && relMatch[1] === "true") {
-              console.log(nameMatch[1]);
-            }
-          }
-        ') || status=1
+        read -r -a release_crates <<< "$RELEASE_CRATES"
         if [ "${#release_crates[@]}" -eq 0 ]; then
-          echo "::error::No release = true crates found in release-plz.toml"
+          echo "::error::No release = true crates passed from metadata step"
           status=1
         fi
 

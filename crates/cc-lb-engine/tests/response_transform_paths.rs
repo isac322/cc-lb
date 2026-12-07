@@ -4917,7 +4917,8 @@ fn with_test_limit_subject(lifecycle: Lifecycle) -> Lifecycle {
 struct ShapeTransformDialect {
     response_transform: Option<Arc<dyn ResponseTransformHook>>,
     sse_transform: Option<Arc<dyn SseEventTransformHook>>,
-    directive: ResponseTransformDirective,
+    directives: Mutex<std::collections::VecDeque<ResponseTransformDirective>>,
+    fallback_directive: ResponseTransformDirective,
 }
 
 impl ShapeTransformDialect {
@@ -4928,12 +4929,21 @@ impl ShapeTransformDialect {
         Self {
             response_transform,
             sse_transform,
-            directive: ResponseTransformDirective::Default,
+            directives: Mutex::new(std::collections::VecDeque::new()),
+            fallback_directive: ResponseTransformDirective::Default,
         }
     }
 
     fn with_directive(mut self, directive: ResponseTransformDirective) -> Self {
-        self.directive = directive;
+        self.fallback_directive = directive;
+        self
+    }
+
+    fn with_directives(
+        mut self,
+        directives: impl IntoIterator<Item = ResponseTransformDirective>,
+    ) -> Self {
+        self.directives = Mutex::new(directives.into_iter().collect());
         self
     }
 }
@@ -4955,7 +4965,13 @@ impl UpstreamDialect for ShapeTransformDialect {
             context.downstream_headers.clone(),
             context.body_bytes.clone(),
         );
-        shaped.set_response_transform_directive(self.directive);
+        let directive = self
+            .directives
+            .lock()
+            .expect("directive lock")
+            .pop_front()
+            .unwrap_or(self.fallback_directive);
+        shaped.set_response_transform_directive(directive);
         Ok(shaped)
     }
 
@@ -6056,6 +6072,7 @@ async fn response_transform_paths_suite_part_5() {
         .await
         .unwrap();
     bypass_directive_skips_plugin_hooks_and_preserves_native().await;
+    fanout_response_directives_cover_error_and_merged_paths().await;
 }
 
 async fn bypass_directive_skips_plugin_hooks_and_preserves_native() {
@@ -6231,4 +6248,166 @@ async fn bypass_directive_skips_plugin_hooks_and_preserves_native() {
     let g_text = std::str::from_utf8(&g_body).unwrap();
     assert!(g_text.contains(r#""candidates""#));
     assert!(!g_text.contains(r#""response""#));
+}
+
+async fn fanout_response_directives_cover_error_and_merged_paths() {
+    struct QueueDispatch {
+        responses: Mutex<std::collections::VecDeque<(StatusCode, HeaderMap, Bytes)>>,
+    }
+
+    #[async_trait]
+    impl UpstreamDispatch for QueueDispatch {
+        async fn dispatch(&self, _request: SignedRequest) -> Result<Response<Body>, DispatchError> {
+            let (status, headers, body) = self
+                .responses
+                .lock()
+                .expect("dispatch queue lock")
+                .pop_front()
+                .expect("queued fanout response");
+            let mut builder = Response::builder().status(status);
+            for (name, value) in &headers {
+                builder = builder.header(name, value);
+            }
+            Ok(builder
+                .body(Body::from(body))
+                .expect("fanout response builds"))
+        }
+    }
+
+    let make_fanout_lifecycle =
+        |response_transform: Arc<dyn ResponseTransformHook>,
+         directives: [ResponseTransformDirective; 2],
+         dispatcher: Arc<dyn UpstreamDispatch>| {
+            let mut record = default_upstream_record();
+            record.kind = StorageUpstreamKind::OpenaiOauth;
+            record.name = "openai-oauth-fanout".to_owned();
+            let dialect = Arc::new(
+                ShapeTransformDialect::new(Some(response_transform), None)
+                    .with_directives(directives),
+            );
+            let state = TestState::default();
+            let mut chains: HashMap<String, PrincipalRoutingArtifacts> = HashMap::new();
+            chains.insert(
+                "principal-test".to_owned(),
+                (
+                    Some(Arc::new(RouterPipelineCache::empty(
+                        TerminalStrategy::FirstPick,
+                    ))),
+                    DialectCache::Explicit(ShapePluginCache { dialect }),
+                ),
+            );
+            let principal = PrincipalRecord {
+                id: Uuid::new_v4(),
+                name: "principal-test".to_owned(),
+                kind: cc_lb_storage_api::PrincipalKind::Machine,
+                allowed_models: vec!["*".to_owned()],
+                allowed_upstreams: vec![record.id],
+                default_limits: Vec::new(),
+                enabled: true,
+                deleted_at_unix_secs: None,
+                revision: 1,
+                created_at_unix_secs: 0,
+                updated_at_unix_secs: 0,
+                router_terminal_strategy: Default::default(),
+                cache_keepalive: None,
+                openai_oauth_compat: None,
+            };
+            let mut authn = TestAuthn::with_principal_view(
+                state,
+                Arc::new(PrincipalView::from_db(&[principal], chains)),
+            );
+            authn.refresh_allowed = true;
+            let signer_factory: Arc<dyn cc_lb_upstream::ApiKeyAwareSignerFactory> =
+                Arc::new(authn.clone());
+            let view = DynamicViewBuilder::new(0)
+                .signer_factory(signer_factory)
+                .principal_view(authn.principal_view.clone())
+                .upstream_records(vec![record])
+                .build();
+            Lifecycle::new_with_dynamic_view(
+                authn.authn,
+                Arc::new(DynamicViewHolder::new(view)),
+                dispatcher,
+                LifecycleConfig::default(),
+                Arc::new(cc_lb_clock::SystemClock),
+            )
+        };
+
+    let mut sse_hdrs = HeaderMap::new();
+    sse_hdrs.insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    let ok_sse = Bytes::from_static(
+        b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"Bash\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n\n",
+    );
+    let err_json = Bytes::from_static(br#"{"error":{"message":"upstream failure"}}"#);
+    let err_hdrs = json_headers(err_json.len(), false);
+
+    let build_chat_req = || {
+        let mut req = http::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("x-api-key", common::managed_api_key())
+            .header(CONTENT_TYPE, "application/json")
+            .body(Bytes::from_static(
+                br#"{"model":"gpt-5.4","messages":[{"role":"user","content":"hi"}],"n":2,"stream":false}"#,
+            ))
+            .expect("chat uri");
+        req.extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Openai));
+        req
+    };
+
+    // 1. Attempt 1 succeeds with Default; attempt 2 fails with Bypass -> error response must bypass hook.
+    let err_transform = Arc::new(BufferedToolNameTransform::default());
+    let err_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::INTERNAL_SERVER_ERROR, err_hdrs, err_json),
+        ])),
+    });
+    let err_lifecycle = make_fanout_lifecycle(
+        err_transform.clone(),
+        [
+            ResponseTransformDirective::Default,
+            ResponseTransformDirective::Bypass,
+        ],
+        err_dispatch,
+    );
+    let err_resp = handle_authenticated(&err_lifecycle, build_chat_req())
+        .await
+        .expect("fanout error response");
+    let (status, _headers, err_body) = collect_body(err_resp).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        err_transform.seen_bodies().is_empty(),
+        "Bypass on replacing error attempt must skip transform_response hook: body={}",
+        String::from_utf8_lossy(&err_body)
+    );
+
+    // 2. Attempt 1 succeeds with Bypass; attempt 2 succeeds with Default -> merged response must run hook.
+    let merged_transform = Arc::new(BufferedToolNameTransform::default());
+    let merged_dispatch = Arc::new(QueueDispatch {
+        responses: Mutex::new(std::collections::VecDeque::from([
+            (StatusCode::OK, sse_hdrs.clone(), ok_sse.clone()),
+            (StatusCode::OK, sse_hdrs, ok_sse),
+        ])),
+    });
+    let merged_lifecycle = make_fanout_lifecycle(
+        merged_transform.clone(),
+        [
+            ResponseTransformDirective::Bypass,
+            ResponseTransformDirective::Default,
+        ],
+        merged_dispatch,
+    );
+    let merged_resp = handle_authenticated(&merged_lifecycle, build_chat_req())
+        .await
+        .expect("fanout merged response");
+    let (merged_status, _headers, _merged_body) = collect_body(merged_resp).await;
+    assert_eq!(merged_status, StatusCode::OK);
+    assert_eq!(
+        merged_transform.seen_bodies().len(),
+        1,
+        "Mixed Bypass + Default on merged fanout must retain Default and invoke transform_response"
+    );
 }
