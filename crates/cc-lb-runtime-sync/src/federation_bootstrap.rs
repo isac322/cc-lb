@@ -4,13 +4,13 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cc_lb_aead::{AeadError, AeadService};
 use cc_lb_config::{
-    FederationConfig, FederationJitTemplateConfig, FederationLimitConfig,
-    FederationMappingModeConfig, FederationMatchClaimsConfig,
+    FederationConfig, FederationJitNameSourceConfig, FederationJitTemplateConfig,
+    FederationLimitConfig, FederationMappingModeConfig, FederationMatchClaimsConfig,
 };
 use cc_lb_storage_api::principal::{Limit, LimitKind};
 use cc_lb_storage_api::{
-    FederationIssuerCreate, FederationJitTemplate, FederationMappingMode, FederationMatchClaims,
-    FederationRuleCreate, PrincipalStore, Storage, StorageError,
+    FederationIssuerCreate, FederationJitNameSource, FederationJitTemplate, FederationMappingMode,
+    FederationMatchClaims, FederationRuleCreate, PrincipalStore, Storage, StorageError,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -324,8 +324,14 @@ fn convert_jit_template(
     for limit in &cfg.default_limits {
         default_limits.push(convert_limit(limit)?);
     }
+    let name_source = match cfg.name_source {
+        FederationJitNameSourceConfig::Email => FederationJitNameSource::Email,
+        FederationJitNameSourceConfig::EmailLocal => FederationJitNameSource::EmailLocal,
+        FederationJitNameSourceConfig::Sub => FederationJitNameSource::Sub,
+    };
     Ok(FederationJitTemplate {
         name_prefix: cfg.name_prefix.clone(),
+        name_source,
         allowed_models: cfg.allowed_models.clone(),
         allowed_upstreams,
         default_limits,

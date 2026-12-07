@@ -192,6 +192,7 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
                 target_principal_id: None,
                 jit_template: Some(FederationJitTemplate {
                     name_prefix: Some("eng".to_owned()),
+                    name_source: cc_lb_storage_api::FederationJitNameSource::Email,
                     allowed_models: vec![],
                     allowed_upstreams: vec![],
                     default_limits: vec![Limit {
@@ -2167,7 +2168,6 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
             },
             "mapping_mode": "jit_human",
             "jit_template": {
-                "name_prefix": "iap",
                 "allowed_models": [],
                 "allowed_upstreams": [],
                 "default_limits": [],
@@ -2254,14 +2254,14 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
         .expect("list principals");
     assert_eq!(principals_resp.status(), 200);
     let principals_body: Value = principals_resp.json().await.unwrap();
-    assert!(
-        principals_body["principals"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["id"] == jit_principal_id && p["kind"] == "human"),
-        "JIT human principal must exist in principals list"
-    );
+    let alice_principal = principals_body["principals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == jit_principal_id)
+        .expect("JIT human principal must exist in principals list");
+    assert_eq!(alice_principal["kind"], "human");
+    assert_eq!(alice_principal["name"], "alice@runbear.test");
 
     let default_chains_resp = client
         .get(format!(
@@ -2580,4 +2580,82 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
         .expect("after proxy_header cleared");
     assert_eq!(after_clear.status(), 401);
     assert_eq!(recorder.count("/v1/messages"), 6);
+
+    // Re-enable proxy_header, then pre-create an active principal colliding on "bob@runbear.test"
+    // and authenticate a second federated user with that email to prove collision disambiguation
+    // falls back to -<8hex>.
+    let clear_etag = clear_header_resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .unwrap_or_else(|| "W/\"2\"".to_string());
+    let restore_header_resp = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/iap-proxy-idp",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", &clear_etag)
+        .json(&json!({ "enabled": true, "proxy_header": "x-goog-iap-jwt-assertion" }))
+        .send()
+        .await
+        .expect("restore proxy_header");
+    assert_eq!(restore_header_resp.status(), 200);
+
+    let manual_bob_resp = client
+        .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "bob@runbear.test",
+            "kind": "human",
+            "allowed_models": [],
+            "default_limits": [],
+        }))
+        .send()
+        .await
+        .expect("create manual colliding principal");
+    assert_eq!(manual_bob_resp.status(), 201);
+    let bob_iap_jwt = iap_idp.sign_assertion(json!({
+        "iss": iap_idp.issuer,
+        "aud": "https://cc-lb-proxy.example.test",
+        "sub": "bob-sub-2",
+        "email": "bob@runbear.test",
+        "exp": now + 900,
+        "iat": now,
+    }));
+    let bob_resp = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("x-goog-iap-jwt-assertion", &bob_iap_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .expect("iap proxy call for colliding name");
+    assert_eq!(bob_resp.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 7);
+    let bob_identity = server
+        .storage
+        .get_external_identity(&iap_idp.issuer, "bob-sub-2")
+        .await
+        .expect("lookup bob identity")
+        .expect("bob identity provisioned");
+    let bob_principal_resp = client
+        .get(format!(
+            "http://{}/admin/v1/principals/{}",
+            server.admin_addr, bob_identity.principal_id
+        ))
+        .bearer_auth(server.admin_token)
+        .send()
+        .await
+        .expect("get bob principal");
+    assert_eq!(bob_principal_resp.status(), 200);
+    let bob_principal: Value = bob_principal_resp.json().await.unwrap();
+    let bob_name = bob_principal["name"].as_str().expect("bob principal name");
+    assert!(
+        bob_name.starts_with("bob@runbear.test-")
+            && bob_name.len() == "bob@runbear.test-".len() + 8,
+        "colliding JIT principal name must disambiguate cleanly, got {bob_name}",
+    );
 }

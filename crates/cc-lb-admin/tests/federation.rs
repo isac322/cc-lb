@@ -259,6 +259,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
         StatusCode::CREATED,
         "create jit rule: {created_jit_rule}"
     );
+    assert_eq!(created_jit_rule["jit_template"]["name_source"], "email");
 
     let (status, _, patched_jit_rule) = server
         .client
@@ -275,6 +276,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
                 "mapping_mode": "jit_human",
                 "jit_template": {
                     "name_prefix": "oidc-v2-",
+                    "name_source": "email_local",
                     "allowed_models": ["claude-opus-4-1"]
                 },
                 "token_ttl_secs": 600,
@@ -293,6 +295,10 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
     assert_eq!(
         patched_jit_rule["match_claims"]["exact_claims"]["tier"],
         "staff"
+    );
+    assert_eq!(
+        patched_jit_rule["jit_template"]["name_source"],
+        "email_local"
     );
     assert_eq!(
         patched_jit_rule["jit_template"]["allowed_upstreams"],

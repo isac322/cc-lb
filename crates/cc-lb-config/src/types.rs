@@ -1062,11 +1062,22 @@ pub struct FederationLimitConfig {
     pub cap_micros: i64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum FederationJitNameSourceConfig {
+    #[default]
+    Email,
+    EmailLocal,
+    Sub,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct FederationJitTemplateConfig {
     #[serde(default)]
     pub name_prefix: Option<String>,
+    #[serde(default)]
+    pub name_source: FederationJitNameSourceConfig,
     #[serde(default)]
     pub allowed_models: Vec<String>,
     #[serde(default)]

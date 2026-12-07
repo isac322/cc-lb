@@ -20,9 +20,9 @@ use cc_lb_oidc::{
     OidcVerificationError, OidcVerifier, VerifiedOidcClaims,
 };
 use cc_lb_storage_api::{
-    AuditEntry, FederationMappingMode, FederationMatchClaims, FederationRuleRecord,
-    FederationSigningKeyCreate, MAX_FEDERATED_TOKEN_TTL_SECS, PrincipalCreate, PrincipalKind,
-    PrincipalStore, SigningKeyStatus, Storage, StorageError,
+    AuditEntry, FederationJitNameSource, FederationMappingMode, FederationMatchClaims,
+    FederationRuleRecord, FederationSigningKeyCreate, MAX_FEDERATED_TOKEN_TTL_SECS,
+    PrincipalCreate, PrincipalKind, PrincipalStore, SigningKeyStatus, Storage, StorageError,
 };
 use dashmap::DashMap;
 use http::StatusCode;
@@ -1430,6 +1430,7 @@ impl FederationService {
                 let template = rule.jit_template.clone().unwrap_or_default();
                 let name = jit_principal_name(
                     template.name_prefix.as_deref(),
+                    template.name_source,
                     authority,
                     &claims.sub,
                     claims.email.as_deref(),
@@ -1901,30 +1902,89 @@ fn is_loopback_jwks_source(source: &JwksSource) -> bool {
 
 fn jit_principal_name(
     name_prefix: Option<&str>,
+    name_source: FederationJitNameSource,
     authority: &str,
     sub: &str,
     email: Option<&str>,
 ) -> String {
     let prefix = name_prefix
         .map(sanitize_name_fragment)
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "fed".to_owned());
-    let local = email
-        .and_then(|e| e.split_once('@').map(|(u, _)| u))
-        .unwrap_or(sub);
-    let sanitized_local = sanitize_name_fragment(local);
+        .filter(|s| !s.is_empty());
+    let base = match name_source {
+        FederationJitNameSource::Email => email
+            .map(sanitize_email_name)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sanitize_name_fragment(sub)),
+        FederationJitNameSource::EmailLocal => email
+            .and_then(|e| e.trim().split_once('@').map(|(u, _)| u))
+            .map(sanitize_name_fragment)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sanitize_name_fragment(sub)),
+        FederationJitNameSource::Sub => sanitize_name_fragment(sub),
+    };
+    let candidate = if base.is_empty() {
+        let hash = short_identity_hash(authority, sub);
+        match prefix {
+            Some(p) => format!("{p}-{hash}"),
+            None => format!("user-{hash}"),
+        }
+    } else {
+        match prefix {
+            Some(p) => format!("{p}-{base}"),
+            None => base,
+        }
+    };
+    let guarded = if candidate.starts_with("system.") {
+        format!("user-{candidate}")
+    } else {
+        candidate
+    };
+    guarded.chars().take(128).collect()
+}
+
+fn short_identity_hash(authority: &str, sub: &str) -> String {
     let hash = Sha256::digest(format!("{authority}\0{sub}").as_bytes());
     let mut suffix = String::with_capacity(8);
     for byte in &hash[..4] {
         use std::fmt::Write as _;
         let _ = write!(&mut suffix, "{byte:02x}");
     }
-    let stem = if sanitized_local.is_empty() {
-        format!("{prefix}-{suffix}")
-    } else {
-        format!("{prefix}-{sanitized_local}-{suffix}")
+    suffix
+}
+
+fn sanitize_email_name(raw: &str) -> String {
+    let Some((local, domain)) = raw.trim().split_once('@') else {
+        return String::new();
     };
-    stem.chars().take(63).collect()
+    if domain.contains('@') {
+        return String::new();
+    }
+    let clean_local: String = local
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '+' | '-') {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean_local = clean_local.trim_matches('-');
+    let clean_domain: String = domain
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-') {
+                ch.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let clean_domain = clean_domain.trim_matches(|ch| ch == '-' || ch == '.');
+    if clean_local.is_empty() || clean_domain.is_empty() {
+        return String::new();
+    }
+    format!("{clean_local}@{clean_domain}")
 }
 
 fn sanitize_name_fragment(raw: &str) -> String {
@@ -2690,5 +2750,97 @@ mod tests {
             }),
             "outcome audit admission must remain closed after drain_outcome_audits"
         );
+    }
+
+    #[test]
+    fn jit_principal_name_uses_clean_email_default_and_respects_sources() {
+        assert_eq!(
+            jit_principal_name(
+                None,
+                FederationJitNameSource::Email,
+                "https://runbear.cloudflareaccess.com",
+                "sub-123",
+                Some("Isac@Runbear.IO"),
+            ),
+            "isac@runbear.io"
+        );
+        assert_eq!(
+            jit_principal_name(
+                None,
+                FederationJitNameSource::Email,
+                "https://runbear.cloudflareaccess.com",
+                "sub-123",
+                Some("alice+dev@example.com"),
+            ),
+            "alice+dev@example.com"
+        );
+        assert_eq!(
+            jit_principal_name(
+                None,
+                FederationJitNameSource::Email,
+                "https://accounts.google.com",
+                "Repo:Org/App:Ref:Main",
+                None,
+            ),
+            "repo-org-app-ref-main"
+        );
+        assert_eq!(
+            jit_principal_name(
+                None,
+                FederationJitNameSource::EmailLocal,
+                "https://runbear.cloudflareaccess.com",
+                "sub-123",
+                Some("Isac@Runbear.IO"),
+            ),
+            "isac"
+        );
+        assert_eq!(
+            jit_principal_name(
+                Some("warp-"),
+                FederationJitNameSource::EmailLocal,
+                "https://runbear.cloudflareaccess.com",
+                "sub-123",
+                Some("Isac@Runbear.IO"),
+            ),
+            "warp-isac"
+        );
+        assert_eq!(
+            jit_principal_name(
+                Some("warp-"),
+                FederationJitNameSource::Email,
+                "https://runbear.cloudflareaccess.com",
+                "sub-123",
+                Some("Isac@Runbear.IO"),
+            ),
+            "warp-isac@runbear.io"
+        );
+        assert_eq!(
+            jit_principal_name(
+                None,
+                FederationJitNameSource::Sub,
+                "https://runbear.cloudflareaccess.com",
+                "User-Sub-42",
+                Some("Isac@Runbear.IO"),
+            ),
+            "user-sub-42"
+        );
+        assert_eq!(
+            jit_principal_name(
+                None,
+                FederationJitNameSource::Email,
+                "https://idp.example.com",
+                "sub-admin",
+                Some("system.admin@example.com"),
+            ),
+            "user-system.admin@example.com"
+        );
+        let fallback = jit_principal_name(
+            None,
+            FederationJitNameSource::Email,
+            "https://idp.example.com",
+            "---",
+            None,
+        );
+        assert!(fallback.starts_with("user-") && fallback.len() == 13);
     }
 }

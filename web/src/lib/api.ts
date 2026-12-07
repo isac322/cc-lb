@@ -1997,8 +1997,11 @@ export interface FederationJitLimit {
   cap_micros: number;
 }
 
+export type FederationJitNameSource = 'email' | 'email_local' | 'sub';
+
 export interface FederationJitTemplate {
   name_prefix?: string | null;
+  name_source?: FederationJitNameSource;
   allowed_models: string[];
   allowed_upstreams: string[];
   default_limits: FederationJitLimit[];
@@ -2034,6 +2037,7 @@ export interface CreateFederationRuleInput {
 
 export interface UpdateFederationJitTemplateInput {
   name_prefix?: string | null;
+  name_source?: FederationJitNameSource;
   allowed_models?: string[];
   allowed_upstreams?: string[];
   default_limits?: FederationJitLimit[];
