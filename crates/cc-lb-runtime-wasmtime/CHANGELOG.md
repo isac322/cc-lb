@@ -31,19 +31,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(cd)* optimize dev-image and release CD pipelines ([#1375](https://github.com/isac322/cc-lb/pull/1375))
 - *(deps)* [**breaking**] upgrade Rust dependencies, Apalis 1.0, Wasmtime 50, reqwest 0.13, and CI/container pins ([#989](https://github.com/isac322/cc-lb/pull/989))
 
-### Added
+### Breaking
 
-- Admit optional provider-qualified filter, request, buffered-response, and SSE exports with `cc_lb.plugin.v2` metadata. Wire V1 layouts and schema fingerprints remain unchanged.
-- Resolve provider export selectors when constructing plugin dispatch handles. Missing provider hooks do not invoke Wasm.
-- Build provider-specific principal filter chains and upstream dialects before serving requests. Response-only plugins retain native request shaping, including OAuth URL handling.
-- Expose derived provider/hook capabilities in the admin registry and non-blocking legacy-provider warnings in plugin-chain responses.
-- Dispatch V2 wire contracts and the optional Gemini envelope export while preserving legacy V1 guest decoding.
-
-### Changed
-
-- **Breaking:** `RuntimeSlotKey::new` and `RuntimeSlotKey::global` require an explicit `RuntimeSlotRole`. Filter and Shape registrations of the same module now have independent slots; response, SSE, realtime, and envelope hooks remain in the Shape slot.
-- **Breaking:** all legacy unqualified hooks, including router filters, now apply only to Anthropic. Plugins used with OpenAI or Gemini must export qualified hooks for those providers.
-- Reject overlapping legacy and qualified Anthropic entrypoints. Legacy hooks may coexist with qualified OpenAI and Gemini hooks.
+- Removed V1 wire layouts, legacy V1 guest decoding, legacy unqualified hook exports, and `cc_lb.plugin.v1` compatibility fallbacks; admission now requires `cc_lb.plugin.v2` metadata and provider-qualified exports. Rebuild legacy guests against Filter V3 (`wire = 3`), Shape V2 or V3 (`wire = 2` or `wire = 3`), and V2 transform hooks before upgrading to `0.4.0`.
+- `RuntimeSlotKey::new` and `RuntimeSlotKey::global` require an explicit `RuntimeSlotRole`. Filter and Shape registrations of the same module occupy independent slots.
+- `ModuleInspection` exposes `entrypoint_versions`, `entrypoint_fingerprints`, `hook_version_for`, and `hook_fingerprint_for` alongside uniform aggregate maps (mixed-version hooks omit ambiguous aggregate entries).
 
 ## [0.3.0](https://github.com/isac322/cc-lb/compare/cc-lb-runtime-wasmtime-v0.2.0...cc-lb-runtime-wasmtime-v0.3.0) - 2026-10-31
 

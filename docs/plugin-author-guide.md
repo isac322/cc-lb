@@ -78,8 +78,8 @@ can reach it:
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-plugin-wire = "0.9"
-cc-lb-pdk-wasmtime = "0.2"
+cc-lb-plugin-wire = "0.10"
+cc-lb-pdk-wasmtime = "0.3"
 ```
 
 Minimal Anthropic filter plugin:
@@ -658,7 +658,7 @@ Add the conformance harness as a dev-dependency:
 
 ```toml
 [dev-dependencies]
-cc-lb-plugin-conformance = "0.4"
+cc-lb-plugin-conformance = "0.5"
 ```
 
 Use `ConformanceSuite::from_wasm` when the artifact exports one hook:

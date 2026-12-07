@@ -29,13 +29,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(wasm,admin,engine)* consolidate Wasm to Filter V3/Shape V2 and remove dead code ([#1386](https://github.com/isac322/cc-lb/pull/1386))
 - *(ci)* speed up CI, web, and publish-check workflows without reducing coverage ([#1361](https://github.com/isac322/cc-lb/pull/1361))
 
-### Added
+### Breaking
 
-- Add `xai` to provider-qualified hook exports without changing wire versions or fingerprints.
-- Add `ProviderFamily`, provider-qualified hook export names, and metadata
-  entrypoint parsing for `cc_lb.plugin.v2`. V1 layouts and fingerprints remain
-  unchanged; bare legacy keys map to Anthropic only.
-- Add V2 provider-qualified request schemas for upstream identity, quota samples, and the optional Gemini Code Assist envelope hook.
+- Removed the legacy `v1` wire module, V1 schema fingerprints, and unqualified hook entrypoint keys; added `ProviderFamily` (including `xai`), `v2` provider-qualified schemas, `v3::FilterRequest`, and `v3` `ShapeRequest` / `ShapeResponse` / `ResponseTransformDirective`. Rebuild existing guests with provider-qualified `cc_lb.plugin.v2` metadata using Filter V3, Shape V2 or V3, and V2 transform hooks.
 
 ## [0.9.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-wire-v0.8.0...cc-lb-plugin-wire-v0.9.0) - 2026-10-06
 

@@ -55,8 +55,8 @@ can reach it:
 crate-type = ["cdylib"]
 
 [dependencies]
-cc-lb-plugin-wire = "0.9"
-cc-lb-pdk-wasmtime = "0.2"
+cc-lb-plugin-wire = "0.10"
+cc-lb-pdk-wasmtime = "0.3"
 ```
 
 Minimal Anthropic filter plugin:
