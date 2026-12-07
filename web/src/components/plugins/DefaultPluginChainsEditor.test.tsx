@@ -429,7 +429,6 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
     expect(shapeEntries).toHaveLength(1);
   });
 
-  const activeEntry = shapeEntries[0];
   expect(
     recordedCalls.some(
       (c) =>
@@ -438,17 +437,37 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
     ),
   ).toBe(false);
 
-  // If clearing fails, active entry remains intact.
+  // Simulate concurrent update on server that rejects stale click and invalidates/refetches current state.
+  const serverUpdatedEntry: DefaultPluginChainEntry = {
+    id: 'default-s-concurrent',
+    slot: 'shape',
+    order: 1000,
+    wasm_registry_id: CACHE_AWARE.id,
+    config: {},
+    revision: 3,
+  };
   nextShapeReplaceError = { status: 412, body: { error: 'stale_revision' } };
+  shapeEntries = [serverUpdatedEntry];
+  const shapeGetCountBefore = recordedCalls.filter(
+    (c) =>
+      c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
+      c.method === 'GET',
+  ).length;
   const noneRadio = within(shapeSection).getByText('None');
   fireEvent.click(noneRadio);
 
   await waitFor(() => {
     expect(toast.error).toHaveBeenCalled();
+    const shapeGetCountAfter = recordedCalls.filter(
+      (c) =>
+        c.url === '/admin/v1/plugins/default-chains?slot=shape' &&
+        c.method === 'GET',
+    ).length;
+    expect(shapeGetCountAfter).toBeGreaterThan(shapeGetCountBefore);
   });
   expect(shapeEntries).toHaveLength(1);
 
-  // Successful clear uses PUT with expected_entry_id & expected_revision, no DELETE.
+  // Next click uses the refreshed server entry's precondition and clears cleanly without DELETE.
   fireEvent.click(noneRadio);
 
   await waitFor(() => {
@@ -458,13 +477,30 @@ test('selects, replaces, and clears default shape plugin atomically via PUT', as
         c.method === 'PUT',
     );
     expect(putCalls.at(-1)?.body).toEqual({
-      expected_entry_id: activeEntry?.id,
-      expected_revision: activeEntry?.revision,
+      expected_entry_id: serverUpdatedEntry.id,
+      expected_revision: serverUpdatedEntry.revision,
       wasm_registry_id: null,
     });
     expect(shapeEntries).toHaveLength(0);
   });
 });
+
+function clickLatestToastUndo() {
+  const calls = vi.mocked(toast.success).mock.calls;
+  const lastCall = calls.at(-1);
+  const action = lastCall?.[1]?.action;
+  if (!action || typeof action !== 'object' || !('onClick' in action)) {
+    throw new Error('Expected toast.success action with onClick handler');
+  }
+  const { onClick } = action;
+  const undoRender = render(
+    <button type="button" onClick={(e) => onClick(e)}>
+      Invoke Undo
+    </button>,
+  );
+  fireEvent.click(undoRender.getByRole('button', { name: 'Invoke Undo' }));
+  undoRender.unmount();
+}
 
 test('restores removed router filter at original neighbor position on Undo and reports conflict', async () => {
   routerEntries = [
@@ -509,17 +545,10 @@ test('restores removed router filter at original neighbor position on Undo and r
   expect(firstBtn).toBeTruthy();
   if (firstBtn) fireEvent.click(firstBtn);
 
-  const undoSuccessMock = toast.success as unknown as {
-    mock: {
-      calls: Array<[string, { action?: { onClick?: () => void } }?]>;
-    };
-  };
   await waitFor(() => {
-    expect(undoSuccessMock.mock.calls.length).toBeGreaterThan(0);
+    expect(vi.mocked(toast.success).mock.calls.length).toBeGreaterThan(0);
   });
-  const undoAction = undoSuccessMock.mock.calls.at(-1)?.[1]?.action?.onClick;
-  expect(undoAction).toBeTypeOf('function');
-  undoAction?.();
+  clickLatestToastUndo();
 
   await waitFor(() => {
     const restoreCall = recordedCalls.find(
@@ -548,15 +577,16 @@ test('restores removed router filter at original neighbor position on Undo and r
   });
   const lastBtn = latestRemoves[2];
   expect(lastBtn).toBeTruthy();
-  const prevUndoCount = undoSuccessMock.mock.calls.length;
+  const prevUndoCount = vi.mocked(toast.success).mock.calls.length;
   if (lastBtn) fireEvent.click(lastBtn);
 
   await waitFor(() => {
-    expect(undoSuccessMock.mock.calls.length).toBeGreaterThan(prevUndoCount);
+    expect(vi.mocked(toast.success).mock.calls.length).toBeGreaterThan(
+      prevUndoCount,
+    );
   });
   nextUndoError = { status: 400, body: { error: 'unknown_after_entry' } };
-  const lastUndo = undoSuccessMock.mock.calls.at(-1)?.[1]?.action?.onClick;
-  lastUndo?.();
+  clickLatestToastUndo();
 
   await waitFor(() => {
     expect(toast.error).toHaveBeenCalled();

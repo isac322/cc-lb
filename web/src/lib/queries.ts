@@ -1931,6 +1931,18 @@ export function useInsertDefaultChainEntry() {
         qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
         qc.invalidateQueries({ queryKey: ['plugin-references'] }),
       ]),
+    onError: (err) => {
+      if (
+        err instanceof ApiError &&
+        (err.status === 409 || err.status === 412)
+      ) {
+        void Promise.all([
+          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+        ]);
+      }
+    },
   });
 }
 export function useReorderDefaultChain() {
@@ -1953,6 +1965,18 @@ export function useReorderDefaultChain() {
         qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
         qc.invalidateQueries({ queryKey: ['plugin-references'] }),
       ]),
+    onError: (err) => {
+      if (
+        err instanceof ApiError &&
+        (err.status === 409 || err.status === 412)
+      ) {
+        void Promise.all([
+          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+        ]);
+      }
+    },
   });
 }
 export function useDeleteDefaultChainEntry() {
@@ -1968,6 +1992,18 @@ export function useDeleteDefaultChainEntry() {
         qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
         qc.invalidateQueries({ queryKey: ['plugin-references'] }),
       ]),
+    onError: (err) => {
+      if (
+        err instanceof ApiError &&
+        (err.status === 409 || err.status === 412)
+      ) {
+        void Promise.all([
+          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+        ]);
+      }
+    },
   });
 }
 export function useReplaceDefaultShape() {
@@ -1989,6 +2025,18 @@ export function useReplaceDefaultShape() {
         qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
         qc.invalidateQueries({ queryKey: ['plugin-references'] }),
       ]),
+    onError: (err) => {
+      if (
+        err instanceof ApiError &&
+        (err.status === 409 || err.status === 412)
+      ) {
+        void Promise.all([
+          qc.invalidateQueries({ queryKey: ['default-plugin-chain'] }),
+          qc.invalidateQueries({ queryKey: qk.pluginRegistry }),
+          qc.invalidateQueries({ queryKey: ['plugin-references'] }),
+        ]);
+      }
+    },
   });
 }
 export function useUpdateRouterTerminalStrategy() {

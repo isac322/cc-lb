@@ -2230,6 +2230,49 @@ pub async fn default_principal_plugin_chain_tied_template_orders_preserve_sequen
             .delete_default_principal_chain_entry(item.id, item.revision)
             .await?;
     }
+
+    // Tied entries at i64::MAX must still copy in sorted sequence with strictly increasing orders.
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: i64::MAX,
+            wasm_registry_id: plugin_1.id,
+            config: json!({}),
+        })
+        .await?;
+    storage
+        .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
+            slot: PluginSlotKind::Router,
+            order: i64::MAX,
+            wasm_registry_id: plugin_2.id,
+            config: json!({}),
+        })
+        .await?;
+    let max_template = storage
+        .list_default_principal_chain(PluginSlotKind::Router)
+        .await?;
+    let expected_max_order: Vec<Uuid> = max_template.iter().map(|e| e.wasm_registry_id).collect();
+    for idx in 0..8 {
+        let p = PrincipalStore::create(storage, principal_create(230 + idx), BASE_TS + 230).await?;
+        let copied = storage
+            .list_chain_for_principal(p.id, PluginSlotKind::Router)
+            .await?;
+        let copied_ids: Vec<Uuid> = copied.iter().map(|e| e.wasm_registry_id).collect();
+        ensure!(
+            copied_ids == expected_max_order,
+            "seeded principal router order drifted from i64::MAX tied template"
+        );
+        ensure!(
+            copied[0].order < copied[1].order,
+            "seeded i64::MAX tied entries must receive strictly increasing distinct orders"
+        );
+    }
+    for item in max_template {
+        storage
+            .delete_default_principal_chain_entry(item.id, item.revision)
+            .await?;
+    }
+
     storage
         .insert_default_principal_chain_entry(DefaultPrincipalPluginChainEntryInput {
             slot: PluginSlotKind::Router,

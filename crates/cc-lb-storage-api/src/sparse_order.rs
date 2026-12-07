@@ -90,6 +90,36 @@ pub fn compute_insert_order(
     }
 }
 
+/// Produces strictly increasing order values preserving `orders`' sequence.
+///
+/// Leaves distinct increasing values unchanged, advances ordinary ties by `STEP`,
+/// and renumbers the entire slice from `STEP` if advancing any element would overflow `i64`.
+pub fn normalize_copied_chain_orders(orders: &[i64]) -> Vec<i64> {
+    let mut result = Vec::with_capacity(orders.len());
+    let mut overflowed = false;
+    let mut prev_order: Option<i64> = None;
+    for &order in orders {
+        let next = match prev_order {
+            Some(prev) if order <= prev => {
+                let Some(advanced) = prev.checked_add(STEP) else {
+                    overflowed = true;
+                    break;
+                };
+                advanced
+            }
+            _ => order,
+        };
+        prev_order = Some(next);
+        result.push(next);
+    }
+    if overflowed {
+        return (1..=orders.len())
+            .map(|idx| (idx as i64).saturating_mul(STEP))
+            .collect();
+    }
+    result
+}
+///
 /// Returns a value strictly between lower and upper bounds.
 ///
 /// In debug mode, panics if the gap is ≤1 (no space for a value between them).
@@ -230,6 +260,25 @@ mod tests {
         assert_eq!(
             compute_insert_order(&[(a, 1000)], Some(&ChainInsertPosition::After(b))),
             Err(OrderError::UnknownAfterEntry)
+        );
+    }
+
+    #[test]
+    fn normalize_copied_chain_orders_preserves_sequence_across_ties_and_max_bounds() {
+        assert_eq!(normalize_copied_chain_orders(&[]), Vec::<i64>::new());
+        assert_eq!(normalize_copied_chain_orders(&[0]), vec![0]);
+        assert_eq!(normalize_copied_chain_orders(&[100, 200]), vec![100, 200]);
+        assert_eq!(
+            normalize_copied_chain_orders(&[500, 500]),
+            vec![500, 500 + STEP]
+        );
+        assert_eq!(
+            normalize_copied_chain_orders(&[i64::MAX, i64::MAX]),
+            vec![STEP, STEP * 2]
+        );
+        assert_eq!(
+            normalize_copied_chain_orders(&[i64::MAX - 1, i64::MAX - 1, i64::MAX]),
+            vec![STEP, STEP * 2, STEP * 3]
         );
     }
 }

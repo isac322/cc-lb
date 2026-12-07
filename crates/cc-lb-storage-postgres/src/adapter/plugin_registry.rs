@@ -1412,36 +1412,40 @@ pub(crate) async fn seed_default_principal_chains_in_tx(
     if rows.is_empty() {
         return Ok(());
     }
-    let mut current_slot: Option<String> = None;
-    let mut prev_order: Option<i64> = None;
+    let mut parsed_rows = Vec::with_capacity(rows.len());
     for row in rows {
         let slot: String = row.try_get("slot").map_err(map_sqlx_error)?;
         let order_value: i64 = row.try_get("order_value").map_err(map_sqlx_error)?;
         let wasm_registry_id: Uuid = row.try_get("wasm_registry_id").map_err(map_sqlx_error)?;
         let config: Value = row.try_get("config").map_err(map_sqlx_error)?;
-        if current_slot.as_deref() != Some(slot.as_str()) {
-            current_slot = Some(slot.clone());
-            prev_order = None;
+        parsed_rows.push((slot, order_value, wasm_registry_id, config));
+    }
+    let mut idx = 0;
+    while idx < parsed_rows.len() {
+        let slot_name = &parsed_rows[idx].0;
+        let mut end = idx + 1;
+        while end < parsed_rows.len() && &parsed_rows[end].0 == slot_name {
+            end += 1;
         }
-        let effective_order = match prev_order {
-            Some(prev) if order_value <= prev => prev
-                .checked_add(sparse_order::STEP)
-                .unwrap_or_else(|| prev.saturating_add(1)),
-            _ => order_value,
-        };
-        prev_order = Some(effective_order);
-        sqlx::query(
-            "INSERT INTO plugin_chains_v2 (id, principal_id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1, $2, $3, $4, $5, $6, 0)",
-        )
-        .bind(Uuid::new_v4())
-        .bind(principal_id)
-        .bind(slot)
-        .bind(effective_order)
-        .bind(wasm_registry_id)
-        .bind(config)
-        .execute(&mut **tx)
-        .await
-        .map_err(map_sqlx_error)?;
+        let slot_orders: Vec<i64> = parsed_rows[idx..end].iter().map(|r| r.1).collect();
+        let normalized_orders = sparse_order::normalize_copied_chain_orders(&slot_orders);
+        for ((slot, _, wasm_registry_id, config), effective_order) in
+            parsed_rows[idx..end].iter().zip(normalized_orders)
+        {
+            sqlx::query(
+                "INSERT INTO plugin_chains_v2 (id, principal_id, slot, order_value, wasm_registry_id, config, revision) VALUES ($1, $2, $3, $4, $5, $6, 0)",
+            )
+            .bind(Uuid::new_v4())
+            .bind(principal_id)
+            .bind(slot)
+            .bind(effective_order)
+            .bind(wasm_registry_id)
+            .bind(config)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_sqlx_error)?;
+        }
+        idx = end;
     }
     sqlx::query("SELECT pg_notify('cclb_plugin_chain_changed', $1)")
         .bind(principal_id.to_string())
