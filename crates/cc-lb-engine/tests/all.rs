@@ -146,5 +146,7 @@ mod task_23_no_hop_by_hop;
 mod tower_layer_round_trip;
 #[path = "upstream_affinity.rs"]
 mod upstream_affinity;
+#[path = "upstream_overload_simulation.rs"]
+mod upstream_overload_simulation;
 #[path = "upstream_rate_limit_cache.rs"]
 mod upstream_rate_limit_cache;

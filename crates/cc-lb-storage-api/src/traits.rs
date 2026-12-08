@@ -16,6 +16,7 @@ use crate::{
     prompt_cache_observation::PromptCacheObservationStore,
     thread_sticky_subagent::ThreadStickySubagentStore,
     upstream_affinity::UpstreamAffinityStore,
+    upstream_health::UpstreamHealthStateStore,
     upstream_rate_limit::UpstreamRateLimitStateStore,
     upstream_subscription_metadata::UpstreamSubscriptionMetadataStore,
     upstream_subscription_quota::{
@@ -509,6 +510,7 @@ pub trait Storage:
     + crate::upstream::UpstreamStore
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
+    + UpstreamHealthStateStore
     + ThreadStickySubagentStore
     + RequestEventStore
     + CacheKeepaliveProjectionStore
@@ -547,6 +549,7 @@ impl<T> Storage for T where
         + crate::upstream::UpstreamStore
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore
+        + UpstreamHealthStateStore
         + ThreadStickySubagentStore
         + RequestEventStore
         + CacheKeepaliveProjectionStore

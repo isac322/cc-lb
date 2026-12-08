@@ -24,6 +24,19 @@ impl CompatBodyTimingGuard {
         }
     }
 
+    pub(super) fn start_or_resume(
+        observer: LifecycleContext,
+        existing: Option<compat_response::CompatBodyTiming>,
+    ) -> Self {
+        match existing {
+            Some(timing) => Self {
+                observer: Some(observer),
+                timing,
+            },
+            None => Self::start(observer),
+        }
+    }
+
     pub(super) fn publish(&mut self) {
         let Some(observer) = self.observer.take() else {
             return;
@@ -333,6 +346,10 @@ pub enum DispatchError {
     InvalidUri { reason: String },
     #[error("upstream request build failed: {reason}")]
     RequestBuild { reason: String },
+    #[error("upstream dispatch failed: {source}")]
+    Connect {
+        source: Box<dyn std::error::Error + Send + Sync>,
+    },
     /// Transport failure with the typed source preserved: `source()` yields
     /// the hyper/connect/io error chain so terminal classification can
     /// distinguish DNS, TCP, TLS, and timeout failures without string
@@ -590,7 +607,8 @@ impl AttemptFailure {
                         InternalErrorKind::ConfigError,
                         source.to_string(),
                     ),
-                    DispatchError::Transport { source: transport } => {
+                    DispatchError::Connect { source: transport }
+                    | DispatchError::Transport { source: transport } => {
                         let failure_kind =
                             crate::bulkhead::classify_transport_error(transport.as_ref());
                         let chain =

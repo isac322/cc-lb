@@ -31,6 +31,7 @@ pub mod state_machine;
 pub use cc_lb_runtime_sync::storage_factory;
 pub mod subscription_quota_cache;
 pub mod tls;
+pub mod upstream_health_sync;
 pub mod validate;
 pub mod version;
 pub(crate) mod vertex_status;

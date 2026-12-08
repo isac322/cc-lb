@@ -726,14 +726,17 @@ impl OpenaiSessionHintCache {
 
 pub(crate) const DEFAULT_WS_RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
 pub(super) const MAX_WS_RATE_LIMIT_COOLDOWN_SECS: u64 = 18_000;
+#[cfg(test)]
 const MAX_WS_RATE_LIMIT_COOLDOWN_ENTRIES: usize = 4096;
 
+#[cfg(test)]
 #[derive(Clone, Default)]
 pub(crate) struct WsRateLimitCooldownCache {
     active_count: Arc<std::sync::atomic::AtomicUsize>,
     entries: Arc<Mutex<HashMap<Uuid, u64>>>,
 }
 
+#[cfg(test)]
 impl WsRateLimitCooldownCache {
     pub(crate) fn has_any(&self) -> bool {
         self.active_count.load(Ordering::Relaxed) > 0

@@ -1186,7 +1186,7 @@ async fn websocket_handshake_openai_provider_500_opens_local_breaker() {
     .await;
     let (proxy, task) = spawn_proxy_router(router).await;
 
-    for _ in 0..5 {
+    for _ in 0..3 {
         openai_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR).await;
     }
     let error = tokio::time::timeout(
@@ -1204,7 +1204,7 @@ async fn websocket_handshake_openai_provider_500_opens_local_breaker() {
     let value: serde_json::Value =
         serde_json::from_slice(body).expect("local breaker body is JSON");
     assert_safe_json_rejection(&value, StatusCode::BAD_GATEWAY, false);
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     task.abort();
     provider_task.abort();
 }
@@ -1227,11 +1227,11 @@ async fn websocket_handshake_gemini_provider_500_opens_local_breaker() {
     .await;
     let (proxy, task) = spawn_proxy_router(router).await;
 
-    for _ in 0..5 {
+    for _ in 0..3 {
         gemini_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR, true).await;
     }
     gemini_rejection_attempt(proxy, StatusCode::BAD_GATEWAY, false).await;
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 5);
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
     task.abort();
     provider_task.abort();
 }
@@ -1268,14 +1268,14 @@ async fn websocket_handshake_realtime_and_gemini_same_host_breakers_are_scoped_t
         let router = proxy_router(state.clone(), 30);
         let (proxy, task) = spawn_proxy_router(router).await;
 
-        for _ in 0..5 {
+        for _ in 0..3 {
             if gemini {
                 gemini_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR, true).await;
             } else {
                 openai_rejection_attempt(proxy, StatusCode::INTERNAL_SERVER_ERROR).await;
             }
         }
-        assert_eq!(failing_attempts.load(std::sync::atomic::Ordering::SeqCst), 5);
+        assert_eq!(failing_attempts.load(std::sync::atomic::Ordering::SeqCst), 3);
 
         replace_websocket_upstreams(&state, vec![healthy]);
         let mut client = if gemini {

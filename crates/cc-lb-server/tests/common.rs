@@ -1031,7 +1031,7 @@ id = "test"
 token_env = "{admin_token_env}"
 
 [circuit_breaker]
-failures_to_open = 5
+failures_to_open = 3
 window_secs = 10
 half_open_after_secs = 30
 

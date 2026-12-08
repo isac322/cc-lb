@@ -22,10 +22,9 @@ use cc_lb_control::{
     spawn_audit_writer,
 };
 use cc_lb_engine::{
-    BreakerRegistry, BreakerRuntimeConfig, BulkheadDispatch, BulkheadRegistry,
-    BulkheadRuntimeConfig, CircuitBreakerDispatch, DrainController, Lifecycle, LifecycleConfig,
-    MetricDnsResolver, SubscriptionQuotaSink, UpstreamDispatch,
-    cache_keepalive::AnthropicKeepaliveDispatcher, dns_cache::DnsResolverConfig,
+    BreakerRuntimeConfig, BulkheadDispatch, BulkheadRegistry, BulkheadRuntimeConfig,
+    DrainController, Lifecycle, LifecycleConfig, MetricDnsResolver, SubscriptionQuotaSink,
+    UpstreamDispatch, cache_keepalive::AnthropicKeepaliveDispatcher, dns_cache::DnsResolverConfig,
     make_shared_dispatcher,
 };
 use cc_lb_event_pipeline::{
@@ -819,7 +818,6 @@ pub(super) async fn build_runtime_with_storage_core(
         dispatcher,
         dns_resolver,
         upstream_connect_timeout,
-        breaker_registry,
         breaker_config,
         http_bulkheads,
         websocket_bulkheads,
@@ -828,6 +826,24 @@ pub(super) async fn build_runtime_with_storage_core(
     let replica_identity = Some(cc_lb_domain::ReplicaIdentity {
         id: replica::load_or_create_replica_id_or_ephemeral(&data_dir),
     });
+    let upstream_availability = Arc::new(
+        cc_lb_engine::UpstreamAvailability::new(
+            cc_lb_engine::UpstreamHealthConfig::from(config.circuit_breaker.clone()),
+            clock.clone(),
+        )
+        .with_replica_id(
+            replica_identity
+                .as_ref()
+                .map(|identity| identity.id.to_string())
+                .unwrap_or_else(|| "local".to_owned()),
+        ),
+    );
+    let upstream_health_sync_slot = Arc::new(tokio::sync::Mutex::new(Some(
+        crate::upstream_health_sync::spawn_upstream_health_sync(
+            Arc::clone(&upstream_availability),
+            Arc::clone(&storage),
+        ),
+    )));
 
     let prompt_cache_grace_margin_secs = config.prompt_cache_shadow.grace_margin_secs;
     let observation_store_kind = match &config.storage {
@@ -921,7 +937,7 @@ pub(super) async fn build_runtime_with_storage_core(
     .await?;
     let dynamic_view_holder = Arc::new(wire_dynamic_view_eviction(
         DynamicViewHolder::new(initial_view.clone()),
-        Arc::clone(&breaker_registry),
+        Some(Arc::clone(&upstream_availability)),
         Arc::clone(&http_bulkheads),
         Arc::clone(&websocket_bulkheads),
     ));
@@ -1258,6 +1274,7 @@ pub(super) async fn build_runtime_with_storage_core(
         lifecycle = lifecycle.with_subscription_metadata_hook(subscription_metadata_hook);
     }
     lifecycle = lifecycle.with_subscription_quota_cache(subscription_quota_cache.clone());
+    lifecycle = lifecycle.with_upstream_availability(Arc::clone(&upstream_availability));
     let lifecycle = Arc::new(lifecycle);
     let dynamic_view = lifecycle.dynamic_view();
 
@@ -1446,6 +1463,16 @@ pub(super) async fn build_runtime_with_storage_core(
     }
     {
         let api_key_usage_slot = api_key_usage_slot.clone();
+        let health_sync_slot = Arc::clone(&upstream_health_sync_slot);
+        signals.add_shutdown_hook(move || {
+            let health_sync_slot = Arc::clone(&health_sync_slot);
+            async move {
+                let mut guard = health_sync_slot.lock().await;
+                if let Some(handle) = guard.take() {
+                    handle.shutdown().await;
+                }
+            }
+        });
         signals.add_shutdown_hook(move || {
             let api_key_usage_slot = api_key_usage_slot.clone();
             async move {
@@ -1516,6 +1543,10 @@ pub(super) async fn build_runtime_with_storage_core(
         gemini_config: config.oauth.gemini.clone(),
         antigravity_config: config.oauth.antigravity.clone(),
         plugin_scope,
+        upstream_health_store: Some(
+            storage.clone() as Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>
+        ),
+        upstream_availability: Some(Arc::clone(&upstream_availability)),
     });
     let trigger_reconcile = Arc::clone(&reconciler);
     let reconcile_callback: Arc<
@@ -1576,7 +1607,6 @@ pub(super) async fn build_runtime_with_storage_core(
         storage: storage.clone(),
         dynamic_view: dynamic_view.clone(),
         clock: clock.clone(),
-        breaker_registry,
         breaker_config,
         websocket_bulkheads,
         websocket_bulkhead_config,
@@ -1744,28 +1774,33 @@ pub(super) struct ReconcilerParams {
     pub(super) gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     pub(super) antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
     pub(super) plugin_scope: DynamicViewPluginScope,
+    pub(super) upstream_health_store: Option<Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>>,
+    pub(super) upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
 }
 
 pub(super) fn spawn_reconciler(params: ReconcilerParams) -> Arc<Reconciler> {
-    let reconciler = Arc::new(
-        Reconciler::new(
-            params.stores,
-            params.holder,
-            params.runtime,
-            params.aead,
-            params.lazy_refresher,
-            params.cancel,
-            params.data_dir,
-            params.subscription_quota_cache,
-            params.prompt_cache_grace_margin_secs,
-            params.prompt_cache_observation_sink,
-            params.subscription_quota_routing_max_staleness_secs,
-            params.clock,
-            params.gemini_config,
-            params.antigravity_config,
-        )
-        .with_plugin_scope(params.plugin_scope),
-    );
+    let mut reconciler = Reconciler::new(
+        params.stores,
+        params.holder,
+        params.runtime,
+        params.aead,
+        params.lazy_refresher,
+        params.cancel,
+        params.data_dir,
+        params.subscription_quota_cache,
+        params.prompt_cache_grace_margin_secs,
+        params.prompt_cache_observation_sink,
+        params.subscription_quota_routing_max_staleness_secs,
+        params.clock,
+        params.gemini_config,
+        params.antigravity_config,
+    )
+    .with_plugin_scope(params.plugin_scope);
+    if let (Some(store), Some(avail)) = (params.upstream_health_store, params.upstream_availability)
+    {
+        reconciler = reconciler.with_upstream_health_sync(store, avail);
+    }
+    let reconciler = Arc::new(reconciler);
     tokio::spawn(Arc::clone(&reconciler).run());
     reconciler
 }
@@ -1832,7 +1867,7 @@ pub(super) struct ProxyState {
     pub(super) storage: Arc<dyn Storage>,
     pub(super) dynamic_view: Arc<DynamicViewHolder>,
     pub(super) clock: ClockHandle,
-    pub(super) breaker_registry: Arc<BreakerRegistry>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) breaker_config: BreakerRuntimeConfig,
     pub(super) websocket_bulkheads: Arc<BulkheadRegistry>,
     pub(super) websocket_bulkhead_config: BulkheadRuntimeConfig,
@@ -2223,19 +2258,23 @@ pub async fn open_storage_for_role(
 
 pub(super) fn wire_dynamic_view_eviction(
     holder: DynamicViewHolder,
-    breaker_registry: Arc<BreakerRegistry>,
+    upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
     http_bulkheads: Arc<BulkheadRegistry>,
     websocket_bulkheads: Arc<BulkheadRegistry>,
 ) -> DynamicViewHolder {
     holder.with_on_store(Arc::new(move |view| {
         let snapshot = view.upstreams_snapshot();
+        let live_uuids: std::collections::HashSet<uuid::Uuid> =
+            snapshot.iter().map(|u| u.id).collect();
+        if let Some(ref availability) = upstream_availability {
+            availability.retain_upstreams(&live_uuids);
+        }
         let live_http: std::collections::HashSet<String> =
             snapshot.iter().map(|u| u.id.to_string()).collect();
         let live_ws: std::collections::HashSet<String> = snapshot
             .iter()
             .map(|u| websocket_breaker_key(u.id))
             .collect();
-        breaker_registry.retain_keys(|key| live_http.contains(key) || live_ws.contains(key));
         http_bulkheads.retain_keys(|key| live_http.contains(key));
         websocket_bulkheads.retain_keys(|key| live_ws.contains(key));
     }))
@@ -2245,14 +2284,14 @@ pub(super) struct DispatcherParts {
     pub(super) dispatcher: Arc<dyn UpstreamDispatch>,
     pub(super) dns_resolver: MetricDnsResolver,
     pub(super) upstream_connect_timeout: Duration,
-    pub(super) breaker_registry: Arc<BreakerRegistry>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) breaker_config: BreakerRuntimeConfig,
     pub(super) http_bulkheads: Arc<BulkheadRegistry>,
     pub(super) websocket_bulkheads: Arc<BulkheadRegistry>,
     pub(super) websocket_bulkhead_config: BulkheadRuntimeConfig,
 }
 
-pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts {
+pub(super) fn dispatcher(config: &Config, _clock: ClockHandle) -> DispatcherParts {
     let bulkhead_config = BulkheadRuntimeConfig::from(config.bulkhead.clone());
     let breaker_config = BreakerRuntimeConfig::from(config.circuit_breaker.clone());
     let upstream_connect_timeout =
@@ -2266,7 +2305,6 @@ pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts
             .or_else(|| request.url().host_str().map(ToOwned::to_owned))
             .unwrap_or_else(|| cc_lb_observability::UNRESOLVED_ATTRIBUTION_LABEL.to_owned())
     });
-    let breaker_registry = Arc::new(BreakerRegistry::new());
     let http_bulkheads = Arc::new(BulkheadRegistry::new());
     let websocket_bulkheads = Arc::new(BulkheadRegistry::new());
     let base = make_shared_dispatcher(
@@ -2279,13 +2317,7 @@ pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts
         dns_resolver.clone(),
         upstream_connect_timeout,
     ));
-    let shared_inner: Arc<dyn UpstreamDispatch> = Arc::new(CircuitBreakerDispatch::new(
-        base,
-        breaker_registry.clone(),
-        breaker_config,
-        upstream_name.clone(),
-        clock,
-    ));
+    let shared_inner: Arc<dyn UpstreamDispatch> = base;
     let dispatcher_factory = Arc::new(move |_| Arc::clone(&shared_inner));
     DispatcherParts {
         dispatcher: Arc::new(BulkheadDispatch::with_dispatcher_factory(
@@ -2296,7 +2328,6 @@ pub(super) fn dispatcher(config: &Config, clock: ClockHandle) -> DispatcherParts
         )),
         dns_resolver,
         upstream_connect_timeout,
-        breaker_registry,
         breaker_config,
         http_bulkheads,
         websocket_bulkheads,

@@ -17,6 +17,7 @@ pub mod cache_keepalive;
 mod circuit_breaker;
 #[cfg(not(loom))]
 pub mod codex_quota_observation;
+pub mod upstream_health;
 #[cfg(not(loom))]
 pub(crate) use cc_lb_proxy_telemetry::{
     completion_observer, instrumented_connector, request_timing,
@@ -95,6 +96,7 @@ pub use circuit_breaker::{
 pub use dns_cache::MetricDnsResolver;
 #[cfg(not(loom))]
 pub use drain::{DrainController, proxy_drain_middleware};
+pub use error_envelope::parse_retry_after_from_headers;
 #[cfg(not(loom))]
 pub use error_format::{anthropic_error_response, provider_scope_error_response};
 #[cfg(not(loom))]
@@ -116,4 +118,9 @@ pub use subscription_quota_events::{SubscriptionQuotaEnqueueError, SubscriptionQ
 #[cfg(not(loom))]
 pub use terminal_observer::{
     InternalFailure, LifecycleContext, TerminalClassification, UpstreamErrorCode,
+};
+pub use upstream_health::{
+    CandidateHealth, HealthDegradationReason, HealthTransitionSink, LaneAState, PartitionOutcome,
+    PeerHealthSnapshot, ProbeGuard, SlotSnapshot, UpstreamAvailability, UpstreamHealthConfig,
+    UpstreamHealthTransition,
 };

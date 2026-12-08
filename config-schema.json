@@ -35,7 +35,7 @@
     "circuit_breaker": {
       "$ref": "#/$defs/CircuitBreakerConfig",
       "default": {
-        "failures_to_open": 5,
+        "failures_to_open": 3,
         "half_open_after_secs": 30,
         "window_secs": 10
       }
@@ -500,7 +500,7 @@
         "failures_to_open": {
           "type": "integer",
           "format": "uint32",
-          "default": 5,
+          "default": 3,
           "minimum": 0
         },
         "half_open_after_secs": {
@@ -510,6 +510,7 @@
           "minimum": 0
         },
         "window_secs": {
+          "description": "Deprecated legacy rolling-window field kept for config compatibility.\nUpstream health isolation now uses sequential Bernoulli CUSUM detection.",
           "type": "integer",
           "format": "uint64",
           "default": 10,

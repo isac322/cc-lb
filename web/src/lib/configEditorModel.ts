@@ -1109,11 +1109,11 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     pattern: 'circuit_breaker.failures_to_open',
     guidance: {
       description:
-        'Failures inside the rolling window required to open the breaker.',
+        'Sequential CUSUM sensitivity threshold (equivalent consecutive failures; default 3) before isolating an overloaded or unreachable upstream.',
       lower:
-        'Trips sooner, failing fast on flaky upstreams but risking false positives.',
+        'Trips sooner, failing fast on overloaded upstreams but risking false positives.',
       higher:
-        'Tolerates more errors before tripping, keeping traffic flowing to a degraded upstream longer.',
+        'Tolerates more overload responses before tripping, keeping traffic flowing to a degraded upstream longer.',
       impactDimensions: ['availability', 'latency'],
     },
   },
@@ -1121,21 +1121,21 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     pattern: 'circuit_breaker.half_open_after_secs',
     guidance: {
       description:
-        'How long the breaker stays open before a probe request is allowed through.',
+        'Base cooldown duration (T0) before a single Half-Open probe request is permitted; repeated probe failures back off exponentially up to 16× T0.',
       lower:
-        'Retries recovery sooner but may probe a still-down upstream more often.',
+        'Retries recovery sooner but may probe a still-overloaded upstream more often.',
       higher:
-        'Gives upstreams longer to recover at the cost of extended fail-fast periods.',
+        'Gives overloaded upstreams longer to recover at the cost of extended isolation periods.',
       impactDimensions: ['availability', 'latency'],
     },
   },
   {
     pattern: 'circuit_breaker.window_secs',
     guidance: {
-      description: 'Rolling window over which upstream failures are counted.',
-      lower: 'Reacts to recent failures quickly but forgets older context.',
-      higher:
-        'Smooths the failure count over a longer period, slowing reaction to new outages.',
+      description:
+        'Deprecated legacy rolling window setting (ignored by sequential Bernoulli CUSUM overload detection; kept for TOML backwards compatibility).',
+      lower: 'No runtime effect.',
+      higher: 'No runtime effect.',
       impactDimensions: ['availability'],
     },
   },

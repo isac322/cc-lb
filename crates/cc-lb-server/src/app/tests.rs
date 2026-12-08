@@ -27,8 +27,8 @@ use cc_lb_control::api_keys::{
 use cc_lb_control::{DynamicViewHolder, RequestEventBus};
 use cc_lb_domain::TerminalStrategy;
 use cc_lb_engine::{
-    BreakerRegistry, BreakerRuntimeConfig, BulkheadRegistry, BulkheadRuntimeConfig, Lifecycle,
-    LifecycleConfig, make_default_dispatcher,
+    BreakerRuntimeConfig, BulkheadRegistry, BulkheadRuntimeConfig, Lifecycle, LifecycleConfig,
+    make_default_dispatcher,
 };
 use cc_lb_lifecycle::LifecycleEvent;
 use cc_lb_runtime_wasmtime::WasmtimeRuntime;
@@ -1594,7 +1594,6 @@ async fn pre_authn_timeout_emits_no_lifecycle_events() {
             acquire_timeout: Duration::from_secs(1),
         },
         clock,
-        breaker_registry: Arc::new(BreakerRegistry::new()),
         breaker_config: BreakerRuntimeConfig::default(),
         dns_resolver: cc_lb_engine::MetricDnsResolver::new(
             &cc_lb_engine::dns_cache::DnsResolverConfig::default(),
@@ -2140,7 +2139,6 @@ async fn websocket_test_state_with_affinity_store(
         storage,
         dynamic_view,
         clock,
-        breaker_registry: Arc::new(BreakerRegistry::new()),
         breaker_config: BreakerRuntimeConfig::default(),
         websocket_bulkheads: Arc::new(BulkheadRegistry::new()),
         websocket_bulkhead_config: BulkheadRuntimeConfig {
@@ -6392,7 +6390,7 @@ async fn codex_backend_root_non_upgrade_returns_503_when_draining_with_zero_even
 async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstreams() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    // Unreachable peer triggers Transport error inside CircuitBreakerDispatch without waiting on network.
+    // Unreachable peer triggers Transport/Connect error without waiting on network.
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind port");
     let closed_addr = listener.local_addr().expect("local addr");
     drop(listener);
@@ -6401,6 +6399,10 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
     let mut config = Config::default();
     config.circuit_breaker.failures_to_open = 1;
     let parts = dispatcher(&config, clock.clone());
+    let availability = Arc::new(cc_lb_engine::UpstreamAvailability::new(
+        cc_lb_engine::UpstreamHealthConfig::from(config.circuit_breaker.clone()),
+        clock.clone(),
+    ));
 
     let up_a = websocket_upstream(
         1,
@@ -6473,18 +6475,29 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
             .unwrap()
     }
 
-    // Dispatch once to up_a (fails on closed port -> opens up_a breaker only).
+    // Dispatch once to up_a (fails on closed port -> demotes up_a only).
     let url = format!("http://{closed_addr}/v1/messages");
-    let _ = parts
+    let dispatch_err = parts
         .dispatcher
         .dispatch(signed_for(&up_a, &url).await)
         .await;
-    let breaker_a = parts
-        .breaker_registry
-        .get(&up_a.id.to_string())
-        .expect("up_a breaker registered by UUID");
-    assert_eq!(breaker_a.current_state(), cc_lb_engine::BreakerState::Open);
-    assert!(parts.breaker_registry.get(&up_b.id.to_string()).is_none());
+    assert!(dispatch_err.is_err());
+    availability.record_overload(
+        up_a.id,
+        None,
+        cc_lb_engine::HealthDegradationReason::ConnectFailed,
+    );
+    let now_ms = u64::try_from(cc_lb_clock::unix_millis(clock.now())).unwrap_or(u64::MAX);
+    assert!(availability.is_candidate_degraded(up_a.id, now_ms));
+    assert!(!availability.is_candidate_degraded(up_b.id, now_ms));
+
+    // Register up_b availability entry as well so eviction retention can assert up_b stays.
+    availability.record_overload(
+        up_b.id,
+        None,
+        cc_lb_engine::HealthDegradationReason::Overload,
+    );
+    availability.clear_rate_limit(up_b.id);
 
     // Live OK server at the same URL format on another socket? Even on the SAME URL,
     // up_b stays healthy/independent in its own breaker + bulkhead entry.
@@ -6500,16 +6513,6 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
         }
     });
     let ok_url = format!("http://{ok_addr}/v1/messages");
-    let _ = parts.breaker_registry.breaker(
-        websocket_breaker_key(up_a.id),
-        parts.breaker_config,
-        clock.clone(),
-    );
-    let _ = parts.breaker_registry.breaker(
-        websocket_breaker_key(up_b.id),
-        parts.breaker_config,
-        clock.clone(),
-    );
     let _ = parts.websocket_bulkheads.semaphore_only_bulkhead(
         websocket_breaker_key(up_a.id),
         parts.websocket_bulkhead_config,
@@ -6522,11 +6525,11 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
         .dispatcher
         .dispatch(signed_for(&up_b, &ok_url).await)
         .await
-        .expect("up_b unaffected by up_a breaker");
+        .expect("up_b unaffected by up_a availability");
     assert_eq!(ok_resp.status(), StatusCode::OK);
     ok_task.abort();
 
-    // Wiring DynamicViewHolder eviction removes deleted up_a from breaker, HTTP bulkhead, and WS bulkhead.
+    // Wiring DynamicViewHolder eviction removes deleted up_a from availability, HTTP bulkhead, and WS bulkhead.
     let principal_view = Arc::new(PrincipalView::for_tests(
         TEST_PRINCIPAL,
         true,
@@ -6541,7 +6544,7 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
         .build();
     let holder = wire_dynamic_view_eviction(
         DynamicViewHolder::new(initial),
-        Arc::clone(&parts.breaker_registry),
+        Some(Arc::clone(&availability)),
         Arc::clone(&parts.http_bulkheads),
         Arc::clone(&parts.websocket_bulkheads),
     );
@@ -6553,13 +6556,8 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
             .build(),
     );
 
-    assert!(parts.breaker_registry.get(&up_a.id.to_string()).is_none());
-    assert!(
-        parts
-            .breaker_registry
-            .get(&websocket_breaker_key(up_a.id))
-            .is_none()
-    );
+    assert!(availability.slot_snapshot(up_a.id).is_none());
+    assert!(availability.slot_snapshot(up_b.id).is_some());
     assert!(parts.http_bulkheads.get(&up_a.id.to_string()).is_none());
     assert!(
         parts
@@ -6568,13 +6566,6 @@ async fn dispatcher_isolates_same_host_upstreams_by_id_and_evicts_deleted_upstre
             .is_none()
     );
 
-    assert!(parts.breaker_registry.get(&up_b.id.to_string()).is_some());
-    assert!(
-        parts
-            .breaker_registry
-            .get(&websocket_breaker_key(up_b.id))
-            .is_some()
-    );
     assert!(parts.http_bulkheads.get(&up_b.id.to_string()).is_some());
     assert!(
         parts
@@ -6839,7 +6830,7 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
                     }
                 }
                 let status_line = if idx == 0 {
-                    "HTTP/1.1 500 Internal Server Error"
+                    "HTTP/1.1 503 Service Unavailable"
                 } else {
                     "HTTP/1.1 429 Too Many Requests"
                 };
@@ -6852,6 +6843,11 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
                 let _ = ws
                     .send(UpstreamMessage::Text(
                         r#"{"type":"response.created","response":{"id":"resp_recovered","store":false}}"#.into(),
+                    ))
+                    .await;
+                let _ = ws
+                    .send(UpstreamMessage::Text(
+                        r#"{"type":"response.completed","response":{"id":"resp_recovered","status":"completed","store":false}}"#.into(),
                     ))
                     .await;
             }
@@ -6874,20 +6870,33 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
         vec!["*".to_owned()],
     )
     .await;
+    let availability = Arc::new(cc_lb_engine::UpstreamAvailability::new(
+        cc_lb_engine::UpstreamHealthConfig {
+            enabled: true,
+            failures_to_open: 1,
+            half_open_after: Duration::from_secs(5),
+            ..Default::default()
+        },
+        test_clock.clone(),
+    ));
+    let builtin_authn = Arc::clone(state.lifecycle.builtin_authn());
+    state.lifecycle = Arc::new(
+        Lifecycle::new_with_dynamic_view(
+            builtin_authn,
+            state.dynamic_view.clone(),
+            make_default_dispatcher(50),
+            LifecycleConfig::default(),
+            test_clock.clone(),
+        )
+        .with_upstream_availability(Arc::clone(&availability)),
+    );
     state.clock = test_clock.clone();
-    state.breaker_config = BreakerRuntimeConfig {
-        failures_to_open: 1,
-        failure_window: Duration::from_secs(10),
-        half_open_after: Duration::from_secs(5),
-        half_open_max_in_flight: 1,
-    };
-    let breaker_registry = Arc::clone(&state.breaker_registry);
     let (proxy_address, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
     let (mut client, _) = connect_async(websocket_request(proxy_address))
         .await
         .unwrap();
 
-    // 1. Provider 500 opens the WS breaker.
+    // 1. Provider 503 handshake demotes upstream on Lane A.
     client
         .send(UpstreamMessage::Text(
             r#"{"type":"response.create","model":"gpt-4.1","store":false,"input":[]}"#.into(),
@@ -6896,14 +6905,14 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
         .unwrap();
     let err1: Value =
         serde_json::from_str(client.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-    assert_eq!(err1["status"], 500);
-    let breaker = breaker_registry
-        .get(&websocket_breaker_key(up_id))
-        .expect("WS breaker exists");
-    assert_eq!(breaker.current_state(), cc_lb_engine::BreakerState::Open);
+    assert_eq!(err1["status"], 503);
+    assert_eq!(
+        availability.slot_snapshot(up_id).expect("slot").lane_a,
+        cc_lb_engine::LaneAState::Demoted
+    );
 
-    // 2. Advance clock to half-open, receive HTTP 429: slot is released without closing breaker.
-    test_clock.advance_secs(5);
+    // 2. Advance clock past demotion deadline -> probe hits HTTP 429: probe slot releases without marking Healthy.
+    test_clock.advance_secs(10);
     client
         .send(UpstreamMessage::Text(
             r#"{"type":"response.create","model":"gpt-4.1","store":false,"input":[]}"#.into(),
@@ -6913,13 +6922,11 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
     let err2: Value =
         serde_json::from_str(client.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
     assert_eq!(err2["status"], 429);
-    assert_eq!(
-        breaker.current_state(),
-        cc_lb_engine::BreakerState::HalfOpen
-    );
-    assert_eq!(breaker.half_open_in_flight(), 0);
+    let snap_mid = availability.slot_snapshot(up_id).expect("slot");
+    assert_ne!(snap_mid.lane_a, cc_lb_engine::LaneAState::Healthy);
+    assert!(!snap_mid.probe_in_flight);
 
-    // 3. Subsequent half-open probe succeeds and closes the breaker.
+    // 3. Subsequent half-open probe succeeds with response.completed and recovers to Healthy.
     client
         .send(UpstreamMessage::Text(
             r#"{"type":"response.create","model":"gpt-4.1","store":false,"input":[]}"#.into(),
@@ -6928,7 +6935,11 @@ async fn responses_websocket_half_open_probe_429_releases_slot_without_closing_b
         .unwrap();
     let ok = client.next().await.unwrap().unwrap();
     assert!(ok.to_text().unwrap().contains("resp_recovered"));
-    assert_eq!(breaker.current_state(), cc_lb_engine::BreakerState::Closed);
+    let _completed = client.next().await.unwrap().unwrap();
+    assert_eq!(
+        availability.slot_snapshot(up_id).expect("slot").lane_a,
+        cc_lb_engine::LaneAState::Healthy
+    );
 
     let _ = client.close(None).await;
     proxy_task.abort();

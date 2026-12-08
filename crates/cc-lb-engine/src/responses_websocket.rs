@@ -875,6 +875,8 @@ struct Turn {
     matched_funding: Option<cc_lb_request_log::RequestFunding>,
     matched_funding_response_id: Option<String>,
     response_created: bool,
+    output_recorded: bool,
+    overload_recorded: bool,
     provider_frame_forwarded: bool,
     unknown_reasoning_retry: Option<WsUnknownReasoningRetry>,
     unknown_reasoning_retried: bool,
@@ -1628,6 +1630,8 @@ impl ResponsesWebSocketGateway {
                 matched_funding: None,
                 matched_funding_response_id: None,
                 response_created: false,
+                output_recorded: false,
+                overload_recorded: false,
                 provider_frame_forwarded: false,
                 unknown_reasoning_retry,
                 unknown_reasoning_retried: false,
@@ -1875,6 +1879,8 @@ impl ResponsesWebSocketGateway {
                 matched_funding: None,
                 matched_funding_response_id: None,
                 response_created: false,
+                output_recorded: false,
+                overload_recorded: false,
                 provider_frame_forwarded: false,
                 unknown_reasoning_retry: None,
                 unknown_reasoning_retried: false,
@@ -3489,6 +3495,13 @@ impl ResponsesWebSocketGateway {
         !self.turns.is_empty()
     }
 
+    /// Returns whether `connection_id` currently owns an open turn.
+    pub fn connection_has_active_turn(&self, connection_id: u64) -> bool {
+        self.turns
+            .values()
+            .any(|turn| turn.connection_id == Some(connection_id))
+    }
+
     /// Emit throttled activity heartbeats for active turns even when neither
     /// upstream frames nor provider `Ping`s arrive during long silent reasoning.
     pub fn observe_active_turns_heartbeat(&mut self) {
@@ -4572,7 +4585,6 @@ impl ResponsesWebSocketGateway {
                 turn.response_id = Some(id.to_owned());
                 if kind == "response.created" {
                     turn.response_created = true;
-                    self.lifecycle.clear_ws_rate_limit_cooldown(upstream_id);
                 }
                 turn.prepared.span.record("gen_ai.response.id", id);
                 if let Some(parent) = turn.steer_parent.as_ref() {
@@ -4701,6 +4713,17 @@ impl ResponsesWebSocketGateway {
             && let Some(turn) = self.turns.get_mut(&turn_id)
         {
             turn.provider_frame_forwarded = true;
+            if !turn.output_recorded
+                && matches!(
+                    crate::openai_compat::response::classify_early_event(&value),
+                    crate::openai_compat::response::EarlyEvent::Output
+                )
+            {
+                turn.output_recorded = true;
+                if let Some(upstream_id) = turn.upstream_id {
+                    self.lifecycle.record_upstream_success(upstream_id);
+                }
+            }
         }
         let mut result = WebSocketEventResult {
             forward: true,
@@ -4731,6 +4754,21 @@ impl ResponsesWebSocketGateway {
             {
                 let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
                 let (failure, _) = classify_terminal_frame(kind, &value, &lane, signer);
+                if let Some(err) = failure.as_ref()
+                    && matches!(err.status, 503 | 529)
+                    && let Some(turn) = self.turns.get_mut(&turn_id)
+                    && !turn.overload_recorded
+                    && let Some(upstream_id) = turn.upstream_id
+                {
+                    turn.overload_recorded = true;
+                    let classified =
+                        crate::error_envelope::classify_provider_error(&value, err.status, None);
+                    self.lifecycle.record_upstream_overload(
+                        upstream_id,
+                        classified.retry_after,
+                        crate::upstream_health::HealthDegradationReason::Overload,
+                    );
+                }
                 result.errors.extend(self.park_pending_error_terminal(
                     turn_id,
                     resp_id,
@@ -4751,26 +4789,52 @@ impl ResponsesWebSocketGateway {
                     &lane,
                     signer,
                 );
-                if failure.is_none()
-                    && matches!(kind, "response.completed" | "response.incomplete")
-                    && let Some(turn) = self.turns.get(&turn_id)
+                if failure.is_none() && matches!(kind, "response.completed" | "response.incomplete")
+                {
+                    let (upstream_id, should_record_success) =
+                        if let Some(turn) = self.turns.get_mut(&turn_id) {
+                            let should = !turn.output_recorded;
+                            turn.output_recorded = true;
+                            (turn.upstream_id, should)
+                        } else {
+                            (None, false)
+                        };
+                    if let Some(upstream_id) = upstream_id {
+                        if should_record_success {
+                            self.lifecycle.record_upstream_success(upstream_id);
+                        }
+                        if let Some(turn) = self.turns.get(&turn_id) {
+                            if is_xai {
+                                self.lifecycle.record_xai_session_hint(
+                                    turn.auth.principal_id(),
+                                    &self.headers,
+                                    &turn.body,
+                                    upstream_id,
+                                );
+                            } else {
+                                self.lifecycle.record_openai_session_hint(
+                                    turn.auth.principal_id(),
+                                    &self.headers,
+                                    &turn.body,
+                                    upstream_id,
+                                );
+                            }
+                        }
+                    }
+                } else if let Some(err) = failure.as_ref()
+                    && matches!(err.status, 503 | 529)
+                    && let Some(turn) = self.turns.get_mut(&turn_id)
+                    && !turn.overload_recorded
                     && let Some(upstream_id) = turn.upstream_id
                 {
-                    if is_xai {
-                        self.lifecycle.record_xai_session_hint(
-                            turn.auth.principal_id(),
-                            &self.headers,
-                            &turn.body,
-                            upstream_id,
-                        );
-                    } else {
-                        self.lifecycle.record_openai_session_hint(
-                            turn.auth.principal_id(),
-                            &self.headers,
-                            &turn.body,
-                            upstream_id,
-                        );
-                    }
+                    turn.overload_recorded = true;
+                    let classified =
+                        crate::error_envelope::classify_provider_error(&value, err.status, None);
+                    self.lifecycle.record_upstream_overload(
+                        upstream_id,
+                        classified.retry_after,
+                        crate::upstream_health::HealthDegradationReason::Overload,
+                    );
                 }
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
                     turn.incomplete_reason = incomplete_reason;
@@ -6542,74 +6606,26 @@ fn native_terminal_error_with_signer(
     lane: &Option<String>,
     signer: Option<&dyn Signer>,
 ) -> WebSocketError {
-    let non_empty_str = |pointer: &str| {
-        value
-            .pointer(pointer)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-    };
-    let error_type = non_empty_str("/response/error/type")
-        .or_else(|| non_empty_str("/error/type"))
-        .or_else(|| non_empty_str("/code"));
-    let native_code = non_empty_str("/response/error/code")
-        .or_else(|| non_empty_str("/response/error/type"))
-        .or_else(|| non_empty_str("/error/code"))
-        .or_else(|| non_empty_str("/error/type"))
-        .or_else(|| non_empty_str("/code"));
-    let status = value
-        .get("status")
-        .or_else(|| value.pointer("/error/status"))
-        .and_then(Value::as_u64)
-        .and_then(|value| u16::try_from(value).ok())
-        .unwrap_or(match (native_code, error_type) {
-            (Some("server_is_overloaded" | "service_unavailable_error" | "unavailable"), _)
-            | (_, Some("service_unavailable_error" | "unavailable")) => 503,
-            (
-                Some(
-                    "rate_limit_exceeded"
-                    | "rate_limit_error"
-                    | "usage_limit_reached"
-                    | "usage_limit_exceeded"
-                    | "resource-exhausted"
-                    | "too-many-requests",
-                ),
-                _,
-            )
-            | (
-                _,
-                Some(
-                    "rate_limit_error"
-                    | "usage_limit_reached"
-                    | "usage_limit_exceeded"
-                    | "resource-exhausted"
-                    | "too-many-requests",
-                ),
-            ) => 429,
-            (Some("spending-limit" | "personal-team-blocked:spending-limit"), _)
-            | (_, Some("spending-limit" | "personal-team-blocked:spending-limit")) => 403,
-            (Some("invalid_request_error" | "invalid-argument"), _)
-            | (_, Some("invalid_request_error" | "invalid-argument")) => 400,
-            _ => 502,
-        });
-    let raw_message = non_empty_str("/response/error/message")
-        .or_else(|| non_empty_str("/error/message"))
-        .or_else(|| non_empty_str("/error"))
-        .or_else(|| non_empty_str("/message"))
+    let classified = crate::error_envelope::classify_provider_error(value, 502, None);
+    let raw_message = classified
+        .message
+        .as_deref()
         .unwrap_or("The provider response did not complete successfully");
     let scrubbed = signer.map_or(std::borrow::Cow::Borrowed(raw_message), |signer| {
         signer.scrub_secrets(raw_message)
     });
     let redacted = cc_lb_observability::RedactionPolicy::default().redact_text(&scrubbed);
     let message = cc_lb_observability::truncate_reason(&redacted);
-    let mut error = if native_code == Some("previous_response_not_found")
+    let mut error = if classified.native_code.as_deref() == Some("previous_response_not_found")
         || message.contains("Invalid `previous_response_id`")
     {
         WebSocketError::new(400, "previous_response_not_found", message).with_stream(lane.clone())
     } else {
-        WebSocketError::new(status, "upstream_stream_error", message).with_stream(lane.clone())
+        WebSocketError::new(classified.status, "upstream_stream_error", message)
+            .with_stream(lane.clone())
     };
-    if let Some(code) = native_code {
-        error = error.with_native_code(code.to_owned());
+    if let Some(code) = classified.native_code {
+        error = error.with_native_code(code);
     }
     error
 }
@@ -7013,6 +7029,8 @@ pub(crate) mod tests {
                 matched_funding: None,
                 matched_funding_response_id: None,
                 response_created: false,
+                output_recorded: false,
+                overload_recorded: false,
                 provider_frame_forwarded: false,
                 unknown_reasoning_retry: None,
                 unknown_reasoning_retried: false,
@@ -7723,6 +7741,8 @@ pub(crate) mod tests {
                     matched_funding: None,
                     matched_funding_response_id: None,
                     response_created: false,
+                    output_recorded: false,
+                    overload_recorded: false,
                     provider_frame_forwarded: false,
                     unknown_reasoning_retry: None,
                     unknown_reasoning_retried: false,
@@ -8826,6 +8846,8 @@ pub(crate) mod tests {
             matched_funding: None,
             matched_funding_response_id: None,
             response_created: false,
+            output_recorded: false,
+            overload_recorded: false,
             provider_frame_forwarded: false,
             unknown_reasoning_retry: None,
             unknown_reasoning_retried: false,
@@ -20558,6 +20580,8 @@ pub(crate) mod tests {
             matched_funding: None,
             matched_funding_response_id: None,
             response_created: false,
+            output_recorded: false,
+            overload_recorded: false,
             provider_frame_forwarded: false,
             unknown_reasoning_retry: None,
             unknown_reasoning_retried: false,
@@ -20897,6 +20921,8 @@ pub(crate) mod tests {
                     matched_funding: None,
                     matched_funding_response_id: None,
                     response_created: false,
+            output_recorded: false,
+            overload_recorded: false,
                     provider_frame_forwarded: false,
                     unknown_reasoning_retry: None,
                     unknown_reasoning_retried: false,

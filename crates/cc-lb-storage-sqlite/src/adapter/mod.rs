@@ -29,6 +29,7 @@ pub mod request_events;
 pub mod thread_sticky_subagent;
 pub mod upstream_affinity;
 pub mod upstream_api_key;
+pub mod upstream_health;
 pub mod upstream_rate_limit;
 pub mod upstream_subscription_metadata;
 pub mod upstream_subscription_quota;

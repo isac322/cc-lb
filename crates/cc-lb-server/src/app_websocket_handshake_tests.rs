@@ -139,16 +139,16 @@ async fn websocket_handshake_responses_provider_500_opens_local_breaker_after_fi
         .expect("downstream handshake succeeds");
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
 
-    for attempt in 0..6 {
+    for attempt in 0..4 {
         client
             .send(UpstreamMessage::Text(RESPONSE_CREATE.into()))
             .await
             .expect("response.create sends");
         let error = receive_error(&mut client).await;
-        if attempt < 5 {
+        if attempt < 3 {
             assert_eq!(error["status"], 500, "provider status is preserved");
         } else {
-            assert_eq!(error["status"], 502, "the sixth attempt is breaker-open");
+            assert_eq!(error["status"], 502, "the fourth attempt is breaker-open");
             assert_eq!(error["error"]["code"], "upstream_unavailable");
             assert!(error["error"]["message"]
                 .as_str()
@@ -160,7 +160,7 @@ async fn websocket_handshake_responses_provider_500_opens_local_breaker_after_fi
         assert!(!serialized.contains("provider-secret-cookie"));
     }
 
-    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    assert_eq!(requests.load(Ordering::SeqCst), 3);
     let _ = client.close(None).await;
     proxy_task.abort();
     provider_task.abort();
@@ -358,7 +358,7 @@ async fn websocket_handshake_responses_same_host_breakers_are_scoped_to_upstream
     let router = proxy_router(state.clone(), 30);
     let (proxy_address, proxy_task) = spawn_proxy_router(router).await;
 
-    for _ in 0..5 {
+    for _ in 0..3 {
         let (mut client, response) = connect_async(websocket_request(proxy_address))
             .await
             .expect("downstream handshake succeeds");
@@ -371,7 +371,7 @@ async fn websocket_handshake_responses_same_host_breakers_are_scoped_to_upstream
         assert_eq!(error["status"], 500);
         let _ = client.close(None).await;
     }
-    assert_eq!(failing_requests.load(Ordering::SeqCst), 5);
+    assert_eq!(failing_requests.load(Ordering::SeqCst), 3);
 
     replace_websocket_upstreams(&state, vec![healthy]);
     for _ in 0..10 {
@@ -478,15 +478,12 @@ async fn websocket_handshake_candidate_loop_caps_attempts_at_three_and_skips_ope
     )
     .await;
     for id in [101_u128, 102, 103] {
-        let breaker = state.breaker_registry.breaker(
-            responses_websocket::websocket_breaker_key(Uuid::from_u128(id)),
-            state.breaker_config,
-            state.clock.clone(),
-        );
         for _ in 0..state.breaker_config.failures_to_open {
-            if let Ok(permit) = breaker.permit() {
-                permit.record_failure();
-            }
+            state.lifecycle.record_upstream_overload(
+                Uuid::from_u128(id),
+                None,
+                cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+            );
         }
     }
     let router = proxy_router(state, 30);
@@ -692,7 +689,6 @@ async fn subscription_websocket_state(
         storage,
         dynamic_view,
         clock,
-        breaker_registry: Arc::new(BreakerRegistry::new()),
         breaker_config: BreakerRuntimeConfig::default(),
         websocket_bulkheads: Arc::new(BulkheadRegistry::new()),
         websocket_bulkhead_config: BulkheadRuntimeConfig {
@@ -788,15 +784,12 @@ async fn websocket_handshake_public_reserves_final_attempt_for_api_key_and_codex
     // 1. Public `/v1/responses`: open breaker on oauth-1 is skipped; oauth-2 and oauth-3 fail 429;
     //    attempt 3 is reserved for the API key instead of trying oauth-4.
     let state = subscription_websocket_state(records.clone(), quota_cache.clone()).await;
-    let breaker = state.breaker_registry.breaker(
-        responses_websocket::websocket_breaker_key(Uuid::from_u128(1)),
-        state.breaker_config,
-        state.clock.clone(),
-    );
     for _ in 0..state.breaker_config.failures_to_open {
-        if let Ok(permit) = breaker.permit() {
-            permit.record_failure();
-        }
+        state.lifecycle.record_upstream_overload(
+            Uuid::from_u128(1),
+            None,
+            cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+        );
     }
     let router = proxy_router(state, 30);
     let (proxy_address, proxy_task) = spawn_proxy_router(router).await;
@@ -1289,15 +1282,12 @@ async fn websocket_handshake_public_skips_open_breaker_on_first_api_key_and_reac
     let state = subscription_websocket_state(records, quota_cache).await;
     // Open breakers on the first 14 OAuth upstreams (so 15 & 16 fail 429) AND on the first API key.
     for id in (1..=14_u128).chain(std::iter::once(101_u128)) {
-        let breaker = state.breaker_registry.breaker(
-            responses_websocket::websocket_breaker_key(Uuid::from_u128(id)),
-            state.breaker_config,
-            state.clock.clone(),
-        );
         for _ in 0..state.breaker_config.failures_to_open {
-            if let Ok(permit) = breaker.permit() {
-                permit.record_failure();
-            }
+            state.lifecycle.record_upstream_overload(
+                Uuid::from_u128(id),
+                None,
+                cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+            );
         }
     }
 

@@ -52,7 +52,7 @@ fn load_minimal_toml_applies_plan_defaults() {
         config.upstream_affinity.unavailable_openai_reasoning_owner,
         UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
     );
-    assert_eq!(config.circuit_breaker.failures_to_open, 5);
+    assert_eq!(config.circuit_breaker.failures_to_open, 3);
     assert_eq!(config.circuit_breaker.window_secs, 10);
     assert_eq!(config.circuit_breaker.half_open_after_secs, 30);
     assert_eq!(config.bulkhead.max_conns_per_upstream, 50);
