@@ -10755,3 +10755,29 @@ fn reduce_fanout_and_merge_fanout_directives_preserve_per_attempt_bypass() {
         ResponseTransformDirective::Default
     );
 }
+
+#[test]
+fn xai_oauth_websocket_eligibility_allows_api_xai_and_regional_hosts() {
+    use cc_lb_domain::UpstreamKind;
+
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiOauth,
+        Some("api.x.ai")
+    ));
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiOauth,
+        Some("us-east-1.api.x.ai.")
+    ));
+    assert!(!Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiOauth,
+        Some("cli-chat-proxy.grok.com")
+    ));
+    assert!(Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiApiKey,
+        Some("custom-gateway.example.com")
+    ));
+    assert!(!Lifecycle::xai_responses_websocket_eligible(
+        UpstreamKind::XaiApiKey,
+        Some("cli-chat-proxy.grok.com")
+    ));
+}

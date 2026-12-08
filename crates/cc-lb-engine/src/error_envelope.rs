@@ -3,7 +3,8 @@
 //! flat JSON envelope (`{"code": ..., "error": "..."}`).
 
 use cc_lb_provider_xai::error::{
-    XaiErrorFields, is_xai_invalid_api_key_fields, parse_xai_flat_error_value,
+    XaiErrorFields, is_xai_invalid_api_key_fields, is_xai_spending_limit_code,
+    parse_xai_flat_error_value,
 };
 use http::StatusCode;
 use serde_json::Value;
@@ -79,6 +80,19 @@ pub(crate) fn is_xai_invalid_api_key_body(body: &[u8]) -> bool {
             Some(parsed.error.as_ref()),
         )
     })
+}
+
+/// Zero-copy sonic-rs check for xAI's `403 spending-limit` / `personal-team-blocked:spending-limit` payload.
+pub(crate) fn is_xai_spending_limit_body(body: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct CodeOnly<'a> {
+        #[serde(borrow)]
+        code: Option<std::borrow::Cow<'a, str>>,
+    }
+    sonic_rs::from_slice::<CodeOnly<'_>>(body)
+        .ok()
+        .and_then(|parsed| parsed.code)
+        .is_some_and(|code| is_xai_spending_limit_code(Some(code.as_ref())))
 }
 
 #[cfg(test)]

@@ -179,6 +179,16 @@ pub(super) fn openai_image_tokens(
     }
 }
 
+/// Estimates xAI vision admission tokens conservatively.
+///
+/// `docs.x.ai` publishes image byte and pixel limits (`<= 25 MiB`, `min 8px` side,
+/// `>= 512` total px) without a public tile-math table, so retain the conservative
+/// `UNKNOWN_OPENAI_TOKENS` ceiling rather than under-reserving admission with an
+/// unverified OpenAI tile formula.
+pub(super) fn xai_image_tokens() -> u64 {
+    UNKNOWN_OPENAI_TOKENS
+}
+
 fn patch_tokens(
     policy: PatchPolicy,
     detail: Option<&Value>,

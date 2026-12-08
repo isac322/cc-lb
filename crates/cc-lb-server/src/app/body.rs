@@ -404,10 +404,14 @@ pub(super) async fn lifecycle_handler(
         }
     };
     let request = Request::from_parts(parts, body);
+    let zstd_provider = request
+        .extensions()
+        .get::<ProviderScope>()
+        .map_or(cc_lb_domain::Provider::Openai, |scope| scope.0);
     let request =
         match responses_request_body::normalize(request, cap, &auth, observer.as_ref()).await {
             Ok(request) => request,
-            Err(error) => return error.into_response(),
+            Err(error) => return error.into_response_for_provider(zstd_provider),
         };
     match state.lifecycle.handle(request, &auth).await {
         Ok(response) => response,

@@ -927,8 +927,36 @@ pub(super) async fn collect_xai_bad_request(
     response: &mut Response<Body>,
     capability: ProviderCapability,
 ) -> Option<CollectedResponse> {
+    collect_xai_error_matching(
+        response,
+        capability,
+        StatusCode::BAD_REQUEST,
+        xai_incorrect_api_key,
+    )
+    .await
+}
+
+pub(super) async fn collect_xai_spending_limit(
+    response: &mut Response<Body>,
+    capability: ProviderCapability,
+) -> Option<CollectedResponse> {
+    collect_xai_error_matching(
+        response,
+        capability,
+        StatusCode::FORBIDDEN,
+        crate::error_envelope::is_xai_spending_limit_body,
+    )
+    .await
+}
+
+async fn collect_xai_error_matching(
+    response: &mut Response<Body>,
+    capability: ProviderCapability,
+    target_status: StatusCode,
+    predicate: fn(&[u8]) -> bool,
+) -> Option<CollectedResponse> {
     if capability.provider() != cc_lb_domain::Provider::Xai
-        || response.status() != StatusCode::BAD_REQUEST
+        || response.status() != target_status
         || http_body::Body::size_hint(response.body()).lower() > ERROR_BODY_COLLECT_CAP_BYTES as u64
     {
         return None;
@@ -986,7 +1014,7 @@ pub(super) async fn collect_xai_bad_request(
         joined.freeze()
     };
     strip_hop_by_hop(response.headers_mut());
-    let rejected = crate::usage_decoder::decode_full_body(
+    let matched = crate::usage_decoder::decode_full_body(
         response.headers(),
         &bytes,
         ERROR_BODY_COLLECT_CAP_BYTES,
@@ -994,8 +1022,8 @@ pub(super) async fn collect_xai_bad_request(
     .ok()
     .flatten()
     .as_deref()
-    .is_some_and(xai_incorrect_api_key);
-    if !rejected {
+    .is_some_and(predicate);
+    if !matched {
         *response.body_mut() = Body::from(bytes);
         return None;
     }

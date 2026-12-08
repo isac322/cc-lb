@@ -1088,7 +1088,9 @@ impl Lifecycle {
         let host = host.map(|host| host.trim_end_matches('.'));
         match kind {
             cc_lb_domain::UpstreamKind::XaiApiKey => host != Some("cli-chat-proxy.grok.com"),
-            cc_lb_domain::UpstreamKind::XaiOauth => host == Some("api.x.ai"),
+            cc_lb_domain::UpstreamKind::XaiOauth => {
+                host.is_some_and(|host| host == "api.x.ai" || host.ends_with(".api.x.ai"))
+            }
             _ => false,
         }
     }
@@ -1253,10 +1255,8 @@ impl Lifecycle {
                         stream: true,
                         body_bytes: ingress.frame.len() as u64,
                         thinking_budget_tokens: None,
-                        reasoning_effort: body
-                            .pointer("/reasoning/effort")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned),
+                        reasoning_effort:
+                            crate::responses_wire::reasoning_effort_from_responses_body(&body),
                         thinking_level: None,
                         cache_breakpoints: Vec::new(),
                         cache_prefix_hash: None,
@@ -1796,6 +1796,7 @@ impl Lifecycle {
             .thread_id(identity.thread_id)
             .downstream_headers(downstream_headers)
             .method(http::Method::GET)
+            .provider_scope(Some(capability.provider()))
             .codex_backend(codex_backend)
             .path("/v1/responses".to_owned())
             .query(ingress.query.map(str::to_owned))
@@ -5140,7 +5141,10 @@ impl Lifecycle {
                     pipeline_result
                         .candidates
                         .iter()
-                        .find(|candidate| candidate.upstream_id == hinted_id)
+                        .find(|candidate| {
+                            candidate.upstream_id == hinted_id
+                                && !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
+                        })
                         .cloned()
                 })
         } else {
@@ -6052,7 +6056,13 @@ impl Lifecycle {
                 }
             }
 
-            if response.status() == StatusCode::TOO_MANY_REQUESTS
+            let xai_spending_limit =
+                if response.status() == StatusCode::FORBIDDEN && failover.enabled {
+                    streaming::collect_xai_spending_limit(&mut response, request_capability).await
+                } else {
+                    None
+                };
+            if (response.status() == StatusCode::TOO_MANY_REQUESTS || xai_spending_limit.is_some())
                 && try_http_failover(
                     self,
                     &mut failover,
@@ -6071,6 +6081,9 @@ impl Lifecycle {
                 // upstream-controlled. Dropping it closes the connection.
                 drop(response);
                 continue;
+            }
+            if let Some(collected) = xai_spending_limit {
+                response = response_from_collected(collected, request_capability);
             }
             if !hybrid_unknown_retried
                 && response.status() == StatusCode::BAD_REQUEST
@@ -11303,7 +11316,7 @@ impl Lifecycle {
                     yield Ok::<Bytes, Infallible>(frame);
                 }
             }
-            if sse_clean_terminal
+            if (sse_clean_terminal || (semantic_completion_observed && upstream_body_eof))
                 && stream_affinity_error.is_none()
                 && stream_upstream_error.is_none()
                 && stream_transform_error.is_none()

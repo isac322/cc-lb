@@ -1407,6 +1407,9 @@ async fn xai_credential_errors_fail_over_only_within_xai() {
             false,
         ),
         (StatusCode::UNAUTHORIZED, b"{}".as_slice(), true),
+        (StatusCode::FORBIDDEN, br#"{"code":"spending-limit","error":"Monthly spend limit reached"}"#.as_slice(), true),
+        (StatusCode::FORBIDDEN, br#"{"code":"personal-team-blocked:spending-limit"}"#.as_slice(), true),
+        (StatusCode::FORBIDDEN, br#"{"code":"permission-denied","error":"Forbidden"}"#.as_slice(), false),
         (StatusCode::UPGRADE_REQUIRED, b"{}".as_slice(), false),
     ] {
         let fixture = Fixture::new(vec![
@@ -1500,6 +1503,102 @@ async fn assert_xai_chat_settlement(
     assert_eq!(usage.input_tokens, 196);
     assert_eq!(usage.output_tokens, output_tokens);
     assert_eq!(usage.thinking_tokens, reasoning_tokens);
+}
+
+#[tokio::test]
+async fn xai_streaming_http_responses_records_session_hint_for_followup() {
+    use cc_lb_storage_api::{UpstreamCreate, UpstreamStore};
+
+    let sse_ok = concat!(
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_stream_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n",
+    );
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite("sqlite::memory:", Arc::new(TestClock::new_at_secs(NOW)))
+            .await
+            .expect("in-memory sqlite"),
+    );
+    storage.initialize().await.expect("sqlite initializes");
+    for (id, name) in [(1_u128, "xai-first"), (2_u128, "xai-second")] {
+        UpstreamStore::create(
+            storage.as_ref(),
+            UpstreamCreate {
+                vertex: None,
+                vertex_credential_type: None,
+                vertex_quota_project_id: None,
+                id: Uuid::from_u128(id),
+                name: name.to_owned(),
+                kind: UpstreamKind::XaiApiKey,
+                base_url: Some(Url::parse(&format!("http://{name}.invalid/")).unwrap()),
+                api_key_ciphertext: None,
+                oauth_tokens: None,
+                warmup_enabled: false,
+                warmup_dialect_plugin: None,
+                workspace_id: None,
+                api_key_access: None,
+            },
+        )
+        .await
+        .expect("upstream record creates");
+    }
+    let fixture = Fixture::new(vec![
+        TestUpstream::new(1, "xai-first", UpstreamKind::XaiApiKey).replies(vec![
+            Reply::Body {
+                status: StatusCode::TOO_MANY_REQUESTS,
+                content_type: "application/json",
+                body: Bytes::from_static(br#"{"code":"resource-exhausted","error":"rate limit"}"#),
+            },
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+        ]),
+        TestUpstream::new(2, "xai-second", UpstreamKind::XaiApiKey).replies(vec![
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+            Reply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: Bytes::from_static(sse_ok.as_bytes()),
+            },
+        ]),
+    ])
+    .with_lifecycle(|lifecycle| lifecycle.with_upstream_affinity_store(storage.clone()));
+
+    let make_req = || {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/responses")
+            .header("x-api-key", managed_api_key())
+            .header("x-grok-conv-id", "xai-stream-conv-1")
+            .body(Bytes::from_static(
+                br#"{"model":"grok-4.7","stream":true,"input":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .expect("xAI streaming request builds");
+        req.extensions_mut()
+            .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Xai));
+        req
+    };
+
+    // First request hits xai-first (429) -> fails over to xai-second (200 SSE response.completed)
+    let (status1, body1) = fixture.send_request(make_req()).await;
+    assert_eq!(status1, StatusCode::OK, "{body1:?}");
+    let body1_str = std::str::from_utf8(&body1).expect("utf-8 SSE body");
+    assert!(body1_str.contains("resp_stream_1"), "{body1_str}");
+    assert!(!body1_str.contains("affinity"), "{body1_str}");
+    assert_eq!(fixture.hosts(), vec![host("xai-first"), host("xai-second")]);
+
+    // Follow-up HTTP request with same x-grok-conv-id must steer straight to xai-second via recorded session hint.
+    let (status2, body2) = fixture.send_request(make_req()).await;
+    assert_eq!(status2, StatusCode::OK, "{body2:?}");
+    assert_eq!(
+        fixture.hosts(),
+        vec![host("xai-first"), host("xai-second"), host("xai-second")]
+    );
 }
 
 #[tokio::test]

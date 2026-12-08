@@ -3786,7 +3786,15 @@ impl ResponsesWebSocketGateway {
             ),
             None => match response_id_str.and_then(|id| self.pending_error_terminals.get(id)) {
                 Some(pending) => (Some(pending.turn_id), Some(&pending.turn)),
-                None => match self.lanes.get(&lane).and_then(|lane| lane.active) {
+                None => match self
+                    .lanes
+                    .get(&lane)
+                    .and_then(|lane| lane.active)
+                    .or_else(|| {
+                        self.is_xai()
+                            .then(|| self.sent_xai_turn(connection_id))
+                            .flatten()
+                    }) {
                     Some(id) => (Some(id), self.turns.get(&id)),
                     None => (None, None),
                 },
@@ -3935,10 +3943,10 @@ impl ResponsesWebSocketGateway {
                 }
                 None if is_xai
                     && sonic_rs::get_from_slice(frame, &["error"])
-                        .is_ok_and(|error| error.is_object()) =>
+                        .is_ok_and(|error| error.is_object() || error.is_str()) =>
                 {
-                    // Use the regular turn error path for xAI's nested
-                    // error envelope without changing its wire bytes.
+                    // Use the regular turn error path for xAI's typeless nested
+                    // or flat error envelope without changing its wire bytes.
                     "error"
                 }
                 None => {
@@ -6375,17 +6383,25 @@ fn transform_websocket_event(
     let Some(hook) = context.effective_sse_event_transform_hook() else {
         return Ok(None);
     };
-    let error = |message: String| WebSocketError::new(502, "response_transform_error", message);
-    let kind = sonic_rs::get_from_slice(frame, &["type"])
-        .map_err(|_| error("Upstream event has no valid type".to_owned()))?;
-    let name = kind
-        .as_str()
-        .ok_or_else(|| error("Upstream event type is not a string".to_owned()))?;
     let provider = match &context.upstream {
         cc_lb_domain::Upstream::AnthropicDirect { .. } => cc_lb_domain::Provider::Anthropic,
         cc_lb_domain::Upstream::OpenaiDirect { .. } => cc_lb_domain::Provider::Openai,
         cc_lb_domain::Upstream::GeminiDirect { .. } => cc_lb_domain::Provider::Gemini,
         cc_lb_domain::Upstream::XaiDirect { .. } => cc_lb_domain::Provider::Xai,
+    };
+    let error = |message: String| WebSocketError::new(502, "response_transform_error", message);
+    let typeless_xai_error = provider == cc_lb_domain::Provider::Xai
+        && sonic_rs::get_from_slice(frame, &["type"]).is_err()
+        && sonic_rs::get_from_slice(frame, &["error"])
+            .is_ok_and(|value| value.is_object() || value.is_str());
+    let event_name = if typeless_xai_error {
+        "error".to_owned()
+    } else {
+        let kind = sonic_rs::get_from_slice(frame, &["type"])
+            .map_err(|_| error("Upstream event has no valid type".to_owned()))?;
+        kind.as_str()
+            .ok_or_else(|| error("Upstream event type is not a string".to_owned()))?
+            .to_owned()
     };
     match hook
         .transform_sse_event(TransformSseEventRequest {
@@ -6399,7 +6415,7 @@ fn transform_websocket_event(
             response_status: StatusCode::OK,
             response_headers: HeaderMap::new(),
             event: SseEvent {
-                event: name.to_owned(),
+                event: event_name,
                 data: frame.clone(),
             },
         })
@@ -6540,19 +6556,33 @@ fn native_terminal_error_with_signer(
         .and_then(Value::as_u64)
         .and_then(|value| u16::try_from(value).ok())
         .unwrap_or(match (native_code, error_type) {
-            (Some("server_is_overloaded" | "service_unavailable_error"), _)
-            | (_, Some("service_unavailable_error")) => 503,
+            (Some("server_is_overloaded" | "service_unavailable_error" | "unavailable"), _)
+            | (_, Some("service_unavailable_error" | "unavailable")) => 503,
             (
                 Some(
                     "rate_limit_exceeded"
                     | "rate_limit_error"
                     | "usage_limit_reached"
-                    | "usage_limit_exceeded",
+                    | "usage_limit_exceeded"
+                    | "resource-exhausted"
+                    | "too-many-requests",
                 ),
                 _,
             )
-            | (_, Some("rate_limit_error" | "usage_limit_reached" | "usage_limit_exceeded")) => 429,
-            (Some("invalid_request_error"), _) | (_, Some("invalid_request_error")) => 400,
+            | (
+                _,
+                Some(
+                    "rate_limit_error"
+                    | "usage_limit_reached"
+                    | "usage_limit_exceeded"
+                    | "resource-exhausted"
+                    | "too-many-requests",
+                ),
+            ) => 429,
+            (Some("spending-limit" | "personal-team-blocked:spending-limit"), _)
+            | (_, Some("spending-limit" | "personal-team-blocked:spending-limit")) => 403,
+            (Some("invalid_request_error" | "invalid-argument"), _)
+            | (_, Some("invalid_request_error" | "invalid-argument")) => 400,
             _ => 502,
         });
     let raw_message = non_empty_str("/response/error/message")
@@ -8080,6 +8110,51 @@ pub(crate) mod tests {
                 .as_slice(),
             ["grok-4.7"]
         );
+    }
+
+    #[test]
+    fn xai_ws_flat_error_maps_rate_limit_and_typeless_transform_handles_error_frames() {
+        let rate_limit = serde_json::json!({
+            "code": "resource-exhausted",
+            "error": "Too many requests"
+        });
+        assert!(is_openai_rate_or_usage_limit_ws_error(
+            &rate_limit,
+            &None,
+            None
+        ));
+        let spend = serde_json::json!({
+            "code": "personal-team-blocked:spending-limit",
+            "error": "Team blocked"
+        });
+        let spend_err = native_terminal_error(&spend, &None);
+        assert_eq!(spend_err.status, 403);
+        assert_eq!(
+            spend_err.native_code.as_deref(),
+            Some("personal-team-blocked:spending-limit")
+        );
+
+        let canonical_models = Arc::new(Mutex::new(Vec::new()));
+        let mut context = websocket_transform_context(
+            TransformSseEventResult::Unchanged,
+            Arc::clone(&canonical_models),
+        );
+        context.upstream = cc_lb_domain::Upstream::XaiDirect { base_url: None };
+        context.request_path = "/xai/v1/responses".to_owned();
+        for typeless_frame in [
+            br#"{"code":"resource-exhausted","error":"flat error"}"#.as_slice(),
+            br#"{"error":{"message":"nested error"}}"#.as_slice(),
+        ] {
+            let outcome = transform_websocket_event(
+                &context,
+                "request-xai-err",
+                "grok-4.7",
+                &Bytes::from_static(typeless_frame),
+                1024,
+            )
+            .expect("typeless xAI error frame must not trigger response_transform_error");
+            assert_eq!(outcome, None);
+        }
     }
 
     #[test]
