@@ -8,9 +8,11 @@ mod realtime_websocket_lifecycle;
 pub use realtime_websocket_lifecycle::live_eligible;
 mod cache;
 pub(crate) mod identity;
+pub(crate) use self::identity::ws_rate_limit_cooldown_secs;
 #[cfg(test)]
-pub(crate) use self::identity::{DEFAULT_WS_RATE_LIMIT_COOLDOWN_SECS, MAX_IDENTITY_VALUE_BYTES};
-pub(crate) use self::identity::{WsRateLimitCooldownCache, ws_rate_limit_cooldown_secs};
+pub(crate) use self::identity::{
+    DEFAULT_WS_RATE_LIMIT_COOLDOWN_SECS, MAX_IDENTITY_VALUE_BYTES, WsRateLimitCooldownCache,
+};
 mod limits;
 mod routing;
 mod streaming;
@@ -279,7 +281,7 @@ pub struct Lifecycle {
     cache_keepalive: crate::cache_keepalive::LifecycleKeepalive,
     thread_sticky_subagent_latch: ThreadStickySubagentLatch,
     openai_session_hint: OpenaiSessionHintCache,
-    ws_rate_limit_cooldown: WsRateLimitCooldownCache,
+    availability: Arc<crate::upstream_health::UpstreamAvailability>,
     thread_sticky_subagent_store: Option<Arc<dyn ThreadStickySubagentStore>>,
     prompt_cache_analysis_executor: PromptCacheAnalysisExecutor,
     completion_observer: Arc<CompletionObserver>,
@@ -507,7 +509,10 @@ impl Lifecycle {
             ),
             thread_sticky_subagent_latch: ThreadStickySubagentLatch::default(),
             openai_session_hint: OpenaiSessionHintCache::default(),
-            ws_rate_limit_cooldown: WsRateLimitCooldownCache::default(),
+            availability: Arc::new(crate::upstream_health::UpstreamAvailability::new(
+                crate::upstream_health::UpstreamHealthConfig::default(),
+                Arc::clone(&clock),
+            )),
             thread_sticky_subagent_store: None,
             prompt_cache_analysis_executor: PromptCacheAnalysisExecutor::default(),
             completion_observer: Arc::new(CompletionObserver::new()),
@@ -545,6 +550,150 @@ impl Lifecycle {
         self
     }
 
+    pub fn with_upstream_availability(
+        mut self,
+        availability: Arc<crate::upstream_health::UpstreamAvailability>,
+    ) -> Self {
+        self.availability = availability;
+        self
+    }
+
+    pub fn upstream_availability(&self) -> &Arc<crate::upstream_health::UpstreamAvailability> {
+        &self.availability
+    }
+
+    pub fn builtin_authn(&self) -> &Arc<BuiltinAuthn> {
+        &self.authn
+    }
+
+    pub fn record_upstream_overload(
+        &self,
+        upstream_id: Uuid,
+        retry_after: Option<std::time::Duration>,
+        reason: crate::upstream_health::HealthDegradationReason,
+    ) {
+        self.availability
+            .record_overload(upstream_id, retry_after, reason);
+    }
+
+    pub fn record_upstream_success(&self, upstream_id: Uuid) {
+        self.availability.record_success(upstream_id);
+    }
+
+    pub fn record_upstream_success_with_epoch(
+        &self,
+        upstream_id: Uuid,
+        observed_rate_limit_epoch: u64,
+    ) {
+        self.availability
+            .record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
+    }
+
+    pub(crate) fn is_upstream_degraded_or_rate_limited(
+        &self,
+        upstream_id: Uuid,
+        now_unix_secs: u64,
+        now_unix_millis: u64,
+    ) -> bool {
+        self.availability
+            .is_rate_limited_at_secs(upstream_id, now_unix_secs)
+            || self
+                .availability
+                .is_candidate_degraded(upstream_id, now_unix_millis)
+    }
+
+    pub(crate) fn finish_attempt_overload(
+        &self,
+        upstream_id: Uuid,
+        retry_after: Option<std::time::Duration>,
+        reason: crate::upstream_health::HealthDegradationReason,
+        probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+    ) {
+        if let Some(guard) = probe_guard.take() {
+            guard.record_overload(retry_after, reason);
+        } else {
+            self.availability
+                .record_overload(upstream_id, retry_after, reason);
+        }
+    }
+
+    pub(crate) fn finish_attempt_success(
+        &self,
+        upstream_id: Uuid,
+        probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+        observed_rate_limit_epoch: u64,
+    ) {
+        if let Some(guard) = probe_guard.take() {
+            guard.record_success();
+        } else {
+            self.availability
+                .record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
+        }
+    }
+
+    fn record_attempt_dispatch_health_and_reason(
+        &self,
+        upstream_id: Uuid,
+        failure: &AttemptFailure,
+        probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+        in_panic_mode: bool,
+    ) -> Option<FailoverReason> {
+        match failure {
+            AttemptFailure::Sign(_) => Some(FailoverReason::Sign),
+            _ if is_circuit_breaker_dispatch_failure(failure) => Some(FailoverReason::CircuitOpen),
+            AttemptFailure::Dispatch(DispatchError::Connect { .. }) => {
+                self.finish_attempt_overload(
+                    upstream_id,
+                    None,
+                    crate::upstream_health::HealthDegradationReason::ConnectFailed,
+                    probe_guard,
+                );
+                (!in_panic_mode).then_some(FailoverReason::ConnectFailed)
+            }
+            AttemptFailure::Dispatch(DispatchError::BulkheadFull { retry_after }) => {
+                self.finish_attempt_overload(
+                    upstream_id,
+                    Some(*retry_after),
+                    crate::upstream_health::HealthDegradationReason::BulkheadFull,
+                    probe_guard,
+                );
+                (!in_panic_mode).then_some(FailoverReason::BulkheadFull)
+            }
+            _ => None,
+        }
+    }
+
+    fn collect_chat_fanout_attempts(
+        &self,
+        upstream_id: Uuid,
+        results: Vec<Result<AttemptResponse, AttemptFailure>>,
+        attempt_probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+        in_panic_mode: bool,
+    ) -> Result<Vec<AttemptResponse>, (AttemptFailure, Option<FailoverReason>)> {
+        let any_sibling_dispatched = results.iter().any(Result::is_ok);
+        let mut attempts = Vec::with_capacity(results.len());
+        for result in results {
+            match result {
+                Ok(attempt) => attempts.push(attempt),
+                Err(failure) => {
+                    let suppress_failover = in_panic_mode
+                        || any_sibling_dispatched
+                        || is_circuit_breaker_dispatch_failure(&failure);
+                    let reason = self
+                        .record_attempt_dispatch_health_and_reason(
+                            upstream_id,
+                            &failure,
+                            attempt_probe_guard,
+                            suppress_failover,
+                        )
+                        .filter(|_| !suppress_failover);
+                    return Err((failure, reason));
+                }
+            }
+        }
+        Ok(attempts)
+    }
+
     pub fn with_terminal_rng_seed(mut self, seed: [u8; 32]) -> Self {
         self.rng = Mutex::new(StdRng::from_seed(seed));
         self
@@ -558,24 +707,13 @@ impl Lifecycle {
     ) {
         let now_unix_secs = unix_secs(self.clock.now());
         let cooldown_secs = ws_rate_limit_cooldown_secs(payload, retry_after_secs, now_unix_secs);
-        self.ws_rate_limit_cooldown.record(
-            upstream_id,
-            now_unix_secs.saturating_add(cooldown_secs),
-            now_unix_secs,
-        );
-    }
-
-    pub(crate) fn clear_ws_rate_limit_cooldown(&self, upstream_id: Uuid) {
-        self.ws_rate_limit_cooldown.clear(upstream_id);
+        self.availability
+            .record_rate_limit(upstream_id, Duration::from_secs(cooldown_secs));
     }
 
     pub(crate) fn is_ws_rate_limited(&self, upstream_id: Uuid, now_unix_secs: u64) -> bool {
-        self.ws_rate_limit_cooldown
-            .is_blocked(upstream_id, now_unix_secs)
-    }
-
-    pub(crate) fn has_any_ws_rate_limited(&self) -> bool {
-        self.ws_rate_limit_cooldown.has_any()
+        self.availability
+            .is_rate_limited_at_secs(upstream_id, now_unix_secs)
     }
 
     pub fn dynamic_view(&self) -> Arc<DynamicViewHolder> {
@@ -2007,7 +2145,11 @@ impl Lifecycle {
         let now_unix_secs = now_unix_millis / 1_000;
         if require_owner_exhausted {
             let owner_healthy = !excluded_upstreams.contains(&owner_upstream_id)
-                && !self.is_ws_rate_limited(owner_upstream_id, now_unix_secs)
+                && !self.is_upstream_degraded_or_rate_limited(
+                    owner_upstream_id,
+                    now_unix_secs,
+                    now_unix_millis,
+                )
                 && candidates
                     .iter()
                     .find(|candidate| candidate.upstream_id == owner_upstream_id)
@@ -2026,7 +2168,11 @@ impl Lifecycle {
         candidates.retain(|candidate| {
             candidate.upstream_id != owner_upstream_id
                 && !excluded_upstreams.contains(&candidate.upstream_id)
-                && !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
+                && !self.is_upstream_degraded_or_rate_limited(
+                    candidate.upstream_id,
+                    now_unix_secs,
+                    now_unix_millis,
+                )
                 && (!has_sub_pref
                     || !subscription_hard_blocked(
                         canonical_model.as_str(),
@@ -2669,7 +2815,11 @@ impl Lifecycle {
         let now_unix_secs = now_unix_millis / 1_000;
         let is_candidate_blocked = |candidate: &UpstreamCandidate| {
             session_rate_limited_upstreams.contains(&candidate.upstream_id)
-                || self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
+                || self.is_upstream_degraded_or_rate_limited(
+                    candidate.upstream_id,
+                    now_unix_secs,
+                    now_unix_millis,
+                )
                 || (has_sub_pref
                     && subscription_hard_blocked(
                         canonical_model.as_str(),
@@ -3122,7 +3272,8 @@ impl Lifecycle {
         if precomputed_ws_result.is_none()
             && affinity.is_none()
             && target.is_none()
-            && (!session_rate_limited_upstreams.is_empty() || self.has_any_ws_rate_limited())
+            && (!session_rate_limited_upstreams.is_empty()
+                || !self.availability.is_fast_all_healthy())
         {
             let has_non_rate_limited = candidates.iter().any(|candidate| {
                 (!compat_requires_api_key
@@ -3132,8 +3283,17 @@ impl Lifecycle {
             if has_non_rate_limited {
                 candidates.retain(|candidate| {
                     !session_rate_limited_upstreams.contains(&candidate.upstream_id)
-                        && !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
+                        && !self.is_upstream_degraded_or_rate_limited(
+                            candidate.upstream_id,
+                            now_unix_secs,
+                            now_unix_millis,
+                        )
                 });
+            } else if !self.availability.is_fast_all_healthy() {
+                candidates = self
+                    .availability
+                    .partition_candidates(candidates, |c| c.upstream_id)
+                    .selected;
             }
         }
         let unestablished_fallback_pool =
@@ -4580,13 +4740,16 @@ impl Lifecycle {
             };
             let canonical_model_for_block = ctx.canonical_model_id.clone();
             let is_blocked = |candidate: &UpstreamCandidate| {
-                self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
-                    || (has_sub_pref
-                        && subscription_hard_blocked(
-                            canonical_model_for_block.as_str(),
-                            candidate,
-                            now_unix_millis,
-                        ))
+                self.is_upstream_degraded_or_rate_limited(
+                    candidate.upstream_id,
+                    now_unix_secs,
+                    now_unix_millis,
+                ) || (has_sub_pref
+                    && subscription_hard_blocked(
+                        canonical_model_for_block.as_str(),
+                        candidate,
+                        now_unix_millis,
+                    ))
             };
             let Some(original_body) = body_view.value().cloned() else {
                 let failure = RequestAffinityFailure {
@@ -4974,15 +5137,38 @@ impl Lifecycle {
                 None,
             ));
         }
+        let mut http_in_panic_mode = false;
         let mut pipeline_result = if let Some(precomputed) = precomputed_pipeline_result.take() {
             precomputed
         } else {
-            let mut result = execute_filter_pipeline(
-                router_pipeline.filters_for(request_kind.provider()),
-                &ctx,
-                &principal,
-                candidates,
-            );
+            let filters = router_pipeline.filters_for(request_kind.provider());
+            let mut degraded_fallback: Vec<cc_lb_domain::UpstreamCandidate> = Vec::new();
+            if request_affinity.is_none() && !self.availability.is_fast_all_healthy() {
+                let partitioned = self
+                    .availability
+                    .partition_candidates(candidates, |candidate| candidate.upstream_id);
+                http_in_panic_mode = partitioned.panic_mode;
+                if !http_in_panic_mode {
+                    degraded_fallback = partitioned.degraded;
+                }
+                candidates = partitioned.selected;
+            }
+            let mut result = if http_in_panic_mode {
+                run_panic_filter_pipeline(filters, &ctx, &principal, candidates)
+            } else {
+                execute_filter_pipeline(filters, &ctx, &principal, candidates)
+            };
+            if !http_in_panic_mode
+                && !degraded_fallback.is_empty()
+                && result.failure.is_none()
+                && result.candidates.is_empty()
+            {
+                let panic_part = self
+                    .availability
+                    .partition_candidates(degraded_fallback, |candidate| candidate.upstream_id);
+                http_in_panic_mode = panic_part.panic_mode;
+                result = run_panic_filter_pipeline(filters, &ctx, &principal, panic_part.selected);
+            }
             if let Some(failure) = result.failure.take() {
                 return Ok(self.filter_pipeline_failure_response(
                     request_capability,
@@ -5009,26 +5195,32 @@ impl Lifecycle {
         let owner_quota_exhausted = request_affinity.as_ref().is_some_and(|affinity| {
             pipeline_result.candidates.len() == 1
                 && pipeline_result.candidates[0].upstream_id == affinity.target_upstream_id
-                && (self.is_ws_rate_limited(affinity.target_upstream_id, now_unix_secs)
-                    || (has_sub_pref
-                        && subscription_hard_blocked(
-                            ctx.canonical_model_id.as_str(),
-                            &pipeline_result.candidates[0],
-                            now_unix_millis,
-                        )))
+                && (self.is_upstream_degraded_or_rate_limited(
+                    affinity.target_upstream_id,
+                    now_unix_secs,
+                    now_unix_millis,
+                ) || (has_sub_pref
+                    && subscription_hard_blocked(
+                        ctx.canonical_model_id.as_str(),
+                        &pipeline_result.candidates[0],
+                        now_unix_millis,
+                    )))
         });
         if request_affinity.is_some()
             && (pipeline_result.candidates.is_empty() || owner_quota_exhausted)
             && let Some((owner_id, mut fallback_pool)) = ineligible_reasoning_fallback_pool
         {
             fallback_pool.retain(|candidate| {
-                !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
-                    && (!has_sub_pref
-                        || !subscription_hard_blocked(
-                            ctx.canonical_model_id.as_str(),
-                            candidate,
-                            now_unix_millis,
-                        ))
+                !self.is_upstream_degraded_or_rate_limited(
+                    candidate.upstream_id,
+                    now_unix_secs,
+                    now_unix_millis,
+                ) && (!has_sub_pref
+                    || !subscription_hard_blocked(
+                        ctx.canonical_model_id.as_str(),
+                        candidate,
+                        now_unix_millis,
+                    ))
             });
             if !fallback_pool.is_empty()
                 && let Some(stripped) = body_view
@@ -5143,7 +5335,11 @@ impl Lifecycle {
                         .iter()
                         .find(|candidate| {
                             candidate.upstream_id == hinted_id
-                                && !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
+                                && !self.is_upstream_degraded_or_rate_limited(
+                                    candidate.upstream_id,
+                                    now_unix_secs,
+                                    now_unix_millis,
+                                )
                         })
                         .cloned()
                 })
@@ -5381,8 +5577,23 @@ impl Lifecycle {
         let mut hybrid_unknown_retried = false;
         let mut same_upstream_hybrid_retry = false;
         let mut reuse_signer: Option<Arc<dyn Signer>> = None;
-        let (mut response, dispatch_started, dispatch_unix_secs, signer) = 'attempts: loop {
+        let mut precomputed_usage: Option<UsageCounts> = None;
+        let mut overload_already_recorded;
+        let (
+            mut response,
+            dispatch_started,
+            dispatch_unix_secs,
+            signer,
+            attempt_probe_guard,
+            attempt_rl_epoch,
+            pre_output_timing,
+        ) = 'attempts: loop {
             fanout_responses = None;
+            overload_already_recorded = false;
+            let mut pre_output_timing: Option<compat_response::CompatBodyTiming> = None;
+            let mut attempt_probe_guard =
+                self.availability.try_begin_probe(routed.route.upstream_id);
+            let attempt_rl_epoch = self.availability.current_rate_limit_epoch();
             // A failed-over upstream is announced before its signer is built,
             // so a terminal failure here never reports the previous upstream's
             // response status or timings under the new route.
@@ -5685,39 +5896,41 @@ impl Lifecycle {
                     .await;
                 attempt_timings = first_timings;
                 keepalive_shaped_body = shaped_body;
-                let mut attempts = Vec::with_capacity(results.len());
-                for result in results {
-                    match result {
-                        Ok(attempt) => attempts.push(attempt),
-                        Err(failure) => {
-                            if matches!(failure, AttemptFailure::Sign(_))
-                                && try_http_failover(
-                                    self,
-                                    &mut failover,
-                                    &mut routed,
-                                    &mut ctx,
-                                    &mut body_view,
-                                    &mut request_affinity,
-                                    &mut pending_request_keys,
-                                    &mut unknown_reasoning_recovery,
-                                    &mut single_unestablished_probe,
-                                    &mut strip_openai_reasoning_on_owner_failover,
-                                    FailoverReason::Sign,
-                                )
-                            {
-                                continue 'attempts;
-                            }
-                            return Ok(self.relay_attempt_failure(
-                                failure,
-                                request_capability,
-                                active_limit.as_ref(),
-                                observer.as_ref(),
-                                &attempt_timings,
-                                request_capability.provider(),
-                            ));
+                let attempts = match self.collect_chat_fanout_attempts(
+                    routed.route.upstream_id,
+                    results,
+                    &mut attempt_probe_guard,
+                    http_in_panic_mode,
+                ) {
+                    Ok(attempts) => attempts,
+                    Err((failure, reason)) => {
+                        if let Some(reason) = reason
+                            && try_http_failover(
+                                self,
+                                &mut failover,
+                                &mut routed,
+                                &mut ctx,
+                                &mut body_view,
+                                &mut request_affinity,
+                                &mut pending_request_keys,
+                                &mut unknown_reasoning_recovery,
+                                &mut single_unestablished_probe,
+                                &mut strip_openai_reasoning_on_owner_failover,
+                                reason,
+                            )
+                        {
+                            continue 'attempts;
                         }
+                        return Ok(self.relay_attempt_failure(
+                            failure,
+                            request_capability,
+                            active_limit.as_ref(),
+                            observer.as_ref(),
+                            &attempt_timings,
+                            request_capability.provider(),
+                        ));
                     }
-                }
+                };
                 let (first, rest) = reduce_fanout(attempts);
                 let AttemptResponse {
                     response: first_response,
@@ -5755,29 +5968,25 @@ impl Lifecycle {
                         attempt.response
                     }
                     Err(failure) => {
-                        let reason = match &failure {
-                            AttemptFailure::Sign(_) => Some(FailoverReason::Sign),
-                            _ if is_circuit_breaker_dispatch_failure(&failure) => {
-                                Some(FailoverReason::CircuitOpen)
-                            }
-                            _ => None,
-                        };
-                        if let Some(reason) = reason
-                            && try_http_failover(
-                                self,
-                                &mut failover,
-                                &mut routed,
-                                &mut ctx,
-                                &mut body_view,
-                                &mut request_affinity,
-                                &mut pending_request_keys,
-                                &mut unknown_reasoning_recovery,
-                                &mut single_unestablished_probe,
-                                &mut strip_openai_reasoning_on_owner_failover,
-                                reason,
-                            )
-                        {
-                            continue;
+                        if let Some(reason) = self.record_attempt_dispatch_health_and_reason(
+                            routed.route.upstream_id,
+                            &failure,
+                            &mut attempt_probe_guard,
+                            http_in_panic_mode,
+                        ) && try_http_failover(
+                            self,
+                            &mut failover,
+                            &mut routed,
+                            &mut ctx,
+                            &mut body_view,
+                            &mut request_affinity,
+                            &mut pending_request_keys,
+                            &mut unknown_reasoning_recovery,
+                            &mut single_unestablished_probe,
+                            &mut strip_openai_reasoning_on_owner_failover,
+                            reason,
+                        ) {
+                            continue 'attempts;
                         }
                         return Ok(self.relay_attempt_failure(
                             failure,
@@ -5850,6 +6059,9 @@ impl Lifecycle {
                         dispatch_started,
                         dispatch_unix_secs,
                         signer,
+                        attempt_probe_guard,
+                        attempt_rl_epoch,
+                        None,
                     );
                 };
                 announce_attempt(
@@ -5882,39 +6094,41 @@ impl Lifecycle {
                         .await;
                     attempt_timings = first_timings;
                     keepalive_shaped_body = shaped_body;
-                    let mut attempts = Vec::with_capacity(results.len());
-                    for result in results {
-                        match result {
-                            Ok(attempt) => attempts.push(attempt),
-                            Err(failure) => {
-                                if matches!(failure, AttemptFailure::Sign(_))
-                                    && try_http_failover(
-                                        self,
-                                        &mut failover,
-                                        &mut routed,
-                                        &mut ctx,
-                                        &mut body_view,
-                                        &mut request_affinity,
-                                        &mut pending_request_keys,
-                                        &mut unknown_reasoning_recovery,
-                                        &mut single_unestablished_probe,
-                                        &mut strip_openai_reasoning_on_owner_failover,
-                                        FailoverReason::Sign,
-                                    )
-                                {
-                                    continue 'attempts;
-                                }
-                                return Ok(self.relay_attempt_failure(
-                                    failure,
-                                    request_capability,
-                                    active_limit.as_ref(),
-                                    observer.as_ref(),
-                                    &attempt_timings,
-                                    request_capability.provider(),
-                                ));
+                    let attempts = match self.collect_chat_fanout_attempts(
+                        routed.route.upstream_id,
+                        results,
+                        &mut attempt_probe_guard,
+                        http_in_panic_mode,
+                    ) {
+                        Ok(attempts) => attempts,
+                        Err((failure, reason)) => {
+                            if let Some(reason) = reason
+                                && try_http_failover(
+                                    self,
+                                    &mut failover,
+                                    &mut routed,
+                                    &mut ctx,
+                                    &mut body_view,
+                                    &mut request_affinity,
+                                    &mut pending_request_keys,
+                                    &mut unknown_reasoning_recovery,
+                                    &mut single_unestablished_probe,
+                                    &mut strip_openai_reasoning_on_owner_failover,
+                                    reason,
+                                )
+                            {
+                                continue 'attempts;
                             }
+                            return Ok(self.relay_attempt_failure(
+                                failure,
+                                request_capability,
+                                active_limit.as_ref(),
+                                observer.as_ref(),
+                                &attempt_timings,
+                                request_capability.provider(),
+                            ));
                         }
-                    }
+                    };
                     let (first, rest) = reduce_fanout(attempts);
                     let AttemptResponse {
                         response: first_response,
@@ -5952,29 +6166,25 @@ impl Lifecycle {
                             attempt.response
                         }
                         Err(failure) => {
-                            let reason = match &failure {
-                                AttemptFailure::Sign(_) => Some(FailoverReason::Sign),
-                                _ if is_circuit_breaker_dispatch_failure(&failure) => {
-                                    Some(FailoverReason::CircuitOpen)
-                                }
-                                _ => None,
-                            };
-                            if let Some(reason) = reason
-                                && try_http_failover(
-                                    self,
-                                    &mut failover,
-                                    &mut routed,
-                                    &mut ctx,
-                                    &mut body_view,
-                                    &mut request_affinity,
-                                    &mut pending_request_keys,
-                                    &mut unknown_reasoning_recovery,
-                                    &mut single_unestablished_probe,
-                                    &mut strip_openai_reasoning_on_owner_failover,
-                                    reason,
-                                )
-                            {
-                                continue;
+                            if let Some(reason) = self.record_attempt_dispatch_health_and_reason(
+                                routed.route.upstream_id,
+                                &failure,
+                                &mut attempt_probe_guard,
+                                http_in_panic_mode,
+                            ) && try_http_failover(
+                                self,
+                                &mut failover,
+                                &mut routed,
+                                &mut ctx,
+                                &mut body_view,
+                                &mut request_affinity,
+                                &mut pending_request_keys,
+                                &mut unknown_reasoning_recovery,
+                                &mut single_unestablished_probe,
+                                &mut strip_openai_reasoning_on_owner_failover,
+                                reason,
+                            ) {
+                                continue 'attempts;
                             }
                             return Ok(self.relay_attempt_failure(
                                 failure,
@@ -6082,6 +6292,37 @@ impl Lifecycle {
                 drop(response);
                 continue;
             }
+            if matches!(response.status().as_u16(), 503 | 529) {
+                let retry_after = crate::error_envelope::parse_retry_after_from_headers(
+                    response.headers(),
+                    unix_secs(self.clock.now()) as i64,
+                );
+                self.finish_attempt_overload(
+                    routed.route.upstream_id,
+                    retry_after,
+                    crate::upstream_health::HealthDegradationReason::Overload,
+                    &mut attempt_probe_guard,
+                );
+                overload_already_recorded = true;
+                if !http_in_panic_mode
+                    && try_http_failover(
+                        self,
+                        &mut failover,
+                        &mut routed,
+                        &mut ctx,
+                        &mut body_view,
+                        &mut request_affinity,
+                        &mut pending_request_keys,
+                        &mut unknown_reasoning_recovery,
+                        &mut single_unestablished_probe,
+                        &mut strip_openai_reasoning_on_owner_failover,
+                        FailoverReason::Overloaded,
+                    )
+                {
+                    drop(response);
+                    continue;
+                }
+            }
             if let Some(collected) = xai_spending_limit {
                 response = response_from_collected(collected, request_capability);
             }
@@ -6155,163 +6396,47 @@ impl Lifecycle {
                 }
                 response = response_from_collected(collected, request_capability);
             }
-            break (response, dispatch_started, dispatch_unix_secs, signer);
-        };
-        let mut precomputed_usage: Option<UsageCounts> = None;
-        let chat_fanout_plan = compat_response_plan.as_ref().and_then(|plan| {
-            let CompatResponseKind::Chat { plan } = &plan.kind else {
-                return None;
-            };
-            (response.status().is_success()
-                && routed.record.kind == StorageUpstreamKind::OpenaiOauth
-                && plan.n > 1)
-                .then_some(plan.clone())
-        });
-        if let Some(plan) = chat_fanout_plan {
-            // Every branch below installs the merged or failure response.
-            let (mut response_parts, response_body) =
-                std::mem::replace(&mut response, Response::new(Body::empty())).into_parts();
-            let mut bodies = Vec::with_capacity(plan.n as usize);
-            let mut directives = Vec::with_capacity(plan.n as usize);
-            let mut fanout_call_usages = Vec::with_capacity(plan.n as usize);
-            match compat_response::collect_body(
-                response_body,
-                decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
-            )
-            .await
-            {
-                Ok(body) => {
-                    if let Some(mut usage) =
-                        resolve_fanout_call_usage(&body, openai_oauth_sent_service_tier.as_ref())
-                    {
-                        usage.funding = crate::codex_quota_observation::funding_from_headers(
-                            &response_parts.headers,
-                        );
-                        fanout_call_usages.push(usage);
-                        precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
-                    }
-                    bodies.push(body);
-                    directives.push(response_transform_directive);
-                }
-                Err(_) => {
-                    response = provider_error_response(
-                        request_capability,
-                        StatusCode::BAD_GATEWAY,
-                        "server_error",
-                        "upstream response exceeded the compatibility buffer",
-                        None,
-                    );
-                    compat_response_plan = None;
-                }
-            }
-            if compat_response_plan.is_some() {
-                let mut fanout_body_results = fanout_responses.take().map(|responses| async {
-                    Self::collect_response_bodies_concurrently(
-                        responses,
-                        decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
-                    )
-                    .await
-                });
-                let mut fanout_body_results = match fanout_body_results.take() {
-                    Some(future) => Some(future.await),
-                    None => None,
+            let chat_fanout_plan = compat_response_plan.as_ref().and_then(|plan| {
+                let CompatResponseKind::Chat { plan } = &plan.kind else {
+                    return None;
                 };
-                for _ in 1..plan.n {
-                    let (status, headers, body_result, call_sent_tier, call_directive) =
-                        if let Some(results) = fanout_body_results.as_mut() {
-                            results.remove(0)
-                        } else {
-                            let (attempt_response, attempt_sent_tier, attempt_directive) =
-                                match self
-                                    .run_upstream_attempt(
-                                        auth,
-                                        reserved.as_ref(),
-                                        &ctx,
-                                        body_view.value(),
-                                        &principal,
-                                        &routed,
-                                        signer.clone(),
-                                        observer.as_ref(),
-                                        &mut attempt_timings,
-                                        &mut keepalive_shaped_body,
-                                        &cache_metadata,
-                                        &keepalive_request_started,
-                                    )
-                                    .await
-                                {
-                                    Ok(attempt) => (
-                                        attempt.response,
-                                        attempt.openai_oauth_sent_service_tier,
-                                        attempt.response_transform_directive,
-                                    ),
-                                    Err(failure) => {
-                                        if let Some(usage) = precomputed_usage.as_ref()
-                                            && let Some(observer) = observer.as_ref()
-                                        {
-                                            observer.set_usage_counts(usage, false);
-                                        }
-                                        return Ok(self.relay_attempt_failure(
-                                            failure,
-                                            request_capability,
-                                            active_limit.as_ref(),
-                                            observer.as_ref(),
-                                            &attempt_timings,
-                                            request_capability.provider(),
-                                        ));
-                                    }
-                                };
-                            let (parts, body) = attempt_response.into_parts();
-                            (
-                                parts.status,
-                                parts.headers,
-                                compat_response::collect_body(
-                                    body,
-                                    decompression_output_budget_bytes(
-                                        self.config.messages_body_cap_bytes,
-                                    ),
-                                )
-                                .await,
-                                attempt_sent_tier,
-                                attempt_directive,
-                            )
-                        };
-                    let body_failed = body_result.is_err();
-                    let body = body_result.unwrap_or_default();
-                    if let Some(mut usage) =
-                        resolve_fanout_call_usage(&body, call_sent_tier.as_ref())
-                    {
-                        usage.funding =
-                            crate::codex_quota_observation::funding_from_headers(&headers);
-                        fanout_call_usages.push(usage);
-                        precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
+                (response.status().is_success()
+                    && routed.record.kind == StorageUpstreamKind::OpenaiOauth
+                    && plan.n > 1)
+                    .then_some(plan.clone())
+            });
+            if let Some(plan) = chat_fanout_plan {
+                let (mut response_parts, response_body) =
+                    std::mem::replace(&mut response, Response::new(Body::empty())).into_parts();
+                let mut bodies = Vec::with_capacity(plan.n as usize);
+                let mut directives = Vec::with_capacity(plan.n as usize);
+                let mut fanout_call_usages = Vec::with_capacity(plan.n as usize);
+                let mut any_branch_output = false;
+                match compat_response::collect_body(
+                    response_body,
+                    decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
+                )
+                .await
+                {
+                    Ok(body) => {
+                        if compat_response::buffered_body_has_output(&response_parts.headers, &body)
+                        {
+                            any_branch_output = true;
+                        }
+                        if let Some(mut usage) = resolve_fanout_call_usage(
+                            &body,
+                            openai_oauth_sent_service_tier.as_ref(),
+                        ) {
+                            usage.funding = crate::codex_quota_observation::funding_from_headers(
+                                &response_parts.headers,
+                            );
+                            fanout_call_usages.push(usage);
+                            precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
+                        }
+                        bodies.push(body);
+                        directives.push(response_transform_directive);
                     }
-                    bodies.push(body.clone());
-                    directives.push(call_directive);
-                    if !status.is_success() {
-                        let converted = match compat_response_plan.as_ref() {
-                            Some(error_plan) => compat_response::convert_buffered_plan(
-                                error_plan,
-                                status,
-                                headers,
-                                body,
-                                &|_| true,
-                            ),
-                            None => Err(compat_response::CollectError::BodyRead),
-                        };
-                        response = converted.unwrap_or_else(|_| {
-                            provider_error_response(
-                                request_capability,
-                                StatusCode::BAD_GATEWAY,
-                                "server_error",
-                                "upstream chat fan-out attempt failed",
-                                None,
-                            )
-                        });
-                        response_transform_directive = call_directive;
-                        compat_response_plan = None;
-                        break;
-                    }
-                    if body_failed {
+                    Err(_) => {
                         response = provider_error_response(
                             request_capability,
                             StatusCode::BAD_GATEWAY,
@@ -6319,92 +6444,455 @@ impl Lifecycle {
                             "upstream response exceeded the compatibility buffer",
                             None,
                         );
-                        response_transform_directive = call_directive;
                         compat_response_plan = None;
-                        break;
                     }
-                    response_transform_directive =
-                        merge_fanout_directives(response_transform_directive, call_directive);
                 }
-            }
-            if compat_response_plan.is_some() {
-                let body_refs = bodies.iter().map(|body| body.as_ref()).collect::<Vec<_>>();
-                match crate::openai_compat::chat::chat_completions_from_sse_bodies(
-                    &plan, &body_refs,
-                ) {
-                    Ok(body) => {
-                        response_parts.status = StatusCode::OK;
-                        response_parts.headers.remove(CONTENT_LENGTH);
-                        response_parts
-                            .headers
-                            .remove(http::header::CONTENT_ENCODING);
-                        response_parts.headers.insert(
-                            CONTENT_TYPE,
-                            HeaderValue::from_static(if plan.stream {
-                                "text/event-stream"
-                            } else {
-                                "application/json"
-                            }),
-                        );
-                        response = Response::from_parts(response_parts, Body::from(body));
-                        compat_response_plan = None;
+                let mut fanout_failed_over = false;
+                if compat_response_plan.is_some() {
+                    let mut fanout_body_results = fanout_responses.take().map(|responses| async {
+                        Self::collect_response_bodies_concurrently(
+                            responses,
+                            decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
+                        )
+                        .await
+                    });
+                    let mut fanout_body_results = match fanout_body_results.take() {
+                        Some(future) => Some(future.await),
+                        None => None,
+                    };
+                    if let Some(results) = fanout_body_results.as_ref()
+                        && results.iter().any(|(_, headers, body_result, _, _)| {
+                            body_result.as_ref().is_ok_and(|body| {
+                                compat_response::buffered_body_has_output(headers, body)
+                            })
+                        })
+                    {
+                        any_branch_output = true;
                     }
-                    Err(crate::openai_compat::chat::ChatSseMergeError::Failed {
-                        attempt_index,
-                        event,
-                    }) => {
-                        if let Some(&directive) = directives.get(attempt_index) {
-                            response_transform_directive = directive;
-                        }
-                        let mut aggregator =
-                            crate::openai_compat::response::SseAggregator::new(None);
-                        aggregator.push(&event);
-                        if let crate::openai_compat::response::AggregateOutcome::Error {
-                            status,
-                            body,
-                        } = aggregator.finish()
+                    for _ in 1..plan.n {
+                        let (status, headers, body_result, call_sent_tier, call_directive) =
+                            if let Some(results) = fanout_body_results.as_mut() {
+                                results.remove(0)
+                            } else {
+                                let (attempt_response, attempt_sent_tier, attempt_directive) =
+                                    match self
+                                        .run_upstream_attempt(
+                                            auth,
+                                            reserved.as_ref(),
+                                            &ctx,
+                                            body_view.value(),
+                                            &principal,
+                                            &routed,
+                                            signer.clone(),
+                                            observer.as_ref(),
+                                            &mut attempt_timings,
+                                            &mut keepalive_shaped_body,
+                                            &cache_metadata,
+                                            &keepalive_request_started,
+                                        )
+                                        .await
+                                    {
+                                        Ok(attempt) => (
+                                            attempt.response,
+                                            attempt.openai_oauth_sent_service_tier,
+                                            attempt.response_transform_directive,
+                                        ),
+                                        Err(failure) => {
+                                            let reason = if is_circuit_breaker_dispatch_failure(
+                                                &failure,
+                                            ) {
+                                                None
+                                            } else if matches!(
+                                                failure,
+                                                AttemptFailure::Dispatch(
+                                                    DispatchError::Connect { .. }
+                                                        | DispatchError::BulkheadFull { .. }
+                                                )
+                                            ) {
+                                                if !overload_already_recorded {
+                                                    overload_already_recorded = true;
+                                                    self.record_attempt_dispatch_health_and_reason(
+                                                        routed.route.upstream_id,
+                                                        &failure,
+                                                        &mut attempt_probe_guard,
+                                                        http_in_panic_mode || any_branch_output,
+                                                    )
+                                                } else if !http_in_panic_mode && !any_branch_output
+                                                {
+                                                    Some(
+                                                        if matches!(
+                                                            failure,
+                                                            AttemptFailure::Dispatch(
+                                                                DispatchError::Connect { .. }
+                                                            )
+                                                        ) {
+                                                            FailoverReason::ConnectFailed
+                                                        } else {
+                                                            FailoverReason::BulkheadFull
+                                                        },
+                                                    )
+                                                } else {
+                                                    None
+                                                }
+                                            } else {
+                                                self.record_attempt_dispatch_health_and_reason(
+                                                    routed.route.upstream_id,
+                                                    &failure,
+                                                    &mut attempt_probe_guard,
+                                                    http_in_panic_mode || any_branch_output,
+                                                )
+                                            };
+                                            if let Some(reason) = reason
+                                                && !any_branch_output
+                                                && try_http_failover(
+                                                    self,
+                                                    &mut failover,
+                                                    &mut routed,
+                                                    &mut ctx,
+                                                    &mut body_view,
+                                                    &mut request_affinity,
+                                                    &mut pending_request_keys,
+                                                    &mut unknown_reasoning_recovery,
+                                                    &mut single_unestablished_probe,
+                                                    &mut strip_openai_reasoning_on_owner_failover,
+                                                    reason,
+                                                )
+                                            {
+                                                precomputed_usage = None;
+                                                fanout_failed_over = true;
+                                                break;
+                                            }
+                                            if let Some(usage) = precomputed_usage.as_ref()
+                                                && let Some(observer) = observer.as_ref()
+                                            {
+                                                observer.set_usage_counts(usage, false);
+                                            }
+                                            return Ok(self.relay_attempt_failure(
+                                                failure,
+                                                request_capability,
+                                                active_limit.as_ref(),
+                                                observer.as_ref(),
+                                                &attempt_timings,
+                                                request_capability.provider(),
+                                            ));
+                                        }
+                                    };
+                                let (parts, body) = attempt_response.into_parts();
+                                (
+                                    parts.status,
+                                    parts.headers,
+                                    compat_response::collect_body(
+                                        body,
+                                        decompression_output_budget_bytes(
+                                            self.config.messages_body_cap_bytes,
+                                        ),
+                                    )
+                                    .await,
+                                    attempt_sent_tier,
+                                    attempt_directive,
+                                )
+                            };
+                        let body_failed = body_result.is_err();
+                        let body = body_result.unwrap_or_default();
+                        if !body_failed
+                            && compat_response::buffered_body_has_output(&headers, &body)
                         {
-                            response_parts.status =
-                                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
-                            response_parts.headers.remove(CONTENT_LENGTH);
-                            response_parts
-                                .headers
-                                .remove(http::header::CONTENT_ENCODING);
-                            response_parts
-                                .headers
-                                .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-                            response = Response::from_parts(response_parts, Body::from(body));
-                        } else {
+                            any_branch_output = true;
+                        }
+                        if let Some(mut usage) =
+                            resolve_fanout_call_usage(&body, call_sent_tier.as_ref())
+                        {
+                            usage.funding =
+                                crate::codex_quota_observation::funding_from_headers(&headers);
+                            fanout_call_usages.push(usage);
+                            precomputed_usage = aggregate_fanout_usage_counts(&fanout_call_usages);
+                        }
+                        bodies.push(body.clone());
+                        directives.push(call_directive);
+                        if matches!(status.as_u16(), 503 | 529) {
+                            let retry_after = crate::error_envelope::parse_retry_after_from_headers(
+                                &headers,
+                                unix_secs(self.clock.now()) as i64,
+                            );
+                            if !overload_already_recorded {
+                                self.finish_attempt_overload(
+                                    routed.route.upstream_id,
+                                    retry_after,
+                                    crate::upstream_health::HealthDegradationReason::Overload,
+                                    &mut attempt_probe_guard,
+                                );
+                                overload_already_recorded = true;
+                            }
+                            if !any_branch_output
+                                && !http_in_panic_mode
+                                && try_http_failover(
+                                    self,
+                                    &mut failover,
+                                    &mut routed,
+                                    &mut ctx,
+                                    &mut body_view,
+                                    &mut request_affinity,
+                                    &mut pending_request_keys,
+                                    &mut unknown_reasoning_recovery,
+                                    &mut single_unestablished_probe,
+                                    &mut strip_openai_reasoning_on_owner_failover,
+                                    FailoverReason::Overloaded,
+                                )
+                            {
+                                precomputed_usage = None;
+                                fanout_failed_over = true;
+                                break;
+                            }
+                        }
+                        if !status.is_success() {
+                            let converted = match compat_response_plan.as_ref() {
+                                Some(error_plan) => compat_response::convert_buffered_plan(
+                                    error_plan,
+                                    status,
+                                    headers,
+                                    body,
+                                    &|_| true,
+                                ),
+                                None => Err(compat_response::CollectError::BodyRead),
+                            };
+                            response = converted.unwrap_or_else(|_| {
+                                provider_error_response(
+                                    request_capability,
+                                    StatusCode::BAD_GATEWAY,
+                                    "server_error",
+                                    "upstream chat fan-out attempt failed",
+                                    None,
+                                )
+                            });
+                            response_transform_directive = call_directive;
+                            compat_response_plan = None;
+                            break;
+                        }
+                        if body_failed {
                             response = provider_error_response(
                                 request_capability,
                                 StatusCode::BAD_GATEWAY,
                                 "server_error",
-                                "upstream chat fan-out response failed",
+                                "upstream response exceeded the compatibility buffer",
                                 None,
                             );
+                            response_transform_directive = call_directive;
+                            compat_response_plan = None;
+                            break;
                         }
+                        response_transform_directive =
+                            merge_fanout_directives(response_transform_directive, call_directive);
+                    }
+                }
+                if fanout_failed_over {
+                    continue;
+                }
+                if compat_response_plan.is_some() {
+                    let body_refs = bodies.iter().map(|body| body.as_ref()).collect::<Vec<_>>();
+                    match crate::openai_compat::chat::chat_completions_from_sse_bodies(
+                        &plan, &body_refs,
+                    ) {
+                        Ok(body) => {
+                            response_parts.status = StatusCode::OK;
+                            response_parts.headers.remove(CONTENT_LENGTH);
+                            response_parts
+                                .headers
+                                .remove(http::header::CONTENT_ENCODING);
+                            response_parts.headers.insert(
+                                CONTENT_TYPE,
+                                HeaderValue::from_static(if plan.stream {
+                                    "text/event-stream"
+                                } else {
+                                    "application/json"
+                                }),
+                            );
+                            response = Response::from_parts(response_parts, Body::from(body));
+                            compat_response_plan = None;
+                        }
+                        Err(crate::openai_compat::chat::ChatSseMergeError::Failed {
+                            attempt_index,
+                            event,
+                        }) => {
+                            let classified =
+                                crate::error_envelope::classify_provider_error(&event, 500, None);
+                            if matches!(classified.status, 503 | 529) {
+                                if !overload_already_recorded {
+                                    self.finish_attempt_overload(
+                                        routed.route.upstream_id,
+                                        classified.retry_after,
+                                        crate::upstream_health::HealthDegradationReason::Overload,
+                                        &mut attempt_probe_guard,
+                                    );
+                                    overload_already_recorded = true;
+                                }
+                                if !any_branch_output
+                                    && !http_in_panic_mode
+                                    && try_http_failover(
+                                        self,
+                                        &mut failover,
+                                        &mut routed,
+                                        &mut ctx,
+                                        &mut body_view,
+                                        &mut request_affinity,
+                                        &mut pending_request_keys,
+                                        &mut unknown_reasoning_recovery,
+                                        &mut single_unestablished_probe,
+                                        &mut strip_openai_reasoning_on_owner_failover,
+                                        FailoverReason::Overloaded,
+                                    )
+                                {
+                                    precomputed_usage = None;
+                                    continue;
+                                }
+                            }
+                            if let Some(&directive) = directives.get(attempt_index) {
+                                response_transform_directive = directive;
+                            }
+                            let mut aggregator =
+                                crate::openai_compat::response::SseAggregator::new(None);
+                            aggregator.push(&event);
+                            if let crate::openai_compat::response::AggregateOutcome::Error {
+                                status,
+                                body,
+                                retry_after,
+                            } = aggregator.finish()
+                            {
+                                response_parts.status =
+                                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY);
+                                response_parts.headers.remove(CONTENT_LENGTH);
+                                response_parts
+                                    .headers
+                                    .remove(http::header::CONTENT_ENCODING);
+                                compat_response::insert_retry_after_header(
+                                    &mut response_parts.headers,
+                                    retry_after,
+                                );
+                                response_parts.headers.insert(
+                                    CONTENT_TYPE,
+                                    HeaderValue::from_static("application/json"),
+                                );
+                                response = Response::from_parts(response_parts, Body::from(body));
+                            } else {
+                                response = provider_error_response(
+                                    request_capability,
+                                    StatusCode::BAD_GATEWAY,
+                                    "server_error",
+                                    "upstream chat fan-out response failed",
+                                    None,
+                                );
+                            }
+                            compat_response_plan = None;
+                        }
+                        Err(crate::openai_compat::chat::ChatSseMergeError::Truncated {
+                            attempt_index,
+                        }) => {
+                            if let Some(directive) =
+                                attempt_index.and_then(|idx| directives.get(idx).copied())
+                            {
+                                response_transform_directive = directive;
+                            }
+                            response = provider_error_response(
+                                request_capability,
+                                StatusCode::BAD_GATEWAY,
+                                "server_error",
+                                "upstream chat fan-out response was incomplete",
+                                None,
+                            );
+                            compat_response_plan = None;
+                        }
+                    }
+                }
+            } else if response.status().is_success()
+                && compat_response_plan.as_ref().is_some_and(|plan| {
+                    matches!(
+                        plan.kind,
+                        CompatResponseKind::ResponsesAggregate { .. }
+                            | CompatResponseKind::Compact
+                            | CompatResponseKind::Chat { .. }
+                    )
+                })
+            {
+                let scan_cap = match compat_response_plan.as_ref().map(|p| &p.kind) {
+                    Some(CompatResponseKind::Chat { plan }) if plan.stream => {
+                        compat_response::CHAT_STREAM_PREFIX_CAP_BYTES
+                    }
+                    _ => decompression_output_budget_bytes(self.config.messages_body_cap_bytes),
+                };
+                if observer.is_some()
+                    && compat_response_plan.as_ref().is_some_and(|plan| {
+                        matches!(
+                            plan.kind,
+                            CompatResponseKind::ResponsesAggregate { .. }
+                                | CompatResponseKind::Compact
+                        )
+                    })
+                {
+                    pre_output_timing = Some(compat_response::CompatBodyTiming::start());
+                }
+                match compat_response::inspect_pre_output_overload(
+                    response,
+                    scan_cap,
+                    pre_output_timing.as_mut(),
+                )
+                .await
+                {
+                    Ok(compat_response::PreOutputInspection::Ready(reconstructed)) => {
+                        response = reconstructed;
+                    }
+                    Ok(compat_response::PreOutputInspection::Overloaded {
+                        response: overload_resp,
+                        retry_after,
+                    }) => {
+                        self.finish_attempt_overload(
+                            routed.route.upstream_id,
+                            retry_after,
+                            crate::upstream_health::HealthDegradationReason::Overload,
+                            &mut attempt_probe_guard,
+                        );
+                        overload_already_recorded = true;
+                        if !http_in_panic_mode
+                            && try_http_failover(
+                                self,
+                                &mut failover,
+                                &mut routed,
+                                &mut ctx,
+                                &mut body_view,
+                                &mut request_affinity,
+                                &mut pending_request_keys,
+                                &mut unknown_reasoning_recovery,
+                                &mut single_unestablished_probe,
+                                &mut strip_openai_reasoning_on_owner_failover,
+                                FailoverReason::Overloaded,
+                            )
+                        {
+                            drop(overload_resp);
+                            continue;
+                        }
+                        response = overload_resp;
                         compat_response_plan = None;
                     }
-                    Err(crate::openai_compat::chat::ChatSseMergeError::Truncated {
-                        attempt_index,
-                    }) => {
-                        if let Some(directive) =
-                            attempt_index.and_then(|idx| directives.get(idx).copied())
-                        {
-                            response_transform_directive = directive;
-                        }
+                    Err(error) => {
                         response = provider_error_response(
                             request_capability,
                             StatusCode::BAD_GATEWAY,
                             "server_error",
-                            "upstream chat fan-out response was incomplete",
+                            error.public_message(),
                             None,
                         );
                         compat_response_plan = None;
                     }
                 }
             }
-        }
+            break (
+                response,
+                dispatch_started,
+                dispatch_unix_secs,
+                signer,
+                attempt_probe_guard,
+                attempt_rl_epoch,
+                pre_output_timing,
+            );
+        };
         if compat_response_plan
             .as_ref()
             .is_some_and(|plan| plan.truncation_emulate)
@@ -6622,6 +7110,10 @@ impl Lifecycle {
                 keepalive_completion,
                 dispatch_started,
                 dispatch_unix_secs,
+                attempt_probe_guard,
+                attempt_rl_epoch,
+                pre_output_timing,
+                overload_already_recorded,
             )
             .await;
         Ok(response)
@@ -6894,6 +7386,10 @@ impl Lifecycle {
         keepalive_completion: Option<crate::cache_keepalive::LifecycleKeepaliveContext>,
         dispatch_started: Instant,
         dispatch_unix_secs: u64,
+        mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
+        attempt_rl_epoch: u64,
+        mut pre_output_timing: Option<compat_response::CompatBodyTiming>,
+        overload_already_recorded: bool,
     ) -> Response<Body> {
         let mut compat_compact_pending = false;
         let mut compat_body_timing: Option<CompatBodyTimingGuard> = None;
@@ -6908,7 +7404,9 @@ impl Lifecycle {
         if let Some(plan) = compat_response_plan.as_ref() {
             match &plan.kind {
                 CompatResponseKind::ResponsesAggregate { echo_metadata } => {
-                    let mut guard = observer.clone().map(CompatBodyTimingGuard::start);
+                    let mut guard = observer.clone().map(|obs| {
+                        CompatBodyTimingGuard::start_or_resume(obs, pre_output_timing.take())
+                    });
                     let aggregated = compat_response::aggregate_response(
                         response,
                         echo_metadata.clone(),
@@ -6949,7 +7447,9 @@ impl Lifecycle {
                     };
                 }
                 CompatResponseKind::Compact => {
-                    let mut guard = observer.clone().map(CompatBodyTimingGuard::start);
+                    let mut guard = observer.clone().map(|obs| {
+                        CompatBodyTimingGuard::start_or_resume(obs, pre_output_timing.take())
+                    });
                     let aggregated = compat_response::aggregate_response(
                         response,
                         None,
@@ -7090,6 +7590,9 @@ impl Lifecycle {
                 keepalive_completion,
                 dispatch_started,
                 dispatch_unix_secs,
+                probe_guard,
+                attempt_rl_epoch,
+                overload_already_recorded,
             );
             self.attach_limit_headers(&mut response, active_limit.as_ref(), provider);
             return response;
@@ -7566,6 +8069,41 @@ impl Lifecycle {
                 }
             }
         }
+        let converted_compat_error = if !body_collect_failed
+            && status.is_success()
+            && !vertex_translation_failed
+            && (parts.status.is_client_error() || parts.status.is_server_error())
+        {
+            let parsed_json = sonic_rs::from_slice::<Value>(&downstream_body).ok();
+            let canonical = parsed_json
+                .as_ref()
+                .and_then(usage_parser::observe_http_error_value);
+            let retry_after = canonical
+                .as_ref()
+                .and_then(usage_parser::CanonicalUpstreamError::retry_after)
+                .map(ToOwned::to_owned);
+            let (error_type, parsed_msg, upstream_error_code) = canonical
+                .map(|err| err.into_parts(signer.as_ref()))
+                .unwrap_or_default();
+            let error_message = match parsed_msg {
+                Some(message) => Some(message),
+                None if !downstream_body.is_empty() => Some(scrubbed_upstream_error_body(
+                    signer.as_ref(),
+                    &downstream_body,
+                    false,
+                )),
+                None => None,
+            };
+            Some((
+                parts.status,
+                error_type,
+                error_message,
+                upstream_error_code,
+                retry_after,
+            ))
+        } else {
+            None
+        };
         if !body_collect_failed
             && transform_ctx.codex_backend
             && parts.status.is_success()
@@ -7713,7 +8251,7 @@ impl Lifecycle {
             }
         }
         let mut affinity_bind_failed = false;
-        if status.is_success() && !body_collect_failed && !vertex_translation_failed {
+        if parts.status.is_success() && !body_collect_failed && !vertex_translation_failed {
             let mut affinity_keys = response_affinity_context.pending_request_keys.clone();
             if response_affinity_context.capability == ProviderCapability::OpenaiRealtimeCall
                 && let Some(location) = parts
@@ -7785,6 +8323,71 @@ impl Lifecycle {
             }
         }
         let client_status = parts.status;
+        if !overload_already_recorded {
+            let http_overload = !body_collect_failed
+                && !affinity_bind_failed
+                && (parts.status == StatusCode::SERVICE_UNAVAILABLE
+                    || parts.status.as_u16() == 529);
+            let declared_overload_retry_after = if !http_overload
+                && !body_collect_failed
+                && !affinity_bind_failed
+                && (declared_provider_error
+                    || native_response_failed
+                    || non_error_status_response_failed)
+            {
+                let now_unix_secs = i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX);
+                response_body_json
+                    .as_ref()
+                    .map(|value| {
+                        crate::error_envelope::classify_provider_error(
+                            value,
+                            parts.status.as_u16(),
+                            Some(now_unix_secs),
+                        )
+                    })
+                    .filter(|classified| classified.is_overload)
+                    .map(|classified| classified.retry_after)
+            } else {
+                None
+            };
+            if http_overload || declared_overload_retry_after.is_some() {
+                let reason = crate::upstream_health::HealthDegradationReason::Overload;
+                let now_unix_secs = i64::try_from(unix_secs(self.clock.now())).unwrap_or(i64::MAX);
+                let retry_after = crate::error_envelope::parse_retry_after_from_headers(
+                    &parts.headers,
+                    now_unix_secs,
+                )
+                .or_else(|| declared_overload_retry_after.flatten())
+                .or_else(|| {
+                    converted_compat_error
+                        .as_ref()
+                        .and_then(|(_, _, _, _, ra)| ra.as_deref())
+                        .and_then(|s| s.parse::<u64>().ok())
+                        .map(|secs| Duration::from_secs(secs.min(18_000)))
+                });
+                self.finish_attempt_overload(
+                    response_affinity_context.upstream_id,
+                    retry_after,
+                    reason,
+                    &mut probe_guard,
+                );
+            } else if !body_collect_failed
+                && parts.status.is_success()
+                && !non_error_status_response_failed
+                && !native_response_failed
+                && !declared_provider_error
+                && !vertex_translation_failed
+                && abnormal_stop.is_none()
+                && !affinity_bind_failed
+                && buffered_transform_error.is_none()
+            {
+                self.finish_attempt_success(
+                    response_affinity_context.upstream_id,
+                    &mut probe_guard,
+                    attempt_rl_epoch,
+                );
+            }
+        }
         let keepalive_response_json = if keepalive_body_replaced {
             keepalive_transformed_json.as_ref()
         } else {
@@ -7797,7 +8400,7 @@ impl Lifecycle {
                 .unwrap_or(context.request_dispatched_at)
                 .elapsed();
             let can_renew_response = !body_collect_failed
-                && status.is_success()
+                && parts.status.is_success()
                 && !non_error_status_response_failed
                 && !native_response_failed
                 && !declared_provider_error
@@ -7824,7 +8427,7 @@ impl Lifecycle {
             );
         }
         if !body_collect_failed
-            && status.is_success()
+            && parts.status.is_success()
             && !non_error_status_response_failed
             && !native_response_failed
             && !declared_provider_error
@@ -7841,7 +8444,7 @@ impl Lifecycle {
                 response_affinity_context.upstream_id,
             );
         }
-        if status.is_success()
+        if parts.status.is_success()
             && let Some(context) = prompt_cache_observation_context.as_ref()
         {
             let now_unix_secs = unix_secs(self.clock.now());
@@ -7918,6 +8521,14 @@ impl Lifecycle {
                     error_message: upstream_error_message
                         .clone()
                         .unwrap_or_else(|| "The provider response failed".to_owned()),
+                    ..Default::default()
+                })
+            } else if let Some((_, err_type, err_message, _, _)) = converted_compat_error.as_ref() {
+                Err(cc_lb_lifecycle::StreamError {
+                    error_type: err_type.clone().unwrap_or_else(|| "api_error".to_owned()),
+                    error_message: err_message
+                        .clone()
+                        .unwrap_or_else(|| "The upstream compatibility response failed".to_owned()),
                     ..Default::default()
                 })
             } else {
@@ -8009,6 +8620,41 @@ impl Lifecycle {
                 let code = match stop.stop_reason.as_str() {
                     "refusal" => UpstreamErrorCode::Refusal,
                     _ => UpstreamErrorCode::ContextWindowExceeded,
+                };
+                o.set_upstream_error(client_status, code);
+            } else if let Some((
+                converted_status,
+                err_type,
+                err_message,
+                err_code,
+                err_retry_after,
+            )) = converted_compat_error
+            {
+                if err_type.is_some()
+                    || err_message.is_some()
+                    || (converted_status == StatusCode::TOO_MANY_REQUESTS
+                        && parts.headers.get(RETRY_AFTER).is_none()
+                        && err_retry_after.is_some())
+                {
+                    o.emit_lifecycle(
+                        cc_lb_lifecycle::LifecycleEvent::RequestLogUpstreamErrorObserved {
+                            event_id: o.event_id().to_owned(),
+                            error_type: err_type.unwrap_or_default(),
+                            error_message: err_message.unwrap_or_default(),
+                            upstream_error_code: err_code,
+                            retry_after: (converted_status == StatusCode::TOO_MANY_REQUESTS
+                                && parts.headers.get(RETRY_AFTER).is_none())
+                            .then_some(err_retry_after)
+                            .flatten(),
+                        },
+                    );
+                }
+                let code = if converted_status.is_client_error() {
+                    UpstreamErrorCode::Upstream4xx
+                } else if converted_status.is_server_error() {
+                    UpstreamErrorCode::Upstream5xx
+                } else {
+                    UpstreamErrorCode::StreamError
                 };
                 o.set_upstream_error(client_status, code);
             } else {
@@ -8706,6 +9352,7 @@ impl Lifecycle {
                     DispatchError::BulkheadFull { .. } => "bulkhead_full",
                     DispatchError::InvalidUri { .. } => "invalid_uri",
                     DispatchError::RequestBuild { .. } => "request_build",
+                    DispatchError::Connect { .. } => "connect",
                     DispatchError::Transport { .. } => "transport",
                 },
             );
@@ -8781,6 +9428,9 @@ impl Lifecycle {
         keepalive_completion: Option<crate::cache_keepalive::LifecycleKeepaliveContext>,
         dispatch_started: Instant,
         dispatch_unix_secs: u64,
+        mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
+        attempt_rl_epoch: u64,
+        overload_already_recorded: bool,
     ) -> Response<Body> {
         let (mut parts, mut body) = response.into_parts();
         let upstream_has_content_length = parts.headers.contains_key(CONTENT_LENGTH);
@@ -8949,6 +9599,27 @@ impl Lifecycle {
         .with_response_accounting_guard(response_accounting_guard)
         .with_keepalive_completion(keepalive, keepalive_completion);
         let completion_observer = Arc::clone(&self.completion_observer);
+        let mut health_recorded = overload_already_recorded;
+        let mut stream_overload_recorded = overload_already_recorded;
+        if !health_recorded && (status == StatusCode::SERVICE_UNAVAILABLE || status.as_u16() == 529)
+        {
+            let now_unix_secs = i64::try_from(unix_secs(affinity_clock.now())).unwrap_or(i64::MAX);
+            let retry_after = crate::error_envelope::parse_retry_after_from_headers(
+                &parts.headers,
+                now_unix_secs,
+            );
+            finish_stream_overload(
+                &self.availability,
+                response_affinity_context.upstream_id,
+                &mut probe_guard,
+                &mut health_recorded,
+                retry_after,
+                crate::upstream_health::HealthDegradationReason::Overload,
+            );
+            stream_overload_recorded = true;
+        }
+        let availability = Arc::clone(&self.availability);
+        let health_upstream_id = response_affinity_context.upstream_id;
         let explicit_non_sse_non_json = parts.headers.contains_key(CONTENT_TYPE)
             && !upstream_is_sse
             && !has_json_content_type(&parts.headers);
@@ -9004,6 +9675,9 @@ impl Lifecycle {
             let mut usage_decoder = usage_decoder;
             let mut upstream_diagnostics = upstream_diagnostics;
             let mut batch_index = 0_u64;
+            let mut probe_guard = probe_guard;
+            let mut health_recorded = health_recorded;
+            let mut stream_overload_recorded = stream_overload_recorded;
             let mut buffer = BytesMut::new();
             let precomputed_usage_present = response_affinity_context.precomputed_usage.is_some();
             let mut usage = response_affinity_context
@@ -9544,6 +10218,50 @@ impl Lifecycle {
                                             );
                                         }
                                     }
+                                    if !stream_overload_recorded
+                                        && let Ok(Some(event_value)) = parsed_event.value()
+                                    {
+                                        let now_unix_secs = i64::try_from(unix_secs(
+                                            affinity_clock.now(),
+                                        ))
+                                        .unwrap_or(i64::MAX);
+                                        let classified =
+                                            crate::error_envelope::classify_provider_error(
+                                                event_value,
+                                                status.as_u16(),
+                                                Some(now_unix_secs),
+                                            );
+                                        if classified.is_overload {
+                                            record_stream_sse_overload(
+                                                &availability,
+                                                health_upstream_id,
+                                                &mut probe_guard,
+                                                &mut health_recorded,
+                                                &mut stream_overload_recorded,
+                                                classified.retry_after,
+                                            );
+                                        }
+                                    }
+                                }
+                                if !health_recorded
+                                    && !provider_error_in_event
+                                    && !stream_provider_error_seen
+                                    && status.is_success()
+                                    && parsed_event.value().ok().flatten().is_some_and(
+                                        |event_value| {
+                                            crate::openai_compat::response::classify_early_event(
+                                                event_value,
+                                            ) == crate::openai_compat::response::EarlyEvent::Output
+                                        },
+                                    )
+                                {
+                                    finish_stream_success(
+                                        &availability,
+                                        health_upstream_id,
+                                        &mut probe_guard,
+                                        &mut health_recorded,
+                                        attempt_rl_epoch,
+                                    );
                                 }
                                 if !downstream_drop_guard.has_abnormal_stop()
                                     && let Some(stop) =
@@ -10714,6 +11432,47 @@ impl Lifecycle {
                                         );
                                     }
                                 }
+                                if !stream_overload_recorded
+                                    && let Ok(Some(event_value)) = parsed_event.value()
+                                {
+                                    let now_unix_secs =
+                                        i64::try_from(unix_secs(affinity_clock.now()))
+                                            .unwrap_or(i64::MAX);
+                                    let classified =
+                                        crate::error_envelope::classify_provider_error(
+                                            event_value,
+                                            status.as_u16(),
+                                            Some(now_unix_secs),
+                                        );
+                                    if classified.is_overload {
+                                        record_stream_sse_overload(
+                                            &availability,
+                                            health_upstream_id,
+                                            &mut probe_guard,
+                                            &mut health_recorded,
+                                            &mut stream_overload_recorded,
+                                            classified.retry_after,
+                                        );
+                                    }
+                                }
+                            }
+                            if !health_recorded
+                                && !provider_error_in_event
+                                && !stream_provider_error_seen
+                                && status.is_success()
+                                && parsed_event.value().ok().flatten().is_some_and(|event_value| {
+                                    crate::openai_compat::response::classify_early_event(
+                                        event_value,
+                                    ) == crate::openai_compat::response::EarlyEvent::Output
+                                })
+                            {
+                                finish_stream_success(
+                                    &availability,
+                                    health_upstream_id,
+                                    &mut probe_guard,
+                                    &mut health_recorded,
+                                    attempt_rl_epoch,
+                                );
                             }
                             if !downstream_drop_guard.has_abnormal_stop()
                                 && let Some(stop) =
@@ -11332,6 +12091,21 @@ impl Lifecycle {
                 );
             if sse_clean_terminal {
                 downstream_drop_guard.mark_upstream_terminal();
+                if !health_recorded
+                    && !stream_provider_error_seen
+                    && stream_upstream_error.is_none()
+                    && stream_transform_error.is_none()
+                    && stream_affinity_error.is_none()
+                    && status.is_success()
+                {
+                    finish_stream_success(
+                        &availability,
+                        health_upstream_id,
+                        &mut probe_guard,
+                        &mut health_recorded,
+                        attempt_rl_epoch,
+                    );
+                }
             }
             if stream_affinity_error.is_none()
                 && stream_upstream_error.is_none()
@@ -11662,6 +12436,92 @@ fn record_stream_session_hint_once(
         );
     }
     *recorded = true;
+}
+
+fn finish_stream_overload(
+    availability: &crate::upstream_health::UpstreamAvailability,
+    upstream_id: Uuid,
+    probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+    health_recorded: &mut bool,
+    retry_after: Option<Duration>,
+    reason: crate::upstream_health::HealthDegradationReason,
+) {
+    if *health_recorded {
+        return;
+    }
+    *health_recorded = true;
+    if let Some(guard) = probe_guard.take() {
+        guard.record_overload(retry_after, reason);
+    } else {
+        availability.record_overload(upstream_id, retry_after, reason);
+    }
+}
+
+fn record_stream_sse_overload(
+    availability: &crate::upstream_health::UpstreamAvailability,
+    upstream_id: Uuid,
+    probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+    health_recorded: &mut bool,
+    stream_overload_recorded: &mut bool,
+    retry_after: Option<Duration>,
+) {
+    if *stream_overload_recorded {
+        return;
+    }
+    *stream_overload_recorded = true;
+    if !*health_recorded {
+        finish_stream_overload(
+            availability,
+            upstream_id,
+            probe_guard,
+            health_recorded,
+            retry_after,
+            crate::upstream_health::HealthDegradationReason::Overload,
+        );
+    } else {
+        availability.record_overload(
+            upstream_id,
+            retry_after,
+            crate::upstream_health::HealthDegradationReason::Overload,
+        );
+    }
+}
+
+fn finish_stream_success(
+    availability: &crate::upstream_health::UpstreamAvailability,
+    upstream_id: Uuid,
+    probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+    health_recorded: &mut bool,
+    observed_rate_limit_epoch: u64,
+) {
+    if *health_recorded {
+        return;
+    }
+    *health_recorded = true;
+    if let Some(guard) = probe_guard.take() {
+        guard.record_success();
+    } else {
+        availability.record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
+    }
+}
+
+/// Evaluates router filters individually in Panic Mode least-degraded order so
+/// narrowing filters (such as subscription preference) preserve the least-degraded winner.
+fn run_panic_filter_pipeline(
+    filters: &[Arc<dyn FilterPlugin>],
+    ctx: &RequestContext,
+    principal: &cc_lb_domain::Principal,
+    ranked_candidates: Vec<cc_lb_domain::UpstreamCandidate>,
+) -> crate::lifecycle::routing::FilterPipelineResult {
+    let mut last_result: Option<crate::lifecycle::routing::FilterPipelineResult> = None;
+    for candidate in ranked_candidates {
+        let res = execute_filter_pipeline(filters, ctx, principal, vec![candidate]);
+        if res.failure.is_none() && !res.candidates.is_empty() {
+            return res;
+        }
+        last_result = Some(res);
+    }
+    last_result.unwrap_or_else(|| execute_filter_pipeline(filters, ctx, principal, Vec::new()))
 }
 
 fn collect_provider_session_hint_keys(

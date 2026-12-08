@@ -498,9 +498,16 @@ where
     })?;
 
     let response = client.request(request).await.map_err(|source| {
-        record_dispatch_failure(&span, "transport");
-        DispatchError::Transport {
-            source: Box::new(source),
+        if source.is_connect() {
+            record_dispatch_failure(&span, "connect");
+            DispatchError::Connect {
+                source: Box::new(source),
+            }
+        } else {
+            record_dispatch_failure(&span, "transport");
+            DispatchError::Transport {
+                source: Box::new(source),
+            }
         }
     })?;
     crate::request_timing::finalize_connection_reused_if_unset();

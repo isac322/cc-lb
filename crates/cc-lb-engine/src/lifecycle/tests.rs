@@ -2860,6 +2860,9 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         None,
         dispatch_started,
         dispatch_unix_secs,
+        None,
+        0,
+        false,
     );
     let mut body = response.into_body();
     let frame = tokio::time::timeout(Duration::from_secs(1), body.frame())
@@ -2901,6 +2904,10 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
             None,
             dispatch_started,
             dispatch_unix_secs,
+            None,
+            0,
+            None,
+            false,
         )
         .await;
     assert_eq!(response.into_body().collect().await?.to_bytes(), BUFFERED);

@@ -6,8 +6,224 @@ use cc_lb_provider_xai::error::{
     XaiErrorFields, is_xai_invalid_api_key_fields, is_xai_spending_limit_code,
     parse_xai_flat_error_value,
 };
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 use serde_json::Value;
+use std::time::Duration;
+
+pub(crate) const MAX_RETRY_AFTER_DURATION: Duration = Duration::from_secs(18_000);
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct ClassifiedProviderError {
+    pub(crate) status: u16,
+    pub(crate) public_type: String,
+    pub(crate) native_code: Option<String>,
+    pub(crate) message: Option<String>,
+    pub(crate) param: Option<String>,
+    pub(crate) retry_after: Option<Duration>,
+    pub(crate) is_overload: bool,
+}
+
+pub(crate) fn is_overload_error_identifier(value: &str) -> bool {
+    matches!(
+        value.to_ascii_lowercase().as_str(),
+        "server_is_overloaded" | "service_unavailable_error" | "overloaded_error" | "unavailable"
+    )
+}
+
+fn non_empty_pointer_str<'a>(value: &'a Value, pointer: &str) -> Option<&'a str> {
+    value
+        .pointer(pointer)
+        .and_then(Value::as_str)
+        .filter(|text| !text.is_empty())
+}
+
+fn parse_retry_after_header_value(raw: &str, now_unix_secs: i64) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 256 {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return (secs > 0).then(|| Duration::from_secs(secs).min(MAX_RETRY_AFTER_DURATION));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(trimmed) {
+        let delta = dt.timestamp().saturating_sub(now_unix_secs);
+        if delta > 0 {
+            return Some(Duration::from_secs(delta as u64).min(MAX_RETRY_AFTER_DURATION));
+        }
+    }
+    None
+}
+
+pub fn parse_retry_after_from_headers(headers: &HeaderMap, now_unix_secs: i64) -> Option<Duration> {
+    if let Some(ms_raw) = headers
+        .get("retry-after-ms")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        && let Ok(ms) = ms_raw.parse::<u64>()
+        && ms > 0
+    {
+        return Some(Duration::from_millis(ms).min(MAX_RETRY_AFTER_DURATION));
+    }
+    headers
+        .get(http::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| parse_retry_after_header_value(raw, now_unix_secs))
+}
+
+pub(crate) fn parse_retry_after_from_event(event: &Value, now_unix_secs: i64) -> Option<Duration> {
+    for ptr in [
+        "/error/headers/retry-after-ms",
+        "/response/error/headers/retry-after-ms",
+        "/headers/retry-after-ms",
+    ] {
+        if let Some(val) = event.pointer(ptr) {
+            let ms = val
+                .as_u64()
+                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<u64>().ok()));
+            if let Some(ms) = ms
+                && ms > 0
+            {
+                return Some(Duration::from_millis(ms).min(MAX_RETRY_AFTER_DURATION));
+            }
+        }
+    }
+    for ptr in [
+        "/error/headers/retry-after",
+        "/response/error/headers/retry-after",
+        "/headers/retry-after",
+        "/error/retry_after_seconds",
+        "/response/error/retry_after_seconds",
+        "/error/retry_after",
+        "/response/error/retry_after",
+    ] {
+        if let Some(val) = event.pointer(ptr) {
+            if let Some(secs) = val.as_u64()
+                && secs > 0
+            {
+                return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER_DURATION));
+            }
+            if let Some(raw) = val.as_str()
+                && let Some(dur) = parse_retry_after_header_value(raw, now_unix_secs)
+            {
+                return Some(dur);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn classify_provider_error(
+    event: &Value,
+    default_status: u16,
+    now_unix_secs: Option<i64>,
+) -> ClassifiedProviderError {
+    let error_type = non_empty_pointer_str(event, "/response/error/type")
+        .or_else(|| non_empty_pointer_str(event, "/error/type"))
+        .or_else(|| non_empty_pointer_str(event, "/code"));
+    let native_code = non_empty_pointer_str(event, "/response/error/code")
+        .or_else(|| non_empty_pointer_str(event, "/response/error/type"))
+        .or_else(|| non_empty_pointer_str(event, "/error/code"))
+        .or_else(|| non_empty_pointer_str(event, "/error/type"))
+        .or_else(|| non_empty_pointer_str(event, "/code"))
+        .map(str::to_owned);
+    let code_lower = native_code
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let type_lower = error_type.unwrap_or_default().to_ascii_lowercase();
+
+    let explicit_status = event
+        .get("status")
+        .or_else(|| event.pointer("/error/status"))
+        .or_else(|| event.pointer("/response/error/status"))
+        .and_then(Value::as_u64)
+        .and_then(|value| u16::try_from(value).ok())
+        .filter(|&code| (400..=599).contains(&code));
+
+    let overload_identifier =
+        is_overload_error_identifier(&code_lower) || is_overload_error_identifier(&type_lower);
+    let status = explicit_status.unwrap_or_else(|| {
+        if overload_identifier {
+            503
+        } else if matches!(
+            code_lower.as_str(),
+            "rate_limit_exceeded"
+                | "rate_limit_error"
+                | "usage_limit_reached"
+                | "usage_limit_exceeded"
+                | "resource-exhausted"
+                | "too-many-requests"
+        ) || matches!(
+            type_lower.as_str(),
+            "rate_limit_error"
+                | "usage_limit_reached"
+                | "usage_limit_exceeded"
+                | "resource-exhausted"
+                | "too-many-requests"
+        ) || code_lower.contains("rate_limit")
+            || code_lower.contains("usage_limit")
+            || code_lower.contains("quota")
+        {
+            429
+        } else if matches!(
+            code_lower.as_str(),
+            "spending-limit" | "personal-team-blocked:spending-limit"
+        ) || matches!(
+            type_lower.as_str(),
+            "spending-limit" | "personal-team-blocked:spending-limit"
+        ) {
+            403
+        } else if matches!(
+            code_lower.as_str(),
+            "context_length_exceeded" | "invalid_request_error" | "invalid-argument"
+        ) || matches!(
+            type_lower.as_str(),
+            "invalid_request_error" | "invalid-argument"
+        ) {
+            400
+        } else {
+            default_status
+        }
+    });
+
+    let is_overload = overload_identifier || matches!(status, 503 | 529);
+    let public_type = if status == 400 {
+        "invalid_request_error".to_owned()
+    } else if status == 429 {
+        "rate_limit_error".to_owned()
+    } else if is_overload {
+        match error_type {
+            Some(t) if is_overload_error_identifier(t) => t.to_owned(),
+            _ => "service_unavailable_error".to_owned(),
+        }
+    } else {
+        "server_error".to_owned()
+    };
+
+    let message = non_empty_pointer_str(event, "/response/error/message")
+        .or_else(|| non_empty_pointer_str(event, "/error/message"))
+        .or_else(|| non_empty_pointer_str(event, "/error"))
+        .or_else(|| non_empty_pointer_str(event, "/message"))
+        .map(str::to_owned);
+    let param = non_empty_pointer_str(event, "/response/error/param")
+        .or_else(|| non_empty_pointer_str(event, "/error/param"))
+        .or_else(|| non_empty_pointer_str(event, "/param"))
+        .map(str::to_owned);
+    let retry_after = parse_retry_after_from_event(
+        event,
+        now_unix_secs.unwrap_or_else(|| chrono::Utc::now().timestamp()),
+    );
+
+    ClassifiedProviderError {
+        status,
+        public_type,
+        native_code,
+        message,
+        param,
+        retry_after,
+        is_overload,
+    }
+}
 
 /// Extracted raw error fields prior to caller-specific bounding and secret scrubbing.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]

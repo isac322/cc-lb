@@ -108,6 +108,7 @@ pub(super) struct WsProviderConnection {
     task: Option<JoinHandle<()>>,
     lane: Option<String>,
     _bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    _probe_guard: Option<cc_lb_engine::ProbeGuard>,
 }
 
 impl Drop for WsProviderConnection {
@@ -155,22 +156,51 @@ pub(super) struct WsConnectTimings {
     pub(super) connect_ms: Option<u64>,
 }
 
-fn acquire_websocket_breaker_permit(
+fn acquire_websocket_availability_permit(
     state: &ProxyState,
     upstream_id: uuid::Uuid,
-) -> Result<cc_lb_engine::Permit, WebSocketError> {
-    let breaker = state.breaker_registry.breaker(
-        websocket_breaker_key(upstream_id),
-        state.breaker_config,
-        state.clock.clone(),
-    );
-    breaker.permit().map_err(|_| {
-        WebSocketError::new(
-            502,
-            "upstream_unavailable",
-            "provider WebSocket connection is unavailable",
-        )
-    })
+) -> Result<Option<cc_lb_engine::ProbeGuard>, WebSocketError> {
+    acquire_websocket_availability_permit_with_panic(state, upstream_id, false)
+}
+
+fn acquire_websocket_availability_permit_with_panic(
+    state: &ProxyState,
+    upstream_id: uuid::Uuid,
+    allow_degraded_panic: bool,
+) -> Result<Option<cc_lb_engine::ProbeGuard>, WebSocketError> {
+    let availability = state.lifecycle.upstream_availability();
+    if availability.is_fast_all_healthy() {
+        return Ok(None);
+    }
+    let now_ms =
+        u64::try_from(cc_lb_clock::unix_millis(availability.clock().now())).unwrap_or(u64::MAX);
+    match availability.classify_lane_a(upstream_id, now_ms) {
+        cc_lb_engine::CandidateHealth::Healthy => Ok(None),
+        cc_lb_engine::CandidateHealth::ProbeReady => {
+            if let Some(guard) = availability.try_begin_probe(upstream_id) {
+                Ok(Some(guard))
+            } else if allow_degraded_panic {
+                Ok(None)
+            } else {
+                Err(WebSocketError::new(
+                    502,
+                    "upstream_unavailable",
+                    "provider WebSocket connection is unavailable",
+                ))
+            }
+        }
+        cc_lb_engine::CandidateHealth::Degraded { .. } => {
+            if allow_degraded_panic {
+                Ok(None)
+            } else {
+                Err(WebSocketError::new(
+                    502,
+                    "upstream_unavailable",
+                    "provider WebSocket connection is unavailable",
+                ))
+            }
+        }
+    }
 }
 
 pub(super) const DEFAULT_WS_PROVIDER_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -193,20 +223,30 @@ pub(super) async fn connect_provider_websocket(
     ),
     WebSocketError,
 > {
-    let permit = acquire_websocket_breaker_permit(state, upstream_id)?;
-    connect_provider_websocket_with_permit(
-        permit,
-        state.body_caps.messages,
-        state.dns_resolver.clone(),
-        request,
-        bulkhead_guard,
-        DEFAULT_WS_PROVIDER_CONNECT_TIMEOUT.min(state.upstream_connect_timeout),
-    )
-    .await
+    let probe_guard = acquire_websocket_availability_permit(state, upstream_id)?;
+    let (stream, headers, bulkhead_guard, timings, probe_guard) =
+        connect_provider_websocket_with_permit(
+            upstream_id,
+            state.lifecycle.upstream_availability(),
+            probe_guard,
+            state.body_caps.messages,
+            state.dns_resolver.clone(),
+            request,
+            bulkhead_guard,
+            DEFAULT_WS_PROVIDER_CONNECT_TIMEOUT.min(state.upstream_connect_timeout),
+        )
+        .await?;
+    if let Some(guard) = probe_guard {
+        guard.record_success();
+    }
+    Ok((stream, headers, bulkhead_guard, timings))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn connect_provider_websocket_with_permit(
-    permit: cc_lb_engine::Permit,
+    upstream_id: uuid::Uuid,
+    availability: &cc_lb_engine::UpstreamAvailability,
+    probe_guard: Option<cc_lb_engine::ProbeGuard>,
     message_cap: usize,
     dns_resolver: cc_lb_engine::MetricDnsResolver,
     request: http::Request<()>,
@@ -218,11 +258,12 @@ async fn connect_provider_websocket_with_permit(
         HeaderMap,
         cc_lb_engine::OwnedBulkheadGuard,
         WsConnectTimings,
+        Option<cc_lb_engine::ProbeGuard>,
     ),
     WebSocketError,
 > {
     let Some(host) = request.uri().host().map(str::to_owned) else {
-        drop(permit);
+        drop(probe_guard);
         return Err(WebSocketError::new(
             502,
             "upstream_unavailable",
@@ -238,7 +279,7 @@ async fn connect_provider_websocket_with_permit(
     });
     let ws_config = responses_websocket_config(message_cap);
     let Some(dial_deadline) = tokio::time::Instant::now().checked_add(connect_timeout) else {
-        drop(permit);
+        drop(probe_guard);
         return Err(WebSocketError::new(
             502,
             "upstream_unavailable",
@@ -294,27 +335,40 @@ async fn connect_provider_websocket_with_permit(
     match result {
         Ok(Ok((stream, response, connect_timings))) => {
             let (response_parts, _) = response.into_parts();
-            permit.record_success();
             Ok((
                 stream,
                 response_parts.headers,
                 bulkhead_guard,
                 connect_timings,
+                probe_guard,
             ))
         }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Http(response))) => {
+            let retry_after = cc_lb_engine::parse_retry_after_from_headers(
+                response.headers(),
+                cc_lb_clock::unix_secs(availability.clock().now()) as i64,
+            );
             let error = provider_websocket_error_from_http(*response);
             if (500..=599).contains(&error.status) {
-                permit.record_failure();
-            } else if error.status == 429 {
-                drop(permit);
+                if let Some(guard) = probe_guard {
+                    guard.record_overload(
+                        retry_after,
+                        cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                    );
+                } else {
+                    availability.record_overload(
+                        upstream_id,
+                        retry_after,
+                        cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                    );
+                }
             } else {
-                permit.record_success();
+                drop(probe_guard);
             }
             Err(error)
         }
         Ok(Err(tokio_tungstenite::tungstenite::Error::Url(_))) => {
-            drop(permit);
+            drop(probe_guard);
             Err(WebSocketError::new(
                 502,
                 "upstream_unavailable",
@@ -322,7 +376,15 @@ async fn connect_provider_websocket_with_permit(
             ))
         }
         Ok(Err(_)) => {
-            permit.record_failure();
+            if let Some(guard) = probe_guard {
+                guard.record_overload(None, cc_lb_engine::HealthDegradationReason::ConnectFailed);
+            } else {
+                availability.record_overload(
+                    upstream_id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::ConnectFailed,
+                );
+            }
             Err(WebSocketError::new(
                 502,
                 "upstream_unavailable",
@@ -330,7 +392,18 @@ async fn connect_provider_websocket_with_permit(
             ))
         }
         Err(_) => {
-            permit.record_failure();
+            if let Some(guard) = probe_guard {
+                guard.record_overload(
+                    None,
+                    cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                );
+            } else {
+                availability.record_overload(
+                    upstream_id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::WsHandshakeError,
+                );
+            }
             Err(WebSocketError::new(
                 504,
                 "upstream_unavailable",
@@ -832,6 +905,7 @@ struct PendingConnect {
 struct ConnectedAttempt {
     upstream: UpstreamWsStream,
     bulkhead_guard: cc_lb_engine::OwnedBulkheadGuard,
+    probe_guard: Option<cc_lb_engine::ProbeGuard>,
     upstream_id: uuid::Uuid,
     upstream_name: String,
     lane: Option<String>,
@@ -1409,8 +1483,27 @@ async fn advance_one_dispatch(
             ));
             continue;
         }
-        // Skip open circuit breakers without burning a retry slot or bulkhead/signing work.
-        let permit = match acquire_websocket_breaker_permit(state, candidate.upstream_id) {
+        let allow_degraded_panic = !pending.dispatch.has_explicit_affinity
+            && pending.attempts == 0
+            && !pending.remaining.is_empty()
+            && !state
+                .lifecycle
+                .upstream_availability()
+                .is_fast_all_healthy()
+            && {
+                let availability = state.lifecycle.upstream_availability();
+                let now_ms = u64::try_from(cc_lb_clock::unix_millis(availability.clock().now()))
+                    .unwrap_or(u64::MAX);
+                pending
+                    .remaining
+                    .iter()
+                    .all(|rem| availability.is_candidate_degraded(rem.upstream_id, now_ms))
+            };
+        let permit = match acquire_websocket_availability_permit_with_panic(
+            state,
+            candidate.upstream_id,
+            allow_degraded_panic,
+        ) {
             Ok(permit) => permit,
             Err(error) => {
                 pending.attempted_upstreams.insert(candidate.upstream_id);
@@ -1620,6 +1713,8 @@ async fn advance_one_dispatch(
                 };
             }
             let result = connect_provider_websocket_with_permit(
+                upstream_id,
+                state.lifecycle.upstream_availability(),
                 permit,
                 state.body_caps.messages,
                 state.dns_resolver.clone(),
@@ -1633,21 +1728,25 @@ async fn advance_one_dispatch(
                 contacted_upstream: true,
             })
             .map(
-                |(upstream, _headers, bulkhead_guard, connect_timings)| ConnectedAttempt {
-                    upstream,
-                    bulkhead_guard,
-                    upstream_id,
-                    upstream_name,
-                    lane,
-                    signer: signed.signer,
-                    prepare_signer_ms: signed.prepare_signer_ms,
-                    sign_ms: signed.sign_ms,
-                    dispatch_timings: cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
-                        connection_reused: Some(false),
-                        bulkhead_wait_ms: Some(bulkhead_wait_ms),
-                        dns_ms: connect_timings.dns_ms,
-                        connect_ms: connect_timings.connect_ms,
-                    },
+                |(upstream, _headers, bulkhead_guard, connect_timings, probe_guard)| {
+                    ConnectedAttempt {
+                        upstream,
+                        bulkhead_guard,
+                        probe_guard,
+                        upstream_id,
+                        upstream_name,
+                        lane,
+                        signer: signed.signer,
+                        prepare_signer_ms: signed.prepare_signer_ms,
+                        sign_ms: signed.sign_ms,
+                        dispatch_timings:
+                            cc_lb_engine::responses_websocket::ResponsesDispatchTimings {
+                                connection_reused: Some(false),
+                                bulkhead_wait_ms: Some(bulkhead_wait_ms),
+                                dns_ms: connect_timings.dns_ms,
+                                connect_ms: connect_timings.connect_ms,
+                            },
+                    }
                 },
             );
             ConnectAttemptOutcome {
@@ -1824,6 +1923,7 @@ async fn handle_connect_outcome(
                                     sink,
                                     task: None,
                                     _bulkhead_guard: attempt.bulkhead_guard,
+                                    _probe_guard: attempt.probe_guard,
                                 },
                             );
                             let reader_task = spawn_responses_provider_reader(
@@ -2307,6 +2407,11 @@ async fn handle_ws_provider_event(
                     }
                     for retire_id in result.retire_connections {
                         connections.remove(&retire_id);
+                    }
+                    if !gateway.connection_has_active_turn(connection_id)
+                        && let Some(conn) = connections.get_mut(&connection_id)
+                    {
+                        conn._probe_guard.take();
                     }
                     dispatches.extend(result.dispatches);
                 }
@@ -3625,6 +3730,7 @@ mod tests {
                 task: None,
                 lane: Some("pinned-lane".to_owned()),
                 _bulkhead_guard: bulkhead,
+                _probe_guard: None,
             },
         );
 
@@ -3750,6 +3856,7 @@ mod tests {
                 task: None,
                 lane: None,
                 _bulkhead_guard: bulkhead,
+                _probe_guard: None,
             },
         )]);
         let (mut downstream_sink, mut client, sink_server) = spawn_test_downstream_sink().await;
@@ -4394,6 +4501,7 @@ mod tests {
                 task: None,
                 lane: None,
                 _bulkhead_guard: bulkhead,
+                _probe_guard: None,
             }
         }
         let mut connections = HashMap::new();
@@ -4720,6 +4828,7 @@ mod tests {
             task: None,
             lane: None,
             _bulkhead_guard: bulkhead,
+            _probe_guard: None,
         }
     }
 
@@ -6482,15 +6591,14 @@ mod tests {
             .await;
             let auth = state.lifecycle.authenticate(&headers).await.unwrap();
 
-            let breaker_c = state.breaker_registry.breaker(
-                websocket_breaker_key(up_c.id),
-                state.breaker_config,
-                state.clock.clone(),
-            );
-            for _ in 0..state.breaker_config.failures_to_open {
-                breaker_c.permit().unwrap().record_failure();
+            for _ in 0..3 {
+                state.lifecycle.record_upstream_overload(
+                    up_c.id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::Overload,
+                );
             }
-            assert!(acquire_websocket_breaker_permit(&state, up_c.id).is_err());
+            assert!(acquire_websocket_availability_permit(&state, up_c.id).is_err());
 
             let mut gateway = ResponsesWebSocketGateway::new(
                 state.lifecycle.clone(),
@@ -6615,16 +6723,6 @@ mod tests {
             )
             .await;
 
-            let breaker_b = state.breaker_registry.breaker(
-                websocket_breaker_key(up_b.id),
-                state.breaker_config,
-                state.clock.clone(),
-            );
-            for _ in 0..state.breaker_config.failures_to_open {
-                breaker_b.permit().unwrap().record_failure();
-            }
-            assert!(acquire_websocket_breaker_permit(&state, up_b.id).is_err());
-
             let mut headers = HeaderMap::new();
             headers.insert(
                 "x-api-key",
@@ -6659,6 +6757,14 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec![up_a.id, up_b.id]
             );
+            for _ in 0..3 {
+                state.lifecycle.record_upstream_overload(
+                    up_b.id,
+                    None,
+                    cc_lb_engine::HealthDegradationReason::Overload,
+                );
+            }
+            assert!(acquire_websocket_availability_permit(&state, up_b.id).is_err());
             gateway.assign_connection(t_a.turn_id, 1, up_a.id, "api-a");
             gateway.commit_send_attempt(t_a.turn_id);
             gateway.sent(t_a.turn_id);

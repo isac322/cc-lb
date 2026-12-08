@@ -1916,7 +1916,7 @@ async fn failover_signer_build_failure_does_not_inherit_prior_attempt()
 }
 
 #[tokio::test]
-async fn no_failover_on_400_5xx_529_transport() {
+async fn no_failover_on_400_500_transport() {
     let cases = [
         (
             Reply::Status(StatusCode::BAD_REQUEST),
@@ -1925,10 +1925,6 @@ async fn no_failover_on_400_5xx_529_transport() {
         (
             Reply::Status(StatusCode::INTERNAL_SERVER_ERROR),
             StatusCode::INTERNAL_SERVER_ERROR,
-        ),
-        (
-            Reply::Status(StatusCode::from_u16(529).expect("529 is a valid status")),
-            StatusCode::from_u16(529).expect("529 is a valid status"),
         ),
         (Reply::Transport, StatusCode::BAD_GATEWAY),
     ];
@@ -1943,6 +1939,21 @@ async fn no_failover_on_400_5xx_529_transport() {
         assert_eq!(status, expected_status);
         assert_eq!(fixture.hosts(), vec![host("oauth")]);
     }
+}
+
+#[tokio::test]
+async fn failover_on_529_overloaded_status() {
+    let fixture = Fixture::new(vec![
+        oauth(1, "oauth").replies(vec![Reply::Status(
+            StatusCode::from_u16(529).expect("529 is a valid status"),
+        )]),
+        api_key(2, "key"),
+    ]);
+
+    let (status, _body) = fixture.send().await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(fixture.hosts(), vec![host("oauth"), host("key")]);
 }
 
 #[derive(Default)]

@@ -907,6 +907,8 @@ pub enum AdminAuthProviderConfig {
 pub struct CircuitBreakerConfig {
     #[serde(default = "default_failures_to_open")]
     pub failures_to_open: u32,
+    /// Deprecated legacy rolling-window field kept for config compatibility.
+    /// Upstream health isolation now uses sequential Bernoulli CUSUM detection.
     #[serde(default = "default_breaker_window_secs")]
     pub window_secs: u64,
     #[serde(default = "default_half_open_after_secs")]
@@ -916,7 +918,7 @@ pub struct CircuitBreakerConfig {
 impl Default for CircuitBreakerConfig {
     fn default() -> Self {
         Self {
-            failures_to_open: 5,
+            failures_to_open: 3,
             window_secs: 10,
             half_open_after_secs: 30,
         }

@@ -585,7 +585,7 @@ def config_text(
             f"token_env = {toml_string(TOKEN_ENV)}",
             "",
             "[circuit_breaker]",
-            "failures_to_open = 5",
+            "failures_to_open = 3",
             "window_secs = 10",
             "half_open_after_secs = 30",
         ]

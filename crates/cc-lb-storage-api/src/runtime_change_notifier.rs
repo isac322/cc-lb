@@ -19,13 +19,14 @@ pub enum ChangeChannel {
     PluginRegistry,
     PluginChain,
     UpstreamRateLimit,
+    UpstreamHealth,
     SubscriptionQuota,
     Federation,
     FederationSigningKey,
 }
 
 impl ChangeChannel {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Upstream,
         Self::Principal,
         Self::ManagedKey,
@@ -33,6 +34,7 @@ impl ChangeChannel {
         Self::PluginRegistry,
         Self::PluginChain,
         Self::UpstreamRateLimit,
+        Self::UpstreamHealth,
         Self::SubscriptionQuota,
         Self::Federation,
         Self::FederationSigningKey,
@@ -47,6 +49,7 @@ impl ChangeChannel {
             Self::PluginRegistry => "cclb_plugin_changed",
             Self::PluginChain => "cclb_plugin_chain_changed",
             Self::UpstreamRateLimit => "cclb_upstream_rate_limit_changed",
+            Self::UpstreamHealth => "cclb_upstream_health_changed",
             Self::SubscriptionQuota => "cclb_subscription_quota_changed",
             Self::Federation => "cclb_federation_changed",
             Self::FederationSigningKey => "cclb_federation_signing_key_changed",
@@ -62,6 +65,7 @@ impl ChangeChannel {
             "cclb_plugin_changed" => Some(Self::PluginRegistry),
             "cclb_plugin_chain_changed" => Some(Self::PluginChain),
             "cclb_upstream_rate_limit_changed" => Some(Self::UpstreamRateLimit),
+            "cclb_upstream_health_changed" => Some(Self::UpstreamHealth),
             "cclb_subscription_quota_changed" => Some(Self::SubscriptionQuota),
             "cclb_federation_changed" => Some(Self::Federation),
             "cclb_federation_signing_key_changed" => Some(Self::FederationSigningKey),

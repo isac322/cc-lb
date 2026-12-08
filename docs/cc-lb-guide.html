@@ -350,9 +350,9 @@ id = "quickstart"
 token_env = "CC_LB_ADMIN_TOKEN"
 
 [circuit_breaker]
-failures_to_open     = 5
-window_secs          = 10
+failures_to_open     = 3
 half_open_after_secs = 30
+# window_secs is deprecated (Bernoulli CUSUM detection replaced fixed rolling windows)
 
 [bulkhead]
 max_conns_per_upstream  = 50
@@ -1078,8 +1078,7 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
     toml += 'token_env = "CC_LB_ADMIN_TOKEN"\n\n';
 
     toml += '[circuit_breaker]\n';
-    toml += 'failures_to_open     = 5\n';
-    toml += 'window_secs          = 10\n';
+    toml += 'failures_to_open     = 3\n';
     toml += 'half_open_after_secs = 30\n\n';
 
     toml += '[bulkhead]\n';

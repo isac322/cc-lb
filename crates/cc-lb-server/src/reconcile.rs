@@ -47,6 +47,8 @@ pub struct Reconciler {
     pub gemini_config: Option<cc_lb_config::GeminiOAuthConfig>,
     pub antigravity_config: Option<cc_lb_config::AntigravityOAuthConfig>,
     pub plugin_scope: DynamicViewPluginScope,
+    pub upstream_health_store: Option<Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>>,
+    pub upstream_availability: Option<Arc<cc_lb_engine::UpstreamAvailability>>,
     transient_plugin_retry: Mutex<TransientPluginRetryState>,
 }
 
@@ -86,8 +88,20 @@ impl Reconciler {
             gemini_config,
             antigravity_config,
             plugin_scope: DynamicViewPluginScope::All,
+            upstream_health_store: None,
+            upstream_availability: None,
             transient_plugin_retry: Mutex::new(TransientPluginRetryState::default()),
         }
+    }
+
+    pub fn with_upstream_health_sync(
+        mut self,
+        store: Arc<dyn cc_lb_storage_api::UpstreamHealthStateStore>,
+        availability: Arc<cc_lb_engine::UpstreamAvailability>,
+    ) -> Self {
+        self.upstream_health_store = Some(store);
+        self.upstream_availability = Some(availability);
+        self
     }
 
     pub fn with_plugin_scope(mut self, plugin_scope: DynamicViewPluginScope) -> Self {
@@ -197,6 +211,12 @@ impl Reconciler {
 
     async fn reconcile_once_inner(&self, is_fast_retry: bool) -> StorageResult<()> {
         self.hydrate_subscription_quota_cache().await;
+        if let (Some(store), Some(availability)) = (
+            self.upstream_health_store.as_ref(),
+            self.upstream_availability.as_ref(),
+        ) {
+            crate::upstream_health_sync::hydrate_from_store(availability, &**store).await;
+        }
 
         // Lock-free fast path: an unchanged signature needs no rebuild unless
         // a transient plugin admission failure requires recovery. Ordinary periodic

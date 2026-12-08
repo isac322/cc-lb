@@ -74,6 +74,39 @@ impl CompatBodyTiming {
             ..Default::default()
         }
     }
+    pub(crate) fn record_data_chunk(&mut self, ready_at: std::time::Instant) {
+        self.first_body_chunk_at.get_or_insert(ready_at);
+        self.body_chunk_count = self.body_chunk_count.saturating_add(1);
+    }
+
+    pub(crate) fn record_process_since(&mut self, started_at: std::time::Instant) {
+        self.process_started = true;
+        self.process_elapsed = self.process_elapsed.saturating_add(started_at.elapsed());
+    }
+}
+
+async fn next_body_frame_timed(
+    body: &mut Body,
+    timing: Option<&mut CompatBodyTiming>,
+) -> (
+    Option<Result<hyper::body::Frame<Bytes>, axum::Error>>,
+    Option<std::time::Instant>,
+) {
+    match timing {
+        Some(stats) => {
+            let wait_started_at = std::time::Instant::now();
+            stats.wait_started = true;
+            stats.active_wait_started = Some(wait_started_at);
+            let frame = body.frame().await;
+            let ready_at = std::time::Instant::now();
+            stats.active_wait_started = None;
+            stats.wait_elapsed = stats
+                .wait_elapsed
+                .saturating_add(ready_at.saturating_duration_since(wait_started_at));
+            (frame, Some(ready_at))
+        }
+        None => (body.frame().await, None),
+    }
 }
 
 /// Collect an upstream body without allowing an unbounded compatibility buffer.
@@ -85,21 +118,7 @@ pub(crate) async fn collect_body_with_timing(
     let mut body = body;
     let mut bytes = BytesMut::new();
     loop {
-        let (frame, frame_ready_at) = match timing.as_deref_mut() {
-            Some(stats) => {
-                let wait_started_at = std::time::Instant::now();
-                stats.wait_started = true;
-                stats.active_wait_started = Some(wait_started_at);
-                let frame = body.frame().await;
-                let ready_at = std::time::Instant::now();
-                stats.active_wait_started = None;
-                stats.wait_elapsed = stats
-                    .wait_elapsed
-                    .saturating_add(ready_at.saturating_duration_since(wait_started_at));
-                (frame, Some(ready_at))
-            }
-            None => (body.frame().await, None),
-        };
+        let (frame, frame_ready_at) = next_body_frame_timed(&mut body, timing.as_deref_mut()).await;
         let Some(frame) = frame else {
             break;
         };
@@ -107,8 +126,7 @@ pub(crate) async fn collect_body_with_timing(
             Ok(frame) => match frame.into_data() {
                 Ok(data) => {
                     if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-                        stats.first_body_chunk_at.get_or_insert(ready_at);
-                        stats.body_chunk_count = stats.body_chunk_count.saturating_add(1);
+                        stats.record_data_chunk(ready_at);
                     }
                     if data.len() > cap.saturating_sub(bytes.len()) {
                         Err(CollectError::BodyTooLarge)
@@ -122,8 +140,7 @@ pub(crate) async fn collect_body_with_timing(
             Err(_) => Err(CollectError::BodyRead),
         };
         if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
-            stats.process_started = true;
-            stats.process_elapsed = stats.process_elapsed.saturating_add(ready_at.elapsed());
+            stats.record_process_since(ready_at);
         }
         result?;
     }
@@ -241,18 +258,180 @@ fn finish_aggregate_response(
                 observed_usage: observed.present.then_some(observed),
             })
         }
-        openai_compat::response::AggregateOutcome::Error { status, body } => {
-            Ok(AggregatedResponse {
-                response: json_response(
-                    StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
-                    body,
-                ),
-                observed_usage: None,
-            })
-        }
+        openai_compat::response::AggregateOutcome::Error {
+            status,
+            body,
+            retry_after,
+        } => Ok(AggregatedResponse {
+            response: json_response_with_retry_after(
+                StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_GATEWAY),
+                body,
+                retry_after,
+            ),
+            observed_usage: None,
+        }),
         openai_compat::response::AggregateOutcome::Truncated => Err(CollectError::IncompleteStream),
     }
 }
+/// Result of scanning an SSE compatibility prefix before committing to a downstream client.
+pub(crate) enum PreOutputInspection {
+    /// No pre-output overload occurred; pass the reconstructed response downstream.
+    Ready(Response<Body>),
+    /// Upstream reported overload (`server_is_overloaded` / `service_unavailable_error` /
+    /// `overloaded_error`) before emitting any output-bearing event.
+    Overloaded {
+        response: Response<Body>,
+        retry_after: Option<std::time::Duration>,
+    },
+}
+
+fn reattach_prefix_body(
+    parts: http::response::Parts,
+    prefix: Vec<u8>,
+    mut remaining: Body,
+) -> Response<Body> {
+    let stream = async_stream::stream! {
+        if !prefix.is_empty() {
+            yield Ok::<Bytes, Infallible>(Bytes::from(prefix));
+        }
+        while let Some(frame) = remaining.frame().await {
+            let Ok(frame) = frame else { break };
+            let Ok(data) = frame.into_data() else { continue };
+            if !data.is_empty() {
+                yield Ok::<Bytes, Infallible>(data);
+            }
+        }
+    };
+    Response::from_parts(parts, Body::from_stream(stream))
+}
+
+/// Inspect pre-output SSE events for overload errors on buffered or prefix-held compatibility
+/// paths without introducing buffering delay once output starts.
+pub(crate) async fn inspect_pre_output_overload(
+    response: Response<Body>,
+    cap: usize,
+    mut timing: Option<&mut CompatBodyTiming>,
+) -> Result<PreOutputInspection, CollectError> {
+    if !is_sse_content_type(response.headers()) {
+        return Ok(PreOutputInspection::Ready(response));
+    }
+    let (parts, mut body) = response.into_parts();
+    let mut held = Vec::new();
+    let mut scan = Vec::new();
+    loop {
+        let (frame, frame_ready_at) = next_body_frame_timed(&mut body, timing.as_deref_mut()).await;
+        let Some(frame) = frame else {
+            break;
+        };
+        let frame = frame.map_err(|_| CollectError::BodyRead)?;
+        let Ok(data) = frame.into_data() else {
+            if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
+                stats.record_process_since(ready_at);
+            }
+            continue;
+        };
+        if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
+            stats.record_data_chunk(ready_at);
+        }
+        let remaining_cap = cap.saturating_sub(held.len());
+        let inspect_len = data.len().min(remaining_cap);
+        held.extend_from_slice(&data);
+        scan.extend_from_slice(&data[..inspect_len]);
+        while let Some(end) = sse_event_end(&scan) {
+            let event = scan.drain(..end).collect::<Vec<_>>();
+            let Some(payload) = sse_data(&event) else {
+                continue;
+            };
+            if payload == b"[DONE]" {
+                if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
+                    stats.record_process_since(ready_at);
+                }
+                return Ok(PreOutputInspection::Ready(reattach_prefix_body(
+                    parts, held, body,
+                )));
+            }
+            let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+                continue;
+            };
+            match openai_compat::response::classify_early_event(&event) {
+                openai_compat::response::EarlyEvent::Overloaded { retry_after } => {
+                    let (status, err_body, parsed_retry_after) = chat_failure(&event).unwrap_or((
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        serde_json::to_vec(&json!({
+                            "error": {
+                                "message": "Service temporarily overloaded.",
+                                "type": "service_unavailable_error",
+                                "param": null,
+                                "code": "server_is_overloaded"
+                            }
+                        }))
+                        .unwrap_or_default(),
+                        retry_after,
+                    ));
+                    let retry_after = parsed_retry_after.or(retry_after);
+                    if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
+                        stats.record_process_since(ready_at);
+                    }
+                    return Ok(PreOutputInspection::Overloaded {
+                        response: json_response_with_retry_after(status, err_body, retry_after),
+                        retry_after,
+                    });
+                }
+                openai_compat::response::EarlyEvent::Output
+                | openai_compat::response::EarlyEvent::ContextOverflow
+                | openai_compat::response::EarlyEvent::OtherTerminal => {
+                    if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
+                        stats.record_process_since(ready_at);
+                    }
+                    return Ok(PreOutputInspection::Ready(reattach_prefix_body(
+                        parts, held, body,
+                    )));
+                }
+                openai_compat::response::EarlyEvent::Pending => {}
+            }
+        }
+        if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
+            stats.record_process_since(ready_at);
+        }
+        if held.len() > cap {
+            return Err(CollectError::BodyTooLarge);
+        }
+    }
+    Ok(PreOutputInspection::Ready(Response::from_parts(
+        parts,
+        Body::from(held),
+    )))
+}
+
+/// Returns `true` if a buffered SSE or JSON body already emitted an output-bearing event.
+pub(crate) fn buffered_body_has_output(headers: &HeaderMap, body: &[u8]) -> bool {
+    if is_sse_content_type(headers) {
+        for payload in sse_payloads(body) {
+            if payload == b"[DONE]" {
+                return true;
+            }
+            if let Ok(event) = sonic_rs::from_slice::<Value>(&payload)
+                && matches!(
+                    openai_compat::response::classify_early_event(&event),
+                    openai_compat::response::EarlyEvent::Output
+                )
+            {
+                return true;
+            }
+        }
+        false
+    } else if let Ok(value) = sonic_rs::from_slice::<Value>(body) {
+        !matches!(
+            openai_compat::response::classify_early_event(&value),
+            openai_compat::response::EarlyEvent::Overloaded { .. }
+                | openai_compat::response::EarlyEvent::ContextOverflow
+                | openai_compat::response::EarlyEvent::OtherTerminal
+        )
+    } else {
+        false
+    }
+}
+
 /// Inspect only the prefix before the first output event. Once output starts,
 /// the held prefix and all remaining upstream frames are relayed incrementally.
 pub(crate) async fn inspect_truncation_response(
@@ -296,7 +475,8 @@ pub(crate) async fn inspect_truncation_response(
                 openai_compat::response::EarlyEvent::ContextOverflow => {
                     return Ok((Response::from_parts(parts, Body::from(held)), true));
                 }
-                openai_compat::response::EarlyEvent::OtherTerminal
+                openai_compat::response::EarlyEvent::Overloaded { .. }
+                | openai_compat::response::EarlyEvent::OtherTerminal
                 | openai_compat::response::EarlyEvent::Pending => {}
             }
         }
@@ -385,7 +565,7 @@ pub(crate) async fn inspect_chat_stream_response(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if matches!(kind, "response.failed" | "error") {
-                let (status, body) = chat_failure(&event).unwrap_or((
+                let (status, body, retry_after) = chat_failure(&event).unwrap_or((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     serde_json::to_vec(&json!({
                         "error": {
@@ -396,8 +576,11 @@ pub(crate) async fn inspect_chat_stream_response(
                         }
                     }))
                     .unwrap_or_default(),
+                    None,
                 ));
-                return Ok(ChatStreamInspection::Failed(json_response(status, body)));
+                return Ok(ChatStreamInspection::Failed(
+                    json_response_with_retry_after(status, body, retry_after),
+                ));
             }
             if matches!(
                 kind,
@@ -443,16 +626,25 @@ pub(crate) async fn inspect_chat_stream_response(
 #[derive(Debug)]
 enum ChatConversionError {
     Collect(CollectError),
-    Public { status: StatusCode, body: Vec<u8> },
+    Public {
+        status: StatusCode,
+        body: Vec<u8>,
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
-fn chat_failure(error_event: &Value) -> Option<(StatusCode, Vec<u8>)> {
+fn chat_failure(error_event: &Value) -> Option<(StatusCode, Vec<u8>, Option<std::time::Duration>)> {
     let mut aggregator = openai_compat::response::SseAggregator::new(None);
     aggregator.push(error_event);
     match aggregator.finish() {
-        openai_compat::response::AggregateOutcome::Error { status, body } => Some((
+        openai_compat::response::AggregateOutcome::Error {
+            status,
+            body,
+            retry_after,
+        } => Some((
             StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             body,
+            retry_after,
         )),
         _ => None,
     }
@@ -475,7 +667,7 @@ fn chat_from_sse(
         };
         stream_chunks.extend(translator.push(&event));
         if translator.failure().is_some() {
-            let (status, body) = chat_failure(&event).unwrap_or((
+            let (status, body, retry_after) = chat_failure(&event).unwrap_or((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::to_vec(&json!({
                     "error": {
@@ -486,8 +678,13 @@ fn chat_from_sse(
                     }
                 }))
                 .unwrap_or_default(),
+                None,
             ));
-            return Err(ChatConversionError::Public { status, body });
+            return Err(ChatConversionError::Public {
+                status,
+                body,
+                retry_after,
+            });
         }
     }
     if !translator.terminal_seen() && !translator.stopped() {
@@ -535,7 +732,7 @@ fn chat_from_sse(
 pub(crate) fn convert_buffered_plan(
     plan: &CompatResponsePlan,
     status: StatusCode,
-    headers: HeaderMap,
+    mut headers: HeaderMap,
     body: Bytes,
     is_model_allowed: &dyn Fn(&str) -> bool,
 ) -> Result<Response<Body>, CollectError> {
@@ -600,7 +797,12 @@ pub(crate) fn convert_buffered_plan(
             }
             let body = match chat_from_sse(plan, &body) {
                 Ok(body) => body,
-                Err(ChatConversionError::Public { status, body }) => {
+                Err(ChatConversionError::Public {
+                    status,
+                    body,
+                    retry_after,
+                }) => {
+                    insert_retry_after_header(&mut headers, retry_after);
                     return Ok(response_with_headers(status, headers, body, None));
                 }
                 Err(ChatConversionError::Collect(error)) => return Err(error),
@@ -658,8 +860,38 @@ pub(crate) fn convert_buffered_plan(
     ))
 }
 
+pub(crate) fn insert_retry_after_header(
+    headers: &mut HeaderMap,
+    retry_after: Option<std::time::Duration>,
+) {
+    let Some(delay) = retry_after else {
+        return;
+    };
+    let secs = if delay.is_zero() {
+        0
+    } else {
+        delay
+            .as_secs()
+            .saturating_add(u64::from(delay.subsec_nanos() > 0))
+            .max(1)
+    };
+    if let Ok(value) = http::HeaderValue::from_str(&secs.to_string()) {
+        headers.insert(http::header::RETRY_AFTER, value);
+    }
+}
+
 fn json_response(status: StatusCode, body: Vec<u8>) -> Response<Body> {
     response_with_headers(status, HeaderMap::new(), body, Some("application/json"))
+}
+
+fn json_response_with_retry_after(
+    status: StatusCode,
+    body: Vec<u8>,
+    retry_after: Option<std::time::Duration>,
+) -> Response<Body> {
+    let mut headers = HeaderMap::new();
+    insert_retry_after_header(&mut headers, retry_after);
+    response_with_headers(status, headers, body, Some("application/json"))
 }
 
 fn response_with_headers(
@@ -790,7 +1022,7 @@ data: [DONE]\r\n\r\n";
 
 "#;
         let error = chat_from_sse(&chat_plan(false), body).expect_err("failure");
-        let ChatConversionError::Public { status, body } = error else {
+        let ChatConversionError::Public { status, body, .. } = error else {
             panic!("expected public error");
         };
         assert_eq!(status, StatusCode::BAD_REQUEST);

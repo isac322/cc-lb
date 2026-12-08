@@ -441,6 +441,9 @@ pub(super) enum FailoverReason {
     CircuitOpen,
     Unauthorized,
     RateLimited,
+    Overloaded,
+    ConnectFailed,
+    BulkheadFull,
 }
 
 impl FailoverReason {
@@ -451,6 +454,9 @@ impl FailoverReason {
             Self::CircuitOpen => "circuit_open",
             Self::Unauthorized => "upstream_401",
             Self::RateLimited => "upstream_429",
+            Self::Overloaded => "upstream_overloaded",
+            Self::ConnectFailed => "connect_failed",
+            Self::BulkheadFull => "bulkhead_full",
         }
     }
 }
@@ -733,10 +739,27 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             candidates
                 .retain(|candidate| candidate.kind != cc_lb_domain::UpstreamKind::OpenaiOauth);
         }
-        // The last allowed attempt goes to an API key when one remains, so the
-        // attempt cap never strands a request on exhausted OAuth accounts.
-        let last_attempt =
-            !ctx.codex_backend && self.upstream_attempts + 1 == MAX_UPSTREAM_ATTEMPTS;
+        if !lifecycle.availability.is_fast_all_healthy() {
+            let partitioned = lifecycle
+                .availability
+                .partition_candidates(candidates, |candidate| candidate.upstream_id);
+            if partitioned.panic_mode
+                && matches!(
+                    reason,
+                    FailoverReason::Overloaded
+                        | FailoverReason::ConnectFailed
+                        | FailoverReason::BulkheadFull
+                )
+            {
+                return None;
+            }
+            candidates = partitioned.selected;
+        }
+        // Only rate-limit failover reserves the final attempt for an API key;
+        // overload/connect failover keeps healthy subscription candidates eligible.
+        let last_attempt = matches!(reason, FailoverReason::RateLimited)
+            && !ctx.codex_backend
+            && self.upstream_attempts + 1 == MAX_UPSTREAM_ATTEMPTS;
         if last_attempt
             && candidates
                 .iter()
