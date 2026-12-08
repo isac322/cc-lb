@@ -2328,16 +2328,6 @@ async fn handle_ws_provider_event(
                         error.code,
                         "upstream_affinity_unavailable" | "overloaded_error"
                     );
-                    if native_connection_error {
-                        let message = if text {
-                            Message::Text(bytes.try_into().expect("provider text is UTF-8"))
-                        } else {
-                            Message::Binary(bytes)
-                        };
-                        if downstream_sink.send(message).await.is_err() {
-                            return false;
-                        }
-                    }
                     if preserve_lane_error
                         && downstream_sink
                             .send(websocket_error_message(&error))
@@ -2348,11 +2338,24 @@ async fn handle_ws_provider_event(
                     }
                     connections.remove(&connection_id);
                     let result = gateway.connection_closed(connection_id, &error.message);
-                    // A native connection-level error already
-                    // represents all affected turns on the wire.
-                    if !native_connection_error {
+                    let closes_with_upstream = gateway.closes_with_upstream(connection_id);
+                    // A native error covers all affected turns. Without a turn it
+                    // is only terminal for a session that closes with its upstream.
+                    if native_connection_error
+                        && (!result.errors.is_empty() || closes_with_upstream)
+                    {
+                        let message = if text {
+                            Message::Text(bytes.try_into().expect("provider text is UTF-8"))
+                        } else {
+                            Message::Binary(bytes)
+                        };
+                        if downstream_sink.send(message).await.is_err() {
+                            return false;
+                        }
+                    } else if !native_connection_error {
                         if result.errors.is_empty() {
                             if !preserve_lane_error
+                                && (error.turn_id().is_some() || closes_with_upstream)
                                 && downstream_sink
                                     .send(websocket_error_message(&error))
                                     .await
@@ -2381,7 +2384,7 @@ async fn handle_ws_provider_event(
                             }
                         }
                     }
-                    if gateway.closes_with_upstream(connection_id) {
+                    if closes_with_upstream {
                         return false;
                     }
                     dispatches.extend(result.dispatches);

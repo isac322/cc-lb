@@ -252,9 +252,15 @@ except for `reasoning.encrypted_content`-only recovery when `previous_response_i
   eligible owner, strips stale items from earlier owners, and keeps the surviving owner's
   reasoning verbatim.
 
-Client close frames receive a matching close reply. A valid provider error that cannot
-be assigned to a response is forwarded unchanged once, then its provider connection is
-retired. The downstream connection remains available for new turns.
+Client close frames receive a matching close reply. When an OpenAI provider connection fails
+or sends an error that cannot be assigned to a response, cc-lb retires that provider
+connection. A native connection error that affects in-flight turns is forwarded unchanged
+once. If no turn is affected, nothing is sent downstream, and the downstream connection
+remains available for new turns on a fresh provider connection. xAI sessions are pinned to
+one provider connection and close when it is lost. A connection-ending provider error, such
+as `websocket_connection_limit_reached`, or the error for a malformed frame, is sent before
+that close. A plain disconnect sends errors only for
+in-flight turns, so an idle xAI session closes without an error frame.
 
 #### OpenAI Responses streaming failures
 
