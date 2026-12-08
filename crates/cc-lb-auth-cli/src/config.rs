@@ -330,8 +330,18 @@ fn open_beneath(
             Err(open_err) => {
                 let target = match readlinkat_raw(dir_fd, &component) {
                     Ok(target) => target,
-                    Err(_) if open_err.kind() == std::io::ErrorKind::NotFound => {
-                        return Err(BeneathError::Vanished(open_err));
+                    // Missing at open, or removed between open and readlink: a
+                    // rotation may be in flight, so let the caller retry.
+                    Err(link_err)
+                        if open_err.kind() == std::io::ErrorKind::NotFound
+                            || link_err.kind() == std::io::ErrorKind::NotFound =>
+                    {
+                        let missing = if link_err.kind() == std::io::ErrorKind::NotFound {
+                            link_err
+                        } else {
+                            open_err
+                        };
+                        return Err(BeneathError::Vanished(missing));
                     }
                     Err(_) => {
                         return Err(BeneathError::Failed(AuthCliError::Io(format!(
@@ -1040,7 +1050,7 @@ mod tests {
 
     /// A plain path lookup needs only search permission on directories; so does the
     /// anchored walk, including through a symlinked generation directory.
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     #[test]
     fn assertion_lookup_needs_only_search_permission_on_directories() {
         use std::os::unix::fs::PermissionsExt;
