@@ -249,9 +249,55 @@ impl LimitCostEstimator for FixedImagePriceEstimator {
         Some(1)
     }
 
-    fn estimate_xai_image_generation(&self, _model: &str, image_count: u64) -> Option<i64> {
+    fn estimate_xai_image_generation(
+        &self,
+        _model: &str,
+        image_count: u64,
+        _quality: Option<&str>,
+        _resolution: Option<&str>,
+        _size: Option<&str>,
+    ) -> Option<i64> {
         let unit = self.unit_price_micros?;
         Some(unit.saturating_mul(i64::try_from(image_count).unwrap_or(i64::MAX)))
+    }
+}
+
+struct CatalogImagePriceEstimator {
+    catalog: Arc<cc_lb_pricing::PriceCatalog>,
+}
+
+impl LimitCostEstimator for CatalogImagePriceEstimator {
+    fn estimate_max(
+        &self,
+        _model: &str,
+        _max_input: u64,
+        _max_output: u64,
+        _service_tier: Option<&str>,
+    ) -> Option<i64> {
+        Some(1)
+    }
+
+    fn estimate_max_with_local_cache(
+        &self,
+        _model: &str,
+        _input: cc_lb_pricing::LocalCacheInputEstimate,
+        _max_output: u64,
+        _service_tier: Option<&str>,
+    ) -> Option<i64> {
+        Some(1)
+    }
+
+    fn estimate_xai_image_generation(
+        &self,
+        model: &str,
+        image_count: u64,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<i64> {
+        self.catalog
+            .estimate_xai_image_generation(model, image_count, quality, resolution, size)
+            .map(|cost| i64::try_from(cost).unwrap_or(i64::MAX))
     }
 }
 
@@ -875,4 +921,128 @@ async fn xai_image_generation_cost_usd_admission_and_large_b64_settlement() {
         }
     }
     assert_eq!(priced_total, Some(40_000));
+}
+
+#[tokio::test]
+async fn xai_image_generation_matrix_pricing_admission_checks_quality_resolution_and_unbounded() {
+    let clock = cc_lb_clock::TestClock::new_at_secs(NOW);
+    let envelope = br#"{
+        "language_models": {"models":[{"id":"grok-4","prompt_text_token_price":30000,"completion_text_token_price":150000}]},
+        "image_generation_models": {
+            "models": [
+                {
+                    "id": "grok-imagine-image-pro",
+                    "pricing": [
+                        {"quality": "medium", "resolution": "1k", "image_price": 200000000},
+                        {"quality": "high", "resolution": "1k", "image_price": 400000000},
+                        {"quality": "medium", "resolution": "2k", "image_price": 500000000},
+                        {"quality": "high", "resolution": "2k", "image_price": 800000000}
+                    ]
+                },
+                {
+                    "id": "grok-imagine-image-unbounded",
+                    "image_price": 200000000,
+                    "pricing": [{"quality": "high", "unknown_axis": "x", "image_price": 400000000}]
+                }
+            ]
+        }
+    }"#;
+    let overlay =
+        cc_lb_pricing::parse_xai_catalog_overlay_json(envelope, &clock).expect("parse overlay");
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    catalog.install_xai_overlay(overlay);
+
+    // Budget cap = 30_000 micros:
+    // - medium @ 1k (20_000) -> allowed (200)
+    // - auto @ 1k (conservative max = 40_000 > 30_000) -> 429
+    // - high @ 2k (80_000 > 30_000) -> 429
+    // - unknown resolution 4k -> 503 CostUnavailable
+    // - unbounded model -> 503 CostUnavailable (never falls back to image_price)
+    let cost_limit = vec![Limit {
+        kind: LimitKind::CostUsd,
+        window_secs: 60,
+        cap_micros: 30_000,
+    }];
+    let engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let (lifecycle, dispatch) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(
+                1,
+                "xai-api",
+                UpstreamKind::XaiApiKey,
+                Some("https://api.x.ai/"),
+            )
+            .with_replies(vec![(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from_static(br#"{"data":[{"url":"https://img.x.ai/ok.png"}]}"#),
+            )]),
+        ],
+        None,
+        None,
+        Some((
+            engine,
+            cost_limit,
+            Some(Arc::new(CatalogImagePriceEstimator { catalog })),
+        )),
+    );
+
+    let (status_unknown_res, err_unknown_res) = send_xai(
+        &lifecycle,
+        "POST",
+        "/v1/images/generations",
+        json!({"model": "grok-imagine-image-pro", "prompt": "a cat", "resolution": "4K"}),
+    )
+    .await;
+    assert_eq!(status_unknown_res, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        err_unknown_res["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cost limits unavailable")
+    );
+    assert!(dispatch.calls().is_empty());
+
+    let (status_unbounded, _) = send_xai(
+        &lifecycle,
+        "POST",
+        "/v1/images/generations",
+        json!({"model": "grok-imagine-image-unbounded", "prompt": "a cat"}),
+    )
+    .await;
+    assert_eq!(status_unbounded, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(dispatch.calls().is_empty());
+
+    let (status_auto, _) = send_xai(
+        &lifecycle,
+        "POST",
+        "/v1/images/generations",
+        json!({"model": "grok-imagine-image-pro", "prompt": "a cat", "quality": "auto", "resolution": "1K"}),
+    )
+    .await;
+    assert_eq!(status_auto, StatusCode::TOO_MANY_REQUESTS);
+    assert!(dispatch.calls().is_empty());
+
+    let (status_high_2k, _) = send_xai(
+        &lifecycle,
+        "POST",
+        "/v1/images/generations",
+        json!({"model": "grok-imagine-image-pro", "prompt": "a cat", "quality": "high", "resolution": "2K"}),
+    )
+    .await;
+    assert_eq!(status_high_2k, StatusCode::TOO_MANY_REQUESTS);
+    assert!(dispatch.calls().is_empty());
+
+    let (status_ok, _) = send_xai(
+        &lifecycle,
+        "POST",
+        "/v1/images/generations",
+        json!({"model": "grok-imagine-image-pro", "prompt": "a cat", "quality": "MEDIUM", "resolution": "1K"}),
+    )
+    .await;
+    assert_eq!(status_ok, StatusCode::OK);
+    assert_eq!(dispatch.calls().len(), 1);
 }

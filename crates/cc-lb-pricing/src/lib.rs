@@ -611,6 +611,14 @@ pub enum CatalogStatus {
     CostDisabled,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct XaiImagePricingTier {
+    pub quality: Option<String>,
+    pub resolution: Option<String>,
+    pub size: Option<String>,
+    pub price_micros_usd: u64,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 pub struct XaiModelMetadata {
     #[serde(default)]
@@ -621,6 +629,10 @@ pub struct XaiModelMetadata {
     pub long_context_threshold: u64,
     #[serde(default)]
     pub aliases: Vec<String>,
+    #[serde(default)]
+    pub image_pricing_tiers: Vec<XaiImagePricingTier>,
+    #[serde(default)]
+    pub has_unbounded_image_pricing: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -692,11 +704,48 @@ impl CatalogSnapshot {
     }
 
     /// Per-image unit price for xAI `/v1/images/generations` admission,
-    /// populated by `/v1/image-generation-models` (`image_price`). Returns `None`
-    /// when absent so `CostUsd`-limited principals fail closed with `CostUnavailable`.
+    /// populated by `/v1/image-generation-models` (`image_price` or `pricing`
+    /// tier matrix). Returns `None` when absent, unmatched, or unbounded so
+    /// `CostUsd`-limited principals fail closed with `CostUnavailable`.
     pub fn xai_image_unit_price_micros(&self, model: &str) -> Option<u64> {
-        self.lookup_model_entry_for_context(model, PricingContext::Xai)
-            .and_then(|(_, pricing)| pricing.image_price_micros_usd)
+        self.xai_image_unit_price_micros_for_options(model, None, None, None)
+    }
+
+    /// Resolves per-image unit price for xAI `/v1/images/generations` admission
+    /// using optional request `quality`, `resolution`, and `size` axes.
+    pub fn xai_image_unit_price_micros_for_options(
+        &self,
+        model: &str,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<u64> {
+        let (model_key, pricing) =
+            self.lookup_model_entry_for_context(model, PricingContext::Xai)?;
+        if let Some(meta) = self.xai_model_metadata.get(model_key) {
+            if meta.has_unbounded_image_pricing {
+                return None;
+            }
+            if !meta.image_pricing_tiers.is_empty() {
+                let req_quality = normalize_xai_image_option(quality);
+                let req_resolution = normalize_xai_image_option(resolution);
+                let req_size = normalize_xai_image_option(size);
+                return meta
+                    .image_pricing_tiers
+                    .iter()
+                    .filter(|tier| {
+                        xai_image_quality_matches(tier.quality.as_deref(), req_quality.as_deref())
+                            && xai_image_axis_matches(
+                                tier.resolution.as_deref(),
+                                req_resolution.as_deref(),
+                            )
+                            && xai_image_axis_matches(tier.size.as_deref(), req_size.as_deref())
+                    })
+                    .map(|tier| tier.price_micros_usd)
+                    .max();
+            }
+        }
+        pricing.image_price_micros_usd
     }
 
     /// Resolves catalog pricing for `model` and `service_tier` under `pricing_context`.
@@ -1479,11 +1528,40 @@ impl PriceCatalog {
     }
 
     /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
-    pub fn estimate_xai_image_generation(&self, model: &str, image_count: u64) -> Option<u64> {
+    pub fn estimate_xai_image_generation(
+        &self,
+        model: &str,
+        image_count: u64,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<u64> {
         let snapshot = self.current();
-        let unit_price = snapshot.xai_image_unit_price_micros(model)?;
+        let unit_price =
+            snapshot.xai_image_unit_price_micros_for_options(model, quality, resolution, size)?;
         let total = u128::from(unit_price).saturating_mul(u128::from(image_count));
         Some(u64::try_from(total).unwrap_or(u64::MAX))
+    }
+}
+
+fn normalize_xai_image_option(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn xai_image_quality_matches(tier_quality: Option<&str>, req_quality: Option<&str>) -> bool {
+    match req_quality {
+        None | Some("auto") => true,
+        Some(req) => tier_quality.is_none_or(|tier| tier == req),
+    }
+}
+
+fn xai_image_axis_matches(tier_value: Option<&str>, req_value: Option<&str>) -> bool {
+    match req_value {
+        None => true,
+        Some(req) => tier_value.is_none_or(|tier| tier == req),
     }
 }
 
@@ -2571,6 +2649,183 @@ mod tests {
         );
 
         global_catalog().install_snapshot((*prev).clone());
+    }
+
+    #[test]
+    fn xai_image_matrix_pricing_matches_options_auto_omitted_and_fails_closed() {
+        let mut catalog_models = HashMap::new();
+        catalog_models.insert(
+            "xai/grok-imagine-image".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-image".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        catalog_models.insert(
+            "xai/grok-imagine-image-pro".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-image-pro".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        catalog_models.insert(
+            "xai/grok-imagine-unbounded".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-unbounded".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        let mut xai_model_metadata = HashMap::new();
+        xai_model_metadata.insert(
+            "xai/grok-imagine-image-pro".to_owned(),
+            XaiModelMetadata {
+                image_pricing_tiers: vec![
+                    XaiImagePricingTier {
+                        quality: Some("medium".to_owned()),
+                        resolution: Some("1k".to_owned()),
+                        size: None,
+                        price_micros_usd: 20_000,
+                    },
+                    XaiImagePricingTier {
+                        quality: Some("high".to_owned()),
+                        resolution: Some("1k".to_owned()),
+                        size: None,
+                        price_micros_usd: 40_000,
+                    },
+                    XaiImagePricingTier {
+                        quality: Some("medium".to_owned()),
+                        resolution: Some("2k".to_owned()),
+                        size: None,
+                        price_micros_usd: 50_000,
+                    },
+                    XaiImagePricingTier {
+                        quality: Some("high".to_owned()),
+                        resolution: Some("2k".to_owned()),
+                        size: None,
+                        price_micros_usd: 80_000,
+                    },
+                ],
+                ..Default::default()
+            },
+        );
+        xai_model_metadata.insert(
+            "xai/grok-imagine-unbounded".to_owned(),
+            XaiModelMetadata {
+                has_unbounded_image_pricing: true,
+                ..Default::default()
+            },
+        );
+
+        let snap = CatalogSnapshot {
+            payload_hash: "xai-image-matrix".to_owned(),
+            fetched_at_ms: 1,
+            models: catalog_models,
+            raw_json: Vec::new(),
+            cache_creation_per_million_usd: HashMap::new(),
+            cache_read_per_million_usd: HashMap::new(),
+            cache_creation_per_million_usd_by_tier: HashMap::new(),
+            cache_read_per_million_usd_by_tier: HashMap::new(),
+            above_tokens_rates: HashMap::new(),
+            xai_model_metadata,
+            status: CatalogStatus::Ok,
+        };
+
+        // Flat model still uses image_price regardless of options.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image",
+                Some("high"),
+                Some("2K"),
+                None,
+            ),
+            Some(20_000)
+        );
+
+        // Exact matrix matching (case-insensitive).
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("MEDIUM"),
+                Some("1K"),
+                None,
+            ),
+            Some(20_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("high"),
+                Some("2k"),
+                None,
+            ),
+            Some(80_000)
+        );
+
+        // Omitted options take conservative max across matching tiers.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                None,
+                Some("1k"),
+                None,
+            ),
+            Some(40_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-imagine-image-pro"),
+            Some(80_000)
+        );
+
+        // "auto" quality takes conservative max across all qualities for the requested resolution.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("AUTO"),
+                Some("1k"),
+                None,
+            ),
+            Some(40_000)
+        );
+
+        // Unknown resolution fails closed (does NOT fall back to flat image_price).
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-image-pro",
+                Some("high"),
+                Some("4k"),
+                None,
+            ),
+            None
+        );
+
+        // Unbounded image pricing fails closed even when flat image_price is set.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-imagine-unbounded",
+                Some("medium"),
+                Some("1k"),
+                None,
+            ),
+            None
+        );
     }
 }
 

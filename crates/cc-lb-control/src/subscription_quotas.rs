@@ -331,15 +331,14 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let mut current_observations = HashMap::new();
     let mut absent_windows = HashSet::new();
     for upstream in &upstreams {
-        let snapshots = if xai {
-            Vec::new()
-        } else {
-            dynamic_view.subscription_quota_cache.snapshot_for_upstream(
+        let snapshots = dynamic_view
+            .subscription_quota_cache
+            .snapshot_for_upstream_kind(
                 upstream.id,
+                domain_upstream_kind(upstream.kind),
                 now_unix_millis,
                 max_staleness_secs,
-            )
-        };
+            );
         for window in &windows {
             let key = (upstream.id, *window);
             if let Some(observation) = current_quota_observation(

@@ -800,8 +800,15 @@ pub trait LimitCostEstimator: Send + Sync {
     }
 
     /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
-    fn estimate_xai_image_generation(&self, model: &str, image_count: u64) -> Option<i64> {
-        let _ = (model, image_count);
+    fn estimate_xai_image_generation(
+        &self,
+        model: &str,
+        image_count: u64,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<i64> {
+        let _ = (model, image_count, quality, resolution, size);
         None
     }
 }

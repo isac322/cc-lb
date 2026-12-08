@@ -253,4 +253,47 @@ fn xai_native_pricing_downgrades_to_unknown_on_v3_and_preserves_xai_on_v4() {
         );
     })
     .expect("encode V4 xAI");
+
+    let mut xai_zero_ctx = context();
+    xai_zero_ctx.path = "/v1/responses".to_owned();
+    xai_zero_ctx.canonical_model_id = "grok-3-mini".to_owned();
+    xai_zero_ctx.cache_pricing.native = Some(cc_lb_domain::NativeCachePricing {
+        version: 1,
+        provider: cc_lb_domain::NativeCachePricingProvider::Xai,
+        rates: vec![
+            cc_lb_domain::NativeCachePricingRate {
+                component: cc_lb_domain::NativeCachePricingComponent::OrdinaryInput,
+                lifetime: None,
+                status: cc_lb_domain::NativeCachePricingStatus::Known,
+                micros_per_million: Some(300_000),
+            },
+            cc_lb_domain::NativeCachePricingRate {
+                component: cc_lb_domain::NativeCachePricingComponent::CachedInputRead,
+                lifetime: None,
+                status: cc_lb_domain::NativeCachePricingStatus::Known,
+                micros_per_million: Some(0),
+            },
+        ],
+    });
+    FilterWireRequest {
+        ctx: &xai_zero_ctx,
+        principal: &principal,
+        claims: &[],
+        candidates: &[],
+        cookie_redaction: false,
+    }
+    .encode(WireVersion::V4, |bytes| {
+        let archived =
+            rkyv::access::<cc_lb_plugin_wire::v4::ArchivedFilterRequest, RkyvError>(bytes)
+                .expect("archived V4 xAI zero");
+        let owned: cc_lb_plugin_wire::v4::FilterRequest =
+            rkyv::deserialize::<cc_lb_plugin_wire::v4::FilterRequest, RkyvError>(archived)
+                .expect("deserialize V4 xAI zero");
+        assert_eq!(
+            owned.native_pricing.rates[1].status,
+            cc_lb_plugin_wire::v4::NativeCachePricingStatus::Known
+        );
+        assert_eq!(owned.native_pricing.rates[1].micros_per_million, Some(0));
+    })
+    .expect("encode V4 xAI zero");
 }

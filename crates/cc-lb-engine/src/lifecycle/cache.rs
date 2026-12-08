@@ -857,38 +857,45 @@ where
 pub(super) fn native_cache_pricing_from_catalog(
     pricing: cc_lb_pricing::ProviderNativePricing,
 ) -> NativeCachePricing {
+    let allow_known_zero = pricing.provider == cc_lb_pricing::NativePricingProvider::Xai;
     let mut rates = Vec::with_capacity(5 + pricing.total_write.len());
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::OrdinaryInput,
         None,
         pricing.ordinary_input,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::CachedInputRead,
         None,
         pricing.cached_input_read,
+        allow_known_zero,
     ));
     for (lifetime, rate) in pricing.total_write {
         rates.push(native_cache_pricing_rate(
             NativeCachePricingComponent::TotalWrite,
             Some(native_cache_pricing_lifetime(lifetime)),
             rate,
+            allow_known_zero,
         ));
     }
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceToken,
         None,
         pricing.explicit_resource.token,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceStorage,
         Some(NativeCachePricingLifetime::ExplicitResourceTtl),
         pricing.explicit_resource.storage,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceTtl,
         Some(NativeCachePricingLifetime::ExplicitResourceTtl),
         pricing.explicit_resource.ttl,
+        allow_known_zero,
     ));
     NativeCachePricing {
         version: 1,
@@ -933,13 +940,15 @@ pub(super) fn native_cache_pricing_rate(
     component: NativeCachePricingComponent,
     lifetime: Option<NativeCachePricingLifetime>,
     rate: cc_lb_pricing::NativePricingRate,
+    allow_known_zero: bool,
 ) -> NativeCachePricingRate {
     let status = match rate.status {
         cc_lb_pricing::NativePricingStatus::Known
-            if rate
-                .price_per_million_usd
-                .map(|price| price.as_micros_usd())
-                != Some(0) =>
+            if allow_known_zero
+                || rate
+                    .price_per_million_usd
+                    .map(|price| price.as_micros_usd())
+                    != Some(0) =>
         {
             NativeCachePricingStatus::Known
         }
@@ -4321,5 +4330,63 @@ mod openai_input_digest_tests {
             cc_lb_domain::NativeCachePricingStatus::Known
         );
         assert_eq!(inherit_cached.micros_per_million, Some(500_000));
+    }
+
+    #[test]
+    fn xai_known_zero_cached_input_read_stays_known_while_non_xai_zero_stays_unknown() {
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        let overlay = cc_lb_pricing::parse_xai_catalog_overlay_json(
+            br#"{
+                "models": [
+                    {
+                        "id": "grok-3-mini-zero-cache",
+                        "prompt_text_token_price": 3000,
+                        "cached_prompt_text_token_price": 0,
+                        "completion_text_token_price": 5000
+                    }
+                ]
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("parse xai overlay");
+        catalog.install_xai_overlay(overlay);
+
+        let summary = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-3-mini-zero-cache",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || None,
+        );
+        let native = summary.native.expect("xai native pricing");
+        assert_eq!(
+            native.provider,
+            cc_lb_domain::NativeCachePricingProvider::Xai
+        );
+        let cached_read = native
+            .rates
+            .iter()
+            .find(|r| r.component == cc_lb_domain::NativeCachePricingComponent::CachedInputRead)
+            .expect("cached read rate");
+        assert_eq!(
+            cached_read.status,
+            cc_lb_domain::NativeCachePricingStatus::Known
+        );
+        assert_eq!(cached_read.micros_per_million, Some(0));
+
+        // Non-xAI providers keep existing behavior: Known(0) downgrades to Unknown.
+        let non_xai_rate = super::native_cache_pricing_rate(
+            cc_lb_domain::NativeCachePricingComponent::CachedInputRead,
+            None,
+            cc_lb_pricing::NativePricingRate::known(cc_lb_pricing::UsdPerMillion::from_micros_usd(
+                0,
+            )),
+            false,
+        );
+        assert_eq!(
+            non_xai_rate.status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+        assert_eq!(non_xai_rate.micros_per_million, None);
     }
 }

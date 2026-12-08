@@ -270,9 +270,16 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
 
-    fn estimate_xai_image_generation(&self, model: &str, image_count: u64) -> Option<i64> {
+    fn estimate_xai_image_generation(
+        &self,
+        model: &str,
+        image_count: u64,
+        quality: Option<&str>,
+        resolution: Option<&str>,
+        size: Option<&str>,
+    ) -> Option<i64> {
         self.catalog
-            .estimate_xai_image_generation(model, image_count)
+            .estimate_xai_image_generation(model, image_count, quality, resolution, size)
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
 }

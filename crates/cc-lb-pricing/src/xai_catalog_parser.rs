@@ -8,7 +8,7 @@ use sha2::{Digest as _, Sha256};
 use crate::loader::LoaderError;
 use crate::{
     NativePricingProvider, NativePricingRate, Pricing, ProviderNativePricing, ThresholdBand,
-    ThresholdRate, UsdPerMillion, XaiModelMetadata, xai_ticks_to_micros_usd,
+    ThresholdRate, UsdPerMillion, XaiImagePricingTier, XaiModelMetadata, xai_ticks_to_micros_usd,
 };
 
 pub const XAI_PRICE_CATALOG_SOURCE: &str = "xai_language_models";
@@ -84,6 +84,8 @@ struct XaiRawModel {
     long_context_threshold: Option<u64>,
     #[serde(default, deserialize_with = "deserialize_optional_strict_u64")]
     image_price: Option<u64>,
+    #[serde(default)]
+    pricing: Option<serde_json::Value>,
     #[serde(default)]
     capabilities: Option<XaiRawCapabilities>,
 }
@@ -412,11 +414,15 @@ pub fn parse_xai_catalog_overlay_json(
         let aliases = normalize_aliases(&id, &raw.aliases)?;
         let canonical_key = namespaced_xai_key(&id);
         let capabilities = raw.capabilities.unwrap_or_default();
+        let (image_pricing_tiers, has_unbounded_image_pricing) =
+            parse_xai_image_pricing(raw.pricing.as_ref());
         let metadata = XaiModelMetadata {
             reasoning_effort: capabilities.reasoning_effort,
             default_reasoning_effort: capabilities.default_reasoning_effort,
             long_context_threshold,
             aliases: aliases.clone(),
+            image_pricing_tiers,
+            has_unbounded_image_pricing,
         };
 
         models.insert(
@@ -455,6 +461,8 @@ pub fn parse_xai_catalog_overlay_json(
             .filter(|&ticks| ticks > 0)
             .map(|ticks| xai_image_ticks_to_micros_usd(&id, "image_price", ticks))
             .transpose()?;
+        let (image_pricing_tiers, has_unbounded_image_pricing) =
+            parse_xai_image_pricing(raw.pricing.as_ref());
         let input_image_per_million_usd = raw
             .prompt_image_token_price
             .filter(|&ticks| ticks > 0)
@@ -482,6 +490,12 @@ pub fn parse_xai_catalog_overlay_json(
                         meta.aliases.push(alias);
                     }
                 }
+                if has_unbounded_image_pricing {
+                    meta.has_unbounded_image_pricing = true;
+                    meta.image_pricing_tiers.clear();
+                } else if !image_pricing_tiers.is_empty() && !meta.has_unbounded_image_pricing {
+                    meta.image_pricing_tiers = image_pricing_tiers;
+                }
             }
             continue;
         }
@@ -489,6 +503,8 @@ pub fn parse_xai_catalog_overlay_json(
         let prompt_ticks = raw.prompt_text_token_price;
         let completion_ticks = raw.completion_text_token_price;
         if image_price_micros_usd.is_none()
+            && image_pricing_tiers.is_empty()
+            && !has_unbounded_image_pricing
             && (prompt_ticks.is_none() || completion_ticks.is_none())
         {
             crate::cost::record_missing_price_field(&id, "image_price");
@@ -539,6 +555,8 @@ pub fn parse_xai_catalog_overlay_json(
                 default_reasoning_effort: capabilities.default_reasoning_effort,
                 long_context_threshold: 0,
                 aliases: aliases.clone(),
+                image_pricing_tiers,
+                has_unbounded_image_pricing,
             },
         );
         for alias in aliases {
@@ -629,6 +647,232 @@ fn xai_image_ticks_to_micros_usd(model: &str, field: &str, ticks: u64) -> Result
     let micros = xai_ticks_to_micros_usd(ticks);
     u64::try_from(micros)
         .map_err(|_| LoaderError::Validation(format!("{field} for xAI model {model} is negative")))
+}
+
+fn parse_xai_image_pricing(
+    pricing: Option<&serde_json::Value>,
+) -> (Vec<XaiImagePricingTier>, bool) {
+    let Some(value) = pricing else {
+        return (Vec::new(), false);
+    };
+    match value {
+        serde_json::Value::Null => (Vec::new(), false),
+        serde_json::Value::Array(items) => {
+            if items.is_empty() {
+                return (Vec::new(), false);
+            }
+            let mut tiers = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(map) = item.as_object() else {
+                    return (Vec::new(), true);
+                };
+                let Ok(tier) = parse_image_pricing_tier_object(map, None, None, None) else {
+                    return (Vec::new(), true);
+                };
+                tiers.push(tier);
+            }
+            (tiers, false)
+        }
+        serde_json::Value::Object(map) => {
+            if map.is_empty() {
+                return (Vec::new(), false);
+            }
+            if map.contains_key("image_price") || map.contains_key("price") {
+                return match parse_image_pricing_tier_object(map, None, None, None) {
+                    Ok(tier) => (vec![tier], false),
+                    Err(()) => (Vec::new(), true),
+                };
+            }
+            let mut tiers = Vec::new();
+            if parse_nested_image_pricing_object(map, None, None, None, 0, &mut tiers).is_err()
+                || tiers.is_empty()
+            {
+                return (Vec::new(), true);
+            }
+            (tiers, false)
+        }
+        _ => (Vec::new(), true),
+    }
+}
+
+fn parse_image_pricing_ticks(value: &serde_json::Value) -> Result<u64, ()> {
+    let ticks = value.as_u64().ok_or(())?;
+    let _ = ticks.checked_add(5_000).ok_or(())?;
+    let micros = xai_ticks_to_micros_usd(ticks);
+    u64::try_from(micros).map_err(|_| ())
+}
+
+fn parse_optional_normalized_axis(
+    map: &serde_json::Map<String, serde_json::Value>,
+    key: &str,
+) -> Result<Option<String>, ()> {
+    match map.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return Err(());
+            }
+            Ok(Some(trimmed.to_ascii_lowercase()))
+        }
+        Some(_) => Err(()),
+    }
+}
+
+fn parse_image_pricing_tier_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    inherited_quality: Option<&str>,
+    inherited_resolution: Option<&str>,
+    inherited_size: Option<&str>,
+) -> Result<XaiImagePricingTier, ()> {
+    for key in map.keys() {
+        if !matches!(
+            key.as_str(),
+            "quality" | "resolution" | "size" | "image_price" | "price"
+        ) {
+            return Err(());
+        }
+    }
+    let obj_quality = parse_optional_normalized_axis(map, "quality")?;
+    let obj_resolution = parse_optional_normalized_axis(map, "resolution")?;
+    let obj_size = parse_optional_normalized_axis(map, "size")?;
+
+    let quality = match (inherited_quality, obj_quality) {
+        (Some(_), Some(_)) => return Err(()),
+        (Some(q), None) => Some(q.to_owned()),
+        (None, q) => q,
+    };
+    let resolution = match (inherited_resolution, obj_resolution) {
+        (Some(_), Some(_)) => return Err(()),
+        (Some(r), None) => Some(r.to_owned()),
+        (None, r) => r,
+    };
+    let size = match (inherited_size, obj_size) {
+        (Some(_), Some(_)) => return Err(()),
+        (Some(s), None) => Some(s.to_owned()),
+        (None, s) => s,
+    };
+
+    let price_micros_usd = match (map.get("image_price"), map.get("price")) {
+        (Some(a), Some(b)) => {
+            let pa = parse_image_pricing_ticks(a)?;
+            let pb = parse_image_pricing_ticks(b)?;
+            if pa != pb {
+                return Err(());
+            }
+            pa
+        }
+        (Some(v), None) | (None, Some(v)) => parse_image_pricing_ticks(v)?,
+        (None, None) => return Err(()),
+    };
+
+    Ok(XaiImagePricingTier {
+        quality,
+        resolution,
+        size,
+        price_micros_usd,
+    })
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum NestedImageAxis {
+    Quality,
+    Resolution,
+    Size,
+}
+
+fn classify_nested_image_axis(key: &str) -> Option<NestedImageAxis> {
+    if matches!(key, "low" | "medium" | "high" | "standard" | "hd") {
+        return Some(NestedImageAxis::Quality);
+    }
+    if let Some((w, h)) = key.split_once('x')
+        && !w.is_empty()
+        && !h.is_empty()
+        && w.bytes().all(|b| b.is_ascii_digit())
+        && h.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(NestedImageAxis::Size);
+    }
+    if let Some(prefix) = key.strip_suffix('k').or_else(|| key.strip_suffix('p'))
+        && !prefix.is_empty()
+        && prefix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Some(NestedImageAxis::Resolution);
+    }
+    None
+}
+
+fn parse_nested_image_pricing_object(
+    map: &serde_json::Map<String, serde_json::Value>,
+    inherited_quality: Option<&str>,
+    inherited_resolution: Option<&str>,
+    inherited_size: Option<&str>,
+    depth: usize,
+    out: &mut Vec<XaiImagePricingTier>,
+) -> Result<(), ()> {
+    if depth > 3 || map.is_empty() {
+        return Err(());
+    }
+    if map.contains_key("image_price") || map.contains_key("price") {
+        let tier = parse_image_pricing_tier_object(
+            map,
+            inherited_quality,
+            inherited_resolution,
+            inherited_size,
+        )?;
+        out.push(tier);
+        return Ok(());
+    }
+    for (raw_key, val) in map {
+        let key = raw_key.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return Err(());
+        }
+        let axis = classify_nested_image_axis(&key).ok_or(())?;
+        let (next_quality, next_resolution, next_size) = match axis {
+            NestedImageAxis::Quality => {
+                if inherited_quality.is_some() {
+                    return Err(());
+                }
+                (Some(key.as_str()), inherited_resolution, inherited_size)
+            }
+            NestedImageAxis::Resolution => {
+                if inherited_resolution.is_some() {
+                    return Err(());
+                }
+                (inherited_quality, Some(key.as_str()), inherited_size)
+            }
+            NestedImageAxis::Size => {
+                if inherited_size.is_some() {
+                    return Err(());
+                }
+                (inherited_quality, inherited_resolution, Some(key.as_str()))
+            }
+        };
+        match val {
+            serde_json::Value::Number(_) => {
+                let price_micros_usd = parse_image_pricing_ticks(val)?;
+                out.push(XaiImagePricingTier {
+                    quality: next_quality.map(str::to_owned),
+                    resolution: next_resolution.map(str::to_owned),
+                    size: next_size.map(str::to_owned),
+                    price_micros_usd,
+                });
+            }
+            serde_json::Value::Object(child) => {
+                parse_nested_image_pricing_object(
+                    child,
+                    next_quality,
+                    next_resolution,
+                    next_size,
+                    depth + 1,
+                    out,
+                )?;
+            }
+            _ => return Err(()),
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1049,5 +1293,188 @@ mod tests {
                 .status,
             NativePricingStatus::Known
         );
+    }
+
+    #[test]
+    fn parses_xai_image_pricing_matrices_and_fails_closed_on_malformed_or_overflow() {
+        let clock = test_clock();
+        let envelope = build_xai_overlay_envelope_bytes(
+            br#"{"models":[{"id":"grok-4","prompt_text_token_price":30000,"completion_text_token_price":150000}]}"#,
+            Some(
+                br#"{
+                "models": [
+                    {
+                        "id": "grok-img-flat-null",
+                        "image_price": 200000000,
+                        "pricing": null
+                    },
+                    {
+                        "id": "grok-img-flat-empty-obj",
+                        "image_price": 200000000,
+                        "pricing": {}
+                    },
+                    {
+                        "id": "grok-img-flat-empty-arr",
+                        "image_price": 200000000,
+                        "pricing": []
+                    },
+                    {
+                        "id": "grok-img-array-matrix",
+                        "pricing": [
+                            {"quality": "MEDIUM", "resolution": "1K", "image_price": 200000000},
+                            {"quality": "HIGH", "resolution": "1K", "price": 400000000},
+                            {"quality": "MEDIUM", "resolution": "2K", "image_price": 500000000},
+                            {"quality": "HIGH", "resolution": "2K", "price": 800000000}
+                        ]
+                    },
+                    {
+                        "id": "grok-img-nested-matrix",
+                        "pricing": {
+                            "1K": {"medium": 200000000, "HIGH": 400000000},
+                            "2K": {"medium": 500000000, "high": 800000000}
+                        }
+                    },
+                    {
+                        "id": "grok-img-bad-unknown-key",
+                        "image_price": 200000000,
+                        "pricing": [{"quality": "high", "aspect_ratio": "16:9", "price": 400000000}]
+                    },
+                    {
+                        "id": "grok-img-bad-negative",
+                        "image_price": 200000000,
+                        "pricing": {"1K": {"medium": 200000000}, "2K": {"medium": -1}}
+                    },
+                    {
+                        "id": "grok-img-bad-float",
+                        "image_price": 200000000,
+                        "pricing": [{"quality": "medium", "resolution": "1K", "price": 1.5}]
+                    },
+                    {
+                        "id": "grok-img-bad-overflow",
+                        "image_price": 200000000,
+                        "pricing": [{"quality": "medium", "resolution": "1K", "price": 18446744073709551615}]
+                    }
+                ]
+            }"#,
+            ),
+        )
+        .expect("envelope");
+
+        let overlay = parse_xai_catalog_overlay_json(&envelope, &clock).expect("parse");
+        let catalog = PriceCatalog::new_empty();
+        catalog.install_xai_overlay(overlay);
+        let snap = catalog.current();
+
+        // Null/empty pricing keeps flat image_price working.
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-img-flat-null"),
+            Some(20_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-img-flat-empty-obj"),
+            Some(20_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-img-flat-empty-arr"),
+            Some(20_000)
+        );
+
+        // Array-of-objects matrix without flat image_price resolves accurately.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-img-array-matrix",
+                Some("medium"),
+                Some("1k"),
+                None
+            ),
+            Some(20_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-img-array-matrix",
+                Some("high"),
+                Some("2K"),
+                None
+            ),
+            Some(80_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-img-array-matrix",
+                Some("auto"),
+                Some("1k"),
+                None
+            ),
+            Some(40_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-img-array-matrix"),
+            Some(80_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-img-array-matrix",
+                Some("high"),
+                Some("4k"),
+                None
+            ),
+            None
+        );
+
+        // Nested resolution -> quality object matrix matches identically.
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-img-nested-matrix",
+                Some("medium"),
+                Some("1k"),
+                None
+            ),
+            Some(20_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-img-nested-matrix",
+                Some("high"),
+                Some("1k"),
+                None
+            ),
+            Some(40_000)
+        );
+        assert_eq!(
+            snap.xai_image_unit_price_micros_for_options(
+                "grok-img-nested-matrix",
+                None,
+                Some("2k"),
+                None
+            ),
+            Some(80_000)
+        );
+
+        // Malformed / unknown / negative / float / overflow marks unbounded and NEVER falls back to image_price.
+        for bad_model in [
+            "grok-img-bad-unknown-key",
+            "grok-img-bad-negative",
+            "grok-img-bad-float",
+            "grok-img-bad-overflow",
+        ] {
+            let meta = &snap.xai_model_metadata[&format!("xai/{bad_model}")];
+            assert!(meta.has_unbounded_image_pricing, "{bad_model}");
+            assert!(meta.image_pricing_tiers.is_empty(), "{bad_model}");
+            assert_eq!(
+                snap.xai_image_unit_price_micros(bad_model),
+                None,
+                "{bad_model}"
+            );
+            assert_eq!(
+                snap.xai_image_unit_price_micros_for_options(
+                    bad_model,
+                    Some("medium"),
+                    Some("1k"),
+                    None
+                ),
+                None,
+                "{bad_model}"
+            );
+        }
     }
 }

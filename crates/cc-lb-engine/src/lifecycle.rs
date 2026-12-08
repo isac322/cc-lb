@@ -6870,6 +6870,9 @@ impl Lifecycle {
                 estimator.estimate_xai_image_generation(
                     &limit_request.model,
                     limit_request.xai_image_count.unwrap_or(1),
+                    limit_request.xai_image_quality.as_deref(),
+                    limit_request.xai_image_resolution.as_deref(),
+                    limit_request.xai_image_size.as_deref(),
                 )
             })
         } else {

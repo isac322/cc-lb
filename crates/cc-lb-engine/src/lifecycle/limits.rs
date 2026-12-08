@@ -43,6 +43,9 @@ pub(super) struct LimitRequest {
     pub(super) service_tier: Option<String>,
     pub(super) fanout_multiplier: i64,
     pub(super) xai_image_count: Option<u64>,
+    pub(super) xai_image_quality: Option<String>,
+    pub(super) xai_image_resolution: Option<String>,
+    pub(super) xai_image_size: Option<String>,
 }
 impl LimitRequest {
     /// Native Gemini operations use the normalized canonical model. Other
@@ -165,8 +168,8 @@ impl LimitRequest {
                 DEFAULT_MAX_INPUT_ESTIMATE
             });
         let local_cache_input = anthropic_input.filter(|_| !breakpoints.is_empty());
-        let xai_image_count = (capability == Some(ProviderCapability::XaiImages))
-            .then(|| crate::xai::request::inspect_xai_image_request(value).image_count);
+        let xai_image_facts = (capability == Some(ProviderCapability::XaiImages))
+            .then(|| crate::xai::request::inspect_xai_image_request(value));
         Self {
             model: model.to_owned(),
             max_tokens,
@@ -188,7 +191,16 @@ impl LimitRequest {
                 .and_then(|value| request_service_tier(value, capability))
                 .map(str::to_owned),
             fanout_multiplier,
-            xai_image_count,
+            xai_image_count: xai_image_facts.as_ref().map(|facts| facts.image_count),
+            xai_image_quality: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.quality.clone()),
+            xai_image_resolution: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.resolution.clone()),
+            xai_image_size: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.size.clone()),
         }
     }
 }

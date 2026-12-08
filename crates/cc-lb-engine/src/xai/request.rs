@@ -23,6 +23,7 @@ pub(crate) struct XaiRequestFacts {
     pub(crate) collection_ids: bool,
     pub(crate) attachment_search: bool,
     pub(crate) file_reference: bool,
+    pub(crate) inspection_budget_exhausted: bool,
     pub(crate) web_search: bool,
     pub(crate) x_search: bool,
     pub(crate) code_execution: bool,
@@ -37,12 +38,21 @@ pub(crate) struct XaiRequestFacts {
 impl XaiRequestFacts {
     /// True when the request references account-owned xAI external resources
     /// (`collections_search` / `collection_ids`, `attachment_search`, or typed
-    /// `input_file` / `file_id` attachments).
+    /// `input_file` / `file_id` attachments), or when payload inspection hits
+    /// the node cap before proving the payload resource-free.
     pub(crate) const fn has_external_resource_ref(&self) -> bool {
         self.collections_search
             || self.collection_ids
             || self.attachment_search
             || self.file_reference
+            || self.inspection_budget_exhausted
+    }
+
+    /// True when the request must be pinned to a single external-resource-owning
+    /// upstream (fail-closed when inspection budget is exhausted).
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const fn requires_external_resource_owner(&self) -> bool {
+        self.has_external_resource_ref()
     }
 
     /// True when the request declares stateless xAI built-in tools.
@@ -58,10 +68,13 @@ impl XaiRequestFacts {
 }
 
 /// Structured facts extracted once from an xAI `/v1/images/generations` request body.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct XaiImageRequestFacts {
     pub(crate) deferred: bool,
     pub(crate) image_count: u64,
+    pub(crate) quality: Option<String>,
+    pub(crate) resolution: Option<String>,
+    pub(crate) size: Option<String>,
 }
 
 impl Default for XaiImageRequestFacts {
@@ -69,6 +82,9 @@ impl Default for XaiImageRequestFacts {
         Self {
             deferred: false,
             image_count: 1,
+            quality: None,
+            resolution: None,
+            size: None,
         }
     }
 }
@@ -140,10 +156,23 @@ pub(crate) fn inspect_xai_request(
     };
     if let Some(content_root) = content_root {
         let mut remaining_nodes = MAX_INSPECT_NODES;
-        facts.file_reference = contains_typed_file_reference(content_root, &mut remaining_nodes);
+        match contains_typed_file_reference(content_root, &mut remaining_nodes) {
+            FileReferenceScan::Found => facts.file_reference = true,
+            FileReferenceScan::NotFound => {}
+            FileReferenceScan::BudgetExhausted => facts.inspection_budget_exhausted = true,
+        }
     }
 
     facts
+}
+
+fn normalized_optional_str(object: &Map<String, Value>, key: &str) -> Option<String> {
+    object
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase)
 }
 
 /// Inspects an already-parsed xAI `/v1/images/generations` body.
@@ -160,6 +189,9 @@ pub(crate) fn inspect_xai_image_request(value: Option<&Value>) -> XaiImageReques
     XaiImageRequestFacts {
         deferred,
         image_count,
+        quality: normalized_optional_str(object, "quality"),
+        resolution: normalized_optional_str(object, "resolution"),
+        size: normalized_optional_str(object, "size"),
     }
 }
 
@@ -251,18 +283,34 @@ fn is_typed_file_object(object: &Map<String, Value>) -> bool {
     }
 }
 
-fn contains_typed_file_reference(value: &Value, remaining_nodes: &mut usize) -> bool {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileReferenceScan {
+    Found,
+    NotFound,
+    BudgetExhausted,
+}
+
+fn contains_typed_file_reference(value: &Value, remaining_nodes: &mut usize) -> FileReferenceScan {
     if *remaining_nodes == 0 {
-        return false;
+        return FileReferenceScan::BudgetExhausted;
     }
     *remaining_nodes -= 1;
     match value {
-        Value::Array(items) => items
-            .iter()
-            .any(|item| contains_typed_file_reference(item, remaining_nodes)),
+        Value::Array(items) => {
+            for item in items {
+                match contains_typed_file_reference(item, remaining_nodes) {
+                    FileReferenceScan::Found => return FileReferenceScan::Found,
+                    FileReferenceScan::BudgetExhausted => {
+                        return FileReferenceScan::BudgetExhausted;
+                    }
+                    FileReferenceScan::NotFound => {}
+                }
+            }
+            FileReferenceScan::NotFound
+        }
         Value::Object(object) => {
             if is_typed_file_object(object) {
-                return true;
+                return FileReferenceScan::Found;
             }
             for (key, child) in object {
                 // Annotations and schema definitions are never input file attachments.
@@ -272,15 +320,21 @@ fn contains_typed_file_reference(value: &Value, remaining_nodes: &mut usize) -> 
                 ) {
                     continue;
                 }
-                if matches!(child, Value::Array(_) | Value::Object(_))
-                    && contains_typed_file_reference(child, remaining_nodes)
-                {
-                    return true;
+                if matches!(child, Value::Array(_) | Value::Object(_)) {
+                    match contains_typed_file_reference(child, remaining_nodes) {
+                        FileReferenceScan::Found => return FileReferenceScan::Found,
+                        FileReferenceScan::BudgetExhausted => {
+                            return FileReferenceScan::BudgetExhausted;
+                        }
+                        FileReferenceScan::NotFound => {}
+                    }
                 }
             }
-            false
+            FileReferenceScan::NotFound
         }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => false,
+        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            FileReferenceScan::NotFound
+        }
     }
 }
 
@@ -423,13 +477,16 @@ mod tests {
     }
 
     #[test]
-    fn inspects_xai_image_request_deferred_and_count() {
+    fn inspects_xai_image_request_deferred_count_and_matrix_options() {
         let default_req = json!({"model": "grok-imagine-image", "prompt": "a cat"});
         assert_eq!(
             inspect_xai_image_request(Some(&default_req)),
             XaiImageRequestFacts {
                 deferred: false,
                 image_count: 1,
+                quality: None,
+                resolution: None,
+                size: None,
             }
         );
 
@@ -437,14 +494,50 @@ mod tests {
             "model": "grok-imagine-image",
             "prompt": "a cat",
             "deferred": true,
-            "n": 3
+            "n": 3,
+            "quality": " HIGH ",
+            "resolution": "2K",
+            "size": "1024X1024"
         });
         assert_eq!(
             inspect_xai_image_request(Some(&deferred_multi)),
             XaiImageRequestFacts {
                 deferred: true,
                 image_count: 3,
+                quality: Some("high".to_owned()),
+                resolution: Some("2k".to_owned()),
+                size: Some("1024x1024".to_owned()),
             }
         );
+    }
+
+    #[test]
+    fn fails_closed_when_node_inspection_budget_is_exhausted() {
+        // 1. Deep filler exceeding MAX_INSPECT_NODES (16_384) without any file reference.
+        let filler_items: Vec<Value> = (0..17_000).map(|i| json!(i)).collect();
+        let deep_filler = json!({
+            "model": "grok-4.7",
+            "input": filler_items,
+        });
+        let facts = inspect_xai_request(ProviderCapability::XaiResponses, Some(&deep_filler));
+        assert!(!facts.file_reference);
+        assert!(facts.inspection_budget_exhausted);
+        assert!(facts.requires_external_resource_owner());
+        assert!(facts.has_external_resource_ref());
+        assert!(facts.requires_api_host());
+
+        // 2. A typed file reference hidden past the 16_384-node budget still fails closed.
+        let mut past_budget_items: Vec<Value> = (0..17_000).map(|i| json!(i)).collect();
+        past_budget_items.push(json!({"type": "input_file", "file_id": "file_hidden"}));
+        let hidden_file = json!({
+            "model": "grok-4.7",
+            "input": past_budget_items,
+        });
+        let facts_hidden =
+            inspect_xai_request(ProviderCapability::XaiResponses, Some(&hidden_file));
+        assert!(facts_hidden.inspection_budget_exhausted);
+        assert!(facts_hidden.requires_external_resource_owner());
+        assert!(facts_hidden.has_external_resource_ref());
+        assert!(facts_hidden.requires_api_host());
     }
 }
