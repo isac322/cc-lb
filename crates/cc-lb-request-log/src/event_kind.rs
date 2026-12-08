@@ -79,7 +79,7 @@ impl RequestEventKind {
     /// Classify endpoint families without model ids or other high-cardinality
     /// values. Provider prefixes are normalized to the engine's canonical path.
     pub fn from_path(path: &str) -> Self {
-        let path = ["/anthropic", "/openai", "/gemini"]
+        let path = ["/anthropic", "/openai", "/gemini", "/xai"]
             .iter()
             .find_map(|prefix| {
                 path.strip_prefix(prefix)
@@ -89,11 +89,9 @@ impl RequestEventKind {
         match path {
             "/v1/messages" => Self::Messages,
             "/v1/messages/count_tokens" | "/v1/responses/input_tokens" => Self::CountTokens,
-            "/v1/responses"
-            | "/xai/v1/responses"
-            | "/v1/responses/compact"
-            | "/v1/realtime"
-            | "/v1/live" => Self::OpenaiResponses,
+            "/v1/responses" | "/v1/responses/compact" | "/v1/realtime" | "/v1/live" => {
+                Self::OpenaiResponses
+            }
             p if p.starts_with("/v1/live/") => Self::OpenaiResponses,
             "/v1/realtime/calls" => Self::Other,
             "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent" => {
@@ -446,5 +444,21 @@ mod tests {
             assert_eq!(json, format!("\"{}\"", kind.as_str()));
         }
         assert!("bogus".parse::<RequestEventKind>().is_err());
+    }
+
+    #[test]
+    fn xai_prefix_strips_to_matching_canonical_event_kinds() {
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/responses"),
+            RequestEventKind::OpenaiResponses
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/chat/completions"),
+            RequestEventKind::ChatCompletions
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/models"),
+            RequestEventKind::Models
+        );
     }
 }

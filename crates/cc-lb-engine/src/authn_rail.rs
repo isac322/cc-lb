@@ -363,6 +363,7 @@ mod tests {
             cc_lb_domain::Provider::Anthropic,
             cc_lb_domain::Provider::Openai,
             cc_lb_domain::Provider::Gemini,
+            cc_lb_domain::Provider::Xai,
         ] {
             let bus = std::sync::Arc::new(cc_lb_control::InMemoryBus::new());
             let mut events = bus.subscribe_lifecycle();

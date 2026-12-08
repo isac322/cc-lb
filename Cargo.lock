@@ -640,6 +640,7 @@ dependencies = [
  "cc-lb-oidc",
  "cc-lb-plugin-wire",
  "cc-lb-pricing",
+ "cc-lb-provider-xai",
  "cc-lb-providers",
  "cc-lb-quota",
  "cc-lb-request-log",
@@ -813,6 +814,7 @@ dependencies = [
  "cc-lb-lifecycle",
  "cc-lb-oauth-protocol",
  "cc-lb-oidc",
+ "cc-lb-provider-xai",
  "cc-lb-quota",
  "cc-lb-request-log",
  "cc-lb-routing",
@@ -885,6 +887,7 @@ dependencies = [
  "cc-lb-oidc",
  "cc-lb-pricing",
  "cc-lb-provider-spi",
+ "cc-lb-provider-xai",
  "cc-lb-providers",
  "cc-lb-proxy-telemetry",
  "cc-lb-quota",
@@ -1216,6 +1219,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "cc-lb-provider-xai"
+version = "2.2.1"
+dependencies = [
+ "bytes",
+ "cc-lb-domain",
+ "cc-lb-provider-spi",
+ "cc-lb-workspace-hack",
+ "http",
+ "serde_json",
+]
+
+[[package]]
 name = "cc-lb-providers"
 version = "2.2.1"
 dependencies = [
@@ -1226,6 +1241,7 @@ dependencies = [
  "cc-lb-provider-openai",
  "cc-lb-provider-spi",
  "cc-lb-provider-vertex",
+ "cc-lb-provider-xai",
  "cc-lb-workspace-hack",
  "http",
  "serde_json",

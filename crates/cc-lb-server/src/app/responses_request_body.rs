@@ -56,12 +56,15 @@ impl ResponsesRequestBodyError {
         }
     }
 
-    pub(super) fn into_response(self) -> Response<Body> {
+    pub(super) fn into_response_for_provider(
+        self,
+        provider: cc_lb_domain::Provider,
+    ) -> Response<Body> {
         match self {
-            Self::TooLarge => super::body_too_large_response(cc_lb_domain::Provider::Openai),
+            Self::TooLarge => super::body_too_large_response(provider),
             Self::InvalidEncoding => {
                 let mut response = cc_lb_engine::provider_scope_error_response(
-                    cc_lb_domain::Provider::Openai,
+                    provider,
                     StatusCode::BAD_REQUEST,
                     "invalid_request_error",
                     INVALID_REQUEST_BODY_MESSAGE,
@@ -70,7 +73,7 @@ impl ResponsesRequestBodyError {
                 response
             }
             Self::Internal => cc_lb_engine::provider_scope_error_response(
-                cc_lb_domain::Provider::Openai,
+                provider,
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "server_error",
                 INTERNAL_BODY_DECODE_MESSAGE,
@@ -174,7 +177,12 @@ fn should_normalize(request: &Request<Bytes>) -> bool {
         && request
             .extensions()
             .get::<cc_lb_engine::ProviderScope>()
-            .is_none_or(|scope| scope.0 == cc_lb_domain::Provider::Openai)
+            .is_none_or(|scope| {
+                matches!(
+                    scope.0,
+                    cc_lb_domain::Provider::Openai | cc_lb_domain::Provider::Xai
+                )
+            })
 }
 
 fn content_coding(headers: &HeaderMap) -> Result<ContentCoding, ResponsesRequestBodyError> {
@@ -387,7 +395,8 @@ mod tests {
         use http_body_util::BodyExt;
         use serde_json::Value;
 
-        let response = ResponsesRequestBodyError::TooLarge.into_response();
+        let response = ResponsesRequestBodyError::TooLarge
+            .into_response_for_provider(cc_lb_domain::Provider::Openai);
         assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
         assert_eq!(
             response.headers()[http::header::CONTENT_TYPE],
@@ -412,6 +421,19 @@ mod tests {
             })
         );
         assert!(parsed.get("type").is_none());
+
+        let xai_response = ResponsesRequestBodyError::TooLarge
+            .into_response_for_provider(cc_lb_domain::Provider::Xai);
+        assert_eq!(xai_response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let xai_body = xai_response
+            .into_body()
+            .collect()
+            .await
+            .expect("xai error body should collect")
+            .to_bytes();
+        let xai_parsed: Value =
+            serde_json::from_slice(&xai_body).expect("xai error body should be valid JSON");
+        assert_eq!(xai_parsed, parsed);
     }
 
     #[test]

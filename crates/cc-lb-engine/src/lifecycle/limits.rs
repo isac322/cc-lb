@@ -7,7 +7,12 @@ pub(super) fn use_image_rates_for_admission(
 ) -> bool {
     matches!(
         capability,
-        Some(ProviderCapability::OpenaiResponses | ProviderCapability::OpenaiChatCompletions)
+        Some(
+            ProviderCapability::OpenaiResponses
+                | ProviderCapability::OpenaiChatCompletions
+                | ProviderCapability::XaiResponses
+                | ProviderCapability::XaiChatCompletions
+        )
     ) || (capability == Some(ProviderCapability::OpenaiImages)
         && matches!(path, "/v1/images/edits" | "/v1/images/variations"))
 }

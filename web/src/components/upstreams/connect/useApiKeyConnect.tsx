@@ -216,9 +216,8 @@ export function useApiKeyConnect({
   // Base URL is a rare need: hidden behind "Use a custom endpoint".
   const [endpointOpen, setEndpointOpen] = useState(
     () =>
-      Boolean(replace) &&
-      (replace?.base_url ?? '').trim().replace(/\/+$/, '') !==
-        defaultEndpointFor(kind),
+      Boolean(replace?.base_url?.trim()) &&
+      !isDefaultProviderEndpoint(kind, replace!.base_url!),
   );
   useEffect(() => {
     if (previousKind.current === kind) return;
@@ -465,7 +464,8 @@ export function useApiKeyConnect({
           api_key_value: apiKeyValue,
           ...(provider === 'anthropic'
             ? { workspace_id: workspace }
-            : projectId.trim()
+            : (provider === 'openai' || provider === 'gemini') &&
+                projectId.trim()
               ? { project_id: projectId.trim() }
               : {}),
           skip_preflight: unverified || undefined,
@@ -829,6 +829,7 @@ export function useApiKeyConnect({
         <KeyProblemNotice
           provider={provider}
           problem={problem}
+          detail={checked?.detail}
           customEndpoint={!isDefaultEndpoint}
           requestError={requestError}
           onRetry={() => void checkKey()}
@@ -946,6 +947,7 @@ export function useApiKeyConnect({
         <KeyProblemNotice
           provider={provider}
           problem={workspaceProblem === 'key_invalid' ? null : workspaceProblem}
+          detail={workspaceCheck?.detail}
           customEndpoint={!anthropicHost}
           checks="workspace"
           requestError={requestError}
@@ -994,6 +996,7 @@ export function useApiKeyConnect({
 function KeyProblemNotice({
   provider,
   problem,
+  detail = null,
   customEndpoint = false,
   checks = 'key',
   requestError,
@@ -1003,6 +1006,7 @@ function KeyProblemNotice({
 }: {
   provider: ProviderFamily;
   problem: KeyProblem | null;
+  detail?: string | null;
   /** The key went to a proxy: Console's create-key guide doesn't apply. */
   customEndpoint?: boolean;
   /** What `Try again` re-checks: the key alone, or it with the workspace. */
@@ -1070,6 +1074,11 @@ function KeyProblemNotice({
         <Notice role="alert">
           {PROVIDER_LABELS[provider]} rejected this key. Check the key or
           endpoint, then try again.
+          {detail ? (
+            <span className="mt-0.5 block text-caption text-text-faint">
+              {detail}
+            </span>
+          ) : null}
         </Notice>
       );
     case 'key_oat':
@@ -1087,6 +1096,11 @@ function KeyProblemNotice({
           {provider === 'anthropic'
             ? "Valid key, but Anthropic won't let it count tokens. Save anyway → add it unverified."
             : `Valid ${PROVIDER_LABELS[provider]} key, but the provider denied the check. Save without checking → add it unverified.`}
+          {detail ? (
+            <span className="mt-0.5 block text-caption text-text-faint">
+              {detail}
+            </span>
+          ) : null}
         </Notice>
       );
     case 'probe_unreachable':
@@ -1096,6 +1110,11 @@ function KeyProblemNotice({
             ? "Couldn't reach your endpoint."
             : `Couldn't reach ${PROVIDER_LABELS[provider]}.`}{' '}
           Try again → check the {checks}.
+          {detail ? (
+            <span className="mt-0.5 block text-caption text-text-faint">
+              {detail}
+            </span>
+          ) : null}
         </Notice>
       );
     default:
@@ -1222,9 +1241,11 @@ function FinishStep({
   const replacing = name === null;
   if (provider !== 'anthropic') {
     const label = PROVIDER_LABELS[provider];
+    const showUnverified =
+      unverified || (final !== null && final.inference !== 'ok');
     return (
       <div className="flex flex-col gap-4">
-        {unverified ? (
+        {showUnverified ? (
           <StepHeading
             title="Key not verified"
             subtitle="The upstream remains unverified until a provider check passes."
@@ -1239,6 +1260,11 @@ function FinishStep({
             }
           />
         )}
+        {showUnverified && final?.detail ? (
+          <Notice tone="warning" role="alert">
+            {final.detail}
+          </Notice>
+        ) : null}
         <div className="@container rounded-sm border border-subtle p-3">
           <DetailFacts>
             <DetailFact label="Provider">{label}</DetailFact>
@@ -1254,11 +1280,13 @@ function FinishStep({
                 {final ? 'Provider-native check' : 'Not checked'}
               </span>
             </DetailFact>
-            <DetailFact label="Project">
-              <span className="break-all font-mono text-data">
-                {projectId || 'Not configured'}
-              </span>
-            </DetailFact>
+            {provider === 'openai' || provider === 'gemini' ? (
+              <DetailFact label="Project">
+                <span className="break-all font-mono text-data">
+                  {projectId || 'Not configured'}
+                </span>
+              </DetailFact>
+            ) : null}
           </DetailFacts>
         </div>
         {name === null ? null : (
@@ -1278,7 +1306,8 @@ function FinishStep({
             />
           </Field>
         )}
-        {replacing ? null : (
+        {replacing ||
+        (provider !== 'openai' && provider !== 'gemini') ? null : (
           <Field
             label="Project ID"
             hint="Optional provider project provenance. It never authorizes administrator reporting."

@@ -590,20 +590,32 @@ pub(crate) async fn provider_native_preflight(
     if let Some(result) = provider_probe_status(kind, status, zero_rpm, &body) {
         return provider_outcome(key, now_unix_secs, kind, project_id, result);
     }
-    let models = provider_model_candidates(kind, &body);
-    if models.is_empty() {
-        return provider_outcome(
-            key,
-            now_unix_secs,
-            kind,
-            project_id,
-            ProviderProbeResult::Unreachable { timed_out: false },
-        );
-    }
+    let models = match provider_model_candidates(kind, &body) {
+        ProviderModelDiscovery::Candidates(models) => models,
+        ProviderModelDiscovery::EmptyCatalog => {
+            let empty_probe_result = if kind == UpstreamKind::XaiApiKey {
+                // Discovery returned 200 OK with no Responses-compatible models (e.g., image/video-only);
+                // keep verification unverified rather than probing incompatible endpoints or claiming unreachable.
+                ProviderProbeResult::Unverified
+            } else {
+                ProviderProbeResult::Unreachable { timed_out: false }
+            };
+            return provider_outcome(key, now_unix_secs, kind, project_id, empty_probe_result);
+        }
+        ProviderModelDiscovery::InvalidPayload => {
+            return provider_outcome(
+                key,
+                now_unix_secs,
+                kind,
+                project_id,
+                ProviderProbeResult::Unreachable { timed_out: false },
+            );
+        }
+    };
 
     let mut result = ProviderProbeResult::Unreachable { timed_out: false };
     for model in models {
-        let candidate = match kind {
+        let (candidate, explicit_invalid_xai_key) = match kind {
             UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
                 let url = provider_inference_url(base_url, kind, &model, None);
                 match provider_request(
@@ -616,11 +628,13 @@ pub(crate) async fn provider_native_preflight(
                 )
                 .await
                 {
-                    Ok((status, zero_rpm, body)) => {
+                    Ok((status, zero_rpm, body)) => (
                         provider_probe_status(kind, status, zero_rpm, &body)
-                            .unwrap_or(ProviderProbeResult::Ok)
-                    }
-                    Err(result) => result,
+                            .unwrap_or(ProviderProbeResult::Ok),
+                        kind == UpstreamKind::XaiApiKey
+                            && is_explicit_xai_invalid_key(status, &body),
+                    ),
+                    Err(result) => (result, false),
                 }
             }
             UpstreamKind::GeminiApiKey => {
@@ -658,19 +672,34 @@ pub(crate) async fn provider_native_preflight(
                     provider_status_result(status).unwrap_or(ProviderProbeResult::Ok)
                 })
                 .unwrap_or_else(|result| result);
-                combine_provider_results([generate, count_tokens])
+                (combine_provider_results([generate, count_tokens]), false)
             }
-            _ => ProviderProbeResult::Rejected {
-                code: RemediationCode::KeyInvalid,
-            },
+            _ => (
+                ProviderProbeResult::Rejected {
+                    code: RemediationCode::KeyInvalid,
+                },
+                false,
+            ),
         };
-        let try_next = kind != UpstreamKind::XaiApiKey
-            && matches!(
+        let try_next = if kind == UpstreamKind::XaiApiKey {
+            !explicit_invalid_xai_key
+                && (matches!(
+                    &candidate,
+                    ProviderProbeResult::Unreachable { timed_out: false }
+                ) || matches!(
+                    &candidate,
+                    ProviderProbeResult::Rejected {
+                        code: RemediationCode::KeyInvalid
+                    }
+                ))
+        } else {
+            matches!(
                 candidate,
                 ProviderProbeResult::Rejected {
                     code: RemediationCode::KeyInvalid
                 }
-            );
+            )
+        };
         result = candidate;
         if !try_next || matches!(candidate, ProviderProbeResult::Ok) {
             break;
@@ -792,6 +821,22 @@ fn vertex_status_result(status: StatusCode, body: &[u8]) -> ProviderProbeResult 
         _ => ProviderProbeResult::Unverified,
     }
 }
+fn is_explicit_xai_invalid_key(status: StatusCode, body: &[u8]) -> bool {
+    if status == StatusCode::UNAUTHORIZED {
+        return true;
+    }
+    let Some(value) = serde_json::from_slice::<Value>(body).ok() else {
+        return false;
+    };
+    cc_lb_provider_xai::error::parse_xai_flat_error_value(&value).is_some_and(|fields| {
+        cc_lb_provider_xai::error::is_xai_invalid_api_key_fields(
+            status,
+            fields.code,
+            fields.message,
+        )
+    })
+}
+
 fn provider_probe_status(
     kind: UpstreamKind,
     status: StatusCode,
@@ -804,41 +849,37 @@ fn provider_probe_status(
             StatusCode::BAD_REQUEST | StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS
         )
     {
-        let body = serde_json::from_slice::<Value>(body).ok();
-        let code = body
+        let value = serde_json::from_slice::<Value>(body).ok();
+        let fields = value
             .as_ref()
-            .and_then(|body| body.get("code"))
-            .and_then(Value::as_str);
-        let error = body
-            .as_ref()
-            .and_then(|body| body.get("error"))
-            .and_then(Value::as_str);
+            .and_then(cc_lb_provider_xai::error::parse_xai_flat_error_value);
+        let code = fields.and_then(|fields| fields.code).or_else(|| {
+            value
+                .as_ref()
+                .and_then(|value| value.get("code"))
+                .and_then(Value::as_str)
+        });
+        let error = fields.and_then(|fields| fields.message).or_else(|| {
+            value
+                .as_ref()
+                .and_then(|value| value.get("error"))
+                .and_then(Value::as_str)
+        });
         if (status == StatusCode::FORBIDDEN
-            && matches!(
-                code,
-                Some("spending-limit" | "personal-team-blocked:spending-limit")
-            ))
+            && cc_lb_provider_xai::error::is_xai_spending_limit_code(code))
             || (status == StatusCode::TOO_MANY_REQUESTS
-                && (zero_rpm || error.is_some_and(xai_error_has_zero_rpm)))
+                && (zero_rpm
+                    || error.is_some_and(cc_lb_provider_xai::error::xai_error_has_zero_rpm)))
         {
             return Some(ProviderProbeResult::NotFunded);
         }
         if status == StatusCode::BAD_REQUEST
-            && !(code == Some("invalid-argument")
-                && error.is_some_and(|error| error.starts_with("Incorrect API key provided")))
+            && !cc_lb_provider_xai::error::is_xai_invalid_api_key_fields(status, code, error)
         {
             return Some(ProviderProbeResult::Unreachable { timed_out: false });
         }
     }
     provider_status_result(status)
-}
-fn xai_error_has_zero_rpm(error: &str) -> bool {
-    error.lines().any(|line| {
-        line.trim()
-            .strip_prefix("Requests per Minute (actual/limit):")
-            .and_then(|counts| counts.split_once('/'))
-            .is_some_and(|(_, limit)| limit.trim() == "0")
-    })
 }
 
 fn provider_status_result(status: StatusCode) -> Option<ProviderProbeResult> {
@@ -862,10 +903,17 @@ fn provider_status_result(status: StatusCode) -> Option<ProviderProbeResult> {
 
 const MAX_PROVIDER_MODEL_CANDIDATES: usize = 3;
 
-fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> Vec<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProviderModelDiscovery {
+    Candidates(Vec<String>),
+    EmptyCatalog,
+    InvalidPayload,
+}
+
+fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> ProviderModelDiscovery {
     let value: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
-        Err(_) => return Vec::new(),
+        Err(_) => return ProviderModelDiscovery::InvalidPayload,
     };
     let models = match kind {
         UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => {
@@ -875,13 +923,14 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> Vec<String> {
         _ => None,
     };
     let Some(models) = models else {
-        return Vec::new();
+        return ProviderModelDiscovery::InvalidPayload;
     };
     let field = match kind {
         UpstreamKind::OpenaiApiKey | UpstreamKind::XaiApiKey => "id",
         UpstreamKind::GeminiApiKey => "name",
-        _ => return Vec::new(),
+        _ => return ProviderModelDiscovery::InvalidPayload,
     };
+    let mut saw_model_entry = false;
     let mut candidates = Vec::new();
     for model in models {
         let Some(name) = model
@@ -892,9 +941,20 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> Vec<String> {
         else {
             continue;
         };
+        saw_model_entry = true;
         if !is_non_generating_model(name) && !candidates.iter().any(|candidate| candidate == name) {
             candidates.push(name.to_owned());
         }
+    }
+    if kind == UpstreamKind::XaiApiKey {
+        candidates.truncate(MAX_PROVIDER_MODEL_CANDIDATES);
+        return if !candidates.is_empty() {
+            ProviderModelDiscovery::Candidates(candidates)
+        } else if models.is_empty() || saw_model_entry {
+            ProviderModelDiscovery::EmptyCatalog
+        } else {
+            ProviderModelDiscovery::InvalidPayload
+        };
     }
     for model in models {
         let Some(name) = model
@@ -913,7 +973,13 @@ fn provider_model_candidates(kind: UpstreamKind, body: &[u8]) -> Vec<String> {
         }
     }
     candidates.truncate(MAX_PROVIDER_MODEL_CANDIDATES);
-    candidates
+    if !candidates.is_empty() {
+        ProviderModelDiscovery::Candidates(candidates)
+    } else if models.is_empty() || saw_model_entry {
+        ProviderModelDiscovery::EmptyCatalog
+    } else {
+        ProviderModelDiscovery::InvalidPayload
+    }
 }
 
 fn is_non_generating_model(model: &str) -> bool {
@@ -928,6 +994,7 @@ fn is_non_generating_model(model: &str) -> bool {
         "tts-",
         "dall-e",
         "image",
+        "video",
     ]
     .iter()
     .any(|marker| model.contains(marker))
@@ -1051,7 +1118,13 @@ fn configured_project_id(
     let Some(project_id) = project_id else {
         return Ok(None);
     };
-    if provider_for_kind(kind).is_none() {
+    if !matches!(
+        kind,
+        UpstreamKind::OpenaiApiKey
+            | UpstreamKind::GeminiApiKey
+            | UpstreamKind::VertexApiKey
+            | UpstreamKind::VertexCredential
+    ) {
         return Err(UpstreamError::BadRequest {
             error: "unexpected_project_id",
             detail: "project_id is supported only for OpenAI and Gemini API-key upstreams"
@@ -1246,7 +1319,11 @@ fn provider_outcome(
             PreflightVerdict::Ok,
             WireInference::Unverified,
             Vec::new(),
-            Some(operator_message_for_kind(kind, None, false)),
+            Some(if kind == UpstreamKind::XaiApiKey {
+                "no compatible text model available to verify inference".to_owned()
+            } else {
+                operator_message_for_kind(kind, None, false)
+            }),
             true,
             None,
         ),
@@ -1923,11 +2000,11 @@ mod tests {
         let body = br#"{"data":[{"id":"text-embedding-3-small"},{"id":"gpt-4o"},{"id":"omni-moderation-latest"}]}"#;
         assert_eq!(
             provider_model_candidates(UpstreamKind::OpenaiApiKey, body),
-            vec![
+            ProviderModelDiscovery::Candidates(vec![
                 "gpt-4o".to_owned(),
                 "text-embedding-3-small".to_owned(),
                 "omni-moderation-latest".to_owned()
-            ]
+            ])
         );
     }
     #[test]
@@ -2042,5 +2119,58 @@ mod tests {
             assert!(configured_project_id(UpstreamKind::OpenaiApiKey, Some(value)).is_err());
             assert!(configured_project_id(UpstreamKind::GeminiApiKey, Some(value)).is_err());
         }
+    }
+
+    #[test]
+    fn xai_preflight_filters_video_rejects_project_id_and_checks_explicit_invalid_key() {
+        let project_err = configured_project_id(UpstreamKind::XaiApiKey, Some("proj_1"))
+            .expect_err("xAI must reject project_id");
+        assert!(matches!(
+            project_err,
+            UpstreamError::BadRequest {
+                error: "unexpected_project_id",
+                ..
+            }
+        ));
+        assert!(is_non_generating_model("grok-imagine-video"));
+        let models_body = br#"{"data":[{"id":"grok-4.7"},{"id":"grok-imagine-video"}]}"#;
+        assert_eq!(
+            provider_model_candidates(UpstreamKind::XaiApiKey, models_body),
+            ProviderModelDiscovery::Candidates(vec!["grok-4.7".to_owned()])
+        );
+        let media_only_models =
+            br#"{"data":[{"id":"grok-imagine-image"},{"id":"grok-imagine-video"}]}"#;
+        assert_eq!(
+            provider_model_candidates(UpstreamKind::XaiApiKey, media_only_models),
+            ProviderModelDiscovery::EmptyCatalog,
+            "image/video-only xAI model catalog must return EmptyCatalog without /v1/responses probes"
+        );
+        let empty_models = br#"{"data":[]}"#;
+        assert_eq!(
+            provider_model_candidates(UpstreamKind::XaiApiKey, empty_models),
+            ProviderModelDiscovery::EmptyCatalog,
+        );
+        for invalid in [
+            b"<html><body>200 OK fallback</body></html>".as_slice(),
+            b"{not-json".as_slice(),
+            br#"{"status":"ok"}"#.as_slice(),
+            br#"{"data":"not-an-array"}"#.as_slice(),
+            br#"{"data":[{"unexpected":true}]}"#.as_slice(),
+        ] {
+            assert_eq!(
+                provider_model_candidates(UpstreamKind::XaiApiKey, invalid),
+                ProviderModelDiscovery::InvalidPayload,
+                "invalid discovery payload must be rejected rather than treated as EmptyCatalog: {}",
+                String::from_utf8_lossy(invalid)
+            );
+        }
+        assert!(is_explicit_xai_invalid_key(
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":"Incorrect API key provided: xai-123"}"#
+        ));
+        assert!(!is_explicit_xai_invalid_key(
+            StatusCode::BAD_REQUEST,
+            br#"{"code":"invalid-argument","error":"Model not found"}"#
+        ));
     }
 }

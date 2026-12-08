@@ -319,7 +319,7 @@ function buildClientPathsAndMergeBlock(
           `- OpenAI Codex override path: \`${codexOmpUrl}\` (\`auth: apiKey\`, \`api: openai-codex-responses\`)`,
           `- OpenAI public v1 path: \`${openaiV1Url}\` (\`api: openai-responses\`)`,
           `- Gemini path: \`${geminiUrl}\``,
-          `- xAI (Grok) path: \`${xaiUrl}\` (\`api: openai-responses\`)`,
+          `- xAI (Grok) path: \`${xaiUrl}\` (\`api: openai-responses\`; built-in \`xai-oauth\` override also needs \`auth: apiKey\`)`,
         ],
         mergeInstructions: [
           isProxyHeader
@@ -348,6 +348,11 @@ function buildClientPathsAndMergeBlock(
           `  xai:`,
           `    baseUrl: ${tomlQuote(xaiUrl)}`,
           `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
+          `    api: openai-responses`,
+          `  xai-oauth:`,
+          `    baseUrl: ${tomlQuote(xaiUrl)}`,
+          `    apiKey: ${tomlQuote(ompApiKeyValue)}`,
+          `    auth: apiKey`,
           `    api: openai-responses`,
           `\`\`\``,
         ],
@@ -422,7 +427,7 @@ function buildClientPathsAndMergeBlock(
         mergeInstructions: isProxyHeader
           ? [
               `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,
-              `- Use placeholder key \`warp\` (\`ANTHROPIC_API_KEY=warp\`, \`OPENAI_API_KEY=warp\`, \`GEMINI_API_KEY=warp\`); the IAP / WARP reverse proxy supplies the identity header.`,
+              `- Use placeholder key \`warp\` (\`ANTHROPIC_API_KEY=warp\`, \`OPENAI_API_KEY=warp\`, \`GEMINI_API_KEY=warp\`, \`XAI_API_KEY=warp\`); the IAP / WARP reverse proxy supplies the identity header.`,
             ]
           : [
               `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,

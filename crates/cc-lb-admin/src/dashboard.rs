@@ -1030,25 +1030,40 @@ fn clear_bucket_cost_components(bucket: &mut UsageBucket) {
     bucket.cost_cache_creation_5m_micros = None;
     bucket.cost_cache_creation_1h_micros = None;
     bucket.cost_cache_read_micros = None;
+    bucket.cost_cache_write_30m_micros = None;
+    bucket.cost_cache_write_12h_micros = None;
 }
 
 fn sanitize_bucket_cost_components(bucket: &mut UsageBucket) {
-    let components = [
+    let core_components = [
         bucket.cost_input_micros,
         bucket.cost_output_micros,
         bucket.cost_cache_creation_5m_micros,
         bucket.cost_cache_creation_1h_micros,
         bucket.cost_cache_read_micros,
     ];
-    if components.iter().all(Option::is_none) {
+    let provider_write_components = [
+        bucket.cost_cache_write_30m_micros,
+        bucket.cost_cache_write_12h_micros,
+    ];
+    if core_components.iter().all(Option::is_none)
+        && provider_write_components.iter().all(Option::is_none)
+    {
         return;
     }
     let mut component_total = 0_u64;
-    for value in components {
+    for value in core_components {
         let Some(value) = value else {
             clear_bucket_cost_components(bucket);
             return;
         };
+        let Some(sum) = component_total.checked_add(value) else {
+            clear_bucket_cost_components(bucket);
+            return;
+        };
+        component_total = sum;
+    }
+    for value in provider_write_components.into_iter().flatten() {
         let Some(sum) = component_total.checked_add(value) else {
             clear_bucket_cost_components(bucket);
             return;
@@ -1371,6 +1386,27 @@ mod tests {
         assert_eq!(bucket.cost_cache_creation_5m_micros, None);
         assert_eq!(bucket.cost_cache_creation_1h_micros, None);
         assert_eq!(bucket.cost_cache_read_micros, None);
+    }
+
+    #[test]
+    fn provider_write_components_overflow_clears_all_seven_fields() {
+        let mut bucket = empty_bucket(0);
+        bucket.virtual_cost_micros = 50;
+        bucket.cost_input_micros = Some(10);
+        bucket.cost_output_micros = Some(10);
+        bucket.cost_cache_creation_5m_micros = Some(0);
+        bucket.cost_cache_creation_1h_micros = Some(0);
+        bucket.cost_cache_read_micros = Some(10);
+        bucket.cost_cache_write_30m_micros = Some(15);
+        bucket.cost_cache_write_12h_micros = Some(10); // sum = 55 > 50
+        sanitize_bucket_cost_components(&mut bucket);
+        assert_eq!(bucket.cost_input_micros, None);
+        assert_eq!(bucket.cost_output_micros, None);
+        assert_eq!(bucket.cost_cache_creation_5m_micros, None);
+        assert_eq!(bucket.cost_cache_creation_1h_micros, None);
+        assert_eq!(bucket.cost_cache_read_micros, None);
+        assert_eq!(bucket.cost_cache_write_30m_micros, None);
+        assert_eq!(bucket.cost_cache_write_12h_micros, None);
     }
 
     #[test]

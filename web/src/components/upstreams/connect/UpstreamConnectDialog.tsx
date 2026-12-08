@@ -12,6 +12,7 @@ import { type ReactNode, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import type { Upstream, UpstreamKind } from '../../../lib/api';
 import {
+  isDefaultProviderEndpoint,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -34,7 +35,6 @@ import {
   Notice,
 } from '../../ui/primitives';
 import { apiKeyUsable } from '../ApiKeyNotice';
-import { isAnthropicBaseUrl } from './apiKeyCopy';
 import {
   AccountCard,
   BrowserSignInPanel,
@@ -395,7 +395,7 @@ function ConnectDialogBody({
     if (!draft) return;
     try {
       const customBase =
-        oauthEndpointOpen && !isAnthropicBaseUrl(oauthBaseUrl)
+        oauthEndpointOpen && !isDefaultProviderEndpoint(kind, oauthBaseUrl)
           ? oauthBaseUrl.trim()
           : null;
       const created = await createFromDraft.mutateAsync({

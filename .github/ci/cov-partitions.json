@@ -247,6 +247,7 @@
             "cc-lb-provider-openai",
             "cc-lb-provider-spi",
             "cc-lb-provider-vertex",
+            "cc-lb-provider-xai",
             "cc-lb-providers",
             "cc-lb-proxy",
             "cc-lb-proxy-telemetry",

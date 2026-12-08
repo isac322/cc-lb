@@ -39,6 +39,7 @@ cc-lb-lifecycle = { workspace = true }
 cc-lb-oauth-protocol = { path = "../cc-lb-oauth-protocol" }
 cc-lb-pricing = { path = "../cc-lb-pricing" }
 cc-lb-provider-spi.workspace = true
+cc-lb-provider-xai.workspace = true
 cc-lb-providers.workspace = true
 cc-lb-proxy-telemetry.workspace = true
 cc-lb-routing-eval.workspace = true

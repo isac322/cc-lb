@@ -515,6 +515,11 @@ export function AccountCard({
       account.organizationName !== accountPrimary
         ? account.organizationName
         : null,
+      account.teamName &&
+      account.teamName !== accountPrimary &&
+      account.teamName !== account.organizationName
+        ? `Team: ${account.teamName}`
+        : null,
       providerPlanLabel(provider, {
         plan: account.plan,
         plan_name: account.planName,

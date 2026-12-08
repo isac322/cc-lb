@@ -26,7 +26,6 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         "/v1/messages" => Some("/v1/messages"),
         "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
         "/v1/responses" => Some("/v1/responses"),
-        "/xai/v1/responses" => Some("/xai/v1/responses"),
         "/v1/models" => Some("/v1/models"),
         "/v1/files" => Some("/v1/files"),
         _ if path.starts_with("/v1/models/") => Some("/v1/models/{id}"),
@@ -50,6 +49,12 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         _ if path.starts_with("/v1/") => Some("/v1/{*path}"),
         _ => None,
     }
+}
+
+fn provider_scope_label(extensions: &http::Extensions) -> Option<&'static str> {
+    extensions
+        .get::<ProviderScope>()
+        .map(|scope| scope.0.as_str())
 }
 
 async fn rewrite_codex_backend_request(mut request: Request<Body>, next: Next) -> Response<Body> {
@@ -139,7 +144,10 @@ pub(super) fn proxy_router(state: ProxyState, timeout_secs: u64) -> Router {
     let request_id_state = RequestIdState::uuid_v7("req_server_");
     let responses_ws_route = || {
         get(responses_websocket_handler).layer(cc_lb_observability::trace_layer().make_span_with(
-            cc_lb_observability::ProxyMakeSpan::with_route_template(proxy_route_template),
+            cc_lb_observability::ProxyMakeSpan::with_route_and_scope_template(
+                proxy_route_template,
+                provider_scope_label,
+            ),
         ))
     };
     let websocket_routes = Router::new()
@@ -400,7 +408,10 @@ pub(super) fn wrap_scoped_proxy_routes(
         ))
         .layer(HopByHopStripLayer::new())
         .layer(cc_lb_observability::trace_layer().make_span_with(
-            cc_lb_observability::ProxyMakeSpan::with_route_template(proxy_route_template),
+            cc_lb_observability::ProxyMakeSpan::with_route_and_scope_template(
+                proxy_route_template,
+                provider_scope_label,
+            ),
         ));
     let protected = Router::new()
         .merge(routes)

@@ -46,6 +46,7 @@ export interface AccountIdentity {
   rateLimitTier: string | null;
   plan: string | null;
   planName?: string | null;
+  teamName?: string | null;
   projectId: string | null;
 }
 export type IdentityVerdict =
@@ -80,6 +81,7 @@ export function identityOf(
     organizationType: org.organization_type,
     rateLimitTier: org.rate_limit_tier,
     plan: null,
+    teamName: null,
     projectId: null,
   };
 }
@@ -93,6 +95,7 @@ export function identityOfResult(
         | 'account_id'
         | 'plan'
         | 'plan_name'
+        | 'account_team_name'
         | 'project_id'
       >
     | null
@@ -109,6 +112,7 @@ export function identityOfResult(
       rateLimitTier: fromOrg.rateLimitTier ?? result.plan ?? null,
       plan: result.plan ?? fromOrg.plan,
       planName: result.plan_name ?? null,
+      teamName: result.account_team_name ?? null,
       projectId: result.project_id ?? fromOrg.projectId,
     };
   }
@@ -118,7 +122,8 @@ export function identityOfResult(
     !result.account_id &&
     !result.project_id &&
     !result.plan &&
-    !result.plan_name
+    !result.plan_name &&
+    !result.account_team_name
   )
     return null;
   return {
@@ -130,6 +135,7 @@ export function identityOfResult(
     rateLimitTier: result.plan ?? null,
     plan: result.plan ?? null,
     planName: result.plan_name ?? null,
+    teamName: result.account_team_name ?? null,
     projectId: result.project_id ?? null,
   };
 }

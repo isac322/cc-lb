@@ -24,6 +24,7 @@ cc-lb-oauth-protocol = { path = "../cc-lb-oauth-protocol" }
 cc-lb-quota.workspace = true
 cc-lb-request-log.workspace = true
 cc-lb-domain.workspace = true
+cc-lb-provider-xai.workspace = true
 cc-lb-routing.workspace = true
 cc-lb-upstream.workspace = true
 cc-lb-vertex-auth.workspace = true

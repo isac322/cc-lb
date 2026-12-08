@@ -1,6 +1,6 @@
 # Federated Proxy Authentication (OIDC / WIF)
 
-`cc-lb` supports short-lived proxy authentication via RFC 7523 (`POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token`, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`). Clients exchange an external Identity Provider (IdP) JWT or OIDC ID token for a short-lived Ed25519-signed `cc-lb` bearer token instead of storing long-lived static API keys.
+`cc-lb` supports short-lived proxy authentication via RFC 7523 (`POST /v1/oauth/token` and `POST /anthropic/v1/oauth/token`, `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer`). Clients exchange an external Identity Provider (IdP) JWT or OIDC ID token for a short-lived Ed25519-signed `cc-lb` bearer token (or authenticate transparently via an admin-configured `proxy_header`) instead of storing long-lived static API keys, and the resulting identity works across all proxied provider route families (`/v1/*`, `/anthropic/*`, `/openai/*`, `/gemini/*`, and `/xai/*` HTTP + WebSocket).
 
 For architecture and security invariants, see [ADR 0016](./adr/0016-federated-proxy-authentication-and-minimal-auth-cli.md).
 
@@ -462,9 +462,9 @@ providers:
         maxTokens: 16384
 ```
 
-### OpenCode, SDKs, and `curl`
+### OpenCode, xAI (`/xai/*`), SDKs, and `curl`
 
-Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')`:
+Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')` (or configure `proxy_header` mode with a placeholder key). The same credential or `proxy_header` authenticates Anthropic (`/anthropic/v1/*` / `/v1/*`), OpenAI (`/openai/v1/*`), Gemini (`/gemini/v1beta/*`), and xAI (`/xai/v1/responses` HTTP+WS, `/xai/v1/chat/completions`, `/xai/v1/models`). Note that overriding oh-my-pi's built-in `xai-oauth` provider against `https://proxy.example.com/xai/v1` also requires `auth: "apiKey"` and `api: "openai-responses"`.
 
 ```bash
 tok="$(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')" && \

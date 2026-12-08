@@ -1266,8 +1266,10 @@ type PoolQuotaChartProps = {
  */
 const POOL_STROKE_WIDTH = 1.5;
 const POOL_QUOTA_WINDOWS_DRAW_ORDER: readonly PoolQuotaWindow[] = [
+  'xai_monthly',
   '7d',
   '7d_fable',
+  'xai_weekly',
   '5h',
 ];
 
@@ -2134,7 +2136,9 @@ export function ProviderOverviewPage({
   const normalizedPoolHistoryWindows = quotaPoolHistory.data?.windows;
   const normalizedPoolAggregate = quotaAggregate.data;
   const liveProviderHistory =
-    scopedProvider === 'openai' || scopedProvider === 'gemini';
+    scopedProvider === 'openai' ||
+    scopedProvider === 'gemini' ||
+    scopedProvider === 'xai';
   const visiblePoolWindows = useMemo(
     () =>
       presentPoolQuotaWindows(

@@ -2112,7 +2112,7 @@ export function RouterSlotEditor({
                     <span>Prefer subscription upstreams</span>
                     <HelpIcon
                       label="Prefer subscription upstreams info"
-                      text="Selects using subscription quota and supported cache-cost evidence, with API keys as fallback."
+                      text="Applies subscription-quota and cache-cost ranking for Anthropic, OpenAI, and Gemini upstreams, with API keys as fallback; other providers (such as xAI) pass through unchanged."
                     />
                   </div>
                   {scopedProviders !== undefined ? (

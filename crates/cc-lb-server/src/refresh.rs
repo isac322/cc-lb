@@ -2499,7 +2499,11 @@ async fn refresh_flow(
     match token {
         Ok(response) => {
             let account_id = if upstream.kind == UpstreamKind::XaiOauth {
-                previous.account_id
+                previous.account_id.or_else(|| {
+                    response.id_token.as_deref().and_then(|token| {
+                        cc_lb_oauth_protocol::xai_identity_from_token(token).account_id
+                    })
+                })
             } else {
                 response.account_id.clone().or(previous.account_id)
             };

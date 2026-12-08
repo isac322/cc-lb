@@ -207,6 +207,17 @@ fn evaluate(
     config: &FilterConfig,
     now_unix_millis: u64,
 ) -> FilterOutput {
+    if !candidates.iter().any(|candidate| {
+        cc_lb_domain::BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS
+            .contains(&candidate.kind.provider())
+    }) {
+        return FilterOutput {
+            kept_upstream_ids: candidates.iter().map(|c| c.upstream_id).collect(),
+            reason: NOT_APPLICABLE_REASON.to_owned(),
+            per_candidate_reasons: Vec::new(),
+            subscription_preference: None,
+        };
+    }
     let canonical_model = ctx.canonical_model_id.as_str();
     // Preserve the original Anthropic scope even for mixed-provider inputs.
     // Normal routing has already restricted candidates to the request provider.
@@ -390,6 +401,7 @@ const GEMINI_BASE_WINDOWS: [&str; 2] = [WINDOW_GEMINI_FIVE_HOUR, WINDOW_GEMINI_S
 const THIRD_PARTY_BASE_WINDOWS: [&str; 2] =
     [WINDOW_THIRD_PARTY_FIVE_HOUR, WINDOW_THIRD_PARTY_SEVEN_DAY];
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn subscription_base_windows(kind: UpstreamKind, canonical_model: &str) -> &'static [&'static str] {
     match kind {
         UpstreamKind::AnthropicOauth => relevant_base_windows(canonical_model),
@@ -401,9 +413,16 @@ fn subscription_base_windows(kind: UpstreamKind, canonical_model: &str) -> &'sta
         {
             &THIRD_PARTY_BASE_WINDOWS
         }
-        // An unidentified Gemini model family cannot use either bucket as evidence
-        // of headroom or exhaustion. No relevant observations means UnknownProbe.
-        _ => &[],
+        // Unidentified Gemini models, API-key kinds, and xAI (display-only quotas)
+        // have no routable quota windows.
+        UpstreamKind::GeminiOauth
+        | UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::VertexApiKey
+        | UpstreamKind::VertexCredential
+        | UpstreamKind::XaiApiKey
+        | UpstreamKind::XaiOauth => &[],
     }
 }
 

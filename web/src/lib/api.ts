@@ -712,6 +712,7 @@ export interface RequestEvent {
   protocol?: RequestProtocol | null;
   status: number;
   upstream_error_type?: string;
+  upstream_error_code?: string | null;
   upstream_error_message?: string;
   thinking_tokens?: number;
   thinking_budget_tokens?: number;
@@ -1128,6 +1129,7 @@ export const PreflightWireResponseSchema = z.object({
     api_key_resolution: z.enum(['resolved', 'unresolved', 'not_applicable']),
   }),
   remediation: z.array(z.object({ code: z.enum(REMEDIATION_CODES) })),
+  detail: z.string().nullable().optional(),
   /** Unix seconds. */
   checked_at: z.number().int().nonnegative(),
 });
@@ -1145,6 +1147,7 @@ export interface PreflightResponse {
   usage_report: ApiKeyOrgCapability;
   key_type: ApiKeyType | null;
   remediation: Remediation[];
+  detail?: string | null;
 }
 
 /** The one adapter from the preflight wire envelope to the UI's flat view. */
@@ -1164,6 +1167,7 @@ export function normalizePreflight(
     usage_report: capabilities.usage_report,
     key_type: classification.key_type,
     remediation: wire.remediation,
+    ...(wire.detail !== undefined ? { detail: wire.detail } : {}),
   };
 }
 
@@ -1256,6 +1260,8 @@ export const KeyBillingStopKindSchema = z.enum([
   'openai_organization_usage_limit_exceeded',
   'gemini_payment_required',
   'gemini_failed_precondition',
+  'xai_spending_limit',
+  'xai_zero_rpm',
 ]);
 export type KeyBillingStopKind = z.infer<typeof KeyBillingStopKindSchema>;
 
@@ -1484,6 +1490,7 @@ export interface UpstreamOAuthStatusResponse {
   account_id?: string | null;
   plan?: string | null;
   plan_name?: string | null;
+  account_team_name?: string | null;
   project_id?: string | null;
 }
 
@@ -1897,6 +1904,7 @@ export interface DraftCompleteResponse {
   account_id?: string | null;
   plan?: string | null;
   plan_name?: string | null;
+  account_team_name?: string | null;
   project_id?: string | null;
 }
 

@@ -6,11 +6,14 @@ use crate::lifecycle::{
     DEFAULT_MAX_INPUT_ESTIMATE, INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES,
 };
 use crate::provider_capability::ProviderCapability;
-use crate::provider_image_tokens::{dimensions_base64, gemini_image_tokens, openai_image_tokens};
+use crate::provider_image_tokens::{
+    dimensions_base64, gemini_image_tokens, openai_image_tokens, xai_image_tokens,
+};
 
 #[derive(Clone, Copy)]
 enum Contract {
     Openai,
+    Xai,
     Gemini,
 }
 
@@ -52,12 +55,12 @@ pub(crate) fn estimate_provider_input(
     let (contract, responses, chat, gemini) = match capability? {
         ProviderCapability::OpenaiResponses
         | ProviderCapability::OpenaiResponsesCompact
-        | ProviderCapability::XaiResponses
-        | ProviderCapability::XaiResponsesCompact
         | ProviderCapability::OpenaiResponsesInputTokens => (Contract::Openai, true, false, false),
-        ProviderCapability::OpenaiChatCompletions | ProviderCapability::XaiChatCompletions => {
-            (Contract::Openai, false, true, false)
+        ProviderCapability::XaiResponses | ProviderCapability::XaiResponsesCompact => {
+            (Contract::Xai, true, false, false)
         }
+        ProviderCapability::OpenaiChatCompletions => (Contract::Openai, false, true, false),
+        ProviderCapability::XaiChatCompletions => (Contract::Xai, false, true, false),
         ProviderCapability::GeminiOpenaiChatCompletions => (Contract::Gemini, false, true, false),
         ProviderCapability::GeminiGenerateContent
         | ProviderCapability::GeminiCountTokens
@@ -154,6 +157,7 @@ impl Estimator<'_> {
     fn add_image(&mut self, detail: Option<&Value>, dimensions: Option<(u32, u32)>) {
         let tokens = match self.contract {
             Contract::Openai => openai_image_tokens(self.model, detail, dimensions),
+            Contract::Xai => xai_image_tokens(),
             Contract::Gemini => gemini_image_tokens(self.model, detail, dimensions),
         };
         self.images = self.images.saturating_add(tokens);
@@ -208,7 +212,7 @@ impl Estimator<'_> {
                         (None, data_url_dimensions(url))
                     };
                     let detail = match self.contract {
-                        Contract::Openai => detail,
+                        Contract::Openai | Contract::Xai => detail,
                         // OpenAI detail is not Gemini's media-resolution control.
                         Contract::Gemini => part_resolution(value).or(self.resolution),
                     };
@@ -492,17 +496,38 @@ mod tests {
             ),
             4_000
         );
-        let byte_limited = json!({
+        let body = json!({
             "instructions":"x".repeat(INPUT_ESTIMATE_MAX_BYTES + 4),
             "input":[{"content":[{"type":"input_image","file_id":"file_1"}]}]
         });
         assert_eq!(
-            estimate(
-                &byte_limited,
-                "unknown",
-                ProviderCapability::OpenaiResponses
-            ),
+            estimate(&body, "unknown", ProviderCapability::OpenaiResponses),
             (INPUT_ESTIMATE_MAX_BYTES / 4) as i64
+        );
+    }
+
+    #[test]
+    fn xai_images_use_conservative_image_budget() {
+        let low = json!({"input":[{"content":[{"type":"input_image","detail":"low","image_url":"https://example.com/a.png"}]}]});
+        let high_unknown_dims = json!({"input":[{"content":[{"type":"input_image","detail":"high","image_url":"https://example.com/a.png"}]}]});
+        let many_xai = json!({"input":[{"content":[
+            {"type":"input_image","detail":"low","image_url":"https://example.com/1.png"},
+            {"type":"input_image","detail":"high","image_url":"https://example.com/2.png"},
+            {"type":"input_image","detail":"high","image_url":"https://example.com/3.png"},
+            {"type":"input_image","detail":"high","image_url":"https://example.com/4.png"}
+        ]}]});
+        let single_low = estimate(&low, "grok-4.7", ProviderCapability::XaiResponses);
+        let single_high = estimate(
+            &high_unknown_dims,
+            "grok-4.7",
+            ProviderCapability::XaiResponses,
+        );
+        assert!(single_low >= 73_800, "{single_low}");
+        assert!(single_high >= 73_800, "{single_high}");
+        let many_estimate = estimate(&many_xai, "grok-4.7", ProviderCapability::XaiResponses);
+        assert!(
+            many_estimate >= 4 * 73_800,
+            "multi-image xAI admission must stay conservative: {many_estimate}"
         );
     }
 }

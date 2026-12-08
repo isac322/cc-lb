@@ -98,7 +98,13 @@ async fn exchange_token(
 
 #[tokio::test]
 async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
-    let server = common::spawn_inprocess_server().await;
+    let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
+        "",
+        Vec::new(),
+        fake_anthropic::AppConfig::default(),
+        1 << 20,
+    )
+    .await;
     let client = reqwest::Client::new();
     let now = now_unix_secs();
 
@@ -2658,4 +2664,290 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
             && bob_name.len() == "bob@runbear.test-".len() + 8,
         "colliding JIT principal name must disambiguate cleanly, got {bob_name}",
     );
+}
+
+#[tokio::test]
+async fn federated_xai_http_and_websocket_work_with_jwt_and_proxy_header() {
+    use axum::{
+        Router,
+        extract::{
+            Request, State,
+            ws::{Message as AxumWsMessage, WebSocket, WebSocketUpgrade},
+        },
+        response::IntoResponse,
+        routing::post,
+    };
+    use futures_util::{SinkExt, StreamExt};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::{Message as ClientWsMessage, client::IntoClientRequest};
+
+    type XaiRecordedCall = (String, String, Option<String>);
+
+    #[derive(Clone, Default)]
+    struct XaiFakeState(Arc<Mutex<Vec<XaiRecordedCall>>>);
+
+    async fn xai_http_responses(
+        State(state): State<XaiFakeState>,
+        req: Request,
+    ) -> impl IntoResponse {
+        let iap_hdr = req
+            .headers()
+            .get("x-goog-iap-jwt-assertion")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let auth = req
+            .headers()
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        state
+            .0
+            .lock()
+            .unwrap()
+            .push(("HTTP".to_owned(), auth, iap_hdr));
+        axum::Json(json!({
+            "id": "resp_xai_fed_http",
+            "object": "response",
+            "status": "completed",
+            "model": "grok-4.7",
+            "usage": {
+                "input_tokens": 12,
+                "output_tokens": 5,
+                "total_tokens": 17,
+                "cost_in_usd_ticks": 120_000
+            }
+        }))
+    }
+
+    async fn xai_ws_responses(
+        State(state): State<XaiFakeState>,
+        headers: axum::http::HeaderMap,
+        ws: WebSocketUpgrade,
+    ) -> impl IntoResponse {
+        let iap_hdr = headers
+            .get("x-goog-iap-jwt-assertion")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        ws.on_upgrade(move |mut socket: WebSocket| async move {
+            if let Some(Ok(AxumWsMessage::Text(_))) = socket.recv().await {
+                state
+                    .0
+                    .lock()
+                    .unwrap()
+                    .push(("WS".to_owned(), auth, iap_hdr));
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        r#"{"type":"response.created","response":{"id":"resp_xai_fed_ws","object":"response","status":"in_progress"}}"#.into(),
+                    ))
+                    .await;
+                let _ = socket
+                    .send(AxumWsMessage::Text(
+                        r#"{"type":"response.completed","response":{"id":"resp_xai_fed_ws","object":"response","status":"completed","usage":{"input_tokens":10,"output_tokens":4,"total_tokens":14}}}"#.into(),
+                    ))
+                    .await;
+            }
+        })
+    }
+
+    let xai_state = XaiFakeState::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_addr = listener.local_addr().unwrap();
+    let app = Router::new()
+        .route(
+            "/v1/responses",
+            post(xai_http_responses).get(xai_ws_responses),
+        )
+        .with_state(xai_state.clone());
+    let fake_task = tokio::spawn(async move { axum::serve(listener, app).await });
+
+    let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
+        "",
+        Vec::new(),
+        fake_anthropic::AppConfig::default(),
+        1 << 20,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+
+    let create_upstream = client
+        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "xai-fed-test",
+            "kind": "xai_api_key",
+            "base_url": format!("http://{fake_addr}"),
+            "api_key_value": "xai-upstream-secret-key",
+            "skip_preflight": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_upstream.status(), 201);
+    let upstream_id: uuid::Uuid = create_upstream.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    let idp = MockOidcIdp::new("idp-xai", "https://xai-idp.example.test");
+    let issuer = server
+        .storage
+        .create_federation_issuer(
+            FederationIssuerCreate {
+                id: Some("xai-idp".to_owned()),
+                name: "xai-idp".to_owned(),
+                issuer_url: idp.issuer.clone(),
+                jwks_uri: None,
+                inline_jwks: Some(idp.inline_jwks_json()),
+                proxy_header: Some("x-goog-iap-jwt-assertion".to_owned()),
+                audiences: vec!["https://cc-lb.local".to_owned()],
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let principal = PrincipalStore::create(
+        &*server.storage,
+        PrincipalCreate {
+            name: "xai-fed-user".to_owned(),
+            kind: PrincipalKind::Human,
+            allowed_models: vec![],
+            allowed_upstreams: vec![upstream_id],
+            default_limits: vec![],
+            cache_keepalive: None,
+            openai_oauth_compat: None,
+        },
+        now,
+    )
+    .await
+    .unwrap();
+    server
+        .storage
+        .create_federation_rule(
+            FederationRuleCreate {
+                id: Some("xai-fed-rule".to_owned()),
+                issuer_id: issuer.id.clone(),
+                name: "xai-fed-rule".to_owned(),
+                match_claims: FederationMatchClaims {
+                    sub_exact: Some("xai-fed-sub".to_owned()),
+                    ..Default::default()
+                },
+                mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                target_principal_id: Some(principal.id),
+                jit_template: None,
+                token_ttl_secs: 900,
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+
+    let assertion = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": "https://cc-lb.local",
+        "sub": "xai-fed-sub",
+        "exp": now + 600,
+    }));
+    let jwt = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &assertion,
+    )
+    .await
+    .json::<Value>()
+    .await
+    .unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1) HTTP POST /xai/v1/responses via Bearer federated JWT
+    let http_jwt = client
+        .post(format!("http://{}/xai/v1/responses", server.proxy_addr))
+        .bearer_auth(&jwt)
+        .json(&json!({"model": "grok-4.7", "input": "hi"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_jwt.status(), 200);
+
+    // 2) HTTP POST /xai/v1/responses via IAP/WARP proxy_header + placeholder key "warp"
+    let http_iap = client
+        .post(format!("http://{}/xai/v1/responses", server.proxy_addr))
+        .bearer_auth("warp")
+        .header("x-goog-iap-jwt-assertion", &assertion)
+        .json(&json!({"model": "grok-4.7", "input": "hi iap"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(http_iap.status(), 200);
+
+    // 3) WebSocket GET /xai/v1/responses via Bearer federated JWT and proxy_header
+    for use_proxy_header in [false, true] {
+        let mut ws_req = format!("ws://{}/xai/v1/responses", server.proxy_addr)
+            .into_client_request()
+            .unwrap();
+        if use_proxy_header {
+            ws_req
+                .headers_mut()
+                .insert("authorization", "Bearer warp".parse().unwrap());
+            ws_req
+                .headers_mut()
+                .insert("x-goog-iap-jwt-assertion", assertion.parse().unwrap());
+        } else {
+            ws_req
+                .headers_mut()
+                .insert("authorization", format!("Bearer {jwt}").parse().unwrap());
+        }
+        let (mut socket, _) = tokio::time::timeout(
+            Duration::from_secs(10),
+            tokio_tungstenite::connect_async(ws_req),
+        )
+        .await
+        .expect("xai ws connect timeout")
+        .unwrap();
+        socket
+            .send(ClientWsMessage::Text(
+                r#"{"type":"response.create","model":"grok-4.7","input":"ws hi"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        let f1 = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("xai ws frame1")
+            .unwrap()
+            .unwrap();
+        let f2 = tokio::time::timeout(Duration::from_secs(10), socket.next())
+            .await
+            .expect("xai ws frame2")
+            .unwrap()
+            .unwrap();
+        assert!(matches!(f1, ClientWsMessage::Text(_)));
+        assert!(matches!(f2, ClientWsMessage::Text(_)));
+    }
+
+    let recorded = xai_state.0.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 4);
+    for (transport, auth, iap) in &recorded {
+        assert_eq!(
+            auth, "Bearer xai-upstream-secret-key",
+            "unexpected auth for {transport}"
+        );
+        assert!(iap.is_none(), "proxy_header leaked to upstream {transport}");
+    }
+    fake_task.abort();
 }

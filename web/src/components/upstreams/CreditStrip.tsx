@@ -45,6 +45,8 @@ const STOP_LABEL: Record<KeyBillingStopKind, string> = {
   openai_organization_usage_limit_exceeded: 'Organization usage limit exceeded',
   gemini_payment_required: 'Payment required',
   gemini_failed_precondition: 'Billing prerequisite failed',
+  xai_spending_limit: 'Spend limit reached',
+  xai_zero_rpm: 'Account not funded (0 RPM)',
 };
 
 type StopGuidance = {
@@ -123,6 +125,16 @@ function stopGuidance(
         href: GEMINI_API_ERRORS_URL,
         linkLabel: 'Gemini API errors',
       };
+    case 'xai_spending_limit':
+      return {
+        action:
+          'Raise the team spending limit in the xAI Console to resume requests.',
+      };
+    case 'xai_zero_rpm':
+      return {
+        action:
+          'Add credits or verify team billing in the xAI Console (0 RPM limit).',
+      };
     default:
       return {
         action:
@@ -130,7 +142,9 @@ function stopGuidance(
             ? 'Review OpenAI billing settings to resume requests.'
             : provider === 'gemini'
               ? 'Review Gemini billing settings to resume requests.'
-              : 'Review the provider billing settings to resume requests.',
+              : provider === 'xai'
+                ? 'Review xAI billing settings to resume requests.'
+                : 'Review the provider billing settings to resume requests.',
       };
   }
 }

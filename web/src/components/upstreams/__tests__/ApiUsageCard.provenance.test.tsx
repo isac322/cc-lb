@@ -329,4 +329,41 @@ describe('ApiUsageCard real zero and models (UI-U-07)', () => {
     ).toBe(href);
     expect(within(vertex).queryByText(/AI Studio/)).toBeNull();
   });
+
+  test('verified xai_api_key omits "Get reported usage", renders CreditStrip without billing stop, and surfaces xai_spending_limit stop', () => {
+    const xaiProvenance: KeyUsageProvenance = {
+      source: 'estimated',
+      provider: 'xai',
+      provider_report_state: 'not_applicable',
+      stale: false,
+      stopped: false,
+      last_reported_unix_secs: null,
+      pending_first_report: false,
+      attribution: 'api_key',
+      workspace: null,
+      verified: true,
+      key_class: 'workspace_bound',
+      fix: null,
+    };
+    const card = renderCard(xaiProvenance, { usageModeShown: true });
+    expect(
+      within(card).queryByRole('button', { name: 'Get reported usage' }),
+    ).toBeNull();
+    const strip = within(card).getByTestId('api-key-credits');
+    expect(within(strip).getByText('Balance')).toBeDefined();
+    expect(within(strip).getByText('Not in API')).toBeDefined();
+    cleanup();
+
+    const stoppedCard = renderCard(xaiProvenance, {
+      usageModeShown: true,
+      month: {
+        ...MONTH,
+        billing_stop: {
+          kind: 'xai_spending_limit',
+          observed_at_unix_secs: NOW - 120,
+        },
+      },
+    });
+    expect(within(stoppedCard).getByText(/Spend limit reached/)).toBeDefined();
+  });
 });

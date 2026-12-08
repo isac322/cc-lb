@@ -1271,20 +1271,25 @@ fn canonical_upstream_error_from_value(value: &Value) -> Option<CanonicalUpstrea
 /// the message. `None` is returned only when neither field is usable, so the
 /// caller keeps its bounded raw-body fallback.
 pub(crate) fn observe_http_error_value(value: &Value) -> Option<CanonicalUpstreamError> {
-    let error_obj = value.get("error")?;
-    let error_code = error_obj
-        .get("code")
-        .and_then(Value::as_str)
-        .filter(|candidate| !candidate.is_empty())
+    let raw = crate::error_envelope::extract_raw_error_envelope(value);
+    let error_obj = value.get("error").filter(|v| v.is_object());
+    let error_code = raw
+        .and_then(|envelope| envelope.error_code)
         .and_then(BoundedErrorCode::parse);
-    let error_type = ["type", "code", "status"]
-        .iter()
-        .filter_map(|key| error_obj.get(*key).and_then(Value::as_str))
-        .filter(|candidate| !candidate.is_empty())
+    let error_type = raw
+        .into_iter()
+        .flat_map(|envelope| {
+            [
+                envelope.error_type,
+                envelope.error_code,
+                envelope.error_status,
+            ]
+        })
+        .flatten()
         .find_map(BoundedErrorType::parse)
         .or_else(|| {
             error_obj
-                .get("code")
+                .and_then(|obj| obj.get("code"))
                 .and_then(Value::as_u64)
                 .and_then(|code| match code {
                     400 => Some("INVALID_ARGUMENT"),
@@ -1298,13 +1303,11 @@ pub(crate) fn observe_http_error_value(value: &Value) -> Option<CanonicalUpstrea
                 })
                 .and_then(BoundedErrorType::parse)
         });
-    let error_message = error_obj
-        .get("message")
-        .and_then(Value::as_str)
-        .filter(|message| !message.is_empty())
+    let error_message = raw
+        .and_then(|envelope| envelope.error_message)
         .map(BoundedErrorMessage::parse);
     let retry_after = error_obj
-        .get("details")
+        .and_then(|obj| obj.get("details"))
         .and_then(Value::as_array)
         .and_then(|details| {
             details.iter().find_map(|detail| {
@@ -1403,11 +1406,16 @@ fn detect_mid_stream_error_with(
         value
     };
     let (mut error_type, error_message) = bounded_upstream_error(error_source);
+    let raw_envelope = crate::error_envelope::extract_raw_error_envelope(error_source);
     let error_obj = error_source.get("error").unwrap_or(error_source);
-    let error_code = error_obj
-        .get("code")
-        .and_then(Value::as_str)
-        .filter(|candidate| !candidate.is_empty())
+    let error_code = raw_envelope
+        .and_then(|envelope| envelope.error_code)
+        .or_else(|| {
+            error_obj
+                .get("code")
+                .and_then(Value::as_str)
+                .filter(|candidate| !candidate.is_empty())
+        })
         .and_then(BoundedErrorCode::parse)
         .map(|code| scrub_string(signer, code.into_string()));
     if error_type.is_none() {
@@ -1420,7 +1428,13 @@ fn detect_mid_stream_error_with(
             .iter()
             .filter_map(|key| error_obj.get(*key).and_then(Value::as_str))
             .filter(|candidate| !candidate.is_empty())
-            .find_map(BoundedErrorType::parse);
+            .find_map(BoundedErrorType::parse)
+            .or_else(|| {
+                raw_envelope
+                    .filter(|envelope| envelope.is_flat)
+                    .and_then(|envelope| envelope.error_type)
+                    .and_then(BoundedErrorType::parse)
+            });
     }
     if error_type.is_none() && is_response_failed {
         error_type = BoundedErrorType::parse("response_failed");
@@ -1480,6 +1494,12 @@ fn abnormal_stop_from_fields(
 fn bounded_upstream_error(
     value: &Value,
 ) -> (Option<BoundedErrorType>, Option<BoundedErrorMessage>) {
+    if let Some(raw) = crate::error_envelope::extract_raw_error_envelope(value) {
+        return (
+            raw.error_type.and_then(BoundedErrorType::parse),
+            raw.error_message.map(BoundedErrorMessage::parse),
+        );
+    }
     let error_obj = value.get("error").unwrap_or(value);
     (
         error_obj
@@ -3239,6 +3259,20 @@ mod tests {
                 Some("insufficient_quota".to_owned()),
                 Some("quota exhausted".to_owned()),
                 Some("credit_balance_exhausted".to_owned()),
+            )
+        );
+    }
+
+    #[test]
+    fn http_error_body_preserves_top_level_code_only_xai_spending_limit() {
+        let body = br#"{"code":"personal-team-blocked:spending-limit"}"#;
+        let error = observe_http_error_body(body).expect("code-only flat error extracted");
+        assert_eq!(
+            error.into_parts_with(None),
+            (
+                Some("personal-team-blocked:spending-limit".to_owned()),
+                None,
+                Some("personal-team-blocked:spending-limit".to_owned()),
             )
         );
     }

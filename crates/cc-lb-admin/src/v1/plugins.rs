@@ -1435,9 +1435,9 @@ async fn registry_size_bytes(storage: &dyn Storage, sha256: [u8; 32]) -> Result<
 fn registry_response(entry: WasmRegistryEntry, size_bytes: u64) -> RegistryEntryResponse {
     let supported_slots = supported_slot_strings(&entry.supported_slots);
     let provider_hooks = if entry.id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
-        ["anthropic", "openai", "gemini"]
+        cc_lb_domain::BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS
             .into_iter()
-            .map(|provider| (provider.to_owned(), vec!["filter".to_owned()]))
+            .map(|provider| (provider.as_str().to_owned(), vec!["filter".to_owned()]))
             .collect()
     } else {
         provider_hooks(&entry.hook_metadata)

@@ -405,7 +405,7 @@ function inferProviderFromModel(
   ) {
     return 'gemini';
   }
-  if (normalized.startsWith('grok-')) return 'xai';
+  if (normalized.startsWith('grok')) return 'xai';
   return null;
 }
 
@@ -822,6 +822,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
             : null
         }
         providerByUpstream={providerByUpstream}
+        providerScope={providerScope}
         onClose={() => setSelectedId(null)}
       />
     </>

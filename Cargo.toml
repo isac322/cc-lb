@@ -37,6 +37,7 @@ cc-lb-provider-anthropic = { path = "crates/cc-lb-provider-anthropic", version =
 cc-lb-provider-openai = { path = "crates/cc-lb-provider-openai", version = "2.2.1" }
 cc-lb-provider-gemini = { path = "crates/cc-lb-provider-gemini", version = "2.2.1" }
 cc-lb-provider-vertex = { path = "crates/cc-lb-provider-vertex", version = "2.2.1" }
+cc-lb-provider-xai = { path = "crates/cc-lb-provider-xai", version = "2.2.1" }
 cc-lb-providers = { path = "crates/cc-lb-providers", version = "2.2.1" }
 cc-lb-routing-trace = { path = "crates/cc-lb-routing-trace", version = "2.2.1" }
 cc-lb-runtime-sync = { path = "crates/cc-lb-runtime-sync", version = "2.2.1" }

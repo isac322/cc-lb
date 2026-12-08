@@ -347,9 +347,9 @@ pub(super) const HERMES_CONVERSATION_TAG_PREFIX: &str = "conversation=";
 pub(crate) const MAX_IDENTITY_VALUE_BYTES: usize = 512;
 
 #[derive(Default)]
-pub(super) struct MetadataIdentity {
-    pub(super) session_id: Option<String>,
-    pub(super) parent_session_id: Option<String>,
+pub(crate) struct MetadataIdentity {
+    pub(crate) session_id: Option<String>,
+    pub(crate) parent_session_id: Option<String>,
 }
 
 #[derive(Default)]
@@ -406,11 +406,11 @@ pub(super) fn metadata_identity(value: &Value) -> MetadataIdentity {
     MetadataIdentity::default()
 }
 
-pub(super) fn bounded_identity(value: &str) -> Option<String> {
+pub(crate) fn bounded_identity(value: &str) -> Option<String> {
     (!value.is_empty() && value.len() <= MAX_IDENTITY_VALUE_BYTES).then(|| value.to_owned())
 }
 
-pub(super) fn header_identity(headers: &HeaderMap, name: &str) -> Option<String> {
+pub(crate) fn header_identity(headers: &HeaderMap, name: &str) -> Option<String> {
     header_to_string(headers, name).and_then(|value| bounded_identity(&value))
 }
 
@@ -426,49 +426,79 @@ pub(super) fn client_metadata_session_identity(value: &Value) -> Option<(String,
         })
 }
 
+const SHARED_SESSION_HEADERS: [&str; 12] = [
+    "x-claude-code-session-id",
+    "x-claude-session-id",
+    "x-hermes-session-id",
+    "x-aside-provider-session-id",
+    "x-aside-session-id",
+    "x-session-affinity",
+    "x-opencode-session-id",
+    "x-opencode-session",
+    "x-session-id",
+    "session_id",
+    "session-id",
+    "conversation_id",
+];
+
+fn shared_session_headers(headers: &HeaderMap) -> Option<(String, &'static str)> {
+    SHARED_SESSION_HEADERS
+        .into_iter()
+        .find_map(|header| header_identity(headers, header).map(|value| (value, header)))
+}
+
+fn shared_body_session_fallbacks(
+    headers: &HeaderMap,
+    metadata: &MetadataIdentity,
+    value: Option<&Value>,
+) -> Option<(String, &'static str)> {
+    let raw = header_to_string(headers, "x-codex-turn-metadata");
+    raw.and_then(|raw| {
+        (raw.len() <= 4096)
+            .then(|| sonic_rs::from_str::<Value>(&raw).ok())?
+            .and_then(|metadata| {
+                metadata
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .and_then(bounded_identity)
+                    .map(|session_id| (session_id, "x-codex-turn-metadata"))
+            })
+    })
+    .or_else(|| value.and_then(hermes_body_session_identity))
+    .or_else(|| value.and_then(client_metadata_session_identity))
+    .or_else(|| {
+        metadata
+            .session_id
+            .clone()
+            .map(|session_id| (session_id, "metadata.user_id"))
+    })
+}
+
+pub(super) fn request_session_identity_for_capability(
+    headers: &HeaderMap,
+    metadata: &MetadataIdentity,
+    value: Option<&Value>,
+    capability: Option<ProviderCapability>,
+) -> Option<(String, &'static str)> {
+    if capability.map(ProviderCapability::provider) == Some(Provider::Xai) {
+        return crate::xai::session::resolve_xai_session_identity(
+            headers,
+            metadata,
+            value,
+            shared_session_headers,
+            shared_body_session_fallbacks,
+        );
+    }
+    request_session_identity(headers, metadata, value)
+}
+
 pub(super) fn request_session_identity(
     headers: &HeaderMap,
     metadata: &MetadataIdentity,
     value: Option<&Value>,
 ) -> Option<(String, &'static str)> {
-    const SESSION_HEADERS: [&str; 12] = [
-        "x-claude-code-session-id",
-        "x-claude-session-id",
-        "x-hermes-session-id",
-        "x-aside-provider-session-id",
-        "x-aside-session-id",
-        "x-session-affinity",
-        "x-opencode-session-id",
-        "x-opencode-session",
-        "x-session-id",
-        "session_id",
-        "session-id",
-        "conversation_id",
-    ];
-
-    SESSION_HEADERS
-        .into_iter()
-        .find_map(|header| header_identity(headers, header).map(|value| (value, header)))
-        .or_else(|| {
-            let raw = header_to_string(headers, "x-codex-turn-metadata")?;
-            (raw.len() <= 4096)
-                .then(|| sonic_rs::from_str::<Value>(&raw).ok())?
-                .and_then(|metadata| {
-                    metadata
-                        .get("session_id")
-                        .and_then(Value::as_str)
-                        .and_then(bounded_identity)
-                        .map(|session_id| (session_id, "x-codex-turn-metadata"))
-                })
-        })
-        .or_else(|| value.and_then(hermes_body_session_identity))
-        .or_else(|| value.and_then(client_metadata_session_identity))
-        .or_else(|| {
-            metadata
-                .session_id
-                .clone()
-                .map(|session_id| (session_id, "metadata.user_id"))
-        })
+    shared_session_headers(headers)
+        .or_else(|| shared_body_session_fallbacks(headers, metadata, value))
 }
 
 pub(super) fn derived_parent_session_id(session_id: &str) -> Option<String> {
@@ -497,7 +527,7 @@ pub(super) fn request_identity_metadata(
 ) -> RequestIdentityMetadata {
     let metadata = value.map(metadata_identity).unwrap_or_default();
     let (observed_session_id, session_id_source) =
-        match request_session_identity(headers, &metadata, value) {
+        match request_session_identity_for_capability(headers, &metadata, value, capability) {
             Some((session_id, source)) => (Some(session_id), Some(source.to_owned())),
             None => (None, None),
         };
@@ -536,17 +566,19 @@ pub(super) fn request_identity_metadata(
         originator: originator.as_deref(),
         user_agent: user_agent.as_deref(),
         has_codex_turn_metadata: header_identity(headers, "x-codex-turn-metadata").is_some(),
-        is_compact_endpoint: capability == Some(ProviderCapability::OpenaiResponsesCompact),
     };
-    let request_kind = classify_client_request_kind_with_signals(
-        value,
-        observed_session_id.as_deref(),
-        parent_session_id.as_deref(),
-        claude_agent_id.is_some(),
-        claude_request_class.as_deref(),
-        Some(&codex_signals),
-    )
-    .map(str::to_owned);
+    let is_compact_endpoint = capability.is_some_and(ProviderCapability::is_compaction);
+    let request_kind =
+        crate::request_classification::classify_client_request_kind_with_endpoint_and_signals(
+            value,
+            observed_session_id.as_deref(),
+            parent_session_id.as_deref(),
+            claude_agent_id.is_some(),
+            claude_request_class.as_deref(),
+            is_compact_endpoint,
+            Some(&codex_signals),
+        )
+        .map(str::to_owned);
 
     RequestIdentityMetadata {
         thread_id: observed_session_id.clone(),
@@ -591,6 +623,7 @@ pub(super) fn is_openai_prewarm_request(body: &Value) -> bool {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct OpenaiSessionHintKey {
+    provider: Provider,
     principal_id: String,
     key_sha256: [u8; 32],
 }
@@ -619,12 +652,13 @@ impl OpenaiSessionHintCache {
         }
     }
 
-    fn key(principal_id: &str, raw_key: &str) -> Option<OpenaiSessionHintKey> {
+    fn key(provider: Provider, principal_id: &str, raw_key: &str) -> Option<OpenaiSessionHintKey> {
         if raw_key.is_empty() || raw_key.len() > MAX_IDENTITY_VALUE_BYTES {
             return None;
         }
         let key_sha256: [u8; 32] = Sha256::digest(raw_key.as_bytes()).into();
         Some(OpenaiSessionHintKey {
+            provider,
             principal_id: principal_id.to_owned(),
             key_sha256,
         })
@@ -636,14 +670,15 @@ impl OpenaiSessionHintCache {
         (hasher.finish() as usize) % THREAD_STICKY_SUBAGENT_SHARD_COUNT
     }
 
-    pub(super) fn record(
+    pub(super) fn record_for_provider(
         &self,
+        provider: Provider,
         principal_id: &str,
         raw_key: &str,
         upstream_id: Uuid,
         now_unix_secs: u64,
     ) {
-        let Some(key) = Self::key(principal_id, raw_key) else {
+        let Some(key) = Self::key(provider, principal_id, raw_key) else {
             return;
         };
         let shard = &self.shards[Self::shard_index(&key)];
@@ -670,14 +705,15 @@ impl OpenaiSessionHintCache {
         );
     }
 
-    pub(super) fn lookup(
+    pub(super) fn lookup_for_provider(
         &self,
+        provider: Provider,
         principal_id: &str,
         raw_key: &str,
         now_unix_secs: u64,
         ttl_secs: u64,
     ) -> Option<Uuid> {
-        let key = Self::key(principal_id, raw_key)?;
+        let key = Self::key(provider, principal_id, raw_key)?;
         let shard = &self.shards[Self::shard_index(&key)];
         let shard = shard
             .lock()
@@ -792,5 +828,27 @@ pub(crate) fn ws_rate_limit_cooldown_secs(
 impl Default for OpenaiSessionHintCache {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod session_hint_tests {
+    use super::*;
+
+    #[test]
+    fn provider_namespacing_isolates_openai_and_xai_session_hints() {
+        let cache = OpenaiSessionHintCache::new();
+        let openai_upstream = Uuid::from_u128(1);
+        let xai_upstream = Uuid::from_u128(2);
+        cache.record_for_provider(Provider::Openai, "p1", "hint-shared", openai_upstream, 100);
+        cache.record_for_provider(Provider::Xai, "p1", "hint-shared", xai_upstream, 101);
+        assert_eq!(
+            cache.lookup_for_provider(Provider::Openai, "p1", "hint-shared", 110, 600),
+            Some(openai_upstream)
+        );
+        assert_eq!(
+            cache.lookup_for_provider(Provider::Xai, "p1", "hint-shared", 110, 600),
+            Some(xai_upstream)
+        );
     }
 }

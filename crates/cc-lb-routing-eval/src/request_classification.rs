@@ -360,14 +360,34 @@ pub fn classify_client_request_kind_with_signals(
     claude_request_class: Option<&str>,
     codex_signals: Option<&codex::CodexRequestSignals<'_>>,
 ) -> Option<&'static str> {
+    classify_client_request_kind_with_endpoint_and_signals(
+        value,
+        observed_session_id,
+        parent_session_id,
+        has_claude_agent,
+        claude_request_class,
+        false,
+        codex_signals,
+    )
+}
+
+pub fn classify_client_request_kind_with_endpoint_and_signals(
+    value: Option<&Value>,
+    observed_session_id: Option<&str>,
+    parent_session_id: Option<&str>,
+    has_claude_agent: bool,
+    claude_request_class: Option<&str>,
+    is_compact_endpoint: bool,
+    codex_signals: Option<&codex::CodexRequestSignals<'_>>,
+) -> Option<&'static str> {
     let explicit_class = claude_request_class.and_then(classify_explicit_request_class);
     if let Some(Some(kind)) = explicit_class {
         return Some(kind.as_str());
     }
+    if is_compact_endpoint {
+        return Some(ClientRequestKind::Compaction.as_str());
+    }
     let Some(value) = value else {
-        if codex_signals.is_some_and(|signals| signals.is_compact_endpoint) {
-            return Some(ClientRequestKind::Compaction.as_str());
-        }
         if has_claude_agent {
             return Some(ClientRequestKind::Subagent.as_str());
         }
@@ -993,6 +1013,23 @@ mod tests {
         });
         assert_eq!(
             classify_client_request_kind(Some(&value), None, None, false),
+            Some("compaction")
+        );
+    }
+
+    #[test]
+    fn compact_endpoint_flag_classifies_xai_compaction_without_codex_signals() {
+        let value = json!({"model": "grok-4.7", "input": []});
+        assert_eq!(
+            classify_client_request_kind_with_endpoint_and_signals(
+                Some(&value),
+                None,
+                None,
+                false,
+                None,
+                true,
+                None,
+            ),
             Some("compaction")
         );
     }

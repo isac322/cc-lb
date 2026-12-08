@@ -239,7 +239,9 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     let native_pricing = pricing.native.as_ref().filter(|native| {
         matches!(
             native.provider,
-            crate::NativePricingProvider::OpenAi | crate::NativePricingProvider::Gemini
+            crate::NativePricingProvider::OpenAi
+                | crate::NativePricingProvider::Gemini
+                | crate::NativePricingProvider::Xai
         )
     });
     let mut cache_read_price = if native_pricing.is_none() {

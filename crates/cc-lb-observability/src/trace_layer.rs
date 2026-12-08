@@ -24,16 +24,29 @@ pub fn trace_layer() -> ObservabilityTraceLayer {
 }
 
 pub type RouteTemplateFn = fn(&str) -> Option<&'static str>;
+pub type ScopeLabelFn = fn(&http::Extensions) -> Option<&'static str>;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct ProxyMakeSpan {
     route_template: Option<RouteTemplateFn>,
+    scope_label: Option<ScopeLabelFn>,
 }
 
 impl ProxyMakeSpan {
     pub fn with_route_template(route_template: RouteTemplateFn) -> Self {
         Self {
             route_template: Some(route_template),
+            scope_label: None,
+        }
+    }
+
+    pub fn with_route_and_scope_template(
+        route_template: RouteTemplateFn,
+        scope_label: ScopeLabelFn,
+    ) -> Self {
+        Self {
+            route_template: Some(route_template),
+            scope_label: Some(scope_label),
         }
     }
 }
@@ -46,11 +59,18 @@ impl<B> MakeSpan<B> for ProxyMakeSpan {
             otel.kind = "server",
             http.request.method = %request.method(),
             http.route = tracing::field::Empty,
+            cc_lb.provider_scope = tracing::field::Empty,
             url.path = request.uri().path(),
             http.response.status_code = tracing::field::Empty,
             otel.status_code = tracing::field::Empty,
             cc_lb.request.id = tracing::field::Empty,
         );
+        if let Some(scope) = self
+            .scope_label
+            .and_then(|extractor| extractor(request.extensions()))
+        {
+            span.record("cc_lb.provider_scope", scope);
+        }
         match self
             .route_template
             .and_then(|template| template(request.uri().path()))
@@ -215,5 +235,50 @@ mod tests {
             );
         }
         provider.shutdown().expect("shutdown proxy provider");
+    }
+
+    #[test]
+    fn proxy_make_span_records_provider_scope_without_mutating_http_route() {
+        #[derive(Clone, Copy)]
+        struct TestScope(&'static str);
+
+        fn route_tmpl(path: &str) -> Option<&'static str> {
+            (path == "/v1/responses").then_some("/v1/responses")
+        }
+        fn scope_lbl(ext: &http::Extensions) -> Option<&'static str> {
+            ext.get::<TestScope>().map(|s| s.0)
+        }
+
+        let exporter = InMemorySpanExporter::default();
+        let provider = SdkTracerProvider::builder()
+            .with_simple_exporter(exporter.clone())
+            .build();
+        let subscriber = tracing_subscriber::registry()
+            .with(tracing_opentelemetry::layer().with_tracer(provider.tracer("proxy-scope")));
+        tracing::subscriber::with_default(subscriber, || {
+            let mut request = Request::builder()
+                .uri("/v1/responses")
+                .body(())
+                .expect("proxy request");
+            request.extensions_mut().insert(TestScope("xai"));
+            let span = ProxyMakeSpan::with_route_and_scope_template(route_tmpl, scope_lbl)
+                .make_span(&request);
+            drop(span);
+        });
+        provider.force_flush().expect("flush scope span");
+        let spans = exporter.get_finished_spans().expect("exported scope span");
+        assert_eq!(spans.len(), 1);
+        let attrs = &spans[0].attributes;
+        let http_route = attrs
+            .iter()
+            .find(|a| a.key.as_str() == "http.route")
+            .map(|a| &a.value);
+        let provider_scope = attrs
+            .iter()
+            .find(|a| a.key.as_str() == "cc_lb.provider_scope")
+            .map(|a| &a.value);
+        assert_eq!(http_route, Some(&Value::String("/v1/responses".into())));
+        assert_eq!(provider_scope, Some(&Value::String("xai".into())));
+        provider.shutdown().expect("shutdown scope provider");
     }
 }

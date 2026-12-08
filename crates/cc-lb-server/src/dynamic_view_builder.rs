@@ -1386,9 +1386,13 @@ async fn build_router_pipeline(
                 let filter: Arc<dyn FilterPlugin> =
                     Arc::new(SubscriptionPreferenceFilter::with_clock(clock.clone()));
                 for provider in providers {
-                    provider_filters
-                        .get_mut(*provider)
-                        .push(Arc::clone(&filter));
+                    if cc_lb_domain::BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS
+                        .contains(provider)
+                    {
+                        provider_filters
+                            .get_mut(*provider)
+                            .push(Arc::clone(&filter));
+                    }
                 }
             }
             continue;

@@ -925,16 +925,27 @@ async fn build_series_response(
         .windows
         .as_deref()
         .is_none_or(|raw| raw.trim().is_empty())
-        && upstreams
+    {
+        if upstreams
             .iter()
             .any(|upstream| upstream.kind == UpstreamKind::GeminiOauth)
-    {
-        windows.extend([
-            SubscriptionQuotaWindow::GeminiFiveHour,
-            SubscriptionQuotaWindow::GeminiSevenDay,
-            SubscriptionQuotaWindow::ThirdPartyFiveHour,
-            SubscriptionQuotaWindow::ThirdPartySevenDay,
-        ]);
+        {
+            windows.extend([
+                SubscriptionQuotaWindow::GeminiFiveHour,
+                SubscriptionQuotaWindow::GeminiSevenDay,
+                SubscriptionQuotaWindow::ThirdPartyFiveHour,
+                SubscriptionQuotaWindow::ThirdPartySevenDay,
+            ]);
+        }
+        if upstreams
+            .iter()
+            .any(|upstream| upstream.kind == UpstreamKind::XaiOauth)
+        {
+            windows.extend([
+                SubscriptionQuotaWindow::XaiWeekly,
+                SubscriptionQuotaWindow::XaiMonthly,
+            ]);
+        }
     }
     let upstream_ids = upstreams
         .into_iter()

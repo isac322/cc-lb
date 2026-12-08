@@ -218,6 +218,13 @@ describe('connectGenerators', () => {
       expect(prompt).toContain('3. Verify connectivity');
       expect(prompt).toContain('warp');
       expect(prompt).not.toContain('cc-lb-auth token');
+      if (client === 'omp') {
+        expect(prompt).toContain('xai-oauth:');
+        expect(prompt).toContain('auth: apiKey');
+      }
+      if (client === 'sdk') {
+        expect(prompt).toContain('XAI_API_KEY=warp');
+      }
     }
 
     const claudeManual = buildConnectManualSnippets({

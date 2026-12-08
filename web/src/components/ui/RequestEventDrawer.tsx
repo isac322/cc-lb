@@ -24,11 +24,13 @@ export function RequestEventDrawer({
   principalName,
   onClose,
   providerByUpstream,
+  providerScope,
 }: {
   event: RequestEventWithPhase | null;
   principalName: string | null;
   onClose: () => void;
   providerByUpstream?: ReadonlyMap<string, ProviderFamily>;
+  providerScope?: ProviderFamily;
 }) {
   return (
     <Drawer
@@ -44,6 +46,7 @@ export function RequestEventDrawer({
           event={event}
           principalName={principalName}
           providerByUpstream={providerByUpstream}
+          providerScope={providerScope}
         />
       ) : null}
     </Drawer>
@@ -54,10 +57,12 @@ function RequestDetail({
   event,
   principalName,
   providerByUpstream,
+  providerScope,
 }: {
   event: RequestEventWithPhase;
   principalName: string | null;
   providerByUpstream?: ReadonlyMap<string, ProviderFamily>;
+  providerScope?: ProviderFamily;
 }) {
   const { copy } = useCopyButton();
   const isPartial = event._phase === 'partial';
@@ -104,7 +109,9 @@ function RequestDetail({
     ? (merged.elapsed_ms ?? 0) > 0
     : merged._phase === 'final' && merged.duration_ms > 0;
   const hasUpstreamFailure = Boolean(
-    merged.upstream_error_type || merged.upstream_error_message,
+    merged.upstream_error_type ||
+      merged.upstream_error_code ||
+      merged.upstream_error_message,
   );
 
   const hasAnyToken =
@@ -118,19 +125,24 @@ function RequestDetail({
 
   const principalLabel = principalName ?? merged.principal_id ?? DASH;
   const upstreamProvider =
-    merged.upstream_id == null
+    (merged.upstream_id == null
       ? undefined
-      : providerByUpstream?.get(merged.upstream_id);
+      : providerByUpstream?.get(merged.upstream_id)) ?? providerScope;
   // Prefer the inventory provider for shared endpoint kinds, then use native
   // endpoint kinds when no upstream inventory is available.
   let latencyProvider: ApiKeyProvider | undefined = upstreamProvider;
   if (latencyProvider === undefined) {
+    const normalizedModel = (merged.model ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/^.*\//, '');
     switch (effectiveRequestEventKind(merged)) {
       case 'messages':
         latencyProvider = 'anthropic';
         break;
       case 'openai_responses':
-        latencyProvider = 'openai';
+      case 'chat_completions':
+        latencyProvider = normalizedModel.startsWith('grok') ? 'xai' : 'openai';
         break;
       case 'gemini_generate_content':
       case 'gemini_count_tokens':
@@ -182,6 +194,12 @@ function RequestDetail({
               {merged.upstream_error_type ? (
                 <div className="font-mono text-data text-danger-text break-all min-w-0">
                   {merged.upstream_error_type}
+                </div>
+              ) : null}
+              {merged.upstream_error_code &&
+              merged.upstream_error_code !== merged.upstream_error_type ? (
+                <div className="font-mono text-data text-danger-text break-all min-w-0">
+                  {merged.upstream_error_code}
                 </div>
               ) : null}
               {merged.upstream_error_message ? (

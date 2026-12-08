@@ -30,6 +30,8 @@ mod downstream_stream_drop_guard;
 #[cfg(not(loom))]
 mod drain;
 #[cfg(not(loom))]
+mod error_envelope;
+#[cfg(not(loom))]
 mod error_format;
 #[cfg(not(loom))]
 mod gemini_oauth_catalog;
@@ -60,6 +62,8 @@ pub(crate) mod response_transform;
 #[cfg(not(loom))]
 pub mod responses_websocket;
 #[cfg(not(loom))]
+pub(crate) mod responses_wire;
+#[cfg(not(loom))]
 mod sse_error_frame;
 #[cfg(not(loom))]
 pub mod subscription_quota_events;
@@ -71,6 +75,8 @@ pub(crate) mod upstream_affinity;
 pub mod usage_decoder;
 #[cfg(not(loom))]
 mod usage_parser;
+#[cfg(not(loom))]
+pub(crate) mod xai;
 #[cfg(not(loom))]
 pub use authn_rail::{Authenticated, authenticate_first, reject_unauthenticated_for_route};
 #[cfg(not(loom))]

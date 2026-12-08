@@ -35,7 +35,7 @@ pub enum Upstream {
 }
 
 /// Provider implemented by an upstream.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provider {
     /// Anthropic API provider.
@@ -46,6 +46,18 @@ pub enum Provider {
     Gemini,
     /// xAI API provider.
     Xai,
+}
+
+impl Provider {
+    /// Stable lowercase wire identifier for this provider.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Anthropic => "anthropic",
+            Self::Openai => "openai",
+            Self::Gemini => "gemini",
+            Self::Xai => "xai",
+        }
+    }
 }
 
 /// Reconciled identity bound to one selected upstream's plugin dialect.
@@ -71,7 +83,7 @@ pub struct UpstreamIdentity {
 }
 
 /// Credential kind used by an upstream.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CredentialKind {
     /// Anthropic API key credential.
@@ -190,6 +202,10 @@ pub struct UpstreamCandidate {
 pub const BUILTIN_SUBSCRIPTION_PREFERENCE_ID: Uuid = Uuid::from_u128(2);
 /// Stable registry name for the built-in subscription-preference router filter.
 pub const BUILTIN_SUBSCRIPTION_PREFERENCE_NAME: &str = "subscription-preference";
+/// Providers whose subscription quota semantics are supported by the built-in
+/// subscription-preference filter (single source of truth for runtime and admin).
+pub const BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS: [Provider; 3] =
+    [Provider::Anthropic, Provider::Openai, Provider::Gemini];
 
 /// Anthropic request/response header naming the workspace an org-scoped API key acts in.
 pub const ANTHROPIC_WORKSPACE_ID_HEADER: &str = "anthropic-workspace-id";
