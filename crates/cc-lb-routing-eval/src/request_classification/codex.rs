@@ -12,7 +12,6 @@ pub struct CodexRequestSignals<'a> {
     pub originator: Option<&'a str>,
     pub user_agent: Option<&'a str>,
     pub has_codex_turn_metadata: bool,
-    pub is_compact_endpoint: bool,
 }
 
 fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
@@ -112,9 +111,6 @@ pub(crate) fn classify(
 ) -> Option<ClientRequestKind> {
     let signals = signals.copied().unwrap_or_default();
 
-    if signals.is_compact_endpoint {
-        return Some(ClientRequestKind::Compaction);
-    }
     if let Some(subagent) = signals.subagent_header
         && let Some(kind) = classify_subagent_header(subagent)
     {
@@ -189,19 +185,8 @@ mod tests {
     }
 
     #[test]
-    fn classifies_subagent_header_variants_and_compact_endpoint() {
+    fn classifies_subagent_header_variants() {
         let body = json!({"model": "gpt-5.4", "input": []});
-        assert_eq!(
-            classify_case(
-                body.clone(),
-                CodexRequestSignals {
-                    is_compact_endpoint: true,
-                    ..Default::default()
-                },
-            ),
-            Some(ClientRequestKind::Compaction)
-        );
-
         assert_eq!(
             classify_case(
                 body.clone(),

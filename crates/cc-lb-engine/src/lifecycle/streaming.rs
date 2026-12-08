@@ -920,16 +920,7 @@ pub(super) async fn collect_error_response(response: Response<Body>) -> Collecte
 }
 
 fn xai_incorrect_api_key(body: &[u8]) -> bool {
-    #[derive(serde::Deserialize)]
-    struct Error<'a> {
-        #[serde(borrow)]
-        code: std::borrow::Cow<'a, str>,
-        #[serde(borrow)]
-        error: std::borrow::Cow<'a, str>,
-    }
-    sonic_rs::from_slice::<Error<'_>>(body).is_ok_and(|body| {
-        body.code == "invalid-argument" && body.error.starts_with("Incorrect API key provided")
-    })
+    crate::error_envelope::is_xai_invalid_api_key_body(body)
 }
 
 pub(super) async fn collect_xai_bad_request(

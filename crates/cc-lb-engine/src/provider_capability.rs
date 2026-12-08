@@ -43,6 +43,18 @@ pub(crate) enum ProviderCapability {
     XaiModels,
 }
 
+/// Wire-level request/response schema family, independent of provider identity.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum WireFamily {
+    AnthropicMessages,
+    AnthropicLegacy,
+    Responses,
+    ChatCompletions,
+    OpenaiLegacy,
+    GeminiNative,
+    None,
+}
+
 /// Wire-level usage formats, independent of the credential used to dispatch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UsageShape {
@@ -102,6 +114,84 @@ impl ProviderCapability {
 
     pub(crate) const fn is_chat_completions_wire(self) -> bool {
         matches!(self, Self::OpenaiChatCompletions | Self::XaiChatCompletions)
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn wire(self) -> WireFamily {
+        match self {
+            Self::AnthropicMessages | Self::AnthropicCountTokens => WireFamily::AnthropicMessages,
+            Self::AnthropicComplete => WireFamily::AnthropicLegacy,
+            Self::OpenaiResponses
+            | Self::OpenaiResponsesInputTokens
+            | Self::OpenaiResponsesCompact
+            | Self::XaiResponses
+            | Self::XaiResponsesCompact => WireFamily::Responses,
+            Self::OpenaiChatCompletions
+            | Self::GeminiOpenaiChatCompletions
+            | Self::XaiChatCompletions => WireFamily::ChatCompletions,
+            Self::OpenaiCompletions
+            | Self::OpenaiEmbeddings
+            | Self::OpenaiModerations
+            | Self::OpenaiAudioTranscriptions
+            | Self::OpenaiAudio
+            | Self::OpenaiImages
+            | Self::OpenaiRealtimeCall
+            | Self::OpenaiRealtimeHangup
+            | Self::OpenaiAccountOwned
+            | Self::OpenaiStoredResponse
+            | Self::OpenaiCodexAuxiliary
+            | Self::GeminiOpenaiEmbeddings
+            | Self::GeminiOpenaiImages => WireFamily::OpenaiLegacy,
+            Self::GeminiGenerateContent
+            | Self::GeminiCountTokens
+            | Self::GeminiCachedContentsCreate
+            | Self::GeminiEmbedContent
+            | Self::GeminiPredict => WireFamily::GeminiNative,
+            Self::AnthropicModels
+            | Self::OpenaiModels
+            | Self::GeminiModels
+            | Self::GeminiOpenaiModels
+            | Self::XaiModels => WireFamily::None,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn is_compaction(self) -> bool {
+        match self {
+            Self::OpenaiResponsesCompact | Self::XaiResponsesCompact => true,
+            Self::AnthropicMessages
+            | Self::AnthropicCountTokens
+            | Self::AnthropicModels
+            | Self::AnthropicComplete
+            | Self::OpenaiResponses
+            | Self::OpenaiResponsesInputTokens
+            | Self::OpenaiChatCompletions
+            | Self::OpenaiAudioTranscriptions
+            | Self::OpenaiRealtimeCall
+            | Self::OpenaiRealtimeHangup
+            | Self::OpenaiAccountOwned
+            | Self::OpenaiStoredResponse
+            | Self::OpenaiCompletions
+            | Self::OpenaiEmbeddings
+            | Self::OpenaiModerations
+            | Self::OpenaiAudio
+            | Self::OpenaiImages
+            | Self::OpenaiModels
+            | Self::OpenaiCodexAuxiliary
+            | Self::GeminiGenerateContent
+            | Self::GeminiCountTokens
+            | Self::GeminiCachedContentsCreate
+            | Self::GeminiEmbedContent
+            | Self::GeminiPredict
+            | Self::GeminiModels
+            | Self::GeminiOpenaiChatCompletions
+            | Self::GeminiOpenaiEmbeddings
+            | Self::GeminiOpenaiImages
+            | Self::GeminiOpenaiModels
+            | Self::XaiResponses
+            | Self::XaiChatCompletions
+            | Self::XaiModels => false,
+        }
     }
 
     pub(crate) const fn usage_shape(self) -> UsageShape {
@@ -996,5 +1086,30 @@ mod tests {
                 &json!({"model": model}),
             ));
         }
+    }
+
+    #[test]
+    fn wire_family_and_compaction_flags_cover_capabilities() {
+        use super::{ProviderCapability as C, WireFamily};
+        assert_eq!(C::AnthropicMessages.wire(), WireFamily::AnthropicMessages);
+        assert_eq!(C::AnthropicComplete.wire(), WireFamily::AnthropicLegacy);
+        assert_eq!(C::OpenaiResponses.wire(), WireFamily::Responses);
+        assert_eq!(C::OpenaiResponsesCompact.wire(), WireFamily::Responses);
+        assert_eq!(C::XaiResponses.wire(), WireFamily::Responses);
+        assert_eq!(C::XaiResponsesCompact.wire(), WireFamily::Responses);
+        assert_eq!(C::OpenaiChatCompletions.wire(), WireFamily::ChatCompletions);
+        assert_eq!(C::XaiChatCompletions.wire(), WireFamily::ChatCompletions);
+        assert_eq!(
+            C::GeminiOpenaiChatCompletions.wire(),
+            WireFamily::ChatCompletions
+        );
+        assert!(C::OpenaiChatCompletions.is_chat_completions_wire());
+        assert!(C::XaiChatCompletions.is_chat_completions_wire());
+        assert!(!C::GeminiOpenaiChatCompletions.is_chat_completions_wire());
+        assert_eq!(C::GeminiGenerateContent.wire(), WireFamily::GeminiNative);
+        assert!(C::OpenaiResponsesCompact.is_compaction());
+        assert!(C::XaiResponsesCompact.is_compaction());
+        assert!(!C::XaiResponses.is_compaction());
+        assert!(!C::OpenaiResponses.is_compaction());
     }
 }

@@ -42,8 +42,8 @@ pub use quota::{
 pub use routing::{MAX_ERROR_MESSAGE_LEN, TerminalStrategy};
 pub use upstream::{
     ANTHROPIC_IDENTITY_HEADERS, ANTHROPIC_WORKSPACE_ID_HEADER, BUILTIN_SUBSCRIPTION_PREFERENCE_ID,
-    BUILTIN_SUBSCRIPTION_PREFERENCE_NAME, CredentialKind, Provider, Upstream, UpstreamCandidate,
-    UpstreamIdentity, UpstreamKind,
+    BUILTIN_SUBSCRIPTION_PREFERENCE_NAME, BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS,
+    CredentialKind, Provider, Upstream, UpstreamCandidate, UpstreamIdentity, UpstreamKind,
 };
 pub use upstream_affinity::{UnavailableOpenaiReasoningOwnerPolicy, UnknownOpenaiReasoningPolicy};
 pub use vertex::{

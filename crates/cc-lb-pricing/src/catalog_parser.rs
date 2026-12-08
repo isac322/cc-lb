@@ -276,6 +276,7 @@ fn native_provider(object: &Map<String, Value>) -> Option<NativePricingProvider>
         Some("gemini") | Some("vertex_ai") | Some("vertex_ai_beta") => {
             Some(NativePricingProvider::Gemini)
         }
+        Some("xai") => Some(NativePricingProvider::Xai),
         _ => None,
     }
 }
@@ -304,7 +305,10 @@ fn parse_native_pricing(
     };
     let mut native = ProviderNativePricing::unknown(provider);
     native.ordinary_input = NativePricingRate::known(ordinary_input);
-    if provider == NativePricingProvider::OpenAi || provider == NativePricingProvider::Gemini {
+    if matches!(
+        provider,
+        NativePricingProvider::OpenAi | NativePricingProvider::Gemini | NativePricingProvider::Xai
+    ) {
         native.cached_input_read = native_rate(model, object, "cache_read_input_token_cost")?;
         native.cached_input_read_by_tier =
             parse_native_tier_rates(model, object, "cache_read_input_token_cost")?;

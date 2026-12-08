@@ -2943,3 +2943,28 @@ fn stale_hard_negative_relaxes_and_credit_flag_expires_as_wall_clock_advances() 
         vec![openai_fallback.upstream_id]
     );
 }
+
+#[test]
+fn xai_only_pool_passes_through_without_filtering_candidates() {
+    let filter = filter_at_t0();
+    let xai_oauth = UpstreamCandidate {
+        kind: UpstreamKind::XaiOauth,
+        ..oauth_at_t0("xai-oauth", 10, Vec::new())
+    };
+    let xai_api = UpstreamCandidate {
+        kind: UpstreamKind::XaiApiKey,
+        ..api_key("xai-api", 11)
+    };
+    let result = filter
+        .filter(
+            &ctx("grok-4.7"),
+            &principal(),
+            &[xai_oauth.clone(), xai_api.clone()],
+        )
+        .expect("builtin filter cannot fail");
+    assert_eq!(
+        result.kept_upstream_ids,
+        vec![xai_oauth.upstream_id, xai_api.upstream_id]
+    );
+    assert!(result.subscription_preference.is_none());
+}

@@ -344,6 +344,7 @@ pub enum NativePricingProvider {
     Anthropic,
     OpenAi,
     Gemini,
+    Xai,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -611,11 +612,7 @@ impl CatalogSnapshot {
     ) -> Option<(&'a String, &'a Pricing)> {
         self.models.get_key_value(model).or_else(|| {
             let normalized = normalize_model_id(model);
-            self.models.get_key_value(&normalized).or_else(|| {
-                (!model.contains('/'))
-                    .then(|| self.models.get_key_value(&format!("xai/{model}")))
-                    .flatten()
-            })
+            self.models.get_key_value(&normalized)
         })
     }
 
@@ -624,19 +621,33 @@ impl CatalogSnapshot {
         model: &str,
         pricing_context: PricingContext,
     ) -> Option<(&'a String, &'a Pricing)> {
-        self.models.get_key_value(model).or_else(|| {
+        if pricing_context == PricingContext::Xai && !model.contains('/') {
+            if let Some(found) = self.models.get_key_value(&format!("xai/{model}")) {
+                return Some(found);
+            }
             let normalized = normalize_model_id(model);
-            self.models.get_key_value(&normalized).or_else(|| {
-                (pricing_context == PricingContext::Xai && !model.contains('/'))
-                    .then(|| self.models.get_key_value(&format!("xai/{model}")))
-                    .flatten()
-            })
-        })
+            if normalized != model
+                && let Some(found) = self.models.get_key_value(&format!("xai/{normalized}"))
+            {
+                return Some(found);
+            }
+        }
+        self.lookup_model_entry(model)
     }
 
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {
+        self.lookup_for_context(model, service_tier, PricingContext::Api)
+    }
+
+    /// Resolves catalog pricing for `model` and `service_tier` under `pricing_context`.
+    pub fn lookup_for_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<Pricing> {
         let mut pricing = self
-            .lookup_model_entry(model)
+            .lookup_model_entry_for_context(model, pricing_context)
             .map(|(_, pricing)| pricing.clone())?;
         let tier = canonical_service_tier(service_tier);
         let resolved = resolve_tier_rate(&pricing, tier.as_deref());
@@ -653,7 +664,17 @@ impl CatalogSnapshot {
         model: &str,
         service_tier: Option<&str>,
     ) -> Option<ProviderNativePricing> {
-        self.lookup(model, service_tier)
+        self.native_pricing_for_context(model, service_tier, PricingContext::Api)
+    }
+
+    /// Returns provider-native pricing under an explicit [`PricingContext`].
+    pub fn native_pricing_for_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> Option<ProviderNativePricing> {
+        self.lookup_for_context(model, service_tier, pricing_context)
             .and_then(|pricing| pricing.native)
     }
 
@@ -667,7 +688,18 @@ impl CatalogSnapshot {
         model: &str,
         service_tier: Option<&str>,
     ) -> bool {
-        let Some((model_key, _)) = self.lookup_model_entry(model) else {
+        self.has_routing_cache_threshold_bands_for_context(model, service_tier, PricingContext::Api)
+    }
+
+    /// Context-aware variant of [`Self::has_routing_cache_threshold_bands`].
+    pub fn has_routing_cache_threshold_bands_for_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> bool {
+        let Some((model_key, _)) = self.lookup_model_entry_for_context(model, pricing_context)
+        else {
             return false;
         };
         let tier = canonical_service_tier(service_tier);
@@ -676,12 +708,13 @@ impl CatalogSnapshot {
         })
     }
 
-    fn resolve_base_cache_rates<'a>(
+    fn resolve_base_cache_rates_for_context<'a>(
         &'a self,
         model: &str,
         service_tier: Option<&str>,
+        pricing_context: PricingContext,
     ) -> Option<BaseCacheRates<'a>> {
-        let (model_key, pricing) = self.lookup_model_entry(model)?;
+        let (model_key, pricing) = self.lookup_model_entry_for_context(model, pricing_context)?;
         let tier = canonical_service_tier(service_tier);
         let rate = resolve_tier_rate(pricing, tier.as_deref());
         let cache_creation_5m_per_million_usd = resolve_optional_price(
@@ -714,7 +747,24 @@ impl CatalogSnapshot {
         service_tier: Option<&str>,
         gross_input_tokens: Option<u64>,
     ) -> Option<RoutingCachePricing> {
-        let mut base = self.resolve_base_cache_rates(model, service_tier)?;
+        self.routing_cache_pricing_for_prompt_tokens_with_context(
+            model,
+            service_tier,
+            PricingContext::Api,
+            gross_input_tokens,
+        )
+    }
+
+    /// Context-aware variant of [`Self::routing_cache_pricing_for_prompt_tokens`].
+    pub fn routing_cache_pricing_for_prompt_tokens_with_context(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+        gross_input_tokens: Option<u64>,
+    ) -> Option<RoutingCachePricing> {
+        let mut base =
+            self.resolve_base_cache_rates_for_context(model, service_tier, pricing_context)?;
         if let Some(bands) = self.above_tokens_rates.get(base.model_key).filter(|bands| {
             crate::tier_resolver::threshold_bands_affect_input_or_cache(bands, base.tier.as_deref())
         }) {
@@ -759,7 +809,8 @@ impl CatalogSnapshot {
         ) {
             return None;
         }
-        let mut base = self.resolve_base_cache_rates(model, service_tier)?;
+        let mut base =
+            self.resolve_base_cache_rates_for_context(model, service_tier, PricingContext::Api)?;
         if let Some(gross_input_tokens) = gross_input_tokens {
             crate::tier_resolver::apply_threshold_bands(
                 self.above_tokens_rates.get(base.model_key),
@@ -1817,9 +1868,18 @@ mod tests {
         .expect("valid xai catalog entry");
         global_catalog().install_snapshot(snap.clone());
 
-        assert!(snap.lookup("grok-4.7", Some("default")).is_some());
+        assert!(snap.lookup("grok-4.7", Some("default")).is_none());
+        assert!(
+            snap.lookup_for_context("grok-4.7", Some("default"), PricingContext::Xai)
+                .is_some()
+        );
         assert!(snap.lookup("openai/grok-4.7", Some("default")).is_none());
-        assert!(snap.has_routing_cache_threshold_bands("grok-4.7", Some("default")));
+        assert!(!snap.has_routing_cache_threshold_bands("grok-4.7", Some("default")));
+        assert!(snap.has_routing_cache_threshold_bands_for_context(
+            "grok-4.7",
+            Some("default"),
+            PricingContext::Xai,
+        ));
         assert!(
             resolve_admission_rates_for_context(
                 &snap,
@@ -2012,6 +2072,59 @@ mod tests {
         assert!(!explicit_zero_cache.total_only);
         assert_eq!(explicit_zero_cache.cache_read_micros, 0);
         assert_eq!(explicit_zero_cache.total_micros, 322);
+
+        // Dual catalog entries: Xai context prefers `xai/<model>`, Api stays isolated.
+        let dual_snap = crate::catalog_parser::parse_litellm_json(
+            br#"{
+                "xai/grok-dual": {
+                    "input_cost_per_token": 0.000003,
+                    "output_cost_per_token": 0.000015,
+                    "cache_read_input_token_cost": 0.00000075,
+                    "litellm_provider": "xai",
+                    "mode": "chat"
+                },
+                "grok-dual": {
+                    "input_cost_per_token": 0.000001,
+                    "output_cost_per_token": 0.000002,
+                    "litellm_provider": "openai",
+                    "mode": "chat"
+                }
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("dual catalog");
+        let xai_pricing = dual_snap
+            .lookup_for_context("grok-dual", None, PricingContext::Xai)
+            .expect("xai dual lookup");
+        assert_eq!(xai_pricing.input_per_million_usd.as_micros_usd(), 3_000_000);
+        assert_eq!(
+            xai_pricing.native.expect("xai native").provider,
+            NativePricingProvider::Xai
+        );
+        let api_pricing = dual_snap
+            .lookup_for_context("grok-dual", None, PricingContext::Api)
+            .expect("api bare lookup");
+        assert_eq!(api_pricing.input_per_million_usd.as_micros_usd(), 1_000_000);
+
+        // Even when global catalog is unpopulated/empty (`CatalogStatus::CostDisabled`),
+        // xAI `provider_cost_usd_ticks` fallback still records total-only cost.
+        let empty_snap = CatalogSnapshot::empty_cost_disabled();
+        assert_eq!(empty_snap.status, CatalogStatus::CostDisabled);
+        let ticks_usage = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 10,
+            output_tokens: 5,
+            provider_cost_usd_ticks: Some(20_360_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-only-unlisted-model",
+                &ticks_usage,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(2_036)
+        );
     }
 }
 

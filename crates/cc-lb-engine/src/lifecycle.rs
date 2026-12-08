@@ -7,7 +7,7 @@ pub(crate) use compat_request::CompatResponsePlan;
 mod realtime_websocket_lifecycle;
 pub use realtime_websocket_lifecycle::live_eligible;
 mod cache;
-mod identity;
+pub(crate) mod identity;
 #[cfg(test)]
 pub(crate) use self::identity::{DEFAULT_WS_RATE_LIMIT_COOLDOWN_SECS, MAX_IDENTITY_VALUE_BYTES};
 pub(crate) use self::identity::{WsRateLimitCooldownCache, ws_rate_limit_cooldown_secs};
@@ -27,7 +27,7 @@ pub(crate) use self::cache::{
 };
 pub use self::cache::{PromptCacheObservationContext, build_candidates};
 use self::cache::{
-    cache_pricing_summary_for_model_with_estimator, compat_service_tier_for_upstream,
+    cache_pricing_summary_for_model_for_context_with_estimator, compat_service_tier_for_upstream,
     fetch_prompt_cache_warm_entries_for_bundles, fetch_provider_native_cache_scores,
     prompt_cache_token_scope, publish_provider_cache_observation,
     request_cache_metadata_from_value_with_analysis_for_capability,
@@ -198,10 +198,7 @@ use crate::provider_capability::{
     classify as classify_provider_capability,
 };
 use crate::provider_input_estimate::estimate_provider_input;
-use crate::request_classification::{
-    classify_client_request_kind_with_signals, codex::CodexRequestSignals,
-    is_thread_sticky_subagent_seed,
-};
+use crate::request_classification::{codex::CodexRequestSignals, is_thread_sticky_subagent_seed};
 use crate::request_context::{CodexBackendSurface, ProviderScope, RequestContext};
 use crate::request_timing::{REQUEST_STAGE_TIMINGS, RequestStageTimings};
 use crate::response_transform::{
@@ -1235,17 +1232,15 @@ impl Lifecycle {
                 Some(capability),
                 None,
             );
-            if capability != ProviderCapability::XaiResponses {
-                apply_thread_sticky_subagent_latch_async(
-                    &self.thread_sticky_subagent_latch,
-                    self.thread_sticky_subagent_store.as_deref(),
-                    self.clock.as_ref(),
-                    &principal.id,
-                    Some(body.as_ref()),
-                    &mut cache_metadata,
-                )
-                .await;
-            }
+            apply_thread_sticky_subagent_latch_async(
+                &self.thread_sticky_subagent_latch,
+                self.thread_sticky_subagent_store.as_deref(),
+                self.clock.as_ref(),
+                &principal.id,
+                Some(body.as_ref()),
+                &mut cache_metadata,
+            )
+            .await;
             if let Some(observer) = observer.as_ref() {
                 setup_timings.cache_structure_ms =
                     Some(cache_structure_started.elapsed().as_secs_f64() * 1_000.0);
@@ -1528,35 +1523,86 @@ impl Lifecycle {
         body: &Value,
         upstream_id: Uuid,
     ) {
-        if is_openai_prewarm_request(body) {
+        self.record_provider_session_hint(
+            Provider::Openai,
+            ProviderCapability::OpenaiResponses,
+            principal_id,
+            headers,
+            body,
+            upstream_id,
+        );
+    }
+
+    pub(crate) fn record_xai_session_hint(
+        &self,
+        principal_id: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        upstream_id: Uuid,
+    ) {
+        self.record_provider_session_hint(
+            Provider::Xai,
+            ProviderCapability::XaiResponses,
+            principal_id,
+            headers,
+            body,
+            upstream_id,
+        );
+    }
+
+    fn record_provider_session_hint(
+        &self,
+        provider: Provider,
+        capability: ProviderCapability,
+        principal_id: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        upstream_id: Uuid,
+    ) {
+        if provider == Provider::Openai && is_openai_prewarm_request(body) {
             return;
         }
         let now_unix_secs = unix_secs(self.clock.now());
-        if let Some(cache_key) = body
-            .get("prompt_cache_key")
-            .and_then(Value::as_str)
-            .filter(|key| !key.is_empty())
-        {
-            self.openai_session_hint
-                .record(principal_id, cache_key, upstream_id, now_unix_secs);
+        if let Some(cache_key) = crate::responses_wire::prompt_cache_key(body) {
+            self.openai_session_hint.record_for_provider(
+                provider,
+                principal_id,
+                cache_key,
+                upstream_id,
+                now_unix_secs,
+            );
         }
-        let identity = request_identity_metadata(
-            headers,
-            Some(body),
-            Some(ProviderCapability::OpenaiResponses),
-        );
+        if provider == Provider::Xai
+            && let Some(conv_id) =
+                crate::lifecycle::identity::header_identity(headers, "x-grok-conv-id")
+        {
+            self.openai_session_hint.record_for_provider(
+                provider,
+                principal_id,
+                &conv_id,
+                upstream_id,
+                now_unix_secs,
+            );
+        }
+        let identity = request_identity_metadata(headers, Some(body), Some(capability));
         if let Some(session_id) = identity
             .observed_session_id
             .as_deref()
             .filter(|id| !id.is_empty())
         {
-            self.openai_session_hint
-                .record(principal_id, session_id, upstream_id, now_unix_secs);
+            self.openai_session_hint.record_for_provider(
+                provider,
+                principal_id,
+                session_id,
+                upstream_id,
+                now_unix_secs,
+            );
         }
     }
 
-    fn record_openai_session_hint_keys(
+    fn record_provider_session_hint_keys(
         &self,
+        provider: Provider,
         principal_id: &str,
         keys: &[String],
         upstream_id: Uuid,
@@ -1566,8 +1612,13 @@ impl Lifecycle {
         }
         let now_unix_secs = unix_secs(self.clock.now());
         for key in keys {
-            self.openai_session_hint
-                .record(principal_id, key, upstream_id, now_unix_secs);
+            self.openai_session_hint.record_for_provider(
+                provider,
+                principal_id,
+                key,
+                upstream_id,
+                now_unix_secs,
+            );
         }
     }
 
@@ -1721,10 +1772,16 @@ impl Lifecycle {
         let service_tier = body.get("service_tier").and_then(Value::as_str);
         let identity = request_identity_metadata(&downstream_headers, Some(body), Some(capability));
         let observed_session_id = identity.observed_session_id;
-        let cache_pricing = cache_pricing_summary_for_model_with_estimator(
+        let pricing_context = if capability.provider() == Provider::Xai {
+            cc_lb_pricing::PricingContext::Xai
+        } else {
+            cc_lb_pricing::PricingContext::Api
+        };
+        let cache_pricing = cache_pricing_summary_for_model_for_context_with_estimator(
             cc_lb_pricing::global_catalog(),
             &canonical_model,
             service_tier,
+            pricing_context,
             || {
                 estimate_routing_gross_prompt_tokens(
                     Some(body),
@@ -3145,41 +3202,36 @@ impl Lifecycle {
         {
             candidates.retain(|candidate| candidate.upstream_id == target);
         }
+        let is_xai_ws = capability == ProviderCapability::XaiResponses;
         let prewarm_hint_id = if precomputed_ws_result.is_none()
-            && is_openai
             && target.is_none()
-            && is_openai_prewarm_request(active_body)
+            && ((is_openai && is_openai_prewarm_request(active_body)) || is_xai_ws)
         {
             let now_unix_secs = unix_secs(self.clock.now());
             let ttl_secs = self.config.upstream_affinity_ttl.as_secs();
-            let cache_key = active_body
-                .get("prompt_cache_key")
-                .and_then(Value::as_str)
-                .filter(|key| !key.is_empty());
-            let candidate_hint = cache_key
-                .and_then(|key| {
-                    self.openai_session_hint.lookup(
+            let provider = capability.provider();
+            let hint_keys = collect_provider_session_hint_keys(
+                provider,
+                Some(active_body),
+                &ctx.downstream_headers,
+                observed_session_id.as_deref(),
+            );
+            hint_keys
+                .iter()
+                .find_map(|key| {
+                    self.openai_session_hint.lookup_for_provider(
+                        provider,
                         auth.principal_id(),
                         key,
                         now_unix_secs,
                         ttl_secs,
                     )
                 })
-                .or_else(|| {
-                    observed_session_id.as_deref().and_then(|session_id| {
-                        self.openai_session_hint.lookup(
-                            auth.principal_id(),
-                            session_id,
-                            now_unix_secs,
-                            ttl_secs,
-                        )
+                .filter(|hint_id| {
+                    candidates.iter().any(|candidate| {
+                        candidate.upstream_id == *hint_id && !is_candidate_blocked(candidate)
                     })
-                });
-            candidate_hint.filter(|hint_id| {
-                candidates.iter().any(|candidate| {
-                    candidate.upstream_id == *hint_id && !is_candidate_blocked(candidate)
                 })
-            })
         } else {
             None
         };
@@ -4232,21 +4284,25 @@ impl Lifecycle {
         };
         ctx.thread_id = cache_metadata.thread_id.clone();
         ctx.requested_service_tier = cache_metadata.requested_service_tier.clone();
-        if request_capability.provider() != Provider::Xai {
-            ctx.cache_pricing = cache_pricing_summary_for_model_with_estimator(
-                cc_lb_pricing::global_catalog(),
-                &ctx.canonical_model_id,
-                ctx.requested_service_tier.as_deref(),
-                || {
-                    estimate_routing_gross_prompt_tokens(
-                        body_view.value(),
-                        &ctx.canonical_model_id,
-                        Some(request_capability),
-                        &ctx.cache_breakpoints,
-                    )
-                },
-            );
-        }
+        let pricing_context = if request_capability.provider() == Provider::Xai {
+            cc_lb_pricing::PricingContext::Xai
+        } else {
+            cc_lb_pricing::PricingContext::Api
+        };
+        ctx.cache_pricing = cache_pricing_summary_for_model_for_context_with_estimator(
+            cc_lb_pricing::global_catalog(),
+            &ctx.canonical_model_id,
+            ctx.requested_service_tier.as_deref(),
+            pricing_context,
+            || {
+                estimate_routing_gross_prompt_tokens(
+                    body_view.value(),
+                    &ctx.canonical_model_id,
+                    Some(request_capability),
+                    &ctx.cache_breakpoints,
+                )
+            },
+        );
 
         // Authentication was already recorded before the body-dependent exits
         // above (413 / invalid-JSON 400), so no `AuthCompleted` event here.
@@ -5057,10 +5113,49 @@ impl Lifecycle {
                 o.record_internal_error(error);
             }
         }
-        let terminal_decision = self.select_terminal_upstream(
-            router_pipeline.terminal.clone(),
-            &pipeline_result.candidates,
+        let session_hint_keys = collect_http_session_hint_keys(
+            request_capability,
+            body_view.value(),
+            &ctx.downstream_headers,
+            cache_metadata.observed_session_id.as_deref(),
         );
+        let hinted_xai_candidate = if request_capability.provider() == Provider::Xai
+            && request_affinity.is_none()
+            && pipeline_result.candidates.len() > 1
+            && !session_hint_keys.is_empty()
+        {
+            let ttl_secs = self.config.upstream_affinity_ttl.as_secs();
+            session_hint_keys
+                .iter()
+                .find_map(|key| {
+                    self.openai_session_hint.lookup_for_provider(
+                        Provider::Xai,
+                        &principal.id,
+                        key,
+                        now_unix_secs,
+                        ttl_secs,
+                    )
+                })
+                .and_then(|hinted_id| {
+                    pipeline_result
+                        .candidates
+                        .iter()
+                        .find(|candidate| candidate.upstream_id == hinted_id)
+                        .cloned()
+                })
+        } else {
+            None
+        };
+        let terminal_decision = match hinted_xai_candidate {
+            Some(hinted) => self.select_terminal_upstream(
+                router_pipeline.terminal.clone(),
+                std::slice::from_ref(&hinted),
+            ),
+            None => self.select_terminal_upstream(
+                router_pipeline.terminal.clone(),
+                &pipeline_result.candidates,
+            ),
+        };
         route_span.record(
             "cc_lb.route.candidate_count",
             numeric_attribute(Some(pipeline_result.candidates.len() as u64)).as_value(),
@@ -5715,23 +5810,19 @@ impl Lifecycle {
                     .instrument(tracing::info_span!("proxy.refresh_signer"))
                     .await
                 else {
-                    let terminal_xai_oauth = unauthorized.status == StatusCode::BAD_REQUEST
-                        && routed.record.kind == StorageUpstreamKind::XaiOauth;
-                    if !terminal_xai_oauth
-                        && try_http_failover(
-                            self,
-                            &mut failover,
-                            &mut routed,
-                            &mut ctx,
-                            &mut body_view,
-                            &mut request_affinity,
-                            &mut pending_request_keys,
-                            &mut unknown_reasoning_recovery,
-                            &mut single_unestablished_probe,
-                            &mut strip_openai_reasoning_on_owner_failover,
-                            FailoverReason::Unauthorized,
-                        )
-                    {
+                    if try_http_failover(
+                        self,
+                        &mut failover,
+                        &mut routed,
+                        &mut ctx,
+                        &mut body_view,
+                        &mut request_affinity,
+                        &mut pending_request_keys,
+                        &mut unknown_reasoning_recovery,
+                        &mut single_unestablished_probe,
+                        &mut strip_openai_reasoning_on_owner_failover,
+                        FailoverReason::Unauthorized,
+                    ) {
                         continue;
                     }
                     if unauthorized.body.is_none() {
@@ -5895,9 +5986,11 @@ impl Lifecycle {
                 // Everything the refreshed attempt returns is scrubbed with
                 // the signer that produced it.
                 signer = new_signer;
+                let mut xai_retry_unauthorized = false;
                 if let Some(collected) =
                     streaming::collect_xai_bad_request(&mut response, request_capability).await
                 {
+                    xai_retry_unauthorized = true;
                     signer
                         .on_retry_unauthorized(&UpstreamError::Unauthorized {
                             status: collected.status,
@@ -5916,7 +6009,7 @@ impl Lifecycle {
                         .instrument(tracing::info_span!("proxy.record_retry_unauthorized"))
                         .await;
                 }
-                if response.status() == StatusCode::UNAUTHORIZED
+                if (response.status() == StatusCode::UNAUTHORIZED || xai_retry_unauthorized)
                     && try_http_failover(
                         self,
                         &mut failover,
@@ -6448,30 +6541,6 @@ impl Lifecycle {
                     context
                 }
             });
-        let session_hint_keys = if request_capability == ProviderCapability::OpenaiResponses
-            && !body_view.value().is_some_and(is_openai_prewarm_request)
-        {
-            let mut keys = Vec::new();
-            if let Some(key) = body_view
-                .value()
-                .and_then(|value| value.get("prompt_cache_key"))
-                .and_then(Value::as_str)
-                .filter(|key| !key.is_empty())
-            {
-                keys.push(key.to_owned());
-            }
-            if let Some(session_id) = cache_metadata
-                .observed_session_id
-                .as_deref()
-                .filter(|session_id| !session_id.is_empty())
-                && !keys.iter().any(|existing| existing == session_id)
-            {
-                keys.push(session_id.to_owned());
-            }
-            keys
-        } else {
-            Vec::new()
-        };
         let response_affinity_context = ResponseAffinityContext {
             capability: request_capability,
             usage_shape: (request_capability == ProviderCapability::OpenaiChatCompletions
@@ -7752,7 +7821,8 @@ impl Lifecycle {
             && buffered_transform_error.is_none()
             && !response_affinity_context.session_hint_keys.is_empty()
         {
-            self.record_openai_session_hint_keys(
+            self.record_provider_session_hint_keys(
+                response_affinity_context.capability.provider(),
                 &response_affinity_context.principal_id,
                 &response_affinity_context.session_hint_keys,
                 response_affinity_context.upstream_id,
@@ -11242,8 +11312,10 @@ impl Lifecycle {
                 && !response_affinity_context.session_hint_keys.is_empty()
             {
                 let hint_now = unix_secs(affinity_clock.now());
+                let hint_provider = response_affinity_context.capability.provider();
                 for key in &response_affinity_context.session_hint_keys {
-                    session_hint_cache.record(
+                    session_hint_cache.record_for_provider(
+                        hint_provider,
                         &response_affinity_context.principal_id,
                         key,
                         response_affinity_context.upstream_id,
@@ -11492,4 +11564,46 @@ impl Lifecycle {
             Body::from_stream(TimedResponseStream::new(stream, downstream_poll_timing)),
         )
     }
+}
+
+fn collect_provider_session_hint_keys(
+    provider: Provider,
+    body: Option<&Value>,
+    headers: &HeaderMap,
+    observed_session_id: Option<&str>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    if let Some(key) = body.and_then(crate::responses_wire::prompt_cache_key) {
+        keys.push(key.to_owned());
+    }
+    if provider == Provider::Xai
+        && let Some(conv_id) =
+            crate::lifecycle::identity::header_identity(headers, "x-grok-conv-id")
+        && !keys.iter().any(|existing| existing == &conv_id)
+    {
+        keys.push(conv_id);
+    }
+    if let Some(session_id) = observed_session_id.filter(|session_id| !session_id.is_empty())
+        && !keys.iter().any(|existing| existing == session_id)
+    {
+        keys.push(session_id.to_owned());
+    }
+    keys
+}
+
+fn collect_http_session_hint_keys(
+    capability: ProviderCapability,
+    body: Option<&Value>,
+    headers: &HeaderMap,
+    observed_session_id: Option<&str>,
+) -> Vec<String> {
+    let eligible = match capability {
+        ProviderCapability::OpenaiResponses => !body.is_some_and(is_openai_prewarm_request),
+        ProviderCapability::XaiResponses | ProviderCapability::XaiChatCompletions => true,
+        _ => false,
+    };
+    if !eligible {
+        return Vec::new();
+    }
+    collect_provider_session_hint_keys(capability.provider(), body, headers, observed_session_id)
 }

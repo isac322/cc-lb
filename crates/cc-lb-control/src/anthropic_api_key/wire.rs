@@ -387,6 +387,8 @@ mod tests {
             BillingStopKind::OpenaiOrganizationUsageLimitExceeded,
             BillingStopKind::GeminiPaymentRequired,
             BillingStopKind::GeminiFailedPrecondition,
+            BillingStopKind::XaiSpendingLimit,
+            BillingStopKind::XaiZeroRpm,
         ];
         let serialized = serde_json::to_value(kinds).expect("billing kinds serialize");
         assert_eq!(
@@ -402,6 +404,8 @@ mod tests {
                 "openai_organization_usage_limit_exceeded",
                 "gemini_payment_required",
                 "gemini_failed_precondition",
+                "xai_spending_limit",
+                "xai_zero_rpm",
             ])
         );
     }

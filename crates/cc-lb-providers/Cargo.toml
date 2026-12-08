@@ -12,6 +12,7 @@ cc-lb-provider-gemini.workspace = true
 cc-lb-provider-openai.workspace = true
 cc-lb-provider-spi.workspace = true
 cc-lb-provider-vertex.workspace = true
+cc-lb-provider-xai.workspace = true
 
 [dev-dependencies]
 bytes.workspace = true

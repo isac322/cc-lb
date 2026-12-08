@@ -174,7 +174,12 @@ fn should_normalize(request: &Request<Bytes>) -> bool {
         && request
             .extensions()
             .get::<cc_lb_engine::ProviderScope>()
-            .is_none_or(|scope| scope.0 == cc_lb_domain::Provider::Openai)
+            .is_none_or(|scope| {
+                matches!(
+                    scope.0,
+                    cc_lb_domain::Provider::Openai | cc_lb_domain::Provider::Xai
+                )
+            })
 }
 
 fn content_coding(headers: &HeaderMap) -> Result<ContentCoding, ResponsesRequestBodyError> {

@@ -704,15 +704,39 @@ pub(super) fn cache_pricing_summary_for_model(
     service_tier: Option<&str>,
     gross_input_tokens: Option<u64>,
 ) -> CachePricingSummary {
-    cache_pricing_summary_for_model_with_estimator(catalog, model, service_tier, || {
-        gross_input_tokens
-    })
+    cache_pricing_summary_for_model_for_context_with_estimator(
+        catalog,
+        model,
+        service_tier,
+        cc_lb_pricing::PricingContext::Api,
+        || gross_input_tokens,
+    )
 }
 
+#[cfg(test)]
 pub(super) fn cache_pricing_summary_for_model_with_estimator<F>(
     catalog: &cc_lb_pricing::PriceCatalog,
     model: &str,
     service_tier: Option<&str>,
+    estimate_gross_input_tokens: F,
+) -> CachePricingSummary
+where
+    F: FnOnce() -> Option<u64>,
+{
+    cache_pricing_summary_for_model_for_context_with_estimator(
+        catalog,
+        model,
+        service_tier,
+        cc_lb_pricing::PricingContext::Api,
+        estimate_gross_input_tokens,
+    )
+}
+
+pub(super) fn cache_pricing_summary_for_model_for_context_with_estimator<F>(
+    catalog: &cc_lb_pricing::PriceCatalog,
+    model: &str,
+    service_tier: Option<&str>,
+    pricing_context: cc_lb_pricing::PricingContext,
     estimate_gross_input_tokens: F,
 ) -> CachePricingSummary
 where
@@ -731,26 +755,37 @@ where
 
     let snapshot = catalog.current();
     let normalized = cc_lb_pricing::normalize_model_id(model);
-    let native = snapshot
-        .native_pricing(model, service_tier)
-        .map(native_cache_pricing_from_catalog);
+    let catalog_native = snapshot.native_pricing_for_context(model, service_tier, pricing_context);
+    let native_provider = catalog_native.as_ref().map(|pricing| pricing.provider);
+    let native = catalog_native.map(native_cache_pricing_from_catalog);
     if matches!(
-        native.as_ref().map(|pricing| pricing.provider),
-        Some(NativeCachePricingProvider::OpenAi | NativeCachePricingProvider::Gemini)
+        native_provider,
+        Some(
+            cc_lb_pricing::NativePricingProvider::OpenAi
+                | cc_lb_pricing::NativePricingProvider::Gemini
+                | cc_lb_pricing::NativePricingProvider::Xai
+        )
     ) {
         return CachePricingSummary {
             native,
             ..CachePricingSummary::default()
         };
     }
-    let catalog_needs_prompt_tokens =
-        snapshot.has_routing_cache_threshold_bands(model, service_tier);
+    let catalog_needs_prompt_tokens = snapshot.has_routing_cache_threshold_bands_for_context(
+        model,
+        service_tier,
+        pricing_context,
+    );
     let mut estimator = Some(estimate_gross_input_tokens);
     let mut gross_input_tokens = catalog_needs_prompt_tokens
         .then(|| estimator.take().and_then(|estimate| estimate()))
         .flatten();
-    let pricing =
-        snapshot.routing_cache_pricing_for_prompt_tokens(model, service_tier, gross_input_tokens);
+    let pricing = snapshot.routing_cache_pricing_for_prompt_tokens_with_context(
+        model,
+        service_tier,
+        pricing_context,
+        gross_input_tokens,
+    );
     let input = pricing.map(|rates| rates.input_per_million_usd.as_micros_usd());
     let cache_creation_5m = pricing.and_then(|rates| {
         rates
@@ -846,7 +881,9 @@ pub(super) fn native_cache_pricing_provider(
         cc_lb_pricing::NativePricingProvider::Anthropic => NativeCachePricingProvider::Anthropic,
         cc_lb_pricing::NativePricingProvider::OpenAi => NativeCachePricingProvider::OpenAi,
         cc_lb_pricing::NativePricingProvider::Gemini => NativeCachePricingProvider::Gemini,
-        cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
+        // Keep v3 plugin wire ABI unchanged in Tier 1 while pricing core distinguishes Xai.
+        cc_lb_pricing::NativePricingProvider::Xai
+        | cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
     }
 }
 
@@ -1689,33 +1726,21 @@ pub(super) fn request_reasoning_metadata(
             .filter(|effort| !effort.is_empty() && effort.len() <= 64)
             .map(str::to_owned)
     };
-    match capability {
+    match capability.map(ProviderCapability::wire) {
         // Callers without a capability retain the historical Anthropic-shaped
         // extraction used by cache and preview metadata.
-        None | Some(ProviderCapability::AnthropicMessages) => {
+        None | Some(crate::provider_capability::WireFamily::AnthropicMessages) => {
             (anthropic_thinking_budget(), anthropic_reasoning_effort())
         }
-        Some(
-            ProviderCapability::OpenaiChatCompletions
-            | ProviderCapability::GeminiOpenaiChatCompletions,
-        ) => (
+        Some(crate::provider_capability::WireFamily::ChatCompletions) => (
             None,
-            value
-                .get("reasoning_effort")
-                .and_then(Value::as_str)
-                .filter(|effort| !effort.is_empty() && effort.len() <= 64)
-                .map(str::to_owned),
+            crate::responses_wire::reasoning_effort_from_chat_body(value),
         ),
-        Some(ProviderCapability::OpenaiResponses) => (
+        Some(crate::provider_capability::WireFamily::Responses) => (
             None,
-            value
-                .get("reasoning")
-                .and_then(|reasoning| reasoning.get("effort"))
-                .and_then(Value::as_str)
-                .filter(|effort| !effort.is_empty() && effort.len() <= 64)
-                .map(str::to_owned),
+            crate::responses_wire::reasoning_effort_from_responses_body(value),
         ),
-        Some(ProviderCapability::GeminiGenerateContent) => (
+        Some(crate::provider_capability::WireFamily::GeminiNative) => (
             value
                 .get("generationConfig")
                 .and_then(|config| config.get("thinkingConfig"))
@@ -1728,7 +1753,11 @@ pub(super) fn request_reasoning_metadata(
                 .filter(|budget| *budget <= 9_007_199_254_740_991),
             None,
         ),
-        _ => (None, None),
+        Some(
+            crate::provider_capability::WireFamily::AnthropicLegacy
+            | crate::provider_capability::WireFamily::OpenaiLegacy
+            | crate::provider_capability::WireFamily::None,
+        ) => (None, None),
     }
 }
 

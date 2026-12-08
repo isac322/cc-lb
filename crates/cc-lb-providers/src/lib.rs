@@ -7,9 +7,10 @@ use std::sync::{Arc, OnceLock};
 
 use cc_lb_provider_anthropic::AnthropicProviderAdapter;
 use cc_lb_provider_gemini::GeminiProviderAdapter;
-use cc_lb_provider_openai::{OpenaiProviderAdapter, XaiProviderAdapter};
+use cc_lb_provider_openai::OpenaiProviderAdapter;
 use cc_lb_provider_spi::ProviderRegistry;
 use cc_lb_provider_vertex::VertexProviderAdapter;
+use cc_lb_provider_xai::XaiProviderAdapter;
 
 static BUILTIN_REGISTRY: OnceLock<ProviderRegistry> = OnceLock::new();
 

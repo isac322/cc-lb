@@ -13,8 +13,6 @@ use cc_lb_provider_spi::{
 };
 use serde_json::json;
 
-mod xai;
-pub use xai::XaiProviderAdapter;
 /// Default OpenAI Platform API base URL.
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/";
 /// Default OpenAI Codex OAuth proxy backend base URL.

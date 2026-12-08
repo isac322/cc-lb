@@ -1182,21 +1182,27 @@ async fn create_upstream(
             )?
         }
         _ => {
-            if body.oauth_token_bundle.is_some()
-                || (body.project_id.is_some()
-                    && !matches!(
-                        kind,
-                        UpstreamKind::OpenaiApiKey
-                            | UpstreamKind::GeminiApiKey
-                            | UpstreamKind::VertexApiKey
-                            | UpstreamKind::VertexCredential
-                    ))
-            {
+            if body.oauth_token_bundle.is_some() {
                 return Err(UpstreamError::BadRequest {
                     error: "unexpected_oauth_tokens",
                     detail:
                         "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
                             .to_owned(),
+                });
+            }
+            if body.project_id.is_some()
+                && !matches!(
+                    kind,
+                    UpstreamKind::OpenaiApiKey
+                        | UpstreamKind::GeminiApiKey
+                        | UpstreamKind::VertexApiKey
+                        | UpstreamKind::VertexCredential
+                )
+            {
+                return Err(UpstreamError::BadRequest {
+                    error: "unexpected_project_id",
+                    detail: "project_id is supported only for OpenAI and Gemini/Vertex upstreams"
+                        .to_owned(),
                 });
             }
             None
@@ -3092,18 +3098,24 @@ async fn update_upstream(
             }
         }
         _ => {
-            if body.oauth_token_bundle.is_some()
-                || (body.project_id.is_some()
-                    && !matches!(
-                        current.kind,
-                        UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey
-                    ))
-            {
+            if body.oauth_token_bundle.is_some() {
                 return Err(UpstreamError::BadRequest {
                     error: "unexpected_oauth_tokens",
                     detail:
                         "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
                             .to_owned(),
+                });
+            }
+            if body.project_id.is_some()
+                && !matches!(
+                    current.kind,
+                    UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey
+                )
+            {
+                return Err(UpstreamError::BadRequest {
+                    error: "unexpected_project_id",
+                    detail: "project_id is supported only for OpenAI and Gemini upstreams"
+                        .to_owned(),
                 });
             }
             None
