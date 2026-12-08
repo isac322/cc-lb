@@ -4593,7 +4593,12 @@ mod tests {
             &principal,
             router_entries,
             &mut slot_keys,
-            &[Provider::Anthropic, Provider::Openai, Provider::Gemini],
+            &[
+                Provider::Anthropic,
+                Provider::Openai,
+                Provider::Gemini,
+                Provider::Xai,
+            ],
             &mut has_retryable_plugin_failure,
         )
         .await
@@ -4614,6 +4619,22 @@ mod tests {
             plugin_ids(&pipeline.user_filters),
             vec![BUILTIN_SUBSCRIPTION_PREFERENCE_ID]
         );
+        let provider_filters = pipeline
+            .provider_filters
+            .as_ref()
+            .expect("provider filter chains");
+        for provider in [
+            Provider::Anthropic,
+            Provider::Openai,
+            Provider::Gemini,
+            Provider::Xai,
+        ] {
+            assert_eq!(
+                plugin_ids(provider_filters.get(provider)),
+                vec![BUILTIN_SUBSCRIPTION_PREFERENCE_ID],
+                "expected builtin subscription-preference for {provider:?}"
+            );
+        }
     }
 
     #[tokio::test]

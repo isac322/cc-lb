@@ -14,6 +14,16 @@ pub trait SubscriptionQuotaCacheLike: Send + Sync {
         now_unix_millis: u64,
         max_staleness_secs: u64,
     ) -> Vec<SubscriptionQuotaCandidateSnapshot>;
+
+    fn snapshot_for_upstream_kind(
+        &self,
+        upstream_id: Uuid,
+        _kind: cc_lb_domain::UpstreamKind,
+        now_unix_millis: u64,
+        max_staleness_secs: u64,
+    ) -> Vec<SubscriptionQuotaCandidateSnapshot> {
+        self.snapshot_for_upstream(upstream_id, now_unix_millis, max_staleness_secs)
+    }
 }
 
 pub trait PromptCacheObservationSinkLike: Send + Sync {

@@ -2944,27 +2944,365 @@ fn stale_hard_negative_relaxes_and_credit_flag_expires_as_wall_clock_advances() 
     );
 }
 
-#[test]
-fn xai_only_pool_passes_through_without_filtering_candidates() {
-    let filter = filter_at_t0();
-    let xai_oauth = UpstreamCandidate {
+fn xai_oauth(
+    name: &str,
+    id_seed: u8,
+    quotas: Vec<SubscriptionQuotaCandidateSnapshot>,
+) -> UpstreamCandidate {
+    UpstreamCandidate {
         kind: UpstreamKind::XaiOauth,
-        ..oauth_at_t0("xai-oauth", 10, Vec::new())
-    };
-    let xai_api = UpstreamCandidate {
-        kind: UpstreamKind::XaiApiKey,
-        ..api_key("xai-api", 11)
-    };
-    let result = filter
-        .filter(
-            &ctx("grok-4.7"),
-            &principal(),
-            &[xai_oauth.clone(), xai_api.clone()],
-        )
-        .expect("builtin filter cannot fail");
-    assert_eq!(
-        result.kept_upstream_ids,
-        vec![xai_oauth.upstream_id, xai_api.upstream_id]
+        ..oauth_at_t0(name, id_seed, quotas)
+    }
+}
+
+#[test]
+fn xai_only_pool_prefers_oauth_over_api_key_when_unobserved() {
+    let oauth = xai_oauth("xai-oauth", 10, Vec::new());
+    let key = with_live_cache(
+        other_provider("xai-api", 11, UpstreamKind::XaiApiKey),
+        10_000,
     );
-    assert!(result.subscription_preference.is_none());
+    let output = filter_for_model(&[key, oauth.clone()], "grok-4.7");
+    assert_eq!(output.kept_upstream_ids, vec![oauth.upstream_id]);
+    assert_eq!(output.reason, SUBSCRIPTION_ALIVE_REASON);
+    let trace = output.subscription_preference.expect("tier trace");
+    assert_eq!(
+        trace.chosen_tier,
+        cc_lb_domain::SubscriptionTier::UnknownProbe
+    );
+    assert_eq!(trace.switch_gate_reason.as_deref(), Some("formula_winner"));
+}
+
+#[test]
+fn xai_fresh_exhausted_meter_soft_demotes_without_hard_blocking() {
+    for quotas in [
+        vec![
+            fresh(WINDOW_XAI_WEEKLY)
+                .util(1.0)
+                .reset_at(T0_SECS + SEVEN_DAY_RESET_SECS)
+                .build(),
+            absent(WINDOW_XAI_MONTHLY).build(),
+        ],
+        vec![
+            absent(WINDOW_XAI_WEEKLY).build(),
+            fresh(WINDOW_XAI_MONTHLY)
+                .util(1.1)
+                .reset_at(T0_SECS + THIRTY_DAY_WINDOW_LEN_SECS)
+                .build(),
+        ],
+    ] {
+        let exhausted = xai_oauth("xai-exhausted", 1, quotas);
+        let key = other_provider("xai-key", 2, UpstreamKind::XaiApiKey);
+        assert!(!subscription_hard_blocked(
+            "grok-4.7", &exhausted, T0_MILLIS
+        ));
+
+        let output = filter_for_model(&[key, exhausted.clone()], "grok-4.7");
+        assert_eq!(output.kept_upstream_ids, vec![exhausted.upstream_id]);
+        assert_eq!(output.reason, SUBSCRIPTION_ALIVE_REASON);
+        let trace = output.subscription_preference.expect("tier trace");
+        assert_eq!(
+            trace.chosen_tier,
+            cc_lb_domain::SubscriptionTier::UnknownProbe
+        );
+        assert_eq!(
+            trace.switch_gate_reason.as_deref(),
+            Some(XAI_SOFT_DEMOTED_REASON)
+        );
+        let cand_trace = candidate_urgency_for(&trace, exhausted.upstream_id);
+        assert_eq!(
+            cand_trace.tier,
+            cc_lb_domain::SubscriptionTier::UnknownProbe
+        );
+        assert_eq!(cand_trace.quota_urgency, 0.0);
+        assert_eq!(cand_trace.quota_urgency_5h, None);
+        assert_eq!(cand_trace.quota_urgency_7d, None);
+        assert_eq!(cand_trace.quota_urgency_combined, None);
+    }
+}
+
+#[test]
+fn xai_soft_demoted_loses_to_higher_tiers_even_with_higher_cache_reads() {
+    let known = xai_oauth(
+        "xai-known",
+        1,
+        vec![
+            fresh(WINDOW_XAI_WEEKLY)
+                .util(0.2)
+                .reset_at(T0_SECS + SEVEN_DAY_RESET_SECS)
+                .build(),
+            absent(WINDOW_XAI_MONTHLY).build(),
+        ],
+    );
+    let partial = xai_oauth(
+        "xai-partial",
+        2,
+        vec![
+            fresh(WINDOW_XAI_WEEKLY)
+                .util(0.2)
+                .reset_at(T0_SECS + SEVEN_DAY_RESET_SECS)
+                .build(),
+            missing(WINDOW_XAI_MONTHLY).build(),
+        ],
+    );
+    let unknown = xai_oauth("xai-unknown", 3, Vec::new());
+    let soft_demoted = with_live_cache(
+        xai_oauth(
+            "xai-soft-demoted",
+            4,
+            vec![
+                fresh(WINDOW_XAI_WEEKLY)
+                    .util(1.0)
+                    .reset_at(T0_SECS + SEVEN_DAY_RESET_SECS)
+                    .build(),
+                absent(WINDOW_XAI_MONTHLY).build(),
+            ],
+        ),
+        100_000,
+    );
+    let key = other_provider("xai-key", 5, UpstreamKind::XaiApiKey);
+
+    let known_id = known.upstream_id;
+    let partial_id = partial.upstream_id;
+    let unknown_id = unknown.upstream_id;
+    let soft_demoted_id = soft_demoted.upstream_id;
+    let mut candidates = vec![soft_demoted, known, partial, unknown, key];
+    for (expected_winner, expected_tier, expected_gate) in [
+        (
+            known_id,
+            cc_lb_domain::SubscriptionTier::KnownBase,
+            "formula_winner",
+        ),
+        (
+            partial_id,
+            cc_lb_domain::SubscriptionTier::PartialBase,
+            "formula_winner",
+        ),
+        (
+            unknown_id,
+            cc_lb_domain::SubscriptionTier::UnknownProbe,
+            "formula_winner",
+        ),
+        (
+            soft_demoted_id,
+            cc_lb_domain::SubscriptionTier::UnknownProbe,
+            XAI_SOFT_DEMOTED_REASON,
+        ),
+    ] {
+        let output = filter_for_model(&candidates, "grok-4.7");
+        assert_eq!(output.kept_upstream_ids, vec![expected_winner]);
+        let trace = output.subscription_preference.expect("tier trace");
+        assert_eq!(trace.chosen_tier, expected_tier);
+        assert_eq!(trace.switch_gate_reason.as_deref(), Some(expected_gate));
+        let winner_pos = candidates
+            .iter()
+            .position(|c| c.upstream_id == expected_winner)
+            .unwrap();
+        candidates.remove(winner_pos);
+    }
+}
+
+#[test]
+fn xai_stale_exhausted_meter_becomes_non_demoted_unknown_probe() {
+    let soft_demoted = with_live_cache(
+        xai_oauth(
+            "xai-soft-demoted",
+            1,
+            vec![
+                fresh(WINDOW_XAI_WEEKLY)
+                    .util(1.0)
+                    .reset_at(T0_SECS + 3_600)
+                    .build(),
+                absent(WINDOW_XAI_MONTHLY).build(),
+            ],
+        ),
+        100_000,
+    );
+
+    for reset in [Some(T0_SECS + 3_600), Some(T0_SECS - 3_600), None] {
+        let mut builder = stale(WINDOW_XAI_WEEKLY).util(1.0);
+        if let Some(ts) = reset {
+            builder = builder.reset_at(ts);
+        }
+        let stale_exhausted = xai_oauth(
+            "xai-stale",
+            2,
+            vec![builder.build(), absent(WINDOW_XAI_MONTHLY).build()],
+        );
+        assert!(!subscription_hard_blocked(
+            "grok-4.7",
+            &stale_exhausted,
+            T0_MILLIS
+        ));
+
+        let output = filter_for_model(&[soft_demoted.clone(), stale_exhausted.clone()], "grok-4.7");
+        assert_eq!(output.kept_upstream_ids, vec![stale_exhausted.upstream_id]);
+        let trace = output.subscription_preference.expect("tier trace");
+        assert_eq!(
+            trace.chosen_tier,
+            cc_lb_domain::SubscriptionTier::UnknownProbe
+        );
+        assert_eq!(trace.switch_gate_reason.as_deref(), Some("formula_winner"));
+    }
+}
+
+#[test]
+fn xai_explicit_disabled_or_rejected_remains_hard_negative() {
+    let key = other_provider("xai-key", 10, UpstreamKind::XaiApiKey);
+    for negative in [
+        fresh(WINDOW_XAI_WEEKLY)
+            .util(0.2)
+            .disabled("account_suspended")
+            .build(),
+        fresh(WINDOW_XAI_WEEKLY)
+            .util(1.0)
+            .status("rejected")
+            .build(),
+        stale(WINDOW_XAI_WEEKLY)
+            .util(1.0)
+            .status("rejected")
+            .reset_at(T0_SECS + 3_600)
+            .build(),
+        stale(WINDOW_XAI_WEEKLY)
+            .util(0.1)
+            .disabled("revoked")
+            .build(),
+    ] {
+        let blocked = xai_oauth(
+            "xai-blocked",
+            1,
+            vec![negative, absent(WINDOW_XAI_MONTHLY).build()],
+        );
+        assert!(subscription_hard_blocked("grok-4.7", &blocked, T0_MILLIS));
+
+        let output = filter_for_model(&[blocked.clone(), key.clone()], "grok-4.7");
+        assert_eq!(output.kept_upstream_ids, vec![key.upstream_id]);
+        assert_eq!(output.reason, API_KEY_FALLBACK_REASON);
+        assert!(output.subscription_preference.is_none());
+
+        let no_key = filter_for_model(
+            &[
+                blocked,
+                xai_oauth(
+                    "xai-blocked-2",
+                    2,
+                    vec![fresh(WINDOW_XAI_MONTHLY).status("rejected").build()],
+                ),
+            ],
+            "grok-4.7",
+        );
+        assert!(no_key.kept_upstream_ids.is_empty());
+        assert_eq!(no_key.reason, NO_API_KEY_REASON);
+    }
+
+    // Stale + rejected + past reset relaxes to UnknownProbe.
+    let expired_reject = xai_oauth(
+        "xai-expired-reject",
+        3,
+        vec![
+            stale(WINDOW_XAI_WEEKLY)
+                .util(1.0)
+                .status("rejected")
+                .reset_at(T0_SECS - 60)
+                .build(),
+            absent(WINDOW_XAI_MONTHLY).build(),
+        ],
+    );
+    assert!(!subscription_hard_blocked(
+        "grok-4.7",
+        &expired_reject,
+        T0_MILLIS
+    ));
+    let output = filter_for_model(&[expired_reject.clone(), key], "grok-4.7");
+    assert_eq!(output.kept_upstream_ids, vec![expired_reject.upstream_id]);
+    assert_eq!(
+        output.subscription_preference.expect("trace").chosen_tier,
+        cc_lb_domain::SubscriptionTier::UnknownProbe
+    );
+}
+
+#[test]
+fn xai_weekly_and_monthly_pressure_rank_behind_pace_ahead_of_on_pace() {
+    // 7d weekly window
+    let behind_7d = xai_oauth(
+        "xai-7d-behind",
+        1,
+        vec![
+            fresh(WINDOW_XAI_WEEKLY)
+                .util(0.20)
+                .reset_at(T0_SECS + 86_400)
+                .build(),
+            absent(WINDOW_XAI_MONTHLY).build(),
+        ],
+    );
+    let on_pace_7d = xai_oauth(
+        "xai-7d-on-pace",
+        2,
+        vec![
+            fresh(WINDOW_XAI_WEEKLY)
+                .util(0.90)
+                .reset_at(T0_SECS + 6 * 86_400)
+                .build(),
+            absent(WINDOW_XAI_MONTHLY).build(),
+        ],
+    );
+    let weekly_out = filter_for_model(&[on_pace_7d.clone(), behind_7d.clone()], "grok-4.7");
+    assert_eq!(weekly_out.kept_upstream_ids, vec![behind_7d.upstream_id]);
+    let weekly_trace = weekly_out.subscription_preference.expect("weekly trace");
+    assert_eq!(
+        weekly_trace.chosen_tier,
+        cc_lb_domain::SubscriptionTier::KnownBase
+    );
+    let behind_trace = candidate_urgency_for(&weekly_trace, behind_7d.upstream_id);
+    let on_pace_trace = candidate_urgency_for(&weekly_trace, on_pace_7d.upstream_id);
+    assert_eq!(behind_trace.quota_urgency_5h, Some(0.0));
+    assert!(behind_trace.quota_urgency_7d.unwrap() > 0.0);
+    assert_eq!(
+        behind_trace.quota_urgency_combined,
+        behind_trace.quota_urgency_7d
+    );
+    assert_eq!(on_pace_trace.quota_urgency_7d, Some(0.0));
+
+    // Monthly windows across 28..=31 day period lengths (clamped at 30d nominal).
+    for month_days in [28u64, 29, 30, 31] {
+        let behind_monthly = xai_oauth(
+            "xai-mo-behind",
+            3,
+            vec![
+                absent(WINDOW_XAI_WEEKLY).build(),
+                fresh(WINDOW_XAI_MONTHLY)
+                    .util(0.10)
+                    .reset_at(T0_SECS + 2 * 86_400)
+                    .build(),
+            ],
+        );
+        let on_pace_monthly = xai_oauth(
+            "xai-mo-on-pace",
+            4,
+            vec![
+                absent(WINDOW_XAI_WEEKLY).build(),
+                fresh(WINDOW_XAI_MONTHLY)
+                    .util(0.20)
+                    .reset_at(T0_SECS + month_days * 86_400)
+                    .build(),
+            ],
+        );
+        let out = filter_for_model(
+            &[on_pace_monthly.clone(), behind_monthly.clone()],
+            "grok-4.7",
+        );
+        assert_eq!(
+            out.kept_upstream_ids,
+            vec![behind_monthly.upstream_id],
+            "month_days={month_days}"
+        );
+        let trace = out.subscription_preference.expect("monthly trace");
+        assert_eq!(trace.chosen_tier, cc_lb_domain::SubscriptionTier::KnownBase);
+        let b_u = candidate_urgency_for(&trace, behind_monthly.upstream_id);
+        let o_u = candidate_urgency_for(&trace, on_pace_monthly.upstream_id);
+        assert!(b_u.quota_urgency_7d.unwrap() > 0.0);
+        assert_eq!(o_u.quota_urgency_7d, Some(0.0));
+        assert_eq!(b_u.quota_urgency_5h, Some(0.0));
+        assert_eq!(b_u.quota_urgency_combined, b_u.quota_urgency_7d);
+    }
 }

@@ -446,12 +446,14 @@ pub(super) fn build_candidates_with_matches_for_bundles_and_native(
                 });
 
             let plan_info = view.plan_info_by_upstream.get(&upstream.id);
+            let domain_kind = upstream_kind_for_candidate(upstream.kind);
             candidates.push(UpstreamCandidate {
                 upstream_id: upstream.id,
                 name: upstream.name.clone(),
-                kind: upstream_kind_for_candidate(upstream.kind),
-                subscription_quotas: view.subscription_quota_cache.snapshot_for_upstream(
+                kind: domain_kind,
+                subscription_quotas: view.subscription_quota_cache.snapshot_for_upstream_kind(
                     upstream.id,
+                    domain_kind,
                     now_unix_millis,
                     view.subscription_quota_routing_max_staleness_secs,
                 ),

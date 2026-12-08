@@ -1045,9 +1045,12 @@ impl SchedulerDispatch {
         }
         // Auxiliary endpoints and inference have different permissions.
         // Their failures affect the poll cursor, never credential eligibility.
+        let fence = self.capture_usage_poll_fence(&upstream).await?;
+        let poll_sequence = self.subscription_quota_cache.begin_poll();
         let observation =
             XaiSubscriptionObservation::fetch(upstream.base_url.as_ref(), &bundle.access_token)
                 .await;
+        self.validate_usage_poll_fence(&upstream, &fence).await?;
         let previous = self
             .storage
             .get_upstream_subscription_metadata(upstream.id)
@@ -1097,17 +1100,36 @@ impl SchedulerDispatch {
             }
         }
         let samples = observation.quota_samples(upstream.id, observed_at);
+        let mut affected_main_quota_published = false;
         if !samples.is_empty() {
-            self.storage
+            if !self
+                .storage
                 .record_subscription_quota_poll(&samples, &xai_quota_fence(&upstream))
                 .await
-                .map_err(storage_scheduler_error)?;
+                .map_err(storage_scheduler_error)?
+            {
+                return Err(SchedulerError::Job(
+                    "xAI usage poll identity changed before durable publication".to_owned(),
+                ));
+            }
+            if !self
+                .subscription_quota_cache
+                .publish_poll(upstream.id, poll_sequence, &samples)
+            {
+                return Err(SchedulerError::Job(
+                    "a newer usage poll already published routing quota".to_owned(),
+                ));
+            }
+            affected_main_quota_published = samples.iter().any(|sample| {
+                sample.sample_kind != cc_lb_storage_api::SubscriptionQuotaSampleKind::Absent
+                    && (sample.utilization.is_some() || sample.status.is_some())
+            });
         }
         Ok(OAuthUsagePollObservation::Success {
             observed_at_unix_secs,
             window_start_unix_millis: observed_at,
             window_end_unix_millis: observed_at,
-            affected_main_quota_published: false,
+            affected_main_quota_published,
         })
     }
 

@@ -211,7 +211,12 @@ export const PROVIDER_CAPABILITIES: Record<
     warmup: true,
   },
   gemini_api_key: NONE,
-  xai_oauth: { ...NONE, subscriptionQuota: true, quotaHistory: true },
+  xai_oauth: {
+    ...NONE,
+    subscriptionQuota: true,
+    routingQuota: true,
+    quotaHistory: true,
+  },
   xai_api_key: NONE,
   vertex_api_key: NONE,
   vertex_credential: NONE,

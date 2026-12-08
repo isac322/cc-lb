@@ -52,7 +52,7 @@ async fn registry_list_exposes_builtin_subscription_preference() {
     assert_eq!(subscription_preference["is_builtin"], true);
     assert_eq!(
         subscription_preference["supported_providers"],
-        json!(["anthropic", "gemini", "openai"])
+        json!(["anthropic", "gemini", "openai", "xai"])
     );
     let uploaded_entry = body["entries"]
         .as_array()

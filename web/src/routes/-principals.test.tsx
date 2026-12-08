@@ -479,7 +479,7 @@ function mockProviderScope(providers: readonly ProviderFamily[] | undefined) {
   });
 }
 
-for (const provider of ['anthropic', 'openai', 'gemini'] as const) {
+for (const provider of ['anthropic', 'openai', 'gemini', 'xai'] as const) {
   test.each([{ providers: undefined }, { providers: [provider] }])(
     `${provider} OAuth exposes subscription preference in scope %j`,
     ({ providers }) => {
@@ -524,7 +524,7 @@ for (const provider of ['anthropic', 'openai', 'gemini'] as const) {
   );
 }
 
-test('xAI display quota does not expose the Router subscription preference', () => {
+test('xAI OAuth exposes the Router subscription preference even with other providers', () => {
   subscriptionChain(true);
   mockProviderScope(['xai']);
   vi.mocked(queries.useUpstreams).mockReturnValue(
@@ -536,11 +536,10 @@ test('xAI display quota does not expose the Router subscription preference', () 
     }),
   );
   renderPrincipalDetail();
-  expect(
-    cardNamed('Router').queryByRole('switch', {
-      name: 'Prefer subscription upstreams',
-    }),
-  ).toBeNull();
+  const toggle = cardNamed('Router').getByRole('switch', {
+    name: 'Prefer subscription upstreams',
+  }) as HTMLInputElement;
+  expect(toggle.checked).toBe(true);
 });
 
 test.each<{

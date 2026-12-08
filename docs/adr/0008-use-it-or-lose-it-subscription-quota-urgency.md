@@ -236,3 +236,11 @@ Implementation must include local regression tests for:
 - Add replay comparison tooling over historical SQLite request events if local regression tests are insufficient for future tuning.
 - Revisit overage urgency with a separate ADR if overage routing starts depending on the same use-it-or-lose-it semantics.
 - Consider admin UI charts over the new chosen-upstream trace columns after enough production data accumulates.
+
+## Amendment: xAI (`xai_oauth`) Option B quota routing
+
+`subscription_preference` supports `Provider::Xai` (`xai_oauth` base windows `xai_weekly` and `xai_monthly`, with `xai_api_key` as fallback):
+
+- **Window lengths and approximation:** `xai_weekly` uses `window_len_7d = 604_800` seconds, `gamma_7d = 1.3`, `floor_7d = 0.01`. Because xAI's `v1/billing` period omits explicit period-start bounds on monthly cycles, `xai_monthly` uses a fixed 30-day nominal (`30 * 86_400 = 2_592_000` seconds) with `gamma_7d = 1.3`, `floor_7d = 0.01`, and `time_ratio` clamped to `[0.0, 1.0]` across 28–31 day months. xAI exposes no `5h` window, so `U_5h = 0` and the weekly pace gate keeps `true`. The inactive period is recorded as `Absent` and skipped for completeness, so an active fresh reading places the candidate in `KnownBase`.
+- **Meter-only soft-demotion (no unproved `HardNegative` or `Overage`):** Because xAI's auxiliary billing meter does not prove whether inference is blocked or extra usage is available, a fresh `utilization >= 1.0` reading without `disabled_reason` or `status == "rejected"` classifies as `SoftDemoted` (internal bucket 4, strictly ordered `KnownBase > PartialBase > Overage > UnknownProbe > SoftDemoted` before cost/cache selection). It serializes in traces and metrics as `SubscriptionTier::UnknownProbe` with `switch_gate_reason = "xai_subscription_meter_exhausted_soft_demoted"`, keeps `subscription_hard_blocked == false`, and remains ahead of `xai_api_key` fallback. Stale meter-only readings (`utilization >= 1.0` without `disabled_reason` or `status == "rejected"`) relax to non-demoted `UnknownProbe`. Explicit `disabled_reason` or `status == "rejected"` remains `HardNegative`.
+- **Cache partitioning:** `SubscriptionQuotaCache` partitions `xai_weekly` and `xai_monthly` to `xai_oauth` snapshots only (`snapshot_for_upstream_kind`), leaving non-xAI candidate snapshot allocations unchanged.

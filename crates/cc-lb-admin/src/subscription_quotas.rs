@@ -712,11 +712,9 @@ async fn build_latest_response(
                 .await
                 .map_err(storage_error)?
             {
-                if !cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.contains(&sample.window) {
-                    dynamic_view
-                        .subscription_quota_cache
-                        .upsert_durable_if_newer(&sample);
-                }
+                dynamic_view
+                    .subscription_quota_cache
+                    .upsert_durable_if_newer(&sample);
                 durable_latest_by_upstream
                     .entry(sample.upstream_id)
                     .or_default()
@@ -727,16 +725,14 @@ async fn build_latest_response(
     let mut response_upstreams = Vec::with_capacity(upstreams.len());
 
     for upstream in upstreams {
-        let mut snapshots = if upstream.kind == UpstreamKind::XaiOauth {
-            // xAI is display-only; the proxy routing cache never holds these windows.
-            Vec::new()
-        } else {
-            dynamic_view.subscription_quota_cache.snapshot_for_upstream(
+        let mut snapshots = dynamic_view
+            .subscription_quota_cache
+            .snapshot_for_upstream_kind(
                 upstream.id,
+                cc_lb_control::subscription_quotas::domain_upstream_kind(upstream.kind),
                 now_unix_millis,
                 max_staleness_secs,
-            )
-        };
+            );
         let cache_has_no_observations = snapshots.is_empty()
             || (db_only_split
                 && snapshots

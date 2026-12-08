@@ -204,8 +204,12 @@ pub const BUILTIN_SUBSCRIPTION_PREFERENCE_ID: Uuid = Uuid::from_u128(2);
 pub const BUILTIN_SUBSCRIPTION_PREFERENCE_NAME: &str = "subscription-preference";
 /// Providers whose subscription quota semantics are supported by the built-in
 /// subscription-preference filter (single source of truth for runtime and admin).
-pub const BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS: [Provider; 3] =
-    [Provider::Anthropic, Provider::Openai, Provider::Gemini];
+pub const BUILTIN_SUBSCRIPTION_PREFERENCE_SUPPORTED_PROVIDERS: [Provider; 4] = [
+    Provider::Anthropic,
+    Provider::Openai,
+    Provider::Gemini,
+    Provider::Xai,
+];
 
 /// Anthropic request/response header naming the workspace an org-scoped API key acts in.
 pub const ANTHROPIC_WORKSPACE_ID_HEADER: &str = "anthropic-workspace-id";

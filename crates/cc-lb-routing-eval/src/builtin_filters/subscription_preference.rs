@@ -76,6 +76,7 @@ use uuid::Uuid;
 // -- Reason strings surfaced on FilterOutput.reason (log/audit surface). -----
 
 pub(crate) const SUBSCRIPTION_ALIVE_REASON: &str = "keep:best_subscription_candidate";
+pub(crate) const XAI_SOFT_DEMOTED_REASON: &str = "xai_subscription_meter_exhausted_soft_demoted";
 pub(crate) const API_KEY_FALLBACK_REASON: &str = "keep:api_key_subscription_exhausted";
 pub(crate) const NO_API_KEY_REASON: &str = "drop:subscription_exhausted_no_api_key";
 pub(crate) const NO_SUBSCRIPTION_REASON: &str = "keep:no_subscription_candidates";
@@ -94,6 +95,8 @@ const WINDOW_GEMINI_FIVE_HOUR: &str = "gemini_5h";
 const WINDOW_GEMINI_SEVEN_DAY: &str = "gemini_7d";
 const WINDOW_THIRD_PARTY_FIVE_HOUR: &str = "third_party_5h";
 const WINDOW_THIRD_PARTY_SEVEN_DAY: &str = "third_party_7d";
+const WINDOW_XAI_WEEKLY: &str = "xai_weekly";
+const WINDOW_XAI_MONTHLY: &str = "xai_monthly";
 pub(crate) const WINDOW_OVERAGE: &str = "overage";
 pub(crate) const WINDOW_UNIFIED: &str = "unified";
 pub(crate) const FABLE_MODEL: &str = "claude-fable-5";
@@ -107,6 +110,7 @@ pub(crate) const HEADROOM_EXPONENT: i32 = 2;
 
 const FIVE_HOUR_WINDOW_LEN_SECS: u64 = 18_000;
 const SEVEN_DAY_WINDOW_LEN_SECS: u64 = 604_800;
+const THIRTY_DAY_WINDOW_LEN_SECS: u64 = 30 * 86_400;
 const FIVE_HOUR_GAMMA: f64 = 1.0;
 const SEVEN_DAY_GAMMA: f64 = 1.3;
 const FIVE_HOUR_TARGET_FLOOR: f64 = 0.01;
@@ -254,7 +258,8 @@ fn evaluate(
         };
     }
 
-    let mut buckets: [Vec<Assessment<'_>>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut buckets: [Vec<Assessment<'_>>; 5] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (index, candidate) in candidates.iter().enumerate() {
         if !in_provider_scope(candidate.kind, anthropic_scope)
             || candidate.kind.credential_kind() != cc_lb_domain::CredentialKind::Oauth
@@ -348,6 +353,11 @@ fn evaluate(
         let chosen_tier = tier_to_plugin_api(formula_winner.tier);
         let kept_upstream_id = formula_winner.candidate.upstream_id;
 
+        let switch_gate_reason = if formula_winner.tier == Tier::SoftDemoted {
+            XAI_SOFT_DEMOTED_REASON
+        } else {
+            "formula_winner"
+        };
         let trace = cc_lb_routing_trace::SubscriptionPreferenceTrace {
             chosen_tier,
             candidates: all_assessments,
@@ -355,7 +365,7 @@ fn evaluate(
             cache_cost_basis_version: Some(CACHE_COST_BASIS_VERSION.to_owned()),
             formula_winner_upstream_id: Some(formula_winner.candidate.upstream_id),
             kept_upstream_id: Some(kept_upstream_id),
-            switch_gate_reason: Some("formula_winner".to_owned()),
+            switch_gate_reason: Some(switch_gate_reason.to_owned()),
             bucket_v3_cache_key: bucket_v3_cache_key.map(str::to_owned),
         };
         return FilterOutput {
@@ -400,6 +410,7 @@ const OPUS_BASE_WINDOWS: [&str; 3] = [WINDOW_FIVE_HOUR, WINDOW_SEVEN_DAY, WINDOW
 const GEMINI_BASE_WINDOWS: [&str; 2] = [WINDOW_GEMINI_FIVE_HOUR, WINDOW_GEMINI_SEVEN_DAY];
 const THIRD_PARTY_BASE_WINDOWS: [&str; 2] =
     [WINDOW_THIRD_PARTY_FIVE_HOUR, WINDOW_THIRD_PARTY_SEVEN_DAY];
+const XAI_BASE_WINDOWS: [&str; 2] = [WINDOW_XAI_WEEKLY, WINDOW_XAI_MONTHLY];
 
 #[deny(clippy::wildcard_enum_match_arm)]
 fn subscription_base_windows(kind: UpstreamKind, canonical_model: &str) -> &'static [&'static str] {
@@ -413,16 +424,15 @@ fn subscription_base_windows(kind: UpstreamKind, canonical_model: &str) -> &'sta
         {
             &THIRD_PARTY_BASE_WINDOWS
         }
-        // Unidentified Gemini models, API-key kinds, and xAI (display-only quotas)
-        // have no routable quota windows.
+        UpstreamKind::XaiOauth => &XAI_BASE_WINDOWS,
+        // Unidentified Gemini models and API-key kinds have no routable quota windows.
         UpstreamKind::GeminiOauth
         | UpstreamKind::AnthropicApiKey
         | UpstreamKind::OpenaiApiKey
         | UpstreamKind::GeminiApiKey
         | UpstreamKind::VertexApiKey
         | UpstreamKind::VertexCredential
-        | UpstreamKind::XaiApiKey
-        | UpstreamKind::XaiOauth => &[],
+        | UpstreamKind::XaiApiKey => &[],
     }
 }
 
@@ -480,6 +490,7 @@ enum Tier {
     PartialBase = 1,
     Overage = 2,
     UnknownProbe = 3,
+    SoftDemoted = 4,
 }
 
 fn tier_to_plugin_api(tier: Tier) -> cc_lb_domain::SubscriptionTier {
@@ -487,7 +498,7 @@ fn tier_to_plugin_api(tier: Tier) -> cc_lb_domain::SubscriptionTier {
         Tier::KnownBase => cc_lb_domain::SubscriptionTier::KnownBase,
         Tier::PartialBase => cc_lb_domain::SubscriptionTier::PartialBase,
         Tier::Overage => cc_lb_domain::SubscriptionTier::Overage,
-        Tier::UnknownProbe => cc_lb_domain::SubscriptionTier::UnknownProbe,
+        Tier::UnknownProbe | Tier::SoftDemoted => cc_lb_domain::SubscriptionTier::UnknownProbe,
     }
 }
 
@@ -495,6 +506,7 @@ fn tier_to_plugin_api(tier: Tier) -> cc_lb_domain::SubscriptionTier {
 enum BaseSignal {
     CurrentPositive,
     WarningPositive,
+    SoftDemoted,
     HardNegative,
     Unknown,
 }
@@ -532,7 +544,7 @@ impl Assessment<'_> {
                 self.quota_urgency_combined
             }
             Tier::Overage => self.overage_urgency,
-            Tier::UnknownProbe => 0.0,
+            Tier::UnknownProbe | Tier::SoftDemoted => 0.0,
         }
     }
 }
@@ -557,6 +569,7 @@ fn assess_candidate<'a>(
 
     let mut positive_count = 0u32;
     let mut warning_positive_count = 0u32;
+    let mut soft_demoted_count = 0u32;
     let mut hard_negative_count = 0u32;
     let mut total = 0u32;
     let mut five_hour_pressure = 0.0f64;
@@ -571,16 +584,28 @@ fn assess_candidate<'a>(
             continue;
         }
         total += 1;
-        let signal = classify_base_snapshot(snapshot, now_secs, config);
+        let signal = classify_base_snapshot(candidate.kind, snapshot, now_secs, config);
         match signal {
-            BaseSignal::CurrentPositive => {
+            BaseSignal::CurrentPositive | BaseSignal::WarningPositive => {
                 positive_count += 1;
+                if signal == BaseSignal::WarningPositive {
+                    warning_positive_count += 1;
+                }
                 match window {
                     WINDOW_FIVE_HOUR | WINDOW_GEMINI_FIVE_HOUR | WINDOW_THIRD_PARTY_FIVE_HOUR => {
                         five_hour_pressure = base_window_pressure(snapshot, now_secs);
                     }
-                    WINDOW_SEVEN_DAY | WINDOW_GEMINI_SEVEN_DAY | WINDOW_THIRD_PARTY_SEVEN_DAY => {
-                        shared_weekly_pressure = base_window_pressure(snapshot, now_secs);
+                    WINDOW_SEVEN_DAY
+                    | WINDOW_GEMINI_SEVEN_DAY
+                    | WINDOW_THIRD_PARTY_SEVEN_DAY
+                    | WINDOW_XAI_WEEKLY
+                    | WINDOW_XAI_MONTHLY => {
+                        let pressure = base_window_pressure(snapshot, now_secs);
+                        shared_weekly_pressure = if shared_weekly_pressure == 0.0 {
+                            pressure
+                        } else {
+                            weekly_smoothmax(shared_weekly_pressure, pressure)
+                        };
                     }
                     WINDOW_SEVEN_DAY_FABLE | WINDOW_SEVEN_DAY_SONNET | WINDOW_SEVEN_DAY_OPUS => {
                         model_scoped_weekly_pressure = base_window_pressure(snapshot, now_secs);
@@ -588,22 +613,7 @@ fn assess_candidate<'a>(
                     _ => {}
                 }
             }
-            BaseSignal::WarningPositive => {
-                positive_count += 1;
-                warning_positive_count += 1;
-                match window {
-                    WINDOW_FIVE_HOUR | WINDOW_GEMINI_FIVE_HOUR | WINDOW_THIRD_PARTY_FIVE_HOUR => {
-                        five_hour_pressure = base_window_pressure(snapshot, now_secs);
-                    }
-                    WINDOW_SEVEN_DAY | WINDOW_GEMINI_SEVEN_DAY | WINDOW_THIRD_PARTY_SEVEN_DAY => {
-                        shared_weekly_pressure = base_window_pressure(snapshot, now_secs);
-                    }
-                    WINDOW_SEVEN_DAY_FABLE | WINDOW_SEVEN_DAY_SONNET | WINDOW_SEVEN_DAY_OPUS => {
-                        model_scoped_weekly_pressure = base_window_pressure(snapshot, now_secs);
-                    }
-                    _ => {}
-                }
-            }
+            BaseSignal::SoftDemoted => soft_demoted_count += 1,
             BaseSignal::HardNegative => hard_negative_count += 1,
             BaseSignal::Unknown => {}
         }
@@ -632,6 +642,8 @@ fn assess_candidate<'a>(
             } else {
                 return None;
             }
+        } else if soft_demoted_count > 0 {
+            (Tier::SoftDemoted, 0.0, 0.0, 0.0, 0.0)
         } else if positive_count == total && total > 0 {
             (
                 Tier::KnownBase,
@@ -782,8 +794,14 @@ fn base_window_pressure_config(window: &str) -> Option<BaseWindowPressureConfig>
         | WINDOW_THIRD_PARTY_SEVEN_DAY
         | WINDOW_SEVEN_DAY_FABLE
         | WINDOW_SEVEN_DAY_SONNET
-        | WINDOW_SEVEN_DAY_OPUS => Some(BaseWindowPressureConfig {
+        | WINDOW_SEVEN_DAY_OPUS
+        | WINDOW_XAI_WEEKLY => Some(BaseWindowPressureConfig {
             window_len_secs: SEVEN_DAY_WINDOW_LEN_SECS,
+            gamma: SEVEN_DAY_GAMMA,
+            target_floor: SEVEN_DAY_TARGET_FLOOR,
+        }),
+        WINDOW_XAI_MONTHLY => Some(BaseWindowPressureConfig {
+            window_len_secs: THIRTY_DAY_WINDOW_LEN_SECS,
             gamma: SEVEN_DAY_GAMMA,
             target_floor: SEVEN_DAY_TARGET_FLOOR,
         }),
@@ -813,7 +831,19 @@ fn overage_urgency(fresh_util: Option<f64>) -> f64 {
     }
 }
 
+fn exhausted_util_signal(kind: UpstreamKind) -> BaseSignal {
+    if kind == UpstreamKind::XaiOauth {
+        // xAI's subscription meter is auxiliary-only and does not prove
+        // inference is rejected; soft-demote below UnknownProbe instead of
+        // hard-blocking or claiming unproved Overage.
+        BaseSignal::SoftDemoted
+    } else {
+        BaseSignal::HardNegative
+    }
+}
+
 fn classify_base_snapshot(
+    kind: UpstreamKind,
     snapshot: Option<&SubscriptionQuotaCandidateSnapshot>,
     now_secs: u64,
     config: &FilterConfig,
@@ -829,11 +859,14 @@ fn classify_base_snapshot(
             if snap.disabled_reason.is_some() {
                 return BaseSignal::HardNegative;
             }
+            if snap.status.as_deref() == Some("rejected") {
+                return BaseSignal::HardNegative;
+            }
             if let Some(util) = snap.utilization
                 && util.is_finite()
                 && util >= 1.0
             {
-                return BaseSignal::HardNegative;
+                return exhausted_util_signal(kind);
             }
             let allowed_surpassed_threshold = match (snap.utilization, snap.surpassed_threshold) {
                 (Some(util), Some(threshold)) => {
@@ -846,14 +879,16 @@ fn classify_base_snapshot(
                 Some("allowed_warning") => BaseSignal::WarningPositive,
                 Some("allowed") if allowed_surpassed_threshold => BaseSignal::WarningPositive,
                 Some("allowed") => BaseSignal::CurrentPositive,
-                Some(_) | None => utilization_signal(snap.utilization),
+                Some(_) | None => utilization_signal(kind, snap.utilization),
             }
         }
         SubscriptionQuotaDataState::Stale => {
-            let hard_negative = snap.disabled_reason.is_some()
-                || snap
+            let util_hard_negative = kind != UpstreamKind::XaiOauth
+                && snap
                     .utilization
-                    .is_some_and(|util| util.is_finite() && util >= 1.0)
+                    .is_some_and(|util| util.is_finite() && util >= 1.0);
+            let hard_negative = snap.disabled_reason.is_some()
+                || util_hard_negative
                 || snap.status.as_deref() == Some("rejected");
             if !hard_negative {
                 return BaseSignal::Unknown;
@@ -873,10 +908,10 @@ fn classify_base_snapshot(
     }
 }
 
-fn utilization_signal(util: Option<f64>) -> BaseSignal {
+fn utilization_signal(kind: UpstreamKind, util: Option<f64>) -> BaseSignal {
     match util {
         Some(u) if !u.is_finite() => BaseSignal::Unknown,
-        Some(u) if u >= 1.0 => BaseSignal::HardNegative,
+        Some(u) if u >= 1.0 => exhausted_util_signal(kind),
         Some(u) if (0.0..1.0).contains(&u) => BaseSignal::CurrentPositive,
         _ => BaseSignal::Unknown,
     }

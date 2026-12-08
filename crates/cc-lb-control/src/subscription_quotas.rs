@@ -35,6 +35,22 @@ pub const fn pool_provider_kind(provider: PoolQuotaProvider) -> UpstreamKind {
     }
 }
 
+/// Converts a storage `UpstreamKind` into its domain routing counterpart.
+pub const fn domain_upstream_kind(kind: UpstreamKind) -> cc_lb_domain::UpstreamKind {
+    match kind {
+        UpstreamKind::AnthropicApiKey => cc_lb_domain::UpstreamKind::AnthropicApiKey,
+        UpstreamKind::AnthropicOauth => cc_lb_domain::UpstreamKind::AnthropicOauth,
+        UpstreamKind::OpenaiApiKey => cc_lb_domain::UpstreamKind::OpenaiApiKey,
+        UpstreamKind::OpenaiOauth => cc_lb_domain::UpstreamKind::OpenaiOauth,
+        UpstreamKind::GeminiApiKey => cc_lb_domain::UpstreamKind::GeminiApiKey,
+        UpstreamKind::GeminiOauth => cc_lb_domain::UpstreamKind::GeminiOauth,
+        UpstreamKind::VertexApiKey => cc_lb_domain::UpstreamKind::VertexApiKey,
+        UpstreamKind::VertexCredential => cc_lb_domain::UpstreamKind::VertexCredential,
+        UpstreamKind::XaiApiKey => cc_lb_domain::UpstreamKind::XaiApiKey,
+        UpstreamKind::XaiOauth => cc_lb_domain::UpstreamKind::XaiOauth,
+    }
+}
+
 pub const fn pool_provider_weighting(provider: PoolQuotaProvider) -> &'static str {
     match provider {
         PoolQuotaProvider::Anthropic => "plan",
@@ -996,15 +1012,12 @@ pub async fn build_provider_pool_quota_snapshots(
         })
         .collect::<Vec<_>>();
     for upstream in upstreams {
-        let cached = if provider == PoolQuotaProvider::Xai {
-            Vec::new()
-        } else {
-            view.subscription_quota_cache.snapshot_for_upstream(
-                upstream.id,
-                now,
-                max_staleness_secs,
-            )
-        };
+        let cached = view.subscription_quota_cache.snapshot_for_upstream_kind(
+            upstream.id,
+            domain_upstream_kind(upstream.kind),
+            now,
+            max_staleness_secs,
+        );
         for snapshot in &mut snapshots {
             let record = &mut snapshot.record;
             let observation = current_quota_observation(
