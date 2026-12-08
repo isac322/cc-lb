@@ -17,13 +17,13 @@ Choose an IdP and gather its issuer and audience settings before registering it 
 | **Okta** | `https://<tenant>.okta.com/oauth2/default` | Discovery (none) | Native OIDC app client ID (matches ID token `aud` default) | `oidc` (`cc-lb-auth login`) |
 | **Microsoft Entra ID** | `https://login.microsoftonline.com/<tenant-id>/v2.0` | Discovery (none) | App registration client ID (public client enabled) | `oidc` (`cc-lb-auth login`) |
 | **GitHub Actions (WIF)** | `https://token.actions.githubusercontent.com` | Discovery (none) | Your `cc-lb` audience string (e.g. proxy URL) | `assertion_file` / direct RFC 7523 POST |
-| **Kubernetes / GCP / AWS** | Cluster or cloud OIDC issuer URL | Discovery or `inline_jwks` | Projected audience string | `assertion_command` (K8s symlink-safe) or regular rotated `assertion_file` |
+| **Kubernetes / GCP / AWS** | Cluster or cloud OIDC issuer URL | Discovery or `inline_jwks` | Projected audience string | `assertion_file` pointing at the projected ServiceAccount token |
 
 Important notes:
 - **Interactive OIDC (`oidc` profiles)**: Create a **Public / Native Desktop client** with PKCE loopback redirect (`http://127.0.0.1`) or RFC 8628 Device Authorization enabled. By default, `cc-lb-auth` exchanges the OIDC ID token (for Okta and similar providers, set `audiences` on `cc-lb` to that native app's client ID).
 - **Identity key and verified email**: External identity uniqueness is keyed by `(issuer_url, sub)`. Claims matching `email` or `email_domain` require `email_verified == true` unless `allow_unverified_email = true` is explicitly set on the rule.
   - **Cloudflare Access tokens**: Standard Cloudflare Access application JWTs include `sub` and `email`, but omit `email_verified`. Either match on `sub_exact` / `sub_prefix` or explicitly set `allow_unverified_email = true` when your Cloudflare Access policy enforces verified identity upstream.
-- **Kubernetes projected ServiceAccount tokens**: Standard Kubernetes projected token mounts use an `AtomicWriter` symlink (`..data`), and on Unix `cc-lb-auth` opens `assertion_file` with `O_NOFOLLOW`. Instead of pointing `assertion_file` at a symlinked projected mount, use `assertion_command` (for example reading the projected file via a trusted command) or copy rotated tokens into a non-symlink regular file.
+- **Kubernetes projected ServiceAccount tokens**: Point `assertion_file` straight at the projected token path. Kubernetes publishes projected, ConfigMap, and Secret volume files through `AtomicWriter` symlinks (`token -> ..data/token`, `..data -> ..<timestamp>/`). `cc-lb-auth` follows those symlinks for its read-only inputs (`config.toml` and `assertion_file`) and rereads the assertion on every exchange, so kubelet token rotation is picked up without a restart. On Unix, `assertion_file` symlinks must be relative and stay inside the directory that contains the configured path, as Kubernetes mounts do. See [Kubernetes and GKE workloads](#kubernetes-and-gke-workloads).
 - **Signing keys lifecycle**: Public IdP keys are fetched dynamically via OIDC Discovery (`jwks_uri`), explicit `jwks_uri`, or `inline_jwks`. On a clean `cc-lb` deployment, the first active Ed25519 token-signing key is minted automatically on demand during the first successful token exchange (or proactively via `POST /admin/v1/federation/signing-keys/rotate`).
 
 ---
@@ -206,7 +206,7 @@ cc-lb-auth --version
 
 ## 4. Configure `cc-lb-auth`
 
-`cc-lb-auth` resolves its configuration from `--config`, `CC_LB_AUTH_CONFIG`, `$XDG_CONFIG_HOME/cc-lb-auth/config.toml`, or `$HOME/.config/cc-lb-auth/config.toml`. On Unix, it refuses symlinks (`O_NOFOLLOW`) and group/world-writable permissions (`chmod 600` required). Each profile must configure **exactly one** of `assertion_command`, `oidc`, or `assertion_file`.
+`cc-lb-auth` resolves its configuration from `--config`, `CC_LB_AUTH_CONFIG`, `$XDG_CONFIG_HOME/cc-lb-auth/config.toml`, or `$HOME/.config/cc-lb-auth/config.toml`. On Unix, the config must resolve to a regular file of at most 256 KiB, owned by the current user or by root (Kubernetes ConfigMap and Secret mounts are root-owned), and not group- or world-writable. Symlinks are followed for `config.toml` and `assertion_file` (at most 16 KiB) because both are only read. On Unix, `assertion_file` symlinks must be relative and resolve inside the directory that contains the configured path, as Kubernetes mounts do, so a replaced entry cannot redirect another readable file to the token endpoint. The lookup opens each step relative to an already opened directory without following links in the kernel, needs only search permission on directories on Linux and macOS, and restarts if a kubelet rotation removes a generation mid-lookup. On Windows, the resolved target must stay inside that directory, but this is checked by path before the open, and absolute link targets are allowed. Paths `cc-lb-auth` writes keep their protections: the token cache directory and files refuse symlinks (`O_NOFOLLOW`), and the `file-0600` keyring refuses a symlinked secret file on read and delete, while a write atomically replaces the directory entry without following it. Both require `0600` files in a `0700` directory owned by the current user. Each profile must configure **exactly one** of `assertion_command`, `oidc`, or `assertion_file`.
 
 ### Mode A: Cloudflare Access (`assertion_command`)
 
@@ -241,7 +241,7 @@ cc-lb-auth login
 
 ### Mode C: Workload token (`assertion_file` / `assertion_command`)
 
-Use a regular non-symlink file path (for Kubernetes projected ServiceAccount mounts, use `assertion_command` instead because Kubernetes mounts projected files as symlinks):
+Point `assertion_file` at a file that your workload platform keeps fresh. Symlinks are followed, so Kubernetes projected ServiceAccount token mounts work as-is:
 
 ```toml
 default_profile = "default"
@@ -250,6 +250,52 @@ default_profile = "default"
 proxy_url = "https://proxy.example.com"
 assertion_file = "/var/run/secrets/oidc/token"
 ```
+
+### Kubernetes and GKE workloads
+
+Register the cluster's ServiceAccount issuer in `cc-lb` (for GKE, `https://container.googleapis.com/v1/projects/<project>/locations/<location>/clusters/<cluster>`) with an audience such as `cc-lb`. Then mount a projected token with that audience, the `cc-lb-auth` config from a ConfigMap, and a writable token cache:
+
+```yaml
+spec:
+  containers:
+    - name: agent
+      env:
+        - name: CC_LB_AUTH_CONFIG
+          value: /etc/cc-lb-auth/config.toml
+        - name: CC_LB_AUTH_CACHE_DIR
+          value: /var/cache/cc-lb/auth
+      volumeMounts:
+        - { name: cc-lb-token, mountPath: /var/run/secrets/cc-lb, readOnly: true }
+        - { name: cc-lb-auth, mountPath: /etc/cc-lb-auth, readOnly: true }
+        - { name: cc-lb-cache, mountPath: /var/cache/cc-lb }
+  volumes:
+    - name: cc-lb-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: cc-lb, expirationSeconds: 3600, path: token }
+    - name: cc-lb-auth
+      configMap:
+        name: cc-lb-auth
+        defaultMode: 0444
+    - name: cc-lb-cache
+      emptyDir: {}
+```
+
+```toml
+# ConfigMap cc-lb-auth, key config.toml
+default_profile = "k8s"
+
+[profiles.k8s]
+proxy_url = "http://cc-lb.llm-proxy.svc.cluster.local:8080"
+allow_insecure_http = true
+assertion_file = "/var/run/secrets/cc-lb/token"
+```
+
+`cc-lb-auth` creates `CC_LB_AUTH_CACHE_DIR` as a `0700` directory on first use, so point it at a subdirectory of the `emptyDir` rather than the mount itself. For Claude Code in the container, set `apiKeyHelper` to `cc-lb-auth token` and `ANTHROPIC_BASE_URL` to the same proxy URL.
+
+`allow_insecure_http = true` permits `http://` for the cc-lb exchange endpoint (`proxy_url` and `token_endpoint`) only for loopback hosts and Kubernetes Service DNS names: `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local`. Clusters with a custom DNS domain can use the `.svc` form, which the pod resolver's search path completes. OIDC issuer, authorization, device, and token endpoints receive refresh tokens and stay limited to loopback `http://`. IP addresses, external hostnames, and short names such as `http://cc-lb` stay rejected.
+
+Plain HTTP sends the federation assertion and the short-lived `cc-lb` bearer token unencrypted across the pod network. Anyone who can observe that traffic (a compromised node, a misconfigured CNI, or a sidecar that logs requests) can replay the token until it expires. The check matches the name, not the resolved address: an `ExternalName` Service with an allowed name can point off-cluster, and the credentials then leave the cluster in plaintext. Use the opt-in only when you control the Services in that namespace and the cluster network is trusted or encrypted underneath (for example a service mesh with mTLS); otherwise terminate TLS on the Service and keep `https://`.
 
 ### Write config safely (preserving existing profiles)
 
@@ -474,9 +520,11 @@ Steps:
 
 ## 7. Troubleshooting
 
-- **`refusing overly permissive file ... chmod 600 required`**: Fix permissions with `chmod 600 ~/.config/cc-lb-auth/config.toml`.
-- **`refusing symlink at path ...`**: Write config and any `assertion_file` as regular non-symlink files (for Kubernetes projected mounts, use `assertion_command`).
-- **`proxy_url must use https://`**: Remote endpoints require HTTPS. Loopback testing (`127.0.0.1` / `localhost`) requires `allow_insecure_http = true` in the profile.
+- **`refusing group/world-writable file` / `owned by uid ...`**: The config must not be group- or world-writable and must be owned by you or root. Fix it with `chmod 600 ~/.config/cc-lb-auth/config.toml` (or `defaultMode: 0444` on a ConfigMap volume).
+- **`refusing non-regular file ...`**: `config.toml` and `assertion_file` must resolve to regular files; directories, FIFOs, and devices are rejected even behind a symlink.
+- **`refusing symlink at ...` / `refusing non-directory or symlink at cache dir ...`**: The token cache directory and files, and the `file-0600` keyring secret file on read or delete, refuse symlinks. Point `--cache-dir` or `CC_LB_AUTH_CACHE_DIR` at a real `0700` directory.
+- **`refusing assertion_file ...: ... outside ...`**: The assertion symlink chain leaves the directory that contains the configured path, or (on Unix) a link uses an absolute target. Point `assertion_file` at the file inside its mount, or replace the link with a relative one that stays in that directory.
+- **`proxy_url must use https://`**: Remote endpoints require HTTPS. Set `allow_insecure_http = true` in the profile only for loopback testing (`127.0.0.1` / `localhost`) or an in-cluster Kubernetes Service name (`<service>.<namespace>.svc[.cluster.local]`).
 - **`invalid_grant` / `access_denied` on `POST /v1/oauth/token`**:
   - Verify the external token's `iss` and `aud` match the issuer's `issuer_url` and `audiences` (Okta ID tokens use the native client ID as `aud`).
   - For Cloudflare Access, set `jwks_uri` to `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, and remember Cloudflare Access tokens omit `email_verified` (use `sub_exact`/`sub_prefix` or explicitly set `allow_unverified_email: true`).

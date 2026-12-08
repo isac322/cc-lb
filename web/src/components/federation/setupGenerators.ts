@@ -279,10 +279,46 @@ export function isLoopbackHostname(hostname: string): boolean {
   );
 }
 
-export function isLoopbackHttpUrl(rawUrl: string): boolean {
+function isDnsLabel(label: string): boolean {
+  return (
+    label.length > 0 &&
+    label.length <= 63 &&
+    /^[a-z0-9-]+$/.test(label) &&
+    !label.startsWith('-') &&
+    !label.endsWith('-')
+  );
+}
+
+/**
+ * Kubernetes Service DNS names (`<service>.<namespace>.svc` or
+ * `<service>.<namespace>.svc.cluster.local`), matching the `cc-lb-auth`
+ * `allow_insecure_http` boundary in `crates/cc-lb-auth-cli/src/config.rs`.
+ */
+export function isKubernetesServiceHostname(hostname: string): boolean {
+  const host = (
+    hostname.endsWith('.') ? hostname.slice(0, -1) : hostname
+  ).toLowerCase();
+  let prefix: string;
+  if (host.endsWith('.svc.cluster.local')) {
+    prefix = host.slice(0, -'.svc.cluster.local'.length);
+  } else if (host.endsWith('.svc')) {
+    prefix = host.slice(0, -'.svc'.length);
+  } else {
+    return false;
+  }
+  const labels = prefix.split('.');
+  return labels.length >= 2 && labels.every(isDnsLabel);
+}
+
+/** `http://` URLs that `cc-lb-auth` accepts with `allow_insecure_http = true`. */
+export function isAuthCliInsecureHttpUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
-    return parsed.protocol === 'http:' && isLoopbackHostname(parsed.hostname);
+    return (
+      parsed.protocol === 'http:' &&
+      (isLoopbackHostname(parsed.hostname) ||
+        isKubernetesServiceHostname(parsed.hostname))
+    );
   } catch {
     return false;
   }
@@ -291,7 +327,10 @@ export function isLoopbackHttpUrl(rawUrl: string): boolean {
 export function validateEndpointInput(
   raw: string,
   label: string,
-  { required = true }: { required?: boolean } = {},
+  {
+    required = true,
+    allowClusterHttp = false,
+  }: { required?: boolean; allowClusterHttp?: boolean } = {},
 ): string | null {
   const trimmed = raw.trim();
   if (!trimmed) {
@@ -336,10 +375,13 @@ export function validateEndpointInput(
     return parsed.hostname ? null : `${label} URL is missing a hostname.`;
   }
   if (parsed.protocol === 'http:') {
-    if (!isLoopbackHostname(parsed.hostname)) {
-      return `${label} must use https:// (http:// is allowed only for loopback hosts).`;
+    if (isLoopbackHostname(parsed.hostname)) return null;
+    if (allowClusterHttp && isKubernetesServiceHostname(parsed.hostname)) {
+      return null;
     }
-    return null;
+    return allowClusterHttp
+      ? `${label} must use https:// (http:// is allowed only for loopback hosts or Kubernetes Service names such as cc-lb.<namespace>.svc.cluster.local).`
+      : `${label} must use https:// (http:// is allowed only for loopback hosts).`;
   }
   return `${label} must use https:// (or loopback http:// for local testing).`;
 }
@@ -406,6 +448,7 @@ export function inferAuthModeForIssuer(
   if (
     url.includes('token.actions.githubusercontent.com') ||
     url.includes('kubernetes') ||
+    url.includes('container.googleapis.com') ||
     url.includes('accounts.gcp') ||
     url.includes('sts.amazonaws.com')
   ) {
@@ -622,7 +665,7 @@ export function buildAuthCliConfigToml(input: UserOnboardingInput): string {
   );
   const profileName = normalizeProfileName(input.profileName);
   const profileKey = tomlKey(profileName);
-  const allowInsecure = isLoopbackHttpUrl(proxyUrl);
+  const allowInsecure = isAuthCliInsecureHttpUrl(proxyUrl);
   const lines: string[] = [
     `default_profile = ${tomlQuote(profileName)}`,
     '',
@@ -771,7 +814,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
             `4. After writing/merging \`[profiles.${profileKey}]\`, verify Cloudflare Access session (\`cloudflared access login\` only if needed) and test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ]
         : [
-            `4. After writing/merging \`[profiles.${profileKey}]\`, confirm the assertion file is a non-symlink regular file, then test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
+            `4. After writing/merging \`[profiles.${profileKey}]\`, confirm the assertion file exists as a regular file (symlinks are followed, so Kubernetes projected ServiceAccount token and Secret mounts work directly), then test that exact config/profile without printing secrets: run \`${tokenCmd} >/dev/null && ${statusCmd}\` (subcommand before flags; never pass \`--format json\` or echo raw tokens).`,
           ];
 
   const mergeStep = 4 + loginSteps.length;

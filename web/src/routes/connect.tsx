@@ -327,10 +327,12 @@ function ConnectPage() {
     if (authKind === 'static') {
       return validateStaticProxyOrigin(proxyOrigin, 'Proxy Origin URL');
     }
-    const originErr = validateEndpointInput(proxyOrigin, 'Proxy Origin URL');
+    const originErr = validateEndpointInput(proxyOrigin, 'Proxy Origin URL', {
+      allowClusterHttp: true,
+    });
     if (originErr) {
       if (originErr.includes('loopback')) {
-        return 'Federation (cc-lb-auth) requires https:// (http:// is allowed only for loopback hosts). Use Static proxy key for plain HTTP IP/LAN endpoints.';
+        return 'Federation (cc-lb-auth) requires https:// (http:// is allowed only for loopback hosts or Kubernetes Service names such as cc-lb.<namespace>.svc.cluster.local). Use Static proxy key for plain HTTP IP/LAN endpoints.';
       }
       return originErr;
     }

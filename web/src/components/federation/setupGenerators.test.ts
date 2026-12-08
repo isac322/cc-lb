@@ -89,6 +89,13 @@ describe('federation setupGenerators', () => {
     expect(inferAuthModeForIssuer(cfIssuer)).toBe('cloudflare_access');
     expect(inferAuthModeForIssuer(googleIssuer)).toBe('oidc');
     expect(inferAuthModeForIssuer(ghaIssuer)).toBe('workload_file');
+    expect(
+      inferAuthModeForIssuer({
+        ...ghaIssuer,
+        issuer_url:
+          'https://container.googleapis.com/v1/projects/p/locations/us-east4/clusters/c',
+      }),
+    ).toBe('workload_file');
     expect(inferAuthModeForIssuer(null)).toBe('cloudflare_access');
   });
 
@@ -151,6 +158,47 @@ describe('federation setupGenerators', () => {
     expect(
       validateEndpointInput('https://proxy.example.com/{a,b}', 'Proxy URL'),
     ).toMatch(/brackets/);
+  });
+
+  test('Kubernetes Service HTTP is accepted only where cc-lb-auth accepts it', () => {
+    const clusterUrls = [
+      'http://cc-lb.llm-proxy.svc.cluster.local:8080',
+      'http://cc-lb.llm-proxy.svc:8080',
+      'http://pod-0.cc-lb.llm-proxy.svc.cluster.local:8080',
+    ];
+    for (const url of clusterUrls) {
+      expect(
+        validateEndpointInput(url, 'Proxy URL', { allowClusterHttp: true }),
+      ).toBeNull();
+      // Admin and issuer URLs keep the loopback-only boundary.
+      expect(validateEndpointInput(url, 'Admin URL')).toMatch(
+        /allowed only for loopback hosts\)/,
+      );
+    }
+    for (const url of [
+      'http://proxy.example.com',
+      'http://10.0.0.12:8080',
+      'http://cc-lb:8080',
+      'http://cc-lb.llm-proxy:8080',
+      'http://llm-proxy.svc:8080',
+      'http://cc-lb.llm-proxy.svc.example.com:8080',
+      'http://cc_lb.llm-proxy.svc:8080',
+    ]) {
+      expect(
+        validateEndpointInput(url, 'Proxy URL', { allowClusterHttp: true }),
+      ).toMatch(/Kubernetes Service names/);
+    }
+
+    const toml = buildAuthCliConfigToml({
+      proxyUrl: 'http://cc-lb.llm-proxy.svc.cluster.local:8080',
+      authMode: 'workload_file',
+      assertionFilePath: '/var/run/secrets/cc-lb/token',
+    });
+    expect(toml).toContain(
+      'proxy_url = "http://cc-lb.llm-proxy.svc.cluster.local:8080"',
+    );
+    expect(toml).toContain('allow_insecure_http = true');
+    expect(toml).toContain('assertion_file = "/var/run/secrets/cc-lb/token"');
   });
 
   test('parseAndValidateMatchClaims rejects unknown keys, malformed JSON, and empty matchers unless allowUnrestricted is checked', () => {

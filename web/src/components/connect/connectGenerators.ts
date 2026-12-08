@@ -161,7 +161,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       ? `3. Run \`cc-lb-auth login --config ${cfgExpr} --profile ${shellSingleQuote(profileName)}\` once (pass \`--device-code\` on headless hosts), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
       : input.federation.authMode === 'cloudflare_access'
         ? `3. Verify Cloudflare Access session (\`cloudflared access login\` if needed), then test \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`
-        : `3. Confirm \`${input.federation.assertionFilePath || '/var/run/secrets/oidc/token'}\` is a regular non-symlink file, then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`;
+        : `3. Confirm \`${input.federation.assertionFilePath || '/var/run/secrets/oidc/token'}\` exists as a regular file (symlinked Kubernetes projected token and Secret mounts are fine), then verify \`${tokenCmd} >/dev/null && ${statusCmd}\` without printing tokens.`;
 
   return {
     contextLines: [
