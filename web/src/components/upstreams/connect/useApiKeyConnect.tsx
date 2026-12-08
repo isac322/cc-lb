@@ -216,9 +216,8 @@ export function useApiKeyConnect({
   // Base URL is a rare need: hidden behind "Use a custom endpoint".
   const [endpointOpen, setEndpointOpen] = useState(
     () =>
-      Boolean(replace) &&
-      (replace?.base_url ?? '').trim().replace(/\/+$/, '') !==
-        defaultEndpointFor(kind),
+      Boolean(replace?.base_url?.trim()) &&
+      !isDefaultProviderEndpoint(kind, replace!.base_url!),
   );
   useEffect(() => {
     if (previousKind.current === kind) return;
@@ -465,7 +464,8 @@ export function useApiKeyConnect({
           api_key_value: apiKeyValue,
           ...(provider === 'anthropic'
             ? { workspace_id: workspace }
-            : projectId.trim()
+            : (provider === 'openai' || provider === 'gemini') &&
+                projectId.trim()
               ? { project_id: projectId.trim() }
               : {}),
           skip_preflight: unverified || undefined,
@@ -1254,11 +1254,13 @@ function FinishStep({
                 {final ? 'Provider-native check' : 'Not checked'}
               </span>
             </DetailFact>
-            <DetailFact label="Project">
-              <span className="break-all font-mono text-data">
-                {projectId || 'Not configured'}
-              </span>
-            </DetailFact>
+            {provider === 'openai' || provider === 'gemini' ? (
+              <DetailFact label="Project">
+                <span className="break-all font-mono text-data">
+                  {projectId || 'Not configured'}
+                </span>
+              </DetailFact>
+            ) : null}
           </DetailFacts>
         </div>
         {name === null ? null : (
@@ -1278,7 +1280,8 @@ function FinishStep({
             />
           </Field>
         )}
-        {replacing ? null : (
+        {replacing ||
+        (provider !== 'openai' && provider !== 'gemini') ? null : (
           <Field
             label="Project ID"
             hint="Optional provider project provenance. It never authorizes administrator reporting."

@@ -455,6 +455,22 @@ test.describe('API usage card', () => {
       'https://ai.google.dev/gemini-api/docs/api-errors',
       /Gemini API errors/i,
     ],
+    [
+      'xai_spending_limit',
+      'Spend limit reached',
+      'Raise the team spending limit in the xAI Console to resume requests.',
+      'xai',
+      null,
+      null,
+    ],
+    [
+      'xai_zero_rpm',
+      'Account not funded (0 RPM)',
+      'Add credits or verify team billing in the xAI Console (0 RPM limit).',
+      'xai',
+      null,
+      null,
+    ],
   ] as const) {
     test(`billing stop ${kind}`, async ({
       page,
@@ -468,7 +484,9 @@ test.describe('API usage card', () => {
           ? { ...upstream, kind: 'openai_api_key' as const }
           : provider === 'gemini'
             ? { ...upstream, kind: 'gemini_api_key' as const }
-            : upstream;
+            : provider === 'xai'
+              ? { ...upstream, kind: 'xai_api_key' as const }
+              : upstream;
       await serve(
         routeEnvelope,
         providerUpstream,
@@ -486,8 +504,10 @@ test.describe('API usage card', () => {
       const balance = strip.locator('[data-cell="Balance"]');
       await expect(balance).toContainText(label);
       await expect(strip).toContainText(fix);
-      const link = strip.getByRole('link', { name: linkName }).first();
-      await expect(link).toHaveAttribute('href', href);
+      if (href !== null && linkName !== null) {
+        const link = strip.getByRole('link', { name: linkName }).first();
+        await expect(link).toHaveAttribute('href', href);
+      }
       await expect(strip.locator('.status-dot.danger')).toHaveCount(1);
     });
   }

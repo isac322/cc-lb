@@ -259,12 +259,11 @@ Each provider/hook combination is optional. Omit unsupported hooks instead of
 writing placeholder no-ops. Without a request hook, the host uses the selected
 upstream's native request dialect; independent buffered-response, SSE, or
 Realtime/Live frame hooks can still run. Without a response hook, that response
-passes through without a guest call. OpenAI Responses WebSocket turns use the
-OpenAI shape hook for each `response.create` frame. The shaped body is sent
+passes through without a guest call. OpenAI and xAI Responses WebSocket turns use their provider shape hook for each `response.create` frame. The shaped body is sent
 upstream; the shaped URL and
 method are ignored because the host owns the WebSocket connection. Shaped
 headers are applied when the provider connection opens when possible. The
-OpenAI SSE-event hook also receives each upstream WebSocket frame as an SSE
+OpenAI/xAI SSE-event hook also receives each upstream WebSocket frame as an SSE
 event whose `data` is the frame JSON and whose event name is the frame's
 `type`; `Unchanged`, `Replace`, and `Drop` map to unchanged, replacement, and
 dropped WebSocket frames. Buffered-response transforms do not apply to frames.
@@ -311,7 +310,7 @@ cc-lb supports two plugin slot kinds. A wasm artifact may implement one or more 
 | `filter` (xAI) | `cc_lb_filter_xai` | `v3::FilterRequest` | `v2::FilterResponse` | Keep or reject xAI upstream candidates. |
 | `shape` | `cc_lb_{shape,transform_response,transform_sse_event,transform_realtime_frame}_{anthropic,openai,gemini}`<br>`cc_lb_shape_envelope_gemini` | `v2::ShapeRequest` or `v3::ShapeRequest`<br>`v2::TransformResponseRequest`<br>`v2::TransformSseEventRequest`<br>`v2::TransformRealtimeFrameRequest`<br>`v2::ShapeEnvelopeGeminiRequest` | `v2::ShapeResponse` or `v3::ShapeResponse`<br>`v2::TransformResponseResult`<br>`v2::TransformSseEventResult`<br>`v2::TransformRealtimeFrameResult`<br>`v2::ShapeEnvelopeGeminiResponse` | Provider-specific request, response, streaming, and frame processing (`wire = 3` adds `Passthrough` and `ResponseTransformDirective::Bypass`). |
 
-Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the same per-hook wire versions (`wire = 2` or `wire = 3` for `shape`; `wire = 2` for response/SSE/frame hooks). The Responses WebSocket route forwards native xAI frames unchanged and does not invoke these shape or transform hooks.
+Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the same per-hook wire versions (`wire = 2` or `wire = 3` for `shape`; `wire = 2` for response/SSE/frame hooks). xAI Responses WebSocket turns run `cc_lb_shape_xai` and `cc_lb_transform_sse_event_xai` using the same contract as OpenAI Responses WebSockets, while `cc_lb_transform_realtime_frame_xai` is reserved for future xAI Realtime support.
 
 Before encoding V3 filter (`v3::FilterRequest`) and V2/V3 shape (`v2::ShapeRequest` / `v3::ShapeRequest`)
 requests, the host removes:

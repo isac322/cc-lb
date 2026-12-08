@@ -1811,3 +1811,38 @@ test('QA-WEB-8 rejects malformed credential paste without a request', () => {
   );
   expect(calls.length).toBe(before);
 });
+
+test('Replace keeps Custom Endpoint collapsed for default xAI URL with or without trailing slash', () => {
+  for (const base_url of [null, 'https://api.x.ai', 'https://api.x.ai/']) {
+    const { dialog } = renderDialog({
+      mode: 'replace',
+      upstream: upstream({
+        kind: 'xai_api_key',
+        base_url,
+        api_key_access: { ...ORG_ACCESS, provider: 'xai' },
+      }),
+    });
+    expect(
+      (within(dialog).getByLabelText(/^API key/) as HTMLInputElement).value,
+    ).toBe('');
+    expect(within(dialog).queryByLabelText('Base URL')).toBeNull();
+    expect(dialog.textContent).toContain(
+      `Requests and checks use ${base_url ?? 'https://api.x.ai/'}.`,
+    );
+    cleanup();
+  }
+
+  const custom = renderDialog({
+    mode: 'replace',
+    upstream: upstream({
+      kind: 'xai_api_key',
+      base_url: 'https://custom.x.ai/proxy',
+      api_key_access: { ...ORG_ACCESS, provider: 'xai' },
+    }),
+  });
+  expect(custom.dialog.textContent).toContain(
+    'Requests and checks use https://custom.x.ai/proxy.',
+  );
+  expect(within(custom.dialog).queryByLabelText('Base URL')).toBeNull();
+  cleanup();
+});

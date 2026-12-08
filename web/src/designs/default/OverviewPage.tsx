@@ -2134,7 +2134,9 @@ export function ProviderOverviewPage({
   const normalizedPoolHistoryWindows = quotaPoolHistory.data?.windows;
   const normalizedPoolAggregate = quotaAggregate.data;
   const liveProviderHistory =
-    scopedProvider === 'openai' || scopedProvider === 'gemini';
+    scopedProvider === 'openai' ||
+    scopedProvider === 'gemini' ||
+    scopedProvider === 'xai';
   const visiblePoolWindows = useMemo(
     () =>
       presentPoolQuotaWindows(

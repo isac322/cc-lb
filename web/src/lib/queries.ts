@@ -1079,7 +1079,11 @@ export function useSubscriptionQuotaPoolHistory(params: {
         searchParams.set('series_projection', 'chart');
         if (params.windows) searchParams.set('windows', params.windows);
         if (provider) searchParams.set('provider', provider);
-        if (provider === 'openai' || provider === 'gemini') {
+        if (
+          provider === 'openai' ||
+          provider === 'gemini' ||
+          provider === 'xai'
+        ) {
           // Query and display bounds must share the server's clock so skew
           // cannot make a clamped ancient anchor look like recent history.
           searchParams.set('relative_range_secs', String(params.rangeSecs));

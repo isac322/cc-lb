@@ -125,12 +125,19 @@ function RequestDetail({
   // endpoint kinds when no upstream inventory is available.
   let latencyProvider: ApiKeyProvider | undefined = upstreamProvider;
   if (latencyProvider === undefined) {
+    const normalizedModel = (merged.model ?? '')
+      .trim()
+      .toLowerCase()
+      .replace(/^.*\//, '');
     switch (effectiveRequestEventKind(merged)) {
       case 'messages':
         latencyProvider = 'anthropic';
         break;
       case 'openai_responses':
-        latencyProvider = 'openai';
+      case 'chat_completions':
+        latencyProvider = normalizedModel.startsWith('grok-')
+          ? 'xai'
+          : 'openai';
         break;
       case 'gemini_generate_content':
       case 'gemini_count_tokens':
