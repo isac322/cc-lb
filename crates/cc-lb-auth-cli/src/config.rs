@@ -110,7 +110,7 @@ struct RawOidcConfig {
 impl LoadedConfig {
     pub fn load(config_override: Option<&Path>, profile_override: Option<&str>) -> Result<Self> {
         let path = resolve_config_path(config_override)?;
-        let raw_text = read_input_file(&path, MAX_CONFIG_BYTES, true, true)?;
+        let raw_text = read_opened_input(open_config_input(&path)?, &path, MAX_CONFIG_BYTES, true)?;
         let canonical_path = config_identity_path(&path);
         let parsed: RawConfigFile = toml::from_str(&raw_text).map_err(|e| {
             AuthCliError::Config(format!("invalid TOML in {}: {e}", path.display()))
@@ -201,44 +201,222 @@ fn parent_dir(path: &Path) -> &Path {
     }
 }
 
-/// Resolves `assertion_file` through symlinks that stay inside the directory containing
-/// the configured entry. Kubernetes projected and Secret volumes satisfy this
-/// (`token -> ..data/token -> ..<timestamp>/token`). A link that escapes the directory is
-/// refused so whoever can replace the entry cannot make the CLI send another readable
-/// file to the token endpoint. The returned path contains no symlinks.
-fn resolve_confined_assertion_path(path: &Path) -> Result<PathBuf> {
+/// Bounds symlink expansion while resolving `assertion_file` (same limit as Linux).
+#[cfg(unix)]
+const MAX_ASSERTION_SYMLINK_HOPS: usize = 40;
+/// A kubelet `..data` swap can delete the generation directory between two lookup
+/// steps; the lookup restarts from the configured entry this many times.
+#[cfg(unix)]
+const MAX_ASSERTION_LOOKUP_ATTEMPTS: usize = 3;
+
+/// Opens `assertion_file`, following only symlinks that stay inside the directory that
+/// contains the configured entry. Kubernetes projected and Secret volumes satisfy this
+/// (`token -> ..data/token`, `..data -> ..<timestamp>/`). The assertion is sent to the
+/// token endpoint, so whoever can replace an entry inside that directory must not be able
+/// to redirect the CLI to another readable file.
+///
+/// On Unix every step is an `openat(O_NOFOLLOW)` relative to an already opened directory,
+/// and symlinks are expanded here instead of by the kernel: there is no window between
+/// checking a path and opening it. Absolute link targets and `..` above the directory are
+/// refused.
+#[cfg(unix)]
+fn open_confined_assertion(path: &Path) -> Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let name = path.file_name().ok_or_else(|| {
+        AuthCliError::Config(format!(
+            "assertion_file {} must name a file",
+            path.display()
+        ))
+    })?;
+    let root = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY)
+        .open(parent_dir(path))
+        .map_err(|e| AuthCliError::Io(format!("open {}: {e}", parent_dir(path).display())))?;
+    let mut attempt = 1;
+    loop {
+        match open_beneath(&root, name, path) {
+            Err(BeneathError::Vanished(_)) if attempt < MAX_ASSERTION_LOOKUP_ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(BeneathError::Vanished(err)) => {
+                return Err(AuthCliError::Io(format!("open {}: {err}", path.display())));
+            }
+            Err(BeneathError::Failed(err)) => return Err(err),
+            Ok(file) => return Ok(file),
+        }
+    }
+}
+
+#[cfg(unix)]
+enum BeneathError {
+    /// A component disappeared after a symlink was followed (generation swap).
+    Vanished(std::io::Error),
+    Failed(AuthCliError),
+}
+
+#[cfg(unix)]
+fn open_beneath(
+    root: &File,
+    name: &std::ffi::OsStr,
+    path: &Path,
+) -> std::result::Result<File, BeneathError> {
+    use std::collections::VecDeque;
+    use std::ffi::OsString;
+    use std::os::fd::{AsRawFd, OwnedFd};
+
+    let escape = |reason: &str| {
+        BeneathError::Failed(AuthCliError::Security(format!(
+            "refusing assertion_file {}: {reason} outside {}",
+            path.display(),
+            parent_dir(path).display()
+        )))
+    };
+    let mut dirs: Vec<OwnedFd> = Vec::new();
+    let mut pending: VecDeque<OsString> = VecDeque::from([name.to_owned()]);
+    let mut hops = 0usize;
+    while let Some(component) = pending.pop_front() {
+        if component.is_empty() || component == "." {
+            continue;
+        }
+        if component == ".." {
+            if dirs.pop().is_none() {
+                return Err(escape("symlink chain resolves"));
+            }
+            continue;
+        }
+        let dir_fd = dirs.last().map_or(root.as_raw_fd(), AsRawFd::as_raw_fd);
+        let is_last = pending.iter().all(|c| c.is_empty() || c == ".");
+        let flags = libc::O_RDONLY
+            | libc::O_CLOEXEC
+            | libc::O_NOFOLLOW
+            | if is_last {
+                libc::O_NONBLOCK
+            } else {
+                libc::O_DIRECTORY
+            };
+        match openat_raw(dir_fd, &component, flags) {
+            Ok(fd) => {
+                if is_last {
+                    return Ok(File::from(fd));
+                }
+                dirs.push(fd);
+            }
+            Err(open_err) => {
+                let target = match readlinkat_raw(dir_fd, &component) {
+                    Ok(target) => target,
+                    Err(_) if open_err.kind() == std::io::ErrorKind::NotFound && hops > 0 => {
+                        return Err(BeneathError::Vanished(open_err));
+                    }
+                    Err(_) => {
+                        return Err(BeneathError::Failed(AuthCliError::Io(format!(
+                            "open {}: {open_err}",
+                            path.display()
+                        ))));
+                    }
+                };
+                hops += 1;
+                if hops > MAX_ASSERTION_SYMLINK_HOPS {
+                    return Err(BeneathError::Failed(AuthCliError::Security(format!(
+                        "refusing assertion_file {}: too many symlinks",
+                        path.display()
+                    ))));
+                }
+                let target = Path::new(&target);
+                if target.is_absolute() {
+                    return Err(escape("absolute symlink target points"));
+                }
+                for (i, part) in target.iter().enumerate() {
+                    pending.insert(i, part.to_owned());
+                }
+            }
+        }
+    }
+    // The chain ended on `.`/`..`, i.e. on a directory.
+    Err(BeneathError::Failed(AuthCliError::Security(format!(
+        "refusing non-regular file {}",
+        path.display()
+    ))))
+}
+
+#[cfg(unix)]
+fn openat_raw(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+    flags: libc::c_int,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::FromRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    let c_name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `dir_fd` is an open directory descriptor borrowed for this call, `c_name` is
+    // a valid NUL-terminated string, and no `O_CREAT` mode argument is needed.
+    #[allow(unsafe_code)]
+    let fd = unsafe { libc::openat(dir_fd, c_name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `openat` returned a new descriptor that nothing else owns.
+    #[allow(unsafe_code)]
+    Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+fn readlinkat_raw(
+    dir_fd: std::os::fd::RawFd,
+    name: &std::ffi::OsStr,
+) -> std::io::Result<std::ffi::OsString> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+    let c_name = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is writable for `buf.len()` bytes, `c_name` is NUL-terminated, and
+    // `dir_fd` is an open directory descriptor borrowed for this call.
+    #[allow(unsafe_code)]
+    let len = unsafe {
+        libc::readlinkat(
+            dir_fd,
+            c_name.as_ptr(),
+            buf.as_mut_ptr().cast::<libc::c_char>(),
+            buf.len(),
+        )
+    };
+    let len = usize::try_from(len).map_err(|_| std::io::Error::last_os_error())?;
+    if len >= buf.len() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidData));
+    }
+    buf.truncate(len);
+    Ok(std::ffi::OsString::from_vec(buf))
+}
+
+/// Non-Unix fallback: canonicalize and require the target to stay inside the directory
+/// that contains the configured entry.
+#[cfg(not(unix))]
+fn open_confined_assertion(path: &Path) -> Result<File> {
     let root = std::fs::canonicalize(parent_dir(path))
-        .map_err(|e| AuthCliError::Io(format!("resolve {}: {e}", parent_dir(path).display())))?;
+        .map_err(|e| AuthCliError::Io(format!("open {}: {e}", parent_dir(path).display())))?;
     let target = std::fs::canonicalize(path)
         .map_err(|e| AuthCliError::Io(format!("open {}: {e}", path.display())))?;
     if !target.starts_with(&root) {
         return Err(AuthCliError::Security(format!(
-            "refusing assertion_file {}: symlink target {} is outside {}",
+            "refusing assertion_file {}: symlink chain resolves outside {}",
             path.display(),
-            target.display(),
-            root.display()
+            parent_dir(path).display()
         )));
     }
-    Ok(target)
+    File::open(&target).map_err(|e| AuthCliError::Io(format!("open {}: {e}", path.display())))
 }
 
-/// Reads a read-only input (`config.toml`, `assertion_file`).
-///
-/// With `follow_symlinks`, symlinks are followed so Kubernetes ConfigMap and Secret
-/// mounts work: their kubelet `AtomicWriter` layout is `name -> ..data/name`,
-/// `..data -> ..<timestamp>/`. Without it the final component must not be a symlink.
-/// The opened target must be a regular file within `max_bytes`. Paths this CLI writes
-/// (token cache, `file-0600` keyring reads) refuse symlinks through [`open_no_follow`].
-///
-/// With `require_trusted_owner`, the target must be owned by the current user or root and
-/// must not be group- or world-writable.
-fn read_input_file(
+/// Reads an input file after it has been opened. The opened target must be a regular file
+/// within `max_bytes`. With `require_trusted_owner`, it must be owned by the current user
+/// or root and must not be group- or world-writable.
+fn read_opened_input(
+    file: File,
     path: &Path,
     max_bytes: usize,
     require_trusted_owner: bool,
-    follow_symlinks: bool,
 ) -> Result<String> {
-    let file = open_read_only_input(path, follow_symlinks)?;
     let meta = file
         .metadata()
         .map_err(|e| AuthCliError::Io(format!("stat {}: {e}", path.display())))?;
@@ -267,26 +445,20 @@ fn read_input_file(
         .map_err(|_| AuthCliError::Config(format!("file {} is not valid UTF-8", path.display())))
 }
 
-/// Opens a read-only input. `O_NONBLOCK` keeps a FIFO from blocking the open so the
-/// regular-file check can reject it; it has no effect on regular files.
-fn open_read_only_input(path: &Path, follow_symlinks: bool) -> Result<File> {
+/// Opens `config.toml`, following symlinks so Kubernetes ConfigMap and Secret mounts
+/// (`config.toml -> ..data/config.toml`) work. Its contents are never sent anywhere, and
+/// [`read_opened_input`] checks the target's owner and mode. `O_NONBLOCK` keeps a FIFO
+/// from blocking the open so the regular-file check can reject it.
+fn open_config_input(path: &Path) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let no_follow = if follow_symlinks { 0 } else { libc::O_NOFOLLOW };
-        opts.custom_flags(libc::O_NONBLOCK | no_follow);
+        opts.custom_flags(libc::O_NONBLOCK);
     }
-    #[cfg(not(unix))]
-    let _ = follow_symlinks;
-    opts.open(path).map_err(|err| {
-        #[cfg(unix)]
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return AuthCliError::Security(format!("refusing symlink at path {}", path.display()));
-        }
-        AuthCliError::Io(format!("open {}: {err}", path.display()))
-    })
+    opts.open(path)
+        .map_err(|err| AuthCliError::Io(format!("open {}: {err}", path.display())))
 }
 
 fn verify_read_only_input_owner_and_mode(meta: &std::fs::Metadata, path: &Path) -> Result<()> {
@@ -650,8 +822,12 @@ pub fn run_assertion_command(argv: &[String]) -> Result<SecretString> {
 }
 
 pub fn read_assertion_file(path: &Path) -> Result<SecretString> {
-    let resolved = resolve_confined_assertion_path(path)?;
-    let raw = read_input_file(&resolved, MAX_ASSERTION_BYTES, false, false)?;
+    let raw = read_opened_input(
+        open_confined_assertion(path)?,
+        path,
+        MAX_ASSERTION_BYTES,
+        false,
+    )?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AuthCliError::Protocol(format!(
@@ -774,7 +950,7 @@ mod tests {
         for path in [&direct, &via_data] {
             let err = read_assertion_file(path).unwrap_err();
             assert!(
-                matches!(&err, AuthCliError::Security(m) if m.contains("is outside")),
+                matches!(&err, AuthCliError::Security(m) if m.contains("outside")),
                 "{}: {err}",
                 path.display()
             );
@@ -796,6 +972,68 @@ mod tests {
         let cfg_link = mount.path().join("config.toml");
         symlink(&cfg_target, &cfg_link).unwrap();
         LoadedConfig::load(Some(&cfg_link), None).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn assertion_lookup_rejects_relative_escapes_and_absolute_targets() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::TempDir::new().unwrap();
+        std::fs::write(base.path().join("secret"), "outside").unwrap();
+        let mount = base.path().join("mount");
+        std::fs::create_dir(&mount).unwrap();
+        std::fs::write(mount.join("inside"), "inside-token").unwrap();
+
+        // `..` above the mount directory, directly and after descending into a subdir.
+        symlink("../secret", mount.join("up")).unwrap();
+        std::fs::create_dir(mount.join("sub")).unwrap();
+        symlink("../../secret", mount.join("sub").join("deep")).unwrap();
+        symlink("sub/deep", mount.join("via-sub")).unwrap();
+        // Absolute targets are refused even when they point inside the mount.
+        symlink(mount.join("inside"), mount.join("abs")).unwrap();
+        for name in ["up", "via-sub", "abs"] {
+            let err = read_assertion_file(&mount.join(name)).unwrap_err();
+            assert!(
+                matches!(&err, AuthCliError::Security(m) if m.contains("outside")),
+                "{name}: {err}"
+            );
+        }
+
+        // `..` that stays inside the mount is fine.
+        symlink("sub/../inside", mount.join("round-trip")).unwrap();
+        let token = read_assertion_file(&mount.join("round-trip")).unwrap();
+        assert_eq!(secrecy::ExposeSecret::expose_secret(&token), "inside-token");
+
+        // Symlink loops end with a bounded error.
+        symlink("loop-b", mount.join("loop-a")).unwrap();
+        symlink("loop-a", mount.join("loop-b")).unwrap();
+        let err = read_assertion_file(&mount.join("loop-a")).unwrap_err();
+        assert!(
+            matches!(&err, AuthCliError::Security(m) if m.contains("too many symlinks")),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn assertion_lookup_survives_generation_cleanup_and_reports_dangling_links() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = atomic_writer_mount(dir.path(), "token", b"gen-1", 0o600);
+        rotate_atomic_writer_mount(dir.path(), "token", b"gen-2", 0o600);
+        // Kubelet removes the previous generation after the swap.
+        std::fs::remove_dir_all(dir.path().join("..2026_12_08_00_00_00.000000000")).unwrap();
+        let read = read_assertion_file(&token).unwrap();
+        assert_eq!(secrecy::ExposeSecret::expose_secret(&read), "gen-2");
+
+        // A `..data` link whose generation is gone is retried, then reported as I/O.
+        let dangling = tempfile::TempDir::new().unwrap();
+        std::os::unix::fs::symlink("..gone", dangling.path().join("..data")).unwrap();
+        std::os::unix::fs::symlink("..data/token", dangling.path().join("token")).unwrap();
+        let err = read_assertion_file(&dangling.path().join("token")).unwrap_err();
+        assert!(
+            matches!(&err, AuthCliError::Io(m) if m.contains("open")),
+            "{err}"
+        );
     }
 
     #[test]
@@ -919,7 +1157,7 @@ mod tests {
         let subdir = dir.path().join("dir");
         std::fs::create_dir(&subdir).unwrap();
         let link_to_fifo = dir.path().join("fifo-link");
-        std::os::unix::fs::symlink(&fifo, &link_to_fifo).unwrap();
+        std::os::unix::fs::symlink("fifo", &link_to_fifo).unwrap();
 
         // A blocking open on a FIFO with no writer never returns, so run the reads on a
         // worker thread and fail with a bounded wait if one of them hangs.
@@ -928,7 +1166,9 @@ mod tests {
         std::thread::spawn(move || {
             for path in &paths {
                 for result in [
-                    read_input_file(path, MAX_CONFIG_BYTES, true, true).map(drop),
+                    open_config_input(path)
+                        .and_then(|f| read_opened_input(f, path, MAX_CONFIG_BYTES, true))
+                        .map(drop),
                     read_assertion_file(path).map(drop),
                 ] {
                     if tx.send((path.clone(), result)).is_err() {
@@ -962,7 +1202,7 @@ mod tests {
             std::fs::set_permissions(&big_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
             let t = dir.path().join("token-link");
             let c = dir.path().join("cfg-link");
-            symlink(&big_token, &t).unwrap();
+            symlink("big-token", &t).unwrap();
             symlink(&big_cfg, &c).unwrap();
             (t, c)
         };
