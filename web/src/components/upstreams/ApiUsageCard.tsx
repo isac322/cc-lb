@@ -275,7 +275,11 @@ export function ApiUsageCard({
   };
 
   const action =
-    estimated && !pendingFirstReport && usageModeShown ? (
+    estimated &&
+    !pendingFirstReport &&
+    usageModeShown &&
+    provenance?.provider !== 'xai' &&
+    provider !== 'xai' ? (
       <button
         type="button"
         className={buttonClassName('ghost', 'sm')}

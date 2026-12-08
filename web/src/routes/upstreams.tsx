@@ -2586,7 +2586,9 @@ export function DetailView({
               monthError={
                 apiUsageQ.error ? errorMessage(apiUsageQ.error) : null
               }
-              usageModeShown={apiKeyUsable(keyAccess)}
+              usageModeShown={
+                providerOf(upstream.kind) !== 'xai' && apiKeyUsable(keyAccess)
+              }
               vertexBillingHref={
                 upstream.kind === 'vertex_api_key'
                   ? vertexBillingUrl(upstream.vertex?.project_id)

@@ -227,6 +227,7 @@ export interface PluginEntry {
   version?: string | null;
   metadata: PluginMetadata | null;
   supported_slots?: ChainSlot[];
+  supported_providers?: string[];
 }
 interface PluginListResp {
   entries: PluginEntry[];

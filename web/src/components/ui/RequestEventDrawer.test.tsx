@@ -1361,5 +1361,38 @@ describe('RequestEventDrawer', () => {
       expect(screen.queryByText('101')).toBeNull();
       expect(screen.queryByText('HTTP status')).toBeNull();
     });
+
+    it('falls back to providerScope for /providers/xai without model or upstream_id and displays upstream_error_code', () => {
+      const event = {
+        event_id: 'evt_xai_scope',
+        request_id: 'req_xai_scope',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 429,
+        duration_ms: 120,
+        upstream_name: 'grok-upstream',
+        upstream_error_type: 'upstream_error',
+        upstream_error_code: 'resource-exhausted',
+        upstream_error_message: 'Rate limit exceeded',
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName="dev-user"
+          providerScope="xai"
+          onClose={() => {}}
+        />,
+      );
+
+      expect(
+        screen.getByRole('img', { name: 'xAI (Grok) provider' }),
+      ).toBeDefined();
+      expect(screen.getByText('Upstream failure')).toBeDefined();
+      expect(screen.getByText('upstream_error')).toBeDefined();
+      expect(screen.getByText('resource-exhausted')).toBeDefined();
+      expect(screen.getByText('Rate limit exceeded')).toBeDefined();
+    });
   });
 });

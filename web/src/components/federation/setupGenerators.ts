@@ -127,6 +127,8 @@ const RESERVED_PROXY_HEADERS = new Set([
   'x-forwarded-host',
   'x-forwarded-proto',
   'x-goog-api-key',
+  'x-grok-client-version',
+  'x-grok-conv-id',
   'x-hermes-session-id',
   'x-opencode-parent-session-id',
   'x-opencode-session',
@@ -136,6 +138,7 @@ const RESERVED_PROXY_HEADERS = new Set([
   'x-request-id',
   'x-session-affinity',
   'x-session-id',
+  'x-xai-token-auth',
 ]);
 
 export function normalizeAndValidateProxyHeader(raw?: string): {

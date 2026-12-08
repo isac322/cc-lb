@@ -1846,3 +1846,107 @@ test('Replace keeps Custom Endpoint collapsed for default xAI URL with or withou
   expect(within(custom.dialog).queryByLabelText('Base URL')).toBeNull();
   cleanup();
 });
+
+test('shows backend detail caption when xAI key_forbidden preflight returns detail', async () => {
+  route = (call) => {
+    if (call.method === 'POST' && call.path === PREFLIGHT) {
+      return {
+        status: 200,
+        body: {
+          ...wire({
+            verdict: 'rejected',
+            keyClass: 'workspace_bound',
+            inference: 'denied',
+            remediation: ['key_forbidden'],
+          }),
+          detail: 'no compatible text model available to verify inference',
+        },
+      };
+    }
+    return { status: 404, body: { error: 'unexpected' } };
+  };
+
+  const { dialog } = renderDialog({ mode: 'create' });
+  fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+
+  const input = within(dialog).getByLabelText(/^API key/);
+  fireEvent.change(input, { target: { value: 'xai-test-key-value-123456' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Check key' }));
+
+  const alert = await within(dialog).findByRole('alert');
+  expect(alert.textContent).toContain(
+    'Valid xAI (Grok) key, but the provider denied the check.',
+  );
+  expect(alert.textContent).toContain(
+    'no compatible text model available to verify inference',
+  );
+  cleanup();
+});
+
+test('media-only xAI ok/unverified preflight shows Key not verified with backend detail without forcing skip_preflight', async () => {
+  route = (call) => {
+    if (call.method === 'POST' && call.path === PREFLIGHT) {
+      return {
+        status: 200,
+        body: {
+          ...wire({
+            verdict: 'ok',
+            keyClass: 'workspace_bound',
+            inference: 'unverified',
+            remediation: [],
+          }),
+          detail: 'no compatible text model available to verify inference',
+        },
+      };
+    }
+    if (call.method === 'POST' && call.path === UPSTREAMS) {
+      return {
+        status: 201,
+        body: upstream({
+          kind: 'xai_api_key',
+          name: 'xAI (Grok) API key',
+          api_key_access: {
+            ...ORG_ACCESS,
+            provider: 'xai',
+            verified: false,
+            inference: 'unverified',
+          },
+        }),
+      };
+    }
+    return { status: 404, body: { error: 'unexpected' } };
+  };
+
+  const { dialog } = renderDialog({ mode: 'create' });
+  fireEvent.click(within(dialog).getByRole('button', { name: /xAI/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('radio', { name: /API key/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+
+  const input = within(dialog).getByLabelText(/^API key/);
+  fireEvent.change(input, { target: { value: 'xai-media-only-key-123456' } });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Check key' }));
+
+  await within(dialog).findByRole('heading', { name: 'Key not verified' });
+  expect(
+    within(dialog).queryByRole('heading', { name: 'xAI (Grok) key verified' }),
+  ).toBeNull();
+  expect(within(dialog).getByRole('alert').textContent).toContain(
+    'no compatible text model available to verify inference',
+  );
+
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Add upstream' }));
+  await vi.waitFor(() => {
+    const saveCall = calls.find(
+      (c) => c.method === 'POST' && c.path === UPSTREAMS,
+    );
+    expect(saveCall).toBeDefined();
+    expect(
+      (saveCall?.body as Record<string, unknown> | undefined)?.skip_preflight,
+    ).toBeUndefined();
+  });
+  cleanup();
+});
