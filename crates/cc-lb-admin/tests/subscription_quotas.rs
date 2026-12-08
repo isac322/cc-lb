@@ -1370,6 +1370,7 @@ async fn create_kind_oauth_upstream(
     let kind = match kind {
         "openai_oauth" => UpstreamKind::OpenaiOauth,
         "gemini_oauth" => UpstreamKind::GeminiOauth,
+        "xai_oauth" => UpstreamKind::XaiOauth,
         other => panic!("unexpected provider fixture kind: {other}"),
     };
     UpstreamStore::create(
@@ -3829,5 +3830,44 @@ async fn latest_same_poll_canonical_and_unlabeled_meters_remain_visible() {
             .iter()
             .any(|window| window["window"] == "gemini_5h"
                 && window["observed_at_unix_millis"] == completed_at)
+    );
+}
+
+#[tokio::test]
+async fn xai_oauth_series_defaults_to_xai_windows_when_windows_omitted() {
+    let clock = Arc::new(TestClock::new_at_secs(CHECKPOINT_TEST_NOW_UNIX_SECS));
+    let server = admin_test_common::spawn_admin_server_with_clock(clock).await;
+    let xai = create_kind_oauth_upstream(&server, "xai-series", "xai_oauth").await;
+    let mut weekly = quota_observation(
+        xai,
+        CHECKPOINT_TEST_NOW_UNIX_SECS - 1_800,
+        0x7771,
+        SubscriptionQuotaSource::Api,
+        0.24,
+        None,
+    );
+    weekly.window = SubscriptionQuotaWindow::XaiWeekly;
+    server
+        .storage
+        .record_subscription_quota_samples(&[weekly])
+        .await
+        .unwrap();
+
+    let (status, _, body) = server
+        .client
+        .get(&format!(
+            "/admin/v1/subscription-quotas/series?since_unix_secs={}&until_unix_secs={}",
+            CHECKPOINT_TEST_NOW_UNIX_SECS - 3_600,
+            CHECKPOINT_TEST_NOW_UNIX_SECS,
+        ))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let series = body["series"].as_array().expect("series array");
+    assert!(
+        series
+            .iter()
+            .any(|entry| entry["upstream_id"] == xai.to_string()
+                && entry["window"] == "xai_weekly"),
+        "expected xai_weekly series when windows omitted: {body}"
     );
 }

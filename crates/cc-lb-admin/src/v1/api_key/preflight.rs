@@ -1287,7 +1287,11 @@ fn provider_outcome(
             PreflightVerdict::Ok,
             WireInference::Unverified,
             Vec::new(),
-            Some(operator_message_for_kind(kind, None, false)),
+            Some(if kind == UpstreamKind::XaiApiKey {
+                "no compatible text model available to verify inference".to_owned()
+            } else {
+                operator_message_for_kind(kind, None, false)
+            }),
             true,
             None,
         ),
