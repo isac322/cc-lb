@@ -63,7 +63,7 @@ mod tests;
 
 use cc_lb_plugin_wire::{
     schema::{ProviderFamily, WireVersion},
-    v2, v3,
+    v2, v3, v4,
 };
 use cc_lb_runtime_wasmtime::{
     HookKind, HotEngineConfig, ModuleInspection, RuntimeSlotKey, RuntimeSlotRole,
@@ -140,6 +140,13 @@ impl_wire_request!(
     v2::FilterResponse,
     v2::ArchivedFilterResponse,
     WireVersion::V3
+);
+impl_wire_request!(
+    FilterWireRequest,
+    v4::FilterRequest,
+    v2::FilterResponse,
+    v2::ArchivedFilterResponse,
+    WireVersion::V4
 );
 impl_wire_request!(
     ShapeWireRequest,
@@ -349,8 +356,8 @@ impl<'a> ConformanceSuite<'a> {
     /// have missed it.
     ///
     /// Coverage:
-    /// - `Filter` → canonical V3 request (`service_tier = Some("priority")`)
-    /// - `Shape` → V2 request, buffered-response, SSE, and realtime-frame hooks,
+    /// - `Filter` → canonical V3 or V4 request (`service_tier = Some("priority")`)
+    /// - `Shape` → V2 or V3 request, buffered-response, SSE, and realtime-frame hooks,
     ///   plus the optional Gemini envelope hook.
     ///
     /// Assertions are boundary-only: hooks must not trap and responses
@@ -365,6 +372,10 @@ impl<'a> ConformanceSuite<'a> {
                     let _ =
                         session.call_filter_wire(fixtures::sample_filter_request_v3(self.provider));
                 }
+                Some(WireVersion::V4) => {
+                    let _ =
+                        session.call_filter_wire(fixtures::sample_filter_request_v4(self.provider));
+                }
                 other => unreachable!("unsupported filter wire version: {other:?}"),
             },
             ConformanceKind::Shape => {
@@ -377,6 +388,9 @@ impl<'a> ConformanceSuite<'a> {
                         WireVersion::V3 => {
                             let _ = session
                                 .call_shape_wire(fixtures::sample_shape_request_v3(self.provider));
+                        }
+                        WireVersion::V4 => {
+                            unreachable!("unsupported shape wire version: V4")
                         }
                     }
                 }
@@ -488,6 +502,22 @@ impl PluginSession {
             self.dispatch.filter_wire_version(),
             Some(WireVersion::V3),
             "call_filter requires a V3 filter hook"
+        );
+        self.call_filter_wire(request)
+    }
+
+    /// Round-trip a [`v4::FilterRequest`] through the guest boundary.
+    /// Panics if this session is not Filter-kind or does not select wire V4.
+    pub fn call_filter_v4(&self, request: v4::FilterRequest) -> v2::FilterResponse {
+        assert!(
+            matches!(self.kind, ConformanceKind::Filter),
+            "call_filter_v4 requires HookKind::Filter, got {:?}",
+            self.kind.slot_kind()
+        );
+        assert_eq!(
+            self.dispatch.filter_wire_version(),
+            Some(WireVersion::V4),
+            "call_filter_v4 requires a V4 filter hook"
         );
         self.call_filter_wire(request)
     }

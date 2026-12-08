@@ -15,7 +15,7 @@ use cc_lb_upstream::{
     TransformRealtimeFrameResult, TransformResponseRequest, TransformResponseResult,
     TransformSseEventRequest, TransformSseEventResult, UpstreamDialect,
 };
-use rkyv::rancor::Error as RkyvError;
+use rkyv::rancor::{Error as RkyvError, Source as _};
 use rkyv::util::AlignedVec;
 
 use super::{
@@ -260,6 +260,9 @@ impl UpstreamDialect for WasmtimeUpstreamDialect {
                     reason: format!("rkyv encode v3::ShapeRequest: {e}"),
                 })?
             }
+            Some(WireVersion::V4) => Err(DialectError::UnsupportedRequest {
+                reason: "V4 is supported only for filter hooks".to_owned(),
+            }),
             None => {
                 if let Some(native) = &self.native_request {
                     return native.shape(context, upstream, principal, builder);
@@ -430,6 +433,11 @@ impl ResponseTransformHook for WasmtimeResponseTransformHook {
                     "V3 is supported only for filter hooks".to_owned(),
                 ));
             }
+            Some(WireVersion::V4) => {
+                return Err(response_runtime_error(
+                    "V4 is supported only for filter hooks".to_owned(),
+                ));
+            }
             None => {
                 return Err(response_runtime_error(
                     "shape plugin is missing transform_response metadata".to_owned(),
@@ -475,6 +483,11 @@ impl SseEventTransformHook for WasmtimeSseEventTransformHook {
             Some(WireVersion::V3) => {
                 return Err(response_runtime_error(
                     "V3 is supported only for filter hooks".to_owned(),
+                ));
+            }
+            Some(WireVersion::V4) => {
+                return Err(response_runtime_error(
+                    "V4 is supported only for filter hooks".to_owned(),
                 ));
             }
             None => {
@@ -653,6 +666,10 @@ fn with_wire_shape_request<R>(
             };
             serialize_with_input_scratch(&request, with_bytes)
         }
+        WireVersion::V4 => Err(RkyvError::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "V4 is supported only for filter hooks",
+        ))),
     }
 }
 

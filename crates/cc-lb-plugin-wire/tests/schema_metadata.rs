@@ -4,11 +4,15 @@ use cc_lb_plugin_wire::{HookKind, WireVersion, schema};
 fn root_schema_exports_describe_supported_hooks() {
     assert_eq!(WireVersion::V2.as_u8(), 2);
     assert_eq!(WireVersion::V3.as_u8(), 3);
+    assert_eq!(WireVersion::V4.as_u8(), 4);
     assert_eq!(WireVersion::from_u8(1), None);
     assert_eq!(WireVersion::from_u8(2), Some(WireVersion::V2));
     assert_eq!(WireVersion::from_u8(3), Some(WireVersion::V3));
+    assert_eq!(WireVersion::from_u8(4), Some(WireVersion::V4));
+    assert_eq!(WireVersion::from_u8(5), None);
     assert_eq!(WireVersion::V2.as_str(), "v2");
     assert_eq!(WireVersion::V3.as_str(), "v3");
+    assert_eq!(WireVersion::V4.as_str(), "v4");
 
     assert_eq!(HookKind::Filter.as_str(), "filter");
     assert_eq!(
@@ -49,8 +53,26 @@ fn root_schema_exports_describe_supported_hooks() {
     ));
     assert!(!schema::host_supports(HookKind::Filter, WireVersion::V2));
     assert!(schema::host_supports(HookKind::Filter, WireVersion::V3));
+    assert!(schema::host_supports(HookKind::Filter, WireVersion::V4));
     assert!(schema::host_supports(HookKind::Shape, WireVersion::V2));
     assert!(schema::host_supports(HookKind::Shape, WireVersion::V3));
+    assert!(!schema::host_supports(HookKind::Shape, WireVersion::V4));
+    assert!(!schema::host_supports(
+        HookKind::TransformResponse,
+        WireVersion::V4
+    ));
+    assert!(!schema::host_supports(
+        HookKind::TransformSseEvent,
+        WireVersion::V4
+    ));
+    assert!(!schema::host_supports(
+        HookKind::TransformRealtimeFrame,
+        WireVersion::V4
+    ));
+    assert!(!schema::host_supports(
+        HookKind::ShapeEnvelopeGemini,
+        WireVersion::V4
+    ));
     assert_eq!(
         HookKind::parse_entrypoint("shape_envelope_gemini"),
         Some((

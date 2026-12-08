@@ -1,9 +1,10 @@
 use std::borrow::Cow;
 
 use cc_lb_domain::{Principal, PrincipalKind, UpstreamCandidate};
-use cc_lb_plugin_wire::{v2, v3};
+use cc_lb_plugin_wire::schema::WireVersion;
+use cc_lb_plugin_wire::{v2, v3, v4};
 use cc_lb_routing::RoutingContext;
-use rkyv::rancor::Error as RkyvError;
+use rkyv::rancor::{Error as RkyvError, Source as _};
 
 use super::serialize_with_input_scratch;
 
@@ -18,8 +19,18 @@ pub(super) struct FilterWireRequest<'a> {
 impl FilterWireRequest<'_> {
     pub(super) fn encode<R>(
         self,
+        wire_version: WireVersion,
         with_bytes: impl for<'a> FnOnce(&'a [u8]) -> R,
     ) -> Result<R, RkyvError> {
+        if !matches!(wire_version, WireVersion::V3 | WireVersion::V4) {
+            return Err(RkyvError::new(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "filter wire version {} is unsupported",
+                    wire_version.as_u8()
+                ),
+            )));
+        }
         let principal_kind = principal_kind_to_wire(self.principal);
         let claim_refs: Vec<v3::ClaimRef<'_>> = self
             .claims
@@ -124,68 +135,121 @@ impl FilterWireRequest<'_> {
                 value: value.as_ref(),
             })
             .collect();
+        let cache_pricing = v2::CachePricingSummaryRef {
+            status: self.ctx.cache_pricing.status.as_str(),
+            input_micros_per_million: self.ctx.cache_pricing.input_micros_per_million,
+            cache_creation_5m_micros_per_million: self
+                .ctx
+                .cache_pricing
+                .cache_creation_5m_micros_per_million,
+            cache_creation_1h_micros_per_million: self
+                .ctx
+                .cache_pricing
+                .cache_creation_1h_micros_per_million,
+            cache_read_micros_per_million: self.ctx.cache_pricing.cache_read_micros_per_million,
+        };
         let native_pricing = self.ctx.cache_pricing.native.as_ref();
-        let (native_version, native_provider, native_rate_refs) =
-            native_pricing_refs(native_pricing);
-        serialize_with_input_scratch(
-            &v3::FilterRequestRef {
-                request_id: self.ctx.request_id.as_str(),
-                thread_id,
-                service_tier,
-                canonical_model_id: self.ctx.canonical_model_id.as_str(),
-                cache_pricing: v2::CachePricingSummaryRef {
-                    status: self.ctx.cache_pricing.status.as_str(),
-                    input_micros_per_million: self.ctx.cache_pricing.input_micros_per_million,
-                    cache_creation_5m_micros_per_million: self
-                        .ctx
-                        .cache_pricing
-                        .cache_creation_5m_micros_per_million,
-                    cache_creation_1h_micros_per_million: self
-                        .ctx
-                        .cache_pricing
-                        .cache_creation_1h_micros_per_million,
-                    cache_read_micros_per_million: self
-                        .ctx
-                        .cache_pricing
-                        .cache_read_micros_per_million,
-                },
-                native_pricing: v3::NativeCachePricingRef {
-                    version: native_version,
-                    provider: native_provider,
-                    rates: &native_rate_refs,
-                },
-                method: self.ctx.method.as_str(),
-                path: self.ctx.path.as_str(),
-                query,
-                headers: &headers,
-                body: self.ctx.body_bytes.as_ref(),
-                principal,
-                candidates: &candidates,
-            },
-            with_bytes,
-        )
+        let (native_version, domain_provider, native_rate_refs) =
+            native_pricing_parts(native_pricing);
+        match wire_version {
+            WireVersion::V3 => {
+                let native_provider = match domain_provider {
+                    cc_lb_domain::NativeCachePricingProvider::Unknown
+                    | cc_lb_domain::NativeCachePricingProvider::Xai => {
+                        v3::NativeCachePricingProvider::Unknown
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Anthropic => {
+                        v3::NativeCachePricingProvider::Anthropic
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::OpenAi => {
+                        v3::NativeCachePricingProvider::OpenAi
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Gemini => {
+                        v3::NativeCachePricingProvider::Gemini
+                    }
+                };
+                serialize_with_input_scratch(
+                    &v3::FilterRequestRef {
+                        request_id: self.ctx.request_id.as_str(),
+                        thread_id,
+                        service_tier,
+                        canonical_model_id: self.ctx.canonical_model_id.as_str(),
+                        cache_pricing,
+                        native_pricing: v3::NativeCachePricingRef {
+                            version: native_version,
+                            provider: native_provider,
+                            rates: &native_rate_refs,
+                        },
+                        method: self.ctx.method.as_str(),
+                        path: self.ctx.path.as_str(),
+                        query,
+                        headers: &headers,
+                        body: self.ctx.body_bytes.as_ref(),
+                        principal,
+                        candidates: &candidates,
+                    },
+                    with_bytes,
+                )
+            }
+            WireVersion::V4 => {
+                let native_provider = match domain_provider {
+                    cc_lb_domain::NativeCachePricingProvider::Unknown => {
+                        v4::NativeCachePricingProvider::Unknown
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Anthropic => {
+                        v4::NativeCachePricingProvider::Anthropic
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::OpenAi => {
+                        v4::NativeCachePricingProvider::OpenAi
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Gemini => {
+                        v4::NativeCachePricingProvider::Gemini
+                    }
+                    cc_lb_domain::NativeCachePricingProvider::Xai => {
+                        v4::NativeCachePricingProvider::Xai
+                    }
+                };
+                serialize_with_input_scratch(
+                    &v4::FilterRequestRef {
+                        request_id: self.ctx.request_id.as_str(),
+                        thread_id,
+                        service_tier,
+                        canonical_model_id: self.ctx.canonical_model_id.as_str(),
+                        cache_pricing,
+                        native_pricing: v4::NativeCachePricingRef {
+                            version: native_version,
+                            provider: native_provider,
+                            rates: &native_rate_refs,
+                        },
+                        method: self.ctx.method.as_str(),
+                        path: self.ctx.path.as_str(),
+                        query,
+                        headers: &headers,
+                        body: self.ctx.body_bytes.as_ref(),
+                        principal,
+                        candidates: &candidates,
+                    },
+                    with_bytes,
+                )
+            }
+            WireVersion::V2 => unreachable!("V2 filter rejected above"),
+        }
     }
 }
 
-fn native_pricing_refs(
+fn native_pricing_parts(
     native: Option<&cc_lb_domain::NativeCachePricing>,
 ) -> (
     u8,
-    v3::NativeCachePricingProvider,
+    cc_lb_domain::NativeCachePricingProvider,
     Vec<v3::NativeCachePricingRateRef>,
 ) {
     let Some(native) = native else {
-        return (1, v3::NativeCachePricingProvider::Unknown, Vec::new());
-    };
-    let provider = match native.provider {
-        cc_lb_domain::NativeCachePricingProvider::Unknown => {
-            v3::NativeCachePricingProvider::Unknown
-        }
-        cc_lb_domain::NativeCachePricingProvider::Anthropic => {
-            v3::NativeCachePricingProvider::Anthropic
-        }
-        cc_lb_domain::NativeCachePricingProvider::OpenAi => v3::NativeCachePricingProvider::OpenAi,
-        cc_lb_domain::NativeCachePricingProvider::Gemini => v3::NativeCachePricingProvider::Gemini,
+        return (
+            1,
+            cc_lb_domain::NativeCachePricingProvider::Unknown,
+            Vec::new(),
+        );
     };
     let rates = native
         .rates
@@ -242,7 +306,7 @@ fn native_pricing_refs(
             micros_per_million: rate.micros_per_million,
         })
         .collect();
-    (native.version, provider, rates)
+    (native.version, native.provider, rates)
 }
 
 pub(super) fn principal_kind_to_wire(principal: &Principal) -> &'static str {
@@ -377,7 +441,7 @@ mod security_tests {
             candidates: &[],
             cookie_redaction: false,
         }
-        .encode(|bytes| {
+        .encode(WireVersion::V3, |bytes| {
             for secret in [
                 b"raw-secret".as_slice(),
                 b"other".as_slice(),
@@ -443,7 +507,7 @@ mod security_tests {
                 candidates: &[],
                 cookie_redaction: false,
             }
-            .encode(|bytes| {
+            .encode(WireVersion::V3, |bytes| {
                 let archived =
                     rkyv::access::<cc_lb_plugin_wire::v3::ArchivedFilterRequest, RkyvError>(bytes)
                         .expect("filter request");
@@ -492,7 +556,7 @@ mod security_tests {
             candidates: &[],
             cookie_redaction: false,
         }
-        .encode(|bytes| {
+        .encode(WireVersion::V3, |bytes| {
             for secret in [
                 b"cf.jwt.secret".as_slice(),
                 b"sess123".as_slice(),
@@ -523,7 +587,7 @@ mod security_tests {
             candidates: &[],
             cookie_redaction: true,
         }
-        .encode(|bytes| {
+        .encode(WireVersion::V3, |bytes| {
             let archived =
                 rkyv::access::<cc_lb_plugin_wire::v3::ArchivedFilterRequest, RkyvError>(bytes)
                     .expect("filter request");

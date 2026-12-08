@@ -14,7 +14,7 @@ mod filter;
 mod v2;
 mod v3;
 
-use filter::probe_filter_v3;
+use filter::{probe_filter_v3, probe_filter_v4};
 use v2::{
     probe_envelope as probe_shape_envelope_gemini_v2,
     probe_frame as probe_transform_realtime_frame_v2,
@@ -61,6 +61,7 @@ pub(crate) fn probe_hook_dispatch(
     }
     match (hook, wire_version) {
         (HookKind::Filter, WireVersion::V3) => probe_filter_v3(&cell, provider, export),
+        (HookKind::Filter, WireVersion::V4) => probe_filter_v4(&cell, provider, export),
         (HookKind::Shape, WireVersion::V2) => probe_shape_v2(&cell, provider, export),
         (HookKind::Shape, WireVersion::V3) => probe_shape_v3(&cell, provider, export),
         (HookKind::TransformResponse, WireVersion::V2) => {

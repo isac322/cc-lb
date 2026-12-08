@@ -881,9 +881,8 @@ pub(super) fn native_cache_pricing_provider(
         cc_lb_pricing::NativePricingProvider::Anthropic => NativeCachePricingProvider::Anthropic,
         cc_lb_pricing::NativePricingProvider::OpenAi => NativeCachePricingProvider::OpenAi,
         cc_lb_pricing::NativePricingProvider::Gemini => NativeCachePricingProvider::Gemini,
-        // Keep v3 plugin wire ABI unchanged in Tier 1 while pricing core distinguishes Xai.
-        cc_lb_pricing::NativePricingProvider::Xai
-        | cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
+        cc_lb_pricing::NativePricingProvider::Xai => NativeCachePricingProvider::Xai,
+        cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
     }
 }
 

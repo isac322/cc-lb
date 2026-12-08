@@ -35,6 +35,12 @@ use cc_lb_plugin_wire::{
         ShapeRequest as ShapeRequestV3, ShapeRequestRef as ShapeRequestRefV3,
         ShapeResponse as ShapeResponseV3,
     },
+    v4::{
+        ArchivedFilterRequest as ArchivedFilterRequestV4, FilterRequest as FilterRequestV4,
+        FilterRequestRef as FilterRequestRefV4, NativeCachePricing as NativeCachePricingV4,
+        NativeCachePricingProvider as NativeCachePricingProviderV4,
+        NativeCachePricingRef as NativeCachePricingRefV4,
+    },
 };
 use rkyv::rancor::Error;
 
@@ -609,9 +615,98 @@ fn realtime_frame_and_gemini_envelope_round_trip() {
 }
 
 #[test]
+fn filter_request_v4_and_response_round_trip() {
+    let req = FilterRequestV4 {
+        request_id: Box::from("req-v4"),
+        thread_id: None,
+        service_tier: Some(Box::from("default")),
+        canonical_model_id: Box::from("grok-4"),
+        cache_pricing: CachePricingSummary {
+            status: Box::from("known"),
+            input_micros_per_million: Some(2_000_000),
+            cache_creation_5m_micros_per_million: None,
+            cache_creation_1h_micros_per_million: None,
+            cache_read_micros_per_million: Some(500_000),
+        },
+        native_pricing: NativeCachePricingV4 {
+            version: 1,
+            provider: NativeCachePricingProviderV4::Xai,
+            rates: Box::new([NativeCachePricingRate {
+                component: NativeCachePricingComponent::OrdinaryInput,
+                lifetime: None,
+                status: NativeCachePricingStatus::Known,
+                micros_per_million: Some(2_000_000),
+            }]),
+        },
+        method: Box::from("POST"),
+        path: Box::from("/v1/responses"),
+        query: None,
+        headers: Box::new([header("content-type", "application/json")]),
+        body: Box::from(&b"{\"k\":1}"[..]),
+        principal: principal(),
+        candidates: Box::new([]),
+    };
+    let bytes = rkyv::to_bytes::<Error>(&req).expect("encode v4");
+    let archived = rkyv::access::<ArchivedFilterRequestV4, Error>(&bytes).expect("access v4");
+    let owned: FilterRequestV4 =
+        rkyv::deserialize::<FilterRequestV4, Error>(archived).expect("deserialize v4");
+    assert_eq!(&*owned.request_id, "req-v4");
+    assert_eq!(
+        owned.native_pricing.provider,
+        NativeCachePricingProviderV4::Xai
+    );
+
+    let rate_refs = [NativeCachePricingRateRef {
+        component: NativeCachePricingComponent::CachedInputRead,
+        lifetime: None,
+        status: NativeCachePricingStatus::Known,
+        micros_per_million: Some(500_000),
+    }];
+    let req_ref = FilterRequestRefV4 {
+        request_id: "req-v4-ref",
+        thread_id: None,
+        service_tier: None,
+        canonical_model_id: "grok-4",
+        cache_pricing: CachePricingSummaryRef {
+            status: "known",
+            input_micros_per_million: Some(2_000_000),
+            cache_creation_5m_micros_per_million: None,
+            cache_creation_1h_micros_per_million: None,
+            cache_read_micros_per_million: Some(500_000),
+        },
+        native_pricing: NativeCachePricingRefV4 {
+            version: 1,
+            provider: NativeCachePricingProviderV4::Xai,
+            rates: &rate_refs,
+        },
+        method: "POST",
+        path: "/v1/responses",
+        query: None,
+        headers: &[],
+        body: b"{}",
+        principal: PrincipalRef {
+            id: "tenant-a",
+            kind: "api_key",
+            claims: &[],
+        },
+        candidates: &[],
+    };
+    let ref_bytes = rkyv::to_bytes::<Error>(&req_ref).expect("encode v4 ref");
+    let archived_ref =
+        rkyv::access::<ArchivedFilterRequestV4, Error>(&ref_bytes).expect("access v4 ref");
+    let decoded_ref: FilterRequestV4 =
+        rkyv::deserialize::<FilterRequestV4, Error>(archived_ref).expect("deserialize v4 ref");
+    assert_eq!(
+        decoded_ref.native_pricing.provider,
+        NativeCachePricingProviderV4::Xai
+    );
+}
+
+#[test]
 fn schema_fingerprints_and_sections_are_distinct() {
     let fingerprints = [
         <FilterRequest as WireSchema>::FINGERPRINT,
+        <FilterRequestV4 as WireSchema>::FINGERPRINT,
         <ShapeRequest as WireSchema>::FINGERPRINT,
         <ShapeContract as WireSchema>::FINGERPRINT,
         <TransformResponseRequest as WireSchema>::FINGERPRINT,
@@ -632,6 +727,11 @@ fn schema_fingerprints_and_sections_are_distinct() {
             "{}.{}",
             HookKind::Filter.section_prefix(),
             WireVersion::V3.as_str()
+        ),
+        format!(
+            "{}.{}",
+            HookKind::Filter.section_prefix(),
+            WireVersion::V4.as_str()
         ),
         format!(
             "{}.{}",

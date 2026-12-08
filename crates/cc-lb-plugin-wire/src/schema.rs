@@ -6,6 +6,7 @@ use core::fmt;
 pub enum WireVersion {
     V2 = 2,
     V3 = 3,
+    V4 = 4,
 }
 
 impl WireVersion {
@@ -16,6 +17,7 @@ impl WireVersion {
         match value {
             2 => Some(Self::V2),
             3 => Some(Self::V3),
+            4 => Some(Self::V4),
             _ => None,
         }
     }
@@ -23,6 +25,7 @@ impl WireVersion {
         match self {
             Self::V2 => "v2",
             Self::V3 => "v3",
+            Self::V4 => "v4",
         }
     }
 }
@@ -163,7 +166,7 @@ impl fmt::Display for HookKind {
         f.write_str(self.as_str())
     }
 }
-pub const HOST_SUPPORTED_FILTER_VERSIONS: &[WireVersion] = &[WireVersion::V3];
+pub const HOST_SUPPORTED_FILTER_VERSIONS: &[WireVersion] = &[WireVersion::V3, WireVersion::V4];
 pub const HOST_SUPPORTED_SHAPE_VERSIONS: &[WireVersion] = &[WireVersion::V2, WireVersion::V3];
 pub const HOST_SUPPORTED_TRANSFORM_RESPONSE_VERSIONS: &[WireVersion] = &[WireVersion::V2];
 pub const HOST_SUPPORTED_TRANSFORM_SSE_EVENT_VERSIONS: &[WireVersion] = &[WireVersion::V2];

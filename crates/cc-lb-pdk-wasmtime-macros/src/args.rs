@@ -128,7 +128,7 @@ impl Parse for HandlerArgs {
                 other => {
                     return Err(Error::new_spanned(
                         other,
-                        "expected `<kind>`, `provider = \"anthropic\"|\"openai\"|\"gemini\"|\"xai\"`, `wire = 2|3`, `description = \"...\"`, `usage = \"...\"`, `mode = \"active\"|\"noop\"`, or `view`",
+                        "expected `<kind>`, `provider = \"anthropic\"|\"openai\"|\"gemini\"|\"xai\"`, `wire = 2|3|4`, `description = \"...\"`, `usage = \"...\"`, `mode = \"active\"|\"noop\"`, or `view`",
                     ));
                 }
             }
@@ -153,7 +153,7 @@ impl Parse for HandlerArgs {
         if !kind.supports_wire_version(wire_version, provider) {
             return Err(Error::new(
                 Span::call_site(),
-                "this hook does not support the requested wire version/provider combination; filter requires wire = 3, shape requires wire = 2 or 3, response/sse/realtime hooks require wire = 2, and shape_envelope_gemini requires provider = \"gemini\" and wire = 2",
+                "this hook does not support the requested wire version/provider combination; filter requires wire = 3 or 4, shape requires wire = 2 or 3, response/sse/realtime hooks require wire = 2, and shape_envelope_gemini requires provider = \"gemini\" and wire = 2",
             ));
         }
         Ok(Self {
@@ -274,7 +274,7 @@ impl HandlerKind {
         provider: ProviderFamily,
     ) -> bool {
         match self {
-            Self::Filter => wire_version == 3,
+            Self::Filter => matches!(wire_version, 3 | 4),
             Self::ShapeEnvelopeGemini => {
                 wire_version == 2 && matches!(provider, ProviderFamily::Gemini)
             }
@@ -308,6 +308,8 @@ impl HandlerKind {
         match (self, wire_version, view) {
             (Self::Filter, 3, false) => Some("run_filter_v3"),
             (Self::Filter, 3, true) => Some("run_filter_v3_view"),
+            (Self::Filter, 4, false) => Some("run_filter_v4"),
+            (Self::Filter, 4, true) => Some("run_filter_v4_view"),
             (Self::Shape, 2, false) => Some("run_shape_v2"),
             (Self::Shape, 2, true) => Some("run_shape_v2_view"),
             (Self::Shape, 3, false) => Some("run_shape_v3"),
@@ -331,6 +333,7 @@ impl HandlerKind {
     pub(crate) fn fingerprint_type(self, wire_version: u8) -> Option<TokenStream2> {
         match (self, wire_version) {
             (Self::Filter, 3) => Some(quote! { ::cc_lb_pdk_wasmtime::types::v3::FilterRequest }),
+            (Self::Filter, 4) => Some(quote! { ::cc_lb_pdk_wasmtime::types::v4::FilterRequest }),
             (Self::Shape, 2) => Some(quote! { ::cc_lb_pdk_wasmtime::types::v2::ShapeRequest }),
             (Self::Shape, 3) => Some(quote! { ::cc_lb_pdk_wasmtime::types::v3::ShapeContract }),
             (Self::TransformResponse, 2) => {

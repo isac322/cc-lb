@@ -83,9 +83,9 @@ cc-lb-pdk-wasmtime = "0.3"
 ```
 
 > **Server compatibility:** Plugins built with `cc-lb-plugin-wire` `0.10` and
-> `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata with Filter V3
-> (`wire = 3`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. Shape
-> V3 support and these matching `WireSchema` fingerprints require a `cc-lb`
+> `cc-lb-pdk-wasmtime` `0.3` emit `cc_lb.plugin.v2` metadata with Filter V3/V4
+> (`wire = 3` or `4`), Shape V2/V3 (`wire = 2` or `3`), and V2 transform hooks. Shape
+> V3 / Filter V4 support and these matching `WireSchema` fingerprints require a `cc-lb`
 > server built from `master` commit `708dfdf2` or later (or an upcoming server
 > release including it); on other development builds, verify supported hook
 > versions and fingerprints before deploying. If you target `cc-lb-v2.2.1`, follow
@@ -229,8 +229,10 @@ mod provider_request_shaper {
 
 The generated exports are `cc_lb_shape_anthropic` and `cc_lb_shape_openai`;
 metadata keys use the matching hook/provider form, such as `shape_anthropic`
-and `shape_openai`. Filter handlers use `wire = 3` (`v3::FilterRequest` with
-native cache pricing context and `v2::FilterResponse`). Shape handlers support
+and `shape_openai`. Filter handlers support both `wire = 3` (`v3::FilterRequest` with
+native cache pricing context and `v2::FilterResponse`, where xAI maps to
+`v3::NativeCachePricingProvider::Unknown`) and `wire = 4` (`v4::FilterRequest`, adding
+`v4::NativeCachePricingProvider::Xai`). Shape handlers support
 both `wire = 2` (`v2::ShapeRequest` → `v2::ShapeResponse`) and `wire = 3`
 (`v3::ShapeRequest` → `v3::ShapeResponse::{Passthrough, Shaped { url, method, headers, body: Option<Box<[u8]>>, response_transform }}`
 with `v3::ResponseTransformDirective::{Default, Bypass}`, letting plugins avoid
@@ -306,13 +308,13 @@ cc-lb supports two plugin slot kinds. A wasm artifact may implement one or more 
 
 | Slot | Exports | Request type | Response type | Use |
 |---|---|---|---|---|
-| `filter` | `cc_lb_filter_{anthropic,openai,gemini}` | `v3::FilterRequest` | `v2::FilterResponse` | Keep or reject upstream candidates. |
-| `filter` (xAI) | `cc_lb_filter_xai` | `v3::FilterRequest` | `v2::FilterResponse` | Keep or reject xAI upstream candidates. |
+| `filter` | `cc_lb_filter_{anthropic,openai,gemini}` | `v3::FilterRequest` or `v4::FilterRequest` | `v2::FilterResponse` | Keep or reject upstream candidates. |
+| `filter` (xAI) | `cc_lb_filter_xai` | `v3::FilterRequest` or `v4::FilterRequest` | `v2::FilterResponse` | Keep or reject xAI upstream candidates (`wire = 4` distinguishes `NativeCachePricingProvider::Xai`). |
 | `shape` | `cc_lb_{shape,transform_response,transform_sse_event,transform_realtime_frame}_{anthropic,openai,gemini}`<br>`cc_lb_shape_envelope_gemini` | `v2::ShapeRequest` or `v3::ShapeRequest`<br>`v2::TransformResponseRequest`<br>`v2::TransformSseEventRequest`<br>`v2::TransformRealtimeFrameRequest`<br>`v2::ShapeEnvelopeGeminiRequest` | `v2::ShapeResponse` or `v3::ShapeResponse`<br>`v2::TransformResponseResult`<br>`v2::TransformSseEventResult`<br>`v2::TransformRealtimeFrameResult`<br>`v2::ShapeEnvelopeGeminiResponse` | Provider-specific request, response, streaming, and frame processing (`wire = 3` adds `Passthrough` and `ResponseTransformDirective::Bypass`). |
 
 Use `provider = "xai"` (`ProviderFamily::Xai`) for xAI shape hooks: `cc_lb_shape_xai`, `cc_lb_transform_response_xai`, `cc_lb_transform_sse_event_xai`, and `cc_lb_transform_realtime_frame_xai`. The family uses the same per-hook wire versions (`wire = 2` or `wire = 3` for `shape`; `wire = 2` for response/SSE/frame hooks). xAI Responses WebSocket turns run `cc_lb_shape_xai` and `cc_lb_transform_sse_event_xai` using the same contract as OpenAI Responses WebSockets, while `cc_lb_transform_realtime_frame_xai` is reserved for future xAI Realtime support.
 
-Before encoding V3 filter (`v3::FilterRequest`) and V2/V3 shape (`v2::ShapeRequest` / `v3::ShapeRequest`)
+Before encoding V3/V4 filter (`v3::FilterRequest` / `v4::FilterRequest`) and V2/V3 shape (`v2::ShapeRequest` / `v3::ShapeRequest`)
 requests, the host removes:
 
 - Query segments whose parameter name is `key`, case-insensitively (other
@@ -547,14 +549,14 @@ The host exposes its supported versions through
 
 | Hook | Host-supported wire versions |
 | --- | --- |
-| `filter` | `v3` |
+| `filter` | `v3`, `v4` |
 | `shape` | `v2`, `v3` |
 | `transform_response` | `v2` |
 | `transform_sse_event` | `v2` |
 | `transform_realtime_frame` | `v2` |
 | `shape_envelope_gemini` | `v2` |
 
-All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
+All hooks require provider-qualified metadata in `cc_lb.plugin.v2` (`filter` uses `wire = 3` or `wire = 4`; `shape` uses `wire = 2` or `wire = 3`; buffered-response, SSE, Realtime/Live frame, and `shape_envelope_gemini` hooks use `wire = 2`). `shape_envelope_gemini` is Gemini-only and requires a declared Gemini `shape` hook.
 
 Admission rejects a plugin when the declared hook version is not in the host's
 supported list. This rejection happens before the plugin is persisted into a
@@ -746,7 +748,7 @@ and synthetic upstream identity; its direction and payload can be changed.
 
 Conforming hooks use host-supported wire versions from the admission matrix:
 
-- Filter fixtures use `v3::FilterRequest` (`wire = 3`) with provider-appropriate candidates and native cache pricing context (`sample_filter_request_v3`, `sample_filter_request`).
+- Filter fixtures support `v3::FilterRequest` (`wire = 3`, `sample_filter_request_v3`, `sample_filter_request`) and `v4::FilterRequest` (`wire = 4`, `sample_filter_request_v4`, preserving `NativeCachePricingProvider::Xai`) with provider-appropriate candidates and native cache pricing context.
 - Shape fixtures support V2 (`wire = 2`, `v2::ShapeRequest` → `v2::ShapeResponse`) and V3 (`wire = 3`, `v3::ShapeRequest` → `v3::ShapeResponse` with `Passthrough` and `Shaped { body: Option<Box<[u8]>>, response_transform }`). Buffered-response and SSE fixtures use `wire = 2` with a synthetic principal and matching `Upstream` and `UpstreamIdentity` values.
 - Frame fixtures use `v2::TransformRealtimeFrameRequest` (`wire = 2`).
 
