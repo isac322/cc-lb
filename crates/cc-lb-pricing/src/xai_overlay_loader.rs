@@ -455,7 +455,7 @@ mod tests {
             Some("xai-good-2"),
         );
 
-        let oauth_only = select_trusted_xai_api_key_upstreams(&[oauth.clone()], &aead);
+        let oauth_only = select_trusted_xai_api_key_upstreams(std::slice::from_ref(&oauth), &aead);
         assert!(oauth_only.sources.is_empty());
         assert_eq!(oauth_only.trusted_upstreams_seen, 0);
 
