@@ -208,6 +208,10 @@ fn usage(profile: Profile) -> UsageSnapshot {
         output_image_tokens: None,
         pricing_slices: Vec::new(),
         provider_cost_usd_ticks: None,
+        num_server_side_tools_used: None,
+        num_sources_used: None,
+        server_side_tool_usage: None,
+        prefer_provider_cost_when_zero_token: false,
     }
 }
 

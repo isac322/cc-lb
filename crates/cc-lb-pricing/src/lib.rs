@@ -691,14 +691,12 @@ impl CatalogSnapshot {
         self.lookup_for_context(model, service_tier, PricingContext::Api)
     }
 
-    /// Per-image unit price hook for xAI `/v1/images/generations` admission.
-    ///
-    /// Live `/v1/image-generation-models` `image_price` population is wired in
-    /// the catalog parser integration; returns `None` until populated so
-    /// `CostUsd`-limited principals fail closed with `CostUnavailable`.
+    /// Per-image unit price for xAI `/v1/images/generations` admission,
+    /// populated by `/v1/image-generation-models` (`image_price`). Returns `None`
+    /// when absent so `CostUsd`-limited principals fail closed with `CostUnavailable`.
     pub fn xai_image_unit_price_micros(&self, model: &str) -> Option<u64> {
-        let _ = self.lookup_model_entry_for_context(model, PricingContext::Xai)?;
-        None
+        self.lookup_model_entry_for_context(model, PricingContext::Xai)
+            .and_then(|(_, pricing)| pricing.image_price_micros_usd)
     }
 
     /// Resolves catalog pricing for `model` and `service_tier` under `pricing_context`.
@@ -2383,6 +2381,20 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        catalog_models.insert(
+            "xai/grok-imagine-image".to_owned(),
+            Pricing {
+                model: "xai/grok-imagine-image".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(0),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                image_price_micros_usd: Some(20_000),
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -2397,8 +2409,14 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         };
+        assert_eq!(
+            snap.xai_image_unit_price_micros("grok-imagine-image"),
+            Some(20_000)
+        );
+        assert_eq!(snap.xai_image_unit_price_micros("grok-4.7"), None);
         let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = global_catalog().current();
         global_catalog().install_snapshot(snap.clone());

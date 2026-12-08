@@ -1200,6 +1200,7 @@ mod tests {
                 output_per_million_usd: crate::UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: std::collections::BTreeMap::new(),
                 native: None,
             },
@@ -1214,6 +1215,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: crate::CatalogStatus::Ok,
         });
 
