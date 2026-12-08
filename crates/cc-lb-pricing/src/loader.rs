@@ -120,7 +120,7 @@ impl LiteLlmLoader {
     }
 
     pub async fn install_latest_local(&self) -> Result<bool, LoaderError> {
-        let current = self.catalog.current();
+        let current = self.catalog.base_snapshot();
         let has_real_snapshot =
             matches!(current.status, CatalogStatus::Ok) && !current.payload_hash.is_empty();
         match self
@@ -170,7 +170,7 @@ fn install_cached_bytes(
     fetched_at_ms: Option<u64>,
     clock: &dyn Clock,
 ) -> Result<bool, LoaderError> {
-    let current = catalog.current();
+    let current = catalog.base_snapshot();
     if matches!(current.status, CatalogStatus::Ok) && current.raw_json == bytes {
         return Ok(false);
     }

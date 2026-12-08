@@ -637,6 +637,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_micros_usd(15_000_000),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -650,6 +651,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -674,6 +676,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                     input_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(8)),
                     output_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(32)),
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::from([(
                         "priority".to_owned(),
                         TierRate {
@@ -696,6 +699,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -757,6 +761,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                     input_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(99)),
                     output_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(99)),
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -767,6 +772,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -808,6 +814,7 @@ mod tests {
                     output_per_million_usd: base_output,
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -818,6 +825,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::from([(model.to_owned(), bands)]),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -885,6 +893,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier,
                 },
             )]),
@@ -900,6 +909,7 @@ mod tests {
                 BTreeMap::from([("priority".to_owned(), UsdPerMillion::from_whole_usd(2))]),
             )]),
             above_tokens_rates: HashMap::from([(model.to_owned(), bands)]),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -959,6 +969,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -969,6 +980,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -996,6 +1008,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_micros_usd(15_000_000),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                 },
             )]),
@@ -1008,6 +1021,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         });
 
@@ -1054,6 +1068,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         };
         if let Some(price) = cache_creation_5m {
@@ -1088,6 +1103,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -1126,6 +1142,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -1164,6 +1181,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -1222,6 +1240,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
                     TierRate {
@@ -1303,6 +1322,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(1),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
                 native: None,
             },
@@ -2609,6 +2629,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },
@@ -2694,6 +2715,7 @@ mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                     native: None,
                 },

@@ -1901,6 +1901,7 @@ async fn cache_keepalive_reservation_uses_snapshot_service_tier_on_openai_oauth(
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: std::collections::BTreeMap::from([(
                     "ultrafast".to_owned(),
                     TierRate {
@@ -3314,6 +3315,7 @@ async fn install_test_pricing() -> GlobalCatalogTestGuard {
             output_per_million_usd: UsdPerMillion::from_whole_usd(3),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: std::collections::BTreeMap::new(),
         },
     );
@@ -3326,6 +3328,7 @@ async fn install_test_pricing() -> GlobalCatalogTestGuard {
             output_per_million_usd: UsdPerMillion::from_whole_usd(10),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: std::collections::BTreeMap::from([(
                 "ultrafast".to_owned(),
                 cc_lb_pricing::TierRate {
@@ -3345,6 +3348,7 @@ async fn install_test_pricing() -> GlobalCatalogTestGuard {
         cache_creation_per_million_usd_by_tier: std::collections::HashMap::new(),
         cache_read_per_million_usd_by_tier: std::collections::HashMap::new(),
         above_tokens_rates: std::collections::HashMap::new(),
+        xai_model_metadata: std::collections::HashMap::new(),
         status: CatalogStatus::Ok,
     })
     .await
@@ -6887,6 +6891,7 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         )]),
@@ -6913,6 +6918,7 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
                 },
             )]),
         )]),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     })
     .await;
@@ -7146,4 +7152,77 @@ async fn openai_oauth_renewal_exempts_272k_surcharge_while_api_key_applies_thres
         assert_eq!(finals.len(), 1);
         assert_eq!(finals[0].cost_usd_micros, Some(expected_cost));
     }
+}
+
+#[tokio::test]
+async fn price_catalog_dispatch_treats_oauth_only_and_untrusted_xai_upstreams_as_noop() {
+    use cc_lb_scheduler::jobs::price_catalog::PriceCatalogRefreshJob;
+    use cc_lb_scheduler::worker::CronJob;
+    use cc_lb_storage_api::upstream::{UpstreamCreate, UpstreamKind};
+    use cc_lb_storage_api::{PriceCatalogCache, UpstreamStore};
+    use url::Url;
+
+    let fixture = Fixture::new_with_upstream_kind(UpstreamKind::XaiOauth).await;
+    // Also add an XaiApiKey upstream pointing at an untrusted host (`cli-chat-proxy.grok.com`).
+    let untrusted_id = Uuid::new_v4();
+    let encrypted = fixture
+        .aead
+        .encrypt(b"xai-untrusted-key", untrusted_id.as_bytes())
+        .expect("encrypt key");
+    UpstreamStore::create(
+        fixture.storage.as_ref(),
+        UpstreamCreate {
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            id: untrusted_id,
+            name: "xai-cli-proxy-untrusted".to_owned(),
+            kind: UpstreamKind::XaiApiKey,
+            base_url: Some(Url::parse("https://cli-chat-proxy.grok.com/").expect("url")),
+            api_key_ciphertext: Some(encrypted),
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .expect("create untrusted xai upstream");
+
+    let litellm_server = axum::Router::new().route(
+        "/catalog.json",
+        axum::routing::get(|| async {
+            r#"{"claude-3-5-sonnet-20241022":{"input_cost_per_token":0.000003,"output_cost_per_token":0.000015}}"#
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, litellm_server).await;
+    });
+
+    let cache_dir = tempfile::tempdir().expect("tempdir");
+    let mut cfg = Config::default();
+    cfg.price_catalog.url = format!("http://{addr}/catalog.json");
+    cfg.price_catalog.cache_path = cache_dir.path().join("litellm.json");
+    let dispatch = fixture.dispatch_with_config(Arc::new(support::FailingPusher), cfg);
+    let outcome = dispatch
+        .dispatch_singleton(CronJob::PriceCatalogRefresh(
+            PriceCatalogRefreshJob::default(),
+        ))
+        .await
+        .expect("dispatch price catalog refresh");
+    assert_eq!(outcome, JobOutcome::Done);
+    assert_eq!(
+        fixture
+            .storage
+            .get_price_overlay_if_changed(cc_lb_pricing::XAI_PRICE_CATALOG_SOURCE, "")
+            .await
+            .expect("query overlay"),
+        cc_lb_storage_api::PriceCatalogSnapshotFetch::Missing
+    );
+    server_task.abort();
 }

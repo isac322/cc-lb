@@ -1110,6 +1110,7 @@ async fn assert_haiku_5_5_threshold_band_summary_matches_activity() {
             output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: BTreeMap::new(),
         },
     );
@@ -1143,6 +1144,7 @@ async fn assert_haiku_5_5_threshold_band_summary_matches_activity() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates,
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
 
@@ -1397,6 +1399,7 @@ async fn assert_unknown_evidence_does_not_fabricate_pnl() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(0),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: BTreeMap::new(),
         },
     );
@@ -1420,6 +1423,7 @@ async fn assert_unknown_evidence_does_not_fabricate_pnl() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
 

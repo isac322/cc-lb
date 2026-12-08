@@ -10330,6 +10330,7 @@ async fn http_admission_and_settlement_exempt_openai_oauth_272k_while_api_key_ap
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         )]),

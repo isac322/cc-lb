@@ -9,6 +9,7 @@ use crate::middleware::TraceparentCarrier;
 use crate::state_stores::{PriceCatalogVersion, PriceCatalogVersionsStore};
 
 pub const DEFAULT_PRICE_CATALOG_SOURCE: &str = "litellm";
+pub const XAI_PRICE_CATALOG_SOURCE: &str = cc_lb_pricing::XAI_PRICE_CATALOG_SOURCE;
 pub const PRICE_CATALOG_REFRESH_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -71,6 +72,17 @@ pub trait PriceCatalogRefreshLoader {
     ) -> impl Future<Output = std::result::Result<FetchedCatalog, LoaderError>> + Send + '_;
 
     fn persist_snapshot<'a>(
+        &'a self,
+        fetched: &'a FetchedCatalog,
+    ) -> impl Future<Output = std::result::Result<(), LoaderError>> + Send + 'a;
+}
+
+pub trait PriceCatalogOverlayLoader {
+    fn fetch_and_fingerprint(
+        &self,
+    ) -> impl Future<Output = std::result::Result<Option<FetchedCatalog>, LoaderError>> + Send + '_;
+
+    fn persist_overlay<'a>(
         &'a self,
         fetched: &'a FetchedCatalog,
     ) -> impl Future<Output = std::result::Result<(), LoaderError>> + Send + 'a;
@@ -212,6 +224,67 @@ where
 
         record_price_catalog_status(PriceCatalogRefreshStatus::Applied);
         tracing::info!(source = %job.source, fingerprint = %fetched.fingerprint, "price catalog refresh job applied");
+        PriceCatalogRefreshJobResult::Done {
+            status: PriceCatalogRefreshStatus::Applied,
+            fingerprint: fetched.fingerprint,
+        }
+    }
+}
+
+impl<Versions, Loader> PriceCatalogRefreshJobHandler<Versions, Loader>
+where
+    Versions: PriceCatalogVersionRepository,
+    Loader: PriceCatalogOverlayLoader + Send + Sync,
+{
+    pub async fn handle_optional_overlay(
+        &self,
+        job: PriceCatalogRefreshJob,
+        now_unix_secs: u64,
+    ) -> PriceCatalogRefreshJobResult {
+        if let Some(traceparent) = job.traceparent.as_deref() {
+            tracing::debug!(traceparent, source = %job.source, "handling optional price catalog overlay refresh job");
+        }
+
+        let prior = match self.versions.read_price_catalog_version(&job.source).await {
+            Ok(prior) => prior,
+            Err(error) => return retry(error),
+        };
+        let fetched = match self.loader.fetch_and_fingerprint().await {
+            Ok(Some(fetched)) => fetched,
+            Ok(None) => {
+                record_price_catalog_status(PriceCatalogRefreshStatus::Noop);
+                return PriceCatalogRefreshJobResult::Done {
+                    status: PriceCatalogRefreshStatus::Noop,
+                    fingerprint: prior.map(|entry| entry.fingerprint).unwrap_or_default(),
+                };
+            }
+            Err(error) => return retry(error),
+        };
+
+        if prior
+            .as_ref()
+            .is_some_and(|prior| prior.fingerprint == fetched.fingerprint)
+        {
+            record_price_catalog_status(PriceCatalogRefreshStatus::Noop);
+            return PriceCatalogRefreshJobResult::Done {
+                status: PriceCatalogRefreshStatus::Noop,
+                fingerprint: fetched.fingerprint,
+            };
+        }
+
+        if let Err(error) = self.loader.persist_overlay(&fetched).await {
+            return retry(error);
+        }
+        if let Err(error) = self
+            .versions
+            .upsert_price_catalog_fingerprint(&job.source, &fetched.fingerprint, now_unix_secs)
+            .await
+        {
+            return retry(error);
+        }
+
+        record_price_catalog_status(PriceCatalogRefreshStatus::Applied);
+        tracing::info!(source = %job.source, fingerprint = %fetched.fingerprint, "price catalog overlay refresh job applied");
         PriceCatalogRefreshJobResult::Done {
             status: PriceCatalogRefreshStatus::Applied,
             fingerprint: fetched.fingerprint,

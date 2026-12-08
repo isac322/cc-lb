@@ -1851,26 +1851,28 @@ pub(super) async fn spawn_price_catalog_local_installer(
     let storage_cache: Arc<dyn cc_lb_storage_api::PriceCatalogCache> = storage;
     let loader = cc_lb_pricing::LiteLlmLoader::new(
         price_catalog.clone(),
-        storage_cache,
+        storage_cache.clone(),
         cfg.url.clone(),
         cfg.cache_path.clone(),
         clock.clone(),
     );
+    let xai_overlay_loader =
+        cc_lb_pricing::XaiOverlayLoader::new(price_catalog.clone(), storage_cache, clock.clone());
     if tokio::time::timeout(
         Duration::from_secs(5),
-        run_price_catalog_local_install(&loader),
+        run_price_catalog_local_install(&loader, &xai_overlay_loader),
     )
     .await
     .is_err()
     {
-        tracing::warn!("timed out waiting for initial LiteLLM price catalog local install");
+        tracing::warn!("timed out waiting for initial price catalog local install");
     }
     install_default_fallback_if_uninitialized(&price_catalog, &*clock);
 
     tracing::info!(
         local_install_interval_secs = PRICE_CATALOG_LOCAL_INSTALL_INTERVAL.as_secs(),
         cache_path = %cfg.cache_path.display(),
-        "starting LiteLLM price catalog local installer",
+        "starting price catalog local installer",
     );
     let cancel = CancellationToken::new();
     let task_cancel = cancel.clone();
@@ -1886,17 +1888,27 @@ pub(super) async fn spawn_price_catalog_local_installer(
                 _ = task_cancel.cancelled() => return,
                 _ = interval.tick() => {}
             }
-            run_price_catalog_local_install(&loader).await;
+            run_price_catalog_local_install(&loader, &xai_overlay_loader).await;
         }
     });
     (cancel, task)
 }
 
-async fn run_price_catalog_local_install(loader: &cc_lb_pricing::LiteLlmLoader) {
+async fn run_price_catalog_local_install(
+    loader: &cc_lb_pricing::LiteLlmLoader,
+    xai_overlay_loader: &cc_lb_pricing::XaiOverlayLoader,
+) {
     match loader.install_latest_local().await {
         Ok(true) => tracing::info!("installed latest local LiteLLM price catalog"),
         Ok(false) => tracing::debug!("LiteLLM price catalog local snapshot already current"),
         Err(error) => tracing::warn!(error = %error, "LiteLLM price catalog local install failed"),
+    }
+    match xai_overlay_loader.install_latest_local().await {
+        Ok(true) => tracing::info!("installed latest local xAI price catalog overlay"),
+        Ok(false) => tracing::debug!("xAI price catalog overlay already current or absent"),
+        Err(error) => {
+            tracing::warn!(error = %error, "xAI price catalog overlay local install failed")
+        }
     }
 }
 
@@ -1904,7 +1916,10 @@ pub(super) fn install_default_fallback_if_uninitialized(
     price_catalog: &cc_lb_pricing::PriceCatalog,
     clock: &dyn cc_lb_clock::Clock,
 ) {
-    if !matches!(price_catalog.status(), cc_lb_pricing::CatalogStatus::Ok) {
+    if !matches!(
+        price_catalog.base_snapshot().status,
+        cc_lb_pricing::CatalogStatus::Ok
+    ) {
         price_catalog.install_snapshot(claude_default_snapshot(clock));
     }
 }
@@ -2004,6 +2019,7 @@ pub(super) fn claude_default_snapshot(
                 output_per_million_usd: UsdPerMillion::from_micros_usd(*output),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: Default::default(),
             },
         );
@@ -2045,6 +2061,7 @@ pub(super) fn claude_default_snapshot(
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates,
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     }
 }

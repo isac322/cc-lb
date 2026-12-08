@@ -2130,6 +2130,7 @@ fn policy_limit_cost_estimator() -> Arc<dyn LimitCostEstimator> {
                 output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: Default::default(),
             },
         )]),
@@ -2352,6 +2353,7 @@ fn openai_ultrafast_limit_estimator() -> Arc<dyn LimitCostEstimator> {
                 output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: std::collections::BTreeMap::from([(
                     "ultrafast".to_owned(),
                     cc_lb_pricing::TierRate {

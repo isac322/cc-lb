@@ -21,6 +21,7 @@ fn install_tierless_pricing() {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::<String, TierRate>::new(),
             },
         )]),
@@ -30,6 +31,7 @@ fn install_tierless_pricing() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
 }
@@ -122,6 +124,7 @@ fn observed_gemini_flex_priority_and_omitted_tiers_price_each_component() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             native: None,
             by_tier: BTreeMap::from([
                 (
@@ -221,6 +224,7 @@ fn pricing_slices_price_each_fanout_call_independently_regardless_of_order() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             native: None,
             by_tier: BTreeMap::from([(
                 "priority".to_owned(),
@@ -307,6 +311,7 @@ fn compute_usage_slices_cost_uses_single_coherent_snapshot_regardless_of_global_
                 output_per_million_usd: UsdPerMillion::from_whole_usd(base),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 native: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),

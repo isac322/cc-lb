@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use cc_lb_clock::unix_secs;
 use cc_lb_control::{SplitBridgePruneBudget, SplitBridgePruneCursor};
-use cc_lb_pricing::LiteLlmLoader;
+use cc_lb_pricing::{FetchedCatalog, LiteLlmLoader, LoaderError, XaiOverlayLoader};
 use cc_lb_scheduler::error::Result as SchedulerResult;
 use cc_lb_scheduler::jobs::apalis_housekeeping::{
     ApalisHousekeepingConfig, ApalisHousekeepingJob, ApalisHousekeepingJobHandler,
@@ -13,7 +13,10 @@ use cc_lb_scheduler::jobs::oauth_usage_poll::{
     NETWORK_FAILURE_STATUS, OAuthUsagePollCronJob, OAuthUsagePollObservation,
 };
 use cc_lb_scheduler::jobs::pool_quota_snapshot::PoolQuotaSnapshotCronJob;
-use cc_lb_scheduler::jobs::price_catalog::PriceCatalogRefreshJobHandler;
+use cc_lb_scheduler::jobs::price_catalog::{
+    PriceCatalogOverlayLoader, PriceCatalogRefreshJob, PriceCatalogRefreshJobHandler,
+    PriceCatalogRefreshJobResult, PriceCatalogRefreshStatus, XAI_PRICE_CATALOG_SOURCE,
+};
 use cc_lb_scheduler::jobs::prompt_cache_purge::PromptCacheObservationPurgeJobHandler;
 use cc_lb_scheduler::jobs::upstream_affinity_purge::UpstreamAffinityPurgeJobHandler;
 use cc_lb_scheduler::jobs::usage_prune::{
@@ -537,8 +540,32 @@ impl SchedulerDispatch {
 
     async fn dispatch_price_catalog(
         &self,
-        job: cc_lb_scheduler::jobs::price_catalog::PriceCatalogRefreshJob,
+        job: PriceCatalogRefreshJob,
     ) -> SchedulerResult<JobOutcome> {
+        let now_unix_secs = unix_secs(self.clock.now());
+        let xai_loader = XaiOverlayLoader::new(
+            self.price_catalog.clone(),
+            self.storage.clone(),
+            self.clock.clone(),
+        );
+        if job.source == XAI_PRICE_CATALOG_SOURCE {
+            let result = self
+                .dispatch_xai_price_overlay(&xai_loader, job, now_unix_secs)
+                .await;
+            if matches!(
+                result,
+                PriceCatalogRefreshJobResult::Done {
+                    status: PriceCatalogRefreshStatus::Applied,
+                    ..
+                }
+            ) && let Err(error) = xai_loader.install_latest_local().await
+            {
+                tracing::warn!(%error, "failed to install freshly persisted xAI catalog overlay locally");
+            }
+            return price_catalog_outcome(result);
+        }
+
+        let traceparent = job.traceparent.clone();
         let loader = LiteLlmLoader::new(
             self.price_catalog.clone(),
             self.storage.clone(),
@@ -546,26 +573,118 @@ impl SchedulerDispatch {
             self.config.price_catalog.cache_path.clone(),
             self.clock.clone(),
         );
-        match &self.backend {
+        let base_result = match &self.backend {
             #[cfg(feature = "storage-sqlite")]
-            SchedulerBackend::Sqlite(sqlite) => price_catalog_outcome(
+            SchedulerBackend::Sqlite(sqlite) => {
                 PriceCatalogRefreshJobHandler::new(
                     PriceCatalogVersionsStore::new(sqlite.pool().clone()),
                     loader,
                 )
-                .handle(job, unix_secs(self.clock.now()))
-                .await,
-            ),
+                .handle(job, now_unix_secs)
+                .await
+            }
             #[cfg(feature = "storage-postgres")]
-            SchedulerBackend::Postgres(postgres) => price_catalog_outcome(
+            SchedulerBackend::Postgres(postgres) => {
                 PriceCatalogRefreshJobHandler::new(
                     PriceCatalogVersionsStore::with_scheduler_schema(postgres.pool().clone()),
                     loader,
                 )
-                .handle(job, unix_secs(self.clock.now()))
-                .await,
-            ),
+                .handle(job, now_unix_secs)
+                .await
+            }
+        };
+        if matches!(base_result, PriceCatalogRefreshJobResult::Retry { .. }) {
+            return price_catalog_outcome(base_result);
         }
+
+        let overlay_job = PriceCatalogRefreshJob {
+            source: XAI_PRICE_CATALOG_SOURCE.to_owned(),
+            traceparent,
+        };
+        let overlay_result = self
+            .dispatch_xai_price_overlay(&xai_loader, overlay_job, now_unix_secs)
+            .await;
+        if matches!(
+            overlay_result,
+            PriceCatalogRefreshJobResult::Done {
+                status: PriceCatalogRefreshStatus::Applied,
+                ..
+            }
+        ) && let Err(error) = xai_loader.install_latest_local().await
+        {
+            tracing::warn!(%error, "failed to install freshly persisted xAI catalog overlay locally");
+        }
+        price_catalog_outcome(overlay_result)
+    }
+
+    async fn dispatch_xai_price_overlay(
+        &self,
+        xai_loader: &XaiOverlayLoader,
+        job: PriceCatalogRefreshJob,
+        now_unix_secs: u64,
+    ) -> PriceCatalogRefreshJobResult {
+        let overlay_adapter = ServerXaiOverlayLoader {
+            loader: xai_loader,
+            storage: self.storage.as_ref(),
+            aead: self.aead.as_ref(),
+        };
+        match &self.backend {
+            #[cfg(feature = "storage-sqlite")]
+            SchedulerBackend::Sqlite(sqlite) => {
+                PriceCatalogRefreshJobHandler::new(
+                    PriceCatalogVersionsStore::new(sqlite.pool().clone()),
+                    overlay_adapter,
+                )
+                .handle_optional_overlay(job, now_unix_secs)
+                .await
+            }
+            #[cfg(feature = "storage-postgres")]
+            SchedulerBackend::Postgres(postgres) => {
+                PriceCatalogRefreshJobHandler::new(
+                    PriceCatalogVersionsStore::with_scheduler_schema(postgres.pool().clone()),
+                    overlay_adapter,
+                )
+                .handle_optional_overlay(job, now_unix_secs)
+                .await
+            }
+        }
+    }
+}
+
+struct ServerXaiOverlayLoader<'a> {
+    loader: &'a XaiOverlayLoader,
+    storage: &'a dyn cc_lb_storage_api::Storage,
+    aead: &'a cc_lb_aead::AeadService,
+}
+
+impl PriceCatalogOverlayLoader for ServerXaiOverlayLoader<'_> {
+    async fn fetch_and_fingerprint(&self) -> Result<Option<FetchedCatalog>, LoaderError> {
+        let mut upstreams = Vec::new();
+        let mut after = None;
+        loop {
+            let page = cc_lb_storage_api::UpstreamStore::list(self.storage, after, 100)
+                .await
+                .map_err(|error| LoaderError::Storage(error.to_string()))?;
+            if page.is_empty() {
+                break;
+            }
+            after = page.last().map(|record| record.id);
+            let page_len = page.len();
+            upstreams.extend(
+                page.into_iter()
+                    .filter(|record| record.deleted_at_unix_secs.is_none()),
+            );
+            if page_len < 100 {
+                break;
+            }
+        }
+        self.loader
+            .fetch_and_fingerprint_from_upstreams(&upstreams, self.aead)
+            .await
+    }
+
+    async fn persist_overlay(&self, fetched: &FetchedCatalog) -> Result<(), LoaderError> {
+        self.loader.persist_overlay(fetched).await
     }
 }
 

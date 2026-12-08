@@ -7332,6 +7332,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: Default::default(),
                     native: Some(native),
                 },
@@ -7345,6 +7346,7 @@ pub(crate) mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
                     TierRate {
@@ -19409,6 +19411,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::from([(
                         "ultrafast".to_owned(),
                         TierRate {
@@ -19833,6 +19836,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::from([(
                         "ultrafast".to_owned(),
                         TierRate {
@@ -20338,6 +20342,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                 },
             )]),
@@ -20787,6 +20792,7 @@ pub(crate) mod tests {
                     output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: std::collections::BTreeMap::from([(
                         "ultrafast".to_owned(),
                         cc_lb_pricing::TierRate {

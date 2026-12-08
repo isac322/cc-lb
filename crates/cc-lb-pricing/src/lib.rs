@@ -7,9 +7,11 @@ pub mod loader;
 mod loader_cache;
 mod subscription_rules;
 mod tier_resolver;
+pub mod xai_catalog_parser;
+pub mod xai_overlay_loader;
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use arc_swap::ArcSwap;
 use serde::{Deserialize, Serialize};
@@ -32,6 +34,13 @@ pub use lifecycle_pricing_subscriber::{
     PricingSubscriberHandle, spawn_lifecycle_pricing_subscriber,
 };
 pub use loader::{FetchedCatalog, LiteLlmLoader, LoaderError};
+pub use xai_catalog_parser::{
+    XAI_PRICE_CATALOG_SOURCE, XaiCatalogOverlay, parse_xai_catalog_overlay_json,
+};
+pub use xai_overlay_loader::{
+    SelectedXaiOverlaySources, XaiOverlayLoader, XaiOverlaySource, is_trusted_xai_catalog_base_url,
+    select_trusted_xai_api_key_upstreams,
+};
 
 /// Prices normalized usage counters using a caller-supplied catalog snapshot.
 #[allow(clippy::too_many_arguments)]
@@ -430,6 +439,8 @@ pub struct Pricing {
     #[serde(default)]
     pub output_image_per_million_usd: Option<UsdPerMillion>,
     #[serde(default)]
+    pub image_price_micros_usd: Option<u64>,
+    #[serde(default)]
     pub by_tier: BTreeMap<String, TierRate>,
     /// Provider-native prompt-cache rates. `None` preserves legacy catalog
     /// entries and means that no provider-native contract was supplied.
@@ -574,6 +585,18 @@ pub enum CatalogStatus {
     CostDisabled,
 }
 
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct XaiModelMetadata {
+    #[serde(default)]
+    pub reasoning_effort: Vec<String>,
+    #[serde(default)]
+    pub default_reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub long_context_threshold: u64,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct CatalogSnapshot {
     pub payload_hash: String,
@@ -588,6 +611,8 @@ pub struct CatalogSnapshot {
     pub cache_read_per_million_usd_by_tier: HashMap<String, BTreeMap<String, UsdPerMillion>>,
     #[serde(default)]
     pub above_tokens_rates: HashMap<String, BTreeMap<u64, ThresholdBand>>,
+    #[serde(default)]
+    pub xai_model_metadata: HashMap<String, XaiModelMetadata>,
     pub status: CatalogStatus,
 }
 
@@ -603,6 +628,7 @@ impl CatalogSnapshot {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::CostDisabled,
         }
     }
@@ -706,6 +732,97 @@ impl CatalogSnapshot {
         self.above_tokens_rates.get(model_key).is_some_and(|bands| {
             crate::tier_resolver::threshold_bands_affect_input_or_cache(bands, tier.as_deref())
         })
+    }
+
+    /// Returns whether `model` under `pricing_context` defines threshold bands
+    /// affecting native ordinary-input or cached-input-read rates.
+    pub fn xai_native_threshold_needs_estimate(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+    ) -> bool {
+        let Some((model_key, pricing)) =
+            self.lookup_model_entry_for_context(model, pricing_context)
+        else {
+            return false;
+        };
+        let tier = canonical_service_tier(service_tier);
+        let input_affected = self.above_tokens_rates.get(model_key).is_some_and(|bands| {
+            crate::tier_resolver::threshold_bands_affect_ordinary_input(bands, tier.as_deref())
+        });
+        let cache_read_affected = pricing.native.as_ref().is_some_and(|native| {
+            crate::tier_resolver::native_cached_read_has_threshold_bands(native, tier.as_deref())
+        }) || self.above_tokens_rates.get(model_key).is_some_and(
+            |bands| crate::tier_resolver::threshold_bands_affect_cache_read(bands, tier.as_deref()),
+        );
+        input_affected || cache_read_affected
+    }
+
+    /// Resolves threshold-aware xAI native ordinary-input and cached-read rates
+    /// for `gross_input_tokens`. When `gross_input_tokens` is `None`, any rate
+    /// with reachable threshold bands becomes `NativePricingStatus::Unknown`.
+    pub fn resolve_xai_native_pricing_for_prompt_tokens(
+        &self,
+        model: &str,
+        service_tier: Option<&str>,
+        pricing_context: PricingContext,
+        gross_input_tokens: Option<u64>,
+    ) -> Option<ProviderNativePricing> {
+        let (model_key, pricing) = self.lookup_model_entry_for_context(model, pricing_context)?;
+        let mut native = pricing.native.clone()?;
+        let tier = canonical_service_tier(service_tier);
+        let bands = self.above_tokens_rates.get(model_key);
+        let input_affected = bands.is_some_and(|b| {
+            crate::tier_resolver::threshold_bands_affect_ordinary_input(b, tier.as_deref())
+        });
+        let cache_read_affected =
+            crate::tier_resolver::native_cached_read_has_threshold_bands(&native, tier.as_deref())
+                || bands.is_some_and(|b| {
+                    crate::tier_resolver::threshold_bands_affect_cache_read(b, tier.as_deref())
+                });
+
+        let resolved_tier = resolve_tier_rate(pricing, tier.as_deref());
+        if let Some(gross_input_tokens) = gross_input_tokens {
+            if native.ordinary_input.status == NativePricingStatus::Known {
+                let mut input_price = resolved_tier.input_per_million_usd;
+                let mut output_price = resolved_tier.output_per_million_usd;
+                crate::tier_resolver::apply_threshold_bands(
+                    bands,
+                    gross_input_tokens,
+                    tier.as_deref(),
+                    &mut input_price,
+                    &mut output_price,
+                    None,
+                    None,
+                );
+                native.ordinary_input = NativePricingRate::known(input_price);
+            }
+            native.cached_input_read = crate::tier_resolver::resolve_native_cached_read_rate(
+                &native,
+                gross_input_tokens,
+                tier.as_deref(),
+                true,
+            );
+        } else {
+            if input_affected {
+                native.ordinary_input = NativePricingRate::unknown();
+            } else if native.ordinary_input.status == NativePricingStatus::Known {
+                native.ordinary_input =
+                    NativePricingRate::known(resolved_tier.input_per_million_usd);
+            }
+            if cache_read_affected {
+                native.cached_input_read = NativePricingRate::unknown();
+            } else {
+                native.cached_input_read = crate::tier_resolver::resolve_native_cached_read_rate(
+                    &native,
+                    0,
+                    tier.as_deref(),
+                    false,
+                );
+            }
+        }
+        Some(native)
     }
 
     fn resolve_base_cache_rates_for_context<'a>(
@@ -897,8 +1014,15 @@ fn select_keepalive_write_and_read_rates(
     Some((write_per_million_usd, cache_read_per_million_usd?))
 }
 
+struct PriceCatalogLayers {
+    base: Arc<CatalogSnapshot>,
+    overlay: Option<Arc<XaiCatalogOverlay>>,
+    revision: u64,
+}
+
 pub struct PriceCatalog {
     snapshot: ArcSwap<CatalogSnapshot>,
+    layers: Mutex<PriceCatalogLayers>,
 }
 
 /// Policy-defined worst-case gross input token bound (1 MiB / 1,048,576 tokens) reserved
@@ -908,13 +1032,52 @@ pub const OPAQUE_CACHE_WORST_CASE_INPUT_TOKENS: u64 = 1_048_576;
 
 impl PriceCatalog {
     pub fn new_empty() -> Arc<Self> {
+        let base = Arc::new(CatalogSnapshot::empty_cost_disabled());
         Arc::new(Self {
-            snapshot: ArcSwap::from_pointee(CatalogSnapshot::empty_cost_disabled()),
+            snapshot: ArcSwap::from(Arc::clone(&base)),
+            layers: Mutex::new(PriceCatalogLayers {
+                base,
+                overlay: None,
+                revision: 0,
+            }),
         })
     }
 
     pub fn install_snapshot(&self, snap: CatalogSnapshot) {
-        self.snapshot.store(Arc::new(snap));
+        let mut layers = self.layers.lock().expect("price catalog layers lock");
+        layers.base = Arc::new(snap);
+        layers.revision = layers.revision.saturating_add(1);
+        let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
+        self.snapshot.store(merged);
+    }
+
+    pub fn install_xai_overlay(&self, overlay: XaiCatalogOverlay) {
+        let mut layers = self.layers.lock().expect("price catalog layers lock");
+        layers.overlay = Some(Arc::new(overlay));
+        layers.revision = layers.revision.saturating_add(1);
+        let merged = rebuild_merged_snapshot(&layers.base, layers.overlay.as_deref());
+        self.snapshot.store(merged);
+    }
+
+    pub fn base_snapshot(&self) -> Arc<CatalogSnapshot> {
+        Arc::clone(&self.layers.lock().expect("price catalog layers lock").base)
+    }
+
+    pub fn overlay_payload_hash(&self) -> String {
+        self.layers
+            .lock()
+            .expect("price catalog layers lock")
+            .overlay
+            .as_ref()
+            .map(|overlay| overlay.payload_hash.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn installed_revision(&self) -> u64 {
+        self.layers
+            .lock()
+            .expect("price catalog layers lock")
+            .revision
     }
 
     pub fn current(&self) -> Arc<CatalogSnapshot> {
@@ -1387,6 +1550,41 @@ fn resolve_admission_rates_for_context<T>(
     })
 }
 
+fn rebuild_merged_snapshot(
+    base: &Arc<CatalogSnapshot>,
+    overlay: Option<&XaiCatalogOverlay>,
+) -> Arc<CatalogSnapshot> {
+    let Some(overlay) = overlay else {
+        return Arc::clone(base);
+    };
+
+    let mut merged = (**base).clone();
+    for key in &overlay.owned_model_keys {
+        merged.cache_creation_per_million_usd.remove(key);
+        merged.cache_read_per_million_usd.remove(key);
+        merged.cache_creation_per_million_usd_by_tier.remove(key);
+        merged.cache_read_per_million_usd_by_tier.remove(key);
+        merged.above_tokens_rates.remove(key);
+        merged.xai_model_metadata.remove(key);
+    }
+    for (key, pricing) in &overlay.models {
+        merged.models.insert(key.clone(), pricing.clone());
+    }
+    for (key, bands) in &overlay.above_tokens_rates {
+        merged.above_tokens_rates.insert(key.clone(), bands.clone());
+    }
+    for (key, metadata) in &overlay.xai_model_metadata {
+        merged
+            .xai_model_metadata
+            .insert(key.clone(), metadata.clone());
+    }
+    merged.fetched_at_ms = base.fetched_at_ms.max(overlay.fetched_at_ms);
+    if base.status == CatalogStatus::Ok || !merged.models.is_empty() {
+        merged.status = CatalogStatus::Ok;
+    }
+    Arc::new(merged)
+}
+
 fn max_price(generic: UsdPerMillion, image: Option<UsdPerMillion>) -> UsdPerMillion {
     image
         .filter(|candidate| candidate.as_micros_usd() > generic.as_micros_usd())
@@ -1432,6 +1630,7 @@ mod tests {
             output_per_million_usd: UsdPerMillion::from_whole_usd(output_usd),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: BTreeMap::new(),
             native: None,
         }
@@ -1464,6 +1663,7 @@ mod tests {
             cache_creation_per_million_usd_by_tier: HashMap::new(),
             cache_read_per_million_usd_by_tier: HashMap::new(),
             above_tokens_rates: HashMap::new(),
+            xai_model_metadata: HashMap::new(),
             status: CatalogStatus::Ok,
         }
     }
@@ -1692,6 +1892,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(6)),
                 output_image_per_million_usd: Some(UsdPerMillion::from_whole_usd(20)),
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
                     TierRate {
