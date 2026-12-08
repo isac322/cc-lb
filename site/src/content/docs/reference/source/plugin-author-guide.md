@@ -238,12 +238,11 @@ Each provider/hook combination is optional. Omit unsupported hooks instead of
 writing placeholder no-ops. Without a request hook, the host uses the selected
 upstream's native request dialect; independent buffered-response, SSE, or
 Realtime/Live frame hooks can still run. Without a response hook, that response
-passes through without a guest call. OpenAI Responses WebSocket turns use the
-OpenAI shape hook for each `response.create` frame. The shaped body is sent
+passes through without a guest call. OpenAI and xAI Responses WebSocket turns use their provider shape hook for each `response.create` frame. The shaped body is sent
 upstream; the shaped URL and
 method are ignored because the host owns the WebSocket connection. Shaped
 headers are applied when the provider connection opens when possible. The
-OpenAI SSE-event hook also receives each upstream WebSocket frame as an SSE
+OpenAI/xAI SSE-event hook also receives each upstream WebSocket frame as an SSE
 event whose `data` is the frame JSON and whose event name is the frame's
 `type`; `Unchanged`, `Replace`, and `Drop` map to unchanged, replacement, and
 dropped WebSocket frames. Buffered-response transforms do not apply to frames.
