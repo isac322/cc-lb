@@ -363,6 +363,7 @@ pub struct UpstreamAvailability {
     suspect_count: AtomicUsize,
     degraded_count: AtomicUsize,
     rate_limit_epoch: AtomicU64,
+    next_transition_seq: AtomicU64,
     slots: ArcSwap<HealthSlotTable>,
     slots_write: Mutex<()>,
     rng: Mutex<StdRng>,
@@ -439,6 +440,7 @@ impl UpstreamAvailability {
             suspect_count: AtomicUsize::new(0),
             degraded_count: AtomicUsize::new(0),
             rate_limit_epoch: AtomicU64::new(0),
+            next_transition_seq: AtomicU64::new(0),
             slots: ArcSwap::from_pointee(Box::new([])),
             slots_write: Mutex::new(()),
             rng: Mutex::new(rand::make_rng()),
@@ -496,7 +498,10 @@ impl UpstreamAvailability {
         detail.dirty_lane_a |= update_lane_a;
         detail.dirty_rate_limit |= update_rate_limit;
         detail.dirty_clear_probe_lease |= clear_probe_lease;
-        detail.local_seq = detail.local_seq.saturating_add(1);
+        detail.local_seq = self
+            .next_transition_seq
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1);
         let transition_reason = if update_lane_a || !detail.dirty_lane_a {
             reason
         } else {
@@ -1398,6 +1403,13 @@ impl UpstreamAvailability {
                 && remote_lease_until == 0;
             let prev = detail.lane_a;
 
+            if peer_rl_until > now_ms {
+                detail.rate_limited_epoch = self
+                    .rate_limit_epoch
+                    .fetch_add(1, Ordering::AcqRel)
+                    .wrapping_add(1);
+            }
+
             if has_uncommitted_local {
                 // Defensive overlay merge: never regress a stronger uncommitted local demotion/cooldown
                 // to a stale Healthy snapshot, while adopting any stricter/longer remote quarantine.
@@ -1413,21 +1425,9 @@ impl UpstreamAvailability {
                         detail.last_reason = snapshot.reason;
                     }
                 }
-                if peer_rl_until > detail.rate_limited_until_ms {
-                    detail.rate_limited_until_ms = peer_rl_until;
-                    detail.rate_limited_epoch = self
-                        .rate_limit_epoch
-                        .fetch_add(1, Ordering::AcqRel)
-                        .wrapping_add(1);
-                }
+                detail.rate_limited_until_ms = detail.rate_limited_until_ms.max(peer_rl_until);
             } else {
                 detail.demoted_until_ms = peer_demoted_until;
-                if peer_rl_until > now_ms && peer_rl_until > detail.rate_limited_until_ms {
-                    detail.rate_limited_epoch = self
-                        .rate_limit_epoch
-                        .fetch_add(1, Ordering::AcqRel)
-                        .wrapping_add(1);
-                }
                 detail.rate_limited_until_ms = peer_rl_until;
                 detail.failure_streak = snapshot.failure_streak;
                 detail.last_reason = snapshot.reason;
@@ -2103,5 +2103,86 @@ mod tests {
         // Request C (which started after the 429) succeeds -> clears active cooldown.
         avail.record_success_with_rate_limit_epoch(id, epoch_after);
         assert!(!avail.is_rate_limited(id));
+    }
+
+    #[test]
+    fn newer_peer_429_with_shorter_deadline_advances_rate_limit_epoch() {
+        let clock = Arc::new(TestClock::new());
+        let avail = UpstreamAvailability::new(
+            UpstreamHealthConfig {
+                failures_to_open: 2,
+                ..Default::default()
+            },
+            clock,
+        );
+        let id = Uuid::new_v4();
+
+        // Uncommitted local 60s 429 cooldown raises local rate_limited_epoch.
+        avail.record_rate_limit(id, Duration::from_secs(60));
+        let epoch_after_local = avail.current_rate_limit_epoch();
+
+        // Replica starts healthy request A before a newer peer 429 arrives with a shorter 30s deadline.
+        avail.apply_peer_snapshot(PeerHealthSnapshot {
+            upstream_id: id,
+            version: 2,
+            lane_a_state: LaneAState::Healthy,
+            demoted_remaining_ms: 0,
+            rate_limited_remaining_ms: 30_000,
+            failure_streak: 0,
+            reason: HealthDegradationReason::RateLimit,
+            probe_lease_owner: None,
+            probe_lease_remaining_ms: 0,
+        });
+
+        let epoch_after_peer = avail.current_rate_limit_epoch();
+        assert!(
+            epoch_after_peer > epoch_after_local,
+            "newer active peer 429 must advance rate_limit_epoch even when deadline is shorter than uncommitted local cooldown"
+        );
+
+        // Request A started before the peer 429 must NOT clear the active cooldown.
+        avail.record_success_with_rate_limit_epoch(id, epoch_after_local);
+        assert!(avail.is_rate_limited(id));
+
+        // Request B starting after the peer 429 clears it cleanly.
+        avail.record_success_with_rate_limit_epoch(id, epoch_after_peer);
+        assert!(!avail.is_rate_limited(id));
+    }
+
+    #[test]
+    fn recreated_slot_transition_seq_stays_monotonic_above_prior_watermark() {
+        struct CollectSink(Arc<Mutex<Vec<UpstreamHealthTransition>>>);
+        impl HealthTransitionSink for CollectSink {
+            fn on_transition(&self, event: UpstreamHealthTransition) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let clock = Arc::new(TestClock::new());
+        let avail = Arc::new(
+            UpstreamAvailability::new(
+                UpstreamHealthConfig {
+                    failures_to_open: 1,
+                    ..Default::default()
+                },
+                clock,
+            )
+            .with_rng_seed(5),
+        );
+        avail.set_transition_sink(Some(Arc::new(CollectSink(Arc::clone(&events)))));
+
+        let id = Uuid::new_v4();
+        avail.record_overload(id, None, HealthDegradationReason::Overload);
+        let first_seq = events.lock().unwrap().last().unwrap().local_seq;
+
+        avail.remove_upstream(id);
+        avail.record_overload(id, None, HealthDegradationReason::Overload);
+        let recreated_seq = events.lock().unwrap().last().unwrap().local_seq;
+
+        assert!(
+            recreated_seq > first_seq,
+            "recreated slot local_seq ({recreated_seq}) must stay strictly above prior watermark ({first_seq})"
+        );
     }
 }
