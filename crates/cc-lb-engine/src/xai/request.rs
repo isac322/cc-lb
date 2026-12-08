@@ -13,7 +13,7 @@ use cc_lb_storage_api::upstream::UpstreamRecord;
 
 const DEFAULT_API_XAI_HOST: &str = "api.x.ai";
 const DEFAULT_CLI_CHAT_PROXY_HOST: &str = "cli-chat-proxy.grok.com";
-const MAX_INSPECT_NODES: usize = 16_384;
+const MAX_INSPECT_NODES: usize = 131_072;
 
 /// Structured facts extracted once from a parsed xAI Responses or Chat Completions
 /// request body without mutating or stripping raw client bytes.
@@ -90,9 +90,21 @@ impl Default for XaiImageRequestFacts {
 }
 
 /// Inspects an already-parsed xAI Responses / Compact / Chat Completions body.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn inspect_xai_request(
     capability: ProviderCapability,
     value: Option<&Value>,
+) -> XaiRequestFacts {
+    inspect_xai_request_with_raw_bytes(capability, value, None)
+}
+
+/// Inspects an already-parsed xAI Responses / Compact / Chat Completions body,
+/// falling back to a linear raw-byte `file_id` proof if the iterative AST node
+/// cap is exceeded so large benign tool conversations are never falsely rejected.
+pub(crate) fn inspect_xai_request_with_raw_bytes(
+    capability: ProviderCapability,
+    value: Option<&Value>,
+    raw_bytes: Option<&[u8]>,
 ) -> XaiRequestFacts {
     let mut facts = XaiRequestFacts::default();
     if !matches!(
@@ -155,11 +167,15 @@ pub(crate) fn inspect_xai_request(
         _ => None,
     };
     if let Some(content_root) = content_root {
-        let mut remaining_nodes = MAX_INSPECT_NODES;
-        match contains_typed_file_reference(content_root, &mut remaining_nodes) {
+        match contains_typed_file_reference(content_root, MAX_INSPECT_NODES) {
             FileReferenceScan::Found => facts.file_reference = true,
             FileReferenceScan::NotFound => {}
-            FileReferenceScan::BudgetExhausted => facts.inspection_budget_exhausted = true,
+            FileReferenceScan::BudgetExhausted => {
+                // Fail closed unless raw request bytes prove no `file_id` key can exist.
+                if raw_bytes.is_none_or(raw_bytes_may_contain_file_id) {
+                    facts.inspection_budget_exhausted = true;
+                }
+            }
         }
     }
 
@@ -290,52 +306,63 @@ enum FileReferenceScan {
     BudgetExhausted,
 }
 
-fn contains_typed_file_reference(value: &Value, remaining_nodes: &mut usize) -> FileReferenceScan {
-    if *remaining_nodes == 0 {
-        return FileReferenceScan::BudgetExhausted;
+fn raw_bytes_may_contain_file_id(raw: &[u8]) -> bool {
+    if raw.windows(7).any(|window| window == b"file_id") {
+        return true;
     }
-    *remaining_nodes -= 1;
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                match contains_typed_file_reference(item, remaining_nodes) {
-                    FileReferenceScan::Found => return FileReferenceScan::Found,
-                    FileReferenceScan::BudgetExhausted => {
-                        return FileReferenceScan::BudgetExhausted;
-                    }
-                    FileReferenceScan::NotFound => {}
-                }
-            }
-            FileReferenceScan::NotFound
+    raw.windows(6).any(|window| {
+        window[0] == b'\\'
+            && window[1].eq_ignore_ascii_case(&b'u')
+            && window[2..4] == *b"00"
+            && (window[4..6].eq_ignore_ascii_case(b"66")
+                || window[4..6].eq_ignore_ascii_case(b"69")
+                || window[4..6].eq_ignore_ascii_case(b"6c")
+                || window[4..6].eq_ignore_ascii_case(b"65")
+                || window[4..6].eq_ignore_ascii_case(b"5f")
+                || window[4..6].eq_ignore_ascii_case(b"64"))
+    })
+}
+
+fn contains_typed_file_reference(root: &Value, max_nodes: usize) -> FileReferenceScan {
+    let mut stack = Vec::with_capacity(64);
+    stack.push(root);
+    let mut inspected = 0_usize;
+
+    while let Some(value) = stack.pop() {
+        if inspected >= max_nodes {
+            return FileReferenceScan::BudgetExhausted;
         }
-        Value::Object(object) => {
-            if is_typed_file_object(object) {
-                return FileReferenceScan::Found;
-            }
-            for (key, child) in object {
-                // Annotations and schema definitions are never input file attachments.
-                if matches!(
-                    key.as_str(),
-                    "annotations" | "parameters" | "input_schema" | "metadata"
-                ) {
-                    continue;
-                }
-                if matches!(child, Value::Array(_) | Value::Object(_)) {
-                    match contains_typed_file_reference(child, remaining_nodes) {
-                        FileReferenceScan::Found => return FileReferenceScan::Found,
-                        FileReferenceScan::BudgetExhausted => {
-                            return FileReferenceScan::BudgetExhausted;
-                        }
-                        FileReferenceScan::NotFound => {}
+        inspected += 1;
+
+        match value {
+            Value::Array(items) => {
+                for item in items.iter().rev() {
+                    if matches!(item, Value::Array(_) | Value::Object(_)) {
+                        stack.push(item);
                     }
                 }
             }
-            FileReferenceScan::NotFound
-        }
-        Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {
-            FileReferenceScan::NotFound
+            Value::Object(object) => {
+                if is_typed_file_object(object) {
+                    return FileReferenceScan::Found;
+                }
+                for (key, child) in object {
+                    // Annotations and schema definitions are never input file attachments.
+                    if matches!(
+                        key.as_str(),
+                        "annotations" | "parameters" | "input_schema" | "metadata"
+                    ) {
+                        continue;
+                    }
+                    if matches!(child, Value::Array(_) | Value::Object(_)) {
+                        stack.push(child);
+                    }
+                }
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) | Value::String(_) => {}
         }
     }
+    FileReferenceScan::NotFound
 }
 
 #[cfg(test)]
@@ -512,29 +539,60 @@ mod tests {
     }
 
     #[test]
-    fn fails_closed_when_node_inspection_budget_is_exhausted() {
-        // 1. Deep filler exceeding MAX_INSPECT_NODES (16_384) without any file reference.
-        let filler_items: Vec<Value> = (0..17_000).map(|i| json!(i)).collect();
-        let deep_filler = json!({
+    fn handles_large_benign_payloads_and_fails_closed_only_when_unproven() {
+        // 1. A 20k-item benign conversation without file refs stays well within MAX_INSPECT_NODES.
+        let benign_20k_items: Vec<Value> = (0..20_000)
+            .map(|i| json!({"role": "user", "content": [{"type": "input_text", "text": i}]}))
+            .collect();
+        let benign_20k = json!({
             "model": "grok-4.7",
-            "input": filler_items,
+            "input": benign_20k_items,
         });
-        let facts = inspect_xai_request(ProviderCapability::XaiResponses, Some(&deep_filler));
-        assert!(!facts.file_reference);
-        assert!(facts.inspection_budget_exhausted);
-        assert!(facts.requires_external_resource_owner());
-        assert!(facts.has_external_resource_ref());
-        assert!(facts.requires_api_host());
+        let facts_20k = inspect_xai_request(ProviderCapability::XaiResponses, Some(&benign_20k));
+        assert!(!facts_20k.file_reference);
+        assert!(!facts_20k.inspection_budget_exhausted);
+        assert!(!facts_20k.requires_external_resource_owner());
 
-        // 2. A typed file reference hidden past the 16_384-node budget still fails closed.
-        let mut past_budget_items: Vec<Value> = (0..17_000).map(|i| json!(i)).collect();
+        // 2. Exceeding MAX_INSPECT_NODES (131_072 containers) WITH raw bytes free of `file_id`
+        //    proves resource absence without blocking benign huge conversations.
+        let benign_huge_items: Vec<Value> = (0..45_000)
+            .map(|i| json!({"role": "user", "content": [{"type": "input_text", "text": i}]}))
+            .collect();
+        let benign_huge = json!({
+            "model": "grok-4.7",
+            "input": benign_huge_items,
+        });
+        let benign_huge_bytes = serde_json::to_vec(&benign_huge).unwrap();
+        let facts_huge_raw = inspect_xai_request_with_raw_bytes(
+            ProviderCapability::XaiResponses,
+            Some(&benign_huge),
+            Some(&benign_huge_bytes),
+        );
+        assert!(!facts_huge_raw.file_reference);
+        assert!(!facts_huge_raw.inspection_budget_exhausted);
+        assert!(!facts_huge_raw.requires_external_resource_owner());
+
+        // 3. Exceeding MAX_INSPECT_NODES without raw bytes OR with `file_id` present
+        //    fails closed cleanly.
+        let facts_huge_no_raw =
+            inspect_xai_request(ProviderCapability::XaiResponses, Some(&benign_huge));
+        assert!(facts_huge_no_raw.inspection_budget_exhausted);
+        assert!(facts_huge_no_raw.requires_external_resource_owner());
+
+        let mut past_budget_items: Vec<Value> = (0..45_000)
+            .map(|i| json!({"role": "user", "content": [{"type": "input_text", "text": i}]}))
+            .collect();
         past_budget_items.push(json!({"type": "input_file", "file_id": "file_hidden"}));
         let hidden_file = json!({
             "model": "grok-4.7",
             "input": past_budget_items,
         });
-        let facts_hidden =
-            inspect_xai_request(ProviderCapability::XaiResponses, Some(&hidden_file));
+        let hidden_bytes = serde_json::to_vec(&hidden_file).unwrap();
+        let facts_hidden = inspect_xai_request_with_raw_bytes(
+            ProviderCapability::XaiResponses,
+            Some(&hidden_file),
+            Some(&hidden_bytes),
+        );
         assert!(facts_hidden.inspection_budget_exhausted);
         assert!(facts_hidden.requires_external_resource_owner());
         assert!(facts_hidden.has_external_resource_ref());

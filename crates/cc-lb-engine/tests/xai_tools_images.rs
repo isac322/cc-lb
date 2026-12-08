@@ -1046,3 +1046,90 @@ async fn xai_image_generation_matrix_pricing_admission_checks_quality_resolution
     assert_eq!(status_ok, StatusCode::OK);
     assert_eq!(dispatch.calls().len(), 1);
 }
+
+#[tokio::test]
+async fn xai_large_benign_conversation_routes_normally_on_oauth_and_multikey_pools() {
+    let ok_response = Bytes::from_static(
+        br#"{"id":"resp_large","model":"grok-4.7","status":"completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+    );
+    let large_17k_input: Vec<serde_json::Value> = (0..17_000)
+        .map(|i| json!({"role": "user", "content": format!("turn-{i}")}))
+        .collect();
+    let large_50k_input: Vec<serde_json::Value> = (0..50_000)
+        .map(|i| json!({"role": "user", "content": format!("msg-{i}")}))
+        .collect();
+
+    // 1. OAuth-only pool (cli-chat-proxy.grok.com)
+    let (lifecycle_oauth, dispatch_oauth) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(1, "xai-cli", UpstreamKind::XaiOauth, None).with_replies(vec![
+                (StatusCode::OK, "application/json", ok_response.clone()),
+                (StatusCode::OK, "application/json", ok_response.clone()),
+            ]),
+        ],
+        Some(Arc::new(InMemoryAffinityStore::default())),
+        None,
+        None,
+    );
+    let (status_17k_oauth, _) = send_xai(
+        &lifecycle_oauth,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "input": large_17k_input}),
+    )
+    .await;
+    assert_eq!(status_17k_oauth, StatusCode::OK);
+
+    let (status_50k_oauth, _) = send_xai(
+        &lifecycle_oauth,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "input": large_50k_input}),
+    )
+    .await;
+    assert_eq!(status_50k_oauth, StatusCode::OK);
+    assert_eq!(dispatch_oauth.calls().len(), 2);
+
+    // 2. Multi-xai_api_key pool (api.x.ai)
+    let (lifecycle_multikey, dispatch_multikey) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(
+                1,
+                "xai-a",
+                UpstreamKind::XaiApiKey,
+                Some("https://api.x.ai/"),
+            )
+            .with_replies(vec![
+                (StatusCode::OK, "application/json", ok_response.clone()),
+                (StatusCode::OK, "application/json", ok_response),
+            ]),
+            ScriptedUpstream::new(
+                2,
+                "xai-b",
+                UpstreamKind::XaiApiKey,
+                Some("https://api.x.ai/"),
+            ),
+        ],
+        Some(Arc::new(InMemoryAffinityStore::default())),
+        None,
+        None,
+    );
+    let (status_17k_multi, _) = send_xai(
+        &lifecycle_multikey,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "input": large_17k_input}),
+    )
+    .await;
+    assert_eq!(status_17k_multi, StatusCode::OK);
+
+    let (status_50k_multi, _) = send_xai(
+        &lifecycle_multikey,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "input": large_50k_input}),
+    )
+    .await;
+    assert_eq!(status_50k_multi, StatusCode::OK);
+    assert_eq!(dispatch_multikey.calls().len(), 2);
+}

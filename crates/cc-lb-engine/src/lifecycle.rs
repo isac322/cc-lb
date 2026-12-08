@@ -2642,13 +2642,19 @@ impl Lifecycle {
                 ));
             }
             let sole_owner = potential_owners[0];
-            if let Some(existing_owner) = target
-                && existing_owner != sole_owner
+            // Soft session hints yield to mandatory single-owner external resource pins;
+            // only an already-bound live connection owner rejects a conflicting resource.
+            if let (
+                WebSocketTurnOwner::Response(existing_owner)
+                | WebSocketTurnOwner::PrewarmResponse(existing_owner),
+                Some(existing_target),
+            ) = (owner, target)
+                && (existing_owner != sole_owner || existing_target != sole_owner)
             {
                 return Err(WebSocketError::new(
                     409,
                     error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
-                    "provider state belongs to a different upstream",
+                    "connected upstream differs from the xAI external resource owner",
                 ));
             }
             target = Some(sole_owner);
@@ -4262,8 +4268,11 @@ impl Lifecycle {
                 None,
             ));
         }
-        let xai_facts =
-            crate::xai::request::inspect_xai_request(request_capability, body_view.value());
+        let xai_facts = crate::xai::request::inspect_xai_request_with_raw_bytes(
+            request_capability,
+            body_view.value(),
+            Some(ctx.body_bytes.as_ref()),
+        );
         ctx.compat_api_key_only_features = if ctx.codex_backend {
             Vec::new()
         } else {
