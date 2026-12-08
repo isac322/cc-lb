@@ -90,7 +90,7 @@ impl Default for XaiImageRequestFacts {
 }
 
 /// Inspects an already-parsed xAI Responses / Compact / Chat Completions body.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(crate) fn inspect_xai_request(
     capability: ProviderCapability,
     value: Option<&Value>,
@@ -597,5 +597,31 @@ mod tests {
         assert!(facts_hidden.requires_external_resource_owner());
         assert!(facts_hidden.has_external_resource_ref());
         assert!(facts_hidden.requires_api_host());
+
+        // 4. Unicode-escaped `"fil\u0065_id"` hidden past MAX_INSPECT_NODES also fails closed.
+        let mut escaped_items: Vec<Value> = (0..45_000)
+            .map(|i| json!({"role": "user", "content": [{"type": "input_text", "text": i}]}))
+            .collect();
+        escaped_items.push(json!("__ESCAPE_MARKER__"));
+        let escaped_raw = serde_json::to_string(&json!({
+            "model": "grok-4.7",
+            "input": escaped_items,
+        }))
+        .unwrap()
+        .replace(
+            r#""__ESCAPE_MARKER__""#,
+            r#"{"type":"input_file","fil\u0065_id":"file_esc"}"#,
+        )
+        .into_bytes();
+        let escaped_value: Value = serde_json::from_slice(&escaped_raw).unwrap();
+        let facts_escaped = inspect_xai_request_with_raw_bytes(
+            ProviderCapability::XaiResponses,
+            Some(&escaped_value),
+            Some(&escaped_raw),
+        );
+        assert!(facts_escaped.inspection_budget_exhausted);
+        assert!(facts_escaped.requires_external_resource_owner());
+        assert!(facts_escaped.has_external_resource_ref());
+        assert!(facts_escaped.requires_api_host());
     }
 }

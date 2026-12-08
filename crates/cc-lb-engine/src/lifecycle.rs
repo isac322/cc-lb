@@ -2617,7 +2617,11 @@ impl Lifecycle {
             (WebSocketTurnOwner::None, affinity_id) => affinity_id,
         };
         let mut xai_single_owner = false;
-        let xai_facts = crate::xai::request::inspect_xai_request(capability, Some(body));
+        let xai_facts = crate::xai::request::inspect_xai_request_with_raw_bytes(
+            capability,
+            Some(body),
+            Some(ingress.frame),
+        );
         if capability == ProviderCapability::XaiResponses
             && affinity.is_none()
             && xai_facts.has_external_resource_ref()

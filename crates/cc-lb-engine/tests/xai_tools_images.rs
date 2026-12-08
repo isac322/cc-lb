@@ -367,17 +367,12 @@ fn build_lifecycle(
     (lifecycle, dispatch)
 }
 
-async fn send_xai(
+async fn send_xai_raw(
     lifecycle: &Lifecycle,
     method: &str,
     path: &str,
-    body: Value,
+    bytes: Bytes,
 ) -> (StatusCode, Value) {
-    let bytes = if method == "GET" {
-        Bytes::new()
-    } else {
-        Bytes::from(serde_json::to_vec(&body).unwrap())
-    };
     let mut req = Request::builder()
         .method(method)
         .uri(path)
@@ -392,6 +387,20 @@ async fn send_xai(
     let parsed = serde_json::from_slice(&raw)
         .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&raw).into_owned()}));
     (status, parsed)
+}
+
+async fn send_xai(
+    lifecycle: &Lifecycle,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> (StatusCode, Value) {
+    let bytes = if method == "GET" {
+        Bytes::new()
+    } else {
+        Bytes::from(serde_json::to_vec(&body).unwrap())
+    };
+    send_xai_raw(lifecycle, method, path, bytes).await
 }
 
 #[tokio::test]
@@ -1055,8 +1064,10 @@ async fn xai_large_benign_conversation_routes_normally_on_oauth_and_multikey_poo
     let large_17k_input: Vec<serde_json::Value> = (0..17_000)
         .map(|i| json!({"role": "user", "content": format!("turn-{i}")}))
         .collect();
-    let large_50k_input: Vec<serde_json::Value> = (0..50_000)
-        .map(|i| json!({"role": "user", "content": format!("msg-{i}")}))
+    // 45,000 structured items yield >135,000 container nodes (> MAX_INSPECT_NODES = 131_072),
+    // exercising the HTTP raw-byte fallback proof.
+    let large_structured_input: Vec<serde_json::Value> = (0..45_000)
+        .map(|i| json!({"role": "user", "content": [{"type": "input_text", "text": i}]}))
         .collect();
 
     // 1. OAuth-only pool (cli-chat-proxy.grok.com)
@@ -1080,17 +1091,17 @@ async fn xai_large_benign_conversation_routes_normally_on_oauth_and_multikey_poo
     .await;
     assert_eq!(status_17k_oauth, StatusCode::OK);
 
-    let (status_50k_oauth, _) = send_xai(
+    let (status_135k_oauth, _) = send_xai(
         &lifecycle_oauth,
         "POST",
         "/v1/responses",
-        json!({"model": "grok-4.7", "input": large_50k_input}),
+        json!({"model": "grok-4.7", "input": large_structured_input}),
     )
     .await;
-    assert_eq!(status_50k_oauth, StatusCode::OK);
+    assert_eq!(status_135k_oauth, StatusCode::OK);
     assert_eq!(dispatch_oauth.calls().len(), 2);
 
-    // 2. Multi-xai_api_key pool (api.x.ai)
+    // 2. Multi-xai_api_key pool (api.x.ai): benign >131k passes; escaped `fil\u0065_id` fails closed 409.
     let (lifecycle_multikey, dispatch_multikey) = build_lifecycle(
         vec![
             ScriptedUpstream::new(
@@ -1123,13 +1134,40 @@ async fn xai_large_benign_conversation_routes_normally_on_oauth_and_multikey_poo
     .await;
     assert_eq!(status_17k_multi, StatusCode::OK);
 
-    let (status_50k_multi, _) = send_xai(
+    let (status_135k_multi, _) = send_xai(
         &lifecycle_multikey,
         "POST",
         "/v1/responses",
-        json!({"model": "grok-4.7", "input": large_50k_input}),
+        json!({"model": "grok-4.7", "input": large_structured_input}),
     )
     .await;
-    assert_eq!(status_50k_multi, StatusCode::OK);
+    assert_eq!(status_135k_multi, StatusCode::OK);
+    assert_eq!(dispatch_multikey.calls().len(), 2);
+
+    // Raw HTTP body with unicode-escaped `"fil\u0065_id"` past the 131k node budget must fail closed (409).
+    let mut escaped_items = large_structured_input;
+    escaped_items.push(json!("__ESCAPE_MARKER__"));
+    let escaped_raw = serde_json::to_string(&json!({
+        "model": "grok-4.7",
+        "input": escaped_items,
+    }))
+    .unwrap()
+    .replace(
+        r#""__ESCAPE_MARKER__""#,
+        r#"{"type":"input_file","fil\u0065_id":"file_esc"}"#,
+    )
+    .into_bytes();
+    let (status_escaped, escaped_json) = send_xai_raw(
+        &lifecycle_multikey,
+        "POST",
+        "/v1/responses",
+        Bytes::from(escaped_raw),
+    )
+    .await;
+    assert_eq!(status_escaped, StatusCode::CONFLICT);
+    assert_eq!(
+        escaped_json["error"]["code"],
+        "upstream_affinity_unavailable"
+    );
     assert_eq!(dispatch_multikey.calls().len(), 2);
 }
