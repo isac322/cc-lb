@@ -95,7 +95,7 @@ Every handler requires `provider = "anthropic"`, `provider = "openai"`, `provide
 
 ## Build and upload
 
-> Upload requires a `cc-lb` server supporting `cc_lb.plugin.v2` metadata, Filter V3/V4, Shape V2/V3, and matching `WireSchema` fingerprints (`master` commit `708dfdf2` or later; on earlier builds verify supported hook versions and fingerprints first). Servers tagged `cc-lb-v2.2.1` or earlier enforce V1 and reject these uploads.
+> Upload requires a `cc-lb` server supporting `cc_lb.plugin.v2` metadata, Filter V3/V4, Shape V2/V3, and matching `WireSchema` fingerprints (Filter V3 and Shape V2/V3 require `master` commit `708dfdf2` or later; Filter V4 requires a server build or release including Filter V4 support after `708dfdf2`; on earlier builds verify supported hook versions and fingerprints first). Servers tagged `cc-lb-v2.2.1` or earlier enforce V1 and reject these uploads.
 
 ```bash
 cargo build --release --target wasm32-unknown-unknown
