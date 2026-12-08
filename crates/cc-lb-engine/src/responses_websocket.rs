@@ -890,6 +890,7 @@ struct Turn {
     owner_failover_fallback: Option<WsOwnerFailoverFallback>,
     live_failover_candidates: Vec<WebSocketCandidate>,
     suppressed_failover_error: Option<SuppressedFailoverError>,
+    rate_limit_epoch: u64,
 }
 
 impl Turn {
@@ -1645,6 +1646,10 @@ impl ResponsesWebSocketGateway {
                 owner_failover_fallback,
                 live_failover_candidates: Vec::new(),
                 suppressed_failover_error: None,
+                rate_limit_epoch: self
+                    .lifecycle
+                    .upstream_availability()
+                    .current_rate_limit_epoch(),
             },
         );
         if !self.lanes.contains_key(&lane) {
@@ -1894,6 +1899,10 @@ impl ResponsesWebSocketGateway {
                 owner_failover_fallback: None,
                 live_failover_candidates: Vec::new(),
                 suppressed_failover_error: None,
+                rate_limit_epoch: self
+                    .lifecycle
+                    .upstream_availability()
+                    .current_rate_limit_epoch(),
             },
         );
         let lane_state = self.lanes.entry(lane).or_default();
@@ -3060,11 +3069,16 @@ impl ResponsesWebSocketGateway {
     }
 
     pub fn commit_send_attempt(&mut self, turn_id: u64) {
+        let rl_epoch = self
+            .lifecycle
+            .upstream_availability()
+            .current_rate_limit_epoch();
         if let Some(turn) = self.turns.get_mut(&turn_id)
             && !turn.attempted
             && let Some(upstream_id) = turn.upstream_id
         {
             Self::clear_suppressed_failover_error_on_turn(&mut self.used_bytes, turn);
+            turn.rate_limit_epoch = rl_epoch;
             turn.attempted = true;
             turn.attempt_num = turn.attempt_num.saturating_add(1);
             turn.funding_ambiguous = false;
@@ -4720,8 +4734,10 @@ impl ResponsesWebSocketGateway {
                 )
             {
                 turn.output_recorded = true;
+                let rate_limit_epoch = turn.rate_limit_epoch;
                 if let Some(upstream_id) = turn.upstream_id {
-                    self.lifecycle.record_upstream_success(upstream_id);
+                    self.lifecycle
+                        .record_upstream_success_with_epoch(upstream_id, rate_limit_epoch);
                 }
             }
         }
@@ -4791,17 +4807,18 @@ impl ResponsesWebSocketGateway {
                 );
                 if failure.is_none() && matches!(kind, "response.completed" | "response.incomplete")
                 {
-                    let (upstream_id, should_record_success) =
+                    let (upstream_id, should_record_success, rate_limit_epoch) =
                         if let Some(turn) = self.turns.get_mut(&turn_id) {
                             let should = !turn.output_recorded;
                             turn.output_recorded = true;
-                            (turn.upstream_id, should)
+                            (turn.upstream_id, should, turn.rate_limit_epoch)
                         } else {
-                            (None, false)
+                            (None, false, 0)
                         };
                     if let Some(upstream_id) = upstream_id {
                         if should_record_success {
-                            self.lifecycle.record_upstream_success(upstream_id);
+                            self.lifecycle
+                                .record_upstream_success_with_epoch(upstream_id, rate_limit_epoch);
                         }
                         if let Some(turn) = self.turns.get(&turn_id) {
                             if is_xai {
@@ -7044,6 +7061,7 @@ pub(crate) mod tests {
                 owner_failover_fallback: None,
                 live_failover_candidates: Vec::new(),
                 suppressed_failover_error: None,
+                rate_limit_epoch: 0,
             },
         );
         gateway.lanes.insert(
@@ -7756,6 +7774,7 @@ pub(crate) mod tests {
                     owner_failover_fallback: None,
                     live_failover_candidates: Vec::new(),
                     suppressed_failover_error: None,
+                    rate_limit_epoch: 0,
                 },
             );
             gateway.finish_turn(1, None);
@@ -8861,6 +8880,7 @@ pub(crate) mod tests {
             owner_failover_fallback: None,
             live_failover_candidates: Vec::new(),
             suppressed_failover_error: None,
+            rate_limit_epoch: 0,
         }
     }
 
@@ -20595,6 +20615,7 @@ pub(crate) mod tests {
             owner_failover_fallback: None,
             live_failover_candidates: Vec::new(),
             suppressed_failover_error: None,
+            rate_limit_epoch: 0,
         };
         turn2.attempt_num = 1;
         gateway.turns.insert(2, turn2);
@@ -20936,6 +20957,7 @@ pub(crate) mod tests {
                     owner_failover_fallback: None,
                     live_failover_candidates: Vec::new(),
                     suppressed_failover_error: None,
+                    rate_limit_epoch: 0,
                 },
             );
             gateway.lanes.insert(

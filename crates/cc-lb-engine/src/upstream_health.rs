@@ -268,6 +268,7 @@ struct SlotDetail {
     last_reason: HealthDegradationReason,
     demoted_until_ms: u64,
     rate_limited_until_ms: u64,
+    rate_limited_epoch: u64,
     probe_in_flight: bool,
     probe_generation: u64,
     probe_started_at_ms: u64,
@@ -276,6 +277,9 @@ struct SlotDetail {
     last_applied_peer_version: u64,
     local_seq: u64,
     committed_local_seq: u64,
+    dirty_lane_a: bool,
+    dirty_rate_limit: bool,
+    dirty_clear_probe_lease: bool,
     is_suspect: bool,
     is_degraded: bool,
     removed: bool,
@@ -290,6 +294,7 @@ impl Default for SlotDetail {
             last_reason: HealthDegradationReason::None,
             demoted_until_ms: 0,
             rate_limited_until_ms: 0,
+            rate_limited_epoch: 0,
             probe_in_flight: false,
             probe_generation: 0,
             probe_started_at_ms: 0,
@@ -298,6 +303,9 @@ impl Default for SlotDetail {
             last_applied_peer_version: 0,
             local_seq: 0,
             committed_local_seq: 0,
+            dirty_lane_a: false,
+            dirty_rate_limit: false,
+            dirty_clear_probe_lease: false,
             is_suspect: false,
             is_degraded: false,
             removed: false,
@@ -354,6 +362,7 @@ pub struct UpstreamAvailability {
     cluster_probe_lease_active: AtomicBool,
     suspect_count: AtomicUsize,
     degraded_count: AtomicUsize,
+    rate_limit_epoch: AtomicU64,
     slots: ArcSwap<HealthSlotTable>,
     slots_write: Mutex<()>,
     rng: Mutex<StdRng>,
@@ -384,6 +393,7 @@ pub struct ProbeGuard {
     availability: Arc<UpstreamAvailability>,
     slot: Arc<UpstreamHealthSlot>,
     generation: u64,
+    rate_limit_epoch: u64,
     completed: bool,
 }
 
@@ -395,7 +405,7 @@ impl ProbeGuard {
     pub fn record_success(mut self) {
         self.completed = true;
         self.availability
-            .finish_probe_success(&self.slot, self.generation);
+            .finish_probe_success(&self.slot, self.generation, self.rate_limit_epoch);
     }
 
     pub fn record_overload(
@@ -428,6 +438,7 @@ impl UpstreamAvailability {
             cluster_probe_lease_active: AtomicBool::new(false),
             suspect_count: AtomicUsize::new(0),
             degraded_count: AtomicUsize::new(0),
+            rate_limit_epoch: AtomicU64::new(0),
             slots: ArcSwap::from_pointee(Box::new([])),
             slots_write: Mutex::new(()),
             rng: Mutex::new(rand::make_rng()),
@@ -462,6 +473,52 @@ impl UpstreamAvailability {
 
     pub fn clock(&self) -> &ClockHandle {
         &self.clock
+    }
+
+    /// Monotonic token bumped whenever any upstream receives a newer Lane B rate-limit cooldown.
+    /// Callers capture this before dispatching a request so an already-in-flight success cannot
+    /// erase a 429 recorded concurrently after the healthy request started.
+    pub fn current_rate_limit_epoch(&self) -> u64 {
+        self.rate_limit_epoch.load(Ordering::Acquire)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn build_transition_locked(
+        &self,
+        upstream_id: Uuid,
+        detail: &mut SlotDetail,
+        now_ms: u64,
+        reason: HealthDegradationReason,
+        update_lane_a: bool,
+        update_rate_limit: bool,
+        clear_probe_lease: bool,
+    ) -> UpstreamHealthTransition {
+        detail.dirty_lane_a |= update_lane_a;
+        detail.dirty_rate_limit |= update_rate_limit;
+        detail.dirty_clear_probe_lease |= clear_probe_lease;
+        detail.local_seq = detail.local_seq.saturating_add(1);
+        let transition_reason = if update_lane_a || !detail.dirty_lane_a {
+            reason
+        } else {
+            detail.last_reason
+        };
+        UpstreamHealthTransition {
+            upstream_id,
+            local_seq: detail.local_seq,
+            lane_a_state: detail.lane_a,
+            demoted_remaining_ms: match detail.lane_a {
+                LaneAState::Healthy => 0,
+                LaneAState::Demoted | LaneAState::HalfOpen => {
+                    detail.demoted_until_ms.saturating_sub(now_ms)
+                }
+            },
+            rate_limited_remaining_ms: detail.rate_limited_until_ms.saturating_sub(now_ms),
+            failure_streak: detail.failure_streak,
+            reason: transition_reason,
+            clear_probe_lease: detail.dirty_clear_probe_lease,
+            update_lane_a: detail.dirty_lane_a,
+            update_rate_limit: detail.dirty_rate_limit,
+        }
     }
 
     pub fn replica_id(&self) -> &str {
@@ -656,6 +713,7 @@ impl UpstreamAvailability {
         }
         let slot = self.lookup_slot(upstream_id)?;
         let now_ms = self.now_ms();
+        let rate_limit_epoch = self.rate_limit_epoch.load(Ordering::Acquire);
         let cluster_lease_active = self.cluster_probe_lease_active.load(Ordering::Acquire);
         let (generation, metric_change) = {
             let mut detail = slot.detail.lock().unwrap_or_else(|e| e.into_inner());
@@ -708,6 +766,7 @@ impl UpstreamAvailability {
             availability: Arc::clone(self),
             slot,
             generation,
+            rate_limit_epoch,
             completed: false,
         })
     }
@@ -718,7 +777,12 @@ impl UpstreamAvailability {
             .saturating_mul(6)
     }
 
-    fn finish_probe_success(&self, slot: &UpstreamHealthSlot, generation: u64) {
+    fn finish_probe_success(
+        &self,
+        slot: &UpstreamHealthSlot,
+        generation: u64,
+        observed_rl_epoch: u64,
+    ) {
         let now_ms = self.now_ms();
         let (transition_event, metric_change) = {
             let mut detail = slot.detail.lock().unwrap_or_else(|e| e.into_inner());
@@ -730,10 +794,16 @@ impl UpstreamAvailability {
             }
             let prev = detail.lane_a;
             let prev_reason = detail.last_reason;
+            let was_rate_limited = detail.rate_limited_until_ms > 0;
+            let cleared_rate_limit = was_rate_limited
+                && (now_ms >= detail.rate_limited_until_ms
+                    || observed_rl_epoch >= detail.rate_limited_epoch);
             detail.probe_in_flight = false;
             detail.lane_a = LaneAState::Healthy;
             detail.demoted_until_ms = 0;
-            detail.rate_limited_until_ms = 0;
+            if cleared_rate_limit {
+                detail.rate_limited_until_ms = 0;
+            }
             detail.local_probe_lease_until_ms = 0;
             detail.remote_probe_lease_until_ms = 0;
             detail.cusum = self.warm_start_cusum();
@@ -741,23 +811,17 @@ impl UpstreamAvailability {
                 detail.failure_streak = 0;
                 detail.last_reason = HealthDegradationReason::None;
             }
-            detail.local_seq = detail.local_seq.saturating_add(1);
+            let event = self.build_transition_locked(
+                slot.upstream_id,
+                &mut detail,
+                now_ms,
+                HealthDegradationReason::None,
+                true,
+                cleared_rate_limit,
+                true,
+            );
             self.sync_slot_locked(slot, &mut detail, now_ms);
-            (
-                Some(UpstreamHealthTransition {
-                    upstream_id: slot.upstream_id,
-                    local_seq: detail.local_seq,
-                    lane_a_state: LaneAState::Healthy,
-                    demoted_remaining_ms: 0,
-                    rate_limited_remaining_ms: 0,
-                    failure_streak: detail.failure_streak,
-                    reason: HealthDegradationReason::None,
-                    clear_probe_lease: true,
-                    update_lane_a: true,
-                    update_rate_limit: true,
-                }),
-                Some((prev, LaneAState::Healthy, prev_reason)),
-            )
+            (Some(event), Some((prev, LaneAState::Healthy, prev_reason)))
         };
 
         if let Some((from, to, reason)) = metric_change {
@@ -794,23 +858,17 @@ impl UpstreamAvailability {
             detail.remote_probe_lease_until_ms = 0;
             let cooldown_ms = self.compute_cooldown_ms(detail.failure_streak, retry_after);
             detail.demoted_until_ms = now_ms.saturating_add(cooldown_ms);
-            detail.local_seq = detail.local_seq.saturating_add(1);
+            let event = self.build_transition_locked(
+                slot.upstream_id,
+                &mut detail,
+                now_ms,
+                reason,
+                true,
+                false,
+                true,
+            );
             self.sync_slot_locked(slot, &mut detail, now_ms);
-            (
-                Some(UpstreamHealthTransition {
-                    upstream_id: slot.upstream_id,
-                    local_seq: detail.local_seq,
-                    lane_a_state: LaneAState::Demoted,
-                    demoted_remaining_ms: detail.demoted_until_ms.saturating_sub(now_ms),
-                    rate_limited_remaining_ms: detail.rate_limited_until_ms.saturating_sub(now_ms),
-                    failure_streak: detail.failure_streak,
-                    reason,
-                    clear_probe_lease: true,
-                    update_lane_a: true,
-                    update_rate_limit: false,
-                }),
-                Some((prev, LaneAState::Demoted, reason)),
-            )
+            (Some(event), Some((prev, LaneAState::Demoted, reason)))
         };
 
         if let Some((from, to, reason)) = metric_change {
@@ -845,21 +903,16 @@ impl UpstreamAvailability {
                     detail.last_reason,
                 ));
                 if had_local_lease {
-                    detail.local_seq = detail.local_seq.saturating_add(1);
-                    transition_event = Some(UpstreamHealthTransition {
-                        upstream_id: slot.upstream_id,
-                        local_seq: detail.local_seq,
-                        lane_a_state: LaneAState::Demoted,
-                        demoted_remaining_ms: detail.demoted_until_ms.saturating_sub(now_ms),
-                        rate_limited_remaining_ms: detail
-                            .rate_limited_until_ms
-                            .saturating_sub(now_ms),
-                        failure_streak: detail.failure_streak,
-                        reason: detail.last_reason,
-                        clear_probe_lease: true,
-                        update_lane_a: true,
-                        update_rate_limit: false,
-                    });
+                    let reason = detail.last_reason;
+                    transition_event = Some(self.build_transition_locked(
+                        slot.upstream_id,
+                        &mut detail,
+                        now_ms,
+                        reason,
+                        true,
+                        false,
+                        true,
+                    ));
                 }
             }
             self.sync_slot_locked(slot, &mut detail, now_ms);
@@ -906,22 +959,16 @@ impl UpstreamAvailability {
                         let cooldown_ms =
                             self.compute_cooldown_ms(detail.failure_streak, retry_after);
                         detail.demoted_until_ms = now_ms.saturating_add(cooldown_ms);
-                        detail.local_seq = detail.local_seq.saturating_add(1);
                         metric_change = Some((prev, LaneAState::Demoted, reason));
-                        transition_event = Some(UpstreamHealthTransition {
+                        transition_event = Some(self.build_transition_locked(
                             upstream_id,
-                            local_seq: detail.local_seq,
-                            lane_a_state: LaneAState::Demoted,
-                            demoted_remaining_ms: cooldown_ms,
-                            rate_limited_remaining_ms: detail
-                                .rate_limited_until_ms
-                                .saturating_sub(now_ms),
-                            failure_streak: detail.failure_streak,
+                            &mut detail,
+                            now_ms,
                             reason,
-                            clear_probe_lease: false,
-                            update_lane_a: true,
-                            update_rate_limit: false,
-                        });
+                            true,
+                            false,
+                            false,
+                        ));
                     }
                 }
                 LaneAState::HalfOpen => {
@@ -936,22 +983,16 @@ impl UpstreamAvailability {
                     detail.remote_probe_lease_until_ms = 0;
                     let cooldown_ms = self.compute_cooldown_ms(detail.failure_streak, retry_after);
                     detail.demoted_until_ms = now_ms.saturating_add(cooldown_ms);
-                    detail.local_seq = detail.local_seq.saturating_add(1);
                     metric_change = Some((prev, LaneAState::Demoted, reason));
-                    transition_event = Some(UpstreamHealthTransition {
+                    transition_event = Some(self.build_transition_locked(
                         upstream_id,
-                        local_seq: detail.local_seq,
-                        lane_a_state: LaneAState::Demoted,
-                        demoted_remaining_ms: cooldown_ms,
-                        rate_limited_remaining_ms: detail
-                            .rate_limited_until_ms
-                            .saturating_sub(now_ms),
-                        failure_streak: detail.failure_streak,
+                        &mut detail,
+                        now_ms,
                         reason,
-                        clear_probe_lease: true,
-                        update_lane_a: true,
-                        update_rate_limit: false,
-                    });
+                        true,
+                        false,
+                        true,
+                    ));
                 }
                 LaneAState::Demoted => {
                     detail.cusum = threshold;
@@ -962,21 +1003,15 @@ impl UpstreamAvailability {
                         let cooldown_ms =
                             self.compute_cooldown_ms(detail.failure_streak, retry_after);
                         detail.demoted_until_ms = now_ms.saturating_add(cooldown_ms);
-                        detail.local_seq = detail.local_seq.saturating_add(1);
-                        transition_event = Some(UpstreamHealthTransition {
+                        transition_event = Some(self.build_transition_locked(
                             upstream_id,
-                            local_seq: detail.local_seq,
-                            lane_a_state: LaneAState::Demoted,
-                            demoted_remaining_ms: cooldown_ms,
-                            rate_limited_remaining_ms: detail
-                                .rate_limited_until_ms
-                                .saturating_sub(now_ms),
-                            failure_streak: detail.failure_streak,
+                            &mut detail,
+                            now_ms,
                             reason,
-                            clear_probe_lease: false,
-                            update_lane_a: true,
-                            update_rate_limit: false,
-                        });
+                            true,
+                            false,
+                            false,
+                        ));
                     } else if let Some(ra) = retry_after {
                         // Active Demoted window: honor larger explicit Retry-After without
                         // inflating failure_streak across a concurrent in-flight burst.
@@ -985,21 +1020,15 @@ impl UpstreamAvailability {
                         let ra_deadline = now_ms.saturating_add(capped_ms);
                         if ra_deadline > detail.demoted_until_ms {
                             detail.demoted_until_ms = ra_deadline;
-                            detail.local_seq = detail.local_seq.saturating_add(1);
-                            transition_event = Some(UpstreamHealthTransition {
+                            transition_event = Some(self.build_transition_locked(
                                 upstream_id,
-                                local_seq: detail.local_seq,
-                                lane_a_state: LaneAState::Demoted,
-                                demoted_remaining_ms: capped_ms,
-                                rate_limited_remaining_ms: detail
-                                    .rate_limited_until_ms
-                                    .saturating_sub(now_ms),
-                                failure_streak: detail.failure_streak,
+                                &mut detail,
+                                now_ms,
                                 reason,
-                                clear_probe_lease: false,
-                                update_lane_a: true,
-                                update_rate_limit: false,
-                            });
+                                true,
+                                false,
+                                false,
+                            ));
                         }
                     }
                 }
@@ -1020,6 +1049,21 @@ impl UpstreamAvailability {
     /// Executes a single `Acquire` atomic load (~1ns) when no upstream has elevated CUSUM or
     /// degradation. Never call this merely on HTTP 200 response headers or WS `response.created`.
     pub fn record_success(&self, upstream_id: Uuid) {
+        self.record_success_inner(upstream_id, None);
+    }
+
+    /// Record real output or successful completion while carrying the `rate_limit_epoch` captured
+    /// before dispatching the attempt, preventing an already-in-flight success from wiping a
+    /// newer concurrent Lane B 429 cooldown.
+    pub fn record_success_with_rate_limit_epoch(
+        &self,
+        upstream_id: Uuid,
+        observed_rate_limit_epoch: u64,
+    ) {
+        self.record_success_inner(upstream_id, Some(observed_rate_limit_epoch));
+    }
+
+    fn record_success_inner(&self, upstream_id: Uuid, observed_rl_epoch: Option<u64>) {
         if self.suspect_count.load(Ordering::Acquire) == 0 {
             return;
         }
@@ -1036,7 +1080,12 @@ impl UpstreamAvailability {
                 return;
             }
             let was_rate_limited = detail.rate_limited_until_ms > 0;
-            detail.rate_limited_until_ms = 0;
+            let cleared_rate_limit = was_rate_limited
+                && (now_ms >= detail.rate_limited_until_ms
+                    || observed_rl_epoch.is_some_and(|epoch| epoch >= detail.rate_limited_epoch));
+            if cleared_rate_limit {
+                detail.rate_limited_until_ms = 0;
+            }
 
             match detail.lane_a {
                 LaneAState::Healthy => {
@@ -1050,20 +1099,16 @@ impl UpstreamAvailability {
                     }
                     let streak_cleared =
                         had_streak && detail.cusum == 0.0 && detail.failure_streak == 0;
-                    if was_rate_limited || streak_cleared {
-                        detail.local_seq = detail.local_seq.saturating_add(1);
-                        transition_event = Some(UpstreamHealthTransition {
+                    if cleared_rate_limit || streak_cleared {
+                        transition_event = Some(self.build_transition_locked(
                             upstream_id,
-                            local_seq: detail.local_seq,
-                            lane_a_state: LaneAState::Healthy,
-                            demoted_remaining_ms: 0,
-                            rate_limited_remaining_ms: 0,
-                            failure_streak: detail.failure_streak,
-                            reason: HealthDegradationReason::None,
-                            clear_probe_lease: false,
-                            update_lane_a: streak_cleared,
-                            update_rate_limit: was_rate_limited,
-                        });
+                            &mut detail,
+                            now_ms,
+                            HealthDegradationReason::None,
+                            streak_cleared,
+                            cleared_rate_limit,
+                            false,
+                        ));
                     }
                 }
                 LaneAState::HalfOpen => {
@@ -1078,20 +1123,16 @@ impl UpstreamAvailability {
                         detail.failure_streak = 0;
                         detail.last_reason = HealthDegradationReason::None;
                     }
-                    detail.local_seq = detail.local_seq.saturating_add(1);
                     metric_change = Some((LaneAState::HalfOpen, LaneAState::Healthy, prev_reason));
-                    transition_event = Some(UpstreamHealthTransition {
+                    transition_event = Some(self.build_transition_locked(
                         upstream_id,
-                        local_seq: detail.local_seq,
-                        lane_a_state: LaneAState::Healthy,
-                        demoted_remaining_ms: 0,
-                        rate_limited_remaining_ms: 0,
-                        failure_streak: detail.failure_streak,
-                        reason: HealthDegradationReason::None,
-                        clear_probe_lease: true,
-                        update_lane_a: true,
-                        update_rate_limit: true,
-                    });
+                        &mut detail,
+                        now_ms,
+                        HealthDegradationReason::None,
+                        true,
+                        cleared_rate_limit,
+                        true,
+                    ));
                 }
                 LaneAState::Demoted => {
                     if now_ms >= detail.demoted_until_ms {
@@ -1106,35 +1147,28 @@ impl UpstreamAvailability {
                             detail.failure_streak = 0;
                             detail.last_reason = HealthDegradationReason::None;
                         }
-                        detail.local_seq = detail.local_seq.saturating_add(1);
                         metric_change =
                             Some((LaneAState::Demoted, LaneAState::Healthy, prev_reason));
-                        transition_event = Some(UpstreamHealthTransition {
+                        transition_event = Some(self.build_transition_locked(
                             upstream_id,
-                            local_seq: detail.local_seq,
-                            lane_a_state: LaneAState::Healthy,
-                            demoted_remaining_ms: 0,
-                            rate_limited_remaining_ms: 0,
-                            failure_streak: detail.failure_streak,
-                            reason: HealthDegradationReason::None,
-                            clear_probe_lease: true,
-                            update_lane_a: true,
-                            update_rate_limit: true,
-                        });
-                    } else if was_rate_limited {
-                        detail.local_seq = detail.local_seq.saturating_add(1);
-                        transition_event = Some(UpstreamHealthTransition {
+                            &mut detail,
+                            now_ms,
+                            HealthDegradationReason::None,
+                            true,
+                            cleared_rate_limit,
+                            true,
+                        ));
+                    } else if cleared_rate_limit {
+                        let reason = detail.last_reason;
+                        transition_event = Some(self.build_transition_locked(
                             upstream_id,
-                            local_seq: detail.local_seq,
-                            lane_a_state: LaneAState::Demoted,
-                            demoted_remaining_ms: detail.demoted_until_ms.saturating_sub(now_ms),
-                            rate_limited_remaining_ms: 0,
-                            failure_streak: detail.failure_streak,
-                            reason: detail.last_reason,
-                            clear_probe_lease: false,
-                            update_lane_a: false,
-                            update_rate_limit: true,
-                        });
+                            &mut detail,
+                            now_ms,
+                            reason,
+                            false,
+                            true,
+                            false,
+                        ));
                     }
                     // Note: while `now_ms < demoted_until_ms`, a lucky in-flight request from a
                     // partial failure wave does NOT prematurely end the active isolation window.
@@ -1164,24 +1198,24 @@ impl UpstreamAvailability {
             if detail.removed {
                 return;
             }
+            detail.rate_limited_epoch = self
+                .rate_limit_epoch
+                .fetch_add(1, Ordering::AcqRel)
+                .wrapping_add(1);
             if until_ms > detail.rate_limited_until_ms {
                 detail.rate_limited_until_ms = until_ms;
                 if detail.last_reason == HealthDegradationReason::None {
                     detail.last_reason = HealthDegradationReason::RateLimit;
                 }
-                detail.local_seq = detail.local_seq.saturating_add(1);
-                transition_event = Some(UpstreamHealthTransition {
+                transition_event = Some(self.build_transition_locked(
                     upstream_id,
-                    local_seq: detail.local_seq,
-                    lane_a_state: detail.lane_a,
-                    demoted_remaining_ms: detail.demoted_until_ms.saturating_sub(now_ms),
-                    rate_limited_remaining_ms: capped_ms,
-                    failure_streak: detail.failure_streak,
-                    reason: HealthDegradationReason::RateLimit,
-                    clear_probe_lease: false,
-                    update_lane_a: false,
-                    update_rate_limit: true,
-                });
+                    &mut detail,
+                    now_ms,
+                    HealthDegradationReason::RateLimit,
+                    false,
+                    true,
+                    false,
+                ));
             }
             self.sync_slot_locked(&slot, &mut detail, now_ms);
         }
@@ -1206,19 +1240,16 @@ impl UpstreamAvailability {
                 return;
             }
             detail.rate_limited_until_ms = 0;
-            detail.local_seq = detail.local_seq.saturating_add(1);
-            let event = UpstreamHealthTransition {
+            let reason = detail.last_reason;
+            let event = self.build_transition_locked(
                 upstream_id,
-                local_seq: detail.local_seq,
-                lane_a_state: detail.lane_a,
-                demoted_remaining_ms: detail.demoted_until_ms.saturating_sub(now_ms),
-                rate_limited_remaining_ms: 0,
-                failure_streak: detail.failure_streak,
-                reason: detail.last_reason,
-                clear_probe_lease: false,
-                update_lane_a: false,
-                update_rate_limit: true,
-            };
+                &mut detail,
+                now_ms,
+                reason,
+                false,
+                true,
+                false,
+            );
             self.sync_slot_locked(&slot, &mut detail, now_ms);
             event
         };
@@ -1284,7 +1315,13 @@ impl UpstreamAvailability {
         if local_seq > detail.committed_local_seq {
             detail.committed_local_seq = local_seq;
         }
-        detail.local_seq <= detail.committed_local_seq
+        let all_committed = detail.local_seq <= detail.committed_local_seq;
+        if all_committed {
+            detail.dirty_lane_a = false;
+            detail.dirty_rate_limit = false;
+            detail.dirty_clear_probe_lease = false;
+        }
+        all_committed
     }
 
     /// Record the peer database version produced by an own-write commit without applying stale
@@ -1376,9 +1413,21 @@ impl UpstreamAvailability {
                         detail.last_reason = snapshot.reason;
                     }
                 }
-                detail.rate_limited_until_ms = detail.rate_limited_until_ms.max(peer_rl_until);
+                if peer_rl_until > detail.rate_limited_until_ms {
+                    detail.rate_limited_until_ms = peer_rl_until;
+                    detail.rate_limited_epoch = self
+                        .rate_limit_epoch
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                }
             } else {
                 detail.demoted_until_ms = peer_demoted_until;
+                if peer_rl_until > now_ms && peer_rl_until > detail.rate_limited_until_ms {
+                    detail.rate_limited_epoch = self
+                        .rate_limit_epoch
+                        .fetch_add(1, Ordering::AcqRel)
+                        .wrapping_add(1);
+                }
                 detail.rate_limited_until_ms = peer_rl_until;
                 detail.failure_streak = snapshot.failure_streak;
                 detail.last_reason = snapshot.reason;
@@ -1970,5 +2019,89 @@ mod tests {
         let heal_seq = events.lock().unwrap().last().unwrap().local_seq;
         assert!(avail.mark_local_seq_committed(id, heal_seq));
         assert_eq!(avail.slot_snapshot(id).unwrap().local_uncommitted_seq, 0);
+    }
+
+    #[test]
+    fn dirty_lane_flags_accumulate_across_uncommitted_local_seq() {
+        struct CollectSink(Arc<Mutex<Vec<UpstreamHealthTransition>>>);
+        impl HealthTransitionSink for CollectSink {
+            fn on_transition(&self, event: UpstreamHealthTransition) {
+                self.0.lock().unwrap().push(event);
+            }
+        }
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let clock = Arc::new(TestClock::new());
+        let avail = Arc::new(
+            UpstreamAvailability::new(
+                UpstreamHealthConfig {
+                    failures_to_open: 2,
+                    half_open_after: Duration::from_secs(10),
+                    ..Default::default()
+                },
+                clock,
+            )
+            .with_rng_seed(11),
+        );
+        avail.set_transition_sink(Some(Arc::new(CollectSink(Arc::clone(&events)))));
+
+        let id = Uuid::new_v4();
+        avail.record_overload(id, None, HealthDegradationReason::Overload);
+        avail.record_overload(id, None, HealthDegradationReason::Overload);
+        avail.record_rate_limit(id, Duration::from_secs(30));
+
+        let guard = events.lock().unwrap();
+        assert_eq!(guard.len(), 2);
+        let first = &guard[0];
+        let second = &guard[1];
+        assert!(second.local_seq > first.local_seq);
+        assert!(second.update_lane_a);
+        assert!(second.update_rate_limit);
+        assert_eq!(second.lane_a_state, LaneAState::Demoted);
+        assert_eq!(second.reason, HealthDegradationReason::Overload);
+        let second_seq = second.local_seq;
+        drop(guard);
+
+        assert!(avail.mark_local_seq_committed(id, second_seq));
+        events.lock().unwrap().clear();
+
+        avail.record_rate_limit(id, Duration::from_secs(45));
+        let guard = events.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert!(!guard[0].update_lane_a);
+        assert!(guard[0].update_rate_limit);
+    }
+
+    #[test]
+    fn in_flight_success_before_429_does_not_clear_active_rate_limit() {
+        let clock = Arc::new(TestClock::new());
+        let avail = UpstreamAvailability::new(
+            UpstreamHealthConfig {
+                failures_to_open: 2,
+                ..Default::default()
+            },
+            clock.clone(),
+        );
+        let id = Uuid::new_v4();
+
+        // Request A starts cleanly before the 429 occurs.
+        let epoch_before = avail.current_rate_limit_epoch();
+
+        // Request B triggers a 429 rate-limit cooldown.
+        avail.record_rate_limit(id, Duration::from_secs(30));
+        let epoch_after = avail.current_rate_limit_epoch();
+        assert!(epoch_after > epoch_before);
+        assert!(avail.is_rate_limited(id));
+
+        // Request A finishes successfully with stale epoch_before -> cooldown must stay active.
+        avail.record_success_with_rate_limit_epoch(id, epoch_before);
+        assert!(
+            avail.is_rate_limited(id),
+            "already-in-flight success must not clear a newer concurrent 429 cooldown"
+        );
+
+        // Request C (which started after the 429) succeeds -> clears active cooldown.
+        avail.record_success_with_rate_limit_epoch(id, epoch_after);
+        assert!(!avail.is_rate_limited(id));
     }
 }

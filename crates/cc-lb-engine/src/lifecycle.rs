@@ -580,6 +580,15 @@ impl Lifecycle {
         self.availability.record_success(upstream_id);
     }
 
+    pub fn record_upstream_success_with_epoch(
+        &self,
+        upstream_id: Uuid,
+        observed_rate_limit_epoch: u64,
+    ) {
+        self.availability
+            .record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
+    }
+
     pub(crate) fn is_upstream_degraded_or_rate_limited(
         &self,
         upstream_id: Uuid,
@@ -612,11 +621,13 @@ impl Lifecycle {
         &self,
         upstream_id: Uuid,
         probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
+        observed_rate_limit_epoch: u64,
     ) {
         if let Some(guard) = probe_guard.take() {
             guard.record_success();
         } else {
-            self.availability.record_success(upstream_id);
+            self.availability
+                .record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
         }
     }
 
@@ -5574,6 +5585,7 @@ impl Lifecycle {
             dispatch_unix_secs,
             signer,
             attempt_probe_guard,
+            attempt_rl_epoch,
             pre_output_timing,
         ) = 'attempts: loop {
             fanout_responses = None;
@@ -5581,6 +5593,7 @@ impl Lifecycle {
             let mut pre_output_timing: Option<compat_response::CompatBodyTiming> = None;
             let mut attempt_probe_guard =
                 self.availability.try_begin_probe(routed.route.upstream_id);
+            let attempt_rl_epoch = self.availability.current_rate_limit_epoch();
             // A failed-over upstream is announced before its signer is built,
             // so a terminal failure here never reports the previous upstream's
             // response status or timings under the new route.
@@ -6047,6 +6060,7 @@ impl Lifecycle {
                         dispatch_unix_secs,
                         signer,
                         attempt_probe_guard,
+                        attempt_rl_epoch,
                         None,
                     );
                 };
@@ -6875,6 +6889,7 @@ impl Lifecycle {
                 dispatch_unix_secs,
                 signer,
                 attempt_probe_guard,
+                attempt_rl_epoch,
                 pre_output_timing,
             );
         };
@@ -7096,6 +7111,7 @@ impl Lifecycle {
                 dispatch_started,
                 dispatch_unix_secs,
                 attempt_probe_guard,
+                attempt_rl_epoch,
                 pre_output_timing,
                 overload_already_recorded,
             )
@@ -7371,6 +7387,7 @@ impl Lifecycle {
         dispatch_started: Instant,
         dispatch_unix_secs: u64,
         mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
+        attempt_rl_epoch: u64,
         mut pre_output_timing: Option<compat_response::CompatBodyTiming>,
         overload_already_recorded: bool,
     ) -> Response<Body> {
@@ -7574,6 +7591,7 @@ impl Lifecycle {
                 dispatch_started,
                 dispatch_unix_secs,
                 probe_guard,
+                attempt_rl_epoch,
                 overload_already_recorded,
             );
             self.attach_limit_headers(&mut response, active_limit.as_ref(), provider);
@@ -8366,6 +8384,7 @@ impl Lifecycle {
                 self.finish_attempt_success(
                     response_affinity_context.upstream_id,
                     &mut probe_guard,
+                    attempt_rl_epoch,
                 );
             }
         }
@@ -9410,6 +9429,7 @@ impl Lifecycle {
         dispatch_started: Instant,
         dispatch_unix_secs: u64,
         mut probe_guard: Option<crate::upstream_health::ProbeGuard>,
+        attempt_rl_epoch: u64,
         overload_already_recorded: bool,
     ) -> Response<Body> {
         let (mut parts, mut body) = response.into_parts();
@@ -10240,6 +10260,7 @@ impl Lifecycle {
                                         health_upstream_id,
                                         &mut probe_guard,
                                         &mut health_recorded,
+                                        attempt_rl_epoch,
                                     );
                                 }
                                 if !downstream_drop_guard.has_abnormal_stop()
@@ -11450,6 +11471,7 @@ impl Lifecycle {
                                     health_upstream_id,
                                     &mut probe_guard,
                                     &mut health_recorded,
+                                    attempt_rl_epoch,
                                 );
                             }
                             if !downstream_drop_guard.has_abnormal_stop()
@@ -12081,6 +12103,7 @@ impl Lifecycle {
                         health_upstream_id,
                         &mut probe_guard,
                         &mut health_recorded,
+                        attempt_rl_epoch,
                     );
                 }
             }
@@ -12469,6 +12492,7 @@ fn finish_stream_success(
     upstream_id: Uuid,
     probe_guard: &mut Option<crate::upstream_health::ProbeGuard>,
     health_recorded: &mut bool,
+    observed_rate_limit_epoch: u64,
 ) {
     if *health_recorded {
         return;
@@ -12477,7 +12501,7 @@ fn finish_stream_success(
     if let Some(guard) = probe_guard.take() {
         guard.record_success();
     } else {
-        availability.record_success(upstream_id);
+        availability.record_success_with_rate_limit_epoch(upstream_id, observed_rate_limit_epoch);
     }
 }
 

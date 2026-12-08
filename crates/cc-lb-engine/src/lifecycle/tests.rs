@@ -2861,6 +2861,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         dispatch_started,
         dispatch_unix_secs,
         None,
+        0,
         false,
     );
     let mut body = response.into_body();
@@ -2904,6 +2905,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
             dispatch_started,
             dispatch_unix_secs,
             None,
+            0,
             None,
             false,
         )

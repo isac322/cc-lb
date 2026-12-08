@@ -48,7 +48,55 @@ pub(crate) fn to_upsert(transition: &UpstreamHealthTransition) -> UpstreamHealth
 
 /// Non-blocking transition sink that coalesces rapid state transitions per upstream ID and
 /// notifies the background storage writer without blocking the proxy request path.
-pub type PendingTransitions = Arc<Mutex<HashMap<Uuid, UpstreamHealthTransition>>>;
+#[derive(Default)]
+pub struct PendingTransitionQueue {
+    pending: HashMap<Uuid, UpstreamHealthTransition>,
+    flushed_seq: HashMap<Uuid, u64>,
+}
+
+impl PendingTransitionQueue {
+    pub fn enqueue(&mut self, mut event: UpstreamHealthTransition) -> bool {
+        let flushed = self
+            .flushed_seq
+            .get(&event.upstream_id)
+            .copied()
+            .unwrap_or(0);
+        if event.local_seq <= flushed {
+            return false;
+        }
+        match self.pending.get_mut(&event.upstream_id) {
+            Some(existing) if event.local_seq <= existing.local_seq => {
+                existing.update_lane_a |= event.update_lane_a;
+                existing.update_rate_limit |= event.update_rate_limit;
+                existing.clear_probe_lease |= event.clear_probe_lease;
+            }
+            Some(existing) => {
+                event.update_lane_a |= existing.update_lane_a;
+                event.update_rate_limit |= existing.update_rate_limit;
+                event.clear_probe_lease |= existing.clear_probe_lease;
+                *existing = event;
+            }
+            None => {
+                self.pending.insert(event.upstream_id, event);
+            }
+        }
+        true
+    }
+
+    pub fn record_flushed(&mut self, upstream_id: Uuid, local_seq: u64) {
+        let entry = self.flushed_seq.entry(upstream_id).or_insert(0);
+        *entry = (*entry).max(local_seq);
+    }
+
+    pub fn take_batch(&mut self) -> HashMap<Uuid, UpstreamHealthTransition> {
+        std::mem::take(&mut self.pending)
+            .into_iter()
+            .filter(|(id, t)| t.local_seq > self.flushed_seq.get(id).copied().unwrap_or(0))
+            .collect()
+    }
+}
+
+pub type PendingTransitions = Arc<Mutex<PendingTransitionQueue>>;
 
 pub struct SyncHealthTransitionSink {
     pending: PendingTransitions,
@@ -57,7 +105,7 @@ pub struct SyncHealthTransitionSink {
 
 impl SyncHealthTransitionSink {
     pub fn new() -> (Arc<Self>, PendingTransitions, Arc<Notify>) {
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(Mutex::new(PendingTransitionQueue::default()));
         let notify = Arc::new(Notify::new());
         let sink = Arc::new(Self {
             pending: Arc::clone(&pending),
@@ -68,17 +116,14 @@ impl SyncHealthTransitionSink {
 }
 
 impl HealthTransitionSink for SyncHealthTransitionSink {
-    fn on_transition(&self, mut event: UpstreamHealthTransition) {
-        {
-            let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(prev) = map.get(&event.upstream_id) {
-                event.update_lane_a |= prev.update_lane_a;
-                event.update_rate_limit |= prev.update_rate_limit;
-                event.clear_probe_lease |= prev.clear_probe_lease;
-            }
-            map.insert(event.upstream_id, event);
+    fn on_transition(&self, event: UpstreamHealthTransition) {
+        let enqueued = {
+            let mut queue = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            queue.enqueue(event)
+        };
+        if enqueued {
+            self.notify.notify_one();
         }
-        self.notify.notify_one();
     }
 }
 
@@ -148,17 +193,21 @@ pub async fn hydrate_from_store(
 async fn flush_pending_batch(
     availability: &UpstreamAvailability,
     store: &dyn UpstreamHealthStateStore,
-    pending: &Mutex<HashMap<Uuid, UpstreamHealthTransition>>,
+    pending: &PendingTransitions,
 ) -> bool {
     let batch = {
-        let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-        std::mem::take(&mut *guard)
+        let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+        queue.take_batch()
     };
     let mut any_failed = false;
     for (upstream_id, transition) in batch {
         let upsert = to_upsert(&transition);
         match store.upsert_upstream_health(&upsert).await {
             Ok(snapshot) => {
+                {
+                    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    queue.record_flushed(upstream_id, transition.local_seq);
+                }
                 let all_committed =
                     availability.mark_local_seq_committed(upstream_id, transition.local_seq);
                 if all_committed {
@@ -169,16 +218,9 @@ async fn flush_pending_batch(
             }
             Err(error) => {
                 any_failed = true;
-                let mut guard = pending.lock().unwrap_or_else(|e| e.into_inner());
-                match guard.get_mut(&upstream_id) {
-                    Some(newer) => {
-                        newer.update_lane_a |= transition.update_lane_a;
-                        newer.update_rate_limit |= transition.update_rate_limit;
-                        newer.clear_probe_lease |= transition.clear_probe_lease;
-                    }
-                    None => {
-                        guard.insert(upstream_id, transition);
-                    }
+                {
+                    let mut queue = pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let _ = queue.enqueue(transition);
                 }
                 tracing::warn!(
                     upstream_id = %upstream_id,
@@ -194,7 +236,7 @@ async fn flush_pending_batch(
 async fn run_coalescing_writer_task(
     availability: Arc<UpstreamAvailability>,
     storage: Arc<dyn Storage>,
-    pending: Arc<Mutex<HashMap<Uuid, UpstreamHealthTransition>>>,
+    pending: PendingTransitions,
     notify: Arc<Notify>,
     cancel: CancellationToken,
 ) {
@@ -233,10 +275,8 @@ async fn run_notifier_listener_task(
     storage: Arc<dyn Storage>,
     cancel: CancellationToken,
 ) {
-    hydrate_from_store(&availability, &*storage).await;
-    let mut last_epoch = storage
-        .connection_state()
-        .and_then(|state| state.current_epoch());
+    let mut hydrated = false;
+    let mut last_epoch = None;
 
     loop {
         if cancel.is_cancelled() {
@@ -259,7 +299,8 @@ async fn run_notifier_listener_task(
         let current_epoch = storage
             .connection_state()
             .and_then(|state| state.current_epoch());
-        if current_epoch != last_epoch {
+        if !hydrated || current_epoch != last_epoch {
+            hydrated = true;
             last_epoch = current_epoch;
             hydrate_from_store(&availability, &*storage).await;
         }
@@ -369,5 +410,73 @@ async fn run_probe_lease_task(
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cc_lb_engine::upstream_health::{HealthDegradationReason, LaneAState};
+
+    #[test]
+    fn pending_queue_preserves_newer_local_seq_and_merges_flags_on_reverse_delivery() {
+        let (sink, pending, _notify) = SyncHealthTransitionSink::new();
+        let id = Uuid::new_v4();
+
+        // seq=2 (e.g. Healthy recovery with update_rate_limit) arrives before older seq=1 (Demoted with update_lane_a).
+        sink.on_transition(UpstreamHealthTransition {
+            upstream_id: id,
+            local_seq: 2,
+            lane_a_state: LaneAState::Healthy,
+            demoted_remaining_ms: 0,
+            rate_limited_remaining_ms: 0,
+            failure_streak: 0,
+            reason: HealthDegradationReason::None,
+            clear_probe_lease: false,
+            update_lane_a: false,
+            update_rate_limit: true,
+        });
+        sink.on_transition(UpstreamHealthTransition {
+            upstream_id: id,
+            local_seq: 1,
+            lane_a_state: LaneAState::Demoted,
+            demoted_remaining_ms: 10_000,
+            rate_limited_remaining_ms: 0,
+            failure_streak: 1,
+            reason: HealthDegradationReason::Overload,
+            clear_probe_lease: true,
+            update_lane_a: true,
+            update_rate_limit: false,
+        });
+
+        let mut queue = pending.lock().unwrap();
+        let batch = queue.take_batch();
+        let merged = batch.get(&id).expect("queued transition present");
+        assert_eq!(
+            merged.local_seq, 2,
+            "older seq must never overwrite newer seq"
+        );
+        assert_eq!(merged.lane_a_state, LaneAState::Healthy);
+        assert!(
+            merged.update_lane_a,
+            "dirty flags from older seq must merge"
+        );
+        assert!(merged.update_rate_limit);
+        assert!(merged.clear_probe_lease);
+
+        // Once seq=2 is flushed, a straggler seq=1 or seq=2 delivery is ignored.
+        queue.record_flushed(id, merged.local_seq);
+        assert!(!queue.enqueue(UpstreamHealthTransition {
+            upstream_id: id,
+            local_seq: 1,
+            lane_a_state: LaneAState::Demoted,
+            demoted_remaining_ms: 5_000,
+            rate_limited_remaining_ms: 0,
+            failure_streak: 1,
+            reason: HealthDegradationReason::Overload,
+            clear_probe_lease: false,
+            update_lane_a: true,
+            update_rate_limit: false,
+        }));
     }
 }
