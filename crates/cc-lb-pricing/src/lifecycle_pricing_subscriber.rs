@@ -104,6 +104,10 @@ struct Partial {
     cache_write_evidence: Option<cc_lb_request_log::RequestCacheEvidence>,
     pricing_slices: Vec<cc_lb_lifecycle::UsagePricingSlice>,
     provider_cost_usd_ticks: Option<u64>,
+    num_server_side_tools_used: Option<u64>,
+    num_sources_used: Option<u64>,
+    server_side_tool_usage: Option<std::collections::BTreeMap<String, u64>>,
+    prefer_provider_cost_when_zero_token: bool,
     usage_seen: bool,
 }
 
@@ -348,6 +352,11 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.service_tier = usage.service_tier;
             partial.pricing_slices = usage.pricing_slices;
             partial.provider_cost_usd_ticks = usage.provider_cost_usd_ticks;
+            partial.num_server_side_tools_used = usage.num_server_side_tools_used;
+            partial.num_sources_used = usage.num_sources_used;
+            partial.server_side_tool_usage = usage.server_side_tool_usage;
+            partial.prefer_provider_cost_when_zero_token =
+                usage.prefer_provider_cost_when_zero_token;
             partial.usage_seen = true;
         }
         LifecycleEvent::StreamCompleted { result, .. } => match result {
@@ -369,6 +378,11 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     partial.service_tier = success.usage.service_tier;
                     partial.pricing_slices = success.usage.pricing_slices;
                     partial.provider_cost_usd_ticks = success.usage.provider_cost_usd_ticks;
+                    partial.num_server_side_tools_used = success.usage.num_server_side_tools_used;
+                    partial.num_sources_used = success.usage.num_sources_used;
+                    partial.server_side_tool_usage = success.usage.server_side_tool_usage;
+                    partial.prefer_provider_cost_when_zero_token =
+                        success.usage.prefer_provider_cost_when_zero_token;
                     partial.usage_seen = true;
                 }
             }
@@ -410,6 +424,10 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         service_tier: partial.service_tier.clone(),
         pricing_slices: partial.pricing_slices.clone(),
         provider_cost_usd_ticks: partial.provider_cost_usd_ticks,
+        num_server_side_tools_used: partial.num_server_side_tools_used,
+        num_sources_used: partial.num_sources_used,
+        server_side_tool_usage: partial.server_side_tool_usage.clone(),
+        prefer_provider_cost_when_zero_token: partial.prefer_provider_cost_when_zero_token,
         ..cc_lb_lifecycle::UsageSnapshot::default()
     };
     let breakdown = crate::compute_usage_snapshot_cost_with_context(
@@ -1165,5 +1183,76 @@ mod tests {
             compute_cost(&partial),
             Some(cc_lb_request_log::CostBreakdown::default())
         );
+    }
+
+    #[test]
+    fn xai_server_side_tools_and_images_propagate_to_subscriber_pricing() {
+        let _guard = crate::GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::global_catalog().current();
+        let mut models = HashMap::new();
+        models.insert(
+            "xai/grok-4.7".to_owned(),
+            crate::Pricing {
+                model: "xai/grok-4.7".to_owned(),
+                input_per_million_usd: crate::UsdPerMillion::from_whole_usd(3),
+                output_per_million_usd: crate::UsdPerMillion::from_whole_usd(15),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: std::collections::BTreeMap::new(),
+                native: None,
+            },
+        );
+        crate::global_catalog().install_snapshot(crate::CatalogSnapshot {
+            payload_hash: "sub-xai-tools".to_owned(),
+            fetched_at_ms: 1,
+            models,
+            raw_json: Vec::new(),
+            cache_creation_per_million_usd: HashMap::new(),
+            cache_read_per_million_usd: HashMap::new(),
+            cache_creation_per_million_usd_by_tier: HashMap::new(),
+            cache_read_per_million_usd_by_tier: HashMap::new(),
+            above_tokens_rates: HashMap::new(),
+            status: crate::CatalogStatus::Ok,
+        });
+
+        let tool_partial = Partial {
+            model: Some("grok-4.7".to_owned()),
+            upstream_kind: Some("xai_api_key".to_owned()),
+            usage_seen: true,
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            num_server_side_tools_used: Some(1),
+            num_sources_used: Some(3),
+            server_side_tool_usage: Some(std::collections::BTreeMap::from([(
+                "SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(),
+                1,
+            )])),
+            provider_cost_usd_ticks: Some(50_000_000),
+            ..Partial::default()
+        };
+        assert_eq!(
+            compute_cost(&tool_partial),
+            Some(cc_lb_request_log::CostBreakdown {
+                total_micros: Some(5_000),
+                ..cc_lb_request_log::CostBreakdown::default()
+            })
+        );
+
+        let image_partial_missing_ticks = Partial {
+            model: Some("grok-4.7".to_owned()),
+            upstream_kind: Some("xai_api_key".to_owned()),
+            usage_seen: true,
+            prefer_provider_cost_when_zero_token: true,
+            provider_cost_usd_ticks: None,
+            ..Partial::default()
+        };
+        assert_eq!(
+            compute_cost(&image_partial_missing_ticks),
+            Some(cc_lb_request_log::CostBreakdown::default())
+        );
+
+        crate::global_catalog().install_snapshot((*prev).clone());
     }
 }

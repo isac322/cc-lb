@@ -148,3 +148,5 @@ mod tower_layer_round_trip;
 mod upstream_affinity;
 #[path = "upstream_rate_limit_cache.rs"]
 mod upstream_rate_limit_cache;
+#[path = "xai_tools_images.rs"]
+mod xai_tools_images;

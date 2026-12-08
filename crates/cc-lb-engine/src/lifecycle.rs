@@ -12,7 +12,7 @@ pub(crate) mod identity;
 pub(crate) use self::identity::{DEFAULT_WS_RATE_LIMIT_COOLDOWN_SECS, MAX_IDENTITY_VALUE_BYTES};
 pub(crate) use self::identity::{WsRateLimitCooldownCache, ws_rate_limit_cooldown_secs};
 mod limits;
-mod routing;
+pub(crate) mod routing;
 mod streaming;
 #[cfg(test)]
 mod tests;
@@ -61,7 +61,9 @@ use self::streaming::{
     UPSTREAM_RESPONSE_BODY_ERROR_TYPE, UPSTREAM_RESPONSE_CLIENT_ERROR_TYPE,
     UPSTREAM_RESPONSE_DECODE_ERROR_TYPE, UPSTREAM_RESPONSE_FRAMING_ERROR_TYPE,
     UPSTREAM_RESPONSE_INCOMPLETE_ERROR_TYPE, UPSTREAM_SSE_INSPECTION_FAILED_MESSAGE,
-    UpstreamBodyDiagnostics, affinity_stream_error, append_bounded_upstream_error_body,
+    UpstreamBodyDiagnostics, XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE,
+    XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE, XAI_SINGLE_OWNER_AMBIGUOUS_MESSAGE,
+    XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE, affinity_stream_error, append_bounded_upstream_error_body,
     classify_error_body, collect_error_response, decompression_output_budget_bytes,
     drive_with_activity_heartbeat, has_json_content_type, held_error_body_is_json,
     incomplete_sse_event_budget_bytes, is_semantic_content_frame, is_sse_response,
@@ -1085,14 +1087,39 @@ impl Lifecycle {
         kind: cc_lb_domain::UpstreamKind,
         host: Option<&str>,
     ) -> bool {
-        let host = host.map(|host| host.trim_end_matches('.'));
-        match kind {
-            cc_lb_domain::UpstreamKind::XaiApiKey => host != Some("cli-chat-proxy.grok.com"),
-            cc_lb_domain::UpstreamKind::XaiOauth => {
-                host.is_some_and(|host| host == "api.x.ai" || host.ends_with(".api.x.ai"))
-            }
-            _ => false,
-        }
+        crate::xai::request::xai_host_eligible(kind, host)
+    }
+
+    fn xai_potential_external_resource_owners(
+        view: &DynamicView,
+        principal_id: &str,
+        request_kind: RequestKind,
+    ) -> Vec<Uuid> {
+        let Some(allowed) = view.principal_view.allowed_upstreams(principal_id) else {
+            return Vec::new();
+        };
+        let mut owners: Vec<Uuid> = view
+            .upstreams_snapshot()
+            .iter()
+            .filter(|record| record.enabled)
+            .filter(|record| record.deleted_at_unix_secs.is_none())
+            .filter(|record| request_kind.eligible(record))
+            .filter(|record| crate::xai::request::xai_record_host_eligible(record))
+            .filter(|record| allowed.is_empty() || allowed.contains(&record.id))
+            .map(|record| record.id)
+            .collect();
+        owners.sort_unstable();
+        owners
+    }
+
+    pub(crate) fn is_xai_host_eligible_upstream(&self, upstream_id: Uuid) -> bool {
+        let view = self.dynamic_view.load();
+        view.upstreams_snapshot()
+            .iter()
+            .find(|record| {
+                record.id == upstream_id && record.enabled && record.deleted_at_unix_secs.is_none()
+            })
+            .is_some_and(crate::xai::request::xai_record_host_eligible)
     }
 
     pub(crate) fn xai_websocket_upstream_kind(&self, upstream_id: Uuid) -> Option<&'static str> {
@@ -2589,6 +2616,44 @@ impl Lifecycle {
             (WebSocketTurnOwner::SessionHint(hint_id), None) => Some(hint_id),
             (WebSocketTurnOwner::None, affinity_id) => affinity_id,
         };
+        let mut xai_single_owner = false;
+        let xai_facts = crate::xai::request::inspect_xai_request(capability, Some(body));
+        if capability == ProviderCapability::XaiResponses
+            && affinity.is_none()
+            && xai_facts.has_external_resource_ref()
+        {
+            let potential_owners = Self::xai_potential_external_resource_owners(
+                view,
+                auth.principal_id(),
+                RequestKind::XaiResponses,
+            );
+            if potential_owners.is_empty() {
+                return Err(WebSocketError::new(
+                    503,
+                    error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER,
+                    XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE,
+                ));
+            }
+            if potential_owners.len() > 1 {
+                return Err(WebSocketError::new(
+                    409,
+                    error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                    XAI_SINGLE_OWNER_AMBIGUOUS_MESSAGE,
+                ));
+            }
+            let sole_owner = potential_owners[0];
+            if let Some(existing_owner) = target
+                && existing_owner != sole_owner
+            {
+                return Err(WebSocketError::new(
+                    409,
+                    error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                    "provider state belongs to a different upstream",
+                ));
+            }
+            target = Some(sole_owner);
+            xai_single_owner = true;
+        }
         let cached = view
             .principal_view
             .get(auth.principal_id())
@@ -3503,7 +3568,7 @@ impl Lifecycle {
                 pending_keys,
             },
         };
-        let has_explicit_affinity = affinity.is_some() || has_connection_owner;
+        let has_explicit_affinity = affinity.is_some() || has_connection_owner || xai_single_owner;
         Ok((
             ctx,
             result,
@@ -4175,6 +4240,30 @@ impl Lifecycle {
                 None,
             ));
         }
+        if request_capability == ProviderCapability::XaiImages
+            && crate::xai::request::inspect_xai_image_request(body_view.value()).deferred
+        {
+            if let Some(o) = observer.as_ref() {
+                o.terminate_failure(InternalFailure {
+                    status: StatusCode::BAD_REQUEST,
+                    error_code: "invalid_request_error",
+                    error: InternalError {
+                        stage: InternalErrorStage::Ingress,
+                        kind: InternalErrorKind::InvalidInput,
+                        message: Some(XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE.to_owned()),
+                    },
+                });
+            }
+            return Ok(provider_error_response(
+                request_capability,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE,
+                None,
+            ));
+        }
+        let xai_facts =
+            crate::xai::request::inspect_xai_request(request_capability, body_view.value());
         ctx.compat_api_key_only_features = if ctx.codex_backend {
             Vec::new()
         } else {
@@ -4922,21 +5011,122 @@ impl Lifecycle {
         } else {
             None
         };
+        if precomputed_pipeline_result.is_none() && xai_facts.requires_api_host() {
+            candidates.retain(crate::xai::request::xai_candidate_host_eligible);
+        }
         if precomputed_pipeline_result.is_none()
             && let Some(affinity) = request_affinity.as_ref()
         {
             candidates.retain(|candidate| candidate.upstream_id == affinity.target_upstream_id);
         }
+        let xai_single_owner = precomputed_pipeline_result.is_none()
+            && request_affinity.is_none()
+            && xai_facts.has_external_resource_ref();
+        if xai_single_owner {
+            let potential_owners =
+                Self::xai_potential_external_resource_owners(&view, &principal.id, request_kind);
+            if potential_owners.is_empty() {
+                route_span.record("cc_lb.route.outcome", "error");
+                route_span.record("otel.status_code", "ERROR");
+                route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
+                if let Some(o) = observer.as_ref() {
+                    o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                        event_id: o.event_id().to_owned(),
+                        result: Err(cc_lb_lifecycle::RouteFailure::RouteNoUpstreamAfterFilter),
+                        routing_trace: None,
+                    });
+                    o.terminate_failure(InternalFailure {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        error_code: error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER,
+                        error: InternalError {
+                            stage: InternalErrorStage::RouterFilter,
+                            kind: InternalErrorKind::Unavailable,
+                            message: Some(XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE.to_owned()),
+                        },
+                    });
+                }
+                return Ok(provider_error_response(
+                    request_capability,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER,
+                    XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE,
+                    None,
+                ));
+            }
+            if potential_owners.len() > 1 {
+                route_span.record("cc_lb.route.outcome", "error");
+                route_span.record("otel.status_code", "ERROR");
+                route_span.record("error.type", error_codes::UPSTREAM_AFFINITY_UNAVAILABLE);
+                if let Some(o) = observer.as_ref() {
+                    o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                        event_id: o.event_id().to_owned(),
+                        result: Err(cc_lb_lifecycle::RouteFailure::RouteNoUpstreamAfterFilter),
+                        routing_trace: None,
+                    });
+                    o.terminate_failure(InternalFailure {
+                        status: StatusCode::CONFLICT,
+                        error_code: error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                        error: InternalError {
+                            stage: InternalErrorStage::RouterFilter,
+                            kind: InternalErrorKind::Unavailable,
+                            message: Some(XAI_SINGLE_OWNER_AMBIGUOUS_MESSAGE.to_owned()),
+                        },
+                    });
+                }
+                return Ok(provider_error_response(
+                    request_capability,
+                    StatusCode::CONFLICT,
+                    error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                    XAI_SINGLE_OWNER_AMBIGUOUS_MESSAGE,
+                    None,
+                ));
+            }
+            let sole_owner = potential_owners[0];
+            candidates.retain(|candidate| candidate.upstream_id == sole_owner);
+        } else if precomputed_pipeline_result.is_none()
+            && request_affinity.is_none()
+            && xai_facts.store_true
+            && candidates.is_empty()
+            && Self::xai_potential_external_resource_owners(&view, &principal.id, request_kind)
+                .is_empty()
+        {
+            route_span.record("cc_lb.route.outcome", "error");
+            route_span.record("otel.status_code", "ERROR");
+            route_span.record("error.type", error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER);
+            if let Some(o) = observer.as_ref() {
+                o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
+                    event_id: o.event_id().to_owned(),
+                    result: Err(cc_lb_lifecycle::RouteFailure::RouteNoUpstreamAfterFilter),
+                    routing_trace: None,
+                });
+                o.terminate_failure(InternalFailure {
+                    status: StatusCode::SERVICE_UNAVAILABLE,
+                    error_code: error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER,
+                    error: InternalError {
+                        stage: InternalErrorStage::RouterFilter,
+                        kind: InternalErrorKind::Unavailable,
+                        message: Some(XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE.to_owned()),
+                    },
+                });
+            }
+            return Ok(provider_error_response(
+                request_capability,
+                StatusCode::SERVICE_UNAVAILABLE,
+                error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER,
+                XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE,
+                None,
+            ));
+        }
         // Account-owned OpenAI resources (files, batches, stored responses with no
         // recorded owner, …) live in one API account. Route them only when exactly
         // one OpenAI API-key upstream can own them; never guess between accounts.
-        let single_owner = precomputed_pipeline_result.is_none()
+        let openai_single_owner = precomputed_pipeline_result.is_none()
             && request_affinity.is_none()
             && matches!(
                 request_kind,
                 RequestKind::OpenaiAccountOwned | RequestKind::OpenaiStoredResponse
             );
-        if single_owner && candidates.is_empty() {
+        if openai_single_owner && candidates.is_empty() {
             if let Some(o) = observer.as_ref() {
                 o.terminate_local(TerminalClassification::OPERATION_NOT_SUPPORTED);
             }
@@ -4946,7 +5136,7 @@ impl Lifecycle {
                 &ctx.path,
             ));
         }
-        if single_owner && candidates.len() > 1 {
+        if openai_single_owner && candidates.len() > 1 {
             route_span.record("cc_lb.route.outcome", "error");
             route_span.record("otel.status_code", "ERROR");
             route_span.record("error.type", error_codes::UPSTREAM_AFFINITY_UNAVAILABLE);
@@ -5337,6 +5527,7 @@ impl Lifecycle {
                 && body_view.value().is_some_and(|value| {
                     is_openai_reasoning_owner_failover_eligible(request_capability, value)
                 }));
+        let single_owner = openai_single_owner || xai_single_owner;
         let mut failover = FailoverRouter {
             view: &view,
             cached,
@@ -5351,6 +5542,11 @@ impl Lifecycle {
                 || (explicit_store_true
                     && (resolved_record.kind == StorageUpstreamKind::OpenaiApiKey
                         || multi_owner_has_api_key)),
+            xai_require_api_host: xai_facts.requires_api_host()
+                || matches!(
+                    request_capability,
+                    ProviderCapability::XaiImages | ProviderCapability::XaiImageModels
+                ),
             transcription_oauth_disabled: request_kind == RequestKind::OpenaiAudioTranscriptions
                 && ctx.openai_oauth_compat.is_some_and(|policy| {
                     policy.transcription == cc_lb_domain::EnabledOrDisabled::Disabled
@@ -6669,6 +6865,13 @@ impl Lifecycle {
         };
         let cost_estimate = if limit_request.model.is_empty() {
             Some(0)
+        } else if capability == Some(ProviderCapability::XaiImages) {
+            self.limit_cost_estimator.as_ref().and_then(|estimator| {
+                estimator.estimate_xai_image_generation(
+                    &limit_request.model,
+                    limit_request.xai_image_count.unwrap_or(1),
+                )
+            })
         } else {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 if let Some(input) = local_cache_input {
@@ -7331,14 +7534,23 @@ impl Lifecycle {
                 }
             }
         }
-        let response_body_json = semantic_body
-            .as_ref()
-            .and_then(|body| sonic_rs::from_slice::<Value>(body).ok());
         let usage_shape = compat_response_plan
             .as_ref()
             .filter(|plan| matches!(plan.kind, CompatResponseKind::Chat { .. }))
             .map(|_| crate::provider_capability::UsageShape::OpenaiResponses)
             .unwrap_or_else(|| response_affinity_context.capability.usage_shape());
+        let skip_full_image_ast = usage_shape == crate::provider_capability::UsageShape::XaiImages
+            && status.is_success()
+            && !transform_ctx.vertex
+            && compat_response_plan.is_none()
+            && transform_ctx.effective_response_transform_hook().is_none();
+        let response_body_json = if skip_full_image_ast {
+            None
+        } else {
+            semantic_body
+                .as_ref()
+                .and_then(|body| sonic_rs::from_slice::<Value>(body).ok())
+        };
         let tier_policy = if response_affinity_context
             .openai_oauth_sent_service_tier
             .is_some()
@@ -7347,16 +7559,23 @@ impl Lifecycle {
         } else {
             usage_parser::ServiceTierMergePolicy::Standard
         };
-        let observation = response_body_json.as_ref().map_or_else(
-            usage_parser::NonStreamObservation::default,
-            |value| {
-                usage_parser::observe_non_stream_json_value_for_shape_with_policy(
-                    value,
-                    usage_shape,
-                    tier_policy,
-                )
-            },
-        );
+        let observation = if skip_full_image_ast {
+            semantic_body.as_deref().map_or_else(
+                usage_parser::NonStreamObservation::default,
+                usage_parser::observe_xai_images_json_body,
+            )
+        } else {
+            response_body_json.as_ref().map_or_else(
+                usage_parser::NonStreamObservation::default,
+                |value| {
+                    usage_parser::observe_non_stream_json_value_for_shape_with_policy(
+                        value,
+                        usage_shape,
+                        tier_policy,
+                    )
+                },
+            )
+        };
         let chat_raw_usage = response_affinity_context
             .precomputed_usage
             .clone()

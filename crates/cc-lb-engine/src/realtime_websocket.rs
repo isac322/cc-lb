@@ -1180,6 +1180,10 @@ impl RealtimeUsage {
                 iterations: counts.iterations.clone(),
                 pricing_slices: counts.pricing_slices.clone(),
                 provider_cost_usd_ticks: counts.provider_cost_usd_ticks,
+                num_server_side_tools_used: counts.num_server_side_tools_used,
+                num_sources_used: counts.num_sources_used,
+                server_side_tool_usage: counts.server_side_tool_usage.clone(),
+                prefer_provider_cost_when_zero_token: counts.prefer_provider_cost_when_zero_token,
             })
             .unwrap_or_default()
     }

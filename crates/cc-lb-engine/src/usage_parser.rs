@@ -11,6 +11,7 @@
 //! and `anthropic-sdk-typescript`/`MessageDeltaUsage` for the field schema.
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use crate::provider_capability::UsageShape;
 use cc_lb_upstream::Signer;
@@ -90,6 +91,15 @@ pub(crate) struct UsageCounts {
     pub(crate) iterations: Option<Value>,
     /// Provider-reported total cost in 1e-10 USD ticks (xAI `usage.cost_in_usd_ticks`).
     pub(crate) provider_cost_usd_ticks: Option<u64>,
+    /// Number of server-side tool invocations reported by xAI (`usage.num_server_side_tools_used`).
+    pub(crate) num_server_side_tools_used: Option<u64>,
+    /// Number of sources consulted by xAI server-side search (`usage.num_sources_used`).
+    pub(crate) num_sources_used: Option<u64>,
+    /// Per-tool server-side invocation counts (`server_side_tool_usage`).
+    pub(crate) server_side_tool_usage: Option<BTreeMap<String, u64>>,
+    /// True when usage came from an operation priced via provider ticks rather
+    /// than catalog text token rates (such as xAI `/v1/images/generations`).
+    pub(crate) prefer_provider_cost_when_zero_token: bool,
     /// Accumulator for the per-frame `delta.estimated_tokens` field surfaced by
     /// the beta `thinking-token-count-2026-05-13` header on
     /// `content_block_delta` events whose `delta.type == "thinking_delta"`.
@@ -542,6 +552,13 @@ fn accumulate_sse_usage_value(
     }
     let Some(reported) = usage_value_for_shape(value, shape).filter(|value| !value.is_null())
     else {
+        if matches!(
+            shape,
+            Some(UsageShape::XaiResponses | UsageShape::XaiChatCompletions)
+        ) && let Some(tool_usage) = xai_outer_server_side_tool_usage(value)
+        {
+            usage.server_side_tool_usage = Some(tool_usage);
+        }
         // Capture explicit non-placeholder envelope tiers (e.g., usage-less `response.in_progress`
         // carrying `"priority"`) without marking `usage.present` or storing `"auto"`/`"default"`
         // placeholders ahead of real usage frames.
@@ -560,6 +577,14 @@ fn accumulate_sse_usage_value(
     usage.billable_present = true;
     usage.thinking_progress_present = false;
     merge_usage_value_for_shape_with_policy(usage, reported, shape, policy);
+    if matches!(
+        shape,
+        Some(UsageShape::XaiResponses | UsageShape::XaiChatCompletions | UsageShape::XaiImages)
+    ) && reported.get("server_side_tool_usage").is_none()
+        && let Some(tool_usage) = xai_outer_server_side_tool_usage(value)
+    {
+        usage.server_side_tool_usage = Some(tool_usage);
+    }
     if let Some(tier) = service_tier_from_envelope(value) {
         apply_service_tier_with_source(usage, tier, ServiceTierSource::Envelope, policy);
     }
@@ -591,7 +616,7 @@ fn usage_value_for_shape(value: &Value, shape: Option<UsageShape>) -> Option<&Va
         Some(UsageShape::OpenaiAudio) => value
             .get("usage")
             .filter(|usage| usage.get("type").and_then(Value::as_str) == Some("tokens")),
-        Some(UsageShape::OpenaiImages) => value.get("usage"),
+        Some(UsageShape::OpenaiImages | UsageShape::XaiImages) => value.get("usage"),
         Some(
             UsageShape::AnthropicMessages
             | UsageShape::OpenaiChatCompletions
@@ -637,6 +662,29 @@ pub(crate) fn observe_non_stream_json_value(value: &Value) -> NonStreamObservati
         usage: usage_from_value(value),
         canonical_error: canonical_upstream_error_from_value(value),
     }
+}
+
+pub(crate) fn observe_xai_images_json_body(body: &[u8]) -> NonStreamObservation {
+    let mut observation = NonStreamObservation::default();
+    if let Ok(usage_slice) = sonic_rs::get_from_slice(body, &["usage"])
+        && let Ok(usage_value) = sonic_rs::from_str::<Value>(usage_slice.as_raw_str())
+        && usage_value.is_object()
+    {
+        let mut usage = UsageCounts {
+            present: true,
+            billable_present: true,
+            prefer_provider_cost_when_zero_token: true,
+            ..UsageCounts::default()
+        };
+        merge_usage_value_for_shape_with_policy(
+            &mut usage,
+            &usage_value,
+            Some(UsageShape::XaiImages),
+            ServiceTierMergePolicy::Standard,
+        );
+        observation.usage = usage;
+    }
+    observation
 }
 
 pub(crate) fn observe_non_stream_json_value_for_shape(
@@ -709,6 +757,14 @@ fn usage_from_value_for_shape_with_policy(
         ..UsageCounts::default()
     };
     merge_usage_value_for_shape_with_policy(&mut usage, usage_value, shape, policy);
+    if matches!(
+        shape,
+        Some(UsageShape::XaiResponses | UsageShape::XaiChatCompletions | UsageShape::XaiImages)
+    ) && usage_value.get("server_side_tool_usage").is_none()
+        && let Some(tool_usage) = xai_outer_server_side_tool_usage(value)
+    {
+        usage.server_side_tool_usage = Some(tool_usage);
+    }
     if let Some(tier) = service_tier_from_envelope(value) {
         apply_service_tier_with_source(&mut usage, tier, ServiceTierSource::Envelope, policy);
     }
@@ -1080,6 +1136,7 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
                 | UsageShape::XaiChatCompletions
                 | UsageShape::OpenaiCompletions
                 | UsageShape::OpenaiImages
+                | UsageShape::XaiImages
         )
     ) {
         let input_image_tokens = reported
@@ -1229,11 +1286,52 @@ pub(crate) fn merge_usage_value_for_shape_with_policy(
     }
     if matches!(
         shape,
-        Some(UsageShape::XaiResponses | UsageShape::XaiChatCompletions)
-    ) && let Some(ticks) = reported.get("cost_in_usd_ticks").and_then(Value::as_u64)
-    {
-        usage.provider_cost_usd_ticks = Some(ticks);
+        Some(UsageShape::XaiResponses | UsageShape::XaiChatCompletions | UsageShape::XaiImages)
+    ) {
+        if shape == Some(UsageShape::XaiImages) {
+            usage.prefer_provider_cost_when_zero_token = true;
+        }
+        if let Some(ticks) = reported.get("cost_in_usd_ticks").and_then(Value::as_u64) {
+            usage.provider_cost_usd_ticks = Some(ticks);
+        }
+        if let Some(tools_used) = reported
+            .get("num_server_side_tools_used")
+            .and_then(Value::as_u64)
+        {
+            usage.num_server_side_tools_used = Some(tools_used);
+        }
+        if let Some(sources_used) = reported.get("num_sources_used").and_then(Value::as_u64) {
+            usage.num_sources_used = Some(sources_used);
+        }
+        if let Some(tool_usage) = reported
+            .get("server_side_tool_usage")
+            .and_then(parse_server_side_tool_usage)
+        {
+            usage.server_side_tool_usage = Some(tool_usage);
+        }
     }
+}
+
+fn parse_server_side_tool_usage(value: &Value) -> Option<BTreeMap<String, u64>> {
+    let obj = value.as_object()?;
+    let mut parsed = BTreeMap::new();
+    for (tool, count) in obj {
+        if let Some(count) = count.as_u64() {
+            parsed.insert(tool.clone(), count);
+        }
+    }
+    Some(parsed)
+}
+
+fn xai_outer_server_side_tool_usage(value: &Value) -> Option<BTreeMap<String, u64>> {
+    value
+        .get("server_side_tool_usage")
+        .or_else(|| {
+            value
+                .get("response")
+                .and_then(|response| response.get("server_side_tool_usage"))
+        })
+        .and_then(parse_server_side_tool_usage)
 }
 
 fn canonical_upstream_error_from_value(value: &Value) -> Option<CanonicalUpstreamError> {
@@ -4802,5 +4900,73 @@ mod tests {
         assert_eq!(sse_chat.input_tokens, 50);
         assert_eq!(sse_chat.output_tokens, 5);
         assert_eq!(sse_chat.provider_cost_usd_ticks, Some(450_000));
+    }
+
+    #[test]
+    fn extracts_xai_server_side_tool_usage_and_image_usage_without_b64_ast_inflation() {
+        let non_stream_outer = serde_json::json!({
+            "object": "response",
+            "status": "completed",
+            "model": "grok-4.7",
+            "server_side_tool_usage": {
+                "SERVER_SIDE_TOOL_WEB_SEARCH": 2,
+                "SERVER_SIDE_TOOL_X_SEARCH": 1
+            },
+            "usage": {
+                "input_tokens": 120,
+                "output_tokens": 40,
+                "num_server_side_tools_used": 3,
+                "num_sources_used": 5,
+                "cost_in_usd_ticks": 15_000_000u64
+            }
+        });
+        let obs =
+            observe_non_stream_json_value_for_shape(&non_stream_outer, UsageShape::XaiResponses);
+        assert_eq!(obs.usage.num_server_side_tools_used, Some(3));
+        assert_eq!(obs.usage.num_sources_used, Some(5));
+        assert_eq!(
+            obs.usage
+                .server_side_tool_usage
+                .as_ref()
+                .and_then(|m| m.get("SERVER_SIDE_TOOL_WEB_SEARCH")),
+            Some(&2)
+        );
+        assert_eq!(obs.usage.provider_cost_usd_ticks, Some(15_000_000));
+
+        // Nested usage.server_side_tool_usage + cumulative SSE replacement
+        let mut sse_usage = UsageCounts::default();
+        let frame1 = parse_sse_event(
+            br#"data: {"type":"response.in_progress","response":{"usage":{"input_tokens":10,"output_tokens":0,"num_server_side_tools_used":1,"num_sources_used":2,"server_side_tool_usage":{"SERVER_SIDE_TOOL_WEB_SEARCH":1}}}}
+
+"#,
+        );
+        let frame2 = parse_sse_event(
+            br#"data: {"type":"response.completed","response":{"usage":{"input_tokens":10,"output_tokens":20,"num_server_side_tools_used":2,"num_sources_used":4,"server_side_tool_usage":{"SERVER_SIDE_TOOL_WEB_SEARCH":2},"cost_in_usd_ticks":9000000}}}
+
+"#,
+        );
+        accumulate_sse_usage_for_shape(&frame1, &mut sse_usage, UsageShape::XaiResponses);
+        accumulate_sse_usage_for_shape(&frame2, &mut sse_usage, UsageShape::XaiResponses);
+        assert_eq!(sse_usage.num_server_side_tools_used, Some(2));
+        assert_eq!(sse_usage.num_sources_used, Some(4));
+        assert_eq!(
+            sse_usage
+                .server_side_tool_usage
+                .as_ref()
+                .and_then(|m| m.get("SERVER_SIDE_TOOL_WEB_SEARCH")),
+            Some(&2)
+        );
+        assert_eq!(sse_usage.provider_cost_usd_ticks, Some(9_000_000));
+
+        // Large b64_json image response parsed via sonic_rs::get_from_slice on "usage"
+        let large_b64 = "A".repeat(256 * 1024);
+        let img_body = format!(
+            r#"{{"data":[{{"b64_json":"{large_b64}","revised_prompt":"ok"}}],"usage":{{"cost_in_usd_ticks":200000000}}}}"#
+        );
+        let img_obs = observe_xai_images_json_body(img_body.as_bytes());
+        assert!(img_obs.usage.present);
+        assert!(img_obs.usage.billable_present);
+        assert!(img_obs.usage.prefer_provider_cost_when_zero_token);
+        assert_eq!(img_obs.usage.provider_cost_usd_ticks, Some(200_000_000));
     }
 }

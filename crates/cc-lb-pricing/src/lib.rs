@@ -164,15 +164,22 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
         }
     };
     let mut all_slices_catalog_priced = true;
-    let mut total_ticks: Option<u128> = Some(0);
+    let mut any_slice_unknown = false;
+    let mut catalog_total_micros: i64 = 0;
+    let mut ticks_only_sum: u128 = 0;
     for slice in slices {
         if slice.cache_write_evidence == Some(cc_lb_request_log::RequestCacheEvidence::Invalid) {
             return ComputedCostBreakdown::unknown();
         }
-        total_ticks = total_ticks
-            .zip(slice.provider_cost_usd_ticks)
-            .map(|(acc, ticks)| acc.saturating_add(u128::from(ticks)));
-        if !all_slices_catalog_priced {
+        let slice_requires_provider_cost = pricing_context == PricingContext::Xai
+            && (slice.has_server_side_tool_usage() || slice.prefer_provider_cost_when_zero_token);
+        if slice_requires_provider_cost {
+            all_slices_catalog_priced = false;
+            if let Some(ticks) = slice.provider_cost_usd_ticks {
+                ticks_only_sum = ticks_only_sum.saturating_add(u128::from(ticks));
+            } else {
+                any_slice_unknown = true;
+            }
             continue;
         }
         let slice_context = match pricing_context {
@@ -202,36 +209,46 @@ pub(crate) fn compute_usage_slices_cost_in_snapshot(
         );
         if slice_cost.pricing_status == PricingStatus::Unknown {
             all_slices_catalog_priced = false;
+            if let Some(ticks) = slice.provider_cost_usd_ticks {
+                ticks_only_sum = ticks_only_sum.saturating_add(u128::from(ticks));
+            } else {
+                any_slice_unknown = true;
+            }
             continue;
         }
-        total.input_micros = total.input_micros.saturating_add(slice_cost.input_micros);
-        total.output_micros = total.output_micros.saturating_add(slice_cost.output_micros);
-        total.cache_creation_5m_micros = total
-            .cache_creation_5m_micros
-            .saturating_add(slice_cost.cache_creation_5m_micros);
-        total.cache_creation_1h_micros = total
-            .cache_creation_1h_micros
-            .saturating_add(slice_cost.cache_creation_1h_micros);
-        total.cache_read_micros = total
-            .cache_read_micros
-            .saturating_add(slice_cost.cache_read_micros);
-        add_opt(&mut total.cache_write_micros, slice_cost.cache_write_micros);
-        add_opt(
-            &mut total.cache_write_30m_micros,
-            slice_cost.cache_write_30m_micros,
-        );
-        add_opt(
-            &mut total.cache_write_12h_micros,
-            slice_cost.cache_write_12h_micros,
-        );
-        total.total_micros = total.total_micros.saturating_add(slice_cost.total_micros);
+        catalog_total_micros = catalog_total_micros.saturating_add(slice_cost.total_micros);
+        if all_slices_catalog_priced {
+            total.input_micros = total.input_micros.saturating_add(slice_cost.input_micros);
+            total.output_micros = total.output_micros.saturating_add(slice_cost.output_micros);
+            total.cache_creation_5m_micros = total
+                .cache_creation_5m_micros
+                .saturating_add(slice_cost.cache_creation_5m_micros);
+            total.cache_creation_1h_micros = total
+                .cache_creation_1h_micros
+                .saturating_add(slice_cost.cache_creation_1h_micros);
+            total.cache_read_micros = total
+                .cache_read_micros
+                .saturating_add(slice_cost.cache_read_micros);
+            add_opt(&mut total.cache_write_micros, slice_cost.cache_write_micros);
+            add_opt(
+                &mut total.cache_write_30m_micros,
+                slice_cost.cache_write_30m_micros,
+            );
+            add_opt(
+                &mut total.cache_write_12h_micros,
+                slice_cost.cache_write_12h_micros,
+            );
+            total.total_micros = total.total_micros.saturating_add(slice_cost.total_micros);
+        }
     }
-    if all_slices_catalog_priced {
-        total
-    } else if let Some(ticks) = total_ticks {
-        ComputedCostBreakdown::known_total_only(xai_ticks_to_micros_usd_u128(ticks))
-    } else {
+    if any_slice_unknown {
         ComputedCostBreakdown::unknown()
+    } else if all_slices_catalog_priced {
+        total
+    } else {
+        ComputedCostBreakdown::known_total_only(
+            catalog_total_micros.saturating_add(xai_ticks_to_micros_usd_u128(ticks_only_sum)),
+        )
     }
 }
 
@@ -271,6 +288,15 @@ pub fn compute_usage_snapshot_cost_with_context(
     }
     if !usage.pricing_slices.is_empty() {
         return compute_usage_slices_cost(model, &usage.pricing_slices, pricing_context);
+    }
+    if pricing_context == PricingContext::Xai
+        && (usage.has_server_side_tool_usage() || usage.prefer_provider_cost_when_zero_token)
+    {
+        return usage
+            .provider_cost_usd_ticks
+            .map(xai_ticks_to_micros_usd)
+            .map(ComputedCostBreakdown::known_total_only)
+            .unwrap_or_else(ComputedCostBreakdown::unknown);
     }
     let breakdown = compute_usage_fields_cost(
         model,
@@ -663,6 +689,16 @@ impl CatalogSnapshot {
 
     pub fn lookup(&self, model: &str, service_tier: Option<&str>) -> Option<Pricing> {
         self.lookup_for_context(model, service_tier, PricingContext::Api)
+    }
+
+    /// Per-image unit price hook for xAI `/v1/images/generations` admission.
+    ///
+    /// Live `/v1/image-generation-models` `image_price` population is wired in
+    /// the catalog parser integration; returns `None` until populated so
+    /// `CostUsd`-limited principals fail closed with `CostUnavailable`.
+    pub fn xai_image_unit_price_micros(&self, model: &str) -> Option<u64> {
+        let _ = self.lookup_model_entry_for_context(model, PricingContext::Xai)?;
+        None
     }
 
     /// Resolves catalog pricing for `model` and `service_tier` under `pricing_context`.
@@ -1442,6 +1478,14 @@ impl PriceCatalog {
 
     pub fn status(&self) -> CatalogStatus {
         self.current().status
+    }
+
+    /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
+    pub fn estimate_xai_image_generation(&self, model: &str, image_count: u64) -> Option<u64> {
+        let snapshot = self.current();
+        let unit_price = snapshot.xai_image_unit_price_micros(model)?;
+        let total = u128::from(unit_price).saturating_mul(u128::from(image_count));
+        Some(u64::try_from(total).unwrap_or(u64::MAX))
     }
 }
 
@@ -2326,6 +2370,189 @@ mod tests {
             ),
             ComputedCostBreakdown::known_total_only(2_036)
         );
+    }
+
+    #[test]
+    fn xai_server_side_tools_and_images_prefer_provider_ticks_and_fail_closed() {
+        let mut catalog_models = HashMap::new();
+        catalog_models.insert(
+            "xai/grok-4.7".to_owned(),
+            Pricing {
+                model: "xai/grok-4.7".to_owned(),
+                input_per_million_usd: UsdPerMillion::from_whole_usd(3),
+                output_per_million_usd: UsdPerMillion::from_whole_usd(15),
+                input_image_per_million_usd: None,
+                output_image_per_million_usd: None,
+                by_tier: BTreeMap::new(),
+                native: None,
+            },
+        );
+        let snap = CatalogSnapshot {
+            payload_hash: "xai-tools".to_owned(),
+            fetched_at_ms: 1,
+            models: catalog_models,
+            raw_json: Vec::new(),
+            cache_creation_per_million_usd: HashMap::new(),
+            cache_read_per_million_usd: HashMap::new(),
+            cache_creation_per_million_usd_by_tier: HashMap::new(),
+            cache_read_per_million_usd_by_tier: HashMap::new(),
+            above_tokens_rates: HashMap::new(),
+            status: CatalogStatus::Ok,
+        };
+        let _guard = GLOBAL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = global_catalog().current();
+        global_catalog().install_snapshot(snap.clone());
+
+        // 1. Server-side tool call with cost_in_usd_ticks overrides catalog tokens (no double-add).
+        let tool_with_ticks = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            num_server_side_tools_used: Some(2),
+            provider_cost_usd_ticks: Some(50_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_with_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(5_000)
+        );
+
+        // 2. Explicit ticks == 0 preserves known $0.
+        let tool_zero_ticks = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            server_side_tool_usage: Some(BTreeMap::from([(
+                "SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(),
+                1,
+            )])),
+            provider_cost_usd_ticks: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_zero_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(0)
+        );
+
+        // 3. Server-side tool call WITHOUT cost_in_usd_ticks fails closed (Unknown, never token-only).
+        let tool_no_ticks = cc_lb_lifecycle::UsageSnapshot {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            num_server_side_tools_used: Some(1),
+            provider_cost_usd_ticks: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_no_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        // 4. Fail-closed guards (!usage_present or Invalid cache_write_evidence) still run first.
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &tool_with_ticks,
+                false,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+        let invalid_tool = cc_lb_lifecycle::UsageSnapshot {
+            cache_write_evidence: Some(cc_lb_request_log::RequestCacheEvidence::Invalid),
+            ..tool_with_ticks.clone()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &invalid_tool,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        // 5. Image generation (prefer_provider_cost_when_zero_token) honors ticks and fails closed when missing.
+        let img_ticks = cc_lb_lifecycle::UsageSnapshot {
+            prefer_provider_cost_when_zero_token: true,
+            provider_cost_usd_ticks: Some(200_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &img_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(20_000)
+        );
+        let img_no_ticks = cc_lb_lifecycle::UsageSnapshot {
+            prefer_provider_cost_when_zero_token: true,
+            provider_cost_usd_ticks: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_snapshot_cost_with_context(
+                "grok-4.7",
+                &img_no_ticks,
+                true,
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        // 6. Mixed slices: catalog-priced slice ($3 + $15 = $18 -> 18_000_000 micros) + tool-priced slice (5_000 micros).
+        let catalog_slice = cc_lb_lifecycle::UsagePricingSlice {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            ..Default::default()
+        };
+        let tool_slice = cc_lb_lifecycle::UsagePricingSlice {
+            input_tokens: 500_000,
+            output_tokens: 500_000,
+            num_server_side_tools_used: Some(1),
+            provider_cost_usd_ticks: Some(50_000_000),
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_slices_cost_in_snapshot(
+                &snap,
+                "grok-4.7",
+                &[catalog_slice.clone(), tool_slice],
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::known_total_only(18_005_000)
+        );
+        // Mixed slices fail closed if tool slice lacks ticks.
+        let tool_slice_missing_ticks = cc_lb_lifecycle::UsagePricingSlice {
+            num_server_side_tools_used: Some(1),
+            provider_cost_usd_ticks: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            compute_usage_slices_cost_in_snapshot(
+                &snap,
+                "grok-4.7",
+                &[catalog_slice, tool_slice_missing_ticks],
+                PricingContext::Xai,
+            ),
+            ComputedCostBreakdown::unknown()
+        );
+
+        global_catalog().install_snapshot((*prev).clone());
     }
 }
 

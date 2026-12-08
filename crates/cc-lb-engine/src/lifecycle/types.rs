@@ -102,7 +102,9 @@ pub enum RequestKind {
     XaiResponses,
     XaiResponsesCompact,
     XaiChatCompletions,
+    XaiImages,
     XaiModels,
+    XaiImageModels,
 }
 
 impl RequestKind {
@@ -116,6 +118,9 @@ impl RequestKind {
         use StorageUpstreamKind as K;
         if self.provider() != record.kind.provider() {
             return false;
+        }
+        if matches!(self, Self::XaiImages | Self::XaiImageModels) {
+            return crate::xai::request::xai_record_host_eligible(record);
         }
         match record.kind {
             K::VertexApiKey => {
@@ -197,7 +202,9 @@ impl RequestKind {
             Self::XaiResponses => ProviderCapability::XaiResponses,
             Self::XaiResponsesCompact => ProviderCapability::XaiResponsesCompact,
             Self::XaiChatCompletions => ProviderCapability::XaiChatCompletions,
+            Self::XaiImages => ProviderCapability::XaiImages,
             Self::XaiModels => ProviderCapability::XaiModels,
+            Self::XaiImageModels => ProviderCapability::XaiImageModels,
         }
     }
 
@@ -242,7 +249,9 @@ impl From<ProviderCapability> for RequestKind {
             ProviderCapability::XaiResponses => Self::XaiResponses,
             ProviderCapability::XaiResponsesCompact => Self::XaiResponsesCompact,
             ProviderCapability::XaiChatCompletions => Self::XaiChatCompletions,
+            ProviderCapability::XaiImages => Self::XaiImages,
             ProviderCapability::XaiModels => Self::XaiModels,
+            ProviderCapability::XaiImageModels => Self::XaiImageModels,
         }
     }
 }
@@ -789,6 +798,12 @@ pub trait LimitCostEstimator: Send + Sync {
             service_tier,
         )
     }
+
+    /// Estimates admission cost for synchronous xAI image generation (`n * unit_price`).
+    fn estimate_xai_image_generation(&self, model: &str, image_count: u64) -> Option<i64> {
+        let _ = (model, image_count);
+        None
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1116,6 +1131,10 @@ pub(super) fn usage_counts_to_pricing_slice(u: &UsageCounts) -> cc_lb_lifecycle:
         service_tier: u.service_tier.clone(),
         funding: u.funding,
         provider_cost_usd_ticks: u.provider_cost_usd_ticks,
+        num_server_side_tools_used: u.num_server_side_tools_used,
+        num_sources_used: u.num_sources_used,
+        server_side_tool_usage: u.server_side_tool_usage.clone(),
+        prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
     }
 }
 
@@ -1179,6 +1198,22 @@ pub(super) fn aggregate_fanout_usage_counts(calls: &[UsageCounts]) -> Option<Usa
             &mut combined.cache_write_input_tokens_12h,
             call.cache_write_input_tokens_12h,
         );
+        add_opt_u64(
+            &mut combined.num_server_side_tools_used,
+            call.num_server_side_tools_used,
+        );
+        add_opt_u64(&mut combined.num_sources_used, call.num_sources_used);
+        if let Some(tool_usage) = call.server_side_tool_usage.as_ref() {
+            let acc = combined
+                .server_side_tool_usage
+                .get_or_insert_with(Default::default);
+            for (tool, count) in tool_usage {
+                acc.entry(tool.clone())
+                    .and_modify(|existing| *existing = existing.saturating_add(*count))
+                    .or_insert(*count);
+            }
+        }
+        combined.prefer_provider_cost_when_zero_token |= call.prefer_provider_cost_when_zero_token;
         combined.cache_creation_evidence = merge_fanout_evidence(
             combined.cache_creation_evidence,
             call.cache_creation_evidence,
@@ -1631,6 +1666,10 @@ pub(crate) fn to_usage_snapshot(u: &UsageCounts) -> cc_lb_lifecycle::UsageSnapsh
         iterations: u.iterations.clone(),
         pricing_slices: u.pricing_slices.clone(),
         provider_cost_usd_ticks: u.provider_cost_usd_ticks,
+        num_server_side_tools_used: u.num_server_side_tools_used,
+        num_sources_used: u.num_sources_used,
+        server_side_tool_usage: u.server_side_tool_usage.clone(),
+        prefer_provider_cost_when_zero_token: u.prefer_provider_cost_when_zero_token,
     }
 }
 

@@ -269,6 +269,12 @@ impl cc_lb_engine::LimitCostEstimator for PricingLimitCostEstimator {
             )
             .map(|cost| cost.try_into().unwrap_or(i64::MAX))
     }
+
+    fn estimate_xai_image_generation(&self, model: &str, image_count: u64) -> Option<i64> {
+        self.catalog
+            .estimate_xai_image_generation(model, image_count)
+            .map(|cost| cost.try_into().unwrap_or(i64::MAX))
+    }
 }
 pub(super) async fn lifecycle_handler(
     State(state): State<ProxyState>,
