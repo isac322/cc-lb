@@ -204,10 +204,22 @@ fn parent_dir(path: &Path) -> &Path {
 /// Bounds symlink expansion while resolving `assertion_file` (same limit as Linux).
 #[cfg(unix)]
 const MAX_ASSERTION_SYMLINK_HOPS: usize = 40;
-/// A kubelet `..data` swap can delete the generation directory between two lookup
-/// steps; the lookup restarts from the configured entry this many times.
+/// A kubelet `..data` swap can delete a generation directory while it is being walked;
+/// the lookup restarts from the configured parent this many times.
 #[cfg(unix)]
 const MAX_ASSERTION_LOOKUP_ATTEMPTS: usize = 3;
+
+/// Flags for directory descriptors used only as `openat` anchors. They need search
+/// (execute) permission, not read permission, matching what a plain path lookup needs.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const SEARCH_DIR_FLAGS: libc::c_int = libc::O_PATH | libc::O_DIRECTORY;
+#[cfg(target_vendor = "apple")]
+const SEARCH_DIR_FLAGS: libc::c_int = libc::O_SEARCH;
+#[cfg(all(
+    unix,
+    not(any(target_os = "linux", target_os = "android", target_vendor = "apple"))
+))]
+const SEARCH_DIR_FLAGS: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
 /// Opens `assertion_file`, following only symlinks that stay inside the directory that
 /// contains the configured entry. Kubernetes projected and Secret volumes satisfy this
@@ -221,7 +233,7 @@ const MAX_ASSERTION_LOOKUP_ATTEMPTS: usize = 3;
 /// refused.
 #[cfg(unix)]
 fn open_confined_assertion(path: &Path) -> Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::fd::AsRawFd;
 
     let name = path.file_name().ok_or_else(|| {
         AuthCliError::Config(format!(
@@ -229,14 +241,27 @@ fn open_confined_assertion(path: &Path) -> Result<File> {
             path.display()
         ))
     })?;
-    let root = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY)
-        .open(parent_dir(path))
-        .map_err(|e| AuthCliError::Io(format!("open {}: {e}", parent_dir(path).display())))?;
     let mut attempt = 1;
     loop {
-        match open_beneath(&root, name, path) {
+        // Reopen the parent on every attempt: it may itself be a symlink into a
+        // generation that a rotation just removed.
+        let opened = openat_raw(
+            libc::AT_FDCWD,
+            parent_dir(path).as_os_str(),
+            SEARCH_DIR_FLAGS | libc::O_CLOEXEC,
+        )
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                BeneathError::Vanished(err)
+            } else {
+                BeneathError::Failed(AuthCliError::Io(format!(
+                    "open {}: {err}",
+                    parent_dir(path).display()
+                )))
+            }
+        })
+        .and_then(|root| open_beneath(root.as_raw_fd(), name, path));
+        match opened {
             Err(BeneathError::Vanished(_)) if attempt < MAX_ASSERTION_LOOKUP_ATTEMPTS => {
                 attempt += 1;
             }
@@ -251,14 +276,14 @@ fn open_confined_assertion(path: &Path) -> Result<File> {
 
 #[cfg(unix)]
 enum BeneathError {
-    /// A component disappeared after a symlink was followed (generation swap).
+    /// A component is missing; a rotation may have removed it mid-lookup.
     Vanished(std::io::Error),
     Failed(AuthCliError),
 }
 
 #[cfg(unix)]
 fn open_beneath(
-    root: &File,
+    root: std::os::fd::RawFd,
     name: &std::ffi::OsStr,
     path: &Path,
 ) -> std::result::Result<File, BeneathError> {
@@ -286,15 +311,14 @@ fn open_beneath(
             }
             continue;
         }
-        let dir_fd = dirs.last().map_or(root.as_raw_fd(), AsRawFd::as_raw_fd);
+        let dir_fd = dirs.last().map_or(root, AsRawFd::as_raw_fd);
         let is_last = pending.iter().all(|c| c.is_empty() || c == ".");
-        let flags = libc::O_RDONLY
-            | libc::O_CLOEXEC
+        let flags = libc::O_CLOEXEC
             | libc::O_NOFOLLOW
             | if is_last {
-                libc::O_NONBLOCK
+                libc::O_RDONLY | libc::O_NONBLOCK
             } else {
-                libc::O_DIRECTORY
+                SEARCH_DIR_FLAGS
             };
         match openat_raw(dir_fd, &component, flags) {
             Ok(fd) => {
@@ -306,7 +330,7 @@ fn open_beneath(
             Err(open_err) => {
                 let target = match readlinkat_raw(dir_fd, &component) {
                     Ok(target) => target,
-                    Err(_) if open_err.kind() == std::io::ErrorKind::NotFound && hops > 0 => {
+                    Err(_) if open_err.kind() == std::io::ErrorKind::NotFound => {
                         return Err(BeneathError::Vanished(open_err));
                     }
                     Err(_) => {
@@ -1012,6 +1036,26 @@ mod tests {
             matches!(&err, AuthCliError::Security(m) if m.contains("too many symlinks")),
             "{err}"
         );
+    }
+
+    /// A plain path lookup needs only search permission on directories; so does the
+    /// anchored walk, including through a symlinked generation directory.
+    #[cfg(unix)]
+    #[test]
+    fn assertion_lookup_needs_only_search_permission_on_directories() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = atomic_writer_mount(dir.path(), "token", b"search-only", 0o600);
+        let generation = dir.path().join("..2026_12_08_00_00_00.000000000");
+        let search_only = std::fs::Permissions::from_mode(0o100);
+        std::fs::set_permissions(&generation, search_only.clone()).unwrap();
+        std::fs::set_permissions(dir.path(), search_only).unwrap();
+        let result = read_assertion_file(&token);
+        for path in [dir.path(), generation.as_path()] {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let read = result.unwrap();
+        assert_eq!(secrecy::ExposeSecret::expose_secret(&read), "search-only");
     }
 
     #[cfg(unix)]
