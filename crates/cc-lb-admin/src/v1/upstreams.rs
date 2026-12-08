@@ -5729,6 +5729,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn xai_preflight_distinguishes_media_only_catalog_from_invalid_discovery_payload() {
+        use axum::body::Bytes;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        for (discovery_body, content_type, expected_verdict, expected_inference) in [
+            (
+                br#"{"data":[{"id":"grok-imagine-image"},{"id":"grok-imagine-video"}]}"#.as_slice(),
+                "application/json",
+                "ok",
+                "unverified",
+            ),
+            (
+                b"<html><body>fallback page</body></html>".as_slice(),
+                "text/html",
+                "unreachable",
+                "unverified",
+            ),
+            (
+                b"{not-valid-json".as_slice(),
+                "application/json",
+                "unreachable",
+                "unverified",
+            ),
+            (
+                br#"{"ok":true}"#.as_slice(),
+                "application/json",
+                "unreachable",
+                "unverified",
+            ),
+        ] {
+            let context = test_context().await;
+            let response_probes = Arc::new(AtomicUsize::new(0));
+            let response_probes_clone = Arc::clone(&response_probes);
+            let app = Router::new()
+                .route(
+                    "/v1/models",
+                    get(move || async move {
+                        (
+                            StatusCode::OK,
+                            [("content-type", content_type)],
+                            Bytes::from_static(discovery_body),
+                        )
+                    }),
+                )
+                .route(
+                    "/v1/responses",
+                    post(move || {
+                        let counter = Arc::clone(&response_probes_clone);
+                        async move {
+                            counter.fetch_add(1, Ordering::Relaxed);
+                            (StatusCode::OK, Json(json!({})))
+                        }
+                    }),
+                );
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+            let base = format!("http://{}/", listener.local_addr().expect("address"));
+            let server = tokio::spawn(async move {
+                axum::serve(listener, app).await.expect("serve");
+            });
+            let response = router()
+                .with_state(context.state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(PREFLIGHT_ROUTE)
+                        .header("content-type", "application/json")
+                        .extension(test_admin_identity())
+                        .body(AxumBody::from(
+                            json!({
+                                "api_key_value": "test-api-key",
+                                "kind": "xai_api_key",
+                                "base_url": base,
+                            })
+                            .to_string(),
+                        ))
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            server.abort();
+            let bytes = to_bytes(response.into_body(), usize::MAX)
+                .await
+                .expect("body");
+            let body: Value = serde_json::from_slice(&bytes).expect("JSON");
+            assert_eq!(body["verdict"], expected_verdict, "{body}");
+            assert_eq!(
+                body["capabilities"]["inference"], expected_inference,
+                "{body}"
+            );
+            assert_eq!(
+                response_probes.load(Ordering::Relaxed),
+                0,
+                "neither media-only nor invalid discovery should probe /v1/responses"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn fire_now_with_dialect_plugin_returns_502_when_runtime_unavailable() {
         let context = test_context().await;
         let (base_url, server) = spawn_warmup_server(StatusCode::OK).await;

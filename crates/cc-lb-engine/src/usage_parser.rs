@@ -3264,6 +3264,20 @@ mod tests {
     }
 
     #[test]
+    fn http_error_body_preserves_top_level_code_only_xai_spending_limit() {
+        let body = br#"{"code":"personal-team-blocked:spending-limit"}"#;
+        let error = observe_http_error_body(body).expect("code-only flat error extracted");
+        assert_eq!(
+            error.into_parts_with(None),
+            (
+                Some("personal-team-blocked:spending-limit".to_owned()),
+                None,
+                Some("personal-team-blocked:spending-limit".to_owned()),
+            )
+        );
+    }
+
+    #[test]
     fn http_error_body_returns_none_without_usable_fields() {
         // Given: callers keep the bounded raw-body fallback for these.
         let bodies: &[&[u8]] = &[

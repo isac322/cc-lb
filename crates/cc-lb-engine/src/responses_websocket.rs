@@ -1270,6 +1270,13 @@ impl ResponsesWebSocketGateway {
         turn_started: std::time::Instant,
         json_parse_ms: Option<f64>,
     ) -> Result<Option<WebSocketDispatch>, WebSocketError> {
+        if self.pinned_upstream_lost() {
+            return Err(WebSocketError::new(
+                502,
+                "upstream_connection_closed",
+                "The provider WebSocket connection was closed",
+            ));
+        }
         let kind = body.get("type").and_then(Value::as_str).ok_or_else(|| {
             WebSocketError::new(
                 400,
@@ -3580,15 +3587,19 @@ impl ResponsesWebSocketGateway {
             Err(boxed) => {
                 let (target_turn_id, error) = *boxed;
                 result.forward = false;
+                result.errors.push(error.clone());
                 if let Some(turn_id) = target_turn_id
-                    && let Some(lane) = self.turns.get(&turn_id).map(|turn| turn.lane.clone())
+                    && self.turns.contains_key(&turn_id)
                 {
+                    // A non-terminal transform failure aborts an active response
+                    // whose upstream stream is still running; retire the socket
+                    // before queued or subsequent turns can collide with late frames.
                     self.finish_turn(turn_id, Some(&error));
-                    if let Some(dispatch) = self.next_in_lane(&lane) {
-                        result.dispatches.push(dispatch);
-                    }
+                    let closed = self.connection_closed(connection_id, &error.message);
+                    result.dispatches.extend(closed.dispatches);
+                    result.errors.extend(closed.errors);
+                    result.retire_connections.push(connection_id);
                 }
-                result.errors.push(error);
             }
         }
         Ok(result)
@@ -4769,11 +4780,6 @@ impl ResponsesWebSocketGateway {
             if let Some(dispatch) = self.next_in_lane(&lane) {
                 result.dispatches.push(dispatch);
             }
-        }
-        if let Some(error) = transform_error
-            && !terminal
-        {
-            self.finish_turn(turn_id, Some(error));
         }
         Ok(result)
     }
@@ -11041,7 +11047,15 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(reconnect_dispatch.candidates[0].upstream_id, xai_b);
+        assert_eq!(
+            reconnect_dispatch
+                .candidates
+                .iter()
+                .map(|c| c.upstream_id)
+                .collect::<Vec<_>>(),
+            vec![xai_b, xai_a],
+            "unpinned xAI WS reconnect must try hinted upstream first while keeping fallback candidates"
+        );
 
         // Mandatory owner affinity on xai_a must override a conflicting hint for xai_b.
         let mut gateway_pinned = xai_gateway(seed_headers);
@@ -11087,7 +11101,15 @@ pub(crate) mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(pinned_dispatch.candidates[0].upstream_id, xai_a);
+        assert_eq!(
+            pinned_dispatch
+                .candidates
+                .iter()
+                .map(|c| c.upstream_id)
+                .collect::<Vec<_>>(),
+            vec![xai_a],
+            "mandatory owner affinity must remain strictly pinned"
+        );
 
         // If hinted xai_b is disabled/blocked, fall back to eligible xai_a.
         let updated_only_a = vec![UpstreamRecord {
@@ -11114,6 +11136,242 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(fallback_dispatch.candidates[0].upstream_id, xai_a);
+    }
+
+    #[tokio::test]
+    async fn non_terminal_transform_error_retires_socket_and_protects_queued_turns() {
+        struct FailOnEventDialect(&'static str);
+        impl cc_lb_upstream::UpstreamDialect for FailOnEventDialect {
+            fn shape(
+                &self,
+                _context: &cc_lb_upstream::DialectShapeContext,
+                _upstream: &cc_lb_domain::Upstream,
+                _principal: &cc_lb_domain::Principal,
+                _builder: &mut cc_lb_upstream::ShapedRequestBuilder,
+            ) -> Result<cc_lb_upstream::ShapedRequest, cc_lb_upstream::DialectError> {
+                unreachable!("not used")
+            }
+
+            fn sse_event_transform_hook(
+                &self,
+            ) -> Option<&dyn cc_lb_upstream::SseEventTransformHook> {
+                Some(self)
+            }
+        }
+        impl cc_lb_upstream::SseEventTransformHook for FailOnEventDialect {
+            fn transform_sse_event(
+                &self,
+                request: cc_lb_upstream::TransformSseEventRequest,
+            ) -> Result<TransformSseEventResult, cc_lb_upstream::ResponseTransformError>
+            {
+                if request.event.event == self.0 {
+                    Err(cc_lb_upstream::ResponseTransformError::Runtime {
+                        reason: "hook rejected non-terminal event".to_owned(),
+                    })
+                } else {
+                    Ok(TransformSseEventResult::Unchanged)
+                }
+            }
+        }
+
+        let make_plugin_req = |provider: cc_lb_domain::Provider, fail_event: &'static str| {
+            let upstream = match provider {
+                cc_lb_domain::Provider::Xai => cc_lb_domain::Upstream::XaiDirect { base_url: None },
+                _ => cc_lb_domain::Upstream::OpenaiDirect { base_url: None },
+            };
+            Some((
+                Uuid::nil(),
+                WebSocketPluginRequest {
+                    frame: Bytes::new(),
+                    headers: HeaderMap::new(),
+                    provenance_headers: HeaderMap::new(),
+                    context: ResponseTransformContext {
+                        principal: cc_lb_domain::Principal {
+                            id: DIRECT_PRINCIPAL.to_owned(),
+                            kind: cc_lb_domain::PrincipalKind::InternalKey,
+                        },
+                        upstream,
+                        request_method: http::Method::POST,
+                        request_path: "/v1/responses".to_owned(),
+                        dialect: Arc::new(FailOnEventDialect(fail_event)),
+                        gemini_oauth: false,
+                        vertex: false,
+                        codex_backend: false,
+                        vertex_location: None,
+                        bypass_plugin_response_transform: false,
+                    },
+                    oauth_compat: false,
+                    echo_metadata: None,
+                    sent_service_tier: None,
+                },
+            ))
+        };
+
+        // 1. xAI: hook failure on `response.created` or `response.output_text.delta`
+        // must retire the dirty socket, settle queued Turn 2 without dispatching on it,
+        // reject later client_create, and never attribute late frames to Turn 2.
+        for fail_event in ["response.created", "response.output_text.delta"] {
+            let direct_fixture = DirectAccountingFixture::new().await;
+            let affinity_fixture = PrewarmMultiUpstreamFixture::new().await;
+            let mut gateway = ResponsesWebSocketGateway::new(
+                affinity_fixture.lifecycle.clone(),
+                &affinity_fixture.auth,
+                HeaderMap::new(),
+                65_536,
+                8,
+            )
+            .with_provider(Some(cc_lb_domain::Provider::Xai));
+
+            let mut turn1 = make_synthetic_turn(
+                &direct_fixture,
+                None,
+                None,
+                true,
+                false,
+                Some(false),
+                make_plugin_req(cc_lb_domain::Provider::Xai, fail_event),
+            );
+            turn1.auth = affinity_fixture.auth.clone();
+            turn1.prepared.principal_id = affinity_fixture.auth.principal_id().to_owned();
+            turn1.prepared.key_id = affinity_fixture.auth.key_id().to_owned();
+            turn1.response_id = None;
+            turn1.upstream_id = Some(Uuid::nil());
+            let mut turn2 = make_synthetic_turn(
+                &direct_fixture,
+                None,
+                None,
+                false,
+                false,
+                Some(false),
+                make_plugin_req(cc_lb_domain::Provider::Xai, fail_event),
+            );
+            turn2.auth = affinity_fixture.auth.clone();
+            turn2.prepared.principal_id = affinity_fixture.auth.principal_id().to_owned();
+            turn2.prepared.key_id = affinity_fixture.auth.key_id().to_owned();
+            turn2.response_id = None;
+            turn2.connection_id = None;
+            turn2.upstream_id = None;
+            gateway.turns.insert(1, turn1);
+            gateway.turns.insert(2, turn2);
+            gateway.next_turn_id = 2;
+            gateway.lanes.insert(
+                None,
+                Lane {
+                    active: Some(1),
+                    queued: VecDeque::from([2]),
+                },
+            );
+            gateway.connections.insert(1, Uuid::nil());
+            gateway.connection_lanes.insert(1, None);
+            gateway.xai_connection = Some((1, Uuid::nil()));
+
+            if fail_event == "response.output_text.delta" {
+                let created = Bytes::from_static(
+                    br#"{"type":"response.created","response":{"id":"resp_xai_1","status":"in_progress","store":false}}"#,
+                );
+                let ok_created = gateway.provider_message(1, &created).await.unwrap();
+                assert!(ok_created.errors.is_empty());
+            }
+
+            let failing_frame = if fail_event == "response.created" {
+                Bytes::from_static(
+                    br#"{"type":"response.created","response":{"id":"resp_xai_1","status":"in_progress","store":false}}"#,
+                )
+            } else {
+                Bytes::from_static(br#"{"type":"response.output_text.delta","delta":"hello"}"#)
+            };
+            let res = gateway.provider_message(1, &failing_frame).await.unwrap();
+            assert!(!res.forward);
+            assert_eq!(res.retire_connections, vec![1]);
+            assert!(
+                res.dispatches.is_empty(),
+                "queued xAI turn must not dispatch onto retired socket ({fail_event})"
+            );
+            assert_eq!(res.errors.len(), 2);
+            assert_eq!(res.errors[0].code, "response_transform_error");
+            assert_eq!(res.errors[1].code, "upstream_connection_closed");
+            assert!(gateway.pinned_upstream_lost());
+            assert!(gateway.turns.is_empty());
+            assert_eq!(gateway.sent_xai_turn(1), None);
+
+            // Late client create cannot dispatch onto the retired xAI connection.
+            let later_create = Bytes::from_static(
+                br#"{"type":"response.create","model":"grok-4.7","input":"late"}"#,
+            );
+            let client_err = gateway
+                .client_message(affinity_fixture.auth.clone(), later_create)
+                .await
+                .unwrap_err();
+            assert_eq!(client_err.code, "upstream_connection_closed");
+
+            // Late provider frames cannot bind to any queued/subsequent turn.
+            let late_completed = Bytes::from_static(
+                br#"{"type":"response.completed","response":{"id":"resp_xai_1","status":"completed"}}"#,
+            );
+            let Err(late_err) = gateway.provider_message(1, &late_completed).await else {
+                panic!("expected invalid_upstream_response for late frame on retired socket");
+            };
+            assert_eq!(late_err.code, "invalid_upstream_response");
+        }
+
+        // 2. OpenAI: non-terminal hook failure retires dirty socket 1 and dispatches
+        // queued Turn 2 without connection_id so it dials a fresh upstream socket.
+        let fixture = DirectAccountingFixture::new().await;
+        let mut gateway = ResponsesWebSocketGateway::new(
+            fixture.lifecycle.clone(),
+            &fixture.auth,
+            HeaderMap::new(),
+            65_536,
+            8,
+        );
+        let mut turn1 = make_synthetic_turn(
+            &fixture,
+            None,
+            None,
+            true,
+            false,
+            Some(false),
+            make_plugin_req(cc_lb_domain::Provider::Openai, "response.created"),
+        );
+        turn1.response_id = None;
+        let mut turn2 = make_synthetic_turn(
+            &fixture,
+            None,
+            None,
+            false,
+            false,
+            Some(false),
+            make_plugin_req(cc_lb_domain::Provider::Openai, "response.created"),
+        );
+        turn2.response_id = None;
+        turn2.connection_id = None;
+        turn2.upstream_id = None;
+        gateway.turns.insert(1, turn1);
+        gateway.turns.insert(2, turn2);
+        gateway.lanes.insert(
+            None,
+            Lane {
+                active: Some(1),
+                queued: VecDeque::from([2]),
+            },
+        );
+        gateway.connections.insert(1, Uuid::nil());
+        gateway.connection_lanes.insert(1, None);
+
+        let created_a = Bytes::from_static(
+            br#"{"type":"response.created","response":{"id":"resp_oai_1","status":"in_progress","store":false}}"#,
+        );
+        let res = gateway.provider_message(1, &created_a).await.unwrap();
+        assert!(!res.forward);
+        assert_eq!(res.retire_connections, vec![1]);
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].code, "response_transform_error");
+        assert_eq!(res.dispatches.len(), 1);
+        assert_eq!(res.dispatches[0].turn_id, 2);
+        assert_eq!(
+            res.dispatches[0].connection_id, None,
+            "queued OpenAI turn must dial a fresh socket rather than reusing retired socket 1"
+        );
     }
 
     #[tokio::test]

@@ -3239,7 +3239,7 @@ impl Lifecycle {
         if precomputed_ws_result.is_none()
             && target.is_none()
             && candidates.len() > 1
-            && has_sub_pref
+            && (has_sub_pref || prewarm_hint_id.is_some())
         {
             pre_filter_candidates = Some(candidates.clone());
         }
@@ -9036,6 +9036,7 @@ impl Lifecycle {
             let mut semantic_message_stop_seen = false;
             let mut semantic_completion_observed = false;
             let mut semantic_completion_emitted = false;
+            let mut session_hint_recorded = false;
             // A finished choice can precede the final usage chunk. Only an
             // emitted [DONE] permits accepting a later Chat body fault.
             let mut chat_done_emitted = false;
@@ -10068,6 +10069,17 @@ impl Lifecycle {
                                     if outgoing_completes_response {
                                         semantic_completion_emitted = true;
                                         downstream_drop_guard.mark_semantic_completion();
+                                        record_stream_session_hint_once(
+                                            &mut session_hint_recorded,
+                                            &session_hint_cache,
+                                            &response_affinity_context,
+                                            affinity_clock.as_ref(),
+                                            status,
+                                            stream_affinity_error.is_some(),
+                                            stream_upstream_error.is_some(),
+                                            stream_transform_error.is_some(),
+                                            stream_provider_error_seen || outgoing_provider_error,
+                                        );
                                     }
                                     if response_affinity_context.capability.is_chat_completions_wire() {
                                         chat_done_emitted |= outgoing_done;
@@ -10100,6 +10112,17 @@ impl Lifecycle {
                                         if event_completes_response {
                                             semantic_completion_emitted = true;
                                             downstream_drop_guard.mark_semantic_completion();
+                                            record_stream_session_hint_once(
+                                                &mut session_hint_recorded,
+                                                &session_hint_cache,
+                                                &response_affinity_context,
+                                                affinity_clock.as_ref(),
+                                                status,
+                                                stream_affinity_error.is_some(),
+                                                stream_upstream_error.is_some(),
+                                                stream_transform_error.is_some(),
+                                                stream_provider_error_seen || provider_error_in_event,
+                                            );
                                         }
                                         if provider_error_in_event {
                                             stream_provider_error_forwarded = true;
@@ -10127,6 +10150,17 @@ impl Lifecycle {
                                             if event_completes_response {
                                                 semantic_completion_emitted = true;
                                                 downstream_drop_guard.mark_semantic_completion();
+                                                record_stream_session_hint_once(
+                                                    &mut session_hint_recorded,
+                                                    &session_hint_cache,
+                                                    &response_affinity_context,
+                                                    affinity_clock.as_ref(),
+                                                    status,
+                                                    stream_affinity_error.is_some(),
+                                                    stream_upstream_error.is_some(),
+                                                    stream_transform_error.is_some(),
+                                                    stream_provider_error_seen || provider_error_in_event,
+                                                );
                                             }
                                             if provider_error_in_event {
                                                 stream_provider_error_forwarded = true;
@@ -10287,6 +10321,17 @@ impl Lifecycle {
                                         if raw_chunk_completes_response {
                                             semantic_completion_emitted = true;
                                             downstream_drop_guard.mark_semantic_completion();
+                                            record_stream_session_hint_once(
+                                                &mut session_hint_recorded,
+                                                &session_hint_cache,
+                                                &response_affinity_context,
+                                                affinity_clock.as_ref(),
+                                                status,
+                                                stream_affinity_error.is_some(),
+                                                stream_upstream_error.is_some(),
+                                                stream_transform_error.is_some(),
+                                                stream_provider_error_seen || provider_error_in_chunk,
+                                            );
                                         }
                                         if response_affinity_context.capability.is_chat_completions_wire() {
                                             chat_done_emitted |= raw_chunk_done;
@@ -10818,6 +10863,17 @@ impl Lifecycle {
                                 if outgoing_completes_response {
                                     semantic_completion_emitted = true;
                                     downstream_drop_guard.mark_semantic_completion();
+                                    record_stream_session_hint_once(
+                                        &mut session_hint_recorded,
+                                        &session_hint_cache,
+                                        &response_affinity_context,
+                                        affinity_clock.as_ref(),
+                                        status,
+                                        stream_affinity_error.is_some(),
+                                        stream_upstream_error.is_some(),
+                                        stream_transform_error.is_some(),
+                                        stream_provider_error_seen || outgoing_provider_error,
+                                    );
                                 }
                                 if outgoing_provider_error && !outgoing.is_empty() {
                                     stream_provider_error_forwarded = true;
@@ -11316,25 +11372,18 @@ impl Lifecycle {
                     yield Ok::<Bytes, Infallible>(frame);
                 }
             }
-            if (sse_clean_terminal || (semantic_completion_observed && upstream_body_eof))
-                && stream_affinity_error.is_none()
-                && stream_upstream_error.is_none()
-                && stream_transform_error.is_none()
-                && !stream_provider_error_seen
-                && status.is_success()
-                && !response_affinity_context.session_hint_keys.is_empty()
-            {
-                let hint_now = unix_secs(affinity_clock.now());
-                let hint_provider = response_affinity_context.capability.provider();
-                for key in &response_affinity_context.session_hint_keys {
-                    session_hint_cache.record_for_provider(
-                        hint_provider,
-                        &response_affinity_context.principal_id,
-                        key,
-                        response_affinity_context.upstream_id,
-                        hint_now,
-                    );
-                }
+            if sse_clean_terminal || (semantic_completion_observed && upstream_body_eof) {
+                record_stream_session_hint_once(
+                    &mut session_hint_recorded,
+                    &session_hint_cache,
+                    &response_affinity_context,
+                    affinity_clock.as_ref(),
+                    status,
+                    stream_affinity_error.is_some(),
+                    stream_upstream_error.is_some(),
+                    stream_transform_error.is_some(),
+                    stream_provider_error_seen,
+                );
             }
             downstream_drop_guard.detach_lifecycle_observer();
             stream_body_io_timing.stop();
@@ -11577,6 +11626,42 @@ impl Lifecycle {
             Body::from_stream(TimedResponseStream::new(stream, downstream_poll_timing)),
         )
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_stream_session_hint_once(
+    recorded: &mut bool,
+    cache: &OpenaiSessionHintCache,
+    context: &ResponseAffinityContext,
+    clock: &dyn cc_lb_clock::Clock,
+    status: StatusCode,
+    stream_affinity_error: bool,
+    stream_upstream_error: bool,
+    stream_transform_error: bool,
+    stream_provider_error_seen: bool,
+) {
+    if *recorded
+        || stream_affinity_error
+        || stream_upstream_error
+        || stream_transform_error
+        || stream_provider_error_seen
+        || !status.is_success()
+        || context.session_hint_keys.is_empty()
+    {
+        return;
+    }
+    let hint_now = unix_secs(clock.now());
+    let hint_provider = context.capability.provider();
+    for key in &context.session_hint_keys {
+        cache.record_for_provider(
+            hint_provider,
+            &context.principal_id,
+            key,
+            context.upstream_id,
+            hint_now,
+        );
+    }
+    *recorded = true;
 }
 
 fn collect_provider_session_hint_keys(

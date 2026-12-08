@@ -2838,6 +2838,135 @@ async fn xai_websocket_relays_frames_on_one_socket_and_shares_http_affinity() {
 }
 
 #[tokio::test]
+async fn xai_websocket_session_hint_reconnect_fails_over_on_upgrade_rejection() {
+    use axum::extract::ws::{Message, WebSocketUpgrade};
+    use axum::response::IntoResponse as _;
+    use std::sync::Mutex;
+
+    const CREATE: &str = r#"{"type":"response.create","model":"grok-4","input":[],"store":false}"#;
+    let created_for = |label: &str| {
+        format!(
+            r#"{{"type":"response.created","response":{{"id":"resp_hint_fb_{label}","store":false}}}}"#
+        )
+    };
+    let completed_for = |label: &str| {
+        format!(
+            r#"{{"type":"response.completed","response":{{"id":"resp_hint_fb_{label}","store":false,"usage":{{"input_tokens":5,"output_tokens":2}}}}}}"#
+        )
+    };
+
+    let attempts = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+    let a_accepts = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let b_accepts = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let spawn_xai_ws_node = |label: &'static str,
+                             accepts: Arc<std::sync::atomic::AtomicBool>,
+                             attempts: Arc<Mutex<Vec<&'static str>>>| {
+        let created = created_for(label);
+        let completed = completed_for(label);
+        let router = Router::new().route(
+            "/v1/responses",
+            get(move |ws: WebSocketUpgrade| {
+                let accepts = accepts.clone();
+                let attempts = attempts.clone();
+                let created = created.clone();
+                let completed = completed.clone();
+                async move {
+                    attempts.lock().unwrap().push(label);
+                    if !accepts.load(Ordering::SeqCst) {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    ws.on_upgrade(|mut socket| async move {
+                        assert_eq!(
+                            socket.next().await.unwrap().unwrap(),
+                            Message::Text(CREATE.into())
+                        );
+                        socket.send(Message::Text(created.into())).await.unwrap();
+                        socket.send(Message::Text(completed.into())).await.unwrap();
+                    })
+                    .into_response()
+                }
+            }),
+        );
+        spawn_proxy_router(router)
+    };
+
+    let (addr_a, task_a) = spawn_xai_ws_node("xai-a", a_accepts.clone(), attempts.clone()).await;
+    let (addr_b, task_b) = spawn_xai_ws_node("xai-b", b_accepts.clone(), attempts.clone()).await;
+    let mut up_a = websocket_upstream(1, "xai-a", format!("http://{addr_a}/").parse().unwrap());
+    up_a.kind = UpstreamKind::XaiApiKey;
+    let mut up_b = websocket_upstream(2, "xai-b", format!("http://{addr_b}/").parse().unwrap());
+    up_b.kind = UpstreamKind::XaiApiKey;
+    let state = websocket_test_state_with_affinity_store(
+        vec![up_a, up_b],
+        TerminalStrategy::FirstPick,
+        DrainController::new(),
+        Arc::new(XaiWebSocketTestSigner(
+            cc_lb_signer_anthropic_key::ProviderKeyKind::Xai,
+        )),
+        Arc::new(FixtureKeyStore),
+        vec!["*".to_owned()],
+        Some("sqlite::memory:".to_owned()),
+    )
+    .await;
+    let (address, proxy_task) = spawn_proxy_router(proxy_router(state, 30)).await;
+
+    let make_req = || {
+        let mut req = xai_websocket_request(address);
+        req.headers_mut().insert(
+            "x-grok-conv-id",
+            "xai-ws-hint-fallback-conv".parse().unwrap(),
+        );
+        req
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        // Turn 1: xai-a rejects upgrade -> fails over to xai-b -> records session hint -> xai-b.
+        let (mut client1, resp1) = connect_async(make_req()).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::SWITCHING_PROTOCOLS);
+        client1
+            .send(UpstreamMessage::Text(CREATE.into()))
+            .await
+            .unwrap();
+        for expected in [created_for("xai-b"), completed_for("xai-b")] {
+            assert_eq!(
+                client1.next().await.unwrap().unwrap(),
+                UpstreamMessage::Text(expected.into())
+            );
+        }
+        drop(client1);
+
+        // Flip health: hinted xai-b now rejects WS upgrade while xai-a accepts.
+        b_accepts.store(false, Ordering::SeqCst);
+        a_accepts.store(true, Ordering::SeqCst);
+
+        // Turn 2 (unpinned reconnect): tries hinted xai-b first, then fails over to xai-a.
+        let (mut client2, resp2) = connect_async(make_req()).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::SWITCHING_PROTOCOLS);
+        client2
+            .send(UpstreamMessage::Text(CREATE.into()))
+            .await
+            .unwrap();
+        for expected in [created_for("xai-a"), completed_for("xai-a")] {
+            assert_eq!(
+                client2.next().await.unwrap().unwrap(),
+                UpstreamMessage::Text(expected.into())
+            );
+        }
+        assert_eq!(
+            attempts.lock().unwrap().as_slice(),
+            &["xai-a", "xai-b", "xai-b", "xai-a"]
+        );
+    })
+    .await
+    .expect("xAI hinted WS reconnect failover completes within deadline");
+
+    proxy_task.abort();
+    task_a.abort();
+    task_b.abort();
+}
+
+#[tokio::test]
 async fn xai_websocket_relays_native_errors_and_accepts_the_next_turn() {
     assert_xai_websocket_idle_error_closes(false).await;
 }

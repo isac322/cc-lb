@@ -12,23 +12,28 @@ pub struct XaiErrorFields<'a> {
     pub message: Option<&'a str>,
 }
 
-/// Parses xAI's flat error JSON shape when `error` is a string.
+/// Parses xAI's flat error JSON shape (`{"code": "...", ...}`) when `error`
+/// is a string, null, or omitted.
 ///
-/// Returns `None` when the payload uses the standard nested `{"error": {...}}`
-/// envelope or carries neither a `code` nor a string `error` field.
+/// Returns `None` when `code` is missing or empty, or when `error` is a
+/// non-string, non-null value (such as the standard nested `{"error": {...}}`
+/// envelope).
 pub fn parse_xai_flat_error_value(value: &Value) -> Option<XaiErrorFields<'_>> {
     let code = value
         .get("code")
         .and_then(Value::as_str)
         .filter(|candidate| !candidate.is_empty())?;
+    if value
+        .get("error")
+        .is_some_and(|error| !error.is_string() && !error.is_null())
+    {
+        return None;
+    }
     let message = value
         .get("error")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|candidate| !candidate.is_empty());
-    if message.is_none() && !value.get("error").is_some_and(Value::is_string) {
-        return None;
-    }
     Some(XaiErrorFields {
         code: Some(code),
         message,
@@ -92,6 +97,35 @@ mod tests {
             "error": { "type": "invalid_request_error", "code": "bad", "message": "oops" }
         });
         assert_eq!(parse_xai_flat_error_value(&nested), None);
+
+        let nested_with_top_code = json!({
+            "code": "personal-team-blocked:spending-limit",
+            "error": { "type": "invalid_request_error", "message": "oops" }
+        });
+        assert_eq!(parse_xai_flat_error_value(&nested_with_top_code), None);
+
+        let code_only = json!({
+            "code": "personal-team-blocked:spending-limit"
+        });
+        assert_eq!(
+            parse_xai_flat_error_value(&code_only),
+            Some(XaiErrorFields {
+                code: Some("personal-team-blocked:spending-limit"),
+                message: None,
+            })
+        );
+
+        let code_with_null_error = json!({
+            "code": "spending-limit",
+            "error": null
+        });
+        assert_eq!(
+            parse_xai_flat_error_value(&code_with_null_error),
+            Some(XaiErrorFields {
+                code: Some("spending-limit"),
+                message: None,
+            })
+        );
     }
 
     #[test]
