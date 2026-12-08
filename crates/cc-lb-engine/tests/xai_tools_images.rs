@@ -1171,3 +1171,218 @@ async fn xai_large_benign_conversation_routes_normally_on_oauth_and_multikey_poo
     );
     assert_eq!(dispatch_multikey.calls().len(), 2);
 }
+
+#[tokio::test]
+async fn xai_image_generation_without_usage_retains_admitted_cost_usd_reservation() {
+    let bus = TestLifecycleBus::new();
+    let pricing = cc_lb_pricing::spawn_lifecycle_pricing_subscriber(
+        bus.bus.attach_lifecycle_pricing(64),
+        bus.bus.clone(),
+    );
+    let engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let reconcile = cc_lb_event_pipeline::spawn_lifecycle_limit_reconcile_subscriber(
+        bus.bus.attach_lifecycle_limit_reconcile(64),
+        engine.clone(),
+    );
+    let mut events = bus.bus.subscribe_lifecycle();
+
+    let img_no_usage = Bytes::from_static(br#"{"data":[{"url":"https://img.x.ai/no-usage.png"}]}"#);
+    let (lifecycle, dispatch) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(
+                1,
+                "xai-api",
+                UpstreamKind::XaiApiKey,
+                Some("https://api.x.ai/"),
+            )
+            .with_replies(vec![
+                (StatusCode::OK, "application/json", img_no_usage.clone()),
+                (StatusCode::OK, "application/json", img_no_usage),
+            ]),
+        ],
+        None,
+        Some(&bus),
+        Some((
+            engine,
+            vec![Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 40_000,
+            }],
+            Some(Arc::new(FixedImagePriceEstimator {
+                unit_price_micros: Some(20_000),
+            })),
+        )),
+    );
+
+    for _ in 0..2 {
+        let (status, _) = send_xai(
+            &lifecycle,
+            "POST",
+            "/v1/images/generations",
+            json!({"model": "grok-imagine-image", "prompt": "a cat", "n": 1}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    assert_eq!(dispatch.calls().len(), 2);
+
+    // Deterministically drain both Priced events (with total_micros == None) and flush
+    // pricing -> limit reconciliation via subscriber shutdown before sending the 3rd request.
+    let mut priced_events = 0_usize;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while priced_events < 2 {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match tokio::time::timeout(remaining, events.recv()).await {
+            Ok(Ok(LifecycleEvent::Priced { cost, .. })) => {
+                assert_eq!(cost.total_micros, None);
+                priced_events += 1;
+            }
+            Ok(Ok(_)) => continue,
+            other => panic!("expected 2 Priced events for usage-less images, got {other:?}"),
+        }
+    }
+    pricing.shutdown().await;
+    reconcile.shutdown().await;
+
+    let (status_third, _) = send_xai(
+        &lifecycle,
+        "POST",
+        "/v1/images/generations",
+        json!({"model": "grok-imagine-image", "prompt": "a cat", "n": 1}),
+    )
+    .await;
+    assert_eq!(
+        status_third,
+        StatusCode::TOO_MANY_REQUESTS,
+        "3rd usage-less image request must hit 429 because admitted 40_000 budget was retained"
+    );
+    assert_eq!(dispatch.calls().len(), 2);
+}
+
+#[tokio::test]
+async fn xai_server_side_tools_fail_closed_under_cost_usd_and_allow_non_cost_or_function_tools() {
+    let ok_response = Bytes::from_static(
+        br#"{"id":"resp_ok","model":"grok-4.7","status":"completed","usage":{"input_tokens":10,"output_tokens":5}}"#,
+    );
+
+    // 1. Principal with CostUsd limit: server-side tools reject pre-dispatch with 503 CostUnavailable,
+    //    while client-side function tools still estimate token cost and dispatch normally.
+    let cost_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let (lc_cost, dispatch_cost) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(
+                1,
+                "xai-api",
+                UpstreamKind::XaiApiKey,
+                Some("https://api.x.ai/"),
+            )
+            .with_replies(vec![
+                (StatusCode::OK, "application/json", ok_response.clone()),
+                (StatusCode::OK, "application/json", ok_response.clone()),
+            ]),
+        ],
+        Some(Arc::new(InMemoryAffinityStore::default())),
+        None,
+        Some((
+            cost_engine,
+            vec![Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 100_000,
+            }],
+            Some(Arc::new(FixedImagePriceEstimator {
+                unit_price_micros: Some(20_000),
+            })),
+        )),
+    );
+
+    for (path, body) in [
+        (
+            "/v1/responses",
+            json!({"model": "grok-4.7", "tools": [{"type": "web_search"}], "input": "news"}),
+        ),
+        (
+            "/v1/responses",
+            json!({"model": "grok-4.7", "tools": [{"type": "collections_search", "collection_ids": ["c1"]}], "input": "docs"}),
+        ),
+        (
+            "/v1/chat/completions",
+            json!({"model": "grok-4.7", "search_parameters": {"mode": "auto"}, "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+    ] {
+        let (status, err) = send_xai(&lc_cost, "POST", path, body).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "path={path}");
+        assert!(
+            err["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("cost limits unavailable"),
+            "unexpected error for {path}: {err}"
+        );
+    }
+    assert!(dispatch_cost.calls().is_empty());
+
+    let (fn_status, fn_body) = send_xai(
+        &lc_cost,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "tools": [{"type": "function", "name": "local_fn"}], "input": "hi"}),
+    )
+    .await;
+    assert_eq!(fn_status, StatusCode::OK, "fn_body={fn_body}");
+    let (off_search_status, off_body) = send_xai(
+        &lc_cost,
+        "POST",
+        "/v1/chat/completions",
+        json!({"model": "grok-4.7", "search_parameters": {"mode": "off"}, "messages": [{"role": "user", "content": "hi"}]}),
+    )
+    .await;
+    assert_eq!(off_search_status, StatusCode::OK, "off_body={off_body}");
+    assert_eq!(dispatch_cost.calls().len(), 2);
+
+    // 2. Principal without CostUsd limits (Requests limit only): server-side tools dispatch normally.
+    let req_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let (lc_req, dispatch_req) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(
+                1,
+                "xai-api",
+                UpstreamKind::XaiApiKey,
+                Some("https://api.x.ai/"),
+            )
+            .with_replies(vec![(StatusCode::OK, "application/json", ok_response)]),
+        ],
+        Some(Arc::new(InMemoryAffinityStore::default())),
+        None,
+        Some((
+            req_engine,
+            vec![Limit {
+                kind: LimitKind::Requests,
+                window_secs: 60,
+                cap_micros: 10,
+            }],
+            Some(Arc::new(FixedImagePriceEstimator {
+                unit_price_micros: Some(20_000),
+            })),
+        )),
+    );
+    let (req_status, _) = send_xai(
+        &lc_req,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "tools": [{"type": "web_search"}], "input": "news"}),
+    )
+    .await;
+    assert_eq!(req_status, StatusCode::OK);
+    assert_eq!(dispatch_req.calls().len(), 1);
+}

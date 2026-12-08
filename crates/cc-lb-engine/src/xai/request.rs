@@ -150,7 +150,7 @@ pub(crate) fn inspect_xai_request_with_raw_bytes(
             match tool_obj.get("type").and_then(Value::as_str) {
                 Some("collections_search") => facts.collections_search = true,
                 Some("attachment_search") => facts.attachment_search = true,
-                Some("web_search") => facts.web_search = true,
+                Some("web_search" | "web_search_preview") => facts.web_search = true,
                 Some("x_search") => facts.x_search = true,
                 Some("code_execution") => facts.code_execution = true,
                 Some("mcp") => facts.mcp = true,
@@ -180,6 +180,68 @@ pub(crate) fn inspect_xai_request_with_raw_bytes(
     }
 
     facts
+}
+
+fn is_server_side_tool_type(tool_type: &str) -> bool {
+    matches!(
+        tool_type,
+        "collections_search"
+            | "attachment_search"
+            | "web_search"
+            | "web_search_preview"
+            | "x_search"
+            | "code_execution"
+            | "mcp"
+    )
+}
+
+fn search_parameters_active(object: &Map<String, Value>) -> bool {
+    object
+        .get("search_parameters")
+        .and_then(Value::as_object)
+        .is_some_and(|params| {
+            !matches!(
+                params.get("mode").and_then(Value::as_str),
+                Some(mode) if mode.eq_ignore_ascii_case("off")
+            )
+        })
+}
+
+/// Returns `true` when an xAI Responses / Compact / Chat Completions request asks
+/// for server-side tools whose per-invocation cost cannot be bounded before dispatch.
+pub(crate) fn requests_unbounded_server_side_tools(
+    capability: ProviderCapability,
+    value: Option<&Value>,
+) -> bool {
+    if !matches!(
+        capability,
+        ProviderCapability::XaiResponses
+            | ProviderCapability::XaiResponsesCompact
+            | ProviderCapability::XaiChatCompletions
+    ) {
+        return false;
+    }
+    let Some(object) = value.and_then(Value::as_object) else {
+        return false;
+    };
+    if has_non_empty_collection_ids(object.get("collection_ids")) {
+        return true;
+    }
+    if capability == ProviderCapability::XaiChatCompletions && search_parameters_active(object) {
+        return true;
+    }
+    object
+        .get("tools")
+        .and_then(Value::as_array)
+        .is_some_and(|tools| {
+            tools.iter().filter_map(Value::as_object).any(|tool_obj| {
+                has_non_empty_collection_ids(tool_obj.get("collection_ids"))
+                    || tool_obj
+                        .get("type")
+                        .and_then(Value::as_str)
+                        .is_some_and(is_server_side_tool_type)
+            })
+        })
 }
 
 fn normalized_optional_str(object: &Map<String, Value>, key: &str) -> Option<String> {

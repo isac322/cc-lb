@@ -46,6 +46,7 @@ pub(super) struct LimitRequest {
     pub(super) xai_image_quality: Option<String>,
     pub(super) xai_image_resolution: Option<String>,
     pub(super) xai_image_size: Option<String>,
+    pub(super) xai_unbounded_server_side_tools: bool,
 }
 impl LimitRequest {
     /// Native Gemini operations use the normalized canonical model. Other
@@ -170,6 +171,9 @@ impl LimitRequest {
         let local_cache_input = anthropic_input.filter(|_| !breakpoints.is_empty());
         let xai_image_facts = (capability == Some(ProviderCapability::XaiImages))
             .then(|| crate::xai::request::inspect_xai_image_request(value));
+        let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
+            crate::xai::request::requests_unbounded_server_side_tools(cap, value)
+        });
         Self {
             model: model.to_owned(),
             max_tokens,
@@ -201,6 +205,7 @@ impl LimitRequest {
             xai_image_size: xai_image_facts
                 .as_ref()
                 .and_then(|facts| facts.size.clone()),
+            xai_unbounded_server_side_tools,
         }
     }
 }

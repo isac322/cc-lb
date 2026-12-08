@@ -683,6 +683,21 @@ pub(crate) fn observe_xai_images_json_body(body: &[u8]) -> NonStreamObservation 
             ServiceTierMergePolicy::Standard,
         );
         observation.usage = usage;
+    } else if let Ok(data_slice) = sonic_rs::get_from_slice(body, &["data"]) {
+        // Successful image generation without `usage` must still mark billable
+        // observation so LimitReconcileSubscriber retains the admitted reservation
+        // instead of refunding it as unmeasured.
+        let trimmed = data_slice.as_raw_str().trim_start();
+        if let Some(rest) = trimmed.strip_prefix('[')
+            && !rest.trim_start().starts_with(']')
+        {
+            observation.usage = UsageCounts {
+                present: true,
+                billable_present: true,
+                prefer_provider_cost_when_zero_token: true,
+                ..UsageCounts::default()
+            };
+        }
     }
     observation
 }
@@ -749,6 +764,19 @@ fn usage_from_value_for_shape_with_policy(
 
     let Some(usage_value) = usage_value_for_shape(value, shape).filter(|value| value.is_object())
     else {
+        if matches!(shape, Some(UsageShape::XaiImages))
+            && value
+                .get("data")
+                .and_then(Value::as_array)
+                .is_some_and(|items| !items.is_empty())
+        {
+            return UsageCounts {
+                present: true,
+                billable_present: true,
+                prefer_provider_cost_when_zero_token: true,
+                ..UsageCounts::default()
+            };
+        }
         return UsageCounts::default();
     };
     let mut usage = UsageCounts {
@@ -4968,5 +4996,28 @@ mod tests {
         assert!(img_obs.usage.billable_present);
         assert!(img_obs.usage.prefer_provider_cost_when_zero_token);
         assert_eq!(img_obs.usage.provider_cost_usd_ticks, Some(200_000_000));
+
+        // Image response containing image data without `usage` still marks billable_present
+        // so LimitEngine retains the admitted cost reservation.
+        let no_usage_body =
+            format!(r#"{{"data":[{{"b64_json":"{large_b64}","revised_prompt":"ok"}}]}}"#);
+        let no_usage_obs = observe_xai_images_json_body(no_usage_body.as_bytes());
+        assert!(no_usage_obs.usage.present);
+        assert!(no_usage_obs.usage.billable_present);
+        assert!(no_usage_obs.usage.prefer_provider_cost_when_zero_token);
+        assert_eq!(no_usage_obs.usage.provider_cost_usd_ticks, None);
+
+        let empty_data_obs = observe_xai_images_json_body(br#"{"data":[]}"#);
+        assert!(!empty_data_obs.usage.present);
+        assert!(!empty_data_obs.usage.billable_present);
+
+        let ast_no_usage_obs = observe_non_stream_json_value_for_shape(
+            &serde_json::json!({"data":[{"url":"https://img.x.ai/1.png"}]}),
+            UsageShape::XaiImages,
+        );
+        assert!(ast_no_usage_obs.usage.present);
+        assert!(ast_no_usage_obs.usage.billable_present);
+        assert!(ast_no_usage_obs.usage.prefer_provider_cost_when_zero_token);
+        assert_eq!(ast_no_usage_obs.usage.provider_cost_usd_ticks, None);
     }
 }

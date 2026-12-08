@@ -6888,6 +6888,10 @@ impl Lifecycle {
                     limit_request.xai_image_size.as_deref(),
                 )
             })
+        } else if limit_request.xai_unbounded_server_side_tools {
+            // xAI server-side built-in tool invocations execute outside token-only estimation
+            // and can exceed token reservations, so fail closed under CostUsd limits.
+            None
         } else {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
                 if let Some(input) = local_cache_input {
