@@ -110,7 +110,7 @@ struct RawOidcConfig {
 impl LoadedConfig {
     pub fn load(config_override: Option<&Path>, profile_override: Option<&str>) -> Result<Self> {
         let path = resolve_config_path(config_override)?;
-        let raw_text = read_input_file(&path, MAX_CONFIG_BYTES, true)?;
+        let raw_text = read_input_file(&path, MAX_CONFIG_BYTES, true, true)?;
         let canonical_path = config_identity_path(&path);
         let parsed: RawConfigFile = toml::from_str(&raw_text).map_err(|e| {
             AuthCliError::Config(format!("invalid TOML in {}: {e}", path.display()))
@@ -186,31 +186,59 @@ pub fn resolve_config_path(override_path: Option<&Path>) -> Result<PathBuf> {
 /// kubelet swaps `..data` to a new timestamped directory. For a regular file this equals
 /// `canonicalize(path)`.
 fn config_identity_path(path: &Path) -> PathBuf {
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+    let Some(name) = path.file_name() else {
         return path.to_path_buf();
     };
-    let parent = if parent.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent
-    };
-    std::fs::canonicalize(parent)
+    std::fs::canonicalize(parent_dir(path))
         .map(|dir| dir.join(name))
         .unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn parent_dir(path: &Path) -> &Path {
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
+    }
+}
+
+/// Resolves `assertion_file` through symlinks that stay inside the directory containing
+/// the configured entry. Kubernetes projected and Secret volumes satisfy this
+/// (`token -> ..data/token -> ..<timestamp>/token`). A link that escapes the directory is
+/// refused so whoever can replace the entry cannot make the CLI send another readable
+/// file to the token endpoint. The returned path contains no symlinks.
+fn resolve_confined_assertion_path(path: &Path) -> Result<PathBuf> {
+    let root = std::fs::canonicalize(parent_dir(path))
+        .map_err(|e| AuthCliError::Io(format!("resolve {}: {e}", parent_dir(path).display())))?;
+    let target = std::fs::canonicalize(path)
+        .map_err(|e| AuthCliError::Io(format!("open {}: {e}", path.display())))?;
+    if !target.starts_with(&root) {
+        return Err(AuthCliError::Security(format!(
+            "refusing assertion_file {}: symlink target {} is outside {}",
+            path.display(),
+            target.display(),
+            root.display()
+        )));
+    }
+    Ok(target)
+}
+
 /// Reads a read-only input (`config.toml`, `assertion_file`).
 ///
-/// Symlinks are followed so Kubernetes projected ServiceAccount token, ConfigMap, and
-/// Secret mounts work: their kubelet `AtomicWriter` layout is
-/// `name -> ..data/name`, `..data -> ..<timestamp>/`. The opened target must still be a
-/// regular file within `max_bytes`. Paths this CLI writes (token cache, `file-0600`
-/// keyring) keep refusing symlinks through [`open_no_follow`].
+/// With `follow_symlinks`, symlinks are followed so Kubernetes ConfigMap and Secret
+/// mounts work: their kubelet `AtomicWriter` layout is `name -> ..data/name`,
+/// `..data -> ..<timestamp>/`. Without it the final component must not be a symlink.
+/// The opened target must be a regular file within `max_bytes`. Paths this CLI writes
+/// (token cache, `file-0600` keyring reads) refuse symlinks through [`open_no_follow`].
 ///
 /// With `require_trusted_owner`, the target must be owned by the current user or root and
 /// must not be group- or world-writable.
-fn read_input_file(path: &Path, max_bytes: usize, require_trusted_owner: bool) -> Result<String> {
-    let file = open_read_only_input(path)?;
+fn read_input_file(
+    path: &Path,
+    max_bytes: usize,
+    require_trusted_owner: bool,
+    follow_symlinks: bool,
+) -> Result<String> {
+    let file = open_read_only_input(path, follow_symlinks)?;
     let meta = file
         .metadata()
         .map_err(|e| AuthCliError::Io(format!("stat {}: {e}", path.display())))?;
@@ -239,18 +267,26 @@ fn read_input_file(path: &Path, max_bytes: usize, require_trusted_owner: bool) -
         .map_err(|_| AuthCliError::Config(format!("file {} is not valid UTF-8", path.display())))
 }
 
-/// Opens a read-only input, following symlinks. `O_NONBLOCK` keeps a FIFO from blocking
-/// the open so the regular-file check can reject it; it has no effect on regular files.
-fn open_read_only_input(path: &Path) -> Result<File> {
+/// Opens a read-only input. `O_NONBLOCK` keeps a FIFO from blocking the open so the
+/// regular-file check can reject it; it has no effect on regular files.
+fn open_read_only_input(path: &Path, follow_symlinks: bool) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NONBLOCK);
+        let no_follow = if follow_symlinks { 0 } else { libc::O_NOFOLLOW };
+        opts.custom_flags(libc::O_NONBLOCK | no_follow);
     }
-    opts.open(path)
-        .map_err(|err| AuthCliError::Io(format!("open {}: {err}", path.display())))
+    #[cfg(not(unix))]
+    let _ = follow_symlinks;
+    opts.open(path).map_err(|err| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return AuthCliError::Security(format!("refusing symlink at path {}", path.display()));
+        }
+        AuthCliError::Io(format!("open {}: {err}", path.display()))
+    })
 }
 
 fn verify_read_only_input_owner_and_mode(meta: &std::fs::Metadata, path: &Path) -> Result<()> {
@@ -351,25 +387,58 @@ pub fn unsafe_free_geteuid() -> u32 {
     }
 }
 
-/// Validates an endpoint URL. `https://` is always accepted. `http://` requires the
-/// explicit `allow_insecure_http` opt-in and is limited to hosts whose traffic never
-/// leaves the machine or the cluster network: loopback, or a Kubernetes Service DNS name.
+/// Validates an OIDC endpoint URL. `https://` is always accepted; `http://` requires the
+/// explicit `allow_insecure_http` opt-in and a loopback host. OIDC token endpoints receive
+/// refresh tokens, so they never get the Kubernetes Service exception.
 pub fn validate_endpoint_url(raw: &str, field: &str, allow_insecure_http: bool) -> Result<String> {
+    validate_url(raw, field, allow_insecure_http, false)
+}
+
+/// Validates the cc-lb proxy exchange endpoint (`proxy_url`, `token_endpoint`). With
+/// `allow_insecure_http`, `http://` is accepted for loopback and for Kubernetes Service
+/// DNS names. The name is trusted as cluster DNS resolves it: an `ExternalName` Service
+/// can still point off-cluster, which the operator controls and the docs call out.
+pub fn validate_proxy_endpoint_url(
+    raw: &str,
+    field: &str,
+    allow_insecure_http: bool,
+) -> Result<String> {
+    validate_url(raw, field, allow_insecure_http, true)
+}
+
+fn validate_url(
+    raw: &str,
+    field: &str,
+    allow_insecure_http: bool,
+    allow_cluster_service: bool,
+) -> Result<String> {
     let parsed = Url::parse(raw.trim())
         .map_err(|e| AuthCliError::Config(format!("invalid URL for {field}: {e}")))?;
     match parsed.scheme() {
         "https" => {}
         "http" if allow_insecure_http => {
             let host = parsed.host_str().unwrap_or_default();
-            if !is_loopback_host(host) && !is_kubernetes_service_host(host) {
+            let permitted = is_loopback_host(host)
+                || (allow_cluster_service && is_kubernetes_service_host(host));
+            if !permitted {
+                let scope = if allow_cluster_service {
+                    "loopback hosts or Kubernetes Service DNS names (<service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local)"
+                } else {
+                    "loopback hosts"
+                };
                 return Err(AuthCliError::Security(format!(
-                    "{field}: allow_insecure_http permits only loopback hosts or Kubernetes Service DNS names (<service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local), got '{host}'"
+                    "{field}: allow_insecure_http permits only {scope}, got '{host}'"
                 )));
             }
         }
-        "http" => {
+        "http" if allow_cluster_service => {
             return Err(AuthCliError::Security(format!(
                 "{field} must use https:// (set allow_insecure_http = true for loopback or in-cluster Kubernetes Service endpoints)"
+            )));
+        }
+        "http" => {
+            return Err(AuthCliError::Security(format!(
+                "{field} must use https:// (set allow_insecure_http = true for loopback testing)"
             )));
         }
         other => {
@@ -419,9 +488,10 @@ fn is_dns_label(label: &str) -> bool {
 }
 
 fn validate_profile(name: &str, raw: &RawProfileConfig) -> Result<ProfileConfig> {
-    let proxy_url = validate_endpoint_url(&raw.proxy_url, "proxy_url", raw.allow_insecure_http)?;
+    let proxy_url =
+        validate_proxy_endpoint_url(&raw.proxy_url, "proxy_url", raw.allow_insecure_http)?;
     let token_endpoint = match raw.token_endpoint.as_deref() {
-        Some(ep) => validate_endpoint_url(ep, "token_endpoint", raw.allow_insecure_http)?,
+        Some(ep) => validate_proxy_endpoint_url(ep, "token_endpoint", raw.allow_insecure_http)?,
         None => format!("{proxy_url}/v1/oauth/token"),
     };
 
@@ -580,7 +650,8 @@ pub fn run_assertion_command(argv: &[String]) -> Result<SecretString> {
 }
 
 pub fn read_assertion_file(path: &Path) -> Result<SecretString> {
-    let raw = read_input_file(path, MAX_ASSERTION_BYTES, false)?;
+    let resolved = resolve_confined_assertion_path(path)?;
+    let raw = read_input_file(&resolved, MAX_ASSERTION_BYTES, false, false)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AuthCliError::Protocol(format!(
@@ -598,7 +669,7 @@ mod tests {
     #[test]
     fn https_is_accepted_without_opt_in() {
         assert_eq!(
-            validate_endpoint_url("https://proxy.example.com/", "proxy_url", false).unwrap(),
+            validate_proxy_endpoint_url("https://proxy.example.com/", "proxy_url", false).unwrap(),
             "https://proxy.example.com"
         );
     }
@@ -612,7 +683,7 @@ mod tests {
             "http://cc-lb.llm-proxy.svc:8080",
             "http://proxy.example.com",
         ] {
-            let err = validate_endpoint_url(url, "proxy_url", false).unwrap_err();
+            let err = validate_proxy_endpoint_url(url, "proxy_url", false).unwrap_err();
             assert!(
                 matches!(&err, AuthCliError::Security(m) if m.contains("must use https://")),
                 "{url}: {err}"
@@ -632,7 +703,7 @@ mod tests {
             "http://cc-lb.llm-proxy.svc:8080",
             "http://pod-0.cc-lb.llm-proxy.svc.cluster.local:8080",
         ] {
-            validate_endpoint_url(url, "proxy_url", true)
+            validate_proxy_endpoint_url(url, "proxy_url", true)
                 .unwrap_or_else(|err| panic!("{url} should be accepted: {err}"));
         }
     }
@@ -652,7 +723,7 @@ mod tests {
             "http://-cc-lb.llm-proxy.svc:8080",
             "http://cc_lb.llm-proxy.svc:8080",
         ] {
-            let err = validate_endpoint_url(url, "proxy_url", true).unwrap_err();
+            let err = validate_proxy_endpoint_url(url, "proxy_url", true).unwrap_err();
             assert!(
                 matches!(&err, AuthCliError::Security(m) if m.contains("allow_insecure_http permits only")),
                 "{url}: {err}"
@@ -661,13 +732,80 @@ mod tests {
     }
 
     #[test]
+    fn oidc_endpoints_keep_loopback_only_http() {
+        validate_endpoint_url("http://127.0.0.1:8080", "oidc.token_endpoint", true).unwrap();
+        for url in [
+            "http://idp.auth.svc.cluster.local:8080",
+            "http://idp.auth.svc:8080",
+        ] {
+            let err = validate_endpoint_url(url, "oidc.token_endpoint", true).unwrap_err();
+            assert!(
+                matches!(&err, AuthCliError::Security(m) if m.contains("permits only loopback hosts, got")),
+                "{url}: {err}"
+            );
+        }
+        let err = validate_endpoint_url("http://idp.auth.svc:8080", "oidc.issuer_url", false)
+            .unwrap_err();
+        assert!(
+            matches!(&err, AuthCliError::Security(m) if m.contains("for loopback testing")),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn assertion_symlinks_must_stay_inside_their_directory() {
+        use std::os::unix::fs::symlink;
+        let outside = tempfile::TempDir::new().unwrap();
+        let secret = outside.path().join("id_ed25519");
+        std::fs::write(&secret, "not-an-assertion").unwrap();
+
+        let mount = tempfile::TempDir::new().unwrap();
+        // Direct escape.
+        let direct = mount.path().join("token");
+        symlink(&secret, &direct).unwrap();
+        // Escape through a directory symlink that mimics `..data`.
+        let nested = mount.path().join("nested");
+        std::fs::create_dir(&nested).unwrap();
+        symlink(outside.path(), nested.join("..data")).unwrap();
+        let via_data = nested.join("token");
+        symlink("..data/id_ed25519", &via_data).unwrap();
+
+        for path in [&direct, &via_data] {
+            let err = read_assertion_file(path).unwrap_err();
+            assert!(
+                matches!(&err, AuthCliError::Security(m) if m.contains("is outside")),
+                "{}: {err}",
+                path.display()
+            );
+        }
+
+        // Config files are not sent anywhere, so their symlinks may leave the directory
+        // (for example dotfiles managed from another checkout).
+        let cfg_target = outside.path().join("config.toml");
+        std::fs::write(
+            &cfg_target,
+            "[profiles.a]\nproxy_url = \"https://proxy.example.com\"\nassertion_file = \"/t\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            &cfg_target,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
+        let cfg_link = mount.path().join("config.toml");
+        symlink(&cfg_target, &cfg_link).unwrap();
+        LoadedConfig::load(Some(&cfg_link), None).unwrap();
+    }
+
+    #[test]
     fn credentials_and_unknown_schemes_are_rejected_even_with_opt_in() {
         assert!(matches!(
-            validate_endpoint_url("http://u:p@cc-lb.ns.svc:8080", "proxy_url", true),
+            validate_proxy_endpoint_url("http://u:p@cc-lb.ns.svc:8080", "proxy_url", true),
             Err(AuthCliError::Config(_))
         ));
         assert!(matches!(
-            validate_endpoint_url("ftp://cc-lb.ns.svc", "proxy_url", true),
+            validate_proxy_endpoint_url("ftp://cc-lb.ns.svc", "proxy_url", true),
             Err(AuthCliError::Config(_))
         ));
     }
@@ -783,17 +921,31 @@ mod tests {
         let link_to_fifo = dir.path().join("fifo-link");
         std::os::unix::fs::symlink(&fifo, &link_to_fifo).unwrap();
 
-        for path in [&fifo, &subdir, &link_to_fifo] {
-            for result in [
-                read_input_file(path, MAX_CONFIG_BYTES, true).map(drop),
-                read_assertion_file(path).map(drop),
-            ] {
-                assert!(
-                    matches!(&result, Err(AuthCliError::Security(m)) if m.contains("non-regular")),
-                    "{}: {result:?}",
-                    path.display()
-                );
+        // A blocking open on a FIFO with no writer never returns, so run the reads on a
+        // worker thread and fail with a bounded wait if one of them hangs.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let paths = [fifo, subdir, link_to_fifo];
+        std::thread::spawn(move || {
+            for path in &paths {
+                for result in [
+                    read_input_file(path, MAX_CONFIG_BYTES, true, true).map(drop),
+                    read_assertion_file(path).map(drop),
+                ] {
+                    if tx.send((path.clone(), result)).is_err() {
+                        return;
+                    }
+                }
             }
+        });
+        for _ in 0..6 {
+            let (path, result) = rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("reading a non-regular input must not block");
+            assert!(
+                matches!(&result, Err(AuthCliError::Security(m)) if m.contains("non-regular")),
+                "{}: {result:?}",
+                path.display()
+            );
         }
     }
 

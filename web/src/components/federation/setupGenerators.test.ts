@@ -89,6 +89,13 @@ describe('federation setupGenerators', () => {
     expect(inferAuthModeForIssuer(cfIssuer)).toBe('cloudflare_access');
     expect(inferAuthModeForIssuer(googleIssuer)).toBe('oidc');
     expect(inferAuthModeForIssuer(ghaIssuer)).toBe('workload_file');
+    expect(
+      inferAuthModeForIssuer({
+        ...ghaIssuer,
+        issuer_url:
+          'https://container.googleapis.com/v1/projects/p/locations/us-east4/clusters/c',
+      }),
+    ).toBe('workload_file');
     expect(inferAuthModeForIssuer(null)).toBe('cloudflare_access');
   });
 

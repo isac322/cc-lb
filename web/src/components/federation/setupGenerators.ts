@@ -448,6 +448,7 @@ export function inferAuthModeForIssuer(
   if (
     url.includes('token.actions.githubusercontent.com') ||
     url.includes('kubernetes') ||
+    url.includes('container.googleapis.com') ||
     url.includes('accounts.gcp') ||
     url.includes('sts.amazonaws.com')
   ) {
