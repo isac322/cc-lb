@@ -127,7 +127,9 @@ export function FederationSetupPanel({
   const [allowUnrestricted, setAllowUnrestricted] = useState(false);
 
   const validationError = useMemo(() => {
-    const proxyErr = validateEndpointInput(proxyUrl, 'Proxy URL');
+    const proxyErr = validateEndpointInput(proxyUrl, 'Proxy URL', {
+      allowClusterHttp: true,
+    });
     if (proxyErr) return proxyErr;
 
     const adminErr = validateEndpointInput(adminUrl, 'Admin URL');

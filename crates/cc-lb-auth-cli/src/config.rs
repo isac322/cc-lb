@@ -110,8 +110,8 @@ struct RawOidcConfig {
 impl LoadedConfig {
     pub fn load(config_override: Option<&Path>, profile_override: Option<&str>) -> Result<Self> {
         let path = resolve_config_path(config_override)?;
-        let raw_text = read_regular_file_checked(&path, MAX_CONFIG_BYTES, true)?;
-        let canonical_path = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+        let raw_text = read_input_file(&path, MAX_CONFIG_BYTES, true)?;
+        let canonical_path = config_identity_path(&path);
         let parsed: RawConfigFile = toml::from_str(&raw_text).map_err(|e| {
             AuthCliError::Config(format!("invalid TOML in {}: {e}", path.display()))
         })?;
@@ -180,12 +180,37 @@ pub fn resolve_config_path(override_path: Option<&Path>) -> Result<PathBuf> {
     ))
 }
 
-pub fn read_regular_file_checked(
-    path: &Path,
-    max_bytes: usize,
-    enforce_private_permissions: bool,
-) -> Result<String> {
-    let file = open_no_follow(path)?;
+/// Path that identifies a config for token-cache and OIDC-session scoping. The parent
+/// directory is canonicalized but the final component is kept, so a symlinked config
+/// (Kubernetes ConfigMap `config.toml -> ..data/config.toml`) keeps one identity when the
+/// kubelet swaps `..data` to a new timestamped directory. For a regular file this equals
+/// `canonicalize(path)`.
+fn config_identity_path(path: &Path) -> PathBuf {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return path.to_path_buf();
+    };
+    let parent = if parent.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent
+    };
+    std::fs::canonicalize(parent)
+        .map(|dir| dir.join(name))
+        .unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Reads a read-only input (`config.toml`, `assertion_file`).
+///
+/// Symlinks are followed so Kubernetes projected ServiceAccount token, ConfigMap, and
+/// Secret mounts work: their kubelet `AtomicWriter` layout is
+/// `name -> ..data/name`, `..data -> ..<timestamp>/`. The opened target must still be a
+/// regular file within `max_bytes`. Paths this CLI writes (token cache, `file-0600`
+/// keyring) keep refusing symlinks through [`open_no_follow`].
+///
+/// With `require_trusted_owner`, the target must be owned by the current user or root and
+/// must not be group- or world-writable.
+fn read_input_file(path: &Path, max_bytes: usize, require_trusted_owner: bool) -> Result<String> {
+    let file = open_read_only_input(path)?;
     let meta = file
         .metadata()
         .map_err(|e| AuthCliError::Io(format!("stat {}: {e}", path.display())))?;
@@ -195,8 +220,8 @@ pub fn read_regular_file_checked(
             path.display()
         )));
     }
-    if enforce_private_permissions {
-        verify_owner_and_mode(&meta, path, 0o022)?;
+    if require_trusted_owner {
+        verify_read_only_input_owner_and_mode(&meta, path)?;
     }
 
     let mut buf = Vec::new();
@@ -212,6 +237,59 @@ pub fn read_regular_file_checked(
     }
     String::from_utf8(buf)
         .map_err(|_| AuthCliError::Config(format!("file {} is not valid UTF-8", path.display())))
+}
+
+/// Opens a read-only input, following symlinks. `O_NONBLOCK` keeps a FIFO from blocking
+/// the open so the regular-file check can reject it; it has no effect on regular files.
+fn open_read_only_input(path: &Path) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    opts.open(path)
+        .map_err(|err| AuthCliError::Io(format!("open {}: {err}", path.display())))
+}
+
+fn verify_read_only_input_owner_and_mode(meta: &std::fs::Metadata, path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        check_read_only_input_owner_and_mode(meta.uid(), meta.mode(), unsafe_free_geteuid())
+            .map_err(|reason| {
+                AuthCliError::Security(format!("file {}: {reason}", path.display()))
+            })?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (meta, path);
+    }
+    Ok(())
+}
+
+/// Root ownership is accepted because Kubernetes ConfigMap and Secret volumes are
+/// root-owned (`0444`/`0400`) inside non-root containers; root can rewrite any file of
+/// the current user anyway, so it adds no new writer.
+#[cfg(unix)]
+fn check_read_only_input_owner_and_mode(
+    uid: u32,
+    mode: u32,
+    current_uid: u32,
+) -> std::result::Result<(), String> {
+    if uid != current_uid && uid != 0 {
+        return Err(format!(
+            "owned by uid {uid}; expected current uid {current_uid} or root"
+        ));
+    }
+    let mode = mode & 0o777;
+    if mode & 0o022 != 0 {
+        return Err(format!(
+            "refusing group/world-writable file (mode {mode:03o}); run chmod go-w (chmod 600 recommended)"
+        ));
+    }
+    Ok(())
 }
 
 pub fn open_no_follow(path: &Path) -> Result<File> {
@@ -273,6 +351,9 @@ pub fn unsafe_free_geteuid() -> u32 {
     }
 }
 
+/// Validates an endpoint URL. `https://` is always accepted. `http://` requires the
+/// explicit `allow_insecure_http` opt-in and is limited to hosts whose traffic never
+/// leaves the machine or the cluster network: loopback, or a Kubernetes Service DNS name.
 pub fn validate_endpoint_url(raw: &str, field: &str, allow_insecure_http: bool) -> Result<String> {
     let parsed = Url::parse(raw.trim())
         .map_err(|e| AuthCliError::Config(format!("invalid URL for {field}: {e}")))?;
@@ -280,15 +361,15 @@ pub fn validate_endpoint_url(raw: &str, field: &str, allow_insecure_http: bool) 
         "https" => {}
         "http" if allow_insecure_http => {
             let host = parsed.host_str().unwrap_or_default();
-            if !is_loopback_host(host) {
+            if !is_loopback_host(host) && !is_kubernetes_service_host(host) {
                 return Err(AuthCliError::Security(format!(
-                    "{field}: allow_insecure_http permits only loopback hosts, got '{host}'"
+                    "{field}: allow_insecure_http permits only loopback hosts or Kubernetes Service DNS names (<service>.<namespace>.svc or <service>.<namespace>.svc.cluster.local), got '{host}'"
                 )));
             }
         }
         "http" => {
             return Err(AuthCliError::Security(format!(
-                "{field} must use https:// (set allow_insecure_http = true for loopback testing)"
+                "{field} must use https:// (set allow_insecure_http = true for loopback or in-cluster Kubernetes Service endpoints)"
             )));
         }
         other => {
@@ -310,6 +391,31 @@ pub fn validate_endpoint_url(raw: &str, field: &str, allow_insecure_http: bool) 
 
 fn is_loopback_host(host: &str) -> bool {
     matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// Matches Kubernetes Service DNS names: `<service>.<namespace>.svc` or
+/// `<service>.<namespace>.svc.cluster.local`, optionally with more leading labels
+/// (headless Service pod records) and a trailing root dot. Custom cluster domains are
+/// reachable through the `.svc` form, which the pod resolver search path completes.
+fn is_kubernetes_service_host(host: &str) -> bool {
+    let host = host.strip_suffix('.').unwrap_or(host);
+    let Some(prefix) = host
+        .strip_suffix(".svc.cluster.local")
+        .or_else(|| host.strip_suffix(".svc"))
+    else {
+        return false;
+    };
+    prefix.split('.').count() >= 2 && prefix.split('.').all(is_dns_label)
+}
+
+fn is_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn validate_profile(name: &str, raw: &RawProfileConfig) -> Result<ProfileConfig> {
@@ -474,7 +580,7 @@ pub fn run_assertion_command(argv: &[String]) -> Result<SecretString> {
 }
 
 pub fn read_assertion_file(path: &Path) -> Result<SecretString> {
-    let raw = read_regular_file_checked(path, MAX_ASSERTION_BYTES, false)?;
+    let raw = read_input_file(path, MAX_ASSERTION_BYTES, false)?;
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err(AuthCliError::Protocol(format!(
@@ -483,4 +589,296 @@ pub fn read_assertion_file(path: &Path) -> Result<SecretString> {
         )));
     }
     Ok(SecretString::from(trimmed.to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn https_is_accepted_without_opt_in() {
+        assert_eq!(
+            validate_endpoint_url("https://proxy.example.com/", "proxy_url", false).unwrap(),
+            "https://proxy.example.com"
+        );
+    }
+
+    #[test]
+    fn plain_http_requires_explicit_opt_in() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://cc-lb.llm-proxy.svc.cluster.local:8080",
+            "http://cc-lb.llm-proxy.svc:8080",
+            "http://proxy.example.com",
+        ] {
+            let err = validate_endpoint_url(url, "proxy_url", false).unwrap_err();
+            assert!(
+                matches!(&err, AuthCliError::Security(m) if m.contains("must use https://")),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn opt_in_http_allows_loopback_and_kubernetes_service_names() {
+        for url in [
+            "http://127.0.0.1:8080",
+            "http://localhost:8080",
+            "http://[::1]:8080",
+            "http://cc-lb.llm-proxy.svc.cluster.local:8080",
+            "http://CC-LB.LLM-PROXY.SVC.CLUSTER.LOCAL:8080",
+            "http://cc-lb.llm-proxy.svc.cluster.local.:8080",
+            "http://cc-lb.llm-proxy.svc:8080",
+            "http://pod-0.cc-lb.llm-proxy.svc.cluster.local:8080",
+        ] {
+            validate_endpoint_url(url, "proxy_url", true)
+                .unwrap_or_else(|err| panic!("{url} should be accepted: {err}"));
+        }
+    }
+
+    #[test]
+    fn opt_in_http_still_rejects_hosts_outside_the_cluster() {
+        for url in [
+            "http://proxy.example.com",
+            "http://10.0.0.12:8080",
+            "http://cc-lb:8080",
+            "http://cc-lb.llm-proxy:8080",
+            "http://llm-proxy.svc:8080",
+            "http://svc.cluster.local:8080",
+            "http://cc-lb.llm-proxy.svc.example.com:8080",
+            "http://cc-lb.llm-proxy.svc.cluster.local.evil.com:8080",
+            "http://cc-lb..svc.cluster.local:8080",
+            "http://-cc-lb.llm-proxy.svc:8080",
+            "http://cc_lb.llm-proxy.svc:8080",
+        ] {
+            let err = validate_endpoint_url(url, "proxy_url", true).unwrap_err();
+            assert!(
+                matches!(&err, AuthCliError::Security(m) if m.contains("allow_insecure_http permits only")),
+                "{url}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn credentials_and_unknown_schemes_are_rejected_even_with_opt_in() {
+        assert!(matches!(
+            validate_endpoint_url("http://u:p@cc-lb.ns.svc:8080", "proxy_url", true),
+            Err(AuthCliError::Config(_))
+        ));
+        assert!(matches!(
+            validate_endpoint_url("ftp://cc-lb.ns.svc", "proxy_url", true),
+            Err(AuthCliError::Config(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_input_owner_and_mode_policy() {
+        const ME: u32 = 1000;
+        // Owned by the current user or root, not group/world-writable: accepted.
+        for (uid, mode) in [
+            (ME, 0o600),
+            (ME, 0o644),
+            (ME, 0o400),
+            (0, 0o444),
+            (0, 0o400),
+            (0, 0o644),
+        ] {
+            assert!(
+                check_read_only_input_owner_and_mode(uid, 0o100_000 | mode, ME).is_ok(),
+                "uid {uid} mode {mode:o}"
+            );
+        }
+        // Group- or world-writable: rejected regardless of owner.
+        for (uid, mode) in [
+            (ME, 0o660),
+            (ME, 0o620),
+            (ME, 0o602),
+            (ME, 0o666),
+            (0, 0o664),
+        ] {
+            let err = check_read_only_input_owner_and_mode(uid, mode, ME).unwrap_err();
+            assert!(err.contains("group/world-writable"), "{mode:o}: {err}");
+        }
+        // Another non-root user: rejected.
+        let err = check_read_only_input_owner_and_mode(1001, 0o400, ME).unwrap_err();
+        assert!(err.contains("owned by uid 1001"), "{err}");
+    }
+
+    /// Builds the kubelet `AtomicWriter` layout:
+    /// `<dir>/<name> -> ..data/<name>`, `..data -> ..2026_12_08_00_00_00.000000000/`.
+    #[cfg(unix)]
+    fn atomic_writer_mount(dir: &Path, name: &str, contents: &[u8], mode: u32) -> PathBuf {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let ts = dir.join("..2026_12_08_00_00_00.000000000");
+        std::fs::create_dir(&ts).unwrap();
+        let target = ts.join(name);
+        std::fs::write(&target, contents).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+        symlink("..2026_12_08_00_00_00.000000000", dir.join("..data")).unwrap();
+        let link = dir.join(name);
+        symlink(Path::new("..data").join(name), &link).unwrap();
+        link
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_writer_symlinks_are_followed_for_read_only_inputs() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let token = atomic_writer_mount(dir.path(), "token", b"  header.payload.sig\n", 0o600);
+        assert!(
+            std::fs::symlink_metadata(&token)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        let secret = read_assertion_file(&token).unwrap();
+        assert_eq!(
+            secrecy::ExposeSecret::expose_secret(&secret),
+            "header.payload.sig"
+        );
+
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let cfg = atomic_writer_mount(
+            cfg_dir.path(),
+            "config.toml",
+            b"[profiles.k8s]\nproxy_url = \"http://cc-lb.llm-proxy.svc.cluster.local:8080\"\nallow_insecure_http = true\nassertion_file = \"/var/run/secrets/cc-lb/token\"\n",
+            0o444,
+        );
+        let loaded = LoadedConfig::load(Some(&cfg), None).unwrap();
+        assert_eq!(loaded.profile_name, "k8s");
+        assert_eq!(
+            loaded.profile.proxy_url,
+            "http://cc-lb.llm-proxy.svc.cluster.local:8080"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writable_config_behind_symlinks_is_still_rejected() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = atomic_writer_mount(
+            dir.path(),
+            "config.toml",
+            b"[profiles.k8s]\nproxy_url = \"https://proxy.example.com\"\nassertion_file = \"/t\"\n",
+            0o664,
+        );
+        let err = LoadedConfig::load(Some(&cfg), None).unwrap_err();
+        assert!(
+            matches!(&err, AuthCliError::Security(m) if m.contains("group/world-writable")),
+            "{err}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_regular_inputs_are_rejected_without_blocking() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let fifo = dir.path().join("fifo");
+        let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(status.success());
+        let subdir = dir.path().join("dir");
+        std::fs::create_dir(&subdir).unwrap();
+        let link_to_fifo = dir.path().join("fifo-link");
+        std::os::unix::fs::symlink(&fifo, &link_to_fifo).unwrap();
+
+        for path in [&fifo, &subdir, &link_to_fifo] {
+            for result in [
+                read_input_file(path, MAX_CONFIG_BYTES, true).map(drop),
+                read_assertion_file(path).map(drop),
+            ] {
+                assert!(
+                    matches!(&result, Err(AuthCliError::Security(m)) if m.contains("non-regular")),
+                    "{}: {result:?}",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_inputs_are_rejected_through_symlinks() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let big_token = dir.path().join("big-token");
+        std::fs::write(&big_token, vec![b'a'; MAX_ASSERTION_BYTES + 1]).unwrap();
+        let big_cfg = dir.path().join("big.toml");
+        std::fs::write(&big_cfg, vec![b'#'; MAX_CONFIG_BYTES + 1]).unwrap();
+        #[cfg(unix)]
+        let (big_token, big_cfg) = {
+            use std::os::unix::fs::{PermissionsExt, symlink};
+            std::fs::set_permissions(&big_cfg, std::fs::Permissions::from_mode(0o600)).unwrap();
+            let t = dir.path().join("token-link");
+            let c = dir.path().join("cfg-link");
+            symlink(&big_token, &t).unwrap();
+            symlink(&big_cfg, &c).unwrap();
+            (t, c)
+        };
+        assert!(matches!(
+            read_assertion_file(&big_token),
+            Err(AuthCliError::Security(m)) if m.contains("byte limit")
+        ));
+        assert!(matches!(
+            LoadedConfig::load(Some(&big_cfg), None),
+            Err(AuthCliError::Security(m)) if m.contains("byte limit")
+        ));
+
+        let exact = dir.path().join("exact-token");
+        std::fs::write(&exact, vec![b'a'; MAX_ASSERTION_BYTES]).unwrap();
+        assert!(read_assertion_file(&exact).is_ok());
+    }
+
+    /// Kubelet rotation: write a new timestamped directory and atomically repoint `..data`.
+    #[cfg(unix)]
+    fn rotate_atomic_writer_mount(dir: &Path, name: &str, contents: &[u8], mode: u32) {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let ts_name = "..2026_12_08_01_00_00.000000000";
+        let ts = dir.join(ts_name);
+        std::fs::create_dir(&ts).unwrap();
+        let target = ts.join(name);
+        std::fs::write(&target, contents).unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).unwrap();
+        let tmp = dir.join("..data_tmp");
+        symlink(ts_name, &tmp).unwrap();
+        std::fs::rename(&tmp, dir.join("..data")).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rotated_atomic_writer_mount_keeps_config_identity_and_serves_new_contents() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = atomic_writer_mount(
+            dir.path(),
+            "config.toml",
+            b"[profiles.a]\nproxy_url = \"https://one.example.com\"\nassertion_file = \"/t\"\n",
+            0o444,
+        );
+        let first = LoadedConfig::load(Some(&cfg), None).unwrap();
+        rotate_atomic_writer_mount(
+            dir.path(),
+            "config.toml",
+            b"[profiles.a]\nproxy_url = \"https://two.example.com\"\nassertion_file = \"/t\"\n",
+            0o444,
+        );
+        let second = LoadedConfig::load(Some(&cfg), None).unwrap();
+        assert_eq!(first.config_path, second.config_path);
+        assert_eq!(
+            first.config_path,
+            std::fs::canonicalize(dir.path())
+                .unwrap()
+                .join("config.toml")
+        );
+        assert_eq!(second.profile.proxy_url, "https://two.example.com");
+    }
+
+    #[test]
+    fn config_identity_matches_canonicalize_for_regular_files() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "").unwrap();
+        assert_eq!(
+            config_identity_path(&cfg),
+            std::fs::canonicalize(&cfg).unwrap()
+        );
+    }
 }
