@@ -16,9 +16,9 @@ use cc_lb_storage_api::PromptCacheObservationRecord;
 
 mod codex;
 
-// Schema-6 identity independently derived from the three-block golden body below.
+// Schema-7 identity independently derived from the three-block golden body below.
 const KEEPALIVE_IDENTITY_KEY: &str =
-    "a9dbee437076709a34484806d86886bf7c0d944be8ef721bad98659895c52036";
+    "ad0895504dc4a8fbdd0bc438ac5addb8796dc10cf9af62b1d843b536a2510f1d";
 
 fn accounting_guard() -> ResponseAccountingGuard {
     AttemptIntent::observe_only()
@@ -1454,7 +1454,10 @@ async fn oauth_keepalive_publishes_exact_dispatched_prefix_before_finalization()
     assert_eq!(record.prefix_content_block_index, 2);
     assert_eq!(record.estimated_prefix_tokens, 19_821);
     assert_eq!(record.token_estimate_source, "serialized_prefix_bytes_v1");
-    assert_eq!(record.hash_schema_version, 6);
+    assert_eq!(
+        record.hash_schema_version,
+        crate::lifecycle::HASH_SCHEMA_VERSION
+    );
     assert!(record.last_observed_at_unix_secs >= before_dispatch);
     assert!(record.last_observed_at_unix_secs <= after_dispatch);
     assert_eq!(
