@@ -496,3 +496,37 @@ async fn finish_overview_error_attribution(storage: &SqliteStorage) -> StorageRe
         tx.commit().await.map_err(map_sqlx_error)?;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::MIGRATOR;
+
+    #[test]
+    fn sqlite_migration_versions_are_unique() {
+        let mut seen: HashMap<i64, &str> = HashMap::new();
+        let mut prev_version: Option<i64> = None;
+        for migration in MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+        {
+            if let Some(prev) = seen.insert(migration.version, migration.description.as_ref()) {
+                panic!(
+                    "duplicate sqlite migration version {}: `{prev}` vs `{}`",
+                    migration.version, migration.description
+                );
+            }
+            if let Some(prev) = prev_version {
+                assert!(
+                    prev < migration.version,
+                    "sqlite migration versions must be strictly ascending: {prev} before {}",
+                    migration.version
+                );
+            }
+            prev_version = Some(migration.version);
+        }
+        assert_eq!(seen.get(&142).copied(), Some("upstream health state"));
+        assert_eq!(seen.get(&143).copied(), Some("price catalog overlays"));
+    }
+}
