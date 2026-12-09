@@ -50,7 +50,7 @@ export const REQUEST_EVENT_KINDS_BY_PROVIDER: Record<
     'embeddings',
     'gemini_predict',
   ],
-  xai: ['openai_responses', 'chat_completions'],
+  xai: ['openai_responses', 'chat_completions', 'images', 'audio'],
 };
 
 export function requestEventKindsForProvider(
@@ -161,8 +161,7 @@ export interface ProviderCapabilities {
   limitReset: boolean;
   warmup: boolean;
   cacheKeepalive: boolean;
-  apiKeyUsageReport: boolean;
-  credits: boolean;
+  anthropicBillingNotice: boolean;
 }
 const NONE: ProviderCapabilities = {
   subscriptionQuota: false,
@@ -171,12 +170,10 @@ const NONE: ProviderCapabilities = {
   limitReset: false,
   warmup: false,
   cacheKeepalive: false,
-  apiKeyUsageReport: false,
-  credits: false,
+  anthropicBillingNotice: false,
 };
 /** UI-exposed backend capabilities. Subscription quota is available for
- * imported OpenAI/Gemini credentials through the shared quota endpoints.
- * API-key reporting remains Anthropic-specific today.
+ * imported OpenAI/Gemini/xAI credentials through the shared quota endpoints.
  */
 export const PROVIDER_CAPABILITIES: Record<
   UpstreamKind,
@@ -190,9 +187,9 @@ export const PROVIDER_CAPABILITIES: Record<
     limitReset: true,
     warmup: true,
     cacheKeepalive: true,
-    credits: true,
+    anthropicBillingNotice: true,
   },
-  anthropic_api_key: { ...NONE, cacheKeepalive: true, apiKeyUsageReport: true },
+  anthropic_api_key: { ...NONE, cacheKeepalive: true },
   openai_oauth: {
     ...NONE,
     subscriptionQuota: true,

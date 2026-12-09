@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use cc_lb_storage_api::{
     RequestEventKind, RequestEventListItem, RequestProtocol, StorageError, StorageResult,
 };
@@ -201,6 +203,19 @@ pub(super) fn list_row_to_item(row: ListRow) -> StorageResult<RequestEventListIt
         cost_cache_write_micros: row.cost_cache_write_micros,
         cost_cache_write_30m_micros: row.cost_cache_write_30m_micros,
         cost_cache_write_12h_micros: row.cost_cache_write_12h_micros,
+        cost_source: row.cost_source,
+        server_side_tool_usage: row
+            .server_side_tool_usage_json
+            .map(|json| {
+                serde_json::from_str::<BTreeMap<String, u64>>(&json).map_err(|error| {
+                    StorageError::Corrupted {
+                        message: format!(
+                            "request event list invalid server_side_tool_usage_json: {error}"
+                        ),
+                    }
+                })
+            })
+            .transpose()?,
     })
 }
 

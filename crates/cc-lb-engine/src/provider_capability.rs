@@ -41,6 +41,9 @@ pub(crate) enum ProviderCapability {
     XaiResponsesCompact,
     XaiChatCompletions,
     XaiImages,
+    XaiVideos,
+    XaiVideoPoll,
+    XaiTts,
     XaiModels,
     XaiImageModels,
 }
@@ -112,6 +115,9 @@ impl ProviderCapability {
             | Self::XaiResponsesCompact
             | Self::XaiChatCompletions
             | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts
             | Self::XaiModels
             | Self::XaiImageModels => Provider::Xai,
         }
@@ -147,7 +153,10 @@ impl ProviderCapability {
             | Self::OpenaiCodexAuxiliary
             | Self::GeminiOpenaiEmbeddings
             | Self::GeminiOpenaiImages
-            | Self::XaiImages => WireFamily::OpenaiLegacy,
+            | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts => WireFamily::OpenaiLegacy,
             Self::GeminiGenerateContent
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
@@ -198,6 +207,9 @@ impl ProviderCapability {
             | Self::XaiResponses
             | Self::XaiChatCompletions
             | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts
             | Self::XaiModels
             | Self::XaiImageModels => false,
         }
@@ -236,6 +248,9 @@ impl ProviderCapability {
             | Self::GeminiModels
             | Self::GeminiOpenaiImages
             | Self::GeminiOpenaiModels
+            | Self::XaiVideos
+            | Self::XaiVideoPoll
+            | Self::XaiTts
             | Self::XaiModels
             | Self::XaiImageModels => UsageShape::None,
         }
@@ -279,7 +294,17 @@ pub(crate) fn classify(
         Provider::Xai => match (method, path) {
             (&Method::POST, "/v1/responses/compact") => Some(C::XaiResponsesCompact),
             (&Method::POST, "/v1/chat/completions") => Some(C::XaiChatCompletions),
-            (&Method::POST, "/v1/images/generations") => Some(C::XaiImages),
+            (&Method::POST, "/v1/images/generations" | "/v1/images/edits") => Some(C::XaiImages),
+            (&Method::POST, "/v1/videos/generations") => Some(C::XaiVideos),
+            (&Method::GET, path)
+                if safe_openai_resource_path(path)
+                    && path.strip_prefix("/v1/videos/").is_some_and(|id| {
+                        !id.is_empty() && !id.contains('/') && id != "generations"
+                    }) =>
+            {
+                Some(C::XaiVideoPoll)
+            }
+            (&Method::POST, "/v1/tts") => Some(C::XaiTts),
             (&Method::GET, path)
                 if (model_catalog(path, "/v1/models", false)
                     || model_catalog(path, "/v1/image-generation-models", false))
@@ -406,6 +431,10 @@ fn xai_scope_classifies_only_xai_native_operations() {
         ),
         (Method::POST, "/v1/chat/completions", C::XaiChatCompletions),
         (Method::POST, "/v1/images/generations", C::XaiImages),
+        (Method::POST, "/v1/images/edits", C::XaiImages),
+        (Method::POST, "/v1/videos/generations", C::XaiVideos),
+        (Method::GET, "/v1/videos/vid_123", C::XaiVideoPoll),
+        (Method::POST, "/v1/tts", C::XaiTts),
         (Method::GET, "/v1/models", C::XaiModels),
         (
             Method::GET,
@@ -439,9 +468,15 @@ fn xai_scope_classifies_only_xai_native_operations() {
         &Method::POST,
         "/v1/responses/input_tokens"
     ));
-    assert!(!is_xai_http_route(&Method::POST, "/v1/images/edits"));
     assert!(!is_xai_http_route(&Method::POST, "/v1/images/variations"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/images/img_1"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/generations"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/vid_1/extra"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/.."));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/videos/vid@1"));
+    assert!(!is_xai_http_route(&Method::POST, "/v1/videos/vid_1"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/tts"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/a/b"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/grok@preview"));

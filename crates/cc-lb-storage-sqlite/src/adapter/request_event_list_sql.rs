@@ -94,7 +94,9 @@ SELECT \
     list_cost_cache_read_micros AS cost_cache_read_micros, \
     list_cost_cache_write_micros AS cost_cache_write_micros, \
     list_cost_cache_write_30m_micros AS cost_cache_write_30m_micros, \
-    list_cost_cache_write_12h_micros AS cost_cache_write_12h_micros \
+    list_cost_cache_write_12h_micros AS cost_cache_write_12h_micros, \
+    cost_source, \
+    server_side_tool_usage_json \
 FROM request_events_v1 \
 WHERE ";
 
@@ -223,6 +225,8 @@ pub(super) struct ListRow {
     pub(super) cost_cache_write_micros: Option<i64>,
     pub(super) cost_cache_write_30m_micros: Option<i64>,
     pub(super) cost_cache_write_12h_micros: Option<i64>,
+    pub(super) cost_source: Option<String>,
+    pub(super) server_side_tool_usage_json: Option<String>,
 }
 
 pub(super) async fn list_request_events(

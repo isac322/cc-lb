@@ -63,7 +63,80 @@ impl XaiRequestFacts {
 
     /// True when the request requires `api.x.ai` (cannot be served by `cli-chat-proxy.grok.com`).
     pub(crate) const fn requires_api_host(&self) -> bool {
-        self.has_external_resource_ref() || self.store_true
+        self.has_external_resource_ref() || self.store_true || self.has_previous_response_id
+    }
+}
+
+/// Logical upstream host target for an xAI operation.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum XaiTargetHost {
+    Default,
+    ApiHost,
+}
+
+/// Determines whether an xAI operation requires the `api.x.ai` API host or may
+/// use the upstream's default host (`cli-chat-proxy.grok.com` for `XaiOauth`).
+pub(crate) const fn xai_operation_target_host(
+    capability: ProviderCapability,
+    is_websocket: bool,
+    facts: &XaiRequestFacts,
+) -> XaiTargetHost {
+    if is_websocket
+        || matches!(
+            capability,
+            ProviderCapability::XaiResponsesCompact
+                | ProviderCapability::XaiTts
+                | ProviderCapability::XaiImageModels
+        )
+        || facts.requires_api_host()
+    {
+        XaiTargetHost::ApiHost
+    } else {
+        XaiTargetHost::Default
+    }
+}
+
+fn is_cli_chat_proxy_host(url: &Url) -> bool {
+    url.host_str().is_some_and(|host| {
+        host.trim_end_matches('.')
+            .eq_ignore_ascii_case(DEFAULT_CLI_CHAT_PROXY_HOST)
+    })
+}
+
+fn default_cli_chat_proxy_url() -> Url {
+    Url::parse("https://cli-chat-proxy.grok.com/").expect("valid default xAI OAuth URL")
+}
+
+/// Resolves the upstream base URL for a concrete xAI request.
+///
+/// - Preserves any explicit non-default custom `base_url` whose host is not
+///   `cli-chat-proxy.grok.com` (for example `*.api.x.ai` or `127.0.0.1` mocks).
+/// - For `XaiOauth` with `None` or `cli-chat-proxy.grok.com`: routes `ApiHost`
+///   operations to `api_fallback_origin` (`https://api.x.ai/`) and `Default`
+///   operations to `cli-chat-proxy.grok.com` (`configured_base_url` or default).
+/// - For `XaiApiKey`: returns `configured_base_url` or `api_fallback_origin`.
+pub(crate) fn resolve_xai_base_url(
+    kind: cc_lb_domain::UpstreamKind,
+    configured_base_url: Option<&Url>,
+    target: XaiTargetHost,
+    api_fallback_origin: &Url,
+) -> Url {
+    match kind {
+        cc_lb_domain::UpstreamKind::XaiOauth => match configured_base_url {
+            Some(url) if !is_cli_chat_proxy_host(url) => url.clone(),
+            maybe_cli_url => match target {
+                XaiTargetHost::ApiHost => api_fallback_origin.clone(),
+                XaiTargetHost::Default => maybe_cli_url
+                    .cloned()
+                    .unwrap_or_else(default_cli_chat_proxy_url),
+            },
+        },
+        cc_lb_domain::UpstreamKind::XaiApiKey => configured_base_url
+            .cloned()
+            .unwrap_or_else(|| api_fallback_origin.clone()),
+        _ => configured_base_url
+            .cloned()
+            .unwrap_or_else(|| api_fallback_origin.clone()),
     }
 }
 
@@ -325,6 +398,43 @@ pub(crate) fn xai_candidate_host_eligible(candidate: &UpstreamCandidate) -> bool
 
 pub(crate) fn xai_record_host_eligible(record: &UpstreamRecord) -> bool {
     xai_host_eligible(
+        upstream_kind_for_candidate(record.kind),
+        record.base_url.as_ref().and_then(Url::host_str),
+    )
+}
+
+/// Returns whether an xAI upstream is eligible for `ApiHost` operations that
+/// do not pin external account resources (`XaiResponsesCompact`, WS, `XaiTts`,
+/// `XaiImageModels`, `store: true`, `has_previous_response_id`). Default
+/// `XaiOauth` (`None` / `cli-chat-proxy.grok.com`) is eligible because
+/// `resolve_xai_base_url` routes those requests to `api.x.ai`; `XaiApiKey`
+/// explicitly set to `cli-chat-proxy.grok.com` remains ineligible.
+pub(crate) fn xai_api_host_operation_eligible(
+    kind: cc_lb_domain::UpstreamKind,
+    base_url_host: Option<&str>,
+) -> bool {
+    let Some(host) = resolved_xai_host(kind, base_url_host) else {
+        return false;
+    };
+    match kind {
+        cc_lb_domain::UpstreamKind::XaiApiKey => {
+            !host.eq_ignore_ascii_case(DEFAULT_CLI_CHAT_PROXY_HOST)
+        }
+        cc_lb_domain::UpstreamKind::XaiOauth => true,
+        _ => false,
+    }
+}
+
+pub(crate) fn xai_candidate_api_host_eligible(candidate: &UpstreamCandidate) -> bool {
+    let parsed = candidate
+        .base_url
+        .as_deref()
+        .and_then(|url| Url::parse(url).ok());
+    xai_api_host_operation_eligible(candidate.kind, parsed.as_ref().and_then(Url::host_str))
+}
+
+pub(crate) fn xai_record_api_host_eligible(record: &UpstreamRecord) -> bool {
+    xai_api_host_operation_eligible(
         upstream_kind_for_candidate(record.kind),
         record.base_url.as_ref().and_then(Url::host_str),
     )
@@ -685,5 +795,157 @@ mod tests {
         assert!(facts_escaped.requires_external_resource_owner());
         assert!(facts_escaped.has_external_resource_ref());
         assert!(facts_escaped.requires_api_host());
+    }
+
+    #[test]
+    fn operation_target_host_and_base_url_resolver_follow_1a_2a_contract() {
+        let api_fallback = Url::parse("https://api.x.ai/").unwrap();
+        let cli_default = Url::parse("https://cli-chat-proxy.grok.com/").unwrap();
+        let regional_oauth = Url::parse("https://us-east-1.api.x.ai/").unwrap();
+        let mock_local = Url::parse("http://127.0.0.1:8080/").unwrap();
+
+        let default_facts = XaiRequestFacts::default();
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiResponses, false, &default_facts),
+            XaiTargetHost::Default
+        );
+        assert_eq!(
+            xai_operation_target_host(
+                ProviderCapability::XaiChatCompletions,
+                false,
+                &default_facts
+            ),
+            XaiTargetHost::Default
+        );
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiModels, false, &default_facts),
+            XaiTargetHost::Default
+        );
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiImages, false, &default_facts),
+            XaiTargetHost::Default
+        );
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiVideos, false, &default_facts),
+            XaiTargetHost::Default
+        );
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiVideoPoll, false, &default_facts),
+            XaiTargetHost::Default
+        );
+
+        for cap in [
+            ProviderCapability::XaiResponsesCompact,
+            ProviderCapability::XaiTts,
+            ProviderCapability::XaiImageModels,
+        ] {
+            assert_eq!(
+                xai_operation_target_host(cap, false, &default_facts),
+                XaiTargetHost::ApiHost,
+                "{cap:?}"
+            );
+        }
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiResponses, true, &default_facts),
+            XaiTargetHost::ApiHost
+        );
+
+        let store_facts = XaiRequestFacts {
+            store_true: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiResponses, false, &store_facts),
+            XaiTargetHost::ApiHost
+        );
+
+        let prev_facts = XaiRequestFacts {
+            has_previous_response_id: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiResponses, false, &prev_facts),
+            XaiTargetHost::ApiHost
+        );
+        assert!(prev_facts.requires_api_host());
+
+        let ext_facts = XaiRequestFacts {
+            collections_search: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            xai_operation_target_host(ProviderCapability::XaiResponses, false, &ext_facts),
+            XaiTargetHost::ApiHost
+        );
+
+        // Default XaiOauth (None or cli-chat-proxy.grok.com) switches by target.
+        for configured in [None, Some(&cli_default)] {
+            assert_eq!(
+                resolve_xai_base_url(
+                    UpstreamKind::XaiOauth,
+                    configured,
+                    XaiTargetHost::Default,
+                    &api_fallback
+                ),
+                cli_default
+            );
+            assert_eq!(
+                resolve_xai_base_url(
+                    UpstreamKind::XaiOauth,
+                    configured,
+                    XaiTargetHost::ApiHost,
+                    &api_fallback
+                ),
+                api_fallback
+            );
+        }
+        // Custom non-cli-chat-proxy URLs are preserved for both targets.
+        for custom in [&regional_oauth, &mock_local] {
+            for kind in [UpstreamKind::XaiOauth, UpstreamKind::XaiApiKey] {
+                for target in [XaiTargetHost::Default, XaiTargetHost::ApiHost] {
+                    assert_eq!(
+                        resolve_xai_base_url(kind, Some(custom), target, &api_fallback),
+                        *custom
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            resolve_xai_base_url(
+                UpstreamKind::XaiApiKey,
+                None,
+                XaiTargetHost::Default,
+                &api_fallback
+            ),
+            api_fallback
+        );
+
+        // ApiHost operation eligibility allows default XaiOauth, while rejecting XaiApiKey on cli-chat-proxy.
+        assert!(xai_api_host_operation_eligible(
+            UpstreamKind::XaiOauth,
+            None
+        ));
+        assert!(xai_api_host_operation_eligible(
+            UpstreamKind::XaiOauth,
+            Some("cli-chat-proxy.grok.com")
+        ));
+        assert!(xai_api_host_operation_eligible(
+            UpstreamKind::XaiOauth,
+            Some("127.0.0.1")
+        ));
+        assert!(!xai_api_host_operation_eligible(
+            UpstreamKind::XaiApiKey,
+            Some("cli-chat-proxy.grok.com")
+        ));
+        assert!(xai_api_host_operation_eligible(
+            UpstreamKind::XaiApiKey,
+            None
+        ));
+        // External-resource owner eligibility continues to strictly exclude default XaiOauth.
+        assert!(!xai_host_eligible(UpstreamKind::XaiOauth, None));
+        assert!(!xai_host_eligible(
+            UpstreamKind::XaiOauth,
+            Some("cli-chat-proxy.grok.com")
+        ));
     }
 }

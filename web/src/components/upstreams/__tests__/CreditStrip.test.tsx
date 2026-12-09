@@ -135,4 +135,25 @@ describe('CreditStrip pricing availability', () => {
     ).toContain('$0.00At list price');
     expect(screen.queryByText('List price unavailable')).toBeNull();
   });
+
+  it('labels xAI spend as Cost at list price rather than Credits used', () => {
+    const { container } = render(
+      <CreditStrip
+        provider="xai"
+        month={{ ...month, cost_usd_micros: 12_340_000 }}
+        provenance={{
+          ...provenance,
+          provider: 'xai',
+          provider_report_state: 'not_applicable',
+        }}
+        isLoading={false}
+      />,
+    );
+    expect(container.querySelector('[data-cell="Credits used"]')).toBeNull();
+    const costCell = container.querySelector(
+      '[data-cell="Cost at list price"]',
+    );
+    expect(costCell?.textContent).toContain('$12.34');
+    expect(costCell?.textContent).not.toContain('At list price');
+  });
 });

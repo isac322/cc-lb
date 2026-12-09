@@ -308,7 +308,7 @@ export function CreditStrip({
           }
         />
         <Cell
-          label="Credits used"
+          label={provider === 'xai' ? 'Cost at list price' : 'Credits used'}
           className={RULED_CELL_CLASS}
           value={
             loading
@@ -323,7 +323,9 @@ export function CreditStrip({
             loading
               ? skeletonSub
               : month
-                ? (qualifier ?? 'At list price')
+                ? provider === 'xai'
+                  ? (qualifier ?? null)
+                  : (qualifier ?? 'At list price')
                 : null
           }
         />

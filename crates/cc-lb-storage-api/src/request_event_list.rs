@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -113,6 +115,10 @@ pub struct RequestEventListItem {
     pub cost_cache_write_30m_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_cache_write_12h_micros: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
 }
 
 /// Cursor + limit + filter parameters for a request-event list page,
@@ -274,6 +280,8 @@ mod tests {
             cost_cache_write_micros: None,
             cost_cache_write_30m_micros: None,
             cost_cache_write_12h_micros: None,
+            cost_source: None,
+            server_side_tool_usage: None,
         }
     }
 

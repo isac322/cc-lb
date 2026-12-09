@@ -11609,6 +11609,148 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn xai_ws_default_oauth_connects_to_api_host_and_keeps_subscription_pref_fallbacks() {
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+
+        let fixture = PrewarmMultiUpstreamFixture::new().await;
+        let xai_oauth_a = Uuid::from_u128(0xDD01);
+        let xai_oauth_b = Uuid::from_u128(0xDD02);
+        let current = fixture.dynamic_view.load();
+        fixture.dynamic_view.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&current)
+                .upstream_records(vec![
+                    UpstreamRecord {
+                        id: xai_oauth_a,
+                        name: "xai-oauth-a".to_owned(),
+                        kind: StorageRecordKind::XaiOauth,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    UpstreamRecord {
+                        id: xai_oauth_b,
+                        name: "xai-oauth-b".to_owned(),
+                        kind: StorageRecordKind::XaiOauth,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ])
+                .build(),
+        );
+
+        assert!(
+            fixture
+                .lifecycle
+                .xai_responses_websocket_upgrade_rejection(&fixture.auth)
+                .is_none(),
+            "default XaiOauth upstreams must be eligible for xAI WS upgrade"
+        );
+        assert!(fixture.lifecycle.is_xai_host_eligible_upstream(xai_oauth_a));
+
+        let mut gateway = ResponsesWebSocketGateway::new(
+            fixture.lifecycle.clone(),
+            &fixture.auth,
+            fixture.headers.clone(),
+            1_024 * 1_024,
+            16,
+        )
+        .with_provider(Some(cc_lb_domain::Provider::Xai));
+
+        let frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "grok-4.7",
+                "input": [{"role": "user", "content": "hi"}]
+            }))
+            .unwrap(),
+        );
+        let dispatch = gateway
+            .client_message(fixture.auth.clone(), frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dispatch.candidates.len(),
+            2,
+            "xAI WS with subscription-preference filter must preserve fallback candidates"
+        );
+        let (ws_url, _headers) = gateway
+            .prepare_connection(&dispatch, &dispatch.candidates[0])
+            .await
+            .expect("prepare connection for default XaiOauth");
+        assert_eq!(ws_url.as_str(), "wss://api.x.ai/v1/responses");
+
+        // Binding `previous_response_id` affinity onto default XaiOauth must still reject a
+        // later WS turn referencing account-owned external resources (`collections_search`).
+        {
+            use cc_lb_storage_api::UpstreamAffinityStore as _;
+            use cc_lb_storage_api::upstream_affinity::{
+                UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind,
+            };
+            use sha2::{Digest as _, Sha256};
+
+            fixture
+                .affinity_store
+                .bind_upstream_affinities(
+                    &[UpstreamAffinityBinding {
+                        key: UpstreamAffinityKey {
+                            principal_id: fixture.auth.principal_id().to_owned(),
+                            provider: "xai".to_owned(),
+                            kind: UpstreamAffinityKind::OpenaiResponseId,
+                            value_sha256: Sha256::digest(b"resp_oauth_bound_1").into(),
+                        },
+                        upstream_id: xai_oauth_a,
+                        owner_epoch: 0,
+                        observed_at_unix_secs: 1_765_000_000,
+                        expires_at_unix_secs: None,
+                    }],
+                    1_765_000_000,
+                    3600,
+                )
+                .await
+                .unwrap();
+        }
+        let affinity_plus_resource = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "grok-4.7",
+                "previous_response_id": "resp_oauth_bound_1",
+                "tools": [{"type": "collections_search", "collection_ids": ["col_1"]}],
+                "input": [{"role": "user", "content": "search bound collection"}]
+            }))
+            .unwrap(),
+        );
+        let affinity_resource_err = gateway
+            .client_message(fixture.auth.clone(), affinity_plus_resource)
+            .await
+            .expect_err("external resource ref with affinity on default XaiOauth must fail closed");
+        assert_eq!(affinity_resource_err.status, 409);
+        assert_eq!(affinity_resource_err.code, "upstream_affinity_unavailable");
+
+        // XaiApiKey explicitly set to cli-chat-proxy.grok.com stays rejected at WS upgrade.
+        let cli_key_id = Uuid::from_u128(0xDD03);
+        let cur2 = fixture.dynamic_view.load();
+        fixture.dynamic_view.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&cur2)
+                .upstream_records(vec![UpstreamRecord {
+                    id: cli_key_id,
+                    name: "xai-key-cli".to_owned(),
+                    kind: StorageRecordKind::XaiApiKey,
+                    base_url: Some(url::Url::parse("https://cli-chat-proxy.grok.com/").unwrap()),
+                    enabled: true,
+                    ..Default::default()
+                }])
+                .build(),
+        );
+        assert!(
+            fixture
+                .lifecycle
+                .xai_responses_websocket_upgrade_rejection(&fixture.auth)
+                .is_some(),
+            "XaiApiKey explicitly set to cli-chat-proxy.grok.com must remain rejected for WS"
+        );
+    }
+
+    #[tokio::test]
     async fn prewarm_ignores_session_hint_when_hinted_upstream_is_hard_blocked() {
         let fixture = PrewarmMultiUpstreamFixture::new().await;
 

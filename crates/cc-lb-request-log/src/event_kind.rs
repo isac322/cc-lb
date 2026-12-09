@@ -101,9 +101,10 @@ impl RequestEventKind {
             "/v1/complete" | "/v1/completions" => Self::Completions,
             "/v1/embeddings" | "/v1beta/openai/embeddings" => Self::Embeddings,
             "/v1/moderations" => Self::Moderations,
-            "/v1/audio/speech" | "/v1/audio/transcriptions" | "/v1/audio/translations" => {
-                Self::Audio
-            }
+            "/v1/audio/speech"
+            | "/v1/audio/transcriptions"
+            | "/v1/audio/translations"
+            | "/v1/tts" => Self::Audio,
             "/v1/images/generations"
             | "/v1/images/edits"
             | "/v1/images/variations"
@@ -480,6 +481,26 @@ mod tests {
         );
         assert_eq!(
             RequestEventKind::from_path("/xai/v1/image-generation-modelsx"),
+            RequestEventKind::Other
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/tts"),
+            RequestEventKind::Audio
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/v1/tts"),
+            RequestEventKind::Audio
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/images/edits"),
+            RequestEventKind::Images
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/videos/generations"),
+            RequestEventKind::Other
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/videos/vid_123"),
             RequestEventKind::Other
         );
     }

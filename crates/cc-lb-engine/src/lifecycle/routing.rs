@@ -731,7 +731,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             });
         }
         if self.xai_require_api_host {
-            candidates.retain(crate::xai::request::xai_candidate_host_eligible);
+            candidates.retain(crate::xai::request::xai_candidate_api_host_eligible);
         }
         if self.feature_pinned_api_key {
             candidates

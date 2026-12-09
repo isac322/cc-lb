@@ -116,6 +116,9 @@ pub enum RequestKind {
     XaiResponsesCompact,
     XaiChatCompletions,
     XaiImages,
+    XaiVideos,
+    XaiVideoPoll,
+    XaiTts,
     XaiModels,
     XaiImageModels,
 }
@@ -132,8 +135,11 @@ impl RequestKind {
         if self.provider() != record.kind.provider() {
             return false;
         }
-        if matches!(self, Self::XaiImages | Self::XaiImageModels) {
-            return crate::xai::request::xai_record_host_eligible(record);
+        if matches!(
+            self,
+            Self::XaiImageModels | Self::XaiTts | Self::XaiResponsesCompact
+        ) {
+            return crate::xai::request::xai_record_api_host_eligible(record);
         }
         match record.kind {
             K::VertexApiKey => {
@@ -216,6 +222,9 @@ impl RequestKind {
             Self::XaiResponsesCompact => ProviderCapability::XaiResponsesCompact,
             Self::XaiChatCompletions => ProviderCapability::XaiChatCompletions,
             Self::XaiImages => ProviderCapability::XaiImages,
+            Self::XaiVideos => ProviderCapability::XaiVideos,
+            Self::XaiVideoPoll => ProviderCapability::XaiVideoPoll,
+            Self::XaiTts => ProviderCapability::XaiTts,
             Self::XaiModels => ProviderCapability::XaiModels,
             Self::XaiImageModels => ProviderCapability::XaiImageModels,
         }
@@ -263,6 +272,9 @@ impl From<ProviderCapability> for RequestKind {
             ProviderCapability::XaiResponsesCompact => Self::XaiResponsesCompact,
             ProviderCapability::XaiChatCompletions => Self::XaiChatCompletions,
             ProviderCapability::XaiImages => Self::XaiImages,
+            ProviderCapability::XaiVideos => Self::XaiVideos,
+            ProviderCapability::XaiVideoPoll => Self::XaiVideoPoll,
+            ProviderCapability::XaiTts => Self::XaiTts,
             ProviderCapability::XaiModels => Self::XaiModels,
             ProviderCapability::XaiImageModels => Self::XaiImageModels,
         }
@@ -1013,7 +1025,9 @@ pub(super) fn raw_passthrough_request(
             }
         }
         Upstream::GeminiDirect { .. } => default_base_url(StorageUpstreamKind::GeminiApiKey),
-        Upstream::XaiDirect { .. } => default_base_url(StorageUpstreamKind::XaiApiKey),
+        Upstream::XaiDirect { base_url } => base_url
+            .clone()
+            .unwrap_or_else(|| default_base_url(StorageUpstreamKind::XaiApiKey)),
     });
     let shape_context = ctx.dialect_shape_context();
     shape_request(
@@ -1040,17 +1054,23 @@ impl UpstreamDialect for RawPassthroughDialect {
     fn shape(
         &self,
         context: &DialectShapeContext,
-        _upstream: &Upstream,
+        upstream: &Upstream,
         _principal: &Principal,
         builder: &mut ShapedRequestBuilder,
     ) -> Result<ShapedRequest, DialectError> {
+        let effective_base_url = match upstream {
+            Upstream::XaiDirect {
+                base_url: Some(url),
+            } => url,
+            _ => &self.base_url,
+        };
         let scrubbed_query = context
             .query
             .as_deref()
             .map(cc_lb_upstream::scrub_query_api_key);
         let scrubbed_query = scrubbed_query.as_deref().filter(|query| !query.is_empty());
         let url = if self.openai_oauth && context.path == "/v1/audio/transcriptions" {
-            let mut url = crate::openai_compat::transcription::transcribe_url(&self.base_url);
+            let mut url = crate::openai_compat::transcription::transcribe_url(effective_base_url);
             url.set_query(scrubbed_query);
             url
         } else if let Some(suffix) = context
@@ -1058,13 +1078,13 @@ impl UpstreamDialect for RawPassthroughDialect {
             .strip_prefix("/v1/")
             .filter(|_| self.openai_oauth)
         {
-            let mut url = self.base_url.clone();
+            let mut url = effective_base_url.clone();
             let path = format!("{}/{suffix}", url.path().trim_end_matches('/'));
             url.set_path(&path);
             url.set_query(scrubbed_query);
             url
         } else {
-            cc_lb_upstream::upstream_request_url(&self.base_url, &context.path, scrubbed_query)
+            cc_lb_upstream::upstream_request_url(effective_base_url, &context.path, scrubbed_query)
         };
         Ok(builder.shaped_request(
             url,
@@ -1335,6 +1355,84 @@ pub(super) async fn multipart_request_model(
         }
     }
     None
+}
+
+const MAX_XAI_IMAGE_MULTIPART_TEXT_FIELD_BYTES: usize = 4 * 1024;
+
+async fn read_bounded_multipart_text(
+    field: &mut multer::Field<'_>,
+    max_bytes: usize,
+) -> Result<String, &'static str> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = field
+        .chunk()
+        .await
+        .map_err(|_| "malformed multipart/form-data field")?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("multipart/form-data control field exceeds maximum size");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| "multipart/form-data control field must be valid UTF-8")
+}
+
+/// Parses bounded text metadata fields (`model`, `deferred`, `n`, `quality`,
+/// `resolution`, `size`) from a `multipart/form-data` xAI `/v1/images/edits`
+/// request post-authentication while ignoring file fields and failing closed
+/// on malformed boundaries, duplicate control fields, or invalid values.
+pub(super) async fn multipart_xai_image_body_value(
+    _auth: &crate::authn_rail::Authenticated,
+    headers: &HeaderMap,
+    body: &Bytes,
+) -> Result<Value, &'static str> {
+    let content_type = headers
+        .get(http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .ok_or("missing or invalid Content-Type header")?;
+    let boundary =
+        multer::parse_boundary(content_type).map_err(|_| "invalid multipart/form-data boundary")?;
+    let stream = Body::from(body.clone()).into_data_stream();
+    let mut multipart = multer::Multipart::new(stream, boundary);
+    let mut map = serde_json::Map::new();
+    while let Some(mut field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| "malformed multipart/form-data request body")?
+    {
+        let Some(name) = field.name().map(str::to_owned) else {
+            continue;
+        };
+        if !matches!(
+            name.as_str(),
+            "model" | "deferred" | "n" | "quality" | "resolution" | "size"
+        ) {
+            continue;
+        }
+        if field.file_name().is_some() {
+            return Err("xAI image edit control field must not include a filename");
+        }
+        if map.contains_key(&name) {
+            return Err("duplicate xAI image edit control field");
+        }
+        let text =
+            read_bounded_multipart_text(&mut field, MAX_XAI_IMAGE_MULTIPART_TEXT_FIELD_BYTES)
+                .await?;
+        let value = match name.as_str() {
+            "deferred" => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => Value::Bool(true),
+                "false" | "0" => Value::Bool(false),
+                _ => return Err("invalid deferred value in xAI image edit multipart request"),
+            },
+            "n" => match text.trim().parse::<u64>() {
+                Ok(n) if n >= 1 => Value::from(n),
+                _ => return Err("invalid image count n in xAI image edit multipart request"),
+            },
+            _ => Value::String(text),
+        };
+        map.insert(name, value);
+    }
+    Ok(Value::Object(map))
 }
 
 pub(super) fn unsupported_operation_response(

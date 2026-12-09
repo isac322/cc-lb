@@ -603,15 +603,17 @@ fn with_wire_shape_request<R>(
         cc_lb_domain::Provider::Gemini => "gemini",
         cc_lb_domain::Provider::Xai => "xai",
     };
+    let identity_base_url = if matches!(upstream, Upstream::XaiDirect { .. }) {
+        base_url_str.as_deref()
+    } else {
+        identity.base_url.as_deref()
+    };
     let identity_ref = v2::UpstreamIdentityRef {
         provider,
         credential_kind: identity.credential_kind.as_str(),
         upstream_id: identity.upstream_id.as_str(),
         name: identity.name.as_str(),
-        base_url: identity
-            .base_url
-            .as_deref()
-            .map(|value| v2::OptionalStrRef { value }),
+        base_url: identity_base_url.map(|value| v2::OptionalStrRef { value }),
         gemini_oauth_profile: identity
             .gemini_oauth_profile
             .as_deref()
@@ -1757,5 +1759,57 @@ mod tests {
             openai_passthrough.response_transform_directive(),
             ResponseTransformDirective::Bypass
         );
+    }
+
+    #[test]
+    fn xai_shape_wire_request_syncs_identity_base_url_with_resolved_upstream_base_url() {
+        let context = DialectShapeContext {
+            request_id: "req-xai".to_owned(),
+            downstream_headers: HeaderMap::new(),
+            method: Method::POST,
+            path: "/v1/responses".to_owned(),
+            query: None,
+            body_bytes: Bytes::from_static(b"{}"),
+        };
+        let identity = UpstreamIdentity {
+            provider: Provider::Xai,
+            credential_kind: "xai_oauth".to_owned(),
+            upstream_id: "upstream-xai".to_owned(),
+            name: "xai-oauth".to_owned(),
+            base_url: None,
+            gemini_oauth_profile: None,
+            code_assist_project_id: None,
+        };
+        let resolved_url = url::Url::parse("https://api.x.ai/").unwrap();
+        let upstream = Upstream::XaiDirect {
+            base_url: Some(resolved_url),
+        };
+        with_wire_shape_request(
+            &context,
+            &upstream,
+            &principal(),
+            &[],
+            &identity,
+            false,
+            WireVersion::V2,
+            |bytes| {
+                let archived =
+                    rkyv::access::<ArchivedShapeRequest, RkyvError>(bytes).expect("shape request");
+                match &archived.upstream {
+                    v2::ArchivedUpstream::OpenaiDirect { base_url } => {
+                        let base_url: &str = base_url.as_ref().expect("resolved xAI base URL");
+                        assert_eq!(base_url, "https://api.x.ai/");
+                    }
+                    other => panic!("unexpected upstream variant: {other:?}"),
+                }
+                let identity_base_url: &str = archived
+                    .upstream_identity
+                    .base_url
+                    .as_ref()
+                    .expect("synced xAI identity base URL");
+                assert_eq!(identity_base_url, "https://api.x.ai/");
+            },
+        )
+        .expect("encode xAI shape request");
     }
 }

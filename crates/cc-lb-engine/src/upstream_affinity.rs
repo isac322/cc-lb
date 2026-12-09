@@ -79,7 +79,8 @@ pub(crate) fn request_observes_response_affinity(
         ProviderCapability::OpenaiResponses
         | ProviderCapability::OpenaiResponsesCompact
         | ProviderCapability::XaiResponses
-        | ProviderCapability::XaiResponsesCompact => true,
+        | ProviderCapability::XaiResponsesCompact
+        | ProviderCapability::XaiVideos => true,
         ProviderCapability::GeminiCachedContentsCreate => true,
         _ => false,
     }
@@ -172,8 +173,9 @@ pub(crate) fn realtime_call_affinity_key(
 }
 
 /// Build the affinity key a resource path names: the realtime call a hangup
-/// targets, or the response a stored-response operation reads. Returns `None`
-/// for every other operation or for a malformed id segment.
+/// targets, the response a stored-response operation reads, or the video
+/// request a video poll targets. Returns `None` for every other operation or for
+/// a malformed id segment.
 pub(crate) fn path_affinity_key(
     capability: ProviderCapability,
     path: &str,
@@ -189,6 +191,10 @@ pub(crate) fn path_affinity_key(
             UpstreamAffinityKind::OpenaiResponseId,
             path.strip_prefix("/v1/responses/")?.split('/').next()?,
         ),
+        ProviderCapability::XaiVideoPoll => (
+            UpstreamAffinityKind::XaiVideoRequest,
+            path.strip_prefix("/v1/videos/")?,
+        ),
         _ => return None,
     };
     if !safe_openai_resource_path(path) || id.is_empty() || id.contains('/') {
@@ -196,7 +202,7 @@ pub(crate) fn path_affinity_key(
     }
     Some(UpstreamAffinityKey {
         principal_id: principal_id.to_owned(),
-        provider: OPENAI_PROVIDER.to_owned(),
+        provider: affinity_provider(capability).to_owned(),
         kind,
         value_sha256: Sha256::digest(id.as_bytes()).into(),
     })
@@ -216,6 +222,12 @@ pub(crate) fn extract_response_affinity_keys(
         | ProviderCapability::XaiResponses
         | ProviderCapability::XaiResponsesCompact => {
             collector.openai_response(value)?;
+        }
+        ProviderCapability::XaiVideos => {
+            collector.reference(
+                UpstreamAffinityKind::XaiVideoRequest,
+                value.get("request_id"),
+            )?;
         }
         ProviderCapability::GeminiCachedContentsCreate => {
             let name = value
@@ -1064,6 +1076,42 @@ mod tests {
             ),
             None
         );
+
+        let video_key = path_affinity_key(
+            ProviderCapability::XaiVideoPoll,
+            "/v1/videos/vid_req_1",
+            principal,
+        )
+        .expect("valid xAI video poll path");
+        assert_eq!(video_key.provider, "xai");
+        assert_eq!(video_key.kind, UpstreamAffinityKind::XaiVideoRequest);
+        assert_eq!(
+            video_key.value_sha256,
+            <[u8; 32]>::from(Sha256::digest(b"vid_req_1"))
+        );
+        for bad in [
+            "/v1/videos/",
+            "/v1/videos/vid_req_1/extra",
+            "/v1/videos/../x",
+        ] {
+            assert_eq!(
+                path_affinity_key(ProviderCapability::XaiVideoPoll, bad, principal),
+                None,
+                "bad video path {bad}"
+            );
+        }
+
+        let video_resp = extract_response_affinity_keys(
+            ProviderCapability::XaiVideos,
+            &serde_json::json!({"request_id": "vid_req_1"}),
+            principal,
+        )
+        .expect("extracts xAI video request_id");
+        assert_eq!(video_resp, vec![video_key]);
+        assert!(request_observes_response_affinity(
+            ProviderCapability::XaiVideos,
+            &serde_json::json!({"model": "grok-imagine-video"}),
+        ));
     }
 
     #[test]

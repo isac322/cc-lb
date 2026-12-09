@@ -94,6 +94,7 @@ pub(super) struct SchedulerDispatch {
     pub(super) anthropic_org_api: AnthropicOrgApi,
     pub(super) openai_org_api: OpenAiOrgApi,
     pub(super) oauth_usage_poll_rotation: Arc<parking_lot::Mutex<(Option<u64>, usize)>>,
+    pub(super) xai_overlay_loader: Arc<cc_lb_pricing::XaiOverlayLoader>,
 }
 
 pub(crate) fn build_scheduler_ctx(
@@ -115,6 +116,11 @@ pub(crate) fn build_scheduler_ctx(
 
 impl SchedulerDispatch {
     fn new(deps: SchedulerDispatchDeps) -> Self {
+        let xai_overlay_loader = Arc::new(cc_lb_pricing::XaiOverlayLoader::new(
+            deps.price_catalog.clone(),
+            deps.storage.clone(),
+            deps.clock.clone(),
+        ));
         Self {
             backend: deps.backend,
             cache_keepalive_pusher: deps.cache_keepalive_pusher,
@@ -141,6 +147,7 @@ impl SchedulerDispatch {
             anthropic_org_api: deps.anthropic_org_api,
             openai_org_api: deps.openai_org_api,
             oauth_usage_poll_rotation: Arc::new(parking_lot::Mutex::new((None, 0))),
+            xai_overlay_loader,
         }
     }
 

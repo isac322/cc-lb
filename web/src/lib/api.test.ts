@@ -463,4 +463,38 @@ describe('FinalRequestEventUpdateSchema', () => {
     });
     expect(result.success).toBe(false);
   });
+
+  it('parses cost_source and server_side_tool_usage on partial and final events', () => {
+    const partial = RequestEventPartialSchema.safeParse({
+      event_id: 'e1',
+      request_id: 'r1',
+      ts: 1,
+      ts_ms: 1000,
+      cost_source: 'provider_total',
+      server_side_tool_usage: { SERVER_SIDE_TOOL_WEB_SEARCH: 2 },
+    });
+    expect(partial.success).toBe(true);
+    if (partial.success) {
+      expect(partial.data.cost_source).toBe('provider_total');
+      expect(partial.data.server_side_tool_usage).toEqual({
+        SERVER_SIDE_TOOL_WEB_SEARCH: 2,
+      });
+    }
+
+    const final = FinalRequestEventUpdateSchema.safeParse({
+      event: {
+        request_id: 'r1',
+        status: 200,
+        duration_ms: 10,
+        cost_source: 'catalog',
+        server_side_tool_usage: null,
+      },
+      cursor: 1,
+    });
+    expect(final.success).toBe(true);
+    if (final.success) {
+      expect(final.data.event.cost_source).toBe('catalog');
+      expect(final.data.event.server_side_tool_usage).toBeNull();
+    }
+  });
 });

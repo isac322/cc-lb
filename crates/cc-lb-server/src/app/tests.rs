@@ -2532,6 +2532,34 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
         ),
         (
             false,
+            "POST",
+            "/xai/v1/images/edits",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "POST",
+            "/xai/v1/videos/generations",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "GET",
+            "/xai/v1/videos/vid_1",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "POST",
+            "/xai/v1/tts",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
             "GET",
             "/xai/v1/image-generation-models",
             StatusCode::UNAUTHORIZED,
@@ -2561,7 +2589,7 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
         (
             true,
             "POST",
-            "/xai/v1/images/edits",
+            "/xai/v1/videos/edits",
             StatusCode::NOT_FOUND,
             "operation_not_supported",
         ),
@@ -3151,14 +3179,13 @@ async fn assert_xai_websocket_idle_error_closes(malformed: bool) {
 }
 
 #[tokio::test]
-async fn xai_websocket_upgrade_rejects_unauthenticated_and_subscription_only() {
+async fn xai_websocket_upgrade_rejects_unauthenticated_and_cli_proxy_api_key() {
     let mut subscription = websocket_upstream(
         1,
-        "grok-subscription",
+        "grok-cli-api-key",
         "https://cli-chat-proxy.grok.com/".parse().unwrap(),
     );
-    subscription.kind = UpstreamKind::XaiOauth;
-    subscription.base_url = None;
+    subscription.kind = UpstreamKind::XaiApiKey;
     let router = websocket_test_router(vec![subscription], TerminalStrategy::FirstPick).await;
     let (address, task) = spawn_proxy_router(router).await;
     for (authenticated, status, error_type) in [
@@ -3204,6 +3231,7 @@ async fn xai_websocket_oauth_uses_public_host_and_signs_client_version() {
         base_url: Some("https://api.x.ai/".parse().unwrap()),
         ..subscription.clone()
     };
+    let subscription_id = subscription.id;
     let state = websocket_test_state(
         vec![subscription, public.clone()],
         TerminalStrategy::FirstPick,
@@ -3239,10 +3267,16 @@ async fn xai_websocket_oauth_uses_public_host_and_signs_client_version() {
             .await
             .unwrap()
             .unwrap();
-        let [candidate] = dispatch.candidates.as_slice() else {
-            panic!("only the public xAI host supports OAuth upgrades");
-        };
-        assert_eq!(candidate.upstream_id, public.id);
+        assert_eq!(
+            dispatch
+                .candidates
+                .iter()
+                .map(|candidate| candidate.upstream_id)
+                .collect::<Vec<_>>(),
+            vec![subscription_id, public.id],
+            "default xai_oauth upgrades auto-route to api.x.ai alongside explicit public host"
+        );
+        let candidate = &dispatch.candidates[0];
         let (url, upstream_headers) = gateway
             .prepare_connection(&dispatch, candidate)
             .await

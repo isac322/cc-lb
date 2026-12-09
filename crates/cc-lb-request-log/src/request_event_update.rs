@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -123,6 +125,12 @@ pub struct RequestEventPartial {
     pub cost_cache_write_30m_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_cache_write_12h_micros: Option<i64>,
+    /// Pricing source that produced `cost_*_micros` (`"catalog"` or `"provider_total"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<String>,
+    /// Per-tool server-side invocation counts reported by the provider (e.g. xAI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_budget_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,5 +368,27 @@ mod tests {
         let legacy: RequestEventPartial =
             serde_json::from_value(legacy).expect("deserialize legacy partial");
         assert_eq!(legacy.thinking_tokens, None);
+    }
+
+    #[test]
+    fn request_event_partial_cost_source_and_tool_usage_roundtrip() {
+        let partial = RequestEventPartial {
+            cost_usd_micros: Some(2_036),
+            cost_source: Some("provider_total".to_owned()),
+            server_side_tool_usage: Some(std::collections::BTreeMap::from([(
+                "SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(),
+                1,
+            )])),
+            ..RequestEventPartial::default()
+        };
+        let json = serde_json::to_value(&partial).expect("serialize partial cost metadata");
+        assert_eq!(json["cost_source"], "provider_total");
+        assert_eq!(
+            json["server_side_tool_usage"]["SERVER_SIDE_TOOL_WEB_SEARCH"],
+            1
+        );
+        let restored: RequestEventPartial =
+            serde_json::from_value(json).expect("deserialize partial cost metadata");
+        assert_eq!(restored, partial);
     }
 }

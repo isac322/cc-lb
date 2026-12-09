@@ -407,6 +407,11 @@ fn batch_b_wire_snapshots_are_stable() {
         cost_cache_write_micros: None,
         cost_cache_write_30m_micros: None,
         cost_cache_write_12h_micros: None,
+        cost_source: Some("provider_total".to_owned()),
+        server_side_tool_usage: Some(std::collections::BTreeMap::from([(
+            "web_search".to_owned(),
+            2,
+        )])),
         auth_ms: Some(5),
         route_ms: Some(6),
         limit_reserve_ms: Some(7),
@@ -553,6 +558,10 @@ fn batch_b_wire_snapshots_are_stable() {
         "cost_cache_creation_5m_micros": 333_000,
         "cost_cache_creation_1h_micros": 444_000,
         "cost_cache_read_micros": 55_000,
+        "cost_source": "provider_total",
+        "server_side_tool_usage": {
+            "web_search": 2
+        },
         "auth_ms": 5,
         "route_ms": 6,
         "limit_reserve_ms": 7,

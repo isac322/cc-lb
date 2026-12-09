@@ -36,6 +36,21 @@ describe('CostBreakdown recorded amounts', () => {
     expect(screen.getByText('Per-category cost not recorded')).toBeDefined();
     expect(screen.queryByText('No cost')).toBeNull();
   });
+  it('distinguishes provider-reported totals from legacy unsplit rows', () => {
+    render(
+      <CostBreakdown
+        event={{
+          ...event,
+          cost_usd_micros: 2_500_000,
+          cost_source: 'provider_total',
+        }}
+      />,
+    );
+    expect(screen.getByText('Total')).toBeDefined();
+    expect(screen.getByText('$2.5000')).toBeDefined();
+    expect(screen.getByText('Provider-reported total')).toBeDefined();
+    expect(screen.queryByText('Per-category cost not recorded')).toBeNull();
+  });
   it('preserves priced category and total rows', () => {
     render(
       <CostBreakdown

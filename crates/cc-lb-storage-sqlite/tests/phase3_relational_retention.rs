@@ -380,6 +380,12 @@ async fn canonicalize_gemini_model_identity_migration_preserves_historical_rollu
     .await
     .expect("install protocol column for current writer");
     sqlx::raw_sql(include_str!(
+        "../migrations/0145_request_events_xai_cost_source.sql"
+    ))
+    .execute(storage.pool())
+    .await
+    .expect("install xai cost source columns for current writer");
+    sqlx::raw_sql(include_str!(
         "../migrations/0124_usage_rollups_pricing_completeness.sql"
     ))
     .execute(storage.pool())

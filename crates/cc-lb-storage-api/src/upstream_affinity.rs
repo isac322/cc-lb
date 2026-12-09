@@ -15,10 +15,11 @@ pub enum UpstreamAffinityKind {
     OpenaiConversationId,
     OpenaiRealtimeCall,
     GeminiCachedContent,
+    XaiVideoRequest,
 }
 
 impl UpstreamAffinityKind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::AnthropicWebSearchEncryptedContent,
         Self::AnthropicFileId,
         Self::AnthropicContainerId,
@@ -26,6 +27,7 @@ impl UpstreamAffinityKind {
         Self::OpenaiConversationId,
         Self::OpenaiRealtimeCall,
         Self::GeminiCachedContent,
+        Self::XaiVideoRequest,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -37,6 +39,7 @@ impl UpstreamAffinityKind {
             Self::OpenaiConversationId => "openai_conversation_id",
             Self::OpenaiRealtimeCall => "openai_realtime_call",
             Self::GeminiCachedContent => "gemini_cached_content",
+            Self::XaiVideoRequest => "xai_video_request",
         }
     }
 
@@ -99,4 +102,25 @@ pub trait UpstreamAffinityStore: Send + Sync + 'static {
         ttl_secs: u64,
         batch_size: usize,
     ) -> StorageResult<u64>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UpstreamAffinityKind;
+
+    #[test]
+    fn upstream_affinity_kind_all_roundtrips_storage_str() {
+        for kind in UpstreamAffinityKind::ALL {
+            let s = kind.as_str();
+            assert_eq!(UpstreamAffinityKind::from_storage_str(s), Some(kind));
+        }
+        assert_eq!(
+            UpstreamAffinityKind::XaiVideoRequest.as_str(),
+            "xai_video_request"
+        );
+        assert_eq!(
+            UpstreamAffinityKind::from_storage_str("xai_video_request"),
+            Some(UpstreamAffinityKind::XaiVideoRequest)
+        );
+    }
 }

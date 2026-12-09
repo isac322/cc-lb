@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 use uuid::Uuid;
@@ -106,6 +108,12 @@ pub struct RequestEvent {
     pub cost_cache_write_30m_micros: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_cache_write_12h_micros: Option<i64>,
+    /// Pricing source that produced `cost_*_micros` (`"catalog"` or `"provider_total"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_source: Option<String>,
+    /// Per-tool server-side invocation counts reported by the provider (e.g. xAI).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_side_tool_usage: Option<BTreeMap<String, u64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -485,5 +493,42 @@ mod tests {
         assert_eq!(json["native_cache"]["cached_tokens"], 256);
         assert!(json.to_string().contains("sha256:abc"));
         assert!(!json.to_string().contains("raw prompt"));
+    }
+
+    #[test]
+    fn cost_source_and_server_side_tool_usage_roundtrip_and_skip_none() {
+        let default_json =
+            serde_json::to_value(RequestEvent::default()).expect("serialize default");
+        assert!(default_json.get("cost_source").is_none());
+        assert!(default_json.get("server_side_tool_usage").is_none());
+
+        let legacy: RequestEvent = serde_json::from_value(serde_json::json!({
+            "ts": 1_730_000_000_u64,
+            "request_id": "req-legacy-cost-source",
+            "status": 200,
+            "duration_ms": 100,
+        }))
+        .expect("deserialize legacy payload");
+        assert_eq!(legacy.cost_source, None);
+        assert_eq!(legacy.server_side_tool_usage, None);
+
+        let event = RequestEvent {
+            cost_usd_micros: Some(5_000),
+            cost_source: Some("provider_total".to_owned()),
+            server_side_tool_usage: Some(std::collections::BTreeMap::from([(
+                "SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(),
+                2,
+            )])),
+            ..RequestEvent::default()
+        };
+        let json = serde_json::to_value(&event).expect("serialize cost source & tool usage");
+        assert_eq!(json["cost_source"], "provider_total");
+        assert_eq!(
+            json["server_side_tool_usage"]["SERVER_SIDE_TOOL_WEB_SEARCH"],
+            2
+        );
+        let restored: RequestEvent =
+            serde_json::from_value(json).expect("deserialize cost source & tool usage");
+        assert_eq!(restored, event);
     }
 }

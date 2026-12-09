@@ -83,7 +83,7 @@ export function buildProviderEndpointRows(
       baseUrl: `${origin}/xai/v1`,
       authHeaders: 'Authorization: Bearer (or x-api-key)',
       notes:
-        'Responses HTTP + WebSocket (/xai/v1/responses), Chat Completions.',
+        'Responses HTTP + WebSocket (/xai/v1/responses), Chat Completions, Images, Audio/TTS, Videos.',
     },
   ];
 }

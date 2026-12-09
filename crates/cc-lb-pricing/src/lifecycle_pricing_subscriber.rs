@@ -354,7 +354,9 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
             partial.provider_cost_usd_ticks = usage.provider_cost_usd_ticks;
             partial.num_server_side_tools_used = usage.num_server_side_tools_used;
             partial.num_sources_used = usage.num_sources_used;
-            partial.server_side_tool_usage = usage.server_side_tool_usage;
+            if let Some(tool_usage) = usage.server_side_tool_usage.filter(|map| !map.is_empty()) {
+                partial.server_side_tool_usage = Some(tool_usage);
+            }
             partial.prefer_provider_cost_when_zero_token =
                 usage.prefer_provider_cost_when_zero_token;
             partial.usage_seen = true;
@@ -380,7 +382,13 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                     partial.provider_cost_usd_ticks = success.usage.provider_cost_usd_ticks;
                     partial.num_server_side_tools_used = success.usage.num_server_side_tools_used;
                     partial.num_sources_used = success.usage.num_sources_used;
-                    partial.server_side_tool_usage = success.usage.server_side_tool_usage;
+                    if let Some(tool_usage) = success
+                        .usage
+                        .server_side_tool_usage
+                        .filter(|map| !map.is_empty())
+                    {
+                        partial.server_side_tool_usage = Some(tool_usage);
+                    }
                     partial.prefer_provider_cost_when_zero_token =
                         success.usage.prefer_provider_cost_when_zero_token;
                     partial.usage_seen = true;
@@ -396,13 +404,22 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
     }
 }
 
+fn non_empty_server_side_tool_usage(
+    usage: &Option<std::collections::BTreeMap<String, u64>>,
+) -> Option<std::collections::BTreeMap<String, u64>> {
+    usage.as_ref().filter(|map| !map.is_empty()).cloned()
+}
+
 fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
     if !partial.usage_seen {
         return None;
     }
     let model = partial.model.as_deref()?;
+    let tool_usage = non_empty_server_side_tool_usage(&partial.server_side_tool_usage);
     let Some(upstream_kind) = partial.upstream_kind.as_deref() else {
-        return Some(crate::ComputedCostBreakdown::unknown().into());
+        let mut out: CostBreakdown = crate::ComputedCostBreakdown::unknown().into();
+        out.server_side_tool_usage = tool_usage;
+        return Some(out);
     };
     let pricing_context = crate::PricingContext::from_upstream_kind_label(
         Some(upstream_kind),
@@ -426,7 +443,7 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         provider_cost_usd_ticks: partial.provider_cost_usd_ticks,
         num_server_side_tools_used: partial.num_server_side_tools_used,
         num_sources_used: partial.num_sources_used,
-        server_side_tool_usage: partial.server_side_tool_usage.clone(),
+        server_side_tool_usage: tool_usage.clone(),
         prefer_provider_cost_when_zero_token: partial.prefer_provider_cost_when_zero_token,
         ..cc_lb_lifecycle::UsageSnapshot::default()
     };
@@ -436,7 +453,9 @@ fn compute_cost(partial: &Partial) -> Option<CostBreakdown> {
         partial.usage_seen,
         pricing_context,
     );
-    Some(breakdown.into())
+    let mut out: CostBreakdown = breakdown.into();
+    out.server_side_tool_usage = tool_usage;
+    Some(out)
 }
 
 fn sweep_orphans(partials: &mut HashMap<EventId, Partial>, idle_ttl: Duration, max_ttl: Duration) {
@@ -796,6 +815,8 @@ mod tests {
                     assert_eq!(cost.output_micros, Some(7_500));
                     assert_eq!(cost.cache_read_micros, Some(0));
                     assert_eq!(cost.total_micros, Some(10_500));
+                    assert_eq!(cost.cost_source.as_deref(), Some("catalog"));
+                    assert_eq!(cost.server_side_tool_usage, None);
                     saw_priced = true;
                 }
             }
@@ -1175,6 +1196,7 @@ mod tests {
             compute_cost(&partial),
             Some(cc_lb_request_log::CostBreakdown {
                 total_micros: Some(2036),
+                cost_source: Some("provider_total".to_owned()),
                 ..cc_lb_request_log::CostBreakdown::default()
             })
         );
@@ -1219,6 +1241,8 @@ mod tests {
             status: crate::CatalogStatus::Ok,
         });
 
+        let expected_tools =
+            std::collections::BTreeMap::from([("SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(), 1)]);
         let tool_partial = Partial {
             model: Some("grok-4.7".to_owned()),
             upstream_kind: Some("xai_api_key".to_owned()),
@@ -1227,10 +1251,7 @@ mod tests {
             output_tokens: 1_000_000,
             num_server_side_tools_used: Some(1),
             num_sources_used: Some(3),
-            server_side_tool_usage: Some(std::collections::BTreeMap::from([(
-                "SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(),
-                1,
-            )])),
+            server_side_tool_usage: Some(expected_tools.clone()),
             provider_cost_usd_ticks: Some(50_000_000),
             ..Partial::default()
         };
@@ -1238,6 +1259,8 @@ mod tests {
             compute_cost(&tool_partial),
             Some(cc_lb_request_log::CostBreakdown {
                 total_micros: Some(5_000),
+                cost_source: Some("provider_total".to_owned()),
+                server_side_tool_usage: Some(expected_tools),
                 ..cc_lb_request_log::CostBreakdown::default()
             })
         );
