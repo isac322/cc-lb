@@ -442,7 +442,9 @@ async fn finish_overview_error_attribution(storage: &PostgresStorage) -> Storage
 
 #[cfg(test)]
 mod tests {
-    use super::sqlx_migration_lock_id;
+    use std::collections::HashMap;
+
+    use super::{MIGRATOR, sqlx_migration_lock_id};
 
     #[test]
     fn sqlx_migration_lock_id_is_database_scoped() {
@@ -454,5 +456,21 @@ mod tests {
             sqlx_migration_lock_id("db_a"),
             sqlx_migration_lock_id("db_b")
         );
+    }
+
+    #[test]
+    fn postgres_migration_versions_are_unique() {
+        let mut seen: HashMap<i64, &str> = HashMap::new();
+        for migration in MIGRATOR
+            .iter()
+            .filter(|m| !m.migration_type.is_down_migration())
+        {
+            if let Some(prev) = seen.insert(migration.version, migration.description.as_ref()) {
+                panic!(
+                    "duplicate postgres migration version {}: `{prev}` vs `{}`",
+                    migration.version, migration.description
+                );
+            }
+        }
     }
 }
