@@ -3353,7 +3353,8 @@ describe('Overview OAuth reconnect summary', () => {
   });
 });
 
-const COST_NOTE = 'Per-category cost not recorded for this window';
+const COST_NOTE =
+  'Unsplit / total-only (unlisted models, server tools, images, or legacy rows)';
 
 const COMPLETE_PRINCIPAL: TopPrincipal = {
   cache_hit_ratio: 0.875,
@@ -3786,7 +3787,7 @@ describe('Top principal cost breakdown and cache hit', () => {
       'Output',
       '$0.2000',
       '25%',
-      'Unattributed',
+      'Unsplit / total-only',
       '$0.2000',
       '25%',
       'Total',
@@ -3874,7 +3875,7 @@ describe('Top principal cost breakdown and cache hit', () => {
       'Output',
       '$0.4000',
       '13%',
-      'Unattributed',
+      'Unsplit / total-only',
       '$2.0000',
       '67%',
       'Total',
@@ -3924,7 +3925,7 @@ describe('Top principal cost breakdown and cache hit', () => {
       'Output',
       '$0.3000',
       '10%',
-      'Unattributed',
+      'Unsplit / total-only',
       '$2.0000',
       '67%',
       'Total',

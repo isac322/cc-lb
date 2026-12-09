@@ -1881,6 +1881,15 @@ export function DetailView({
     <DetailSection
       span="full"
       title="Quota"
+      titleAddon={
+        upstream.kind === 'xai_oauth' ? (
+          <HelpIcon
+            tone="help"
+            label="xAI quota and warm-up"
+            text="Grok subscriptions use billing-period quotas (7d and untimed 1mo) rather than rolling 5-hour windows, so xAI OAuth upstreams are excluded from scheduled warm-up unless rolling windows are verified."
+          />
+        ) : undefined
+      }
       description={
         showQuotaFreshness || showQuotaPace ? (
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-caption">
@@ -2390,7 +2399,7 @@ export function DetailView({
 
   const titleId = 'upstream-detail-title';
   const hasBillingNotice =
-    capabilities.credits &&
+    capabilities.anthropicBillingNotice &&
     (orgMeta?.claude_code_trial_ends_at ||
       orgMeta?.payment_auth_hosted_invoice_url ||
       orgMeta?.overage_credit_granted ||

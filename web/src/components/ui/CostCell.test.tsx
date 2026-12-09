@@ -150,6 +150,27 @@ describe('CostCell breakdown', () => {
     expect(screen.getByText('$0.0030')).toBeDefined();
     expect(screen.queryByText('Cache create 5m')).toBeNull();
   });
+
+  it('distinguishes provider_total from unrecorded legacy costs in the popover', () => {
+    renderCost({
+      ...baseEvent,
+      cost_usd_micros: 120_000,
+      cost_source: 'provider_total',
+    });
+
+    expect(screen.getByText('Provider-reported total')).toBeDefined();
+    expect(screen.queryByText('Per-category cost not recorded')).toBeNull();
+
+    cleanup();
+
+    renderCost({
+      ...baseEvent,
+      cost_usd_micros: 120_000,
+    });
+
+    expect(screen.getByText('Per-category cost not recorded')).toBeDefined();
+    expect(screen.queryByText('Provider-reported total')).toBeNull();
+  });
 });
 
 describe('CostCell alignment', () => {

@@ -1,7 +1,7 @@
 import { Copy } from 'lucide-react';
 import { useRef } from 'react';
 import type { ApiKeyProvider } from '../../lib/api';
-import { fmtBytes, fmtMs } from '../../lib/format';
+import { fmtBytes, fmtMs, fmtN } from '../../lib/format';
 import { effectiveRequestEventKind } from '../../lib/logRows';
 import type { ProviderFamily } from '../../lib/providers';
 import { useRequestEventDetail } from '../../lib/queries';
@@ -18,6 +18,18 @@ import {
 import { CostBreakdown, TokenBreakdown } from './usage/UsageBreakdown';
 
 const DASH = '—';
+
+function formatServerSideToolName(tool: string): string {
+  const normalized = tool
+    .replace(/^SERVER_SIDE_TOOL_/i, '')
+    .replaceAll('_', ' ')
+    .trim()
+    .toLowerCase();
+  if (!normalized) return tool;
+  if (normalized === 'mcp') return 'MCP';
+  if (normalized === 'x search') return 'X search';
+  return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+}
 
 export function RequestEventDrawer({
   event,
@@ -123,6 +135,12 @@ function RequestDetail({
     (merged.cache_write_input_tokens_12h ?? 0) > 0 ||
     (merged.cache_read_input_tokens ?? 0) > 0;
 
+  const serverSideTools = Object.entries(
+    merged.server_side_tool_usage ?? {},
+  ).filter(([, count]) => Number.isFinite(count) && count > 0);
+  const hasCostSection =
+    hasAnyToken || merged.cost_usd_micros != null || serverSideTools.length > 0;
+
   const principalLabel = principalName ?? merged.principal_id ?? DASH;
   const upstreamProvider =
     (merged.upstream_id == null
@@ -142,6 +160,8 @@ function RequestDetail({
         break;
       case 'openai_responses':
       case 'chat_completions':
+      case 'images':
+      case 'audio':
         latencyProvider = normalizedModel.startsWith('grok') ? 'xai' : 'openai';
         break;
       case 'gemini_generate_content':
@@ -150,6 +170,27 @@ function RequestDetail({
         break;
     }
   }
+
+  const costSection = (
+    <DetailSection title={isPartial ? 'Estimated cost' : 'Cost'}>
+      <CostBreakdown event={merged} />
+      {serverSideTools.length > 0 ? (
+        <div
+          className="mt-3 pt-3 border-t border-row space-y-1.5"
+          data-testid="server-side-tool-usage"
+        >
+          <div className="text-caption text-text-faint">Server tools</div>
+          {serverSideTools.map(([tool, count]) => (
+            <KvRow
+              key={tool}
+              label={formatServerSideToolName(tool)}
+              value={<span className="tabular-nums">{fmtN(count)}</span>}
+            />
+          ))}
+        </div>
+      ) : null}
+    </DetailSection>
+  );
 
   return (
     <>
@@ -216,10 +257,10 @@ function RequestDetail({
             <DetailSection title="Tokens">
               <TokenBreakdown event={merged} />
             </DetailSection>
-            <DetailSection title={isPartial ? 'Estimated cost' : 'Cost'}>
-              <CostBreakdown event={merged} />
-            </DetailSection>
+            {costSection}
           </div>
+        ) : hasCostSection ? (
+          costSection
         ) : null}
 
         <DetailSection title="Latency">

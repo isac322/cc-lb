@@ -439,6 +439,8 @@ export interface UsageBucket {
   cost_cache_write_micros?: number | null;
   cost_cache_write_30m_micros?: number | null;
   cost_cache_write_12h_micros?: number | null;
+  cost_source?: RequestCostSource | null;
+  server_side_tool_usage?: Record<string, number> | null;
   latency_ms_sum: number;
   latency_count: number;
   pricing_completeness?: PricingCompleteness;
@@ -465,7 +467,7 @@ export interface UsageSeries {
   key: string;
   buckets: UsageBucket[];
 }
-/** Provider grouping uses family keys: anthropic, openai, gemini.
+/** Provider grouping uses family keys: anthropic, openai, gemini, xai.
  * `providers=<comma-separated families>` is supported by summary, usage and
  * request-event list/delta/stream/histogram endpoints; absent means no filter.
  */
@@ -563,6 +565,9 @@ export const RequestProtocolSchema = z.enum([
 ]);
 export type RequestProtocol = z.infer<typeof RequestProtocolSchema>;
 
+export const RequestCostSourceSchema = z.enum(['catalog', 'provider_total']);
+export type RequestCostSource = z.infer<typeof RequestCostSourceSchema>;
+
 export const RequestEventPartialSchema = z.looseObject({
   event_id: z.string().min(1),
   request_id: z.string().min(1),
@@ -613,6 +618,11 @@ export const RequestEventPartialSchema = z.looseObject({
   cost_cache_write_micros: z.number().nullable().optional(),
   cost_cache_write_30m_micros: z.number().nullable().optional(),
   cost_cache_write_12h_micros: z.number().nullable().optional(),
+  cost_source: RequestCostSourceSchema.nullable().optional(),
+  server_side_tool_usage: z
+    .record(z.string(), z.number())
+    .nullable()
+    .optional(),
   auth_ms: z.number().nullable().optional(),
   route_ms: z.number().nullable().optional(),
   limit_reserve_ms: z.number().nullable().optional(),
@@ -652,6 +662,11 @@ export const FinalRequestEventUpdateSchema = z.object({
       ...requestLifecycleTimingFields,
       ...requestIoTimingFields,
       thinking_level: z.string().nullable().optional(),
+      cost_source: RequestCostSourceSchema.nullable().optional(),
+      server_side_tool_usage: z
+        .record(z.string(), z.number())
+        .nullable()
+        .optional(),
     })
     .transform((event) => event as unknown as RequestEvent),
   cursor: z.number(),
@@ -739,6 +754,8 @@ export interface RequestEvent {
   cost_cache_write_micros?: number | null;
   cost_cache_write_30m_micros?: number | null;
   cost_cache_write_12h_micros?: number | null;
+  cost_source?: RequestCostSource | null;
+  server_side_tool_usage?: Record<string, number> | null;
   duration_ms: number;
   elapsed_ms?: number | null;
   request_body_read_ms?: number | null;

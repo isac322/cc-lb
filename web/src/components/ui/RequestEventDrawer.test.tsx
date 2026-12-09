@@ -7,6 +7,7 @@ import {
   render as rtlRender,
   screen,
   waitFor,
+  within,
 } from '@testing-library/react';
 import type { ReactElement } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -1393,6 +1394,47 @@ describe('RequestEventDrawer', () => {
       expect(screen.getByText('upstream_error')).toBeDefined();
       expect(screen.getByText('resource-exhausted')).toBeDefined();
       expect(screen.getByText('Rate limit exceeded')).toBeDefined();
+    });
+
+    it('renders Cost without Tokens for zero-token xAI image/TTS calls and shows provider_total + server_side_tool_usage', () => {
+      const event = {
+        event_id: 'evt_xai_image',
+        request_id: 'req_xai_image',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 200,
+        duration_ms: 420,
+        event_kind: 'images',
+        model: 'grok-imagine-image',
+        input_tokens: 0,
+        output_tokens: 0,
+        cost_usd_micros: 70_000,
+        cost_source: 'provider_total',
+        server_side_tool_usage: {
+          SERVER_SIDE_TOOL_WEB_SEARCH: 2,
+          SERVER_SIDE_TOOL_X_SEARCH: 1,
+        },
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName="dev-user"
+          onClose={() => {}}
+        />,
+      );
+
+      expect(screen.queryByRole('heading', { name: 'Tokens' })).toBeNull();
+      expect(screen.getByRole('heading', { name: 'Cost' })).toBeDefined();
+      expect(screen.getByText('$0.0700')).toBeDefined();
+      expect(screen.getByText('Provider-reported total')).toBeDefined();
+      expect(screen.queryByText('Per-category cost not recorded')).toBeNull();
+      const tools = screen.getByTestId('server-side-tool-usage');
+      expect(within(tools).getByText('Web search')).toBeDefined();
+      expect(within(tools).getByText('2')).toBeDefined();
+      expect(within(tools).getByText('X search')).toBeDefined();
+      expect(within(tools).getByText('1')).toBeDefined();
     });
   });
 });

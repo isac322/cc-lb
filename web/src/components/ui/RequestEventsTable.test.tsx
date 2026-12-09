@@ -57,8 +57,8 @@ describe('RequestEventsTable', () => {
       completions: null,
       embeddings: null,
       moderations: 'openai',
-      audio: 'openai',
-      images: 'openai',
+      audio: null,
+      images: null,
       codex_auxiliary: 'openai',
       gemini_predict: 'gemini',
       models: null,
@@ -104,6 +104,18 @@ describe('RequestEventsTable', () => {
       providerForEvent({
         event_kind: 'chat_completions',
         model: 'grok-4',
+      } as RequestEventWithPhase),
+    ).toBe('xai');
+    expect(
+      providerForEvent({
+        event_kind: 'images',
+        model: 'grok-imagine-image',
+      } as RequestEventWithPhase),
+    ).toBe('xai');
+    expect(
+      providerForEvent({
+        event_kind: 'audio',
+        model: 'grok-tts',
       } as RequestEventWithPhase),
     ).toBe('xai');
 

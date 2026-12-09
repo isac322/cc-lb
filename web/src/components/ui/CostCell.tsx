@@ -121,7 +121,9 @@ export function CostCell({
         segments.length === 0
           ? c.total === 0
             ? 'No billable cost'
-            : 'Per-category cost not recorded'
+            : event.cost_source === 'provider_total'
+              ? 'Provider-reported total'
+              : 'Per-category cost not recorded'
           : undefined
       }
       footer={{ label: 'Total', value: c.total, fmt: formatCostMicros }}

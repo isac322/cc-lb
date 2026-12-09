@@ -688,15 +688,16 @@ function PrincipalTokenFigure({ tokens }: { tokens: number }) {
   );
 }
 
-const PRINCIPAL_COST_NOTE = 'Per-category cost not recorded for this window';
+const PRINCIPAL_COST_NOTE =
+  'Unsplit / total-only (unlisted models, server tools, images, or legacy rows)';
 
 /**
  * The principal's cost over a bar of what it paid for, in the request
  * table's cost categories, order and colors (`costCategorySegments`), with
  * the same hover / Enter breakdown. Cost the recorded categories do not
- * account for (windows rolled up before per-category cost was persisted)
- * draws as the neutral Unattributed tail; a window with no split at all
- * leaves bare track and says so in the breakdown.
+ * account for (unlisted models, server tools, images, or legacy rows)
+ * draws as the neutral Unsplit / total-only tail; a window with no split at
+ * all leaves bare track and says so in the breakdown.
  */
 function PrincipalCostCell({
   principal,
@@ -761,6 +762,11 @@ function PrincipalCostCell({
           />
           {partial && segments.some((segment) => segment.value > 0) ? (
             <p className="text-caption text-text-faint">{qualifier}</p>
+          ) : null}
+          {!indeterminate && unattributedMicros > 0 ? (
+            <p className="text-caption text-text-faint">
+              {PRINCIPAL_COST_NOTE}
+            </p>
           ) : null}
         </div>
       }

@@ -106,8 +106,7 @@ describe('Vertex web contracts', () => {
           limitReset: false,
           warmup: false,
           cacheKeepalive: false,
-          apiKeyUsageReport: false,
-          credits: false,
+          anthropicBillingNotice: false,
         });
       }
     }
@@ -155,8 +154,8 @@ describe('request event provider taxonomy', () => {
     ['completions', ['anthropic', 'openai']],
     ['embeddings', ['openai', 'gemini']],
     ['moderations', ['openai']],
-    ['audio', ['openai']],
-    ['images', ['openai']],
+    ['audio', ['openai', 'xai']],
+    ['images', ['openai', 'xai']],
     ['codex_auxiliary', ['openai']],
     ['gemini_predict', ['gemini']],
     ['models', []],
@@ -204,6 +203,12 @@ describe('request event provider taxonomy', () => {
         'codex_auxiliary',
       ]),
     );
+    expect(requestEventKindsForProvider('xai')).toEqual([
+      'openai_responses',
+      'chat_completions',
+      'images',
+      'audio',
+    ]);
   });
 
   test('recognizes every OAuth credential kind', () => {
@@ -240,8 +245,7 @@ describe('provider capability and display truth', () => {
         limitReset: false,
         warmup: false,
         cacheKeepalive: false,
-        apiKeyUsageReport: false,
-        credits: false,
+        anthropicBillingNotice: false,
       });
     },
   );
@@ -253,8 +257,11 @@ describe('provider capability and display truth', () => {
   });
   test('reports quota capabilities for imported provider subscriptions only', () => {
     expect(capabilitiesOf('anthropic_oauth').subscriptionQuota).toBe(true);
+    expect(capabilitiesOf('anthropic_oauth').anthropicBillingNotice).toBe(true);
     expect(capabilitiesOf('anthropic_api_key').subscriptionQuota).toBe(false);
-    expect(capabilitiesOf('anthropic_api_key').apiKeyUsageReport).toBe(true);
+    expect(capabilitiesOf('anthropic_api_key').anthropicBillingNotice).toBe(
+      false,
+    );
     expect(capabilitiesOf('openai_oauth').subscriptionQuota).toBe(true);
     expect(capabilitiesOf('gemini_oauth').subscriptionQuota).toBe(true);
     expect(capabilitiesOf('openai_api_key').subscriptionQuota).toBe(false);

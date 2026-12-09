@@ -6,7 +6,7 @@ Warm-up sends a small provider request to start idle subscription quota windows.
 
 Warm-up supports Anthropic OAuth, OpenAI ChatGPT OAuth, and Gemini OAuth with either the `gemini_cli` or `antigravity` profile. It periodically sends a small provider request to keep reported subscription quota windows active. Warm-up targets the provider-specific windows below and automatically skips targets the account reports as absent. Weekly-only accounts, including Claude accounts without a five-hour limit and OpenAI Pro accounts, never use a five-hour cadence; they warm their weekly window instead.
 
-Neither `xai_api_key` nor `xai_oauth` is warmed. Grok subscription sign-in does not enroll an upstream in quota-window scheduling.
+Neither `xai_api_key` nor `xai_oauth` is warmed. Grok subscriptions report billing-period quotas (`xai_weekly` / `xai_monthly`, with `xai_monthly` untimed) rather than rolling activity-triggered windows, so `xai_oauth` is excluded from scheduled warm-up unless rolling windows are verified.
 
 ### Lanes
 
@@ -240,6 +240,7 @@ Initial testing validated the warm-up configuration. The table below lists the v
 The warm-up system has the following limitations:
 
 - No API-key upstream support.
+- No `xai_oauth` scheduled warm-up: Grok subscriptions use billing-period quotas (`xai_weekly`/`xai_monthly`) rather than verified rolling windows.
 - No per-account deduplication: multiple upstream rows backing the same provider account warm independently.
 - No automatic SKU rotation.
 - No direct custom-payload setting; request customization uses the provider's shape plugin.

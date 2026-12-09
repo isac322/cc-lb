@@ -178,7 +178,9 @@ export function CostBreakdown({ event }: { event: RequestEventWithPhase }) {
           </dd>
         </dl>
         <p className="text-body-sm text-text-muted">
-          Per-category cost not recorded
+          {event.cost_source === 'provider_total'
+            ? 'Provider-reported total'
+            : 'Per-category cost not recorded'}
         </p>
       </div>
     );
