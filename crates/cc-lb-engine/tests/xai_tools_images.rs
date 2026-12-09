@@ -123,23 +123,35 @@ impl UpstreamDispatch for RecordingXaiDispatch {
             .push((host.clone(), path, request.body().clone()));
         let (status, content_type, body) = {
             let mut guard = self.queues.lock().unwrap();
-            let queue = guard.entry(host).or_default();
-            if queue.is_empty() {
+            let reply_host = if guard.get(&host).is_some_and(|q| !q.is_empty()) {
+                Some(host.as_str())
+            } else if host == "api.x.ai"
+                && guard
+                    .get("cli-chat-proxy.grok.com")
+                    .is_some_and(|q| !q.is_empty())
+            {
+                Some("cli-chat-proxy.grok.com")
+            } else {
+                None
+            };
+            if let Some(queue) = reply_host.and_then(|key| guard.get_mut(key)) {
+                queue.remove(0)
+            } else {
                 (
                     StatusCode::OK,
                     "application/json",
                     Bytes::from_static(br#"{"id":"resp_ok","status":"completed"}"#),
                 )
-            } else {
-                queue.remove(0)
             }
         };
         let mut response = Response::new(Body::from(body));
         *response.status_mut() = status;
-        response.headers_mut().insert(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static(content_type),
-        );
+        if !content_type.is_empty() {
+            response.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                HeaderValue::from_static(content_type),
+            );
+        }
         Ok(response)
     }
 }
@@ -592,7 +604,7 @@ async fn xai_external_resources_honors_existing_previous_response_id_owner() {
 }
 
 #[tokio::test]
-async fn xai_store_true_excludes_cli_chat_proxy_and_allows_api_host_failover() {
+async fn xai_store_true_routes_default_oauth_to_api_host_and_allows_failover() {
     let (lifecycle, dispatch) = build_lifecycle(
         vec![
             ScriptedUpstream::new(1, "xai-cli", UpstreamKind::XaiOauth, None),
@@ -602,11 +614,18 @@ async fn xai_store_true_excludes_cli_chat_proxy_and_allows_api_host_failover() {
                 UpstreamKind::XaiApiKey,
                 Some("https://api.x.ai/"),
             )
-            .with_replies(vec![(
-                StatusCode::TOO_MANY_REQUESTS,
-                "application/json",
-                Bytes::from_static(br#"{"error":"rate_limited"}"#),
-            )]),
+            .with_replies(vec![
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "application/json",
+                    Bytes::from_static(br#"{"error":"rate_limited"}"#),
+                ),
+                (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "application/json",
+                    Bytes::from_static(br#"{"error":"rate_limited"}"#),
+                ),
+            ]),
             ScriptedUpstream::new(
                 3,
                 "xai-oauth-api",
@@ -628,10 +647,10 @@ async fn xai_store_true_excludes_cli_chat_proxy_and_allows_api_host_failover() {
     assert_eq!(status, StatusCode::OK);
     let calls = dispatch.calls();
     let hosts: Vec<&str> = calls.iter().map(|c| c.0.as_str()).collect();
-    assert_eq!(hosts, vec!["api.x.ai", "us-east-1.api.x.ai"]);
+    assert_eq!(hosts, vec!["api.x.ai", "api.x.ai", "us-east-1.api.x.ai"]);
 
-    // 0 host-eligible upstreams -> explicit actionable error
-    let (lifecycle_cli_only, dispatch_cli) = build_lifecycle(
+    // Default XaiOauth-only pool resolves store: true to api.x.ai and succeeds.
+    let (lifecycle_oauth_only, dispatch_oauth_only) = build_lifecycle(
         vec![ScriptedUpstream::new(
             1,
             "xai-cli",
@@ -642,8 +661,31 @@ async fn xai_store_true_excludes_cli_chat_proxy_and_allows_api_host_failover() {
         None,
         None,
     );
+    let (status, _) = send_xai(
+        &lifecycle_oauth_only,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "store": true, "input": "hello"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(dispatch_oauth_only.calls().len(), 1);
+    assert_eq!(dispatch_oauth_only.calls()[0].0, "api.x.ai");
+
+    // XaiApiKey explicitly pointed at cli-chat-proxy.grok.com remains rejected for store: true.
+    let (lifecycle_cli_key, dispatch_cli_key) = build_lifecycle(
+        vec![ScriptedUpstream::new(
+            1,
+            "xai-key-cli",
+            UpstreamKind::XaiApiKey,
+            Some("https://cli-chat-proxy.grok.com/"),
+        )],
+        Some(Arc::new(InMemoryAffinityStore::default())),
+        None,
+        None,
+    );
     let (status, err) = send_xai(
-        &lifecycle_cli_only,
+        &lifecycle_cli_key,
         "POST",
         "/v1/responses",
         json!({"model": "grok-4.7", "store": true, "input": "hello"}),
@@ -656,7 +698,7 @@ async fn xai_store_true_excludes_cli_chat_proxy_and_allows_api_host_failover() {
             .unwrap()
             .contains("store: true")
     );
-    assert!(dispatch_cli.calls().is_empty());
+    assert!(dispatch_cli_key.calls().is_empty());
 }
 
 #[tokio::test]
@@ -738,22 +780,21 @@ async fn xai_sync_image_proxy_routing_deferred_rejection_and_events() {
     let mut events = bus.bus.subscribe_lifecycle();
     let (lifecycle, dispatch) = build_lifecycle(
         vec![
-            ScriptedUpstream::new(1, "xai-cli", UpstreamKind::XaiOauth, None),
+            ScriptedUpstream::new(1, "xai-cli", UpstreamKind::XaiOauth, None).with_replies(vec![
+                (
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from_static(
+                        br#"{"data":[{"url":"https://img.x.ai/1.png"}],"usage":{"cost_in_usd_ticks":200000000}}"#,
+                    ),
+                ),
+            ]),
             ScriptedUpstream::new(2, "xai-api", UpstreamKind::XaiApiKey, Some("https://api.x.ai/"))
-                .with_replies(vec![
-                    (
-                        StatusCode::OK,
-                        "application/json",
-                        Bytes::from_static(
-                            br#"{"data":[{"url":"https://img.x.ai/1.png"}],"usage":{"cost_in_usd_ticks":200000000}}"#,
-                        ),
-                    ),
-                    (
-                        StatusCode::OK,
-                        "application/json",
-                        Bytes::from_static(br#"{"models":[{"id":"grok-imagine-image"}]}"#),
-                    ),
-                ]),
+                .with_replies(vec![(
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from_static(br#"{"models":[{"id":"grok-imagine-image"}]}"#),
+                )]),
         ],
         None,
         Some(&bus),
@@ -779,7 +820,7 @@ async fn xai_sync_image_proxy_routing_deferred_rejection_and_events() {
     }
     assert_eq!(terminated, 1);
 
-    // 2. Sync image generation routes only to api.x.ai.
+    // 2. Sync image generation routes default XaiOauth to cli-chat-proxy.grok.com.
     let (status, _) = send_xai(
         &lifecycle,
         "POST",
@@ -789,10 +830,10 @@ async fn xai_sync_image_proxy_routing_deferred_rejection_and_events() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(dispatch.calls().len(), 1);
-    assert_eq!(dispatch.calls()[0].0, "api.x.ai");
+    assert_eq!(dispatch.calls()[0].0, "cli-chat-proxy.grok.com");
     assert_eq!(dispatch.calls()[0].1, "/v1/images/generations");
 
-    // 3. Image generation models route only to api.x.ai.
+    // 3. Image generation models route default XaiOauth to api.x.ai.
     let (status, _) = send_xai(
         &lifecycle,
         "GET",
@@ -805,8 +846,11 @@ async fn xai_sync_image_proxy_routing_deferred_rejection_and_events() {
     assert_eq!(dispatch.calls()[1].0, "api.x.ai");
     assert_eq!(dispatch.calls()[1].1, "/v1/image-generation-models");
 
-    // 4. Unsupported image edit/get stay 404 operation_not_supported.
-    for (method, path) in [("POST", "/v1/images/edits"), ("GET", "/v1/images/img_1")] {
+    // 4. Unsupported image variation/get stay 404 operation_not_supported.
+    for (method, path) in [
+        ("POST", "/v1/images/variations"),
+        ("GET", "/v1/images/img_1"),
+    ] {
         let (status, err) = send_xai(&lifecycle, method, path, json!({})).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{method} {path}");
         assert_eq!(err["error"]["type"], "operation_not_supported");
@@ -1385,4 +1429,608 @@ async fn xai_server_side_tools_fail_closed_under_cost_usd_and_allow_non_cost_or_
     .await;
     assert_eq!(req_status, StatusCode::OK);
     assert_eq!(dispatch_req.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn xai_default_oauth_routes_operations_to_correct_host_and_preserves_custom_urls() {
+    let store = Arc::new(InMemoryAffinityStore::default());
+    let (lifecycle, dispatch) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(1, "xai-oauth-default", UpstreamKind::XaiOauth, None)
+                .with_replies(vec![
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        Bytes::from_static(br#"{"id":"resp_cli","status":"completed"}"#),
+                    ),
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        Bytes::from_static(br#"{"id":"chat_cli"}"#),
+                    ),
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        Bytes::from_static(br#"{"data":[]}"#),
+                    ),
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        Bytes::from_static(br#"{"data":[{"url":"https://img.x.ai/gen.png"}]}"#),
+                    ),
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        Bytes::from_static(br#"{"data":[{"url":"https://img.x.ai/edit.png"}]}"#),
+                    ),
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        Bytes::from_static(br#"{"request_id":"vid_oauth_1"}"#),
+                    ),
+                    (
+                        StatusCode::OK,
+                        "application/json",
+                        Bytes::from_static(br#"{"status":"pending"}"#),
+                    ),
+                ]),
+        ],
+        Some(store.clone()),
+        None,
+        None,
+    );
+
+    // Seed resp_owned -> upstream 1 so previous_response_id resolves.
+    store
+        .bind_upstream_affinities(
+            &[UpstreamAffinityBinding {
+                key: UpstreamAffinityKey {
+                    principal_id: PRINCIPAL.to_owned(),
+                    provider: "xai".to_owned(),
+                    kind: UpstreamAffinityKind::OpenaiResponseId,
+                    value_sha256: Sha256::digest(b"resp_owned").into(),
+                },
+                upstream_id: Uuid::from_u128(1),
+                owner_epoch: 0,
+                observed_at_unix_secs: NOW,
+                expires_at_unix_secs: None,
+            }],
+            NOW,
+            3600,
+        )
+        .await
+        .unwrap();
+
+    let default_host_cases = [
+        (
+            "POST",
+            "/v1/responses",
+            json!({"model": "grok-4.7", "input": "hi"}),
+        ),
+        (
+            "POST",
+            "/v1/chat/completions",
+            json!({"model": "grok-4.7", "messages": [{"role": "user", "content": "hi"}]}),
+        ),
+        ("GET", "/v1/models", Value::Null),
+        (
+            "POST",
+            "/v1/images/generations",
+            json!({"model": "grok-imagine-image", "prompt": "a cat"}),
+        ),
+        (
+            "POST",
+            "/v1/images/edits",
+            json!({"model": "grok-imagine-image", "prompt": "make blue", "image": {"url": "https://img.x.ai/a.png"}}),
+        ),
+        (
+            "POST",
+            "/v1/videos/generations",
+            json!({"model": "grok-imagine-video", "prompt": "a cat running"}),
+        ),
+        ("GET", "/v1/videos/vid_oauth_1", Value::Null),
+    ];
+    for (method, path, body) in default_host_cases {
+        let (status, _) = send_xai(&lifecycle, method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "Default host {method} {path}");
+    }
+
+    let api_host_cases = [
+        (
+            "POST",
+            "/v1/responses",
+            json!({"model": "grok-4.7", "store": true, "input": "hi"}),
+        ),
+        (
+            "POST",
+            "/v1/responses",
+            json!({"model": "grok-4.7", "previous_response_id": "resp_owned", "input": "next"}),
+        ),
+        (
+            "POST",
+            "/v1/responses/compact",
+            json!({"model": "grok-4.7", "input": []}),
+        ),
+        (
+            "POST",
+            "/v1/tts",
+            json!({"text": "hello world", "voice_id": "eve"}),
+        ),
+        ("GET", "/v1/image-generation-models", Value::Null),
+    ];
+    for (method, path, body) in api_host_cases {
+        let (status, _) = send_xai(&lifecycle, method, path, body).await;
+        assert_eq!(status, StatusCode::OK, "ApiHost {method} {path}");
+    }
+
+    let calls = dispatch.calls();
+    let hosts: Vec<(&str, &str)> = calls
+        .iter()
+        .map(|(h, p, _)| (h.as_str(), p.as_str()))
+        .collect();
+    assert_eq!(
+        hosts,
+        vec![
+            ("cli-chat-proxy.grok.com", "/v1/responses"),
+            ("cli-chat-proxy.grok.com", "/v1/chat/completions"),
+            ("cli-chat-proxy.grok.com", "/v1/models"),
+            ("cli-chat-proxy.grok.com", "/v1/images/generations"),
+            ("cli-chat-proxy.grok.com", "/v1/images/edits"),
+            ("cli-chat-proxy.grok.com", "/v1/videos/generations"),
+            ("cli-chat-proxy.grok.com", "/v1/videos/vid_oauth_1"),
+            ("api.x.ai", "/v1/responses"),
+            ("api.x.ai", "/v1/responses"),
+            ("api.x.ai", "/v1/responses/compact"),
+            ("api.x.ai", "/v1/tts"),
+            ("api.x.ai", "/v1/image-generation-models"),
+        ]
+    );
+
+    // Custom non-cli-chat-proxy URL (e.g., 127.0.0.1 mock) is preserved across both Default and ApiHost.
+    let (lc_mock, dispatch_mock) = build_lifecycle(
+        vec![ScriptedUpstream::new(
+            1,
+            "xai-oauth-mock",
+            UpstreamKind::XaiOauth,
+            Some("http://127.0.0.1:18080/"),
+        )],
+        Some(Arc::new(InMemoryAffinityStore::default())),
+        None,
+        None,
+    );
+    let (s1, _) = send_xai(
+        &lc_mock,
+        "POST",
+        "/v1/responses",
+        json!({"model": "grok-4.7", "input": "hi"}),
+    )
+    .await;
+    let (s2, _) = send_xai(
+        &lc_mock,
+        "POST",
+        "/v1/tts",
+        json!({"text": "hi", "voice_id": "eve"}),
+    )
+    .await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(s2, StatusCode::OK);
+    assert_eq!(
+        dispatch_mock
+            .calls()
+            .iter()
+            .map(|c| c.0.as_str())
+            .collect::<Vec<_>>(),
+        vec!["127.0.0.1", "127.0.0.1"]
+    );
+}
+
+#[tokio::test]
+async fn xai_multipart_image_edits_enforces_deferred_400_and_cost_usd_admission() {
+    let cost_limit = vec![Limit {
+        kind: LimitKind::CostUsd,
+        window_secs: 60,
+        cap_micros: 50_000,
+    }];
+    let engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let (lifecycle, dispatch) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(1, "xai-cli", UpstreamKind::XaiOauth, None).with_replies(vec![(
+                StatusCode::OK,
+                "application/json",
+                Bytes::from_static(br#"{"data":[{"url":"https://img.x.ai/edited.png"}]}"#),
+            )]),
+        ],
+        None,
+        None,
+        Some((
+            engine,
+            cost_limit,
+            Some(Arc::new(FixedImagePriceEstimator {
+                unit_price_micros: Some(20_000),
+            })),
+        )),
+    );
+
+    let send_multipart = |fields: &[(&str, Option<&str>, &str)]| {
+        let boundary = "xai-test-boundary";
+        let mut body = Vec::new();
+        for (name, filename, value) in fields {
+            body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+            if let Some(fname) = filename {
+                body.extend_from_slice(
+                    format!(
+                        "Content-Disposition: form-data; name=\"{name}\"; filename=\"{fname}\"\r\nContent-Type: image/png\r\n\r\n"
+                    )
+                    .as_bytes(),
+                );
+            } else {
+                body.extend_from_slice(
+                    format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n").as_bytes(),
+                );
+            }
+            body.extend_from_slice(value.as_bytes());
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("/v1/images/edits")
+            .header("x-api-key", managed_api_key())
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(Bytes::from(body))
+            .unwrap();
+        req.extensions_mut().insert(ProviderScope(Provider::Xai));
+        let lc = &lifecycle;
+        async move {
+            let auth = lc.authenticate(req.headers()).await.unwrap();
+            let resp = lc.handle(req, &auth).await.unwrap();
+            let status = resp.status();
+            let (_, _, raw) = collect_body(resp).await;
+            let parsed: Value = serde_json::from_slice(&raw)
+                .unwrap_or_else(|_| json!({"raw": String::from_utf8_lossy(&raw).into_owned()}));
+            (status, parsed)
+        }
+    };
+
+    // 1. Multipart deferred=true must be rejected pre-dispatch with 400.
+    let (status_def, err_def) = send_multipart(&[
+        ("image", Some("in.png"), "PNGDATA"),
+        ("model", None, "grok-imagine-image"),
+        ("prompt", None, "edit"),
+        ("deferred", None, "true"),
+    ])
+    .await;
+    assert_eq!(status_def, StatusCode::BAD_REQUEST);
+    assert_eq!(err_def["error"]["type"], "invalid_request_error");
+    assert!(dispatch.calls().is_empty());
+
+    // 2. Multipart n=3 (3 * 20_000 = 60_000 > 50_000 cap) must reject with 429 pre-dispatch.
+    let (status_over, _) = send_multipart(&[
+        ("image", Some("in.png"), "PNGDATA"),
+        ("model", None, "grok-imagine-image"),
+        ("prompt", None, "edit"),
+        ("n", None, "3"),
+        ("quality", None, "high"),
+        ("resolution", None, "1k"),
+        ("size", None, "1024x1024"),
+    ])
+    .await;
+    assert_eq!(status_over, StatusCode::TOO_MANY_REQUESTS);
+    assert!(dispatch.calls().is_empty());
+
+    // 3. Multipart n=2 (40_000 <= 50_000 cap) passes admission and preserves raw multipart body.
+    let (status_ok, _) = send_multipart(&[
+        ("image", Some("in.png"), "PNGDATA"),
+        ("model", None, "grok-imagine-image"),
+        ("prompt", None, "edit"),
+        ("n", None, "2"),
+    ])
+    .await;
+    assert_eq!(status_ok, StatusCode::OK);
+    assert_eq!(dispatch.calls().len(), 1);
+    assert_eq!(dispatch.calls()[0].0, "cli-chat-proxy.grok.com");
+    assert_eq!(dispatch.calls()[0].1, "/v1/images/edits");
+    assert!(
+        String::from_utf8_lossy(&dispatch.calls()[0].2).contains("PNGDATA"),
+        "multipart binary image field must pass through intact"
+    );
+
+    // 4. Malformed, duplicated, filename-spoofed, or oversized multipart control fields fail closed (400).
+    let oversized_n = "9".repeat(5_000);
+    for (label, fields) in [
+        (
+            "deferred with filename",
+            vec![
+                ("image", Some("in.png"), "PNGDATA"),
+                ("deferred", Some("deferred.txt"), "true"),
+            ],
+        ),
+        (
+            "duplicate deferred",
+            vec![
+                ("image", Some("in.png"), "PNGDATA"),
+                ("deferred", None, "true"),
+                ("deferred", None, "false"),
+            ],
+        ),
+        (
+            "oversized n",
+            vec![
+                ("image", Some("in.png"), "PNGDATA"),
+                ("n", None, oversized_n.as_str()),
+            ],
+        ),
+        (
+            "non-numeric n",
+            vec![("image", Some("in.png"), "PNGDATA"), ("n", None, "abc")],
+        ),
+        (
+            "invalid deferred syntax",
+            vec![
+                ("image", Some("in.png"), "PNGDATA"),
+                ("deferred", None, "maybe"),
+            ],
+        ),
+    ] {
+        let (bad_status, bad_err) = send_multipart(&fields).await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{label}");
+        assert_eq!(bad_err["error"]["type"], "invalid_request_error", "{label}");
+    }
+
+    let mut bad_boundary_req = Request::builder()
+        .method("POST")
+        .uri("/v1/images/edits")
+        .header("x-api-key", managed_api_key())
+        .header("content-type", "multipart/form-data")
+        .body(Bytes::from_static(b"--broken\r\n"))
+        .unwrap();
+    bad_boundary_req
+        .extensions_mut()
+        .insert(ProviderScope(Provider::Xai));
+    let auth = lifecycle
+        .authenticate(bad_boundary_req.headers())
+        .await
+        .unwrap();
+    let bad_resp = lifecycle.handle(bad_boundary_req, &auth).await.unwrap();
+    assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        dispatch.calls().len(),
+        1,
+        "rejected multipart edits must never dispatch"
+    );
+}
+
+#[tokio::test]
+async fn xai_video_affinity_fail_closed_and_cost_usd_behaviors() {
+    let store = Arc::new(InMemoryAffinityStore::default());
+    let bus = TestLifecycleBus::new();
+    let _pricing = cc_lb_pricing::spawn_lifecycle_pricing_subscriber(
+        bus.bus.attach_lifecycle_pricing(64),
+        bus.bus.clone(),
+    );
+    let mut events = bus.bus.subscribe_lifecycle();
+
+    let (lifecycle, dispatch) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(1, "xai-a", UpstreamKind::XaiOauth, None).with_replies(vec![
+                (
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from_static(br#"{"request_id":"vid_owned_a"}"#),
+                ),
+                (
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from_static(
+                        br#"{"status":"done","video":{"url":"https://vid.x.ai/a.mp4"},"usage":{"cost_in_usd_ticks":500000000}}"#,
+                    ),
+                ),
+                (
+                    StatusCode::OK,
+                    "application/json",
+                    Bytes::from_static(
+                        br#"{"status":"done","video":{"url":"https://vid.x.ai/a.mp4"},"usage":{"cost_in_usd_ticks":500000000}}"#,
+                    ),
+                ),
+            ]),
+            ScriptedUpstream::new(
+                2,
+                "xai-b",
+                UpstreamKind::XaiApiKey,
+                Some("https://api.x.ai/"),
+            ),
+        ],
+        Some(store.clone()),
+        Some(&bus),
+        None,
+    );
+
+    // 1. Unestablished video ID fails closed with 404 without guessing across multi-upstream pool.
+    let (status_missing, err_missing) =
+        send_xai(&lifecycle, "GET", "/v1/videos/vid_unknown", Value::Null).await;
+    assert_eq!(status_missing, StatusCode::NOT_FOUND);
+    assert_eq!(err_missing["error"]["code"], "video_not_found");
+    assert!(dispatch.calls().is_empty());
+
+    // 2. Create video on xai-a (cli-chat-proxy.grok.com) -> binds XaiVideoRequest affinity.
+    let (status_create, create_body) = send_xai(
+        &lifecycle,
+        "POST",
+        "/v1/videos/generations",
+        json!({"model": "grok-imagine-video", "prompt": "waves"}),
+    )
+    .await;
+    assert_eq!(status_create, StatusCode::OK);
+    assert_eq!(create_body["request_id"], "vid_owned_a");
+    assert_eq!(dispatch.calls().len(), 1);
+    assert_eq!(dispatch.calls()[0].0, "cli-chat-proxy.grok.com");
+
+    // 3. Repeated polls pin strictly to xai-a and do NOT bill/price repeated cost_in_usd_ticks.
+    for _ in 0..2 {
+        let (status_poll, poll_body) =
+            send_xai(&lifecycle, "GET", "/v1/videos/vid_owned_a", Value::Null).await;
+        assert_eq!(status_poll, StatusCode::OK);
+        assert_eq!(poll_body["status"], "done");
+    }
+    assert_eq!(dispatch.calls().len(), 3);
+    assert_eq!(dispatch.calls()[1].0, "cli-chat-proxy.grok.com");
+    assert_eq!(dispatch.calls()[2].0, "cli-chat-proxy.grok.com");
+
+    // Wait for all 3 dispatched requests (1 create + 2 polls) to terminate, plus
+    // a brief drain check that UsageShape::None emitted ZERO UsageObserved or Priced events.
+    let mut terminated_count = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        let wait = if terminated_count >= 4 {
+            Duration::from_millis(100)
+        } else {
+            Duration::from_millis(200)
+        };
+        match tokio::time::timeout(wait, events.recv()).await {
+            Ok(Ok(LifecycleEvent::UsageObserved { .. })) => {
+                panic!("video create/poll must never extract usage.cost_in_usd_ticks");
+            }
+            Ok(Ok(LifecycleEvent::Priced { cost, .. })) if cost.total_micros.is_some() => {
+                panic!("video create/poll must never emit priced total cost");
+            }
+            Ok(Ok(LifecycleEvent::RequestTerminated { .. })) => {
+                terminated_count += 1;
+            }
+            Ok(Ok(_)) => continue,
+            _ if terminated_count >= 4 => break,
+            _ => break,
+        }
+    }
+    assert_eq!(
+        terminated_count, 4,
+        "expected 404 + create + 2 polls to terminate"
+    );
+
+    // 4. Under CostUsd limits: POST /v1/videos/generations fails closed 503 CostUnavailable,
+    //    while GET /v1/videos/{id} poll is allowed without a model field.
+    let cost_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let (lc_cost, dispatch_cost) = build_lifecycle(
+        vec![ScriptedUpstream::new(
+            1,
+            "xai-a",
+            UpstreamKind::XaiOauth,
+            None,
+        )],
+        Some(store),
+        None,
+        Some((
+            cost_engine,
+            vec![Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 100_000,
+            }],
+            Some(Arc::new(FixedImagePriceEstimator {
+                unit_price_micros: Some(20_000),
+            })),
+        )),
+    );
+    let (status_create_cost, err_create_cost) = send_xai(
+        &lc_cost,
+        "POST",
+        "/v1/videos/generations",
+        json!({"model": "grok-imagine-video", "prompt": "waves"}),
+    )
+    .await;
+    assert_eq!(status_create_cost, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        err_create_cost["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cost limits unavailable")
+    );
+    assert!(dispatch_cost.calls().is_empty());
+
+    let (status_poll_cost, _) =
+        send_xai(&lc_cost, "GET", "/v1/videos/vid_owned_a", Value::Null).await;
+    assert_eq!(status_poll_cost, StatusCode::OK);
+    assert_eq!(dispatch_cost.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn xai_tts_streams_binary_without_content_type_and_fails_closed_under_cost_usd() {
+    let mp3_bytes = Bytes::from_static(b"ID3\x03\x00\x00\x00raw-mp3-without-newlines-or-sse");
+    let (lifecycle, dispatch) = build_lifecycle(
+        vec![
+            ScriptedUpstream::new(1, "xai-oauth", UpstreamKind::XaiOauth, None)
+                .with_replies(vec![(StatusCode::OK, "", mp3_bytes.clone())]),
+        ],
+        None,
+        None,
+        None,
+    );
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("/v1/tts")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::from(
+            serde_json::to_vec(&json!({"text": "hello", "voice_id": "eve"})).unwrap(),
+        ))
+        .unwrap();
+    req.extensions_mut().insert(ProviderScope(Provider::Xai));
+    let auth = lifecycle.authenticate(req.headers()).await.unwrap();
+    let resp = lifecycle.handle(req, &auth).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let (_, _, raw) = collect_body(resp).await;
+    assert_eq!(raw, mp3_bytes);
+    assert_eq!(dispatch.calls().len(), 1);
+    assert_eq!(dispatch.calls()[0].0, "api.x.ai");
+    assert_eq!(dispatch.calls()[0].1, "/v1/tts");
+
+    // Under CostUsd limits: POST /v1/tts fails closed with 503 CostUnavailable even without model.
+    let cost_engine = LimitEngine::new(
+        Arc::new(KeyConcurrencyManager::new()),
+        Arc::new(cc_lb_clock::SystemClock),
+    );
+    let (lc_cost, dispatch_cost) = build_lifecycle(
+        vec![ScriptedUpstream::new(
+            1,
+            "xai-oauth",
+            UpstreamKind::XaiOauth,
+            None,
+        )],
+        None,
+        None,
+        Some((
+            cost_engine,
+            vec![Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 100_000,
+            }],
+            Some(Arc::new(FixedImagePriceEstimator {
+                unit_price_micros: Some(20_000),
+            })),
+        )),
+    );
+    let (status_cost, err_cost) = send_xai(
+        &lc_cost,
+        "POST",
+        "/v1/tts",
+        json!({"text": "hello", "voice_id": "eve"}),
+    )
+    .await;
+    assert_eq!(status_cost, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        err_cost["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("cost limits unavailable")
+    );
+    assert!(dispatch_cost.calls().is_empty());
 }

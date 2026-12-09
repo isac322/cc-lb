@@ -12,6 +12,7 @@ pub(super) fn use_image_rates_for_admission(
                 | ProviderCapability::OpenaiChatCompletions
                 | ProviderCapability::XaiResponses
                 | ProviderCapability::XaiChatCompletions
+                | ProviderCapability::XaiImages
         )
     ) || (capability == Some(ProviderCapability::OpenaiImages)
         && matches!(path, "/v1/images/edits" | "/v1/images/variations"))
@@ -86,6 +87,8 @@ impl LimitRequest {
                     | ProviderCapability::GeminiOpenaiModels
                     | ProviderCapability::XaiModels
                     | ProviderCapability::XaiImageModels
+                    | ProviderCapability::XaiVideoPoll
+                    | ProviderCapability::XaiTts
                     | ProviderCapability::OpenaiModerations
                     | ProviderCapability::OpenaiCodexAuxiliary
             )
@@ -781,6 +784,9 @@ mod limit_request_estimate_tests {
             ProviderCapability::XaiModels,
             ProviderCapability::XaiImageModels,
             ProviderCapability::XaiImages,
+            ProviderCapability::XaiVideos,
+            ProviderCapability::XaiVideoPoll,
+            ProviderCapability::XaiTts,
         ] {
             let request = LimitRequest::from_value(
                 Some(&json!({"max_tokens": 99, "max_output_tokens": 88})),
@@ -830,6 +836,8 @@ mod limit_request_estimate_tests {
             ProviderCapability::OpenaiCodexAuxiliary,
             ProviderCapability::XaiModels,
             ProviderCapability::XaiImageModels,
+            ProviderCapability::XaiVideoPoll,
+            ProviderCapability::XaiTts,
         ] {
             let request = LimitRequest::from_value(None, "", Some(capability), &[], false);
             assert_eq!(request.model, "", "{capability:?}");

@@ -50,9 +50,10 @@ use self::limits::{
 pub(crate) use self::limits::{INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES};
 use self::routing::{
     FailoverReason, FailoverRouter, FilterPipelineFailure, FilterPipelineResult, RoutedUpstream,
-    announce_attempt, emit_route_completed, execute_filter_pipeline, filter_codex_models_catalog,
-    route_for_record, route_info_for_routed, storage_upstream_kind_label, terminal_candidates,
-    upstream_for_record, upstream_kind_for_candidate,
+    announce_attempt, default_base_url, emit_route_completed, execute_filter_pipeline,
+    filter_codex_models_catalog, route_for_record, route_info_for_routed,
+    storage_upstream_kind_label, terminal_candidates, upstream_for_record,
+    upstream_kind_for_candidate,
 };
 pub use self::routing::{native_route_dialect, observe_rate_limits};
 use self::streaming::{
@@ -89,11 +90,12 @@ use self::types::{
     aggregate_fanout_usage_counts, apply_prompt_cache_timings, bind_upstream_affinity_keys,
     body_cap_for_path, canonical_model_for_capability, db_principal_kind_as_str, duration_to_ms,
     gemini_model_from_path, header_snapshot_from, header_to_string, lifecycle_request_model,
-    merge_fanout_directives, multipart_request_model, next_request_id, principal_kind_lite,
-    push_buffered_data, raw_passthrough_request, record_shape_internal_error, reduce_fanout,
-    resolve_fanout_call_usage, response_start_unix_secs, responses_usage_value_to_counts,
-    rewrite_json_request_body_headers, signer_error_kind, store_setup_timings,
-    system_time_to_unix_millis, unix_now_ms, unsupported_operation_response,
+    merge_fanout_directives, multipart_request_model, multipart_xai_image_body_value,
+    next_request_id, principal_kind_lite, push_buffered_data, raw_passthrough_request,
+    record_shape_internal_error, reduce_fanout, resolve_fanout_call_usage,
+    response_start_unix_secs, responses_usage_value_to_counts, rewrite_json_request_body_headers,
+    signer_error_kind, store_setup_timings, system_time_to_unix_millis, unix_now_ms,
+    unsupported_operation_response,
 };
 pub(crate) use self::types::{AttemptTimings, DEFAULT_MAX_INPUT_ESTIMATE, RequestEventContext};
 pub use self::types::{
@@ -1225,7 +1227,7 @@ impl Lifecycle {
         kind: cc_lb_domain::UpstreamKind,
         host: Option<&str>,
     ) -> bool {
-        crate::xai::request::xai_host_eligible(kind, host)
+        crate::xai::request::xai_api_host_operation_eligible(kind, host)
     }
 
     fn xai_potential_external_resource_owners(
@@ -1257,7 +1259,7 @@ impl Lifecycle {
             .find(|record| {
                 record.id == upstream_id && record.enabled && record.deleted_at_unix_secs.is_none()
             })
-            .is_some_and(crate::xai::request::xai_record_host_eligible)
+            .is_some_and(crate::xai::request::xai_record_api_host_eligible)
     }
 
     pub(crate) fn xai_websocket_upstream_kind(&self, upstream_id: Uuid) -> Option<&'static str> {
@@ -2869,22 +2871,25 @@ impl Lifecycle {
                 .retain(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth);
         }
         if !is_openai {
-            candidates.retain(|candidate| {
-                let base_url = candidate
-                    .base_url
-                    .as_deref()
-                    .and_then(|url| Url::parse(url).ok());
-                Self::xai_responses_websocket_eligible(
-                    candidate.kind,
-                    base_url.as_ref().and_then(Url::host_str),
-                )
-            });
+            if xai_facts.has_external_resource_ref() {
+                candidates.retain(crate::xai::request::xai_candidate_host_eligible);
+            } else {
+                candidates.retain(|candidate| {
+                    let base_url = candidate
+                        .base_url
+                        .as_deref()
+                        .and_then(|url| Url::parse(url).ok());
+                    Self::xai_responses_websocket_eligible(
+                        candidate.kind,
+                        base_url.as_ref().and_then(Url::host_str),
+                    )
+                });
+            }
         }
         let filters = pipeline.filters_for(capability.provider());
-        let has_sub_pref = is_openai
-            && filters
-                .iter()
-                .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
+        let has_sub_pref = filters
+            .iter()
+            .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
@@ -3794,9 +3799,20 @@ impl Lifecycle {
         if plugin_dialect.is_none() && !openai_oauth {
             return Ok(None);
         }
-        let upstream = upstream_for_record(record).map_err(|message| {
+        let mut upstream = upstream_for_record(record).map_err(|message| {
             WebSocketError::new(502, error_codes::ROUTE_NOT_CONFIGURED, message)
         })?;
+        if record.kind.provider() == Provider::Xai {
+            let resolved = crate::xai::request::resolve_xai_base_url(
+                upstream_kind_for_candidate(record.kind),
+                record.base_url.as_ref(),
+                crate::xai::request::XaiTargetHost::ApiHost,
+                &default_base_url(StorageUpstreamKind::XaiApiKey),
+            );
+            upstream = Upstream::XaiDirect {
+                base_url: Some(resolved),
+            };
+        }
         let mut downstream_headers = ingress.headers.clone();
         strip_hop_by_hop(&mut downstream_headers);
         strip_ingress_proxy_headers_with_extra(
@@ -3982,9 +3998,23 @@ impl Lifecycle {
                     "upstream is no longer available",
                 )
             })?;
-        let upstream = upstream_for_record(record).map_err(|message| {
+        let mut upstream = upstream_for_record(record).map_err(|message| {
             WebSocketError::new(502, error_codes::ROUTE_NOT_CONFIGURED, message)
         })?;
+        let base_url_override = if capability == ProviderCapability::XaiResponses {
+            let resolved = crate::xai::request::resolve_xai_base_url(
+                upstream_kind_for_candidate(record.kind),
+                record.base_url.as_ref(),
+                crate::xai::request::XaiTargetHost::ApiHost,
+                &default_base_url(StorageUpstreamKind::XaiApiKey),
+            );
+            upstream = Upstream::XaiDirect {
+                base_url: Some(resolved.clone()),
+            };
+            Some(resolved)
+        } else {
+            record.base_url.clone()
+        };
         let mut downstream_headers = headers.clone();
         strip_hop_by_hop(&mut downstream_headers);
         let ctx = RequestContext::builder()
@@ -3999,7 +4029,7 @@ impl Lifecycle {
             kind: PrincipalKind::InternalKey,
         };
         let shaped = raw_passthrough_request(
-            record.base_url.as_ref(),
+            base_url_override.as_ref(),
             &ctx,
             &principal,
             &upstream,
@@ -4223,13 +4253,33 @@ impl Lifecycle {
         } else {
             &ctx.body_bytes
         });
+        let request_capability =
+            classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
+        let mut multipart_parse_error: Option<&'static str> = None;
         let path_model = if multipart && body_too_large.is_none() {
-            multipart_request_model(auth, &ctx.downstream_headers, &ctx.body_bytes).await
+            if request_capability == Some(ProviderCapability::XaiImages) {
+                match multipart_xai_image_body_value(auth, &ctx.downstream_headers, &ctx.body_bytes)
+                    .await
+                {
+                    Ok(value) => {
+                        let model = value
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned);
+                        body_view.parsed = Ok(Arc::new(value));
+                        model
+                    }
+                    Err(message) => {
+                        multipart_parse_error = Some(message);
+                        None
+                    }
+                }
+            } else {
+                multipart_request_model(auth, &ctx.downstream_headers, &ctx.body_bytes).await
+            }
         } else {
             gemini_model_from_path(&ctx.path)
         };
-        let request_capability =
-            classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
         let request_model = path_model
             .clone()
             .or_else(|| body_view.model())
@@ -4379,6 +4429,26 @@ impl Lifecycle {
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "body_too_large",
                 "request body exceeds configured cap",
+                None,
+            ));
+        }
+        if let Some(message) = multipart_parse_error {
+            if let Some(o) = observer.as_ref() {
+                o.terminate_failure(InternalFailure {
+                    status: StatusCode::BAD_REQUEST,
+                    error_code: "invalid_request_error",
+                    error: InternalError {
+                        stage: InternalErrorStage::Ingress,
+                        kind: InternalErrorKind::InvalidInput,
+                        message: Some(message.to_owned()),
+                    },
+                });
+            }
+            return Ok(provider_error_response(
+                request_capability,
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                message,
                 None,
             ));
         }
@@ -4591,6 +4661,18 @@ impl Lifecycle {
                         None,
                     ));
                 }
+                if request_capability == ProviderCapability::XaiVideoPoll && path_key.is_none() {
+                    if let Some(o) = observer.as_ref() {
+                        o.terminate_local(TerminalClassification::OPERATION_NOT_SUPPORTED);
+                    }
+                    return Ok(provider_error_response(
+                        request_capability,
+                        StatusCode::NOT_FOUND,
+                        "video_not_found",
+                        "No video request with this id belongs to this API key",
+                        None,
+                    ));
+                }
                 keys.extend(path_key);
                 keys
             }
@@ -4691,11 +4773,13 @@ impl Lifecycle {
                 None
             }
             Err(failure) => {
-                // An unknown or foreign call id owns nothing; never guess an account.
+                // An unknown or foreign call or video id owns nothing; never guess an account.
                 let realtime_call_missing = request_capability
                     == ProviderCapability::OpenaiRealtimeHangup
                     && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE;
-                let status = if realtime_call_missing {
+                let xai_video_missing = request_capability == ProviderCapability::XaiVideoPoll
+                    && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE;
+                let status = if realtime_call_missing || xai_video_missing {
                     StatusCode::NOT_FOUND
                 } else {
                     failure.status
@@ -4717,6 +4801,15 @@ impl Lifecycle {
                         StatusCode::NOT_FOUND,
                         "realtime_call_not_found",
                         "No realtime call with this id belongs to this API key",
+                        None,
+                    ));
+                }
+                if xai_video_missing {
+                    return Ok(provider_error_response(
+                        request_capability,
+                        StatusCode::NOT_FOUND,
+                        "video_not_found",
+                        "No video request with this id belongs to this API key",
                         None,
                     ));
                 }
@@ -5187,8 +5280,16 @@ impl Lifecycle {
         } else {
             None
         };
-        if precomputed_pipeline_result.is_none() && xai_facts.requires_api_host() {
-            candidates.retain(crate::xai::request::xai_candidate_host_eligible);
+        let xai_target_host =
+            crate::xai::request::xai_operation_target_host(request_capability, false, &xai_facts);
+        if precomputed_pipeline_result.is_none()
+            && xai_target_host == crate::xai::request::XaiTargetHost::ApiHost
+        {
+            if xai_facts.has_external_resource_ref() {
+                candidates.retain(crate::xai::request::xai_candidate_host_eligible);
+            } else {
+                candidates.retain(crate::xai::request::xai_candidate_api_host_eligible);
+            }
         }
         if precomputed_pipeline_result.is_none()
             && let Some(affinity) = request_affinity.as_ref()
@@ -5263,8 +5364,6 @@ impl Lifecycle {
             && request_affinity.is_none()
             && xai_facts.store_true
             && candidates.is_empty()
-            && Self::xai_potential_external_resource_owners(&view, &principal.id, request_kind)
-                .is_empty()
         {
             route_span.record("cc_lb.route.outcome", "error");
             route_span.record("otel.status_code", "ERROR");
@@ -5751,11 +5850,7 @@ impl Lifecycle {
                 || (explicit_store_true
                     && (resolved_record.kind == StorageUpstreamKind::OpenaiApiKey
                         || multi_owner_has_api_key)),
-            xai_require_api_host: xai_facts.requires_api_host()
-                || matches!(
-                    request_capability,
-                    ProviderCapability::XaiImages | ProviderCapability::XaiImageModels
-                ),
+            xai_require_api_host: xai_target_host == crate::xai::request::XaiTargetHost::ApiHost,
             transcription_oauth_disabled: request_kind == RequestKind::OpenaiAudioTranscriptions
                 && ctx.openai_oauth_compat.is_some_and(|policy| {
                     policy.transcription == cc_lb_domain::EnabledOrDisabled::Disabled
@@ -7368,7 +7463,13 @@ impl Lifecycle {
                 }),
             )
         };
-        let cost_estimate = if limit_request.model.is_empty() {
+        let cost_estimate = if matches!(
+            capability,
+            Some(ProviderCapability::XaiVideos | ProviderCapability::XaiTts)
+        ) {
+            // Video generation and TTS have no upfront cost catalog; fail closed under CostUsd limits.
+            None
+        } else if limit_request.model.is_empty() {
             Some(0)
         } else if capability == Some(ProviderCapability::XaiImages) {
             self.limit_cost_estimator.as_ref().and_then(|estimator| {
@@ -7757,7 +7858,9 @@ impl Lifecycle {
         let unexpected_catalog_sse = gemini_catalog && status.is_success() && response_is_sse;
         let audio_stream = matches!(
             response_affinity_context.capability,
-            ProviderCapability::OpenaiAudio | ProviderCapability::OpenaiAudioTranscriptions
+            ProviderCapability::OpenaiAudio
+                | ProviderCapability::OpenaiAudioTranscriptions
+                | ProviderCapability::XaiTts
         ) && !response_is_json;
         let opaque_file_download = status.is_success()
             && response_affinity_context.capability == ProviderCapability::OpenaiAccountOwned
@@ -9122,7 +9225,9 @@ impl Lifecycle {
                     });
             let audio_stream = matches!(
                 capability,
-                ProviderCapability::OpenaiAudio | ProviderCapability::OpenaiAudioTranscriptions
+                ProviderCapability::OpenaiAudio
+                    | ProviderCapability::OpenaiAudioTranscriptions
+                    | ProviderCapability::XaiTts
             ) && !has_json_content_type(response.headers());
             let opaque_file_download = response.status().is_success()
                 && capability == ProviderCapability::OpenaiAccountOwned
@@ -9459,6 +9564,35 @@ impl Lifecycle {
         let realtime_hangup = upstream_kind == StorageUpstreamKind::OpenaiOauth
             && classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope)
                 == Some(ProviderCapability::OpenaiRealtimeHangup);
+        let effective_upstream;
+        let shape_upstream = if upstream_kind.provider() == Provider::Xai {
+            let capability =
+                classify_provider_capability(&ctx.method, &ctx.path, ctx.provider_scope);
+            let xai_facts = crate::xai::request::inspect_xai_request_with_raw_bytes(
+                capability.unwrap_or(ProviderCapability::XaiResponses),
+                parsed_body,
+                Some(ctx.body_bytes.as_ref()),
+            );
+            let target = capability.map_or(crate::xai::request::XaiTargetHost::Default, |cap| {
+                crate::xai::request::xai_operation_target_host(cap, false, &xai_facts)
+            });
+            let configured_base_url = match &route.upstream {
+                Upstream::XaiDirect { base_url } => base_url.as_ref(),
+                _ => None,
+            };
+            let resolved = crate::xai::request::resolve_xai_base_url(
+                upstream_kind_for_candidate(upstream_kind),
+                configured_base_url,
+                target,
+                &default_base_url(StorageUpstreamKind::XaiApiKey),
+            );
+            effective_upstream = Upstream::XaiDirect {
+                base_url: Some(resolved),
+            };
+            &effective_upstream
+        } else {
+            &route.upstream
+        };
         let mut shaped = match tracing::info_span!("proxy.shape").in_scope(|| {
             if realtime_hangup {
                 return shape_request(
@@ -9467,14 +9601,14 @@ impl Lifecycle {
                         openai_oauth: false,
                     },
                     &shape_context,
-                    &route.upstream,
+                    shape_upstream,
                     principal,
                 );
             }
             shape_request(
                 route.dialect.as_ref(),
                 &shape_context,
-                &route.upstream,
+                shape_upstream,
                 principal,
             )
         }) {
@@ -9862,8 +9996,12 @@ impl Lifecycle {
         let explicit_non_sse_non_json = parts.headers.contains_key(CONTENT_TYPE)
             && !upstream_is_sse
             && !has_json_content_type(&parts.headers);
-        let parse_sse_events =
-            upstream_is_sse || (!upstream_error_status && !explicit_non_sse_non_json);
+        let audio_binary_passthrough = matches!(
+            response_affinity_context.capability,
+            ProviderCapability::OpenaiAudio | ProviderCapability::XaiTts
+        ) && !upstream_is_sse;
+        let parse_sse_events = !audio_binary_passthrough
+            && (upstream_is_sse || (!upstream_error_status && !explicit_non_sse_non_json));
         let stream_body_io_timing = response_body_timing.clone();
         let downstream_poll_timing = response_body_timing;
         let has_retry_after_header = parts.headers.get(RETRY_AFTER).is_some();
