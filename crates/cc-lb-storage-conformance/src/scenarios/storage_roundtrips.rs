@@ -332,6 +332,11 @@ fn request_events() -> Vec<RequestEvent> {
             cost_cache_creation_5m_micros: Some(3),
             cost_cache_creation_1h_micros: Some(4),
             cost_cache_read_micros: Some(5),
+            cost_source: Some("provider_total".to_owned()),
+            server_side_tool_usage: Some(std::collections::BTreeMap::from([(
+                "web_search".to_owned(),
+                3,
+            )])),
             auth_ms: Some(1),
             route_ms: Some(2),
             limit_reserve_ms: Some(3),

@@ -651,6 +651,15 @@ impl SchedulerDispatch {
     }
 }
 
+/// Adapter bridging server upstream storage to [`XaiOverlayLoader`].
+///
+/// `fetch_and_fingerprint_from_upstreams` tries trusted `XaiApiKey` upstreams
+/// (Tier 1) first, then falls back to decryptable non-reconnect-required
+/// `XaiOauth` upstreams (Tier 2, pinned to `https://api.x.ai`). Overlay fetches
+/// are read-only against `UpstreamStore::list`: they never record
+/// `reconnect_required` or disable inference, and Tier-2-only `401`/`403`/`429`
+/// responses return `Ok(None)` so `PriceCatalogRefreshJobHandler` finishes as
+/// `Noop` instead of entering a 30s retry storm.
 struct ServerXaiOverlayLoader<'a> {
     loader: &'a XaiOverlayLoader,
     storage: &'a dyn cc_lb_storage_api::Storage,

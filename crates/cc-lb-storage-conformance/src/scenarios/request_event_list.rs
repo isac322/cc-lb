@@ -1,4 +1,4 @@
-use std::{future::Future, sync::Arc};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use anyhow::Result;
 use cc_lb_storage_api::{
@@ -1069,6 +1069,8 @@ fn request_event(
         cost_cache_write_micros: Some(36),
         cost_cache_write_30m_micros: Some(37),
         cost_cache_write_12h_micros: Some(38),
+        cost_source: Some("provider_total".to_owned()),
+        server_side_tool_usage: Some(BTreeMap::from([("web_search".to_owned(), 2)])),
         ..Default::default()
     }
 }
@@ -1227,6 +1229,8 @@ fn list_projection(event: &RequestEvent) -> RequestEventListItem {
         cost_cache_write_micros: event.cost_cache_write_micros,
         cost_cache_write_30m_micros: event.cost_cache_write_30m_micros,
         cost_cache_write_12h_micros: event.cost_cache_write_12h_micros,
+        cost_source: event.cost_source.clone(),
+        server_side_tool_usage: event.server_side_tool_usage.clone(),
     }
 }
 

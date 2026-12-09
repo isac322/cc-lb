@@ -38,8 +38,9 @@ pub use xai_catalog_parser::{
     XAI_PRICE_CATALOG_SOURCE, XaiCatalogOverlay, parse_xai_catalog_overlay_json,
 };
 pub use xai_overlay_loader::{
-    SelectedXaiOverlaySources, XaiOverlayLoader, XaiOverlaySource, is_trusted_xai_catalog_base_url,
-    select_trusted_xai_api_key_upstreams,
+    MAX_XAI_OAUTH_OVERLAY_SOURCES_PER_TICK, SelectedXaiOverlaySources, XAI_OAUTH_CLIENT_VERSION,
+    XaiOverlayAuthKind, XaiOverlayLoader, XaiOverlaySource, is_trusted_xai_catalog_base_url,
+    select_trusted_xai_api_key_upstreams, select_trusted_xai_oauth_overlay_sources,
 };
 
 /// Prices normalized usage counters using a caller-supplied catalog snapshot.
@@ -570,6 +571,7 @@ impl From<ComputedCostBreakdown> for cc_lb_request_log::CostBreakdown {
         match breakdown.pricing_status {
             PricingStatus::Known if breakdown.total_only => Self {
                 total_micros: Some(breakdown.total_micros),
+                cost_source: Some("provider_total".to_owned()),
                 ..Self::default()
             },
             PricingStatus::Known => Self {
@@ -582,6 +584,8 @@ impl From<ComputedCostBreakdown> for cc_lb_request_log::CostBreakdown {
                 cache_write_micros: breakdown.cache_write_micros,
                 cache_write_30m_micros: breakdown.cache_write_30m_micros,
                 cache_write_12h_micros: breakdown.cache_write_12h_micros,
+                cost_source: Some("catalog".to_owned()),
+                server_side_tool_usage: None,
             },
             PricingStatus::Unknown => Self::default(),
         }
@@ -2256,6 +2260,16 @@ mod tests {
         assert_eq!(listed_cost.output_micros, 192);
         assert_eq!(listed_cost.total_micros, 898);
         assert_eq!(
+            cc_lb_request_log::CostBreakdown::from(listed_cost)
+                .cost_source
+                .as_deref(),
+            Some("catalog")
+        );
+        assert_eq!(
+            cc_lb_request_log::CostBreakdown::from(ComputedCostBreakdown::unknown()).cost_source,
+            None
+        );
+        assert_eq!(
             compute_usage_snapshot_cost_with_context(
                 "openai/grok-4.7",
                 &listed,
@@ -2289,6 +2303,7 @@ mod tests {
         assert_eq!(log_breakdown.input_micros, None);
         assert_eq!(log_breakdown.output_micros, None);
         assert_eq!(log_breakdown.cache_read_micros, None);
+        assert_eq!(log_breakdown.cost_source.as_deref(), Some("provider_total"));
 
         let invalid_cache = cc_lb_lifecycle::UsageSnapshot {
             cache_write_evidence: Some(cc_lb_request_log::RequestCacheEvidence::Invalid),

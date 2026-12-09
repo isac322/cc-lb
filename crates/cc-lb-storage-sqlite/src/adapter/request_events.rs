@@ -511,6 +511,14 @@ async fn insert_request_event_in_tx(
 ) -> StorageResult<Option<i64>> {
     let ts_ms = storage_ts_ms(event)?;
     let ts_secs = ts_ms / 1_000;
+    let server_side_tool_usage_json = event
+        .server_side_tool_usage
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .map_err(|error| StorageError::Corrupted {
+            message: format!("failed to serialize request event server_side_tool_usage: {error}"),
+        })?;
     sqlx::query_scalar::<_, i64>(concat!(
         "INSERT INTO request_events_v1 (",
         "request_id, ts, source_kind, source_ref_id, upstream_id, principal_id, ",
@@ -544,7 +552,7 @@ async fn insert_request_event_in_tx(
         "ping_count, stream_inter_output_avg_ms, provider_session_id, provider_connection_id, upstream_http_version, upstream_request_id, upstream_content_encoding, ",
         "upstream_content_length, upstream_body_bytes, upstream_body_end, ",
         "upstream_body_error_cause, upstream_body_error_io_kind, upstream_body_error_h2_reason, ",
-        "upstream_stream_warning_type, upstream_stream_warning_message, thinking_level, funding, protocol",
+        "upstream_stream_warning_type, upstream_stream_warning_message, thinking_level, funding, protocol, cost_source, server_side_tool_usage_json",
         ") VALUES (",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
@@ -554,7 +562,7 @@ async fn insert_request_event_in_tx(
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
         "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ",
-        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
+        "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?",
         ") ON CONFLICT(event_id) WHERE event_id IS NOT NULL DO NOTHING ",
         "RETURNING id",
     ))
@@ -809,6 +817,8 @@ async fn insert_request_event_in_tx(
     .bind(event.thinking_level.as_deref())
     .bind(event.funding.map(|value| value.as_str()))
     .bind(event.protocol.map(|value| value.as_str()))
+    .bind(event.cost_source.as_deref())
+    .bind(server_side_tool_usage_json)
     .fetch_optional(&mut **tx)
     .await
     .map_err(map_sqlx_error)

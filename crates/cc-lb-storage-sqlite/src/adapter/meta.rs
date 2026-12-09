@@ -528,5 +528,10 @@ mod tests {
         }
         assert_eq!(seen.get(&142).copied(), Some("upstream health state"));
         assert_eq!(seen.get(&143).copied(), Some("price catalog overlays"));
+        assert_eq!(seen.get(&144).copied(), Some("upstream affinity xai video"));
+        assert_eq!(
+            seen.get(&145).copied(),
+            Some("request events xai cost source")
+        );
     }
 }

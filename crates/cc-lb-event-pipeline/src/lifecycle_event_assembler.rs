@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -184,6 +184,8 @@ struct CostBreakdownOptions {
     cache_write: Option<i64>,
     cache_write_30m: Option<i64>,
     cache_write_12h: Option<i64>,
+    cost_source: Option<String>,
+    server_side_tool_usage: Option<BTreeMap<String, u64>>,
 }
 
 #[derive(Default)]
@@ -423,6 +425,14 @@ impl Partial {
             cost_cache_write_micros: cost.cache_write,
             cost_cache_write_30m_micros: cost.cache_write_30m,
             cost_cache_write_12h_micros: cost.cache_write_12h,
+            cost_source: cost.cost_source,
+            server_side_tool_usage: cost.server_side_tool_usage.or_else(|| {
+                self.usage
+                    .server_side_tool_usage
+                    .as_ref()
+                    .filter(|map| !map.is_empty())
+                    .cloned()
+            }),
             thinking_budget_tokens: self.thinking_budget_tokens,
             reasoning_effort: self.reasoning_effort.clone(),
             thinking_level: self.thinking_level.clone(),
@@ -481,6 +491,19 @@ impl Partial {
                 cache_write: cost.cache_write_micros,
                 cache_write_30m: cost.cache_write_30m_micros,
                 cache_write_12h: cost.cache_write_12h_micros,
+                cost_source: cost.cost_source.clone(),
+                server_side_tool_usage: cost
+                    .server_side_tool_usage
+                    .as_ref()
+                    .filter(|map| !map.is_empty())
+                    .cloned()
+                    .or_else(|| {
+                        self.usage
+                            .server_side_tool_usage
+                            .as_ref()
+                            .filter(|map| !map.is_empty())
+                            .cloned()
+                    }),
             };
         }
         self.estimated_cost_options().unwrap_or_default()
@@ -537,7 +560,16 @@ impl Partial {
             return None;
         }
         let model = self.model()?;
-        Some(CostBreakdownOptions::from(estimate(model, &self.usage)))
+        let mut options = CostBreakdownOptions::from(estimate(model, &self.usage));
+        if options.server_side_tool_usage.is_none() {
+            options.server_side_tool_usage = self
+                .usage
+                .server_side_tool_usage
+                .as_ref()
+                .filter(|map| !map.is_empty())
+                .cloned();
+        }
+        Some(options)
     }
 
     fn usage_partial_due_at(&self, now: Instant) -> bool {
@@ -611,6 +643,8 @@ impl From<LifecycleCostBreakdown> for CostBreakdownOptions {
             cache_write: cost.cache_write_micros,
             cache_write_30m: cost.cache_write_30m_micros,
             cache_write_12h: cost.cache_write_12h_micros,
+            cost_source: cost.cost_source,
+            server_side_tool_usage: cost.server_side_tool_usage.filter(|map| !map.is_empty()),
         }
     }
 }
@@ -1625,9 +1659,21 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
         } => {
             let prior_tool_use_prompt_tokens = partial.usage.tool_use_prompt_tokens;
             let incoming_tool_use_prompt_tokens = usage.tool_use_prompt_tokens;
+            let prior_server_side_tool_usage = partial
+                .usage
+                .server_side_tool_usage
+                .take()
+                .filter(|map| !map.is_empty());
+            let incoming_server_side_tool_usage = usage
+                .server_side_tool_usage
+                .as_ref()
+                .filter(|map| !map.is_empty())
+                .cloned();
             partial.usage = usage;
             partial.usage.tool_use_prompt_tokens =
                 incoming_tool_use_prompt_tokens.or(prior_tool_use_prompt_tokens);
+            partial.usage.server_side_tool_usage =
+                incoming_server_side_tool_usage.or(prior_server_side_tool_usage);
             partial.usage_seen = true;
         }
         LifecycleEvent::StreamCompleted { result, .. } => match result {
@@ -1635,9 +1681,22 @@ fn merge(partial: &mut Partial, event: LifecycleEvent) {
                 if success.usage_present {
                     let prior_tool_use_prompt_tokens = partial.usage.tool_use_prompt_tokens;
                     let incoming_tool_use_prompt_tokens = success.usage.tool_use_prompt_tokens;
+                    let prior_server_side_tool_usage = partial
+                        .usage
+                        .server_side_tool_usage
+                        .take()
+                        .filter(|map| !map.is_empty());
+                    let incoming_server_side_tool_usage = success
+                        .usage
+                        .server_side_tool_usage
+                        .as_ref()
+                        .filter(|map| !map.is_empty())
+                        .cloned();
                     partial.usage = success.usage;
                     partial.usage.tool_use_prompt_tokens =
                         incoming_tool_use_prompt_tokens.or(prior_tool_use_prompt_tokens);
+                    partial.usage.server_side_tool_usage =
+                        incoming_server_side_tool_usage.or(prior_server_side_tool_usage);
                     partial.usage_seen = true;
                 }
                 partial.stream_success = Some(success.sse_event_count);
@@ -1904,6 +1963,15 @@ fn finalize_base(
         cost_cache_write_micros: cost.cache_write,
         cost_cache_write_30m_micros: cost.cache_write_30m,
         cost_cache_write_12h_micros: cost.cache_write_12h,
+        cost_source: cost.cost_source,
+        server_side_tool_usage: cost.server_side_tool_usage.or_else(|| {
+            partial
+                .usage
+                .server_side_tool_usage
+                .as_ref()
+                .filter(|map| !map.is_empty())
+                .cloned()
+        }),
         thinking_tokens: (partial.usage.thinking_tokens > 0)
             .then_some(partial.usage.thinking_tokens),
         service_tier: partial.usage.service_tier.clone(),
@@ -6176,6 +6244,7 @@ mod tests {
                             cache_write_micros: None,
                             cache_write_30m_micros: None,
                             cache_write_12h_micros: None,
+                            ..Default::default()
                         },
                     });
                     break;
@@ -8258,6 +8327,267 @@ mod tests {
                 assert_eq!(trunc_none_row.funding, None);
                 assert_eq!(trunc_none_row.cost_usd_micros, Some(7_200_000));
             });
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn priced_cost_source_and_server_side_tool_usage_persist_to_request_event() {
+        use cc_lb_control::event_bus::InMemoryBus;
+
+        let storage = Arc::new(CapturingStore::default());
+        let bus = Arc::new(InMemoryBus::new());
+        let mut updates_rx = bus.subscribe();
+        let (tx, rx) = mpsc::channel(16);
+        let handle = spawn_request_event_assembler(
+            rx,
+            storage.clone(),
+            Some(bus.clone() as Arc<dyn RequestEventBus>),
+            noop_metrics(),
+        );
+
+        let tool_usage = BTreeMap::from([("SERVER_SIDE_TOOL_WEB_SEARCH".to_owned(), 2)]);
+        tx.send(LifecycleEvent::RequestStarted {
+            event_id: "evt-xai-cost-meta".into(),
+            request_id: "req-xai-cost-meta".into(),
+            ts_ms: 1_765_000_000_000,
+            stream: false,
+            source_kind: Some("proxy".into()),
+            source_ref_id: None,
+            event_kind: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::UsageObserved {
+            event_id: "evt-xai-cost-meta".into(),
+            source: UsageSource::NonStreamBody,
+            usage: UsageSnapshot {
+                input_tokens: 100,
+                output_tokens: 50,
+                num_server_side_tools_used: Some(2),
+                server_side_tool_usage: Some(tool_usage.clone()),
+                provider_cost_usd_ticks: Some(50_000_000),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::Priced {
+            event_id: "evt-xai-cost-meta".into(),
+            cost: CostBreakdown {
+                total_micros: Some(5_000),
+                cost_source: Some("provider_total".to_owned()),
+                server_side_tool_usage: Some(tool_usage.clone()),
+                ..CostBreakdown::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::RequestTerminated {
+            event_id: "evt-xai-cost-meta".into(),
+            reason: TerminationReason::Success,
+            client_status: 200,
+            duration_ms: 120,
+            first_body_chunk_ms: None,
+            first_content_delta_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            internal_errors: Vec::new(),
+            proxy_setup_ms: None,
+            request_body_read_ms: None,
+            request_body_bytes: None,
+            finalize_ms: None,
+            setup_timings: Default::default(),
+            io_timings: Default::default(),
+            upstream_body_ms: None,
+            event_kind: None,
+            funding_attempt: None,
+            funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: Some("xai_oauth".into()),
+            upstream_ttfb_ms: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+
+        drop(tx);
+        handle.shutdown().await;
+
+        let rows = storage.rows.lock().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].cost_usd_micros, Some(5_000));
+        assert_eq!(rows[0].cost_source.as_deref(), Some("provider_total"));
+        assert_eq!(rows[0].server_side_tool_usage, Some(tool_usage.clone()));
+
+        let mut saw_final = false;
+        while let Ok(update) = updates_rx.try_recv() {
+            if let RequestEventUpdate::Final(final_update) = update {
+                assert_eq!(
+                    final_update.event.cost_source.as_deref(),
+                    Some("provider_total")
+                );
+                assert_eq!(
+                    final_update.event.server_side_tool_usage,
+                    Some(tool_usage.clone())
+                );
+                saw_final = true;
+            }
+        }
+        assert!(
+            saw_final,
+            "expected Final update with cost_source & tool usage"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn empty_server_side_tool_usage_is_omitted_and_non_empty_usage_survives_empty_priced() {
+        let storage = Arc::new(CapturingStore::default());
+        let (tx, rx) = mpsc::channel(16);
+        let handle = spawn_request_event_assembler(rx, storage.clone(), None, noop_metrics());
+
+        // Row 1: empty tool usage map is omitted as None; catalog cost_source preserved.
+        tx.send(LifecycleEvent::RequestStarted {
+            event_id: "evt-empty-tools".into(),
+            request_id: "req-empty-tools".into(),
+            ts_ms: 1_765_000_000_000,
+            stream: false,
+            source_kind: None,
+            source_ref_id: None,
+            event_kind: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::UsageObserved {
+            event_id: "evt-empty-tools".into(),
+            source: UsageSource::NonStreamBody,
+            usage: UsageSnapshot {
+                input_tokens: 10,
+                output_tokens: 5,
+                server_side_tool_usage: Some(BTreeMap::new()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::Priced {
+            event_id: "evt-empty-tools".into(),
+            cost: CostBreakdown {
+                total_micros: Some(123),
+                cost_source: Some("catalog".to_owned()),
+                server_side_tool_usage: Some(BTreeMap::new()),
+                ..CostBreakdown::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::RequestTerminated {
+            event_id: "evt-empty-tools".into(),
+            reason: TerminationReason::Success,
+            client_status: 200,
+            duration_ms: 10,
+            first_body_chunk_ms: None,
+            first_content_delta_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            internal_errors: Vec::new(),
+            proxy_setup_ms: None,
+            request_body_read_ms: None,
+            request_body_bytes: None,
+            finalize_ms: None,
+            setup_timings: Default::default(),
+            io_timings: Default::default(),
+            upstream_body_ms: None,
+            event_kind: None,
+            funding_attempt: None,
+            funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: None,
+            upstream_ttfb_ms: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+
+        // Row 2: UsageObserved carries tool usage, Priced carries None -> usage's map still persists.
+        let tool_usage = BTreeMap::from([("SERVER_SIDE_TOOL_X_SEARCH".to_owned(), 3)]);
+        tx.send(LifecycleEvent::RequestStarted {
+            event_id: "evt-usage-tools-only".into(),
+            request_id: "req-usage-tools-only".into(),
+            ts_ms: 1_765_000_000_100,
+            stream: false,
+            source_kind: None,
+            source_ref_id: None,
+            event_kind: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::UsageObserved {
+            event_id: "evt-usage-tools-only".into(),
+            source: UsageSource::NonStreamBody,
+            usage: UsageSnapshot {
+                input_tokens: 10,
+                output_tokens: 5,
+                server_side_tool_usage: Some(tool_usage.clone()),
+                ..Default::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::Priced {
+            event_id: "evt-usage-tools-only".into(),
+            cost: CostBreakdown {
+                total_micros: Some(999),
+                cost_source: Some("provider_total".to_owned()),
+                ..CostBreakdown::default()
+            },
+        })
+        .await
+        .unwrap();
+        tx.send(LifecycleEvent::RequestTerminated {
+            event_id: "evt-usage-tools-only".into(),
+            reason: TerminationReason::Success,
+            client_status: 200,
+            duration_ms: 10,
+            first_body_chunk_ms: None,
+            first_content_delta_ms: None,
+            dns_ms: None,
+            connect_ms: None,
+            connection_reused: None,
+            internal_errors: Vec::new(),
+            proxy_setup_ms: None,
+            request_body_read_ms: None,
+            request_body_bytes: None,
+            finalize_ms: None,
+            setup_timings: Default::default(),
+            io_timings: Default::default(),
+            upstream_body_ms: None,
+            event_kind: None,
+            funding_attempt: None,
+            funding_ambiguous: false,
+            funding: None,
+            funding_response_id: None,
+            upstream_kind: None,
+            upstream_ttfb_ms: None,
+            protocol: None,
+        })
+        .await
+        .unwrap();
+
+        drop(tx);
+        handle.shutdown().await;
+
+        let rows = storage.rows.lock().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].cost_source.as_deref(), Some("catalog"));
+        assert_eq!(rows[0].server_side_tool_usage, None);
+        assert_eq!(rows[1].cost_source.as_deref(), Some("provider_total"));
+        assert_eq!(rows[1].server_side_tool_usage, Some(tool_usage));
     }
 }
 

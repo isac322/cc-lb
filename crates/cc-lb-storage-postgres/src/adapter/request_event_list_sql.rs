@@ -93,7 +93,9 @@ SELECT \
     r.cache_read_input_tokens, \
     r.cache_write_input_tokens, \
     r.cache_write_input_tokens_30m, \
-    r.cache_write_input_tokens_12h \
+    r.cache_write_input_tokens_12h, \
+    r.cost_source, \
+    r.server_side_tool_usage_json \
 FROM request_events_v1 r \
 WHERE r.ts >= ";
 
@@ -182,6 +184,8 @@ pub(super) struct ListRow {
     pub(super) cache_write_input_tokens: Option<i64>,
     pub(super) cache_write_input_tokens_30m: Option<i64>,
     pub(super) cache_write_input_tokens_12h: Option<i64>,
+    pub(super) cost_source: Option<String>,
+    pub(super) server_side_tool_usage_json: Option<String>,
 }
 
 pub(super) async fn list_request_events(
