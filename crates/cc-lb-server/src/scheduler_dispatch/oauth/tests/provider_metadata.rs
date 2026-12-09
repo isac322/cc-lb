@@ -411,7 +411,7 @@ async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_fa
             .await
             .expect("poll"),
         OAuthUsagePollObservation::Success {
-            affected_main_quota_published: false,
+            affected_main_quota_published: true,
             ..
         }
     ));
@@ -446,6 +446,34 @@ async fn xai_poll_records_bound_account_and_quota_and_retains_observations_on_fa
             .snapshot_for_upstream(upstream.id, 1_700_000_000_000, 60)
             .iter()
             .any(|snapshot| snapshot.window.starts_with("xai_"))
+    );
+    let cached = fixture
+        .dispatch
+        .subscription_quota_cache
+        .snapshot_for_upstream_kind(
+            upstream.id,
+            cc_lb_domain::UpstreamKind::XaiOauth,
+            u64::try_from(cc_lb_clock::unix_millis(fixture.dispatch.clock.now())).unwrap(),
+            60,
+        );
+    assert_eq!(cached.len(), 2);
+    let cached_weekly = cached
+        .iter()
+        .find(|snapshot| snapshot.window == "xai_weekly")
+        .expect("cached xai_weekly snapshot");
+    assert_eq!(
+        cached_weekly.state,
+        cc_lb_domain::SubscriptionQuotaDataState::Fresh
+    );
+    assert_eq!(cached_weekly.utilization, Some(0.14));
+    assert_eq!(cached_weekly.resets_at_unix_secs, Some(1_796_423_528));
+    let cached_monthly = cached
+        .iter()
+        .find(|snapshot| snapshot.window == "xai_monthly")
+        .expect("cached xai_monthly snapshot");
+    assert_eq!(
+        cached_monthly.state,
+        cc_lb_domain::SubscriptionQuotaDataState::Absent
     );
     for (reply_mode, status) in [(1, 502), (2, 403), (3, 401)] {
         mode.store(reply_mode, Ordering::SeqCst);
@@ -1707,4 +1735,209 @@ fn project_only_gemini_merge_requires_successful_project_scoped_load() {
         Some(&load),
         Some(&userinfo),
     ));
+}
+
+#[tokio::test]
+async fn xai_poll_publishes_to_cache_and_drives_subscription_preference_routing() {
+    use cc_lb_domain::{Principal, PrincipalKind, UpstreamCandidate};
+    use cc_lb_routing::{FilterPlugin, RoutingContext};
+    use cc_lb_routing_eval::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
+    use std::collections::HashMap;
+
+    let usage_by_token = Arc::new(HashMap::from([
+        ("access-exhausted".to_owned(), 100.0_f64),
+        ("access-healthy".to_owned(), 20.0_f64),
+    ]));
+    let app = axum::Router::new()
+        .route(
+            "/v1/settings",
+            axum::routing::get(|| async { axum::Json(json!({})) }),
+        )
+        .route(
+            "/v1/user",
+            axum::routing::get(|| async { axum::Json(json!({})) }),
+        )
+        .route(
+            "/v1/billing",
+            axum::routing::get({
+                let usage_by_token = usage_by_token.clone();
+                move |headers: axum::http::HeaderMap| {
+                    let usage_by_token = usage_by_token.clone();
+                    async move {
+                        let token = headers
+                            .get(axum::http::header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .and_then(|s| s.strip_prefix("Bearer "))
+                            .unwrap_or("");
+                        let pct = usage_by_token.get(token).copied().unwrap_or(0.0);
+                        axum::Json(json!({
+                            "config": {
+                                "creditUsagePercent": pct,
+                                "currentPeriod": {
+                                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                                    "end": "2026-12-10T00:00:00Z"
+                                }
+                            }
+                        }))
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let base = Url::parse(&format!(
+        "http://{}/",
+        listener.local_addr().expect("address")
+    ))
+    .expect("URL");
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("server") });
+
+    let fixture = DispatchFixture::new().await;
+    let create_xai = |name: &'static str, token: &'static str| {
+        let fixture = &fixture;
+        let base = base.clone();
+        async move {
+            let mut b = bundle(UpstreamKind::XaiOauth);
+            b.access_token = token.to_owned();
+            let id = Uuid::new_v4();
+            let encrypted =
+                EncryptedOAuthTokens::encrypt(fixture.aead.as_ref(), &b, id.as_bytes()).unwrap();
+            fixture
+                .storage
+                .create(cc_lb_storage_api::UpstreamCreate {
+                    vertex: None,
+                    vertex_credential_type: None,
+                    vertex_quota_project_id: None,
+                    id,
+                    name: name.to_owned(),
+                    kind: UpstreamKind::XaiOauth,
+                    base_url: Some(base),
+                    api_key_ciphertext: None,
+                    oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                        tokens: encrypted,
+                        never_refresh: false,
+                    }),
+                    warmup_enabled: false,
+                    warmup_dialect_plugin: None,
+                    workspace_id: None,
+                    api_key_access: None,
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let exhausted = create_xai("xai-exhausted", "access-exhausted").await;
+    let healthy = create_xai("xai-healthy", "access-healthy").await;
+
+    for upstream_id in [exhausted.id, healthy.id] {
+        assert!(matches!(
+            fixture
+                .dispatch
+                .poll_usage(upstream_id, None)
+                .await
+                .expect("poll"),
+            OAuthUsagePollObservation::Success {
+                affected_main_quota_published: true,
+                ..
+            }
+        ));
+    }
+
+    let now_millis = u64::try_from(cc_lb_clock::unix_millis(fixture.dispatch.clock.now())).unwrap();
+    let candidate_for = |upstream: &UpstreamRecord| UpstreamCandidate {
+        upstream_id: upstream.id,
+        name: upstream.name.clone(),
+        kind: cc_lb_domain::UpstreamKind::XaiOauth,
+        subscription_quotas: fixture
+            .dispatch
+            .subscription_quota_cache
+            .snapshot_for_upstream_kind(
+                upstream.id,
+                cc_lb_domain::UpstreamKind::XaiOauth,
+                now_millis,
+                60,
+            ),
+        observed_at_unix_secs: now_millis / 1_000,
+        cache_score: None,
+        base_url: None,
+        plan_capacity_ratio: None,
+        organization_type: None,
+        rate_limit_tier: None,
+        seat_tier: None,
+    };
+    let exhausted_candidate = candidate_for(&exhausted);
+    let healthy_candidate = candidate_for(&healthy);
+    let api_key_candidate = UpstreamCandidate {
+        upstream_id: Uuid::new_v4(),
+        name: "xai-api".to_owned(),
+        kind: cc_lb_domain::UpstreamKind::XaiApiKey,
+        subscription_quotas: fixture
+            .dispatch
+            .subscription_quota_cache
+            .snapshot_for_upstream_kind(
+                Uuid::nil(),
+                cc_lb_domain::UpstreamKind::XaiApiKey,
+                now_millis,
+                60,
+            ),
+        observed_at_unix_secs: 0,
+        cache_score: None,
+        base_url: None,
+        plan_capacity_ratio: None,
+        organization_type: None,
+        rate_limit_tier: None,
+        seat_tier: None,
+    };
+
+    let filter = SubscriptionPreferenceFilter::with_clock(fixture.dispatch.clock.clone());
+    let ctx = RoutingContext {
+        request_id: "req-1".to_owned(),
+        thread_id: None,
+        requested_service_tier: None,
+        downstream_headers: http::HeaderMap::new(),
+        method: http::Method::POST,
+        path: "/xai/v1/responses".to_owned(),
+        query: None,
+        body_bytes: bytes::Bytes::new(),
+        canonical_model_id: "grok-4.7".to_owned(),
+        cache_pricing: cc_lb_domain::CachePricingSummary::default(),
+    };
+    let principal = Principal {
+        id: "p".to_owned(),
+        kind: PrincipalKind::InternalKey,
+    };
+
+    let out = filter
+        .filter(
+            &ctx,
+            &principal,
+            &[
+                exhausted_candidate.clone(),
+                healthy_candidate.clone(),
+                api_key_candidate.clone(),
+            ],
+        )
+        .unwrap();
+    assert_eq!(out.kept_upstream_ids, vec![healthy.id]);
+    assert_eq!(
+        out.subscription_preference.unwrap().chosen_tier,
+        cc_lb_domain::SubscriptionTier::KnownBase
+    );
+
+    // Exhausted OAuth soft-demotes, stays ahead of xai_api_key fallback.
+    let fallback_out = filter
+        .filter(&ctx, &principal, &[exhausted_candidate, api_key_candidate])
+        .unwrap();
+    assert_eq!(fallback_out.kept_upstream_ids, vec![exhausted.id]);
+    let trace = fallback_out.subscription_preference.unwrap();
+    assert_eq!(
+        trace.chosen_tier,
+        cc_lb_domain::SubscriptionTier::UnknownProbe
+    );
+    assert_eq!(
+        trace.switch_gate_reason.as_deref(),
+        Some("xai_subscription_meter_exhausted_soft_demoted")
+    );
+    server.abort();
 }

@@ -1117,6 +1117,7 @@ version = "2.2.1"
 dependencies = [
  "arc-swap",
  "bytes",
+ "cc-lb-aead",
  "cc-lb-clock",
  "cc-lb-control",
  "cc-lb-lifecycle",
@@ -1138,8 +1139,10 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tracing",
+ "url",
  "uuid",
  "wiremock",
+ "zeroize",
 ]
 
 [[package]]

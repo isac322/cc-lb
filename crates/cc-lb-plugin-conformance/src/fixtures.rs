@@ -7,7 +7,7 @@
 //! author actually re-types every time is header construction and a
 //! synthetic principal.
 
-use cc_lb_plugin_wire::{schema::ProviderFamily, v2, v3};
+use cc_lb_plugin_wire::{schema::ProviderFamily, v2, v3, v4};
 
 /// Build a `v2::Header` from `(name, value)`. Value can be `&str`, `&[u8]`,
 /// `String`, or anything that dereferences to bytes.
@@ -318,6 +318,52 @@ pub fn sample_filter_request_v3(provider: ProviderFamily) -> v3::FilterRequest {
             seat_tier: Box::from("default"),
             subscription_quotas: Box::new([]),
         }]),
+    }
+}
+
+/// V4 filter fixture with provider-native pricing including `NativeCachePricingProvider::Xai`.
+pub fn sample_filter_request_v4(provider: ProviderFamily) -> v4::FilterRequest {
+    let v3_req = sample_filter_request_v3(provider);
+    v4::FilterRequest {
+        request_id: v3_req.request_id,
+        thread_id: v3_req.thread_id,
+        service_tier: v3_req.service_tier,
+        canonical_model_id: v3_req.canonical_model_id,
+        cache_pricing: v3_req.cache_pricing,
+        native_pricing: v4::NativeCachePricing {
+            version: 1,
+            provider: match provider {
+                ProviderFamily::Anthropic => v4::NativeCachePricingProvider::Anthropic,
+                ProviderFamily::Openai => v4::NativeCachePricingProvider::OpenAi,
+                ProviderFamily::Gemini => v4::NativeCachePricingProvider::Gemini,
+                ProviderFamily::Xai => v4::NativeCachePricingProvider::Xai,
+            },
+            rates: if provider == ProviderFamily::Xai {
+                Box::new([
+                    v4::NativeCachePricingRate {
+                        component: v4::NativeCachePricingComponent::OrdinaryInput,
+                        lifetime: None,
+                        status: v4::NativeCachePricingStatus::Known,
+                        micros_per_million: Some(2_000_000),
+                    },
+                    v4::NativeCachePricingRate {
+                        component: v4::NativeCachePricingComponent::CachedInputRead,
+                        lifetime: None,
+                        status: v4::NativeCachePricingStatus::Known,
+                        micros_per_million: Some(500_000),
+                    },
+                ])
+            } else {
+                v3_req.native_pricing.rates
+            },
+        },
+        method: v3_req.method,
+        path: v3_req.path,
+        query: v3_req.query,
+        headers: v3_req.headers,
+        body: v3_req.body,
+        principal: v3_req.principal,
+        candidates: v3_req.candidates,
     }
 }
 

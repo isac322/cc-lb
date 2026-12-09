@@ -235,7 +235,7 @@ describe('provider capability and display truth', () => {
       expect(defaultEndpointFor(kind)).toBe(endpoint);
       expect(capabilitiesOf(kind)).toEqual({
         subscriptionQuota: kind === 'xai_oauth',
-        routingQuota: false,
+        routingQuota: kind === 'xai_oauth',
         quotaHistory: kind === 'xai_oauth',
         limitReset: false,
         warmup: false,

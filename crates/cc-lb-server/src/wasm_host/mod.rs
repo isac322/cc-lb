@@ -348,7 +348,7 @@ mod tests {
             candidates: &candidates,
             cookie_redaction: false,
         }
-        .encode(|bytes| {
+        .encode(cc_lb_plugin_wire::schema::WireVersion::V3, |bytes| {
             let archived =
                 rkyv::access::<cc_lb_plugin_wire::v3::ArchivedFilterRequest, RkyvError>(bytes)
                     .expect("archived filter request");

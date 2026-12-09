@@ -118,6 +118,7 @@ fn install_renewal_pricing() {
             output_per_million_usd: UsdPerMillion::from_whole_usd(3),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: Default::default(),
         },
     );
@@ -131,6 +132,7 @@ fn install_renewal_pricing() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     });
 }

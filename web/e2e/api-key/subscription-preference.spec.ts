@@ -13,7 +13,7 @@ import type {
 } from '../../src/lib/queries';
 import { e2eState } from './harness';
 
-const PROVIDERS = ['anthropic', 'openai', 'gemini'] as const;
+const PROVIDERS = ['anthropic', 'openai', 'gemini', 'xai'] as const;
 type Provider = (typeof PROVIDERS)[number];
 const WIDTHS = [390, 768, 1440] as const;
 const SWITCH_NAME = 'Prefer subscription upstreams';

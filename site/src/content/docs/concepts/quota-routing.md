@@ -30,6 +30,10 @@ When a fresh Codex base window is exhausted and credits are explicitly available
 
 The reported measurements did not include a Codex account with an exhausted base window and usable credits. That runtime request path remains covered by contract-faithful routing tests.
 
+## xAI (`xai_oauth`) weekly and monthly pacing
+
+xAI subscription accounts expose either a `7d` (`xai_weekly`, `604,800s`) or `1mo` (`xai_monthly`, approximated with a `30d` nominal window and `time_ratio` clamped to `[0, 1]`) billing window, with the inactive window marked `Absent`. Because the auxiliary billing meter does not prove whether inference is blocked or extra usage is available, a fresh `100%` meter soft-demotes `xai_oauth` below `UnknownProbe` (keeping `xai_oauth` ahead of `xai_api_key` fallback and reporting `unknown_probe` in the trace) rather than hard-blocking or claiming `Overage`. Stale meter-only `100%` readings relax to non-demoted `UnknownProbe`; explicit `disabled_reason` or `rejected` status remains a hard negative.
+
 ## Inspecting a decision
 
 Use request-event and routing metrics to inspect the selected tier, formula version, warning multiplier, and bounded reason fields. Do not treat a routing choice as a promise of a specific provider response or quota outcome.

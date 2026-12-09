@@ -208,6 +208,7 @@ pub(crate) fn parse_litellm_json(
                 output_per_million_usd,
                 input_image_per_million_usd,
                 output_image_per_million_usd,
+                image_price_micros_usd: None,
                 by_tier,
                 native,
             },
@@ -232,6 +233,7 @@ pub(crate) fn parse_litellm_json(
         cache_creation_per_million_usd_by_tier,
         cache_read_per_million_usd_by_tier,
         above_tokens_rates,
+        xai_model_metadata: HashMap::new(),
         status: CatalogStatus::Ok,
     })
 }

@@ -92,6 +92,12 @@ pub(super) const UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE: &str =
     "upstream affinity is not established for opaque request content";
 pub(super) const SINGLE_OWNER_AMBIGUOUS_MESSAGE: &str = "this OpenAI resource belongs to one API account, but \
      more than one OpenAI API-key upstream is eligible; restrict the API key to one";
+pub(super) const XAI_SINGLE_OWNER_AMBIGUOUS_MESSAGE: &str = "this xAI resource belongs to one API account, but \
+     more than one api.x.ai xAI upstream is eligible for this principal; restrict the principal to the owning upstream or pass previous_response_id";
+pub(super) const XAI_NO_HOST_ELIGIBLE_OWNER_MESSAGE: &str = "xAI external resources require an api.x.ai upstream; no host-eligible xAI upstream is configured for this principal";
+pub(super) const XAI_STORE_NO_HOST_ELIGIBLE_MESSAGE: &str = "xAI store: true requests require an api.x.ai upstream; cli-chat-proxy.grok.com does not support stored responses";
+pub(super) const XAI_DEFERRED_IMAGE_UNSUPPORTED_MESSAGE: &str =
+    "deferred xAI image generation is not supported; use synchronous image generation";
 pub(super) const UPSTREAM_SSE_INSPECTION_FAILED_MESSAGE: &str =
     "upstream SSE response could not be safely processed";
 pub(super) const UPSTREAM_BUFFERED_BODY_FAILED_MESSAGE: &str =
@@ -604,6 +610,7 @@ pub(crate) fn sse_event_completes_response(
         | crate::provider_capability::UsageShape::OpenaiEmbeddings
         | crate::provider_capability::UsageShape::OpenaiAudio
         | crate::provider_capability::UsageShape::OpenaiImages
+        | crate::provider_capability::UsageShape::XaiImages
         | crate::provider_capability::UsageShape::None => false,
     }
 }
@@ -675,6 +682,7 @@ pub(super) fn keepalive_http_end_is_terminal(
                 | crate::provider_capability::UsageShape::OpenaiEmbeddings
                 | crate::provider_capability::UsageShape::OpenaiAudio
                 | crate::provider_capability::UsageShape::OpenaiImages
+                | crate::provider_capability::UsageShape::XaiImages
                 | crate::provider_capability::UsageShape::None
         )
 }
@@ -694,6 +702,7 @@ pub(super) const fn semantic_terminal_event_type(
         | crate::provider_capability::UsageShape::OpenaiEmbeddings
         | crate::provider_capability::UsageShape::OpenaiAudio
         | crate::provider_capability::UsageShape::OpenaiImages
+        | crate::provider_capability::UsageShape::XaiImages
         | crate::provider_capability::UsageShape::GeminiGenerateContent
         | crate::provider_capability::UsageShape::GeminiEmbed
         | crate::provider_capability::UsageShape::None => None,

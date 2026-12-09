@@ -35,6 +35,22 @@ pub const fn pool_provider_kind(provider: PoolQuotaProvider) -> UpstreamKind {
     }
 }
 
+/// Converts a storage `UpstreamKind` into its domain routing counterpart.
+pub const fn domain_upstream_kind(kind: UpstreamKind) -> cc_lb_domain::UpstreamKind {
+    match kind {
+        UpstreamKind::AnthropicApiKey => cc_lb_domain::UpstreamKind::AnthropicApiKey,
+        UpstreamKind::AnthropicOauth => cc_lb_domain::UpstreamKind::AnthropicOauth,
+        UpstreamKind::OpenaiApiKey => cc_lb_domain::UpstreamKind::OpenaiApiKey,
+        UpstreamKind::OpenaiOauth => cc_lb_domain::UpstreamKind::OpenaiOauth,
+        UpstreamKind::GeminiApiKey => cc_lb_domain::UpstreamKind::GeminiApiKey,
+        UpstreamKind::GeminiOauth => cc_lb_domain::UpstreamKind::GeminiOauth,
+        UpstreamKind::VertexApiKey => cc_lb_domain::UpstreamKind::VertexApiKey,
+        UpstreamKind::VertexCredential => cc_lb_domain::UpstreamKind::VertexCredential,
+        UpstreamKind::XaiApiKey => cc_lb_domain::UpstreamKind::XaiApiKey,
+        UpstreamKind::XaiOauth => cc_lb_domain::UpstreamKind::XaiOauth,
+    }
+}
+
 pub const fn pool_provider_weighting(provider: PoolQuotaProvider) -> &'static str {
     match provider {
         PoolQuotaProvider::Anthropic => "plan",
@@ -315,15 +331,14 @@ pub async fn build_cc_lb_aggregate_response_for_provider(
     let mut current_observations = HashMap::new();
     let mut absent_windows = HashSet::new();
     for upstream in &upstreams {
-        let snapshots = if xai {
-            Vec::new()
-        } else {
-            dynamic_view.subscription_quota_cache.snapshot_for_upstream(
+        let snapshots = dynamic_view
+            .subscription_quota_cache
+            .snapshot_for_upstream_kind(
                 upstream.id,
+                domain_upstream_kind(upstream.kind),
                 now_unix_millis,
                 max_staleness_secs,
-            )
-        };
+            );
         for window in &windows {
             let key = (upstream.id, *window);
             if let Some(observation) = current_quota_observation(
@@ -996,15 +1011,12 @@ pub async fn build_provider_pool_quota_snapshots(
         })
         .collect::<Vec<_>>();
     for upstream in upstreams {
-        let cached = if provider == PoolQuotaProvider::Xai {
-            Vec::new()
-        } else {
-            view.subscription_quota_cache.snapshot_for_upstream(
-                upstream.id,
-                now,
-                max_staleness_secs,
-            )
-        };
+        let cached = view.subscription_quota_cache.snapshot_for_upstream_kind(
+            upstream.id,
+            domain_upstream_kind(upstream.kind),
+            now,
+            max_staleness_secs,
+        );
         for snapshot in &mut snapshots {
             let record = &mut snapshot.record;
             let observation = current_quota_observation(

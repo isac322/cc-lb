@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex};
 use cc_lb_pricing::{FetchedCatalog, LoaderError};
 use cc_lb_scheduler::error::Result;
 use cc_lb_scheduler::jobs::price_catalog::{
-    PriceCatalogRefreshJob, PriceCatalogRefreshJobHandler, PriceCatalogRefreshJobResult,
-    PriceCatalogRefreshLoader, PriceCatalogRefreshStatus,
+    PriceCatalogOverlayLoader, PriceCatalogRefreshJob, PriceCatalogRefreshJobHandler,
+    PriceCatalogRefreshJobResult, PriceCatalogRefreshLoader, PriceCatalogRefreshStatus,
+    PriceCatalogVersionRepository as _, XAI_PRICE_CATALOG_SOURCE,
 };
 use cc_lb_scheduler::state_stores::PriceCatalogVersionsStore;
 
@@ -55,6 +56,106 @@ mod jobs {
                 run_changed_case(PriceCatalogVersionsStore::new(fixture.pool.clone())).await;
             fixture.drop_schema().await?;
             result
+        }
+
+        #[cfg(feature = "sqlite")]
+        #[tokio::test]
+        async fn sqlite_xai_overlay_noop_when_zero_eligible_upstreams() -> Result<()> {
+            let pool = sqlite_memory().await?;
+            let versions = PriceCatalogVersionsStore::new(pool);
+            let loader = RecordingOverlayLoader::new(Ok(None));
+            let calls = loader.calls.clone();
+            let handler = PriceCatalogRefreshJobHandler::new(versions.clone(), loader);
+            let result = handler
+                .handle_optional_overlay(
+                    PriceCatalogRefreshJob {
+                        source: XAI_PRICE_CATALOG_SOURCE.to_owned(),
+                        traceparent: None,
+                    },
+                    250,
+                )
+                .await;
+            assert_eq!(
+                result,
+                PriceCatalogRefreshJobResult::Done {
+                    status: PriceCatalogRefreshStatus::Noop,
+                    fingerprint: String::new(),
+                }
+            );
+            assert_eq!(calls.fetches.load(Ordering::SeqCst), 1);
+            assert_eq!(calls.persists.load(Ordering::SeqCst), 0);
+            assert_eq!(
+                versions
+                    .read_price_catalog_version(XAI_PRICE_CATALOG_SOURCE)
+                    .await?,
+                None
+            );
+            Ok(())
+        }
+
+        #[cfg(feature = "sqlite")]
+        #[tokio::test]
+        async fn sqlite_xai_overlay_applies_independently_of_litellm_and_retries_on_error()
+        -> Result<()> {
+            let pool = sqlite_memory().await?;
+            let versions = PriceCatalogVersionsStore::new(pool);
+            versions
+                .upsert_price_catalog_fingerprint("litellm", "litellm-unchanged", 100)
+                .await?;
+
+            let fetched = FetchedCatalog {
+                fetched_at_ms: 300_000,
+                fingerprint: "xai-v1".to_owned(),
+                bytes: br#"{"models":[]}"#.to_vec(),
+            };
+            let loader = RecordingOverlayLoader::new(Ok(Some(fetched)));
+            let calls = loader.calls.clone();
+            let handler = PriceCatalogRefreshJobHandler::new(versions.clone(), loader);
+            let job = PriceCatalogRefreshJob {
+                source: XAI_PRICE_CATALOG_SOURCE.to_owned(),
+                traceparent: None,
+            };
+
+            let applied = handler.handle_optional_overlay(job.clone(), 300).await;
+            assert_eq!(
+                applied,
+                PriceCatalogRefreshJobResult::Done {
+                    status: PriceCatalogRefreshStatus::Applied,
+                    fingerprint: "xai-v1".to_owned(),
+                }
+            );
+            assert_eq!(calls.persists.load(Ordering::SeqCst), 1);
+
+            // Same fingerprint is a Noop and does not re-persist.
+            let noop = handler.handle_optional_overlay(job.clone(), 360).await;
+            assert_eq!(
+                noop,
+                PriceCatalogRefreshJobResult::Done {
+                    status: PriceCatalogRefreshStatus::Noop,
+                    fingerprint: "xai-v1".to_owned(),
+                }
+            );
+            assert_eq!(calls.persists.load(Ordering::SeqCst), 1);
+
+            // Fetch failure triggers 30s retry while preserving prior version row.
+            let err_handler = PriceCatalogRefreshJobHandler::new(
+                versions.clone(),
+                RecordingOverlayLoader::new(Err("transient 503".to_owned())),
+            );
+            let retried = err_handler.handle_optional_overlay(job, 420).await;
+            assert!(matches!(
+                retried,
+                PriceCatalogRefreshJobResult::Retry { delay, error }
+                    if delay == std::time::Duration::from_secs(30) && error.contains("503")
+            ));
+            assert_eq!(
+                versions
+                    .read_price_catalog_version(XAI_PRICE_CATALOG_SOURCE)
+                    .await?
+                    .map(|row| row.fingerprint),
+                Some("xai-v1".to_owned())
+            );
+            Ok(())
         }
     }
 }
@@ -161,6 +262,48 @@ impl PriceCatalogRefreshLoader for RecordingLoader {
     }
 
     fn persist_snapshot<'a>(
+        &'a self,
+        fetched: &'a FetchedCatalog,
+    ) -> impl Future<Output = std::result::Result<(), LoaderError>> + Send + 'a {
+        async move {
+            self.calls.persists.fetch_add(1, Ordering::SeqCst);
+            self.calls
+                .fingerprints
+                .lock()
+                .expect("fingerprints lock")
+                .push(fetched.fingerprint.clone());
+            Ok(())
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RecordingOverlayLoader {
+    outcome: std::result::Result<Option<FetchedCatalog>, String>,
+    calls: Arc<RecordingCalls>,
+}
+
+impl RecordingOverlayLoader {
+    fn new(outcome: std::result::Result<Option<FetchedCatalog>, String>) -> Self {
+        Self {
+            outcome,
+            calls: Arc::new(RecordingCalls::default()),
+        }
+    }
+}
+
+impl PriceCatalogOverlayLoader for RecordingOverlayLoader {
+    fn fetch_and_fingerprint(
+        &self,
+    ) -> impl Future<Output = std::result::Result<Option<FetchedCatalog>, LoaderError>> + Send + '_
+    {
+        async move {
+            self.calls.fetches.fetch_add(1, Ordering::SeqCst);
+            self.outcome.clone().map_err(LoaderError::Http)
+        }
+    }
+
+    fn persist_overlay<'a>(
         &'a self,
         fetched: &'a FetchedCatalog,
     ) -> impl Future<Output = std::result::Result<(), LoaderError>> + Send + 'a {

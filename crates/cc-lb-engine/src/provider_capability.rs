@@ -40,7 +40,9 @@ pub(crate) enum ProviderCapability {
     XaiResponses,
     XaiResponsesCompact,
     XaiChatCompletions,
+    XaiImages,
     XaiModels,
+    XaiImageModels,
 }
 
 /// Wire-level request/response schema family, independent of provider identity.
@@ -67,6 +69,7 @@ pub(crate) enum UsageShape {
     OpenaiEmbeddings,
     OpenaiAudio,
     OpenaiImages,
+    XaiImages,
     GeminiGenerateContent,
     GeminiEmbed,
     None,
@@ -108,7 +111,9 @@ impl ProviderCapability {
             Self::XaiResponses
             | Self::XaiResponsesCompact
             | Self::XaiChatCompletions
-            | Self::XaiModels => Provider::Xai,
+            | Self::XaiImages
+            | Self::XaiModels
+            | Self::XaiImageModels => Provider::Xai,
         }
     }
 
@@ -141,7 +146,8 @@ impl ProviderCapability {
             | Self::OpenaiStoredResponse
             | Self::OpenaiCodexAuxiliary
             | Self::GeminiOpenaiEmbeddings
-            | Self::GeminiOpenaiImages => WireFamily::OpenaiLegacy,
+            | Self::GeminiOpenaiImages
+            | Self::XaiImages => WireFamily::OpenaiLegacy,
             Self::GeminiGenerateContent
             | Self::GeminiCountTokens
             | Self::GeminiCachedContentsCreate
@@ -151,7 +157,8 @@ impl ProviderCapability {
             | Self::OpenaiModels
             | Self::GeminiModels
             | Self::GeminiOpenaiModels
-            | Self::XaiModels => WireFamily::None,
+            | Self::XaiModels
+            | Self::XaiImageModels => WireFamily::None,
         }
     }
 
@@ -190,7 +197,9 @@ impl ProviderCapability {
             | Self::GeminiOpenaiModels
             | Self::XaiResponses
             | Self::XaiChatCompletions
-            | Self::XaiModels => false,
+            | Self::XaiImages
+            | Self::XaiModels
+            | Self::XaiImageModels => false,
         }
     }
 
@@ -207,6 +216,7 @@ impl ProviderCapability {
             Self::OpenaiEmbeddings | Self::GeminiOpenaiEmbeddings => UsageShape::OpenaiEmbeddings,
             Self::OpenaiAudioTranscriptions | Self::OpenaiAudio => UsageShape::OpenaiAudio,
             Self::OpenaiImages => UsageShape::OpenaiImages,
+            Self::XaiImages => UsageShape::XaiImages,
             Self::GeminiGenerateContent => UsageShape::GeminiGenerateContent,
             Self::GeminiEmbedContent => UsageShape::GeminiEmbed,
             Self::AnthropicCountTokens
@@ -226,7 +236,8 @@ impl ProviderCapability {
             | Self::GeminiModels
             | Self::GeminiOpenaiImages
             | Self::GeminiOpenaiModels
-            | Self::XaiModels => UsageShape::None,
+            | Self::XaiModels
+            | Self::XaiImageModels => UsageShape::None,
         }
     }
 }
@@ -268,10 +279,17 @@ pub(crate) fn classify(
         Provider::Xai => match (method, path) {
             (&Method::POST, "/v1/responses/compact") => Some(C::XaiResponsesCompact),
             (&Method::POST, "/v1/chat/completions") => Some(C::XaiChatCompletions),
+            (&Method::POST, "/v1/images/generations") => Some(C::XaiImages),
             (&Method::GET, path)
-                if model_catalog(path, "/v1/models", false) && safe_openai_resource_path(path) =>
+                if (model_catalog(path, "/v1/models", false)
+                    || model_catalog(path, "/v1/image-generation-models", false))
+                    && safe_openai_resource_path(path) =>
             {
-                Some(C::XaiModels)
+                Some(if path.starts_with("/v1/image-generation-models") {
+                    C::XaiImageModels
+                } else {
+                    C::XaiModels
+                })
             }
             _ => None,
         },
@@ -387,6 +405,7 @@ fn xai_scope_classifies_only_xai_native_operations() {
             C::XaiResponsesCompact,
         ),
         (Method::POST, "/v1/chat/completions", C::XaiChatCompletions),
+        (Method::POST, "/v1/images/generations", C::XaiImages),
         (Method::GET, "/v1/models", C::XaiModels),
         (
             Method::GET,
@@ -394,6 +413,16 @@ fn xai_scope_classifies_only_xai_native_operations() {
             C::XaiModels,
         ),
         (Method::GET, "/v1/models/grok-4.7", C::XaiModels),
+        (
+            Method::GET,
+            "/v1/image-generation-models",
+            C::XaiImageModels,
+        ),
+        (
+            Method::GET,
+            "/v1/image-generation-models/grok-imagine-image",
+            C::XaiImageModels,
+        ),
     ] {
         assert_eq!(classify(&method, path, Some(Provider::Xai)), Some(expected));
         assert_ne!(
@@ -410,9 +439,24 @@ fn xai_scope_classifies_only_xai_native_operations() {
         &Method::POST,
         "/v1/responses/input_tokens"
     ));
+    assert!(!is_xai_http_route(&Method::POST, "/v1/images/edits"));
+    assert!(!is_xai_http_route(&Method::POST, "/v1/images/variations"));
+    assert!(!is_xai_http_route(&Method::GET, "/v1/images/img_1"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/a/b"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/"));
     assert!(!is_xai_http_route(&Method::GET, "/v1/models/grok@preview"));
+    assert!(!is_xai_http_route(
+        &Method::GET,
+        "/v1/image-generation-models/a/b"
+    ));
+    assert!(!is_xai_http_route(
+        &Method::GET,
+        "/v1/image-generation-models/"
+    ));
+    assert!(!is_xai_http_route(
+        &Method::GET,
+        "/v1/image-generation-models/grok@preview"
+    ));
     assert!(!is_xai_http_route(&Method::POST, "/v1/messages"));
 }
 

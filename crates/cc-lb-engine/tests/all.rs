@@ -150,3 +150,5 @@ mod upstream_affinity;
 mod upstream_overload_simulation;
 #[path = "upstream_rate_limit_cache.rs"]
 mod upstream_rate_limit_cache;
+#[path = "xai_tools_images.rs"]
+mod xai_tools_images;

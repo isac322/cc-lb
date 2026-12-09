@@ -2899,15 +2899,25 @@ impl ResponsesWebSocketGateway {
             .with_stream(turn.lane.clone())
             .with_turn_id(turn_id));
         }
-        if self.is_xai()
-            && turn.prepared.has_explicit_affinity
-            && turn.initial_selected_upstream_id != Some(upstream_id)
-        {
-            return Err(WebSocketError::new(
-                409,
-                "upstream_affinity_unavailable",
-                "provider state belongs to a different upstream",
-            ));
+        if self.is_xai() {
+            if turn.prepared.has_explicit_affinity
+                && turn.initial_selected_upstream_id != Some(upstream_id)
+            {
+                return Err(WebSocketError::new(
+                    409,
+                    "upstream_affinity_unavailable",
+                    "provider state belongs to a different upstream",
+                ));
+            }
+            if !self.lifecycle.is_xai_host_eligible_upstream(upstream_id) {
+                return Err(WebSocketError::new(
+                    409,
+                    "upstream_affinity_unavailable",
+                    "the selected xAI upstream is not host-eligible for WebSocket turns",
+                )
+                .with_stream(turn.lane.clone())
+                .with_turn_id(turn_id));
+            }
         }
         if turn.pinned.is_some_and(|(connection, upstream)| {
             existing_connection_id.is_some_and(|conn| conn != connection) || upstream_id != upstream
@@ -6759,6 +6769,10 @@ fn usage_snapshot(usage: UsageCounts) -> UsageSnapshot {
         iterations: usage.iterations,
         pricing_slices: usage.pricing_slices,
         provider_cost_usd_ticks: usage.provider_cost_usd_ticks,
+        num_server_side_tools_used: usage.num_server_side_tools_used,
+        num_sources_used: usage.num_sources_used,
+        server_side_tool_usage: usage.server_side_tool_usage,
+        prefer_provider_cost_when_zero_token: usage.prefer_provider_cost_when_zero_token,
     }
 }
 
@@ -7368,6 +7382,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: Default::default(),
                     native: Some(native),
                 },
@@ -7381,6 +7396,7 @@ pub(crate) mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
                     TierRate {
@@ -11414,6 +11430,182 @@ pub(crate) mod tests {
             res.dispatches[0].connection_id, None,
             "queued OpenAI turn must dial a fresh socket rather than reusing retired socket 1"
         );
+    }
+
+    #[tokio::test]
+    async fn xai_ws_external_resource_single_owner_and_incompatible_later_turn_fail_locally() {
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+
+        let fixture = PrewarmMultiUpstreamFixture::new().await;
+        let xai_a = Uuid::from_u128(0xAAA1);
+        let xai_b = Uuid::from_u128(0xBBB2);
+        let xai_oauth_cli = Uuid::from_u128(0xCCC3);
+
+        // 1. Two host-eligible xAI upstreams + one ineligible cli-chat-proxy xai_oauth:
+        //    even if xai_b is temporarily unroutable (last_apply_error), pre-availability
+        //    potential owners == 2 -> must reject with 409 Conflict, NOT guess xai_a.
+        let mut xai_b_unroutable = UpstreamRecord {
+            id: xai_b,
+            name: "xai-b".to_owned(),
+            kind: StorageRecordKind::XaiApiKey,
+            enabled: true,
+            last_apply_error: Some("status_401".to_owned()),
+            ..Default::default()
+        };
+        let current = fixture.dynamic_view.load();
+        fixture.dynamic_view.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&current)
+                .upstream_records(vec![
+                    UpstreamRecord {
+                        id: xai_a,
+                        name: "xai-a".to_owned(),
+                        kind: StorageRecordKind::XaiApiKey,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    xai_b_unroutable.clone(),
+                    UpstreamRecord {
+                        id: xai_oauth_cli,
+                        name: "xai-oauth-cli".to_owned(),
+                        kind: StorageRecordKind::XaiOauth,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ])
+                .build(),
+        );
+
+        let xai_gateway = || {
+            ResponsesWebSocketGateway::new(
+                fixture.lifecycle.clone(),
+                &fixture.auth,
+                HeaderMap::new(),
+                1_024 * 1_024,
+                16,
+            )
+            .with_provider(Some(cc_lb_domain::Provider::Xai))
+        };
+
+        let collections_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "grok-4.7",
+                "tools": [{"type": "collections_search", "collection_ids": ["col_1"]}],
+                "input": [{"role": "user", "content": "search my collection"}]
+            }))
+            .unwrap(),
+        );
+        let mut gw_ambiguous = xai_gateway();
+        let err = gw_ambiguous
+            .client_message(fixture.auth.clone(), collections_frame.clone())
+            .await
+            .expect_err("2 potential owners must reject with 409");
+        assert_eq!(err.status, 409);
+        assert_eq!(err.code, "upstream_affinity_unavailable");
+        assert!(err.message.contains("xAI"));
+        assert!(!err.message.contains("OpenAI"));
+
+        // 2. Restrict to 1 host-eligible upstream (xai_a) + 1 ineligible xai_oauth:
+        //    must pin to xai_a with no fallback candidates; stateless tools keep fallback.
+        let cur2 = fixture.dynamic_view.load();
+        fixture.dynamic_view.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&cur2)
+                .upstream_records(vec![
+                    UpstreamRecord {
+                        id: xai_a,
+                        name: "xai-a".to_owned(),
+                        kind: StorageRecordKind::XaiApiKey,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    UpstreamRecord {
+                        id: xai_oauth_cli,
+                        name: "xai-oauth-cli".to_owned(),
+                        kind: StorageRecordKind::XaiOauth,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ])
+                .build(),
+        );
+
+        let mut gw_single = xai_gateway();
+        let dispatch_single = gw_single
+            .client_message(fixture.auth.clone(), collections_frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(dispatch_single.candidates.len(), 1);
+        assert_eq!(dispatch_single.candidates[0].upstream_id, xai_a);
+        assert!(dispatch_single.has_explicit_affinity);
+
+        // Connect turn 1 on xai_a, then send an incompatible turn 2 while dynamic view
+        // now has a second potential owner (or sole owner changed to xai_b): must fail locally!
+        complete_gateway_turn(
+            &mut gw_single,
+            &dispatch_single,
+            1,
+            xai_a,
+            "xai-a",
+            "resp_xai_a_1",
+        )
+        .await;
+        xai_b_unroutable.last_apply_error = None;
+        let cur3 = fixture.dynamic_view.load();
+        fixture.dynamic_view.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&cur3)
+                .upstream_records(vec![xai_b_unroutable])
+                .build(),
+        );
+        let turn2_err = gw_single
+            .client_message(fixture.auth.clone(), collections_frame)
+            .await
+            .expect_err("incompatible later WS turn must fail locally without reconnecting");
+        assert_eq!(turn2_err.status, 409);
+        assert_eq!(turn2_err.code, "upstream_affinity_unavailable");
+        assert!(gw_single.xai_connection.is_some());
+
+        // 3. Stateless tools (web_search + agent_count + store:false) across 2 host-eligible
+        //    upstreams must NOT trigger single_owner 409.
+        let cur4 = fixture.dynamic_view.load();
+        fixture.dynamic_view.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&cur4)
+                .upstream_records(vec![
+                    UpstreamRecord {
+                        id: xai_a,
+                        name: "xai-a".to_owned(),
+                        kind: StorageRecordKind::XaiApiKey,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    UpstreamRecord {
+                        id: xai_b,
+                        name: "xai-b".to_owned(),
+                        kind: StorageRecordKind::XaiApiKey,
+                        enabled: true,
+                        ..Default::default()
+                    },
+                ])
+                .build(),
+        );
+        let stateless_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "grok-4.7",
+                "store": false,
+                "agent_count": 2,
+                "tools": [{"type": "web_search"}, {"type": "x_search"}],
+                "input": [{"role": "user", "content": "latest news"}]
+            }))
+            .unwrap(),
+        );
+        let mut gw_stateless = xai_gateway();
+        let stateless_dispatch = gw_stateless
+            .client_message(fixture.auth.clone(), stateless_frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!stateless_dispatch.has_explicit_affinity);
     }
 
     #[tokio::test]
@@ -19451,6 +19643,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::from([(
                         "ultrafast".to_owned(),
                         TierRate {
@@ -19875,6 +20068,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::from([(
                         "ultrafast".to_owned(),
                         TierRate {
@@ -20380,6 +20574,7 @@ pub(crate) mod tests {
                     output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: BTreeMap::new(),
                 },
             )]),
@@ -20832,6 +21027,7 @@ pub(crate) mod tests {
                     output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(10),
                     input_image_per_million_usd: None,
                     output_image_per_million_usd: None,
+                    image_price_micros_usd: None,
                     by_tier: std::collections::BTreeMap::from([(
                         "ultrafast".to_owned(),
                         cc_lb_pricing::TierRate {

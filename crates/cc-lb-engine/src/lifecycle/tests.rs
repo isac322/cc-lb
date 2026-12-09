@@ -8383,7 +8383,7 @@ async fn responses_websocket_subscription_preference_provides_ordered_fallbacks_
     let second_id = Uuid::from_u128(102);
     let filter: Arc<dyn FilterPlugin> = Arc::new(
         crate::builtin_filters::subscription_preference::SubscriptionPreferenceFilter::with_clock(
-            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
         ),
     );
     let pipeline = Arc::new(RouterPipelineCache {
@@ -8431,7 +8431,7 @@ async fn responses_websocket_subscription_preference_provides_ordered_fallbacks_
         Arc::new(DynamicViewHolder::new(view)),
         Arc::new(QueueDispatch::new(Vec::new())),
         LifecycleConfig::default(),
-        Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
     )
     .with_event_bus(bus);
 
@@ -8603,7 +8603,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
 
     let filter: Arc<dyn FilterPlugin> = Arc::new(
         crate::builtin_filters::subscription_preference::SubscriptionPreferenceFilter::with_clock(
-            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
         ),
     );
     let pipeline = Arc::new(RouterPipelineCache {
@@ -8679,7 +8679,7 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
         Arc::new(DynamicViewHolder::new(view)),
         Arc::new(QueueDispatch::new(Vec::new())),
         config,
-        Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
     )
     .with_event_bus(bus)
     .with_upstream_affinity_store(Arc::new(EmptyAffinityStore));
@@ -9350,7 +9350,7 @@ async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_rea
 
     let filter: Arc<dyn FilterPlugin> = Arc::new(
         crate::builtin_filters::subscription_preference::SubscriptionPreferenceFilter::with_clock(
-            Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
         ),
     );
     let pipeline = Arc::new(RouterPipelineCache {
@@ -9387,7 +9387,7 @@ async fn responses_websocket_subscription_preference_keeps_multiple_api_keys_rea
         Arc::new(DynamicViewHolder::new(view)),
         Arc::new(QueueDispatch::new(Vec::new())),
         LifecycleConfig::default(),
-        Arc::new(cc_lb_clock::TestClock::new_at_secs(NOW_SECS)),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
     );
     let frame = Bytes::from_static(br#"{"model":"gpt-6.2-sol","store":false}"#);
     let body = Arc::new(serde_json::from_slice::<Value>(&frame).expect("frame parses"));
@@ -10337,6 +10337,7 @@ async fn http_admission_and_settlement_exempt_openai_oauth_272k_while_api_key_ap
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         )]),
@@ -10787,4 +10788,135 @@ fn xai_oauth_websocket_eligibility_allows_api_xai_and_regional_hosts() {
         UpstreamKind::XaiApiKey,
         Some("cli-chat-proxy.grok.com")
     ));
+}
+
+#[tokio::test]
+async fn xai_websocket_large_benign_turn_uses_raw_frame_fallback_and_escaped_file_id_fails_closed()
+{
+    let xai_a = Uuid::from_u128(0xF101);
+    let xai_b = Uuid::from_u128(0xF102);
+    let upstreams = vec![
+        UpstreamRecord {
+            id: xai_a,
+            name: "xai-a".to_owned(),
+            kind: StorageRecordKind::XaiApiKey,
+            enabled: true,
+            base_url: Some(url::Url::parse("https://api.x.ai/").unwrap()),
+            ..Default::default()
+        },
+        UpstreamRecord {
+            id: xai_b,
+            name: "xai-b".to_owned(),
+            kind: StorageRecordKind::XaiApiKey,
+            enabled: true,
+            base_url: Some(url::Url::parse("https://api.x.ai/").unwrap()),
+            ..Default::default()
+        },
+    ];
+    let principal_view = failure_principal_view(
+        "principal-test",
+        (
+            None,
+            cc_lb_control::api_keys::principal_view::DialectCache::Inherit,
+        ),
+    );
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(TestSignerFactory))
+        .principal_view(principal_view)
+        .upstream_records(upstreams)
+        .build();
+    let lifecycle = Lifecycle::new_with_dynamic_view(
+        failure_authn(),
+        Arc::new(DynamicViewHolder::new(view)),
+        Arc::new(QueueDispatch::new(Vec::new())),
+        LifecycleConfig::default(),
+        Arc::new(cc_lb_clock::TestClock::new_at_secs(1_760_000_000)),
+    );
+    let request = failure_request(Bytes::new());
+    let auth = lifecycle
+        .authenticate(request.headers())
+        .await
+        .expect("authenticates");
+
+    // 45,000 structured items yield >135,000 container nodes (> MAX_INSPECT_NODES = 131_072).
+    let large_items: Vec<Value> = (0..45_000)
+        .map(|i| json!({"role": "user", "content": [{"type": "input_text", "text": i}]}))
+        .collect();
+    let benign_frame = Bytes::from(
+        serde_json::to_vec(&json!({
+            "type": "response.create",
+            "model": "grok-4.7",
+            "input": large_items,
+            "store": false
+        }))
+        .unwrap(),
+    );
+    let benign_body = Arc::new(serde_json::from_slice::<Value>(&benign_frame).unwrap());
+    let (observer, request_id) = lifecycle.websocket_observer("/xai/v1/responses");
+    let empty_rate_limited = HashSet::new();
+    let prepared = lifecycle
+        .prepare_websocket_turn_with_surface_and_session(
+            &auth,
+            WebSocketIngress {
+                headers: request.headers(),
+                frame: &benign_frame,
+                query: None,
+            },
+            benign_body,
+            WebSocketTurnOwner::None,
+            observer,
+            &request_id,
+            false,
+            ProviderCapability::XaiResponses,
+            true,
+            false,
+            &empty_rate_limited,
+        )
+        .await
+        .expect("benign >131k WS payload clears raw-frame fallback without false 409");
+    assert_eq!(prepared.candidates.len(), 2);
+
+    // Escaped `"fil\u0065_id"` past the 131k node budget must still fail closed with 409 on multi-key pool.
+    let mut escaped_items = large_items;
+    escaped_items.push(json!("__ESCAPE_MARKER__"));
+    let escaped_frame = Bytes::from(
+        serde_json::to_string(&json!({
+            "type": "response.create",
+            "model": "grok-4.7",
+            "input": escaped_items,
+            "store": false,
+        }))
+        .unwrap()
+        .replace(
+            r#""__ESCAPE_MARKER__""#,
+            r#"{"type":"input_file","fil\u0065_id":"file_ws_esc"}"#,
+        )
+        .into_bytes(),
+    );
+    let escaped_body = Arc::new(serde_json::from_slice::<Value>(&escaped_frame).unwrap());
+    let (observer_err, request_id_err) = lifecycle.websocket_observer("/xai/v1/responses");
+    let Err(err) = lifecycle
+        .prepare_websocket_turn_with_surface_and_session(
+            &auth,
+            WebSocketIngress {
+                headers: request.headers(),
+                frame: &escaped_frame,
+                query: None,
+            },
+            escaped_body,
+            WebSocketTurnOwner::None,
+            observer_err,
+            &request_id_err,
+            false,
+            ProviderCapability::XaiResponses,
+            true,
+            false,
+            &empty_rate_limited,
+        )
+        .await
+    else {
+        panic!("escaped fil\\u0065_id past 131k node budget must fail closed on multi-key pool");
+    };
+    assert_eq!(err.status, 409);
+    assert_eq!(err.code, error_codes::UPSTREAM_AFFINITY_UNAVAILABLE);
 }

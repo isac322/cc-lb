@@ -1573,7 +1573,13 @@ async fn create_upstream_from_oauth_draft(
                 )
                 .await;
             }
-            publish_xai_onboarding_quota(storage.as_ref(), &created, &mut samples).await;
+            publish_xai_onboarding_quota(
+                storage.as_ref(),
+                &state.dynamic_view,
+                &created,
+                &mut samples,
+            )
+            .await;
         }
         if let Some(organization_record) = completion.organization_metadata_record.as_ref()
             && let Err(error) = storage.put_organization_metadata(organization_record).await
@@ -3711,7 +3717,8 @@ async fn complete_provider_oauth(
                 }
             }
             let mut samples = observation.quota_samples(upstream_id, observed_at);
-            publish_xai_onboarding_quota(storage, &updated, &mut samples).await;
+            publish_xai_onboarding_quota(storage, &state.dynamic_view, &updated, &mut samples)
+                .await;
         } else {
             let records = provider_metadata_records(
                 upstream_id,
@@ -3812,6 +3819,7 @@ async fn store_xai_onboarding_metadata(
 
 async fn publish_xai_onboarding_quota(
     storage: &dyn Storage,
+    dynamic_view: &cc_lb_control::DynamicViewHolder,
     upstream: &UpstreamRecord,
     samples: &mut [cc_lb_storage_api::SubscriptionQuotaSample],
 ) {
@@ -3821,11 +3829,20 @@ async fn publish_xai_onboarding_quota(
     for sample in &mut *samples {
         sample.upstream_id = upstream.id;
     }
-    if let Err(error) = storage
+    match storage
         .record_subscription_quota_poll(samples, &xai_quota_fence(upstream))
         .await
     {
-        tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription quota write failed");
+        Ok(true) => {
+            let view = dynamic_view.load();
+            for sample in samples {
+                view.subscription_quota_cache.upsert_observation(sample);
+            }
+        }
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(upstream_id = %upstream.id, %error, "xAI subscription quota write failed");
+        }
     }
 }
 

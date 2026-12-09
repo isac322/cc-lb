@@ -2302,6 +2302,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(1),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 native: None,
                 by_tier: BTreeMap::from([(
                     "priority".to_owned(),
@@ -2375,6 +2376,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 native: None,
                 by_tier: BTreeMap::from([(
                     "ultrafast".to_owned(),
@@ -2553,6 +2555,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 native: None,
                 by_tier: BTreeMap::from([(
                     "ultrafast".to_owned(),
@@ -2737,6 +2740,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 native: None,
                 by_tier: BTreeMap::from([(
                     "ultrafast".to_owned(),
@@ -7936,6 +7940,7 @@ mod tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(10),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 native: None,
                 by_tier: BTreeMap::from([(
                     "ultrafast".to_owned(),

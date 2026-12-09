@@ -62,10 +62,10 @@ impl FilterPlugin for WasmtimeFilterPlugin {
                 .ok_or_else(|| FilterError::Runtime {
                     reason: "plugin metadata missing filter hook".to_owned(),
                 })?;
-        if wire_version != WireVersion::V3 {
+        if !matches!(wire_version, WireVersion::V3 | WireVersion::V4) {
             return Err(FilterError::Runtime {
                 reason: format!(
-                    "filter wire version {} is unsupported (requires V3)",
+                    "filter wire version {} is unsupported (requires V3 or V4)",
                     wire_version.as_u8()
                 ),
             });
@@ -78,7 +78,7 @@ impl FilterPlugin for WasmtimeFilterPlugin {
             candidates,
             cookie_redaction: self.dispatch.cookie_redaction(),
         }
-        .encode(|in_bytes| {
+        .encode(wire_version, |in_bytes| {
                 self.dispatch.call_filter_scoped(in_bytes, |guest_bytes| {
                     let bound = self.dispatch.wire_bounds().output_body_bytes;
                     if guest_bytes.len() as u64 > bound {

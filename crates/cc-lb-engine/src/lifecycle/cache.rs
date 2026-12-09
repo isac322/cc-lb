@@ -446,12 +446,14 @@ pub(super) fn build_candidates_with_matches_for_bundles_and_native(
                 });
 
             let plan_info = view.plan_info_by_upstream.get(&upstream.id);
+            let domain_kind = upstream_kind_for_candidate(upstream.kind);
             candidates.push(UpstreamCandidate {
                 upstream_id: upstream.id,
                 name: upstream.name.clone(),
-                kind: upstream_kind_for_candidate(upstream.kind),
-                subscription_quotas: view.subscription_quota_cache.snapshot_for_upstream(
+                kind: domain_kind,
+                subscription_quotas: view.subscription_quota_cache.snapshot_for_upstream_kind(
                     upstream.id,
+                    domain_kind,
                     now_unix_millis,
                     view.subscription_quota_routing_max_staleness_secs,
                 ),
@@ -757,20 +759,41 @@ where
     let normalized = cc_lb_pricing::normalize_model_id(model);
     let catalog_native = snapshot.native_pricing_for_context(model, service_tier, pricing_context);
     let native_provider = catalog_native.as_ref().map(|pricing| pricing.provider);
-    let native = catalog_native.map(native_cache_pricing_from_catalog);
     if matches!(
         native_provider,
         Some(
             cc_lb_pricing::NativePricingProvider::OpenAi
                 | cc_lb_pricing::NativePricingProvider::Gemini
-                | cc_lb_pricing::NativePricingProvider::Xai
         )
     ) {
+        let native = catalog_native.map(native_cache_pricing_from_catalog);
         return CachePricingSummary {
             native,
             ..CachePricingSummary::default()
         };
     }
+    if native_provider == Some(cc_lb_pricing::NativePricingProvider::Xai) {
+        let resolved_native =
+            if snapshot.xai_native_threshold_needs_estimate(model, service_tier, pricing_context) {
+                let gross_input_tokens = estimate_gross_input_tokens();
+                snapshot
+                    .resolve_xai_native_pricing_for_prompt_tokens(
+                        model,
+                        service_tier,
+                        pricing_context,
+                        gross_input_tokens,
+                    )
+                    .or(catalog_native)
+            } else {
+                catalog_native
+            };
+        let native = resolved_native.map(native_cache_pricing_from_catalog);
+        return CachePricingSummary {
+            native,
+            ..CachePricingSummary::default()
+        };
+    }
+    let native = catalog_native.map(native_cache_pricing_from_catalog);
     let catalog_needs_prompt_tokens = snapshot.has_routing_cache_threshold_bands_for_context(
         model,
         service_tier,
@@ -834,38 +857,45 @@ where
 pub(super) fn native_cache_pricing_from_catalog(
     pricing: cc_lb_pricing::ProviderNativePricing,
 ) -> NativeCachePricing {
+    let allow_known_zero = pricing.provider == cc_lb_pricing::NativePricingProvider::Xai;
     let mut rates = Vec::with_capacity(5 + pricing.total_write.len());
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::OrdinaryInput,
         None,
         pricing.ordinary_input,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::CachedInputRead,
         None,
         pricing.cached_input_read,
+        allow_known_zero,
     ));
     for (lifetime, rate) in pricing.total_write {
         rates.push(native_cache_pricing_rate(
             NativeCachePricingComponent::TotalWrite,
             Some(native_cache_pricing_lifetime(lifetime)),
             rate,
+            allow_known_zero,
         ));
     }
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceToken,
         None,
         pricing.explicit_resource.token,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceStorage,
         Some(NativeCachePricingLifetime::ExplicitResourceTtl),
         pricing.explicit_resource.storage,
+        allow_known_zero,
     ));
     rates.push(native_cache_pricing_rate(
         NativeCachePricingComponent::ExplicitResourceTtl,
         Some(NativeCachePricingLifetime::ExplicitResourceTtl),
         pricing.explicit_resource.ttl,
+        allow_known_zero,
     ));
     NativeCachePricing {
         version: 1,
@@ -881,9 +911,8 @@ pub(super) fn native_cache_pricing_provider(
         cc_lb_pricing::NativePricingProvider::Anthropic => NativeCachePricingProvider::Anthropic,
         cc_lb_pricing::NativePricingProvider::OpenAi => NativeCachePricingProvider::OpenAi,
         cc_lb_pricing::NativePricingProvider::Gemini => NativeCachePricingProvider::Gemini,
-        // Keep v3 plugin wire ABI unchanged in Tier 1 while pricing core distinguishes Xai.
-        cc_lb_pricing::NativePricingProvider::Xai
-        | cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
+        cc_lb_pricing::NativePricingProvider::Xai => NativeCachePricingProvider::Xai,
+        cc_lb_pricing::NativePricingProvider::Unknown => NativeCachePricingProvider::Unknown,
     }
 }
 
@@ -911,13 +940,15 @@ pub(super) fn native_cache_pricing_rate(
     component: NativeCachePricingComponent,
     lifetime: Option<NativeCachePricingLifetime>,
     rate: cc_lb_pricing::NativePricingRate,
+    allow_known_zero: bool,
 ) -> NativeCachePricingRate {
     let status = match rate.status {
         cc_lb_pricing::NativePricingStatus::Known
-            if rate
-                .price_per_million_usd
-                .map(|price| price.as_micros_usd())
-                != Some(0) =>
+            if allow_known_zero
+                || rate
+                    .price_per_million_usd
+                    .map(|price| price.as_micros_usd())
+                    != Some(0) =>
         {
             NativeCachePricingStatus::Known
         }
@@ -2451,7 +2482,7 @@ mod cache_score_tests {
     #[test]
     fn cache_pricing_summary_uses_requested_service_tier() {
         // Given a catalog whose priority tier differs from every base cache rate.
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2470,6 +2501,7 @@ mod cache_score_tests {
                 )]),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
             },
         );
         snapshot
@@ -2552,7 +2584,7 @@ mod cache_score_tests {
 
     #[test]
     fn native_cache_pricing_context_maps_rates_without_legacy_fallback() {
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2577,6 +2609,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2629,7 +2662,7 @@ mod cache_score_tests {
 
     #[test]
     fn native_zero_rate_is_not_emitted_as_known_zero() {
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2649,6 +2682,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2671,7 +2705,7 @@ mod cache_score_tests {
 
     #[test]
     fn cache_pricing_summary_applies_threshold_band_to_routing_diagnostics() {
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2683,6 +2717,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2821,7 +2856,7 @@ mod cache_score_tests {
     fn cache_pricing_summary_defers_prompt_estimation_until_needed() {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let mut snapshot = CatalogSnapshot::empty_cost_disabled();
         snapshot.status = CatalogStatus::Ok;
         snapshot.models.insert(
@@ -2833,6 +2868,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2863,6 +2899,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(8),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2875,6 +2912,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -2984,7 +3022,7 @@ mod cache_score_tests {
             "inline image should use Anthropic allowance (~4,784), got {gross_tokens}"
         );
 
-        let catalog = PriceCatalog::new_empty();
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
         let summary = super::cache_pricing_summary_for_model_with_estimator(
             catalog.as_ref(),
             "claude-haiku-5-5",
@@ -3014,6 +3052,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_whole_usd(15),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -3098,6 +3137,7 @@ mod cache_score_tests {
                 output_per_million_usd: UsdPerMillion::from_micros_usd(500_000),
                 input_image_per_million_usd: None,
                 output_image_per_million_usd: None,
+                image_price_micros_usd: None,
                 by_tier: BTreeMap::new(),
             },
         );
@@ -3184,6 +3224,7 @@ mod cache_score_tests {
                         output_per_million_usd: UsdPerMillion::from_whole_usd(45),
                         input_image_per_million_usd: None,
                         output_image_per_million_usd: None,
+                        image_price_micros_usd: None,
                         by_tier: BTreeMap::new(),
                     },
                 );
@@ -4109,5 +4150,243 @@ mod openai_input_digest_tests {
             openai_input_digest_and_visible_tokens(&missing),
             (String::new(), 0)
         );
+    }
+
+    #[test]
+    fn xai_native_cache_pricing_estimates_lazily_only_for_threshold_models() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        let overlay = cc_lb_pricing::parse_xai_catalog_overlay_json(
+            br#"{
+                "models": [
+                    {
+                        "id": "grok-4-tiered",
+                        "prompt_text_token_price": 30000,
+                        "cached_prompt_text_token_price": 7500,
+                        "completion_text_token_price": 150000,
+                        "prompt_text_token_price_long_context": 60000,
+                        "cached_prompt_text_token_price_long_context": 15000,
+                        "completion_text_token_price_long_context": 300000,
+                        "long_context_threshold": 200000
+                    },
+                    {
+                        "id": "grok-4-inherit-cache",
+                        "prompt_text_token_price": 20000,
+                        "cached_prompt_text_token_price": 5000,
+                        "completion_text_token_price": 80000,
+                        "prompt_text_token_price_long_context": 40000,
+                        "cached_prompt_text_token_price_long_context": 0,
+                        "completion_text_token_price_long_context": 160000,
+                        "long_context_threshold": 200000
+                    },
+                    {
+                        "id": "grok-3-flat",
+                        "prompt_text_token_price": 30000,
+                        "cached_prompt_text_token_price": 7500,
+                        "completion_text_token_price": 150000,
+                        "long_context_threshold": 0
+                    }
+                ]
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("parse xai overlay");
+        catalog.install_xai_overlay(overlay);
+
+        let rate_of = |summary: &CachePricingSummary,
+                       component: cc_lb_domain::NativeCachePricingComponent| {
+            summary
+                .native
+                .as_ref()
+                .expect("native pricing")
+                .rates
+                .iter()
+                .find(|r| r.component == component)
+                .expect("component present")
+                .clone()
+        };
+
+        // 1. Flat xAI model (no threshold bands): zero estimator calls, returns base rates.
+        let flat_calls = AtomicUsize::new(0);
+        let flat_summary = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-3-flat",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || {
+                flat_calls.fetch_add(1, Ordering::Relaxed);
+                Some(250_000)
+            },
+        );
+        assert_eq!(flat_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(
+            rate_of(
+                &flat_summary,
+                cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+            )
+            .micros_per_million,
+            Some(3_000_000)
+        );
+        assert_eq!(
+            rate_of(
+                &flat_summary,
+                cc_lb_domain::NativeCachePricingComponent::CachedInputRead
+            )
+            .micros_per_million,
+            Some(750_000)
+        );
+
+        // 2. Tiered xAI model at T-1 (199_999), T (200_000), T+1 (200_001).
+        for (gross, expected_in, expected_cached) in [
+            (199_999_u64, 3_000_000_u64, 750_000_u64),
+            (200_000, 6_000_000, 1_500_000),
+            (200_001, 6_000_000, 1_500_000),
+        ] {
+            let calls = AtomicUsize::new(0);
+            let summary = super::cache_pricing_summary_for_model_for_context_with_estimator(
+                &catalog,
+                "grok-4-tiered",
+                None,
+                cc_lb_pricing::PricingContext::Xai,
+                || {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Some(gross)
+                },
+            );
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(
+                rate_of(
+                    &summary,
+                    cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+                )
+                .micros_per_million,
+                Some(expected_in),
+                "gross={gross}"
+            );
+            assert_eq!(
+                rate_of(
+                    &summary,
+                    cc_lb_domain::NativeCachePricingComponent::CachedInputRead
+                )
+                .micros_per_million,
+                Some(expected_cached),
+                "gross={gross}"
+            );
+        }
+
+        // 3. Unavailable gross input estimate -> affected rates become Unknown,
+        //    unaffected rates (inherited cached read when lc_cached=0) stay Known.
+        let none_calls = AtomicUsize::new(0);
+        let tiered_unknown = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-4-tiered",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || {
+                none_calls.fetch_add(1, Ordering::Relaxed);
+                None
+            },
+        );
+        assert_eq!(none_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            rate_of(
+                &tiered_unknown,
+                cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+            )
+            .status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+        assert_eq!(
+            rate_of(
+                &tiered_unknown,
+                cc_lb_domain::NativeCachePricingComponent::CachedInputRead
+            )
+            .status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+
+        let inherit_unknown = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-4-inherit-cache",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || None,
+        );
+        assert_eq!(
+            rate_of(
+                &inherit_unknown,
+                cc_lb_domain::NativeCachePricingComponent::OrdinaryInput
+            )
+            .status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+        let inherit_cached = rate_of(
+            &inherit_unknown,
+            cc_lb_domain::NativeCachePricingComponent::CachedInputRead,
+        );
+        assert_eq!(
+            inherit_cached.status,
+            cc_lb_domain::NativeCachePricingStatus::Known
+        );
+        assert_eq!(inherit_cached.micros_per_million, Some(500_000));
+    }
+
+    #[test]
+    fn xai_known_zero_cached_input_read_stays_known_while_non_xai_zero_stays_unknown() {
+        let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+        let overlay = cc_lb_pricing::parse_xai_catalog_overlay_json(
+            br#"{
+                "models": [
+                    {
+                        "id": "grok-3-mini-zero-cache",
+                        "prompt_text_token_price": 3000,
+                        "cached_prompt_text_token_price": 0,
+                        "completion_text_token_price": 5000
+                    }
+                ]
+            }"#,
+            &cc_lb_clock::SystemClock,
+        )
+        .expect("parse xai overlay");
+        catalog.install_xai_overlay(overlay);
+
+        let summary = super::cache_pricing_summary_for_model_for_context_with_estimator(
+            &catalog,
+            "grok-3-mini-zero-cache",
+            None,
+            cc_lb_pricing::PricingContext::Xai,
+            || None,
+        );
+        let native = summary.native.expect("xai native pricing");
+        assert_eq!(
+            native.provider,
+            cc_lb_domain::NativeCachePricingProvider::Xai
+        );
+        let cached_read = native
+            .rates
+            .iter()
+            .find(|r| r.component == cc_lb_domain::NativeCachePricingComponent::CachedInputRead)
+            .expect("cached read rate");
+        assert_eq!(
+            cached_read.status,
+            cc_lb_domain::NativeCachePricingStatus::Known
+        );
+        assert_eq!(cached_read.micros_per_million, Some(0));
+
+        // Non-xAI providers keep existing behavior: Known(0) downgrades to Unknown.
+        let non_xai_rate = super::native_cache_pricing_rate(
+            cc_lb_domain::NativeCachePricingComponent::CachedInputRead,
+            None,
+            cc_lb_pricing::NativePricingRate::known(cc_lb_pricing::UsdPerMillion::from_micros_usd(
+                0,
+            )),
+            false,
+        );
+        assert_eq!(
+            non_xai_rate.status,
+            cc_lb_domain::NativeCachePricingStatus::Unknown
+        );
+        assert_eq!(non_xai_rate.micros_per_million, None);
     }
 }

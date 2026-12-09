@@ -497,6 +497,19 @@ pub trait PriceCatalogCache: Send + Sync {
         &self,
         current_hash: &str,
     ) -> StorageResult<PriceCatalogSnapshotFetch>;
+
+    async fn put_price_overlay(
+        &self,
+        source: &str,
+        json_bytes: &[u8],
+        fetched_at_ms: u64,
+    ) -> StorageResult<()>;
+
+    async fn get_price_overlay_if_changed(
+        &self,
+        source: &str,
+        current_hash: &str,
+    ) -> StorageResult<PriceCatalogSnapshotFetch>;
 }
 
 #[async_trait]

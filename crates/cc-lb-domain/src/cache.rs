@@ -198,6 +198,8 @@ pub enum NativeCachePricingProvider {
     OpenAi,
     /// Gemini pricing.
     Gemini,
+    /// xAI pricing.
+    Xai,
     /// Provider not recognized.
     Unknown,
 }
@@ -320,7 +322,24 @@ impl Default for CachePricingSummary {
 
 #[cfg(test)]
 mod tests {
-    use super::PrefixBytes;
+    use super::{NativeCachePricingProvider, PrefixBytes};
+
+    #[test]
+    fn native_cache_pricing_provider_serde_roundtrip_preserves_xai_and_existing_variants() {
+        for (variant, expected_json) in [
+            (NativeCachePricingProvider::Anthropic, "\"anthropic\""),
+            (NativeCachePricingProvider::OpenAi, "\"open_ai\""),
+            (NativeCachePricingProvider::Gemini, "\"gemini\""),
+            (NativeCachePricingProvider::Xai, "\"xai\""),
+            (NativeCachePricingProvider::Unknown, "\"unknown\""),
+        ] {
+            let encoded = serde_json::to_string(&variant).expect("serialize provider");
+            assert_eq!(encoded, expected_json);
+            let decoded: NativeCachePricingProvider =
+                serde_json::from_str(&encoded).expect("deserialize provider");
+            assert_eq!(decoded, variant);
+        }
+    }
 
     #[test]
     fn prefix_bytes_from_persisted_rejects_other_sources() {

@@ -23,8 +23,8 @@ use uuid::Uuid;
 
 use crate::dynamic_view_builder::Stores;
 
-// Only routing and warm-up windows belong here. Display-only xAI readings
-// must not add candidate allocations on every proxy request.
+// Only routing and warm-up windows belong here. xAI windows are partitioned
+// into `XAI_CACHE_WINDOWS` so non-xAI candidates never allocate unused slots.
 const CACHE_WINDOWS: &[SubscriptionQuotaWindow] = &[
     SubscriptionQuotaWindow::FiveHour,
     SubscriptionQuotaWindow::SevenDay,
@@ -38,6 +38,31 @@ const CACHE_WINDOWS: &[SubscriptionQuotaWindow] = &[
     SubscriptionQuotaWindow::Overage,
     SubscriptionQuotaWindow::Unified,
 ];
+
+const XAI_CACHE_WINDOWS: &[SubscriptionQuotaWindow] = &[
+    SubscriptionQuotaWindow::XaiWeekly,
+    SubscriptionQuotaWindow::XaiMonthly,
+];
+
+fn cache_windows_for_kind(
+    kind: Option<cc_lb_domain::UpstreamKind>,
+) -> &'static [SubscriptionQuotaWindow] {
+    match kind {
+        Some(cc_lb_domain::UpstreamKind::XaiOauth) => XAI_CACHE_WINDOWS,
+        Some(cc_lb_domain::UpstreamKind::XaiApiKey) => &[],
+        Some(
+            cc_lb_domain::UpstreamKind::AnthropicApiKey
+            | cc_lb_domain::UpstreamKind::AnthropicOauth
+            | cc_lb_domain::UpstreamKind::OpenaiApiKey
+            | cc_lb_domain::UpstreamKind::OpenaiOauth
+            | cc_lb_domain::UpstreamKind::GeminiApiKey
+            | cc_lb_domain::UpstreamKind::GeminiOauth
+            | cc_lb_domain::UpstreamKind::VertexApiKey
+            | cc_lb_domain::UpstreamKind::VertexCredential,
+        )
+        | None => CACHE_WINDOWS,
+    }
+}
 
 /// One `(upstream, window)` entry: the per-source observations plus a
 /// per-slot version that every replacement of that slot bumps, whichever
@@ -224,9 +249,6 @@ impl SubscriptionQuotaCache {
         record: &SubscriptionQuotaSample,
         tie: EqualObservedAt<'_>,
     ) {
-        if cc_lb_control::xai_subscription::XAI_QUOTA_WINDOWS.contains(&record.window) {
-            return;
-        }
         let mut snapshot = MergedQuotaSnapshot::from_record(record);
         let mut guard = self.inner.write();
         let slots = guard
@@ -292,9 +314,39 @@ impl SubscriptionQuotaCache {
         now_unix_millis: u64,
         max_staleness_secs: u64,
     ) -> Vec<SubscriptionQuotaCandidateSnapshot> {
+        self.snapshot_for_windows(
+            upstream_id,
+            cache_windows_for_kind(None),
+            now_unix_millis,
+            max_staleness_secs,
+        )
+    }
+
+    pub fn snapshot_for_upstream_kind(
+        &self,
+        upstream_id: Uuid,
+        kind: cc_lb_domain::UpstreamKind,
+        now_unix_millis: u64,
+        max_staleness_secs: u64,
+    ) -> Vec<SubscriptionQuotaCandidateSnapshot> {
+        self.snapshot_for_windows(
+            upstream_id,
+            cache_windows_for_kind(Some(kind)),
+            now_unix_millis,
+            max_staleness_secs,
+        )
+    }
+
+    fn snapshot_for_windows(
+        &self,
+        upstream_id: Uuid,
+        target_windows: &[SubscriptionQuotaWindow],
+        now_unix_millis: u64,
+        max_staleness_secs: u64,
+    ) -> Vec<SubscriptionQuotaCandidateSnapshot> {
         let guard = self.inner.read();
         let windows = guard.get(&upstream_id);
-        CACHE_WINDOWS
+        target_windows
             .iter()
             .copied()
             .map(
@@ -329,6 +381,22 @@ impl SubscriptionQuotaCacheLike for SubscriptionQuotaCache {
         SubscriptionQuotaCache::snapshot_for_upstream(
             self,
             upstream_id,
+            now_unix_millis,
+            max_staleness_secs,
+        )
+    }
+
+    fn snapshot_for_upstream_kind(
+        &self,
+        upstream_id: Uuid,
+        kind: cc_lb_domain::UpstreamKind,
+        now_unix_millis: u64,
+        max_staleness_secs: u64,
+    ) -> Vec<SubscriptionQuotaCandidateSnapshot> {
+        SubscriptionQuotaCache::snapshot_for_upstream_kind(
+            self,
+            upstream_id,
+            kind,
             now_unix_millis,
             max_staleness_secs,
         )
@@ -778,5 +846,68 @@ mod tests {
                 "{first},{second}"
             );
         }
+    }
+
+    #[test]
+    fn xai_windows_are_partitioned_away_from_non_xai_snapshots() {
+        let cache = SubscriptionQuotaCache::new();
+        let xai_id = Uuid::from_u128(0xAA01);
+        let non_xai_id = Uuid::from_u128(0xBB02);
+        let seq = cache.begin_poll();
+
+        let weekly = SubscriptionQuotaSample {
+            upstream_id: xai_id,
+            window: SubscriptionQuotaWindow::XaiWeekly,
+            ..record(SubscriptionQuotaSampleKind::Sample, 2_000, Some(0.42))
+        };
+        let monthly = SubscriptionQuotaSample {
+            upstream_id: xai_id,
+            window: SubscriptionQuotaWindow::XaiMonthly,
+            ..record(SubscriptionQuotaSampleKind::Absent, 2_000, None)
+        };
+        assert!(cache.publish_poll(xai_id, seq, &[weekly, monthly]));
+
+        let xai_snapshots = cache.snapshot_for_upstream_kind(
+            xai_id,
+            cc_lb_domain::UpstreamKind::XaiOauth,
+            2_000,
+            60,
+        );
+        assert_eq!(xai_snapshots.len(), 2);
+        assert_eq!(xai_snapshots[0].window, "xai_weekly");
+        assert_eq!(xai_snapshots[0].state, SubscriptionQuotaDataState::Fresh);
+        assert_eq!(xai_snapshots[0].utilization, Some(0.42));
+        assert_eq!(xai_snapshots[1].window, "xai_monthly");
+        assert_eq!(xai_snapshots[1].state, SubscriptionQuotaDataState::Absent);
+
+        assert!(
+            cache
+                .snapshot_for_upstream_kind(
+                    xai_id,
+                    cc_lb_domain::UpstreamKind::XaiApiKey,
+                    2_000,
+                    60,
+                )
+                .is_empty()
+        );
+
+        for kind in [
+            cc_lb_domain::UpstreamKind::AnthropicOauth,
+            cc_lb_domain::UpstreamKind::OpenaiOauth,
+            cc_lb_domain::UpstreamKind::GeminiOauth,
+        ] {
+            let non_xai = cache.snapshot_for_upstream_kind(non_xai_id, kind, 2_000, 60);
+            assert_eq!(non_xai.len(), CACHE_WINDOWS.len());
+            assert!(
+                !non_xai
+                    .iter()
+                    .any(|snapshot| snapshot.window.starts_with("xai_")),
+                "non-xAI kind {kind:?} must not allocate xAI snapshots"
+            );
+        }
+        assert_eq!(
+            cache.snapshot_for_upstream(non_xai_id, 2_000, 60).len(),
+            CACHE_WINDOWS.len()
+        );
     }
 }

@@ -134,7 +134,13 @@ impl RequestEventKind {
                     _ => Self::Other,
                 }
             }
-            p if p == "/v1/models" || p.starts_with("/v1/models/") => Self::Models,
+            p if p == "/v1/models"
+                || p.starts_with("/v1/models/")
+                || p == "/v1/image-generation-models"
+                || p.starts_with("/v1/image-generation-models/") =>
+            {
+                Self::Models
+            }
             p if p == "/v1/files" || p.starts_with("/v1/files/") => Self::Files,
             _ => Self::Other,
         }
@@ -459,6 +465,22 @@ mod tests {
         assert_eq!(
             RequestEventKind::from_path("/xai/v1/models"),
             RequestEventKind::Models
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/images/generations"),
+            RequestEventKind::Images
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/image-generation-models"),
+            RequestEventKind::Models
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/image-generation-models/grok-imagine-image"),
+            RequestEventKind::Models
+        );
+        assert_eq!(
+            RequestEventKind::from_path("/xai/v1/image-generation-modelsx"),
+            RequestEventKind::Other
         );
     }
 }

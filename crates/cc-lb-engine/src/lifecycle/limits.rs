@@ -42,6 +42,11 @@ pub(super) struct LimitRequest {
     pub(super) stream: bool,
     pub(super) service_tier: Option<String>,
     pub(super) fanout_multiplier: i64,
+    pub(super) xai_image_count: Option<u64>,
+    pub(super) xai_image_quality: Option<String>,
+    pub(super) xai_image_resolution: Option<String>,
+    pub(super) xai_image_size: Option<String>,
+    pub(super) xai_unbounded_server_side_tools: bool,
 }
 impl LimitRequest {
     /// Native Gemini operations use the normalized canonical model. Other
@@ -80,6 +85,7 @@ impl LimitRequest {
                     | ProviderCapability::GeminiModels
                     | ProviderCapability::GeminiOpenaiModels
                     | ProviderCapability::XaiModels
+                    | ProviderCapability::XaiImageModels
                     | ProviderCapability::OpenaiModerations
                     | ProviderCapability::OpenaiCodexAuxiliary
             )
@@ -163,6 +169,11 @@ impl LimitRequest {
                 DEFAULT_MAX_INPUT_ESTIMATE
             });
         let local_cache_input = anthropic_input.filter(|_| !breakpoints.is_empty());
+        let xai_image_facts = (capability == Some(ProviderCapability::XaiImages))
+            .then(|| crate::xai::request::inspect_xai_image_request(value));
+        let xai_unbounded_server_side_tools = capability.is_some_and(|cap| {
+            crate::xai::request::requests_unbounded_server_side_tools(cap, value)
+        });
         Self {
             model: model.to_owned(),
             max_tokens,
@@ -184,6 +195,17 @@ impl LimitRequest {
                 .and_then(|value| request_service_tier(value, capability))
                 .map(str::to_owned),
             fanout_multiplier,
+            xai_image_count: xai_image_facts.as_ref().map(|facts| facts.image_count),
+            xai_image_quality: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.quality.clone()),
+            xai_image_resolution: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.resolution.clone()),
+            xai_image_size: xai_image_facts
+                .as_ref()
+                .and_then(|facts| facts.size.clone()),
+            xai_unbounded_server_side_tools,
         }
     }
 }
@@ -756,6 +778,9 @@ mod limit_request_estimate_tests {
             ProviderCapability::OpenaiModerations,
             ProviderCapability::OpenaiModels,
             ProviderCapability::GeminiModels,
+            ProviderCapability::XaiModels,
+            ProviderCapability::XaiImageModels,
+            ProviderCapability::XaiImages,
         ] {
             let request = LimitRequest::from_value(
                 Some(&json!({"max_tokens": 99, "max_output_tokens": 88})),
@@ -803,6 +828,8 @@ mod limit_request_estimate_tests {
             ProviderCapability::GeminiOpenaiModels,
             ProviderCapability::OpenaiModerations,
             ProviderCapability::OpenaiCodexAuxiliary,
+            ProviderCapability::XaiModels,
+            ProviderCapability::XaiImageModels,
         ] {
             let request = LimitRequest::from_value(None, "", Some(capability), &[], false);
             assert_eq!(request.model, "", "{capability:?}");

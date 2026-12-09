@@ -405,7 +405,7 @@ pub(super) fn default_base_url(kind: StorageUpstreamKind) -> Url {
         .expect("provider base URL parses")
 }
 
-pub(super) fn upstream_kind_for_candidate(kind: StorageUpstreamKind) -> CandidateUpstreamKind {
+pub(crate) fn upstream_kind_for_candidate(kind: StorageUpstreamKind) -> CandidateUpstreamKind {
     match kind {
         StorageUpstreamKind::AnthropicApiKey => CandidateUpstreamKind::AnthropicApiKey,
         StorageUpstreamKind::AnthropicOauth => CandidateUpstreamKind::AnthropicOauth,
@@ -663,6 +663,7 @@ pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) cache_bundles: &'a PromptCacheBundles,
     pub(super) request_kind: RequestKind,
     pub(super) feature_pinned_api_key: bool,
+    pub(super) xai_require_api_host: bool,
     pub(super) transcription_oauth_disabled: bool,
     pub(super) observer: Option<&'a LifecycleContext>,
     pub(super) handle_span: &'a tracing::Span,
@@ -728,6 +729,9 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                         !self.vertex_rate_limited_scopes.contains(&candidate_scope)
                     })
             });
+        }
+        if self.xai_require_api_host {
+            candidates.retain(crate::xai::request::xai_candidate_host_eligible);
         }
         if self.feature_pinned_api_key {
             candidates

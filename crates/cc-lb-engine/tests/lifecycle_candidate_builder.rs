@@ -23,6 +23,7 @@ use cc_lb_upstream::{
     SigningCapability, UpstreamError,
 };
 use http::{Request, Response, StatusCode};
+use url::Url;
 use uuid::Uuid;
 
 struct TestSignerFactory;
@@ -216,6 +217,32 @@ fn xai_and_openai_candidates_are_isolated() {
         )),
         vec![openai],
     );
+
+    let xai_oauth_api = Uuid::from_u128(13);
+    let mut oauth_api_record = upstream(xai_oauth_api, UpstreamKind::XaiOauth, true, None);
+    oauth_api_record.base_url = Some(Url::parse("https://api.x.ai/").unwrap());
+    let image_view = test_view(
+        vec![principal("all", Vec::new())],
+        vec![
+            upstream(xai_key, UpstreamKind::XaiApiKey, true, None),
+            upstream(xai_oauth, UpstreamKind::XaiOauth, true, None),
+            oauth_api_record,
+        ],
+    );
+    for kind in [RequestKind::XaiImages, RequestKind::XaiImageModels] {
+        assert_eq!(
+            candidate_ids(&build_candidates(
+                &image_view,
+                "all",
+                kind,
+                &[],
+                &HashMap::new(),
+                &cc_lb_clock::SystemClock,
+            )),
+            vec![xai_key, xai_oauth_api],
+            "{kind:?} must exclude default cli-chat-proxy.grok.com xai_oauth",
+        );
+    }
 }
 
 #[test]

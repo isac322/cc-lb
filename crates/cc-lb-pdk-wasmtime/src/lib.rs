@@ -105,6 +105,7 @@ pub mod __private {
             ArchivedShapeRequest as ArchivedShapeRequestV3, FilterRequest as FilterRequestV3,
             ShapeRequest as ShapeRequestV3, ShapeResponse as ShapeResponseV3,
         },
+        v4::{ArchivedFilterRequest as ArchivedFilterRequestV4, FilterRequest as FilterRequestV4},
     };
     use rkyv::rancor::Error;
 
@@ -323,6 +324,36 @@ pub mod __private {
         let response = handler(archived);
         free_bytes(in_ptr, in_len, DEFAULT_ALIGN);
         encode_and_pack::<FilterResponseV2>(&response, "v3::FilterResponse")
+    }
+
+    #[allow(unsafe_code)]
+    pub fn run_filter_v4<F>(in_ptr: u32, in_len: u32, handler: F) -> u64
+    where
+        F: FnOnce(FilterRequestV4) -> FilterResponseV2,
+    {
+        let in_bytes = unsafe { slice::from_raw_parts(in_ptr as *const u8, in_len as usize) };
+        let archived: &ArchivedFilterRequestV4 =
+            rkyv::access::<ArchivedFilterRequestV4, Error>(in_bytes)
+                .expect("rkyv::access(v4::FilterRequest) failed");
+        let owned: FilterRequestV4 = rkyv::deserialize::<FilterRequestV4, Error>(archived)
+            .expect("rkyv::deserialize(v4::FilterRequest) failed");
+        free_bytes(in_ptr, in_len, DEFAULT_ALIGN);
+        let response = handler(owned);
+        encode_and_pack::<FilterResponseV2>(&response, "v4::FilterResponse")
+    }
+
+    #[allow(unsafe_code)]
+    pub fn run_filter_v4_view<F>(in_ptr: u32, in_len: u32, handler: F) -> u64
+    where
+        F: FnOnce(&ArchivedFilterRequestV4) -> FilterResponseV2,
+    {
+        let in_bytes = unsafe { slice::from_raw_parts(in_ptr as *const u8, in_len as usize) };
+        let archived: &ArchivedFilterRequestV4 =
+            rkyv::access::<ArchivedFilterRequestV4, Error>(in_bytes)
+                .expect("rkyv::access(v4::FilterRequest) failed");
+        let response = handler(archived);
+        free_bytes(in_ptr, in_len, DEFAULT_ALIGN);
+        encode_and_pack::<FilterResponseV2>(&response, "v4::FilterResponse")
     }
 
     #[allow(unsafe_code)]

@@ -2,9 +2,9 @@ use std::path::PathBuf;
 
 use super::{ConformanceSuite, fixtures};
 use cc_lb_plugin_wire::{
-    ProviderFamily,
+    ProviderFamily, WireVersion,
     schema::{HookKind, WireSchema},
-    v2, v3,
+    v2, v3, v4,
 };
 use rkyv::rancor::Error as RkyvError;
 
@@ -496,4 +496,75 @@ fn prelude_exports_provider_conformance_surface() {
     let _: TransformRealtimeFrameResultV2 = TransformRealtimeFrameResultV2::Unchanged;
     let _: TransformResponseResultV2 = TransformResponseResultV2::Unchanged;
     let _: TransformSseEventResultV2 = TransformSseEventResultV2::Unchanged;
+    let _: FilterRequestV4 = sample_filter_request_v4(ProviderFamily::Xai);
+    let _: NativeCachePricingProviderV4 = NativeCachePricingProviderV4::Xai;
+}
+
+#[test]
+fn v4_filter_fixture_uses_xai_native_pricing_provider_and_round_trips() {
+    let xai = fixtures::sample_filter_request_v4(ProviderFamily::Xai);
+    assert_eq!(xai.service_tier.as_deref(), Some("priority"));
+    assert_eq!(xai.candidates[0].kind.as_ref(), "xai_api_key");
+    let bytes = rkyv::to_bytes::<RkyvError>(&xai).expect("encode V4 fixture");
+    let archived =
+        rkyv::access::<v4::ArchivedFilterRequest, RkyvError>(&bytes).expect("access V4 fixture");
+    let owned: v4::FilterRequest = rkyv::deserialize::<v4::FilterRequest, RkyvError>(archived)
+        .expect("deserialize V4 fixture");
+    assert_eq!(
+        owned.native_pricing.provider,
+        v4::NativeCachePricingProvider::Xai
+    );
+    assert_eq!(owned.native_pricing.rates.len(), 2);
+    assert_eq!(
+        owned.native_pricing.rates[0].micros_per_million,
+        Some(2_000_000)
+    );
+    assert_eq!(
+        owned.native_pricing.rates[1].micros_per_million,
+        Some(500_000)
+    );
+}
+
+#[test]
+fn v4_filter_conformance_session_runs_and_calls_xai() {
+    let response = v2::FilterResponse {
+        results: Box::new([v2::PerCandidateReason {
+            upstream_id: Box::from("conformance-upstream"),
+            decision: Box::from("accept"),
+            reason: Box::from("v4-ok"),
+        }]),
+    };
+    let output = rkyv::to_bytes::<RkyvError>(&response).expect("encode filter response");
+    let data: String = output.iter().map(|byte| format!("\\{byte:02x}")).collect();
+    let packed = cc_lb_plugin_wire::schema::pack_ret(16, output.len() as u32);
+    let mut bytes = wat::parse_str(format!(
+        "(module (memory (export \"memory\") 1) \
+         (data (i32.const 16) \"{data}\") \
+         (func (export \"cc_lb_alloc\") (param i32 i32) (result i32) i32.const 8192) \
+         (func (export \"cc_lb_free\") (param i32 i32 i32)) \
+         (func (export \"cc_lb_filter_xai\") (param i32 i32) (result i64) i64.const {}))",
+        packed as i64
+    ))
+    .expect("valid v4 filter wat");
+    let metadata = br#"{"name":"conformance-v4","version":"1.0.0","description":"conformance v4","usage":"conformance v4","hooks":{"filter_xai":{"wire_version":4,"description":"xai v4","usage":"xai v4","mode":"active"}}}"#;
+    custom_section(&mut bytes, "cc_lb.plugin.v2", metadata);
+    custom_section(
+        &mut bytes,
+        "cc_lb.schema.filter.v4",
+        &<v4::FilterRequest as WireSchema>::FINGERPRINT,
+    );
+
+    let suite = ConformanceSuite::for_filter_provider(&bytes, ProviderFamily::Xai);
+    let inspection = suite.inspect();
+    assert_eq!(
+        inspection.hook_versions.get(&HookKind::Filter),
+        Some(&WireVersion::V4)
+    );
+    suite.assert_recognisable_by_current_host();
+    suite.run();
+
+    let session = suite.session();
+    let decoded = session.call_filter_v4(fixtures::sample_filter_request_v4(ProviderFamily::Xai));
+    assert_eq!(decoded.results.len(), 1);
+    assert_eq!(decoded.results[0].reason.as_ref(), "v4-ok");
 }

@@ -154,6 +154,7 @@ fn pricing_limit_cost_estimator(
             output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier,
         },
     );
@@ -1413,6 +1414,7 @@ fn default_fallback_preserves_existing_ok_snapshot() {
             output_per_million_usd: cc_lb_pricing::UsdPerMillion::from_whole_usd(8),
             input_image_per_million_usd: None,
             output_image_per_million_usd: None,
+            image_price_micros_usd: None,
             by_tier: Default::default(),
         },
     );
@@ -1426,6 +1428,7 @@ fn default_fallback_preserves_existing_ok_snapshot() {
         cache_creation_per_million_usd_by_tier: HashMap::new(),
         cache_read_per_million_usd_by_tier: HashMap::new(),
         above_tokens_rates: HashMap::new(),
+        xai_model_metadata: HashMap::new(),
         status: cc_lb_pricing::CatalogStatus::Ok,
     });
 
@@ -2522,6 +2525,20 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
         ),
         (
             false,
+            "POST",
+            "/xai/v1/images/generations",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
+            "GET",
+            "/xai/v1/image-generation-models",
+            StatusCode::UNAUTHORIZED,
+            "authentication_error",
+        ),
+        (
+            false,
             "GET",
             "/xai/nonexistent",
             StatusCode::UNAUTHORIZED,
@@ -2538,6 +2555,20 @@ async fn xai_scope_authenticates_before_rejecting_unsupported_routes_without_pol
             true,
             "GET",
             "/xai/v1/responses",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+        (
+            true,
+            "POST",
+            "/xai/v1/images/edits",
+            StatusCode::NOT_FOUND,
+            "operation_not_supported",
+        ),
+        (
+            true,
+            "GET",
+            "/xai/v1/images/img_1",
             StatusCode::NOT_FOUND,
             "operation_not_supported",
         ),
@@ -10000,4 +10031,78 @@ async fn proxy_unauthenticated_surface_matches_documented_allowlist() {
             "proxy route {path} must reject unauthenticated callers"
         );
     }
+}
+
+#[tokio::test]
+async fn price_catalog_local_installer_picks_up_xai_overlay_with_base_snapshot() {
+    use cc_lb_clock::SystemClock;
+    use cc_lb_storage_api::PriceCatalogCache;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_url = format!(
+        "sqlite://{}",
+        dir.path().join("catalog-overlay.sqlite").display()
+    );
+    let storage = Arc::new(
+        cc_lb_storage_sqlite::open_sqlite(&db_url, Arc::new(SystemClock))
+            .await
+            .expect("open sqlite"),
+    );
+    storage.initialize().await.expect("initialize sqlite");
+
+    // Pre-populate xAI overlay without LiteLLM base snapshot first: fallback must
+    // still install Claude default base while preserving the live xAI overlay.
+    let overlay_v1 = br#"{"language_models":{"models":[{"id":"grok-4","aliases":["grok-4-alias"],"prompt_text_token_price":30000,"cached_prompt_text_token_price":7500,"completion_text_token_price":150000,"long_context_threshold":200000,"prompt_text_token_price_long_context":60000}]}}"#;
+    storage
+        .put_price_overlay(cc_lb_pricing::XAI_PRICE_CATALOG_SOURCE, overlay_v1, 1_000)
+        .await
+        .expect("put overlay v1");
+
+    let mut config = Config::default();
+    config.price_catalog.url = "http://127.0.0.1:9/unused.json".to_owned();
+    config.price_catalog.cache_path = dir.path().join("missing-litellm-cache.json");
+    let catalog = cc_lb_pricing::PriceCatalog::new_empty();
+    let (cancel, task) = super::bootstrap::spawn_price_catalog_local_installer(
+        &config,
+        storage.clone(),
+        catalog.clone(),
+        Arc::new(SystemClock),
+    )
+    .await;
+
+    let snap = catalog.current();
+    assert!(snap.models.contains_key("claude-fable-5"));
+    assert_eq!(
+        snap.models["xai/grok-4"]
+            .input_per_million_usd
+            .as_micros_usd(),
+        3_000_000
+    );
+    assert!(snap.models.contains_key("xai/grok-4-alias"));
+
+    // Updating the overlay in storage is picked up by the replica installer even
+    // when LiteLLM base snapshot is unchanged.
+    let overlay_v2 = br#"{"language_models":{"models":[{"id":"grok-4","prompt_text_token_price":25000,"cached_prompt_text_token_price":5000,"completion_text_token_price":125000}]}}"#;
+    storage
+        .put_price_overlay(cc_lb_pricing::XAI_PRICE_CATALOG_SOURCE, overlay_v2, 2_000)
+        .await
+        .expect("put overlay v2");
+
+    let xai_loader = cc_lb_pricing::XaiOverlayLoader::new(
+        catalog.clone(),
+        storage.clone(),
+        Arc::new(SystemClock),
+    );
+    assert!(xai_loader.install_latest_local().await.expect("install v2"));
+    let snap_v2 = catalog.current();
+    assert_eq!(
+        snap_v2.models["xai/grok-4"]
+            .input_per_million_usd
+            .as_micros_usd(),
+        2_500_000
+    );
+    assert!(!snap_v2.models.contains_key("xai/grok-4-alias"));
+
+    cancel.cancel();
+    let _ = task.await;
 }
