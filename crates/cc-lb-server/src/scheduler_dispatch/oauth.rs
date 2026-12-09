@@ -1108,114 +1108,152 @@ impl SchedulerDispatch {
             return Ok(false);
         };
 
-        let active_lease = ActiveOAuthRefreshLease::start(
-            self.storage.clone(),
-            self.clock.clone(),
-            self.cancel.clone(),
-            lease,
-            starting_generation,
-        );
-        let lease_cancel = active_lease.cancel_token();
-        let lease_slot = Arc::new(tokio::sync::Mutex::new(Some(active_lease)));
-        let lease_fenced_conflict = Arc::new(AtomicBool::new(false));
-        let committed_generation = Arc::new(AtomicU64::new(starting_generation));
-        let definite_no_rotation = Arc::new(AtomicBool::new(false));
-        let fenced_upstreams = FencedOAuthRefreshUpstreams {
-            storage: self.storage.clone(),
-            lease: Arc::clone(&lease_slot),
-            lease_fenced_conflict,
-            committed_generation,
-        };
         let replica_id = self.replica_id.unwrap_or_else(Uuid::new_v4);
-
-        // Execute leased refresh with `record_terminal_failures = false` so a
-        // rejected refresh token triggered while polling billing never writes
-        // `last_apply_error` and never disables still-valid inference tokens.
-        let refresh_result = self
-            .refresh_upstream_with_cancel(
+        let (refreshed_ok, updated) = self
+            .spawn_leased_xai_auxiliary_refresh(
                 upstream.clone(),
-                &lease_cancel,
-                Some(&lease_slot),
-                Some(&definite_no_rotation),
-                false,
+                lease,
+                replica_id,
+                starting_generation,
             )
-            .await;
-
-        let mut refreshed_ok = false;
-        let mut commit_or_refresh_error: Option<SchedulerError> = None;
-        match refresh_result {
-            Ok(RefreshOutcome::Refreshed(refreshed)) => {
-                match fenced_upstreams
-                    .complete_refresh(upstream.id, replica_id, refreshed.encrypted_tokens)
-                    .await
-                {
-                    Ok(updated) => {
-                        *upstream = updated;
-                        refreshed_ok = true;
-                        if let Err(error) = self
-                            .push_next_oauth_refresh_task(
-                                upstream.id,
-                                upstream.oauth_token_generation,
-                                refreshed.expires_at_unix_secs,
-                            )
-                            .await
-                        {
-                            tracing::warn!(
-                                upstream_id = %upstream.id,
-                                %error,
-                                "failed to schedule next oauth refresh after xAI auxiliary refresh"
-                            );
-                        }
-                    }
-                    Err(error) => commit_or_refresh_error = Some(error),
-                }
-            }
-            Ok(RefreshOutcome::NotRefreshable) => {}
-            Err(error) => commit_or_refresh_error = Some(error),
-        }
-
-        let observed_generation =
-            UpstreamStore::read_oauth_token_generation(self.storage.as_ref(), upstream.id)
-                .await
-                .ok()
-                .flatten();
-        let final_generation = observed_generation.unwrap_or(starting_generation);
-        let generation_advanced =
-            observed_generation.is_some_and(|current| current > starting_generation);
-
-        if let Some(active) = lease_slot.lock().await.take() {
-            if active.provider_exchange_started()
-                && !generation_advanced
-                && !definite_no_rotation.load(Ordering::SeqCst)
-            {
-                active.retire_without_release().await;
-            } else if let Err(error) = active.release(final_generation).await {
-                tracing::warn!(
-                    error = %error,
-                    upstream_id = %upstream.id,
-                    "failed to release xAI auxiliary oauth refresh lease"
-                );
-            }
-        }
-
-        if self.cancel.is_cancelled() {
-            return Err(SchedulerError::Job(
-                "xAI auxiliary refresh cancelled".to_owned(),
-            ));
-        }
-        if !refreshed_ok
-            && generation_advanced
-            && let Some(reloaded) = UpstreamStore::get_by_id(self.storage.as_ref(), upstream.id)
-                .await
-                .map_err(storage_scheduler_error)?
-        {
-            *upstream = reloaded;
-            return Ok(true);
-        }
-        if let Some(error) = commit_or_refresh_error {
-            return Err(error);
+            .await
+            .map_err(|error| {
+                SchedulerError::Job(format!("xAI auxiliary refresh task failed: {error}"))
+            })??;
+        if let Some(updated) = updated {
+            *upstream = updated;
         }
         Ok(refreshed_ok)
+    }
+
+    fn spawn_leased_xai_auxiliary_refresh(
+        &self,
+        upstream: UpstreamRecord,
+        lease: crate::refresh::OAuthRefreshLease,
+        replica_id: Uuid,
+        starting_generation: u64,
+    ) -> tokio::task::JoinHandle<SchedulerResult<(bool, Option<UpstreamRecord>)>> {
+        let dispatch = self.clone();
+        #[cfg(test)]
+        use super::http::spawn_with_xai_test_endpoint as spawn;
+        #[cfg(not(test))]
+        use tokio::spawn;
+        spawn(async move {
+            let upstream_id = upstream.id;
+            let active_lease = ActiveOAuthRefreshLease::start(
+                dispatch.storage.clone(),
+                dispatch.clock.clone(),
+                dispatch.cancel.clone(),
+                lease,
+                starting_generation,
+            );
+            let lease_cancel = active_lease.cancel_token();
+            let lease_slot = Arc::new(tokio::sync::Mutex::new(Some(active_lease)));
+            let lease_fenced_conflict = Arc::new(AtomicBool::new(false));
+            let committed_generation = Arc::new(AtomicU64::new(starting_generation));
+            let definite_no_rotation = Arc::new(AtomicBool::new(false));
+            let fenced_upstreams = FencedOAuthRefreshUpstreams {
+                storage: dispatch.storage.clone(),
+                lease: Arc::clone(&lease_slot),
+                lease_fenced_conflict,
+                committed_generation,
+            };
+
+            // Execute leased refresh with `record_terminal_failures = false` so a
+            // rejected refresh token triggered while polling billing never writes
+            // `last_apply_error` and never disables still-valid inference tokens.
+            let refresh_result = dispatch
+                .refresh_upstream_with_cancel(
+                    upstream,
+                    &lease_cancel,
+                    Some(&lease_slot),
+                    Some(&definite_no_rotation),
+                    false,
+                )
+                .await;
+
+            let mut refreshed_ok = false;
+            let mut updated_record: Option<UpstreamRecord> = None;
+            let mut commit_or_refresh_error: Option<SchedulerError> = None;
+            match refresh_result {
+                Ok(RefreshOutcome::Refreshed(refreshed)) => {
+                    match fenced_upstreams
+                        .complete_refresh(upstream_id, replica_id, refreshed.encrypted_tokens)
+                        .await
+                    {
+                        Ok(updated) => {
+                            let new_generation = updated.oauth_token_generation;
+                            updated_record = Some(updated);
+                            refreshed_ok = true;
+                            if let Err(error) = dispatch
+                                .push_next_oauth_refresh_task(
+                                    upstream_id,
+                                    new_generation,
+                                    refreshed.expires_at_unix_secs,
+                                )
+                                .await
+                            {
+                                tracing::warn!(
+                                    upstream_id = %upstream_id,
+                                    %error,
+                                    "failed to schedule next oauth refresh after xAI auxiliary refresh"
+                                );
+                            }
+                        }
+                        Err(error) => commit_or_refresh_error = Some(error),
+                    }
+                }
+                Ok(RefreshOutcome::NotRefreshable) => {}
+                Err(error) => commit_or_refresh_error = Some(error),
+            }
+
+            let observed_generation =
+                UpstreamStore::read_oauth_token_generation(dispatch.storage.as_ref(), upstream_id)
+                    .await
+                    .ok()
+                    .flatten();
+            let final_generation = observed_generation.unwrap_or(starting_generation);
+            let generation_advanced =
+                observed_generation.is_some_and(|current| current > starting_generation);
+
+            if let Some(active) = lease_slot.lock().await.take() {
+                if active.provider_exchange_started()
+                    && !generation_advanced
+                    && !definite_no_rotation.load(Ordering::SeqCst)
+                {
+                    active.retire_without_release().await;
+                } else if let Err(error) = active.release(final_generation).await {
+                    tracing::warn!(
+                        error = %error,
+                        upstream_id = %upstream_id,
+                        "failed to release xAI auxiliary oauth refresh lease"
+                    );
+                }
+            }
+
+            let result = if dispatch.cancel.is_cancelled() {
+                Err(SchedulerError::Job(
+                    "xAI auxiliary refresh cancelled".to_owned(),
+                ))
+            } else if !refreshed_ok
+                && generation_advanced
+                && let Some(reloaded) =
+                    UpstreamStore::get_by_id(dispatch.storage.as_ref(), upstream_id)
+                        .await
+                        .map_err(storage_scheduler_error)
+                        .ok()
+                        .flatten()
+            {
+                Ok((true, Some(reloaded)))
+            } else if let Some(error) = commit_or_refresh_error {
+                Err(error)
+            } else {
+                Ok((refreshed_ok, updated_record))
+            };
+            #[cfg(test)]
+            super::http::notify_xai_test_aux_refresh_done();
+            result
+        })
     }
 
     async fn poll_xai_subscription(
@@ -2579,6 +2617,124 @@ mod xai_unit_tests {
         })
         .await;
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn poll_xai_subscription_timeout_drops_poll_but_persists_rotated_auxiliary_refresh() {
+        use tokio::sync::watch;
+
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (allow_tx, allow_rx) = watch::channel(false);
+        let token_refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().fallback({
+            let entered_tx = entered_tx.clone();
+            let allow_rx = allow_rx.clone();
+            let token_calls = token_refresh_calls.clone();
+            move |request: axum::extract::Request| {
+                let entered_tx = entered_tx.clone();
+                let mut allow_rx = allow_rx.clone();
+                let token_calls = token_calls.clone();
+                async move {
+                    if request.uri().path() == "/oauth/token" {
+                        token_calls.fetch_add(1, Ordering::SeqCst);
+                        entered_tx.send_replace(true);
+                        let _ = allow_rx.wait_for(|&allowed| allowed).await;
+                        return (
+                            http::StatusCode::OK,
+                            axum::Json(json!({
+                                "access_token": "rotated-aux-access",
+                                "refresh_token": "rotated-aux-refresh",
+                                "token_type": "Bearer",
+                                "expires_in": 3600
+                            })),
+                        );
+                    }
+                    if request.uri().path() == "/v1/billing" {
+                        return (
+                            http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::Value::Null),
+                        );
+                    }
+                    (
+                        http::StatusCode::OK,
+                        axum::Json(json!({"subscription_tier_display": "SuperGrok Plus"})),
+                    )
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let token_endpoint = base.join("oauth/token").unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let fixture = XaiFixture::new().await;
+        let upstream = fixture
+            .create_xai_upstream(base, "old-xai-access", "old-xai-refresh", false)
+            .await;
+        let starting_gen = upstream.oauth_token_generation;
+        let lease_key = crate::refresh::oauth_refresh_lease_meta_key(upstream.id);
+        let done = Arc::new(tokio::sync::Notify::new());
+
+        crate::scheduler_dispatch::http::with_xai_test_token_endpoint(
+            token_endpoint,
+            crate::scheduler_dispatch::http::with_xai_test_aux_refresh_done(done.clone(), async {
+                {
+                    let mut poll_future = Box::pin(fixture.dispatch.poll_usage(upstream.id, None));
+                    tokio::select! {
+                        res = &mut poll_future => {
+                            panic!("poll should still be awaiting /oauth/token response: {res:?}");
+                        }
+                        wait_res = tokio::time::timeout(
+                            std::time::Duration::from_secs(2),
+                            entered_rx.wait_for(|&entered| entered),
+                        ) => {
+                            wait_res
+                                .expect("provider request enters within 2s")
+                                .expect("entered watch stays open");
+                        }
+                    }
+                    // Dropping `poll_future` here simulates the 60s singleton timeout cancelling
+                    // `poll_xai_subscription` mid-token-exchange.
+                }
+
+                assert_eq!(token_refresh_calls.load(Ordering::SeqCst), 1);
+                let held = fixture
+                    .storage
+                    .get_meta_value(&lease_key)
+                    .await
+                    .expect("read lease meta")
+                    .expect("lease must remain held after poll future drops");
+                assert!(held.starts_with(&format!("held:{starting_gen}:")));
+
+                let done_wait = done.notified();
+                allow_tx.send_replace(true);
+                tokio::time::timeout(std::time::Duration::from_secs(2), done_wait)
+                    .await
+                    .expect("detached xAI auxiliary refresh completes after poll drop");
+            }),
+        )
+        .await;
+
+        let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+            .await
+            .expect("load rotated upstream")
+            .expect("upstream exists");
+        assert_eq!(stored.oauth_token_generation, starting_gen + 1);
+        assert_eq!(stored.last_apply_error, None);
+        let decrypted = decrypt_bundle(&stored, fixture.dispatch.aead.as_ref())
+            .expect("decrypt rotated auxiliary credentials");
+        assert_eq!(decrypted.access_token, "rotated-aux-access");
+        assert_eq!(decrypted.refresh_token, "rotated-aux-refresh");
+        assert_eq!(
+            fixture
+                .storage
+                .get_meta_value(&lease_key)
+                .await
+                .expect("read lease after completion")
+                .as_deref(),
+            Some(format!("idle:{}", starting_gen + 1).as_str())
+        );
         server.abort();
     }
 

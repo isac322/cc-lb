@@ -7209,6 +7209,11 @@ async fn price_catalog_dispatch_treats_oauth_only_and_untrusted_xai_upstreams_as
     cfg.price_catalog.url = format!("http://{addr}/catalog.json");
     cfg.price_catalog.cache_path = cache_dir.path().join("litellm.json");
     let dispatch = fixture.dispatch_with_config(Arc::new(support::FailingPusher), cfg);
+    let cloned_dispatch = dispatch.clone();
+    assert!(Arc::ptr_eq(
+        &dispatch.xai_overlay_loader,
+        &cloned_dispatch.xai_overlay_loader
+    ));
     let outcome = dispatch
         .dispatch_singleton(CronJob::PriceCatalogRefresh(
             PriceCatalogRefreshJob::default(),
@@ -7216,6 +7221,14 @@ async fn price_catalog_dispatch_treats_oauth_only_and_untrusted_xai_upstreams_as
         .await
         .expect("dispatch price catalog refresh");
     assert_eq!(outcome, JobOutcome::Done);
+    let outcome2 = cloned_dispatch
+        .dispatch_singleton(CronJob::PriceCatalogRefresh(PriceCatalogRefreshJob {
+            source: cc_lb_pricing::XAI_PRICE_CATALOG_SOURCE.to_owned(),
+            traceparent: None,
+        }))
+        .await
+        .expect("dispatch second xai overlay price catalog refresh");
+    assert_eq!(outcome2, JobOutcome::Done);
     assert_eq!(
         fixture
             .storage

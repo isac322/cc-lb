@@ -296,6 +296,8 @@ pub struct XaiOverlayLoader {
     clock: ClockHandle,
     source: String,
     oauth_rotation_cursor: AtomicUsize,
+    #[cfg(test)]
+    test_origin_override: Option<String>,
 }
 
 impl XaiOverlayLoader {
@@ -311,7 +313,15 @@ impl XaiOverlayLoader {
             clock,
             source: XAI_PRICE_CATALOG_SOURCE.to_owned(),
             oauth_rotation_cursor: AtomicUsize::new(0),
+            #[cfg(test)]
+            test_origin_override: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_origin_override(mut self, origin: impl Into<String>) -> Self {
+        self.test_origin_override = Some(origin.into().trim_end_matches('/').to_owned());
+        self
     }
 
     pub fn source(&self) -> &str {
@@ -331,7 +341,6 @@ impl XaiOverlayLoader {
         upstreams: &[UpstreamRecord],
         aead: &AeadService,
     ) -> Result<Option<FetchedCatalog>, LoaderError> {
-        let oauth_offset = self.oauth_rotation_cursor.fetch_add(1, Ordering::Relaxed);
         let tier1 = select_trusted_xai_api_key_upstreams(upstreams, aead);
         if !tier1.sources.is_empty() {
             match self
@@ -341,6 +350,9 @@ impl XaiOverlayLoader {
                 Ok(Some(fetched)) => return Ok(Some(fetched)),
                 Ok(None) => {}
                 Err(tier1_err) => {
+                    let oauth_offset = self
+                        .oauth_rotation_cursor
+                        .fetch_add(MAX_XAI_OAUTH_OVERLAY_SOURCES_PER_TICK, Ordering::Relaxed);
                     let tier2 = select_trusted_xai_oauth_overlay_sources_from(
                         upstreams,
                         aead,
@@ -358,6 +370,9 @@ impl XaiOverlayLoader {
             }
         }
 
+        let oauth_offset = self
+            .oauth_rotation_cursor
+            .fetch_add(MAX_XAI_OAUTH_OVERLAY_SOURCES_PER_TICK, Ordering::Relaxed);
         let tier2 = select_trusted_xai_oauth_overlay_sources_from(upstreams, aead, oauth_offset);
         if tier2.sources.is_empty() {
             if tier1.trusted_upstreams_seen > 0 && tier1.key_resolution_failures > 0 {
@@ -502,12 +517,20 @@ impl XaiOverlayLoader {
         &self,
         source: &XaiOverlaySource,
     ) -> Result<FetchedCatalog, SourceFetchError> {
-        let lm_url = format!("{}/v1/language-models", source.origin);
+        #[cfg(test)]
+        let origin = self
+            .test_origin_override
+            .as_deref()
+            .unwrap_or(&source.origin);
+        #[cfg(not(test))]
+        let origin = &source.origin;
+
+        let lm_url = format!("{origin}/v1/language-models");
         let lm_bytes = self
             .fetch_json_bytes(&lm_url, source.auth_kind, source.api_key.as_str())
             .await?;
 
-        let img_url = format!("{}/v1/image-generation-models", source.origin);
+        let img_url = format!("{origin}/v1/image-generation-models");
         let img_bytes = match self
             .fetch_json_bytes(&img_url, source.auth_kind, source.api_key.as_str())
             .await
@@ -1138,6 +1161,93 @@ mod tests {
             .expect_err("500 must surface retryable LoaderError");
         assert!(matches!(err, LoaderError::Http(_)));
         transient_server.verify().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fetch_and_fingerprint_from_upstreams_rotates_oauth_cursor_across_calls()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/v1/language-models"))
+            .and(header("authorization", "Bearer oauth-rot-0"))
+            .and(header("x-grok-client-version", XAI_OAUTH_CLIENT_VERSION))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/language-models"))
+            .and(header("authorization", "Bearer oauth-rot-1"))
+            .and(header("x-grok-client-version", XAI_OAUTH_CLIENT_VERSION))
+            .respond_with(ResponseTemplate::new(403))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/language-models"))
+            .and(header("authorization", "Bearer oauth-rot-2"))
+            .and(header("x-grok-client-version", XAI_OAUTH_CLIENT_VERSION))
+            .respond_with(ResponseTemplate::new(429))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/language-models"))
+            .and(header("authorization", "Bearer oauth-rot-3"))
+            .and(header("x-grok-client-version", XAI_OAUTH_CLIENT_VERSION))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"models":[{"id":"grok-4","prompt_text_token_price":30000,"cached_prompt_text_token_price":7500,"completion_text_token_price":150000}]}"#,
+            ))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/image-generation-models"))
+            .and(header("authorization", "Bearer oauth-rot-3"))
+            .and(header("x-grok-client-version", XAI_OAUTH_CLIENT_VERSION))
+            .respond_with(ResponseTemplate::new(404))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let dir = tempfile::tempdir()?;
+        let storage = Arc::new(open_sqlite(&dir, "oauth-rotation.sqlite").await?);
+        let catalog = PriceCatalog::new_empty();
+        let aead = AeadService::from_master_key([11; 32]);
+        let upstreams = vec![
+            make_oauth_upstream(&aead, true, None, Some("oauth-rot-0"), None),
+            make_oauth_upstream(&aead, true, None, Some("oauth-rot-1"), None),
+            make_oauth_upstream(&aead, true, None, Some("oauth-rot-2"), None),
+            make_oauth_upstream(&aead, true, None, Some("oauth-rot-3"), None),
+        ];
+        let loader = XaiOverlayLoader::new(
+            catalog.clone(),
+            storage,
+            Arc::new(cc_lb_clock::TestClock::new_at_secs(1_765_000_000)),
+        )
+        .with_test_origin_override(server.uri());
+
+        // First call tries sources [0, 1, 2]; all return non-retriable 401/403/429 -> Ok(None).
+        let first = loader
+            .fetch_and_fingerprint_from_upstreams(&upstreams, &aead)
+            .await?;
+        assert_eq!(first, None);
+
+        // Second call starts at index 3 (4th OAuth upstream), succeeds immediately, and installs.
+        let second = loader
+            .fetch_and_fingerprint_from_upstreams(&upstreams, &aead)
+            .await?
+            .expect("second rotated fetch reaches 4th OAuth upstream");
+        loader.persist_overlay(&second).await?;
+        assert!(loader.install_latest_local().await?);
+        assert_eq!(
+            catalog.current().models["xai/grok-4"]
+                .input_per_million_usd
+                .as_micros_usd(),
+            3_000_000
+        );
+        server.verify().await;
         Ok(())
     }
 

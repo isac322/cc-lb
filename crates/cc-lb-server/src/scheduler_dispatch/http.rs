@@ -43,6 +43,7 @@ pub(super) type JsonHttpClient = Client<hyper_rustls::HttpsConnector<HttpConnect
 tokio::task_local! {
     static DENIED_TOKEN_REFRESH_CALLS: std::sync::Arc<std::sync::atomic::AtomicUsize>;
     static XAI_TEST_TOKEN_ENDPOINT: url::Url;
+    static XAI_TEST_AUX_REFRESH_DONE: std::sync::Arc<tokio::sync::Notify>;
 }
 
 #[cfg(test)]
@@ -59,14 +60,32 @@ pub(super) async fn with_xai_test_token_endpoint<F: Future>(endpoint: Url, futur
 }
 
 #[cfg(test)]
+pub(super) async fn with_xai_test_aux_refresh_done<F: Future>(
+    done: std::sync::Arc<tokio::sync::Notify>,
+    future: F,
+) -> F::Output {
+    XAI_TEST_AUX_REFRESH_DONE.scope(done, future).await
+}
+
+#[cfg(test)]
+pub(super) fn notify_xai_test_aux_refresh_done() {
+    let _ = XAI_TEST_AUX_REFRESH_DONE.try_with(|done| done.notify_waiters());
+}
+
+#[cfg(test)]
 pub(super) fn spawn_with_xai_test_endpoint<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
-    match XAI_TEST_TOKEN_ENDPOINT.try_with(Clone::clone) {
-        Ok(url) => tokio::spawn(XAI_TEST_TOKEN_ENDPOINT.scope(url, future)),
-        Err(_) => tokio::spawn(future),
+    let aux_done = XAI_TEST_AUX_REFRESH_DONE.try_with(Clone::clone).ok();
+    match (XAI_TEST_TOKEN_ENDPOINT.try_with(Clone::clone), aux_done) {
+        (Ok(url), Some(done)) => tokio::spawn(
+            XAI_TEST_TOKEN_ENDPOINT.scope(url, XAI_TEST_AUX_REFRESH_DONE.scope(done, future)),
+        ),
+        (Ok(url), None) => tokio::spawn(XAI_TEST_TOKEN_ENDPOINT.scope(url, future)),
+        (Err(_), Some(done)) => tokio::spawn(XAI_TEST_AUX_REFRESH_DONE.scope(done, future)),
+        (Err(_), None) => tokio::spawn(future),
     }
 }
 
