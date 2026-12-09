@@ -461,6 +461,7 @@ mod tests {
     #[test]
     fn postgres_migration_versions_are_unique() {
         let mut seen: HashMap<i64, &str> = HashMap::new();
+        let mut prev_version: Option<i64> = None;
         for migration in MIGRATOR
             .iter()
             .filter(|m| !m.migration_type.is_down_migration())
@@ -471,6 +472,16 @@ mod tests {
                     migration.version, migration.description
                 );
             }
+            if let Some(prev) = prev_version {
+                assert!(
+                    prev < migration.version,
+                    "postgres migration versions must be strictly ascending: {prev} before {}",
+                    migration.version
+                );
+            }
+            prev_version = Some(migration.version);
         }
+        assert_eq!(seen.get(&187).copied(), Some("upstream health state"));
+        assert_eq!(seen.get(&188).copied(), Some("price catalog overlays"));
     }
 }
