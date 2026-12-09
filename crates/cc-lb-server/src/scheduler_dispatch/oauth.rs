@@ -443,6 +443,7 @@ impl SchedulerDispatch {
                                     &lease_cancel,
                                     Some(&lease_slot),
                                     Some(&definite_no_rotation),
+                                    true,
                                 )
                                 .await
                         }
@@ -552,7 +553,7 @@ impl SchedulerDispatch {
         &self,
         upstream: UpstreamRecord,
     ) -> SchedulerResult<RefreshOutcome> {
-        self.refresh_upstream_with_cancel(upstream, &self.cancel, None, None)
+        self.refresh_upstream_with_cancel(upstream, &self.cancel, None, None, true)
             .await
     }
 
@@ -562,6 +563,7 @@ impl SchedulerDispatch {
         cancel: &CancellationToken,
         lease_slot: Option<&tokio::sync::Mutex<Option<ActiveOAuthRefreshLease>>>,
         definite_no_rotation: Option<&AtomicBool>,
+        record_terminal_failures: bool,
     ) -> SchedulerResult<RefreshOutcome> {
         if refresh_requires_reconnect(upstream.last_apply_error.as_deref()) {
             return Ok(RefreshOutcome::NotRefreshable);
@@ -576,8 +578,10 @@ impl SchedulerDispatch {
             .refresh_token_expires_at_unix_secs
             .is_some_and(|deadline| deadline <= unix_secs(self.clock.now()))
         {
-            self.record_reconnect_required(&upstream, "refresh_token_expired")
-                .await?;
+            if record_terminal_failures {
+                self.record_reconnect_required(&upstream, "refresh_token_expired")
+                    .await?;
+            }
             return Ok(RefreshOutcome::NotRefreshable);
         }
         let request = build_refresh_request(
@@ -609,12 +613,20 @@ impl SchedulerDispatch {
                 {
                     flag.store(true, Ordering::SeqCst);
                 }
-                let reason = if status == http::StatusCode::UNAUTHORIZED {
-                    "status_401"
+                if record_terminal_failures {
+                    let reason = if status == http::StatusCode::UNAUTHORIZED {
+                        "status_401"
+                    } else {
+                        "status_400"
+                    };
+                    self.record_reconnect_required(&upstream, reason).await?;
                 } else {
-                    "status_400"
-                };
-                self.record_reconnect_required(&upstream, reason).await?;
+                    tracing::warn!(
+                        upstream_id = %upstream.id,
+                        %status,
+                        "preserving inference eligibility after terminal auxiliary-triggered OAuth refresh rejection"
+                    );
+                }
                 return Ok(RefreshOutcome::NotRefreshable);
             }
             Err(RefreshRequestError::Endpoint { status, .. }) => {
@@ -1070,32 +1082,140 @@ impl SchedulerDispatch {
             // Auxiliary endpoints have separate permissions; never mark reconnect required here.
             return Ok(false);
         }
-        let Some(lazy_refresher) = self.lazy_refresher.as_ref() else {
-            return Ok(false);
-        };
-        let generation = upstream.oauth_token_generation;
-        let result = tokio::select! {
+        let starting_generation = upstream.oauth_token_generation;
+        let lease_opt = tokio::select! {
             biased;
             _ = self.cancel.cancelled() => {
                 return Err(SchedulerError::Job("xAI auxiliary refresh cancelled".to_owned()));
             }
-            result = lazy_refresher.refresh_one(upstream.id) => result,
+            lease = crate::refresh::try_acquire_oauth_refresh_lease_cancellation_safe(
+                self.storage.clone(),
+                self.storage.clone(),
+                upstream.id,
+                starting_generation,
+                unix_secs(self.clock.now()),
+            ) => lease.map_err(storage_scheduler_error)?,
         };
-        if let Some(refreshed) = UpstreamStore::get_by_id(self.storage.as_ref(), upstream.id)
-            .await
-            .map_err(storage_scheduler_error)?
-        {
-            *upstream = refreshed;
-        }
-        if refresh_requires_reconnect(upstream.last_apply_error.as_deref()) {
+        let Some(lease) = lease_opt else {
+            if let Some(refreshed) = UpstreamStore::get_by_id(self.storage.as_ref(), upstream.id)
+                .await
+                .map_err(storage_scheduler_error)?
+                && refreshed.oauth_token_generation > starting_generation
+            {
+                *upstream = refreshed;
+                return Ok(true);
+            }
             return Ok(false);
+        };
+
+        let active_lease = ActiveOAuthRefreshLease::start(
+            self.storage.clone(),
+            self.clock.clone(),
+            self.cancel.clone(),
+            lease,
+            starting_generation,
+        );
+        let lease_cancel = active_lease.cancel_token();
+        let lease_slot = Arc::new(tokio::sync::Mutex::new(Some(active_lease)));
+        let lease_fenced_conflict = Arc::new(AtomicBool::new(false));
+        let committed_generation = Arc::new(AtomicU64::new(starting_generation));
+        let definite_no_rotation = Arc::new(AtomicBool::new(false));
+        let fenced_upstreams = FencedOAuthRefreshUpstreams {
+            storage: self.storage.clone(),
+            lease: Arc::clone(&lease_slot),
+            lease_fenced_conflict,
+            committed_generation,
+        };
+        let replica_id = self.replica_id.unwrap_or_else(Uuid::new_v4);
+
+        // Execute leased refresh with `record_terminal_failures = false` so a
+        // rejected refresh token triggered while polling billing never writes
+        // `last_apply_error` and never disables still-valid inference tokens.
+        let refresh_result = self
+            .refresh_upstream_with_cancel(
+                upstream.clone(),
+                &lease_cancel,
+                Some(&lease_slot),
+                Some(&definite_no_rotation),
+                false,
+            )
+            .await;
+
+        let mut refreshed_ok = false;
+        let mut commit_or_refresh_error: Option<SchedulerError> = None;
+        match refresh_result {
+            Ok(RefreshOutcome::Refreshed(refreshed)) => {
+                match fenced_upstreams
+                    .complete_refresh(upstream.id, replica_id, refreshed.encrypted_tokens)
+                    .await
+                {
+                    Ok(updated) => {
+                        *upstream = updated;
+                        refreshed_ok = true;
+                        if let Err(error) = self
+                            .push_next_oauth_refresh_task(
+                                upstream.id,
+                                upstream.oauth_token_generation,
+                                refreshed.expires_at_unix_secs,
+                            )
+                            .await
+                        {
+                            tracing::warn!(
+                                upstream_id = %upstream.id,
+                                %error,
+                                "failed to schedule next oauth refresh after xAI auxiliary refresh"
+                            );
+                        }
+                    }
+                    Err(error) => commit_or_refresh_error = Some(error),
+                }
+            }
+            Ok(RefreshOutcome::NotRefreshable) => {}
+            Err(error) => commit_or_refresh_error = Some(error),
         }
-        if let Err(error) = result
-            && upstream.oauth_token_generation == generation
+
+        let observed_generation =
+            UpstreamStore::read_oauth_token_generation(self.storage.as_ref(), upstream.id)
+                .await
+                .ok()
+                .flatten();
+        let final_generation = observed_generation.unwrap_or(starting_generation);
+        let generation_advanced =
+            observed_generation.is_some_and(|current| current > starting_generation);
+
+        if let Some(active) = lease_slot.lock().await.take() {
+            if active.provider_exchange_started()
+                && !generation_advanced
+                && !definite_no_rotation.load(Ordering::SeqCst)
+            {
+                active.retire_without_release().await;
+            } else if let Err(error) = active.release(final_generation).await {
+                tracing::warn!(
+                    error = %error,
+                    upstream_id = %upstream.id,
+                    "failed to release xAI auxiliary oauth refresh lease"
+                );
+            }
+        }
+
+        if self.cancel.is_cancelled() {
+            return Err(SchedulerError::Job(
+                "xAI auxiliary refresh cancelled".to_owned(),
+            ));
+        }
+        if !refreshed_ok
+            && generation_advanced
+            && let Some(reloaded) = UpstreamStore::get_by_id(self.storage.as_ref(), upstream.id)
+                .await
+                .map_err(storage_scheduler_error)?
         {
-            return Err(SchedulerError::Job(error.to_string()));
+            *upstream = reloaded;
+            return Ok(true);
         }
-        Ok(true)
+        if let Some(error) = commit_or_refresh_error {
+            return Err(error);
+        }
+        Ok(refreshed_ok)
     }
 
     async fn poll_xai_subscription(
@@ -2321,14 +2441,40 @@ mod xai_unit_tests {
     #[tokio::test]
     async fn poll_xai_subscription_refreshes_once_on_401_and_never_marks_reconnect_required() {
         let billing_auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let token_refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let token_mode = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0 = ok, 1 = 400 invalid_grant
         let always_401 = Arc::new(AtomicBool::new(false));
         let app = axum::Router::new().fallback({
             let headers = billing_auth_headers.clone();
+            let token_calls = token_refresh_calls.clone();
+            let token_mode = token_mode.clone();
             let always_401 = always_401.clone();
             move |request: axum::extract::Request| {
                 let headers = headers.clone();
+                let token_calls = token_calls.clone();
+                let token_mode = token_mode.clone();
                 let always_401 = always_401.clone();
                 async move {
+                    if request.uri().path() == "/oauth/token" {
+                        token_calls.fetch_add(1, Ordering::SeqCst);
+                        if token_mode.load(Ordering::SeqCst) == 1 {
+                            return (
+                                http::StatusCode::BAD_REQUEST,
+                                axum::Json(json!({
+                                    "error": "invalid_grant",
+                                    "error_description": "refresh token revoked"
+                                })),
+                            );
+                        }
+                        return (
+                            http::StatusCode::OK,
+                            axum::Json(json!({
+                                "access_token": "refreshed-xai-access",
+                                "refresh_token": "next-xai-refresh-token",
+                                "expires_in": 3600
+                            })),
+                        );
+                    }
                     let auth = request
                         .headers()
                         .get(http::header::AUTHORIZATION)
@@ -2371,6 +2517,7 @@ mod xai_unit_tests {
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let token_endpoint = base.join("oauth/token").unwrap();
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
         let fixture = XaiFixture::new().await;
@@ -2378,47 +2525,59 @@ mod xai_unit_tests {
             .create_xai_upstream(base, "old-xai-access", "xai-refresh-token", false)
             .await;
 
-        let (obs, records) = fixture
-            .dispatch
-            .poll_usage_with_records(upstream.id)
-            .await
-            .expect("poll after 1x refresh");
-        assert!(matches!(
-            obs,
-            OAuthUsagePollObservation::Success {
-                affected_main_quota_published: true,
-                ..
-            }
-        ));
-        assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(
-            billing_auth_headers.lock().unwrap().as_slice(),
-            ["Bearer old-xai-access", "Bearer refreshed-xai-access"]
-        );
-        let monthly = records
-            .iter()
-            .find(|sample| sample.window == SubscriptionQuotaWindow::XaiMonthly)
-            .unwrap();
-        assert_eq!(monthly.utilization, Some(0.25));
+        crate::scheduler_dispatch::http::with_xai_test_token_endpoint(token_endpoint, async {
+            let (obs, records) = fixture
+                .dispatch
+                .poll_usage_with_records(upstream.id)
+                .await
+                .expect("poll after 1x refresh");
+            assert!(matches!(
+                obs,
+                OAuthUsagePollObservation::Success {
+                    affected_main_quota_published: true,
+                    ..
+                }
+            ));
+            assert_eq!(token_refresh_calls.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                billing_auth_headers.lock().unwrap().as_slice(),
+                ["Bearer old-xai-access", "Bearer refreshed-xai-access"]
+            );
+            let monthly = records
+                .iter()
+                .find(|sample| sample.window == SubscriptionQuotaWindow::XaiMonthly)
+                .unwrap();
+            assert_eq!(monthly.utilization, Some(0.25));
 
-        // Even if retry also returns 401 on auxiliary endpoints, never call record_reconnect_required.
-        always_401.store(true, Ordering::SeqCst);
-        let obs2 = fixture
-            .dispatch
-            .poll_usage(upstream.id, None)
-            .await
-            .expect("poll when retry also 401");
-        assert!(matches!(
-            obs2,
-            OAuthUsagePollObservation::StatusFailure { status: 401, .. }
-        ));
-        assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 2);
-        let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(stored.last_apply_error, None);
-        assert!(should_poll_oauth_usage(&stored));
+            // Terminal 400 invalid_grant from the token endpoint during a billing 401
+            // retry with an unexpired access token must NOT write `last_apply_error` or
+            // disable otherwise-working inference eligibility.
+            always_401.store(true, Ordering::SeqCst);
+            token_mode.store(1, Ordering::SeqCst);
+            let before = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+                .await
+                .unwrap()
+                .unwrap();
+            let obs2 = fixture
+                .dispatch
+                .poll_usage(upstream.id, None)
+                .await
+                .expect("poll when billing returns 401 and refresh returns terminal 400");
+            assert!(matches!(
+                obs2,
+                OAuthUsagePollObservation::StatusFailure { status: 401, .. }
+            ));
+            assert_eq!(token_refresh_calls.load(Ordering::SeqCst), 2);
+            let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(stored.last_apply_error, None);
+            assert_eq!(stored.oauth_token_generation, before.oauth_token_generation);
+            assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 0);
+            assert!(should_poll_oauth_usage(&stored));
+        })
+        .await;
 
         server.abort();
     }

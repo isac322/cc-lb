@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -189,7 +190,16 @@ pub fn select_trusted_xai_oauth_overlay_sources(
     upstreams: &[UpstreamRecord],
     aead: &AeadService,
 ) -> SelectedXaiOverlaySources {
+    select_trusted_xai_oauth_overlay_sources_from(upstreams, aead, 0)
+}
+
+fn select_trusted_xai_oauth_overlay_sources_from(
+    upstreams: &[UpstreamRecord],
+    aead: &AeadService,
+    rotation_offset: usize,
+) -> SelectedXaiOverlaySources {
     let mut selected = SelectedXaiOverlaySources::default();
+    let mut eligible: Vec<(&UpstreamRecord, String)> = Vec::new();
     for upstream in upstreams {
         if !upstream.enabled || upstream.kind != UpstreamKind::XaiOauth {
             continue;
@@ -215,6 +225,17 @@ pub fn select_trusted_xai_oauth_overlay_sources(
             }
         };
         selected.trusted_upstreams_seen = selected.trusted_upstreams_seen.saturating_add(1);
+        eligible.push((upstream, origin));
+    }
+    if eligible.is_empty() {
+        return selected;
+    }
+    let start = rotation_offset % eligible.len();
+    for (upstream, origin) in eligible
+        .iter()
+        .skip(start)
+        .chain(eligible.iter().take(start))
+    {
         let Some(credentials) = upstream.oauth_credentials.as_ref() else {
             selected.key_resolution_failures = selected.key_resolution_failures.saturating_add(1);
             tracing::warn!(
@@ -236,7 +257,7 @@ pub fn select_trusted_xai_oauth_overlay_sources(
                 }
                 selected.sources.push(XaiOverlaySource {
                     upstream_id: upstream.id,
-                    origin,
+                    origin: origin.clone(),
                     auth_kind: XaiOverlayAuthKind::Oauth,
                     api_key: Zeroizing::new(bundle.access_token),
                 });
@@ -274,6 +295,7 @@ pub struct XaiOverlayLoader {
     http: HttpClient,
     clock: ClockHandle,
     source: String,
+    oauth_rotation_cursor: AtomicUsize,
 }
 
 impl XaiOverlayLoader {
@@ -288,6 +310,7 @@ impl XaiOverlayLoader {
             http: build_http_client(),
             clock,
             source: XAI_PRICE_CATALOG_SOURCE.to_owned(),
+            oauth_rotation_cursor: AtomicUsize::new(0),
         }
     }
 
@@ -308,6 +331,7 @@ impl XaiOverlayLoader {
         upstreams: &[UpstreamRecord],
         aead: &AeadService,
     ) -> Result<Option<FetchedCatalog>, LoaderError> {
+        let oauth_offset = self.oauth_rotation_cursor.fetch_add(1, Ordering::Relaxed);
         let tier1 = select_trusted_xai_api_key_upstreams(upstreams, aead);
         if !tier1.sources.is_empty() {
             match self
@@ -317,7 +341,11 @@ impl XaiOverlayLoader {
                 Ok(Some(fetched)) => return Ok(Some(fetched)),
                 Ok(None) => {}
                 Err(tier1_err) => {
-                    let tier2 = select_trusted_xai_oauth_overlay_sources(upstreams, aead);
+                    let tier2 = select_trusted_xai_oauth_overlay_sources_from(
+                        upstreams,
+                        aead,
+                        oauth_offset,
+                    );
                     if !tier2.sources.is_empty()
                         && let Ok(Some(fetched)) = self
                             .fetch_and_fingerprint_from_sources(&tier2.sources)
@@ -330,7 +358,7 @@ impl XaiOverlayLoader {
             }
         }
 
-        let tier2 = select_trusted_xai_oauth_overlay_sources(upstreams, aead);
+        let tier2 = select_trusted_xai_oauth_overlay_sources_from(upstreams, aead, oauth_offset);
         if tier2.sources.is_empty() {
             if tier1.trusted_upstreams_seen > 0 && tier1.key_resolution_failures > 0 {
                 return Err(LoaderError::Validation(
@@ -907,7 +935,7 @@ mod tests {
                 default_none.clone(),
                 cli_proxy.clone(),
                 regional.clone(),
-                extra_fourth,
+                extra_fourth.clone(),
             ],
             &aead,
         );
@@ -922,6 +950,23 @@ mod tests {
         assert_eq!(selected.sources[1].origin, "https://api.x.ai");
         assert_eq!(selected.sources[2].upstream_id, regional.id);
         assert_eq!(selected.sources[2].origin, "https://us-east-1.api.x.ai");
+
+        // Rotating offset ensures a 4th OAuth upstream is visited across ticks.
+        let rotated = select_trusted_xai_oauth_overlay_sources_from(
+            &[
+                default_none,
+                cli_proxy,
+                regional.clone(),
+                extra_fourth.clone(),
+            ],
+            &aead,
+            1,
+        );
+        assert_eq!(
+            rotated.sources.len(),
+            MAX_XAI_OAUTH_OVERLAY_SOURCES_PER_TICK
+        );
+        assert_eq!(rotated.sources[2].upstream_id, extra_fourth.id);
     }
 
     #[tokio::test]
