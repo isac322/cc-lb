@@ -844,7 +844,7 @@ impl SchedulerDispatch {
             return Ok(OAuthUsagePollObservation::Skip);
         }
         if upstream.kind == UpstreamKind::XaiOauth {
-            return self.poll_xai_subscription(upstream).await;
+            return self.poll_xai_subscription(upstream, records_out).await;
         }
         let is_anthropic = upstream.kind == UpstreamKind::AnthropicOauth;
         let is_antigravity = upstream.kind == UpstreamKind::GeminiOauth
@@ -1032,24 +1032,121 @@ impl SchedulerDispatch {
         })
     }
 
+    async fn fetch_xai_subscription_with_cancel(
+        &self,
+        base_url: Option<&url::Url>,
+        access_token: &str,
+    ) -> SchedulerResult<XaiSubscriptionObservation> {
+        if self.cancel.is_cancelled() {
+            return Err(SchedulerError::Job(
+                "xAI subscription poll cancelled".to_owned(),
+            ));
+        }
+        tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                Err(SchedulerError::Job("xAI subscription poll cancelled".to_owned()))
+            }
+            observation = XaiSubscriptionObservation::fetch(base_url, access_token) => {
+                Ok(observation)
+            }
+        }
+    }
+
+    async fn try_refresh_xai_auxiliary_token(
+        &self,
+        upstream: &mut UpstreamRecord,
+    ) -> SchedulerResult<bool> {
+        if refresh_requires_reconnect(upstream.last_apply_error.as_deref()) {
+            return Ok(false);
+        }
+        let bundle = decrypt_bundle(upstream, self.aead.as_ref())?;
+        if bundle.never_refresh
+            || bundle.refresh_token.trim().is_empty()
+            || bundle
+                .refresh_token_expires_at_unix_secs
+                .is_some_and(|deadline| deadline <= unix_secs(self.clock.now()))
+        {
+            // Auxiliary endpoints have separate permissions; never mark reconnect required here.
+            return Ok(false);
+        }
+        let Some(lazy_refresher) = self.lazy_refresher.as_ref() else {
+            return Ok(false);
+        };
+        let generation = upstream.oauth_token_generation;
+        let result = tokio::select! {
+            biased;
+            _ = self.cancel.cancelled() => {
+                return Err(SchedulerError::Job("xAI auxiliary refresh cancelled".to_owned()));
+            }
+            result = lazy_refresher.refresh_one(upstream.id) => result,
+        };
+        if let Some(refreshed) = UpstreamStore::get_by_id(self.storage.as_ref(), upstream.id)
+            .await
+            .map_err(storage_scheduler_error)?
+        {
+            *upstream = refreshed;
+        }
+        if refresh_requires_reconnect(upstream.last_apply_error.as_deref()) {
+            return Ok(false);
+        }
+        if let Err(error) = result
+            && upstream.oauth_token_generation == generation
+        {
+            return Err(SchedulerError::Job(error.to_string()));
+        }
+        Ok(true)
+    }
+
     async fn poll_xai_subscription(
         &self,
-        upstream: UpstreamRecord,
+        mut upstream: UpstreamRecord,
+        records_out: Option<&mut Vec<SubscriptionQuotaSample>>,
     ) -> SchedulerResult<OAuthUsagePollObservation> {
         use http::StatusCode;
-        let bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
-        let observed_at = now_unix_millis(&*self.clock);
-        let observed_at_unix_secs = observed_at / 1_000;
+        let mut bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
+        let mut observed_at = now_unix_millis(&*self.clock);
+        let mut observed_at_unix_secs = observed_at / 1_000;
         if bundle.expires_at_unix_secs <= observed_at_unix_secs {
             return Ok(OAuthUsagePollObservation::Skip);
         }
         // Auxiliary endpoints and inference have different permissions.
         // Their failures affect the poll cursor, never credential eligibility.
-        let fence = self.capture_usage_poll_fence(&upstream).await?;
+        let mut fence = self.capture_usage_poll_fence(&upstream).await?;
         let poll_sequence = self.subscription_quota_cache.begin_poll();
-        let observation =
-            XaiSubscriptionObservation::fetch(upstream.base_url.as_ref(), &bundle.access_token)
-                .await;
+        let mut observation = self
+            .fetch_xai_subscription_with_cancel(upstream.base_url.as_ref(), &bundle.access_token)
+            .await?;
+        if matches!(
+            observation.billing_result(),
+            Err(FetchError::Status(StatusCode::UNAUTHORIZED))
+        ) {
+            match self.try_refresh_xai_auxiliary_token(&mut upstream).await {
+                Ok(true) => {
+                    bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
+                    fence = self.capture_usage_poll_fence(&upstream).await?;
+                    observed_at = now_unix_millis(&*self.clock);
+                    observed_at_unix_secs = observed_at / 1_000;
+                    observation = self
+                        .fetch_xai_subscription_with_cancel(
+                            upstream.base_url.as_ref(),
+                            &bundle.access_token,
+                        )
+                        .await?;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if self.cancel.is_cancelled() {
+                        return Err(error);
+                    }
+                    tracing::warn!(
+                        upstream_id = %upstream.id,
+                        %error,
+                        "xAI auxiliary usage force-refresh failed"
+                    );
+                }
+            }
+        }
         self.validate_usage_poll_fence(&upstream, &fence).await?;
         let previous = self
             .storage
@@ -1093,7 +1190,17 @@ impl SchedulerDispatch {
                     status: status.as_u16(),
                 });
             }
-            Err(FetchError::Transport | FetchError::InvalidBody) => {
+            Err(FetchError::InvalidBody) => {
+                tracing::warn!(
+                    upstream_id = %upstream.id,
+                    reason = "invalid_body",
+                    "xAI billing response returned invalid body"
+                );
+                return Ok(OAuthUsagePollObservation::NetworkFailure {
+                    observed_at_unix_secs,
+                });
+            }
+            Err(FetchError::Transport) => {
                 return Ok(OAuthUsagePollObservation::NetworkFailure {
                     observed_at_unix_secs,
                 });
@@ -1124,6 +1231,15 @@ impl SchedulerDispatch {
                 sample.sample_kind != cc_lb_storage_api::SubscriptionQuotaSampleKind::Absent
                     && (sample.utilization.is_some() || sample.status.is_some())
             });
+        } else if let Some(reason) = observation.sample_drop_reason() {
+            tracing::warn!(
+                upstream_id = %upstream.id,
+                reason,
+                "xAI billing period was present but produced no quota samples"
+            );
+        }
+        if let Some(out) = records_out {
+            *out = samples;
         }
         Ok(OAuthUsagePollObservation::Success {
             observed_at_unix_secs,
@@ -1763,3 +1879,641 @@ pub(super) fn should_poll_oauth_usage(upstream: &UpstreamRecord) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod xai_unit_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    use async_trait::async_trait;
+    use cc_lb_clock::{ClockHandle, SystemClock, TestClock};
+    use cc_lb_config::{AnthropicOAuthConfig, Config, SchedulerConfig, StorageConfig};
+    use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
+    use cc_lb_control::api_keys::key_store::KeyStore;
+    use cc_lb_control::api_keys::limit_engine::LimitEngine;
+    use cc_lb_control::api_keys::principal_view::PrincipalView;
+    use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder, RequestEventBus};
+    use cc_lb_domain::Upstream;
+    use cc_lb_engine::ApiKeyAwareSignerFactory;
+    use cc_lb_engine::cache_keepalive::{
+        DispatchOutcome, KeepaliveDispatchContext, KeepaliveDispatcher, RequestSnapshot,
+    };
+    use cc_lb_runtime_wasmtime::{HotEngineConfig, WasmtimeRuntime};
+    use cc_lb_storage_api::upstream::UpstreamCreate;
+    use cc_lb_storage_api::{MetaStore, StorageResult};
+    use cc_lb_upstream::{
+        RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError, SignerFactory,
+        SigningCapability, UpstreamError,
+    };
+    use serde_json::json;
+    use tempfile::TempDir;
+    use tracing::instrument::WithSubscriber as _;
+    use url::Url;
+
+    use crate::cache_keepalive_enqueuer::CacheKeepaliveTaskPusher;
+    use crate::dynamic_view_builder::Stores;
+    use crate::refresh::{
+        LazyRefreshClaim, LazyRefreshClaimGuard, LazyRefresher, LazyRefresherDeps,
+    };
+    use crate::scheduler_dispatch::{SchedulerDispatch, SchedulerDispatchDeps};
+    use crate::subscription_quota_cache::SubscriptionQuotaCache;
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0
+                .lock()
+                .expect("captured logs lock")
+                .extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct CompleteRefreshClaimGuard {
+        storage: Arc<dyn UpstreamStore>,
+        aead: Arc<AeadService>,
+        replacement_access_token: String,
+        calls: Arc<AtomicUsize>,
+    }
+
+    #[async_trait]
+    impl LazyRefreshClaimGuard for CompleteRefreshClaimGuard {
+        async fn begin_refresh(
+            &self,
+            upstream_id: Uuid,
+            _holder: &str,
+            _expires_at_unix_secs: u64,
+            now_unix_secs: u64,
+        ) -> StorageResult<LazyRefreshClaim> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let upstream = self
+                .storage
+                .get_by_id(upstream_id)
+                .await?
+                .expect("upstream exists for claim guard");
+            let mut bundle = upstream
+                .oauth_credentials
+                .as_ref()
+                .expect("oauth credentials exist")
+                .decrypt(self.aead.as_ref(), upstream_id.as_bytes())
+                .expect("decrypt oauth bundle");
+            bundle.access_token = self.replacement_access_token.clone();
+            bundle.expires_at_unix_secs = now_unix_secs + 3600;
+            let encrypted =
+                EncryptedOAuthTokens::encrypt(self.aead.as_ref(), &bundle, upstream_id.as_bytes())
+                    .expect("encrypt replacement oauth bundle");
+            self.storage
+                .complete_refresh(upstream_id, Uuid::new_v4(), encrypted)
+                .await?;
+            Ok(LazyRefreshClaim::Enqueued {
+                idempotency_key: format!("xai-poll-test-{upstream_id}"),
+            })
+        }
+
+        async fn complete_and_bump_generation(
+            &self,
+            _upstream_id: Uuid,
+            _holder: &str,
+            _generation: u64,
+        ) -> StorageResult<bool> {
+            Ok(true)
+        }
+
+        async fn release_if_holder(
+            &self,
+            _upstream_id: Uuid,
+            _holder: &str,
+        ) -> StorageResult<bool> {
+            Ok(true)
+        }
+    }
+
+    struct NoopKeepalivePusher;
+
+    #[async_trait]
+    impl CacheKeepaliveTaskPusher for NoopKeepalivePusher {
+        async fn push_cache_keepalive_task(
+            &self,
+            _task: SchedulerPushTask<AdaptiveJob>,
+        ) -> SchedulerResult<()> {
+            Ok(())
+        }
+    }
+
+    struct NoopKeepaliveDispatcher;
+
+    #[async_trait]
+    impl KeepaliveDispatcher for NoopKeepaliveDispatcher {
+        async fn dispatch(
+            &self,
+            _snapshot: &RequestSnapshot,
+            _context: KeepaliveDispatchContext,
+        ) -> DispatchOutcome {
+            DispatchOutcome::Error("unused in xai dispatch unit tests".to_owned())
+        }
+    }
+
+    struct StubSignerFactory;
+
+    impl ApiKeyAwareSignerFactory for StubSignerFactory {
+        fn with_router_choice(
+            &self,
+            _router_chosen_upstream_name: String,
+        ) -> Arc<dyn SignerFactory> {
+            Arc::new(StubSigner)
+        }
+    }
+
+    struct StubSigner;
+
+    #[async_trait]
+    impl SignerFactory for StubSigner {
+        async fn build(&self, _upstream: &Upstream) -> Result<Arc<dyn Signer>, SignerError> {
+            Ok(Arc::new(StubSigner))
+        }
+    }
+
+    #[async_trait]
+    impl Signer for StubSigner {
+        async fn sign(
+            &self,
+            shaped: ShapedRequest,
+            capability: &mut SigningCapability,
+        ) -> Result<SignedRequest, SignerError> {
+            Ok(SignedRequest::from_shaped(shaped, capability))
+        }
+
+        async fn on_unauthorized(&self, _err: &UpstreamError) -> RetryDecision {
+            RetryDecision::Fail
+        }
+    }
+
+    struct XaiFixture {
+        _dir: TempDir,
+        storage: Arc<cc_lb_storage_sqlite::SqliteStorage>,
+        aead: Arc<AeadService>,
+        dispatch: SchedulerDispatch,
+        refresh_calls: Arc<std::sync::atomic::AtomicUsize>,
+        _quota_rx: tokio::sync::mpsc::Receiver<SubscriptionQuotaSample>,
+    }
+
+    impl XaiFixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let sqlite_path = dir.path().join("cc-lb.sqlite");
+            let database_url = format!("sqlite://{}", sqlite_path.display());
+            let storage = Arc::new(
+                cc_lb_storage_sqlite::open_sqlite(&database_url, Arc::new(SystemClock))
+                    .await
+                    .expect("open sqlite"),
+            );
+            storage.initialize().await.expect("initialize sqlite");
+            let scheduler = crate::scheduler_factory::open_scheduler_storage(
+                &StorageConfig::Sqlite {
+                    path: sqlite_path.clone(),
+                },
+                &SchedulerConfig::default(),
+                Arc::new(SystemClock),
+            )
+            .await
+            .expect("open scheduler storage");
+            let storage_dyn: Arc<dyn Storage> = storage.clone();
+            let aead = Arc::new(AeadService::from_master_key([9; 32]));
+            let test_clock = Arc::new(TestClock::new_at_secs(1_700_000_000));
+            let clock: ClockHandle = test_clock.clone();
+            let oauth_cfg = Arc::new(AnthropicOAuthConfig {
+                client_id: "test-client".to_owned(),
+                auth_url: Url::parse("http://127.0.0.1/oauth/authorize").expect("auth url"),
+                token_url: Url::parse("http://127.0.0.1/oauth/token").expect("token url"),
+                redirect_uri: Url::parse("http://127.0.0.1/callback").expect("redirect url"),
+                scopes: vec!["messages".to_owned()],
+            });
+            let stores = Arc::new(Stores {
+                upstreams: storage.clone(),
+                vertex_state: Arc::new(crate::dynamic_view_builder::VertexState::new(
+                    storage.clone(),
+                )),
+                principals: storage.clone(),
+                plugin_registry: storage.clone(),
+                upstream_rate_limits: storage.clone(),
+                upstream_subscription_quotas: storage.clone(),
+                upstream_subscription_metadata: storage.clone(),
+                organization_metadata: storage.clone(),
+                plan_tiers: storage.clone(),
+                prompt_cache_observations: storage.clone(),
+                anthropic_compatibility_kv: storage.clone(),
+                audit: Some(storage_dyn.clone()),
+                federation: None,
+            });
+            let refresh_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let claim_guard = Arc::new(CompleteRefreshClaimGuard {
+                storage: storage.clone(),
+                aead: aead.clone(),
+                replacement_access_token: "refreshed-xai-access".to_owned(),
+                calls: refresh_calls.clone(),
+            });
+            let lazy_refresher = Arc::new(LazyRefresher::new_with_claim_guard(
+                LazyRefresherDeps {
+                    google_config: Default::default(),
+                    stores: stores.clone(),
+                    aead: aead.clone(),
+                    oauth_cfg: oauth_cfg.clone(),
+                    clock: clock.clone(),
+                },
+                Uuid::new_v4(),
+                None,
+                CancellationToken::new(),
+                claim_guard,
+                scheduler.backend.clone(),
+            ));
+            let dynamic_view = Arc::new(DynamicViewHolder::new(
+                DynamicViewBuilder::new(0)
+                    .signer_factory(Arc::new(StubSignerFactory))
+                    .principal_view(Arc::new(PrincipalView::from_db(&[], HashMap::new())))
+                    .build(),
+            ));
+            let (subscription_quota_sink, quota_rx) = cc_lb_engine::SubscriptionQuotaSink::new();
+            let dispatch = SchedulerDispatch::new(SchedulerDispatchDeps {
+                backend: scheduler.backend.clone(),
+                cache_keepalive_pusher: Arc::new(NoopKeepalivePusher),
+                config: Config::default(),
+                storage: storage_dyn,
+                stores,
+                aead: aead.clone(),
+                oauth_cfg,
+                runtime: Arc::new(
+                    WasmtimeRuntime::new(HotEngineConfig::default()).expect("wasmtime runtime"),
+                ),
+                data_dir: dir.path().to_path_buf(),
+                lazy_refresher: Some(lazy_refresher),
+                subscription_quota_sink,
+                subscription_quota_cache: Arc::new(SubscriptionQuotaCache::new()),
+                cancel: CancellationToken::new(),
+                replica_id: Some(Uuid::new_v4()),
+                price_catalog: cc_lb_pricing::global_catalog().clone(),
+                key_store: Arc::new(KeyStore::new(storage.clone())),
+                limit_engine: LimitEngine::new(
+                    Arc::new(KeyConcurrencyManager::new()),
+                    clock.clone(),
+                ),
+                dynamic_view,
+                keepalive_dispatcher: Arc::new(NoopKeepaliveDispatcher),
+                event_bus: Arc::new(cc_lb_control::InMemoryBus::new()) as Arc<dyn RequestEventBus>,
+                clock,
+                anthropic_org_api: cc_lb_control::anthropic_api_key::AnthropicOrgApi::production()
+                    .expect("production Anthropic origin parses"),
+                openai_org_api: cc_lb_control::openai_org_api::OpenAiOrgApi::production()
+                    .expect("production OpenAI origin parses"),
+            });
+            Self {
+                _dir: dir,
+                storage,
+                aead,
+                dispatch,
+                refresh_calls,
+                _quota_rx: quota_rx,
+            }
+        }
+
+        async fn create_xai_upstream(
+            &self,
+            base: Url,
+            access_token: &str,
+            refresh_token: &str,
+            never_refresh: bool,
+        ) -> UpstreamRecord {
+            let id = Uuid::new_v4();
+            let bundle = OAuthTokenBundle {
+                access_token: access_token.to_owned(),
+                refresh_token: refresh_token.to_owned(),
+                expires_at_unix_secs: 1_900_000_000,
+                refresh_token_expires_at_unix_secs: None,
+                account_id: Some("xai-subject".to_owned()),
+                project_id: None,
+                oauth_profile: GeminiOAuthProfile::default(),
+                scopes: Vec::new(),
+                never_refresh,
+            };
+            let tokens = EncryptedOAuthTokens::encrypt(self.aead.as_ref(), &bundle, id.as_bytes())
+                .expect("encrypt xai credential");
+            UpstreamStore::create(
+                self.storage.as_ref(),
+                UpstreamCreate {
+                    vertex: None,
+                    vertex_credential_type: None,
+                    vertex_quota_project_id: None,
+                    id,
+                    name: format!("xai-unit-{id}"),
+                    kind: UpstreamKind::XaiOauth,
+                    base_url: Some(base),
+                    api_key_ciphertext: None,
+                    oauth_tokens: Some(cc_lb_storage_api::OAuthTokensCreate {
+                        tokens,
+                        never_refresh,
+                    }),
+                    warmup_enabled: false,
+                    warmup_dialect_plugin: None,
+                    workspace_id: None,
+                    api_key_access: None,
+                },
+            )
+            .await
+            .expect("create xai upstream")
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_usage_with_records_populates_xai_records_when_credit_usage_percent_omitted() {
+        let app = axum::Router::new().fallback(|request: axum::extract::Request| async move {
+            let body = match request.uri().path_and_query().expect("target").as_str() {
+                "/v1/settings" => json!({"subscription_tier_display": "SuperGrok Plus"}),
+                "/v1/user?include=subscription" => json!({"subscriptionTier": "SuperGrokPlus"}),
+                "/v1/billing?format=credits" => json!({
+                    "config": {
+                        "currentPeriod": {
+                            "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                            "end": "2026-12-04T22:32:08.993+00:00"
+                        }
+                    }
+                }),
+                _ => {
+                    return (
+                        http::StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::Value::Null),
+                    );
+                }
+            };
+            (http::StatusCode::OK, axum::Json(body))
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let fixture = XaiFixture::new().await;
+        let upstream = fixture
+            .create_xai_upstream(base, "xai-access-secret-1", "", true)
+            .await;
+
+        let (observation, records) = fixture
+            .dispatch
+            .poll_usage_with_records(upstream.id)
+            .await
+            .expect("poll_usage_with_records");
+        assert!(matches!(
+            observation,
+            OAuthUsagePollObservation::Success {
+                affected_main_quota_published: true,
+                ..
+            }
+        ));
+        assert_eq!(records.len(), 2);
+        let weekly = records
+            .iter()
+            .find(|sample| sample.window == SubscriptionQuotaWindow::XaiWeekly)
+            .expect("xai_weekly sample");
+        assert_eq!(weekly.utilization, Some(0.0));
+        assert_eq!(weekly.resets_at_unix_secs, Some(1_796_423_528));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn poll_xai_subscription_respects_cancellation_token() {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let entered_tx = entered.clone();
+        let app = axum::Router::new().fallback(move || {
+            let entered_tx = entered_tx.clone();
+            async move {
+                entered_tx.notify_waiters();
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                (http::StatusCode::OK, axum::Json(json!({})))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let fixture = XaiFixture::new().await;
+        let upstream = fixture
+            .create_xai_upstream(base, "xai-access-secret-cancel", "", true)
+            .await;
+
+        let cancel = fixture.dispatch.cancel.clone();
+        tokio::spawn(async move {
+            entered.notified().await;
+            cancel.cancel();
+        });
+        let result = fixture.dispatch.poll_usage(upstream.id, None).await;
+        assert!(
+            result.is_err(),
+            "expected cancellation error, got {result:?}"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn poll_xai_subscription_refreshes_once_on_401_and_never_marks_reconnect_required() {
+        let billing_auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+        let always_401 = Arc::new(AtomicBool::new(false));
+        let app = axum::Router::new().fallback({
+            let headers = billing_auth_headers.clone();
+            let always_401 = always_401.clone();
+            move |request: axum::extract::Request| {
+                let headers = headers.clone();
+                let always_401 = always_401.clone();
+                async move {
+                    let auth = request
+                        .headers()
+                        .get(http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default()
+                        .to_owned();
+                    if request.uri().path() == "/v1/billing" {
+                        headers.lock().unwrap().push(auth.clone());
+                    }
+                    if always_401.load(Ordering::SeqCst) || auth == "Bearer old-xai-access" {
+                        return (
+                            http::StatusCode::UNAUTHORIZED,
+                            axum::Json(serde_json::Value::Null),
+                        );
+                    }
+                    let body = match request.uri().path_and_query().expect("target").as_str() {
+                        "/v1/settings" => json!({"subscription_tier_display": "SuperGrok Plus"}),
+                        "/v1/user?include=subscription" => {
+                            json!({"subscriptionTier": "SuperGrokPlus"})
+                        }
+                        "/v1/billing?format=credits" => json!({
+                            "config": {
+                                "creditUsagePercent": 25.0,
+                                "currentPeriod": {
+                                    "type": "USAGE_PERIOD_TYPE_MONTHLY",
+                                    "end": "2026-12-04T22:32:08.993+00:00"
+                                }
+                            }
+                        }),
+                        _ => {
+                            return (
+                                http::StatusCode::NOT_FOUND,
+                                axum::Json(serde_json::Value::Null),
+                            );
+                        }
+                    };
+                    (http::StatusCode::OK, axum::Json(body))
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let fixture = XaiFixture::new().await;
+        let upstream = fixture
+            .create_xai_upstream(base, "old-xai-access", "xai-refresh-token", false)
+            .await;
+
+        let (obs, records) = fixture
+            .dispatch
+            .poll_usage_with_records(upstream.id)
+            .await
+            .expect("poll after 1x refresh");
+        assert!(matches!(
+            obs,
+            OAuthUsagePollObservation::Success {
+                affected_main_quota_published: true,
+                ..
+            }
+        ));
+        assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            billing_auth_headers.lock().unwrap().as_slice(),
+            ["Bearer old-xai-access", "Bearer refreshed-xai-access"]
+        );
+        let monthly = records
+            .iter()
+            .find(|sample| sample.window == SubscriptionQuotaWindow::XaiMonthly)
+            .unwrap();
+        assert_eq!(monthly.utilization, Some(0.25));
+
+        // Even if retry also returns 401 on auxiliary endpoints, never call record_reconnect_required.
+        always_401.store(true, Ordering::SeqCst);
+        let obs2 = fixture
+            .dispatch
+            .poll_usage(upstream.id, None)
+            .await
+            .expect("poll when retry also 401");
+        assert!(matches!(
+            obs2,
+            OAuthUsagePollObservation::StatusFailure { status: 401, .. }
+        ));
+        assert_eq!(fixture.refresh_calls.load(Ordering::SeqCst), 2);
+        let stored = UpstreamStore::get_by_id(fixture.storage.as_ref(), upstream.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.last_apply_error, None);
+        assert!(should_poll_oauth_usage(&stored));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn poll_xai_subscription_warns_on_invalid_body_and_dropped_period_without_secrets() {
+        let billing_body = Arc::new(Mutex::new("not-json".to_owned()));
+        let app = axum::Router::new().fallback({
+            let billing_body = billing_body.clone();
+            move |request: axum::extract::Request| {
+                let billing_body = billing_body.clone();
+                async move {
+                    if request.uri().path() == "/v1/billing" {
+                        return (
+                            http::StatusCode::OK,
+                            [("content-type", "application/json")],
+                            billing_body.lock().unwrap().clone(),
+                        );
+                    }
+                    (
+                        http::StatusCode::OK,
+                        [("content-type", "application/json")],
+                        "{}".to_owned(),
+                    )
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let fixture = XaiFixture::new().await;
+        let secret_token = "xai-access-secret-never-log-me";
+        let upstream = fixture
+            .create_xai_upstream(base, secret_token, "", true)
+            .await;
+
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let obs = fixture
+            .dispatch
+            .poll_usage(upstream.id, None)
+            .with_subscriber(subscriber)
+            .await
+            .unwrap();
+        assert!(matches!(
+            obs,
+            OAuthUsagePollObservation::NetworkFailure { .. }
+        ));
+        let invalid_log = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(invalid_log.contains(&upstream.id.to_string()));
+        assert!(invalid_log.contains("invalid_body"));
+        assert!(!invalid_log.contains(secret_token));
+
+        *billing_body.lock().unwrap() = json!({
+            "config": {
+                "creditUsagePercent": null,
+                "currentPeriod": {
+                    "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                    "end": "2026-12-04T22:32:08.993+00:00"
+                }
+            }
+        })
+        .to_string();
+        let logs2 = CapturedLogs::default();
+        let writer2 = logs2.clone();
+        let subscriber2 = tracing_subscriber::fmt()
+            .with_writer(move || writer2.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let (obs2, records2) = fixture
+            .dispatch
+            .poll_usage_with_records(upstream.id)
+            .with_subscriber(subscriber2)
+            .await
+            .unwrap();
+        assert!(matches!(
+            obs2,
+            OAuthUsagePollObservation::Success {
+                affected_main_quota_published: false,
+                ..
+            }
+        ));
+        assert!(records2.is_empty());
+        let drop_log = String::from_utf8(logs2.0.lock().unwrap().clone()).unwrap();
+        assert!(drop_log.contains(&upstream.id.to_string()));
+        assert!(drop_log.contains("null_credit_usage_percent"));
+        assert!(!drop_log.contains(secret_token));
+
+        server.abort();
+    }
+}

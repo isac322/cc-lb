@@ -26,9 +26,20 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         "/v1/messages" => Some("/v1/messages"),
         "/v1/messages/count_tokens" => Some("/v1/messages/count_tokens"),
         "/v1/responses" => Some("/v1/responses"),
+        "/v1/responses/compact" => Some("/v1/responses/compact"),
+        "/v1/chat/completions" => Some("/v1/chat/completions"),
+        "/v1/images/generations" => Some("/v1/images/generations"),
+        "/v1/images/edits" => Some("/v1/images/edits"),
+        "/v1/image-generation-models" => Some("/v1/image-generation-models"),
+        "/v1/videos/generations" => Some("/v1/videos/generations"),
+        "/v1/tts" => Some("/v1/tts"),
         "/v1/models" => Some("/v1/models"),
         "/v1/files" => Some("/v1/files"),
         _ if path.starts_with("/v1/models/") => Some("/v1/models/{id}"),
+        _ if path.starts_with("/v1/image-generation-models/") => {
+            Some("/v1/image-generation-models/{id}")
+        }
+        _ if path.starts_with("/v1/videos/") => Some("/v1/videos/{id}"),
         _ if path.starts_with("/v1/files/") && path.ends_with("/content") => {
             Some("/v1/files/{id}/content")
         }
@@ -662,6 +673,32 @@ pub(super) async fn proxy_timeout_middleware(
                     },
                 ));
             response
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::proxy_route_template;
+
+    #[test]
+    fn proxy_route_template_maps_xai_and_openai_routes_with_low_cardinality() {
+        for (path, expected) in [
+            ("/v1/chat/completions", "/v1/chat/completions"),
+            ("/v1/responses/compact", "/v1/responses/compact"),
+            ("/v1/images/generations", "/v1/images/generations"),
+            ("/v1/images/edits", "/v1/images/edits"),
+            ("/v1/image-generation-models", "/v1/image-generation-models"),
+            (
+                "/v1/image-generation-models/grok-imagine-image",
+                "/v1/image-generation-models/{id}",
+            ),
+            ("/v1/videos/generations", "/v1/videos/generations"),
+            ("/v1/videos/req_12345", "/v1/videos/{id}"),
+            ("/v1/tts", "/v1/tts"),
+            ("/v1/unknown/endpoint", "/v1/{*path}"),
+        ] {
+            assert_eq!(proxy_route_template(path), Some(expected), "path={path}");
         }
     }
 }

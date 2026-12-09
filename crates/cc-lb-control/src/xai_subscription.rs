@@ -97,10 +97,36 @@ struct Billing {
     config: Option<BillingConfig>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum CreditUsagePercent {
+    #[default]
+    Missing,
+    Null,
+    Invalid,
+    Value(f64),
+}
+
+impl<'de> Deserialize<'de> for CreditUsagePercent {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match serde_json::Value::deserialize(deserializer)? {
+            serde_json::Value::Null => Ok(Self::Null),
+            serde_json::Value::Number(number) => match number.as_f64() {
+                Some(value) => Ok(Self::Value(value)),
+                None => Ok(Self::Invalid),
+            },
+            _ => Ok(Self::Invalid),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BillingConfig {
-    credit_usage_percent: Option<f64>,
+    #[serde(default)]
+    credit_usage_percent: CreditUsagePercent,
     current_period: Option<Period>,
     prepaid_balance: Option<Cents>,
     on_demand_used: Option<Cents>,
@@ -145,15 +171,17 @@ impl BillingConfig {
         (balances != XaiCreditBalances::default()).then_some(balances)
     }
 
-    fn samples(&self, upstream_id: Uuid, observed_at: u64) -> Vec<SubscriptionQuotaSample> {
+    fn resolve_sample_input(
+        &self,
+    ) -> Result<(SubscriptionQuotaWindow, u64, f64), Option<&'static str>> {
         use SubscriptionQuotaWindow as Window;
         let Some(period) = &self.current_period else {
-            return Vec::new();
+            return Err(None);
         };
         let active_window = match period.kind.as_deref() {
             Some("USAGE_PERIOD_TYPE_WEEKLY") => Window::XaiWeekly,
             Some("USAGE_PERIOD_TYPE_MONTHLY") => Window::XaiMonthly,
-            _ => return Vec::new(),
+            _ => return Err(Some("invalid_period_type")),
         };
         let Some(reset_at) = period
             .end
@@ -161,10 +189,30 @@ impl BillingConfig {
             .and_then(|time| chrono::DateTime::parse_from_rfc3339(time).ok())
             .and_then(|time| u64::try_from(time.timestamp()).ok())
         else {
-            return Vec::new();
+            return Err(Some("invalid_period_end"));
         };
-        let fraction = |percent: f64| (0.0..=100.0).contains(&percent).then_some(percent / 100.0);
-        let Some(total) = self.credit_usage_percent.and_then(fraction) else {
+        let total = match self.credit_usage_percent {
+            // Proto3 omits default 0.0 when no credits have been consumed yet.
+            CreditUsagePercent::Missing => 0.0,
+            CreditUsagePercent::Null => return Err(Some("null_credit_usage_percent")),
+            CreditUsagePercent::Invalid => return Err(Some("invalid_credit_usage_percent")),
+            CreditUsagePercent::Value(percent) => {
+                if percent.is_finite() && percent >= 0.0 {
+                    (percent / 100.0).min(1.0)
+                } else {
+                    return Err(Some("invalid_credit_usage_percent"));
+                }
+            }
+        };
+        Ok((active_window, reset_at, total))
+    }
+
+    fn sample_drop_reason(&self) -> Option<&'static str> {
+        self.resolve_sample_input().err().flatten()
+    }
+
+    fn samples(&self, upstream_id: Uuid, observed_at: u64) -> Vec<SubscriptionQuotaSample> {
+        let Ok((active_window, reset_at, total)) = self.resolve_sample_input() else {
             return Vec::new();
         };
         XAI_QUOTA_WINDOWS
@@ -246,6 +294,14 @@ impl XaiSubscriptionObservation {
             .and_then(|billing| billing.config.as_ref())
             .map(|config| config.samples(upstream_id, observed_at))
             .unwrap_or_default()
+    }
+
+    pub fn sample_drop_reason(&self) -> Option<&'static str> {
+        self.billing
+            .as_ref()
+            .ok()
+            .and_then(|billing| billing.config.as_ref())
+            .and_then(BillingConfig::sample_drop_reason)
     }
 
     pub fn metadata_record(
@@ -487,5 +543,148 @@ mod tests {
             failure.metadata_record(Uuid::nil(), 1, claims, Some(&stored), 20);
         assert_eq!(current, identity);
         assert_eq!(retained, stored);
+    }
+
+    #[test]
+    fn billing_treats_omitted_credit_usage_percent_with_valid_period_as_zero() {
+        let config: BillingConfig = serde_json::from_value(json!({
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                "end": "2026-12-04T22:32:08.993+00:00"
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.sample_drop_reason(), None);
+        let samples = config.samples(Uuid::nil(), 1);
+        assert_eq!(samples.len(), 2);
+        let weekly = samples
+            .iter()
+            .find(|sample| sample.window == SubscriptionQuotaWindow::XaiWeekly)
+            .unwrap();
+        assert_eq!(weekly.sample_kind, SubscriptionQuotaSampleKind::Sample);
+        assert_eq!(weekly.utilization, Some(0.0));
+        assert_eq!(weekly.resets_at_unix_secs, Some(1_796_423_528));
+        let monthly = samples
+            .iter()
+            .find(|sample| sample.window == SubscriptionQuotaWindow::XaiMonthly)
+            .unwrap();
+        assert_eq!(monthly.sample_kind, SubscriptionQuotaSampleKind::Absent);
+        assert_eq!(monthly.utilization, None);
+
+        for empty in [
+            json!({}),
+            json!({"config": {}}),
+            json!({"config": {"currentPeriod": null}}),
+        ] {
+            let obs = XaiSubscriptionObservation {
+                settings: Err(FetchError::Transport),
+                user: Err(FetchError::Transport),
+                billing: Ok(serde_json::from_value(empty).unwrap()),
+            };
+            assert!(obs.quota_samples(Uuid::nil(), 1).is_empty());
+            assert_eq!(obs.sample_drop_reason(), None);
+        }
+    }
+
+    #[test]
+    fn billing_refuses_explicit_null_and_invalid_credit_usage_percent() {
+        let valid_period = json!({
+            "type": "USAGE_PERIOD_TYPE_WEEKLY",
+            "end": "2026-12-04T22:32:08.993+00:00"
+        });
+        let null_config: BillingConfig = serde_json::from_value(json!({
+            "creditUsagePercent": null,
+            "currentPeriod": valid_period,
+        }))
+        .unwrap();
+        assert!(null_config.samples(Uuid::nil(), 1).is_empty());
+        assert_eq!(
+            null_config.sample_drop_reason(),
+            Some("null_credit_usage_percent")
+        );
+
+        for invalid in [json!("14.0"), json!(-0.1), json!(true), json!({})] {
+            let config: BillingConfig = serde_json::from_value(json!({
+                "creditUsagePercent": invalid,
+                "currentPeriod": valid_period,
+            }))
+            .unwrap();
+            assert!(config.samples(Uuid::nil(), 1).is_empty());
+            assert_eq!(
+                config.sample_drop_reason(),
+                Some("invalid_credit_usage_percent")
+            );
+        }
+
+        for non_finite in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -5.0] {
+            let config = BillingConfig {
+                credit_usage_percent: CreditUsagePercent::Value(non_finite),
+                current_period: Some(Period {
+                    kind: Some("USAGE_PERIOD_TYPE_WEEKLY".to_owned()),
+                    end: Some("2026-12-04T22:32:08.993+00:00".to_owned()),
+                }),
+                prepaid_balance: None,
+                on_demand_used: None,
+                on_demand_cap: None,
+            };
+            assert!(config.samples(Uuid::nil(), 1).is_empty());
+            assert_eq!(
+                config.sample_drop_reason(),
+                Some("invalid_credit_usage_percent")
+            );
+        }
+    }
+
+    #[test]
+    fn billing_clamps_overage_credit_usage_percent_above_100() {
+        let config: BillingConfig = serde_json::from_value(json!({
+            "creditUsagePercent": 105.0,
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_MONTHLY",
+                "end": "2026-12-04T22:32:08.993+00:00"
+            }
+        }))
+        .unwrap();
+        assert_eq!(config.sample_drop_reason(), None);
+        let samples = config.samples(Uuid::nil(), 1);
+        let monthly = samples
+            .iter()
+            .find(|sample| sample.window == SubscriptionQuotaWindow::XaiMonthly)
+            .unwrap();
+        assert_eq!(monthly.utilization, Some(1.0));
+        assert_eq!(monthly.resets_at_unix_secs, Some(1_796_423_528));
+    }
+
+    #[test]
+    fn billing_distinguishes_missing_period_from_unusable_period() {
+        let missing_period: BillingConfig = serde_json::from_value(json!({
+            "creditUsagePercent": 10.0,
+        }))
+        .unwrap();
+        assert!(missing_period.samples(Uuid::nil(), 1).is_empty());
+        assert_eq!(missing_period.sample_drop_reason(), None);
+
+        let invalid_type: BillingConfig = serde_json::from_value(json!({
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_UNKNOWN",
+                "end": "2026-12-04T22:32:08.993+00:00"
+            }
+        }))
+        .unwrap();
+        assert!(invalid_type.samples(Uuid::nil(), 1).is_empty());
+        assert_eq!(
+            invalid_type.sample_drop_reason(),
+            Some("invalid_period_type")
+        );
+
+        let invalid_end: BillingConfig = serde_json::from_value(json!({
+            "currentPeriod": {
+                "type": "USAGE_PERIOD_TYPE_WEEKLY",
+                "end": "not-an-rfc3339-timestamp"
+            }
+        }))
+        .unwrap();
+        assert!(invalid_end.samples(Uuid::nil(), 1).is_empty());
+        assert_eq!(invalid_end.sample_drop_reason(), Some("invalid_period_end"));
     }
 }
