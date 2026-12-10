@@ -134,6 +134,26 @@ describe('deriveCouponNudge', () => {
       NOW,
     );
     expect(stale.kind).toBe('quiet');
+
+    // Weekly grants fall back to cedar_ember.weekly_resets_at unless 7d is absent.
+    const weeklyFallback = deriveCouponNudge(
+      ember([grant({ clears: ['7d'], ends_at: beforeResetIso })], {
+        weekly_resets_at: new Date(NOW + 5 * 24 * HOUR).toISOString(),
+      }),
+      [],
+      NOW,
+    );
+    expect(weeklyFallback.kind).toBe('expiry');
+    expect(weeklyFallback.label).toBe('Expires before reset');
+
+    const absentWeekly = deriveCouponNudge(
+      ember([grant({ clears: ['7d'], ends_at: beforeResetIso })], {
+        weekly_resets_at: new Date(NOW + 5 * 24 * HOUR).toISOString(),
+      }),
+      [window({ window: '7d', state: 'absent', resets_at_unix_secs: null })],
+      NOW,
+    );
+    expect(absentWeekly.kind).toBe('quiet');
   });
 
   it('suppresses usability while the account is on cooldown', () => {

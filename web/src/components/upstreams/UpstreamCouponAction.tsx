@@ -12,7 +12,6 @@ interface Props {
   inventory?: CouponInventory;
   loading?: boolean;
   nudge?: CouponNudge | null;
-  nowMs?: number;
 }
 
 /** One table-level owner survives row reordering and collapsed-list changes. */

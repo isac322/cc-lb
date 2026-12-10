@@ -122,10 +122,15 @@ function grantCoveredWindowResetsMs(
     const w =
       byWindow.get(name) ??
       (name === '7d_overage_included' ? byWindow.get('7d_fable') : undefined);
-    if (w?.state === 'fresh' && w.resets_at_unix_secs != null) {
+    if (
+      w?.state === 'fresh' &&
+      w.resets_at_unix_secs != null &&
+      Number.isFinite(w.resets_at_unix_secs)
+    ) {
       const ms = w.resets_at_unix_secs * 1000;
       if (ms > nowMs) resets.push(ms);
     } else if (
+      w?.state !== 'absent' &&
       name.startsWith('7d') &&
       weeklyFallbackMs != null &&
       weeklyFallbackMs > nowMs

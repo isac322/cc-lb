@@ -604,8 +604,8 @@ export function LimitResetAction({
       : null;
   // Inventory loading must not disable access to recorded activity.
   const buttonLabel = pendingView ? 'Reset not confirmed' : 'Reset quota';
-  // Expiry rides beside the button whenever a usable grant ends inside the
-  // notice window — including while a limit recommendation owns the tone.
+  // Expiry rides beside the button whenever a usable grant is at risk of
+  // expiring unused (inside 24h or on/before the next natural reset).
   const expiryLabel =
     nudge?.expiresSoonAt != null
       ? `Expires ${formatWait(nudge.expiresSoonAt - nowMs)}`
