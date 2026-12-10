@@ -87,7 +87,7 @@ describe('exact coupon scope and usage', () => {
       '100% used · coupon snapshot',
     );
     expect(status.at_limit).toBe(false);
-    expect(deriveCouponNudge(status, [quota('7d', 1)], NOW).kind).toBe('limit');
+    expect(deriveCouponNudge(status, [quota('7d', 1)], NOW).kind).toBe('quiet');
   });
 
   it('keeps each mixed target reading instead of deriving account-wide advice', () => {

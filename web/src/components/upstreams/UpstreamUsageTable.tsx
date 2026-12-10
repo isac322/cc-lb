@@ -1179,7 +1179,6 @@ function UpstreamUsageRows({
                     inventory={couponInventoryForRow}
                     loading={data.couponsLoading}
                     nudge={couponNudge}
-                    nowMs={nowMs}
                     onClick={(trigger) => onCouponClick(row, trigger)}
                   />
                 </div>

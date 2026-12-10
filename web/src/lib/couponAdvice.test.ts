@@ -155,11 +155,7 @@ const matrix: [string, () => CouponAdviceInput, string][] = [
   ['empty', () => scenario({ used: 0 }), 'nothing_to_restore'],
   ['reset-soon', () => scenario({ used: 100, resetIn: 8 * 60 }), 'wait'],
   ['below-pace', () => scenario(), 'save'],
-  [
-    'useful-now',
-    () => scenario({ used: 100, resetIn: 3 * HOUR }),
-    'useful_now',
-  ],
+  ['useful-now', () => scenario({ used: 100, resetIn: 3 * HOUR }), 'none'],
   ['expires-first', () => scenario({ expiresIn: 20 * 60 }), 'expiry'],
   ['stale', () => scenario({ state: 'stale' }), 'unknown'],
   [
@@ -172,12 +168,12 @@ const matrix: [string, () => CouponAdviceInput, string][] = [
         coupon: { type: 'full', clears: ['5h', '7d'] },
         extra: [quota('7d', 90, 4 * DAY)],
       }),
-    'useful_now',
+    'none',
   ],
   [
     'expiry-before-soon',
     () => scenario({ used: 100, resetIn: 8 * 60, expiresIn: 4 * 60 }),
-    'useful_now',
+    'expiry',
   ],
   [
     'empty-expiring',
@@ -191,11 +187,11 @@ const matrix: [string, () => CouponAdviceInput, string][] = [
     'scope',
   ],
   ['fable-zero-bucket-on-full-weekly', () => fable(), 'scope'],
-  ['fable-five-hour', () => fable({ fiveHour: true }), 'useful_now'],
+  ['fable-five-hour', () => fable({ fiveHour: true }), 'none'],
   [
     'fable-unblocks-weekly',
     () => fable({ weeklyUsed: 100, fableUsed: 41 }),
-    'useful_now',
+    'none',
   ],
   [
     'fable-nothing-to-restore',
@@ -282,10 +278,10 @@ describe('coupon advice scenario matrix', () => {
       deriveCouponAdvice(scenario({ used: 100, resetIn: HOUR }))?.kind,
     ).toBe('wait');
     expect(
-      deriveCouponAdvice(scenario({ used: 100, resetIn: HOUR + 1 }))?.kind,
-    ).toBe('useful_now');
+      deriveCouponAdvice(scenario({ used: 100, resetIn: HOUR + 1 })),
+    ).toBeNull();
     expect(deriveCouponAdvice(scenario({ used: 100, resetIn: 0 }))?.kind).toBe(
-      'useful_now',
+      'unknown',
     );
   });
 
@@ -298,7 +294,7 @@ describe('coupon advice scenario matrix', () => {
     const advice = deriveCouponAdvice(
       scenario({ used: 100, resetIn: 8 * 60, expiresIn: 8 * 60 }),
     );
-    expect(advice?.kind).toBe('useful_now');
+    expect(advice?.kind).toBe('expiry');
     expect(advice?.message).toContain('expires');
     expect(deriveCouponAdvice(scenario({ expiresIn: 2 * HOUR }))?.kind).toBe(
       'expiry',
@@ -322,7 +318,7 @@ describe('coupon advice scenario matrix', () => {
       coupon: { type: 'full', clears: ['5h', '7d'] },
       extra: [quota('7d', 90, 4 * DAY)],
     });
-    expect(deriveCouponAdvice(mixed)?.kind).toBe('useful_now');
+    expect(deriveCouponAdvice(mixed)).toBeNull();
     const uncertain = scenario({
       used: 25,
       coupon: { type: 'full', clears: ['5h', '7d'] },
@@ -335,9 +331,7 @@ describe('coupon advice scenario matrix', () => {
     const unblocks = deriveCouponAdvice(
       fable({ weeklyUsed: 100, fableUsed: 41 }),
     );
-    expect(unblocks?.kind).toBe('useful_now');
-    expect(unblocks?.message).toContain('Fable portion');
-    expect(unblocks?.message).not.toContain('expires');
+    expect(unblocks).toBeNull();
 
     const unblocksExpiring = deriveCouponAdvice(
       fable({
@@ -347,8 +341,7 @@ describe('coupon advice scenario matrix', () => {
         expiresIn: 2 * DAY,
       }),
     );
-    expect(unblocksExpiring?.kind).toBe('useful_now');
-    expect(unblocksExpiring?.message).toContain('Fable portion');
+    expect(unblocksExpiring?.kind).toBe('expiry');
     expect(unblocksExpiring?.message).toContain('expires');
 
     expect(
@@ -395,9 +388,7 @@ describe('coupon advice scenario matrix', () => {
       fable({ weeklyUsed: 74, fableUsed: 0, weeklyState: 'unobserved' }),
     );
     expect(unobservedWeeklyZeroBucket?.kind).toBe('unknown');
-    expect(deriveCouponAdvice(fable({ fiveHour: true }))?.kind).toBe(
-      'useful_now',
-    );
+    expect(deriveCouponAdvice(fable({ fiveHour: true }))).toBeNull();
   });
 
   it('distinguishes stale usage from missing expiry in neutral guidance', () => {
@@ -441,7 +432,7 @@ describe('coupon advice scenario matrix', () => {
         },
       }),
     );
-    expect(weeklyFull?.kind).toBe('useful_now');
+    expect(weeklyFull).toBeNull();
 
     const weeklyEmpty = deriveCouponAdvice(
       scenario({
@@ -477,9 +468,6 @@ describe('coupon advice scenario matrix', () => {
         expiresIn: 14 * DAY,
       }),
     );
-    expect(fableBothFull?.kind).toBe('useful_now');
-    expect(fableBothFull?.message).toContain(
-      'restores the Fable portion of your full Weekly limit',
-    );
+    expect(fableBothFull).toBeNull();
   });
 });

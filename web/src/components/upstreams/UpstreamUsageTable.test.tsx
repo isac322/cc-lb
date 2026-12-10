@@ -1063,26 +1063,46 @@ describe('UpstreamUsageTable coupon urgency nudges', () => {
     };
   }
 
-  it('highlights quiet, limit, expiry, and limit+expiry states across Anthropic and OpenAI', () => {
+  it('highlights quiet, <=24h expiry, and before-reset expiry states across Anthropic and OpenAI', () => {
     const usageData = data([
-      ['anthropic-quiet', 'anthropic_oauth', true, 'active', 0.1, 0.2],
-      ['anthropic-limit', 'anthropic_oauth', true, 'active', 0.1, 1.0],
-      ['anthropic-expiry', 'anthropic_oauth', true, 'active', 0.1, 0.2],
-      ['anthropic-both', 'anthropic_oauth', true, 'active', 0.1, 1.0],
-      ['openai-quiet', 'openai_oauth', true, 'active', 0.1, 0.4],
-      ['openai-limit', 'openai_oauth', true, 'active', 0.1, 1.0],
-      ['openai-expiry', 'openai_oauth', true, 'active', 0.1, 0.4],
+      ['anthropic-quiet-full', 'anthropic_oauth', true, 'active', 0.1, 1.0],
+      ['anthropic-before-reset', 'anthropic_oauth', true, 'active', 0.1, 0.45],
+      ['anthropic-expiry-24h', 'anthropic_oauth', true, 'active', 0.1, 0.2],
+      ['openai-quiet-full', 'openai_oauth', true, 'active', 0.1, 1.0],
+      ['openai-before-reset', 'openai_oauth', true, 'active', 0.1, 0.29],
+      ['openai-expiry-24h', 'openai_oauth', true, 'active', 0.1, 0.42],
     ]);
+    // Set 7d reset to 5 days ahead so a 2-day coupon expires before reset.
+    const fiveDaysResetSecs = Math.floor(NOW / 1000) + 5 * 86_400;
+    for (const row of usageData.rows) {
+      row.windows = row.windows.map((w) =>
+        w.window === '7d'
+          ? { ...w, resets_at_unix_secs: fiveDaysResetSecs }
+          : w,
+      );
+    }
+
     const soonIso = new Date(NOW + 4 * 3_600_000).toISOString();
+    const beforeResetIso = new Date(NOW + 2 * 86_400_000).toISOString();
     const coupons = makeCouponFleet(
       [
-        anthropicEntry('anthropic-quiet'),
-        anthropicEntry('anthropic-limit'),
-        anthropicEntry('anthropic-expiry', { endsAt: soonIso }),
-        anthropicEntry('anthropic-both', { endsAt: soonIso }),
-        openaiEntry('openai-quiet', { usedPercent: 40 }),
-        openaiEntry('openai-limit', { usedPercent: 100 }),
-        openaiEntry('openai-expiry', { expiresAt: soonIso, usedPercent: 40 }),
+        anthropicEntry('anthropic-quiet-full'),
+        anthropicEntry('anthropic-before-reset', { endsAt: beforeResetIso }),
+        anthropicEntry('anthropic-expiry-24h', { endsAt: soonIso }),
+        openaiEntry('openai-quiet-full', {
+          usedPercent: 100,
+          resetInSecs: 5 * 86_400,
+        }),
+        openaiEntry('openai-before-reset', {
+          expiresAt: beforeResetIso,
+          usedPercent: 29,
+          resetInSecs: 5 * 86_400,
+        }),
+        openaiEntry('openai-expiry-24h', {
+          expiresAt: soonIso,
+          usedPercent: 42,
+          resetInSecs: 5 * 86_400,
+        }),
       ],
       usageData.rows.map((row) => row.upstream),
     );
@@ -1094,38 +1114,38 @@ describe('UpstreamUsageTable coupon urgency nudges', () => {
         name: new RegExp(`^Coupons for ${id}:`),
       });
 
-    expect(trigger('anthropic-quiet').dataset.nudge).toBe('quiet');
-    expect(trigger('anthropic-quiet').dataset.expiresSoon).toBeUndefined();
-    expect(trigger('anthropic-quiet').className).toContain('text-text-muted');
-
-    expect(trigger('anthropic-limit').dataset.nudge).toBe('limit');
-    expect(trigger('anthropic-limit').dataset.expiresSoon).toBeUndefined();
-    expect(trigger('anthropic-limit').className).toContain(
-      'border-border-strong',
-    );
-    expect(trigger('anthropic-limit').className).toContain('text-text');
-    expect(trigger('anthropic-limit').getAttribute('title')).toContain(
-      'Weekly window resets on its own',
+    // 100% full windows with comfortable coupon expiry remain quiet (option 2).
+    expect(trigger('anthropic-quiet-full').dataset.nudge).toBe('quiet');
+    expect(trigger('anthropic-quiet-full').dataset.expiresSoon).toBeUndefined();
+    expect(trigger('anthropic-quiet-full').className).toContain(
+      'text-text-muted',
     );
 
-    expect(trigger('anthropic-expiry').dataset.nudge).toBe('expiry');
-    expect(trigger('anthropic-expiry').dataset.expiresSoon).toBe('true');
-    expect(trigger('anthropic-expiry').className).toContain('text-warn-text');
-    expect(trigger('anthropic-expiry').className).toContain('bg-warn/12');
-
-    expect(trigger('anthropic-both').dataset.nudge).toBe('limit');
-    expect(trigger('anthropic-both').dataset.expiresSoon).toBe('true');
-    expect(trigger('anthropic-both').className).toContain('text-warn-text');
-    expect(trigger('anthropic-both').getAttribute('title')).toContain(
-      'Expires',
+    expect(trigger('anthropic-before-reset').dataset.nudge).toBe('expiry');
+    expect(trigger('anthropic-before-reset').dataset.expiresSoon).toBe('true');
+    expect(trigger('anthropic-before-reset').className).toContain(
+      'text-warn-text',
+    );
+    expect(trigger('anthropic-before-reset').getAttribute('title')).toContain(
+      'before natural reset',
     );
 
-    expect(trigger('openai-quiet').dataset.nudge).toBe('quiet');
-    expect(trigger('openai-limit').dataset.nudge).toBe('limit');
-    expect(trigger('openai-limit').className).toContain('border-border-strong');
-    expect(trigger('openai-expiry').dataset.nudge).toBe('expiry');
-    expect(trigger('openai-expiry').dataset.expiresSoon).toBe('true');
-    expect(trigger('openai-expiry').className).toContain('text-warn-text');
+    expect(trigger('anthropic-expiry-24h').dataset.nudge).toBe('expiry');
+    expect(trigger('anthropic-expiry-24h').dataset.expiresSoon).toBe('true');
+    expect(trigger('anthropic-expiry-24h').className).toContain(
+      'text-warn-text',
+    );
+    expect(trigger('anthropic-expiry-24h').className).toContain('bg-warn/12');
+
+    expect(trigger('openai-quiet-full').dataset.nudge).toBe('quiet');
+    expect(trigger('openai-before-reset').dataset.nudge).toBe('expiry');
+    expect(trigger('openai-before-reset').dataset.expiresSoon).toBe('true');
+    expect(trigger('openai-before-reset').className).toContain(
+      'text-warn-text',
+    );
+    expect(trigger('openai-expiry-24h').dataset.nudge).toBe('expiry');
+    expect(trigger('openai-expiry-24h').dataset.expiresSoon).toBe('true');
+    expect(trigger('openai-expiry-24h').className).toContain('text-warn-text');
   });
 
   it('suppresses nudges while quota is pending, errored, claiming, or awaiting pendingOp confirmation', () => {
@@ -1133,8 +1153,12 @@ describe('UpstreamUsageTable coupon urgency nudges', () => {
       ['claude-a', 'anthropic_oauth', true, 'active', 0.1, 1.0],
       ['claude-b', 'anthropic_oauth', true, 'active', 0.1, 1.0],
     ]);
+    const soonIso = new Date(NOW + 4 * 3_600_000).toISOString();
     const coupons = makeCouponFleet(
-      [anthropicEntry('claude-a'), anthropicEntry('claude-b')],
+      [
+        anthropicEntry('claude-a', { endsAt: soonIso }),
+        anthropicEntry('claude-b', { endsAt: soonIso }),
+      ],
       usageData.rows.map((row) => row.upstream),
     );
     savePendingLimitResetOp({

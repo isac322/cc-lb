@@ -69,7 +69,7 @@ const OPENAI_FLEET: MockUpstream[] = [
     ],
     coupon: {
       provider: 'openai',
-      expiresInSecs: 5 * 3600,
+      expiresInSecs: 48 * 3600,
       usedPercent: 100,
       resetInSecs: 132 * 3600,
       count: 1,
@@ -80,7 +80,7 @@ const OPENAI_FLEET: MockUpstream[] = [
     name: 'bh322yoo',
     kind: 'openai_oauth',
     windows: [
-      { window: '7d', utilization: 0.29, resetsInSecs: 33 * 3600 },
+      { window: '7d', utilization: 0.29, resetsInSecs: 102 * 3600 },
       {
         window: 'overage',
         utilization: 0,
@@ -90,9 +90,30 @@ const OPENAI_FLEET: MockUpstream[] = [
     ],
     coupon: {
       provider: 'openai',
-      expiresInSecs: 6 * 3600,
+      expiresInSecs: 60 * 3600,
       usedPercent: 29,
-      resetInSecs: 33 * 3600,
+      resetInSecs: 102 * 3600,
+      count: 1,
+    },
+  },
+  {
+    id: 'openai-urgent',
+    name: 'urgent-soon',
+    kind: 'openai_oauth',
+    windows: [
+      { window: '7d', utilization: 0.42, resetsInSecs: 76 * 3600 },
+      {
+        window: 'overage',
+        utilization: 0,
+        resetsInSecs: 0,
+        credits: { has_credits: false, balance: '0' },
+      },
+    ],
+    coupon: {
+      provider: 'openai',
+      expiresInSecs: 5 * 3600,
+      usedPercent: 42,
+      resetInSecs: 76 * 3600,
       count: 1,
     },
   },
@@ -121,8 +142,8 @@ const OPENAI_FLEET: MockUpstream[] = [
 
 const ANTHROPIC_FLEET: MockUpstream[] = [
   {
-    id: 'claude-limit',
-    name: 'Claude Max · limit',
+    id: 'claude-full-quiet',
+    name: 'Claude Max · full',
     kind: 'anthropic_oauth',
     windows: [
       { window: '5h', utilization: 0.2, resetsInSecs: 3 * 3600 },
@@ -136,8 +157,23 @@ const ANTHROPIC_FLEET: MockUpstream[] = [
     },
   },
   {
+    id: 'claude-before-reset',
+    name: 'Claude Max · before reset',
+    kind: 'anthropic_oauth',
+    windows: [
+      { window: '5h', utilization: 0.15, resetsInSecs: 3 * 3600 },
+      { window: '7d', utilization: 0.45, resetsInSecs: 110 * 3600 },
+    ],
+    coupon: {
+      provider: 'anthropic',
+      expiresInSecs: 48 * 3600,
+      clears: ['7d'],
+      count: 1,
+    },
+  },
+  {
     id: 'claude-expiry',
-    name: 'Claude Max · expiry',
+    name: 'Claude Max · 4h expiry',
     kind: 'anthropic_oauth',
     windows: [
       { window: '5h', utilization: 0.15, resetsInSecs: 3 * 3600 },
@@ -518,13 +554,13 @@ for (const theme of ['dark', 'light'] as const) {
       const baleTrigger = page.getByRole('button', {
         name: /^Coupons for ChatGPT Pro 200 · bale:/,
       });
-      await expect(baleTrigger).toHaveAttribute('data-nudge', 'limit');
+      await expect(baleTrigger).toHaveAttribute('data-nudge', 'quiet');
       await expect(baleTrigger).not.toHaveAttribute('data-expires-soon');
 
       const isacTrigger = page.getByRole('button', {
         name: /^Coupons for isac:/,
       });
-      await expect(isacTrigger).toHaveAttribute('data-nudge', 'limit');
+      await expect(isacTrigger).toHaveAttribute('data-nudge', 'expiry');
       await expect(isacTrigger).toHaveAttribute('data-expires-soon', 'true');
 
       const bhTrigger = page.getByRole('button', {
@@ -532,6 +568,12 @@ for (const theme of ['dark', 'light'] as const) {
       });
       await expect(bhTrigger).toHaveAttribute('data-nudge', 'expiry');
       await expect(bhTrigger).toHaveAttribute('data-expires-soon', 'true');
+
+      const urgentTrigger = page.getByRole('button', {
+        name: /^Coupons for urgent-soon:/,
+      });
+      await expect(urgentTrigger).toHaveAttribute('data-nudge', 'expiry');
+      await expect(urgentTrigger).toHaveAttribute('data-expires-soon', 'true');
 
       const shuwnTrigger = page.getByRole('button', {
         name: /^Coupons for ChatGPT Pro 200 · shuwn:/,
@@ -554,7 +596,7 @@ for (const theme of ['dark', 'light'] as const) {
   }
 }
 
-test('Anthropic Upstreams table highlights limit and expiry coupons', async ({
+test('Anthropic Upstreams table highlights before-reset and 24h expiry coupons', async ({
   page,
 }, testInfo) => {
   await page.setViewportSize({ width: 1440, height: 900 });
@@ -564,10 +606,15 @@ test('Anthropic Upstreams table highlights limit and expiry coupons', async ({
     ANTHROPIC_FLEET.length,
   );
   await expect(
-    page.getByRole('button', { name: /^Coupons for Claude Max · limit:/ }),
-  ).toHaveAttribute('data-nudge', 'limit');
+    page.getByRole('button', { name: /^Coupons for Claude Max · full:/ }),
+  ).toHaveAttribute('data-nudge', 'quiet');
   await expect(
-    page.getByRole('button', { name: /^Coupons for Claude Max · expiry:/ }),
+    page.getByRole('button', {
+      name: /^Coupons for Claude Max · before reset:/,
+    }),
+  ).toHaveAttribute('data-expires-soon', 'true');
+  await expect(
+    page.getByRole('button', { name: /^Coupons for Claude Max · 4h expiry:/ }),
   ).toHaveAttribute('data-expires-soon', 'true');
   await expect(
     page.getByRole('button', { name: /^Coupons for Claude Max · quiet:/ }),

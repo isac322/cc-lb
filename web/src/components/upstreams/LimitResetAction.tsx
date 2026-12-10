@@ -58,7 +58,6 @@ const ADVICE_TITLES: Record<CouponAdvice['kind'], string> = {
   expiry: 'Check coupon expiry',
   unknown: 'Not enough information',
   scope: 'Does not restore this limit',
-  useful_now: 'Restores a full limit',
 };
 
 interface GrantBlock {
@@ -732,11 +731,7 @@ export function LimitResetAction({
                   ) : displayAdvice ? (
                     <div role="group" aria-label="Coupon guidance">
                       <Notice
-                        tone={
-                          displayAdvice.kind === 'useful_now'
-                            ? 'info'
-                            : 'warning'
-                        }
+                        tone="warning"
                         title={ADVICE_TITLES[displayAdvice.kind]}
                         role="status"
                       >

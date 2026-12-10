@@ -105,20 +105,35 @@ describe('deriveCouponNudge', () => {
     expect(nudge.kind).toBe('expiry');
   });
 
-  it('recommends a reset only when a cleared window is full with a long wait', () => {
+  it('keeps 100% windows quiet when the coupon outlives the natural reset by more than 24h', () => {
     const coupons = ember([grant({})]);
-    const limited = deriveCouponNudge(coupons, [window({})], NOW);
-    expect(limited.kind).toBe('limit');
-    // A natural reset inside the hour is left to happen on its own.
-    const soon = deriveCouponNudge(
+    const comfortable = deriveCouponNudge(coupons, [window({})], NOW);
+    expect(comfortable.kind).toBe('quiet');
+    expect(comfortable.expiresSoonAt).toBeNull();
+  });
+
+  it('nudges expiry when ends_at is on or before the natural reset of a covered window', () => {
+    const resetUnix = (NOW + 5 * 24 * HOUR) / 1000;
+    const beforeResetIso = new Date(NOW + 48 * HOUR).toISOString();
+    const coupons = ember([grant({ ends_at: beforeResetIso })]);
+
+    const nudge = deriveCouponNudge(
       coupons,
-      [window({ resets_at_unix_secs: (NOW + 30 * 60_000) / 1000 })],
+      [window({ window: '5h', resets_at_unix_secs: resetUnix })],
       NOW,
     );
-    expect(soon.kind).not.toBe('limit');
-    // Stale or partial utilization never produces usage advice.
-    const stale = deriveCouponNudge(coupons, [window({ state: 'stale' })], NOW);
-    expect(stale.kind).not.toBe('limit');
+    expect(nudge.kind).toBe('expiry');
+    expect(nudge.label).toBe('Expires before reset');
+    expect(nudge.detail).toContain('before natural reset');
+    expect(nudge.expiresSoonAt).toBe(Date.parse(beforeResetIso));
+
+    // Stale reset observations must not trigger a before-reset nudge.
+    const stale = deriveCouponNudge(
+      coupons,
+      [window({ state: 'stale', resets_at_unix_secs: resetUnix })],
+      NOW,
+    );
+    expect(stale.kind).toBe('quiet');
   });
 
   it('suppresses usability while the account is on cooldown', () => {
@@ -133,92 +148,41 @@ describe('deriveCouponNudge', () => {
     expect(nudge.kind).toBe('quiet');
   });
 
-  it('nudges limit for Fable grants when Weekly is full and Weekly (Fable) has usage', () => {
+  it('nudges expiry before weekly reset for Fable grants regardless of usage', () => {
+    const beforeResetIso = new Date(NOW + 48 * HOUR).toISOString();
     const fableGrant = grant({
       id: 'fable',
       type: 'full',
       gives_back_weekly: true,
       clears: ['7d_overage_included'],
+      ends_at: beforeResetIso,
     });
     const weeklyWindows = [
-      window({ window: '7d', utilization: 1 }),
-      window({ window: '7d_fable', utilization: 0.41 }),
+      window({
+        window: '7d',
+        utilization: 0.2,
+        resets_at_unix_secs: (NOW + 5 * 24 * HOUR) / 1000,
+      }),
+      window({
+        window: '7d_fable',
+        utilization: 0.1,
+        resets_at_unix_secs: (NOW + 5 * 24 * HOUR) / 1000,
+      }),
     ];
-    const limitNudge = deriveCouponNudge(
-      ember([fableGrant]),
-      weeklyWindows,
-      NOW,
-    );
-    expect(limitNudge.kind).toBe('limit');
-    expect(limitNudge.detail).toContain(
-      'Fable reset restores its Fable portion',
-    );
+    const nudge = deriveCouponNudge(ember([fableGrant]), weeklyWindows, NOW);
+    expect(nudge.kind).toBe('expiry');
+    expect(nudge.label).toBe('Expires before reset');
 
-    const zeroBucket = deriveCouponNudge(
-      ember([fableGrant]),
-      [
-        window({ window: '7d', utilization: 1 }),
-        window({ window: '7d_fable', utilization: 0 }),
-      ],
-      NOW,
-    );
-    expect(zeroBucket.kind).toBe('quiet');
-
-    const fiveHourFull = deriveCouponNudge(
-      ember([fableGrant]),
-      [window({ window: '5h', utilization: 1 })],
-      NOW,
-    );
-    expect(fiveHourFull.kind).toBe('limit');
-    expect(fiveHourFull.detail).toContain('5-hour');
-
-    // Direct weekly reset wording wins when both Fable and Weekly grants exist.
-    const weeklyGrant = grant({
-      id: 'weekly',
-      type: 'weekly',
-      clears: ['7d', '7d_overage_included'],
+    const comfortableFable = grant({
+      ...fableGrant,
+      ends_at: '2026-10-05T00:00:00Z',
     });
-    const bothNudge = deriveCouponNudge(
-      ember([fableGrant, weeklyGrant]),
-      weeklyWindows,
-      NOW,
-    );
-    expect(bothNudge.kind).toBe('limit');
-    expect(bothNudge.detail).toContain('a reset clears it now.');
+    expect(
+      deriveCouponNudge(ember([comfortableFable]), weeklyWindows, NOW).kind,
+    ).toBe('quiet');
   });
 
-  it('does not nudge limit for Fable when Weekly is below 100% even if Weekly (Fable) is 100%', () => {
-    const fableGrant = grant({
-      id: 'fable',
-      type: 'full',
-      gives_back_weekly: true,
-      clears: ['7d_overage_included'],
-    });
-    const partialWeekly = deriveCouponNudge(
-      ember([fableGrant]),
-      [
-        window({ window: '7d', utilization: 0.2 }),
-        window({ window: '7d_fable', utilization: 1 }),
-      ],
-      NOW,
-    );
-    expect(partialWeekly.kind).toBe('quiet');
-
-    const fullWeeklyAndBucket = deriveCouponNudge(
-      ember([fableGrant]),
-      [
-        window({ window: '7d', utilization: 1 }),
-        window({ window: '7d_fable', utilization: 1 }),
-      ],
-      NOW,
-    );
-    expect(fullWeeklyAndBucket.kind).toBe('limit');
-    expect(fullWeeklyAndBucket.detail).toContain(
-      'Fable reset restores its Fable portion',
-    );
-  });
-
-  it('derives limit and expiry nudges for OpenAI codex_rate_limits coupons', () => {
+  it('derives 24h and before-reset expiry nudges for OpenAI codex_rate_limits coupons', () => {
     const nowSecs = NOW / 1000;
     const makeOpenAI = ({
       expiresAt = new Date(NOW + 7 * 24 * HOUR).toISOString(),
@@ -262,30 +226,34 @@ describe('deriveCouponNudge', () => {
       return couponInventory(response)!;
     };
 
-    const fullWeekly = deriveCouponNudge(makeOpenAI(), [], NOW);
-    expect(fullWeekly.kind).toBe('limit');
-    expect(fullWeekly.detail).toContain('Weekly');
+    // Full 7d window with comfortable coupon expiry stays quiet (no waste risk).
+    expect(deriveCouponNudge(makeOpenAI(), [], NOW).kind).toBe('quiet');
 
-    // Natural reset inside 1 hour suppresses the limit nudge.
-    const resetsSoon = deriveCouponNudge(
+    // Coupon expiring before 7d natural reset (>24h away) still nudges expiry.
+    const beforeResetIso = new Date(NOW + 48 * HOUR).toISOString();
+    const beforeReset = deriveCouponNudge(
       makeOpenAI({
+        expiresAt: beforeResetIso,
         windows: [
           {
-            window: '5h',
-            used_percent: 100,
-            resets_at_unix_secs: nowSecs + 1800,
-            duration_seconds: 18000,
+            window: '7d',
+            used_percent: 45,
+            resets_at_unix_secs: nowSecs + 5 * 24 * 3600,
+            duration_seconds: 604800,
           },
         ],
       }),
       [],
       NOW,
     );
-    expect(resetsSoon.kind).toBe('quiet');
+    expect(beforeReset.kind).toBe('expiry');
+    expect(beforeReset.label).toBe('Expires before reset');
+    expect(beforeReset.expiresSoonAt).toBe(Date.parse(beforeResetIso));
 
-    // Fresh /latest windows take precedence over manual_redemption snapshots.
+    // Fresh /latest reset time takes precedence over manual_redemption snapshots.
     const freshOverride = deriveCouponNudge(
       makeOpenAI({
+        expiresAt: beforeResetIso,
         windows: [
           {
             window: '7d',
@@ -298,42 +266,37 @@ describe('deriveCouponNudge', () => {
       [
         window({
           window: '7d',
-          utilization: 1,
-          resets_at_unix_secs: nowSecs + 5 * 3600,
+          utilization: 0.4,
+          resets_at_unix_secs: nowSecs + 5 * 24 * 3600,
         }),
       ],
       NOW,
     );
-    expect(freshOverride.kind).toBe('limit');
+    expect(freshOverride.kind).toBe('expiry');
 
-    const freshReset = deriveCouponNudge(
-      makeOpenAI(),
+    const staleLatest = deriveCouponNudge(
+      makeOpenAI({ expiresAt: beforeResetIso }),
       [
         window({
           window: '7d',
-          utilization: 0,
-          resets_at_unix_secs: nowSecs + 5 * 3600,
+          state: 'stale',
+          utilization: 1,
+          resets_at_unix_secs: nowSecs + 5 * 24 * 3600,
         }),
       ],
-      NOW,
-    );
-    expect(freshReset.kind).toBe('quiet');
-
-    const staleLatest = deriveCouponNudge(
-      makeOpenAI(),
-      [window({ window: '7d', state: 'stale', utilization: 1 })],
       NOW,
     );
     expect(staleLatest.kind).toBe('quiet');
 
-    // Monthly windows absent from /latest still nudge when manual_redemption reports 100%.
-    const monthlyFull = deriveCouponNudge(
+    // Monthly windows absent from /latest use manual_redemption reset time.
+    const monthlyBeforeReset = deriveCouponNudge(
       makeOpenAI({
+        expiresAt: beforeResetIso,
         windows: [
           {
             window: 'monthly',
-            used_percent: 100,
-            resets_at_unix_secs: nowSecs + 5 * 3600,
+            used_percent: 40,
+            resets_at_unix_secs: nowSecs + 10 * 24 * 3600,
             duration_seconds: 2592000,
           },
         ],
@@ -341,12 +304,11 @@ describe('deriveCouponNudge', () => {
       [],
       NOW,
     );
-    expect(monthlyFull.kind).toBe('limit');
-    expect(monthlyFull.detail).toContain('Monthly');
+    expect(monthlyBeforeReset.kind).toBe('expiry');
 
-    // Expiry inside 24h surfaces as 'expiry' alone, or orthogonal expiresSoonAt on 'limit'.
+    // Expiry inside 24h surfaces as 'expiry' with 'Reset expiring soon'.
     const soonIso = new Date(NOW + 6 * HOUR).toISOString();
-    const expiryOnly = deriveCouponNudge(
+    const expiry24h = deriveCouponNudge(
       makeOpenAI({
         expiresAt: soonIso,
         windows: [
@@ -361,20 +323,14 @@ describe('deriveCouponNudge', () => {
       [],
       NOW,
     );
-    expect(expiryOnly.kind).toBe('expiry');
-    expect(expiryOnly.expiresSoonAt).toBe(Date.parse(soonIso));
-
-    const limitAndExpiry = deriveCouponNudge(
-      makeOpenAI({ expiresAt: soonIso }),
-      [],
-      NOW,
-    );
-    expect(limitAndExpiry.kind).toBe('limit');
-    expect(limitAndExpiry.expiresSoonAt).toBe(Date.parse(soonIso));
+    expect(expiry24h.kind).toBe('expiry');
+    expect(expiry24h.label).toBe('Reset expiring soon');
+    expect(expiry24h.expiresSoonAt).toBe(Date.parse(soonIso));
 
     // Below 20% usage is blocked by manual_usage_not_needed -> usableCount 0, quiet.
     const lowUsage = deriveCouponNudge(
       makeOpenAI({
+        expiresAt: soonIso,
         eligible: false,
         reason: 'below_redemption_threshold',
         windows: [

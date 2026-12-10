@@ -12,7 +12,6 @@ export type CouponAdviceKind =
   | 'nothing_to_restore'
   | 'wait'
   | 'save'
-  | 'useful_now'
   | 'expiry'
   | 'unknown';
 
@@ -192,26 +191,6 @@ export function deriveCouponAdvice({
       kind: 'save',
       message:
         'Usage is at least 10 percentage points below an even pace, and this coupon remains valid after the natural resets.',
-    };
-  }
-
-  if (hasFullTarget) {
-    const fullRows: CouponEffectRow[] = [
-      ...directRestored.filter((row) => (freshUsage(row) ?? -1) >= 100),
-      ...(fableUnblocksWeekly && fableWeeklyRow ? [fableWeeklyRow] : []),
-    ];
-    const expiresBeforeReset =
-      expiryKnown &&
-      fullRows.some((row) => {
-        const reset = resetSeconds(row, nowSeconds);
-        return reset != null && expiry <= reset;
-      });
-    return {
-      kind: 'useful_now',
-      message:
-        fableUnblocksWeekly && !hasDirectFullTarget
-          ? `This coupon resets Weekly (Fable) and restores the Fable portion of your full Weekly limit.${expiresBeforeReset ? ' It expires by the time that limit resets naturally.' : ''}`
-          : `This coupon can restore a full limit if you need to keep working.${expiresBeforeReset ? ' It expires by the time that limit resets naturally.' : ''}`,
     };
   }
 
