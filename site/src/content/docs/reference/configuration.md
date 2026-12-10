@@ -231,3 +231,4 @@ allow_loopback_jwks_http = false
 - `token_issuer` (default `"cc-lb"`): issuer claim (`iss`) stamped on minted short-lived Ed25519 proxy bearer tokens.
 - `allow_loopback_jwks_http` (default `false`): permit HTTP loopback `issuer_url` / `jwks_uri` endpoints for isolated local tests.
 - `[[federation.issuers]]` and `[[federation.rules]]`: optional declarative bootstrap entries (`name`, `issuer_url`, `audiences`, `jwks_uri`/`inline_jwks`, `mapping_mode`, `match_claims`, `jit_template`, default `token_ttl_secs = 900`). See [Federated auth (OIDC/WIF)](/docs/operations/federation/).
+- `[federation.rules.match_claims].audiences_any`: optional list of issuer-approved audiences. A token must carry at least one of these values in its string or array `aud` claim. Omit the field or use `[]` for no additional restriction. Without an exchange hint, the server selects the single most specific matching rule or denies access. Rule names do not affect selection.

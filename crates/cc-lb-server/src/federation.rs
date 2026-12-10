@@ -618,8 +618,13 @@ impl FederationService {
                 tracing::warn!(%err, issuer_id = %issuer.id, "failed to list federation rules");
                 BuiltinAuthError::Unavailable
             })?;
-        let Some(matched_rule) = select_matching_rule_with_hint(&rules, &claims, None) else {
-            return Err(BuiltinAuthError::AccessDenied);
+        let matched_rule = match select_matching_rule_with_hint(&rules, &claims, None) {
+            RuleSelection::Selected(rule) => rule,
+            RuleSelection::NoMatch => return Err(BuiltinAuthError::AccessDenied),
+            RuleSelection::Ambiguous { candidate_ids } => {
+                tracing::debug!(?candidate_ids, "ambiguous proxy federation rules");
+                return Err(BuiltinAuthError::AccessDenied);
+            }
         };
 
         let issuer_id = issuer.id.clone();
@@ -914,17 +919,28 @@ impl FederationService {
             }
         };
 
-        let Some(matched_rule) = select_matching_rule_with_hint(&rules, &claims, rule_id_hint)
-        else {
-            return Err(self
-                .record_failure_and_audit(
-                    TokenExchangeError::AccessDenied("no federation rule matched assertion claims"),
-                    Some(&issuer.issuer_url),
-                    Some(&issuer.id),
-                    Some(&claims.sub),
-                    claims.email.as_deref(),
-                )
-                .await);
+        let matched_rule = match select_matching_rule_with_hint(&rules, &claims, rule_id_hint) {
+            RuleSelection::Selected(rule) => rule,
+            rejected => {
+                let candidate_ids = match &rejected {
+                    RuleSelection::Ambiguous { candidate_ids } => candidate_ids.as_slice(),
+                    _ => &[],
+                };
+                return Err(self
+                    .record_exchange_rejection(
+                        None,
+                        TokenExchangeError::AccessDenied(
+                            "no federation rule matched assertion claims",
+                        ),
+                        Some(&issuer.issuer_url),
+                        Some(&issuer.id),
+                        None,
+                        Some(&claims.sub),
+                        claims.email.as_deref(),
+                        candidate_ids,
+                    )
+                    .await);
+            }
         };
 
         let resolve_now = unix_secs(self.clock.now());
@@ -1243,7 +1259,36 @@ impl FederationService {
         ext_sub: Option<&str>,
         email: Option<&str>,
     ) -> TokenExchangeError {
-        let outcome = err.outcome_label();
+        self.record_exchange_rejection(
+            request_id,
+            err,
+            issuer_url,
+            issuer_id,
+            rule_id,
+            ext_sub,
+            email,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_exchange_rejection(
+        &self,
+        request_id: Option<&str>,
+        err: TokenExchangeError,
+        issuer_url: Option<&str>,
+        issuer_id: Option<&str>,
+        rule_id: Option<&str>,
+        ext_sub: Option<&str>,
+        email: Option<&str>,
+        candidate_ids: &[&str],
+    ) -> TokenExchangeError {
+        let outcome = if candidate_ids.is_empty() {
+            err.outcome_label()
+        } else {
+            "ambiguous_rule"
+        };
         metrics::counter!(
             "cclb_federation_exchange_total",
             "outcome" => outcome,
@@ -1282,6 +1327,9 @@ impl FederationService {
             }
             if let Some(rule_id) = rule_id {
                 payload["rule_id"] = Value::String(rule_id.to_owned());
+            }
+            if !candidate_ids.is_empty() {
+                payload["candidate_rule_ids"] = json!(candidate_ids);
             }
             if suppressed > 0 {
                 payload["suppressed_count"] = Value::from(suppressed);
@@ -1760,23 +1808,96 @@ pub fn peek_unverified_issuer(assertion: &str) -> Result<String, TokenExchangeEr
     }
 }
 
-pub fn select_matching_rule<'a>(
-    rules: &'a [FederationRuleRecord],
-    claims: &VerifiedOidcClaims,
-) -> Option<&'a FederationRuleRecord> {
-    select_matching_rule_with_hint(rules, claims, None)
+enum RuleSelection<'a> {
+    Selected(&'a FederationRuleRecord),
+    NoMatch,
+    Ambiguous { candidate_ids: Vec<&'a str> },
 }
 
-pub fn select_matching_rule_with_hint<'a>(
+fn select_matching_rule_with_hint<'a>(
     rules: &'a [FederationRuleRecord],
     claims: &VerifiedOidcClaims,
     rule_id_hint: Option<&str>,
-) -> Option<&'a FederationRuleRecord> {
-    rules
-        .iter()
-        .filter(|rule| rule.enabled)
-        .filter(|rule| rule_id_hint.is_none_or(|hint| rule.id == hint))
-        .find(|rule| matches_rule(claims, &rule.match_claims))
+) -> RuleSelection<'a> {
+    let mut matching = rules.iter().filter(|rule| {
+        rule.enabled
+            && rule_id_hint.is_none_or(|hint| rule.id == hint)
+            && matches_rule(claims, &rule.match_claims)
+    });
+    let Some(first) = matching.next() else {
+        return RuleSelection::NoMatch;
+    };
+    if rule_id_hint.is_some() {
+        return RuleSelection::Selected(first);
+    }
+    let Some(second) = matching.next() else {
+        return RuleSelection::Selected(first);
+    };
+    let matching: Vec<_> = [first, second].into_iter().chain(matching).collect();
+    let mut survivors = matching.iter().copied().filter(|a| {
+        !matching.iter().any(|b| {
+            !std::ptr::eq(*a, *b)
+                && match_claims_narrower(&b.match_claims, &a.match_claims)
+                && !match_claims_narrower(&a.match_claims, &b.match_claims)
+        })
+    });
+    let Some(first) = survivors.next() else {
+        return RuleSelection::NoMatch;
+    };
+    let Some(second) = survivors.next() else {
+        return RuleSelection::Selected(first);
+    };
+    RuleSelection::Ambiguous {
+        candidate_ids: [first, second]
+            .into_iter()
+            .chain(survivors)
+            .map(|rule| rule.id.as_str())
+            .collect(),
+    }
+}
+
+fn email_domain(email: &str) -> Option<&str> {
+    email.split_once('@').map(|(_, domain)| domain)
+}
+
+fn requires_verified_email(m: &FederationMatchClaims) -> bool {
+    (m.email.is_some() || m.email_domain.is_some()) && !m.allow_unverified_email
+}
+
+fn match_claims_narrower(b: &FederationMatchClaims, a: &FederationMatchClaims) -> bool {
+    fn is_subset(b: &[String], a: &[String]) -> bool {
+        a.is_empty() || (!b.is_empty() && b.iter().all(|item| a.contains(item)))
+    }
+
+    a.sub_exact
+        .as_ref()
+        .is_none_or(|exact| b.sub_exact.as_ref() == Some(exact))
+        && a.sub_prefix.as_ref().is_none_or(|prefix| {
+            b.sub_exact
+                .as_ref()
+                .or(b.sub_prefix.as_ref())
+                .is_some_and(|s| s.starts_with(prefix))
+        })
+        && (!requires_verified_email(a) || requires_verified_email(b))
+        && a.email.as_deref().is_none_or(|email| {
+            b.email
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(email))
+        })
+        && a.email_domain.as_deref().is_none_or(|domain| {
+            b.email_domain
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(domain))
+                || b.email
+                    .as_deref()
+                    .and_then(email_domain)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(domain))
+        })
+        && is_subset(&b.groups_any, &a.groups_any)
+        && is_subset(&b.audiences_any, &a.audiences_any)
+        && a.exact_claims
+            .iter()
+            .all(|(key, value)| b.exact_claims.get(key) == Some(value))
 }
 
 pub fn matches_rule(claims: &VerifiedOidcClaims, m: &FederationMatchClaims) -> bool {
@@ -1790,10 +1911,7 @@ pub fn matches_rule(claims: &VerifiedOidcClaims, m: &FederationMatchClaims) -> b
     {
         return false;
     }
-    if (m.email.is_some() || m.email_domain.is_some())
-        && !m.allow_unverified_email
-        && claims.email_verified != Some(true)
-    {
+    if requires_verified_email(m) && claims.email_verified != Some(true) {
         return false;
     }
     if let Some(expected_email) = m.email.as_deref()
@@ -1808,8 +1926,8 @@ pub fn matches_rule(claims: &VerifiedOidcClaims, m: &FederationMatchClaims) -> b
         && !claims
             .email
             .as_deref()
-            .and_then(|email| email.split_once('@'))
-            .is_some_and(|(_, domain)| domain.eq_ignore_ascii_case(expected_domain))
+            .and_then(email_domain)
+            .is_some_and(|domain| domain.eq_ignore_ascii_case(expected_domain))
     {
         return false;
     }
@@ -1818,6 +1936,14 @@ pub fn matches_rule(claims: &VerifiedOidcClaims, m: &FederationMatchClaims) -> b
             .groups_any
             .iter()
             .any(|expected| claims.groups.iter().any(|actual| actual == expected))
+    {
+        return false;
+    }
+    if !m.audiences_any.is_empty()
+        && !m
+            .audiences_any
+            .iter()
+            .any(|audience| claims.audiences.contains(audience))
     {
         return false;
     }
@@ -2036,11 +2162,214 @@ mod tests {
             email: Some("Alice@Example.COM".to_owned()),
             email_verified: Some(true),
             groups: vec!["eng".to_owned(), "platform".to_owned()],
+            audiences: vec!["a".to_owned()],
             raw_claims: json!({
                 "hd": "example.com",
                 "org_id": 42,
                 "active": true
             }),
+        }
+    }
+
+    fn rule(id: &str, match_claims: FederationMatchClaims) -> FederationRuleRecord {
+        FederationRuleRecord {
+            id: id.to_owned(),
+            issuer_id: "issuer".to_owned(),
+            name: id.to_owned(),
+            match_claims,
+            mapping_mode: FederationMappingMode::ExplicitPrincipal,
+            target_principal_id: Some(Uuid::nil()),
+            jit_template: None,
+            token_ttl_secs: 900,
+            enabled: true,
+            seeded_by_config: false,
+            revision: 0,
+            created_at_unix_secs: 0,
+            updated_at_unix_secs: 0,
+        }
+    }
+
+    #[test]
+    fn rule_selection_resolves_specificity_without_breaking_ties() {
+        let claims = sample_claims();
+        let exact = FederationMatchClaims {
+            sub_exact: Some("user-123".into()),
+            ..Default::default()
+        };
+        let broad = rule("a", FederationMatchClaims::default());
+        let exact_b = rule("b", exact.clone());
+        let exact_c = rule("c", exact);
+        for rules in [
+            [broad.clone(), exact_b.clone()],
+            [exact_b.clone(), broad.clone()],
+        ] {
+            assert!(
+                matches!(select_matching_rule_with_hint(&rules, &claims, None), RuleSelection::Selected(r) if r.id == "b")
+            );
+        }
+        let rules = [broad, exact_b, exact_c];
+        assert!(matches!(
+            select_matching_rule_with_hint(&rules, &claims, None),
+            RuleSelection::Ambiguous { candidate_ids } if candidate_ids == ["b", "c"]
+        ));
+    }
+
+    #[test]
+    fn audience_selection_and_hints_only_use_enabled_matching_rules() {
+        let mut claims = sample_claims();
+        let audience = |audience: &str| FederationMatchClaims {
+            audiences_any: vec![audience.to_owned()],
+            ..Default::default()
+        };
+        let mut rules = [rule("for-a", audience("a")), rule("for-b", audience("b"))];
+        assert!(
+            matches!(select_matching_rule_with_hint(&rules, &claims, None), RuleSelection::Selected(r) if r.id == "for-a")
+        );
+        assert!(matches!(
+            select_matching_rule_with_hint(&rules, &claims, Some("for-b")),
+            RuleSelection::NoMatch
+        ));
+        claims.audiences.push("b".into());
+        assert!(matches!(
+            select_matching_rule_with_hint(&rules, &claims, None),
+            RuleSelection::Ambiguous { candidate_ids } if candidate_ids == ["for-a", "for-b"]
+        ));
+        assert!(
+            matches!(select_matching_rule_with_hint(&rules, &claims, Some("for-b")), RuleSelection::Selected(r) if r.id == "for-b")
+        );
+        if let Some(rule) = rules.last_mut() {
+            rule.enabled = false;
+        }
+        assert!(matches!(
+            select_matching_rule_with_hint(&rules, &claims, Some("for-b")),
+            RuleSelection::NoMatch
+        ));
+        claims.audiences.clear();
+        assert!(matches!(
+            select_matching_rule_with_hint(&rules, &claims, None),
+            RuleSelection::NoMatch
+        ));
+        claims.raw_claims["aud"] = json!(["a"]);
+        assert!(!matches_rule(
+            &claims,
+            &FederationMatchClaims {
+                exact_claims: BTreeMap::from([("aud".into(), "a".into())]),
+                ..Default::default()
+            }
+        ));
+    }
+
+    #[test]
+    fn subject_specificity_and_unsatisfiable_rules() {
+        let subject = |exact: Option<&str>, prefix: Option<&str>| FederationMatchClaims {
+            sub_exact: exact.map(str::to_owned),
+            sub_prefix: prefix.map(str::to_owned),
+            ..Default::default()
+        };
+        assert!(match_claims_narrower(
+            &subject(Some("user-123"), None),
+            &subject(None, Some("user-"))
+        ));
+        assert!(match_claims_narrower(
+            &subject(None, Some("user-1")),
+            &subject(None, Some("user-"))
+        ));
+        let exact = subject(Some("different"), None);
+        let prefix = subject(None, Some("user-"));
+        assert!(!match_claims_narrower(&exact, &prefix));
+        assert!(!match_claims_narrower(&prefix, &exact));
+        let rules = [
+            rule("unsatisfiable", subject(Some("user-123"), Some("zzz"))),
+            rule("live", FederationMatchClaims::default()),
+        ];
+        assert!(
+            matches!(select_matching_rule_with_hint(&rules, &sample_claims(), None), RuleSelection::Selected(r) if r.id == "live")
+        );
+    }
+
+    #[test]
+    fn email_specificity_uses_matchers_domain_and_verification_semantics() {
+        let mut claims = sample_claims();
+        let domain = FederationMatchClaims {
+            email_domain: Some("example.com".into()),
+            ..Default::default()
+        };
+        let verified = FederationMatchClaims {
+            email: Some("alice@example.com".into()),
+            ..Default::default()
+        };
+        let loose = FederationMatchClaims {
+            allow_unverified_email: true,
+            ..verified.clone()
+        };
+        let rules = [
+            rule("domain", domain.clone()),
+            rule("loose", loose),
+            rule("verified", verified),
+        ];
+        assert!(
+            matches!(select_matching_rule_with_hint(&rules, &claims, None), RuleSelection::Selected(r) if r.id == "verified")
+        );
+        claims.email_verified = Some(false);
+        assert!(
+            matches!(select_matching_rule_with_hint(&rules, &claims, None), RuleSelection::Selected(r) if r.id == "loose")
+        );
+
+        claims.email = Some("a@good.com@evil.com".into());
+        claims.email_verified = Some(true);
+        let address = FederationMatchClaims {
+            email: claims.email.clone(),
+            ..Default::default()
+        };
+        for (expected, matches) in [("good.com@evil.com", true), ("evil.com", false)] {
+            let domain = FederationMatchClaims {
+                email_domain: Some(expected.into()),
+                ..domain.clone()
+            };
+            assert_eq!(matches_rule(&claims, &domain), matches);
+            assert_eq!(match_claims_narrower(&address, &domain), matches);
+        }
+    }
+
+    #[test]
+    fn groups_exact_claims_and_cross_axis_specificity() {
+        let groups = |groups: &[&str]| FederationMatchClaims {
+            groups_any: groups.iter().map(|g| (*g).to_owned()).collect(),
+            ..Default::default()
+        };
+        let claims = sample_claims();
+        let base = groups(&["eng"]);
+        assert!(match_claims_narrower(&base, &groups(&["eng", "platform"])));
+        let broad = FederationMatchClaims {
+            exact_claims: BTreeMap::from([("hd".into(), "example.com".into())]),
+            ..Default::default()
+        };
+        let mut narrow = broad.clone();
+        narrow.exact_claims.insert("org_id".into(), "42".into());
+        let rules = [rule("broad", broad), rule("narrow", narrow)];
+        assert!(
+            matches!(select_matching_rule_with_hint(&rules, &claims, None), RuleSelection::Selected(r) if r.id == "narrow")
+        );
+        for rules in [
+            [
+                rule("a", groups(&["eng", "other"])),
+                rule("b", groups(&["platform", "other"])),
+            ],
+            [
+                rule("a", base),
+                rule(
+                    "b",
+                    FederationMatchClaims {
+                        email: Some("alice@example.com".into()),
+                        ..Default::default()
+                    },
+                ),
+            ],
+        ] {
+            assert!(matches!(
+                select_matching_rule_with_hint(&rules, &claims, None),
+                RuleSelection::Ambiguous { .. }
+            ));
         }
     }
 

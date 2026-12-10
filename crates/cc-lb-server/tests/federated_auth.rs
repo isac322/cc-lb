@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use cc_lb_storage_api::{
-    FederationIssuerCreate, FederationJitTemplate, FederationMappingMode, FederationMatchClaims,
-    FederationRuleCreate, FederationSigningKeyCreate, FederationStore, PrincipalCreate,
-    PrincipalKind, PrincipalStore,
+    AuditStore, FederationIssuerCreate, FederationJitTemplate, FederationMappingMode,
+    FederationMatchClaims, FederationRuleCreate, FederationSigningKeyCreate, FederationStore,
+    PrincipalCreate, PrincipalKind, PrincipalStore,
     principal::{Limit, LimitKind},
 };
 use ring::rand::SystemRandom;
@@ -94,6 +94,170 @@ async fn exchange_token(
         .send()
         .await
         .expect("token exchange request")
+}
+
+#[tokio::test]
+async fn federation_exchange_rule_specificity() {
+    let server = common::spawn_inprocess_server_with_principal_limits_and_messages_cap(
+        "",
+        Vec::new(),
+        fake_anthropic::AppConfig::default(),
+        1 << 20,
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+    let idp = MockOidcIdp::new("k8s-key", "https://k8s.example.test");
+    let issuer = server
+        .storage
+        .create_federation_issuer(
+            FederationIssuerCreate {
+                id: None,
+                name: "k8s".into(),
+                issuer_url: idp.issuer.clone(),
+                jwks_uri: None,
+                inline_jwks: Some(idp.inline_jwks_json()),
+                proxy_header: None,
+                audiences: vec!["a".into(), "b".into()],
+                enabled: true,
+                seeded_by_config: false,
+            },
+            now,
+        )
+        .await
+        .expect("create issuer");
+    for (name, subject, audience, ttl) in [
+        ("00-catch-all", None, None, 900),
+        (
+            "10-specific",
+            Some("system:serviceaccount:ci:build"),
+            None,
+            600,
+        ),
+        ("20-tie", Some("system:serviceaccount:ci:deploy"), None, 600),
+        ("30-tie", Some("system:serviceaccount:ci:deploy"), None, 600),
+        (
+            "40-for-b",
+            Some("system:serviceaccount:ci:audience"),
+            Some("b"),
+            300,
+        ),
+        (
+            "50-for-a",
+            Some("system:serviceaccount:ci:audience"),
+            Some("a"),
+            450,
+        ),
+    ] {
+        let principal = client
+            .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+            .bearer_auth(server.admin_token)
+            .json(&json!({"name": name, "kind": "machine"}))
+            .send()
+            .await
+            .expect("create target principal")
+            .error_for_status()
+            .expect("target principal created")
+            .json::<Value>()
+            .await
+            .expect("principal response");
+        let principal_id = principal["id"]
+            .as_str()
+            .expect("principal ID")
+            .parse()
+            .expect("UUID");
+        server
+            .storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some(name.into()),
+                    issuer_id: issuer.id.clone(),
+                    name: name.into(),
+                    match_claims: FederationMatchClaims {
+                        sub_exact: subject.map(str::to_owned),
+                        audiences_any: audience.map(str::to_owned).into_iter().collect(),
+                        ..Default::default()
+                    },
+                    mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                    target_principal_id: Some(principal_id),
+                    jit_template: None,
+                    token_ttl_secs: ttl,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                now,
+            )
+            .await
+            .expect("create rule");
+    }
+    let url = format!("http://{}/v1/oauth/token", server.proxy_addr);
+    let mut denied_body = None;
+    for (subject, aud, hint, ttl) in [
+        ("deploy", json!(["a"]), None, None),
+        ("build", json!(["a"]), None, Some(600)),
+        ("audience", json!(["a"]), None, Some(450)),
+        ("audience", json!("a"), None, Some(450)),
+        ("audience", json!(["a", "b"]), None, None),
+        ("audience", json!(["a", "b"]), Some("40-for-b"), Some(300)),
+        ("audience", json!(["a"]), Some("40-for-b"), None),
+    ] {
+        let assertion = idp.sign_assertion(json!({
+            "iss": idp.issuer, "aud": aud, "email": "ci@example.test",
+            "sub": format!("system:serviceaccount:ci:{subject}"), "exp": now + 1200, "iat": now
+        }));
+        let mut request = url::form_urlencoded::Serializer::new(String::new());
+        request
+            .append_pair("grant_type", "urn:ietf:params:oauth:grant-type:jwt-bearer")
+            .append_pair("assertion", &assertion);
+        if let Some(hint) = hint {
+            request.append_pair("federation_rule_id", hint);
+        }
+        let resp = client
+            .post(&url)
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(request.finish())
+            .send()
+            .await
+            .expect("exchange request");
+        assert_eq!(
+            resp.status(),
+            if ttl.is_some() { 200 } else { 403 },
+            "{subject}: {aud}"
+        );
+        let body: Value = resp.json().await.expect("exchange response");
+        if let Some(ttl) = ttl {
+            assert_eq!(body["expires_in"], ttl);
+        } else {
+            assert_eq!(body["error"], "access_denied");
+            if let Some(previous) = &denied_body {
+                assert_eq!(&body, previous);
+            } else {
+                denied_body = Some(body);
+            }
+        }
+    }
+    let audits = server
+        .storage
+        .query_recent_audit(
+            cc_lb_storage_api::AuditQueryScope::All,
+            0,
+            u64::MAX,
+            50,
+            true,
+        )
+        .await
+        .expect("read denial audit");
+    let ambiguous = audits
+        .iter()
+        .filter_map(|entry| entry.payload.as_ref())
+        .find(|payload| {
+            payload["outcome"] == "ambiguous_rule"
+                && payload["candidate_rule_ids"] == json!(["20-tie", "30-tie"])
+        });
+    assert!(
+        ambiguous.is_some(),
+        "expected ambiguous denial audit with only the tied candidates"
+    );
 }
 
 #[tokio::test]
@@ -1367,6 +1531,7 @@ async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
             name: "boot-rule".to_owned(),
             match_claims: cc_lb_config::FederationMatchClaimsConfig {
                 email_domain: Some("example.test".to_owned()),
+                audiences_any: vec![" cc-lb ".to_owned(), "cc-lb".to_owned()],
                 ..Default::default()
             },
             mapping_mode: cc_lb_config::FederationMappingModeConfig::JitHuman,
@@ -1429,6 +1594,7 @@ async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
     assert_eq!(issuer.revision, 1);
     assert!(!rule.enabled);
     assert_eq!(rule.revision, 1);
+    assert_eq!(rule.match_claims.audiences_any, ["cc-lb"]);
 }
 
 #[cfg(feature = "postgres")]
@@ -2149,7 +2315,7 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
             "name": "iap-proxy-idp",
             "issuer_url": iap_idp.issuer,
             "inline_jwks": iap_idp.inline_jwks_json(),
-            "audiences": ["https://cc-lb-proxy.example.test"],
+            "audiences": ["https://cc-lb-proxy.example.test", "other-proxy"],
             "proxy_header": "X-Goog-IAP-Jwt-Assertion",
             "enabled": true,
         }))
@@ -2170,6 +2336,7 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
             "name": "01-iap-jit-users",
             "match_claims": {
                 "email_domain": "runbear.test",
+                "audiences_any": ["https://cc-lb-proxy.example.test"],
                 "allow_unverified_email": true,
             },
             "mapping_mode": "jit_human",
@@ -2185,6 +2352,28 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
         .await
         .expect("create iap jit rule");
     assert_eq!(rule_resp.status(), 201);
+    let alternate = client
+        .post(format!(
+            "http://{}/admin/v1/federation/rules",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "id": "iap-alternate-rule",
+            "issuer_id": "iap-proxy-idp",
+            "name": "00-iap-alternate",
+            "match_claims": {
+                "email_domain": "runbear.test",
+                "allow_unverified_email": true,
+                "audiences_any": ["other-proxy"],
+            },
+            "mapping_mode": "explicit_principal",
+            "target_principal_id": static_principal_id,
+        }))
+        .send()
+        .await
+        .expect("create alternate audience rule");
+    assert_eq!(alternate.status(), 201);
 
     // Also create an exchange-only issuer (no proxy_header) + matching rule to confirm it cannot be
     // abused via proxy headers.
@@ -2210,7 +2399,7 @@ async fn proxy_header_federation_e2e_auth_precedence_jit_cache_and_stripping() {
 
     let alice_iap_jwt = iap_idp.sign_assertion(json!({
         "iss": iap_idp.issuer,
-        "aud": "https://cc-lb-proxy.example.test",
+        "aud": ["https://cc-lb-proxy.example.test"],
         "sub": "alice-sub-1",
         "email": "alice@runbear.test",
         "exp": now + 900,

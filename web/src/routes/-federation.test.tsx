@@ -571,7 +571,7 @@ test('keeps Reload latest available on refetch error and ignores stale reload af
   expect(screen.queryByText('Latest revision loaded')).toBeNull();
 });
 
-test('omits untouched group matchers on rule rename and preserves commas when adding discrete groups', async () => {
+test('round-trips discrete group and audience matchers without patching untouched lists', async () => {
   const dnGroup = 'CN=Engineering,OU=Groups,DC=example,DC=com';
   const extraGroup = 'CN=Platform,OU=Teams,DC=example,DC=com';
   const updateRuleMutateAsync = vi.fn().mockResolvedValue({
@@ -590,7 +590,7 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
           id: 'fdis_1',
           name: 'Okta',
           issuer_url: 'https://okta.example.com',
-          audiences: ['cc-lb'],
+          audiences: ['cc-lb', 'cc-lb-build'],
           enabled: true,
           seeded_by_config: false,
           revision: 1,
@@ -613,6 +613,7 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
           match_claims: {
             email_domain: 'example.com',
             groups_any: [dnGroup],
+            audiences_any: ['cc-lb'],
             allow_unverified_email: false,
           },
           mapping_mode: 'jit_human',
@@ -637,6 +638,7 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
   } as never);
 
   renderPage();
+  expect(screen.getByText(/aud:\[cc-lb\]/)).toBeDefined();
 
   // 1. Clicking the "groups any" label does NOT trigger a remove-group button,
   //    and renaming without touching groups_any omits groups_any from PATCH body.
@@ -644,6 +646,9 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
   fireEvent.click(editButtons[1] as HTMLElement);
   fireEvent.click(screen.getByText('groups any'));
   expect(screen.getByLabelText(`Remove group ${dnGroup}`)).toBeDefined();
+  expect(
+    screen.getByRole('button', { name: 'Remove audience cc-lb' }),
+  ).toBeDefined();
   fireEvent.change(screen.getByDisplayValue('Original DN Rule'), {
     target: { value: 'Renamed DN Rule' },
   });
@@ -653,6 +658,7 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
   const firstCall = updateRuleMutateAsync.mock.calls[0]?.[0];
   expect(firstCall?.body?.name).toBe('Renamed DN Rule');
   expect(firstCall?.body?.match_claims?.groups_any).toBeUndefined();
+  expect(firstCall?.body?.match_claims?.audiences_any).toBeUndefined();
 
   // 2. Add a group containing commas via the discrete group input -> stored as a single intact element.
   fireEvent.click(
@@ -665,6 +671,12 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
     },
   );
   fireEvent.click(screen.getByRole('button', { name: 'Add group' }));
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Remove audience cc-lb' }),
+  );
+  fireEvent.change(screen.getByLabelText('audiences any'), {
+    target: { value: 'cc-lb-build' },
+  });
   fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
 
   await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(2));
@@ -672,6 +684,9 @@ test('omits untouched group matchers on rule rename and preserves commas when ad
   expect(secondCall?.body?.match_claims?.groups_any).toEqual([
     dnGroup,
     extraGroup,
+  ]);
+  expect(secondCall?.body?.match_claims?.audiences_any).toEqual([
+    'cc-lb-build',
   ]);
 });
 

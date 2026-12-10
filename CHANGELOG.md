@@ -5,6 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
+- Federation rules accept `match_claims.audiences_any` to restrict a rule to one or more audiences already trusted by its issuer.
 - The Helm chart accepts `extraInitContainers` and `extraContainers`, rendered as-is into the pod's `initContainers` and after the `cc-lb` container. Native sidecars (`restartPolicy: Always`, Kubernetes 1.29+) such as the Cloud SQL Auth Proxy are supported. Both default to empty, so existing renders are unchanged. ([#1468](https://github.com/isac322/cc-lb/issues/1468))
 - Gemini OAuth model-list routes now use project-scoped `FetchAvailableModels` and expose observed native catalog fields. Per-upstream quota reads retain separate timestamped `raw_summary` and `raw_fallback` provider snapshots, fenced to the current credential binding and OAuth profile. ([#1310](https://github.com/isac322/cc-lb/issues/1310))
 - `GET /admin/v1/subscription-quotas/latest` now includes optional `period_unknown_meters` for Gemini OAuth upstreams when provider buckets omit period labels. ([#1279](https://github.com/isac322/cc-lb/issues/1279))
@@ -24,6 +25,7 @@ All notable changes to this project will be documented in this file.
 - OpenAI OAuth upstreams now serve public Responses and Chat Completions through translation, model/image/compaction/input-token conversion, WebSocket lane emulation, realtime forwarding, and optional subscription transcription; Codex-shaped requests remain unchanged. ([#1355](https://github.com/isac322/cc-lb/issues/1355))
 
 ### Changed
+- Automatic federation rule selection now picks the single most specific match and denies ambiguous requests instead of picking by rule name. Make overlapping rules strictly nested or disjoint, or send `federation_rule_id` with token exchange.
 - Public operations requiring provider-owned state or lacking a subscription equivalent route to eligible `openai_api_key` upstreams without guessing ownership. Added the restart-only `[openai_oauth_compat]` policy, per-principal `openai_oauth_compat` override, and `openai_public_api.realtime_origin`. ([#1355](https://github.com/isac322/cc-lb/issues/1355))
 - `cc-lb-auth` now works directly inside Kubernetes and GKE workloads. It follows symlinks when reading `config.toml` and `assertion_file`, so projected ServiceAccount token, ConfigMap, and Secret mounts work without an `assertion_command` wrapper. The targets must still be regular files within the size limits, `assertion_file` symlinks must resolve inside the directory that contains the configured path (on Unix they must also be relative and are resolved race-free), and the config may be owned by the current user or root but must not be group- or world-writable. The token cache still refuses symlinks; the `file-0600` keyring still refuses a symlinked secret file on read and delete, and writes replace the entry without following it. With `allow_insecure_http = true`, `proxy_url` and `token_endpoint` also accept plain `http://` to Kubernetes Service DNS names (`<service>.<namespace>.svc[.cluster.local]`); OIDC endpoints stay loopback-only. The admin web treats GKE ServiceAccount issuers as workload-token issuers.
 
@@ -74,6 +76,7 @@ All notable changes to this project will be documented in this file.
 - API-key usage cards now preserve bounded provider error codes and classify documented OpenAI and Gemini billing or spend-limit failures with provider-specific remediation, while Anthropic billing-stop behavior and proxy responses remain unchanged. ([#1213](https://github.com/isac322/cc-lb/issues/1213))
 
 ### Fixed
+- Federation audience filters now match array-valued OIDC `aud` claims as well as string claims.
 
 - A Gemini OAuth warm-up that gets a 2xx response is no longer recorded as a success by default. Gemini sends no quota headers, so cc-lb now polls the account's quota right after the request. A started window records `success` with the real reset; a window that is still unused records `permanent_failure` with reason `window_not_started` and leaves `last_warmup_at` unchanged. If the poll fails, the attempt is recorded as before.
 - Gemini OAuth warm-up on Antigravity accounts now starts the Gemini models quota window. Previously, Antigravity used `gemini_model` (`gemini-2.5-flash-lite`), which that group does not meter, so warm-ups reported success while the window never started. Antigravity now uses the new `[warmup].gemini_antigravity_model` (default `gemini-3.8-flash-tiered`). `gemini_model` now applies only to Gemini CLI credentials, and its default is unchanged; if you set it for Antigravity accounts, move that value to `gemini_antigravity_model`.

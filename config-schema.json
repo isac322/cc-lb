@@ -788,6 +788,13 @@
           "type": "boolean",
           "default": false
         },
+        "audiences_any": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
         "email": {
           "type": [
             "string",
@@ -870,6 +877,7 @@
           "$ref": "#/$defs/FederationMatchClaimsConfig",
           "default": {
             "allow_unverified_email": false,
+            "audiences_any": [],
             "email": null,
             "email_domain": null,
             "exact_claims": {},

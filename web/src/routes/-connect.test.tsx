@@ -268,7 +268,9 @@ test('selects an enabled issuer with an active rule while keeping auto-matched r
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(promptPanel?.textContent).toContain('active-google');
-  expect(promptPanel?.textContent).toContain('auto-matched server rule');
+  expect(promptPanel?.textContent).toContain(
+    'single most specific matching rule',
+  );
   expect(promptPanel?.textContent).not.toContain('federation_rule_id');
   expect(promptPanel?.textContent).not.toContain('retired-okta');
 });
@@ -337,7 +339,9 @@ test('waits for rules to finish loading before choosing initial active issuer', 
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(promptPanel?.textContent).toContain('active-google');
-  expect(promptPanel?.textContent).toContain('auto-matched server rule');
+  expect(promptPanel?.textContent).toContain(
+    'single most specific matching rule',
+  );
   expect(promptPanel?.textContent).not.toContain('federation_rule_id');
   expect(promptPanel?.textContent).not.toContain('retired-okta');
   expect(promptPanel?.textContent).not.toContain('unmapped-issuer');
@@ -457,7 +461,9 @@ test('filters disabled issuers/rules out of selects, omits Any enabled issuer, a
     .getByText('Claude Code prompt')
     .closest('[role="tabpanel"]');
   expect(panelAfter?.textContent).toContain('primary-google');
-  expect(panelAfter?.textContent).toContain('auto-matched server rule');
+  expect(panelAfter?.textContent).toContain(
+    'single most specific matching rule',
+  );
   expect(panelAfter?.textContent).not.toContain('secondary-github');
   expect(panelAfter?.textContent).not.toContain('fdrl_secondary');
 });

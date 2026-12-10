@@ -33,3 +33,19 @@ Start an isolated `cc-lb` server (disposable SQLite DB + ports, or PostgreSQL wh
 2. Edit and submit the stale issuer form in the UI modal; assert the `409 Conflict` banner (`Revision conflict`) renders cleanly and **Refresh data** clears it after reloading.
 3. Disable the JIT principal via the accessible confirmation dialog on `/principals`; assert the same unexpired `at+jwt` immediately returns `403` on `/v1/messages`.
 4. Return to `/federation`, click **Rotate signing key** → confirm; assert a new `active` KID appears while the prior KID becomes `verify_only`. Click **Retire** on the `verify_only` KID → confirm; assert old tokens signed by that KID immediately return `401`.
+
+## 4. Automatic selection: narrower match wins, ambiguity denies
+
+1. In an isolated issuer with an inline JWKS and accepted audience `qa`, create two enabled `explicit_principal` rules for different active principals: `a-fallback` with `{}` and `z-specific` with `{"sub_exact":"qa-agent","audiences_any":["qa"]}`. Read back the rules via the admin API and check the Federation table shows the audience on `z-specific`. For SQLite, verify both persisted rule matchers through a read-only query.
+
+   ```sql
+   SELECT name, match_claims_json, revision
+   FROM federation_rules_v1
+   WHERE issuer_id = '<fixture issuer ID>'
+   ORDER BY name;
+   ```
+
+2. Exchange a verified fixture assertion with `sub: "qa-agent"` and `aud: ["qa"]`, without `federation_rule_id`. Expect `200` and confirm a proxy request using the returned credential is attributed to the specific principal in Logs. The earlier-sorting fallback must not win.
+3. PATCH `a-fallback` with its current `If-Match` revision so its matcher is identical to `z-specific`. Verify the new matcher and revision in storage and the admin API, then refresh the UI and verify both rows show the same filters.
+4. Repeat the same exchange without a hint. Expect `access_denied`, no downstream token, and an exchange audit entry identifying both candidate rule IDs. Repeat with the `z-specific` rule ID as the hint and confirm it succeeds.
+5. If the test issuer also configures `proxy_header`, repeat the same before/after sequence through the trusted local edge with the mock assertion header: expect the specific principal before the PATCH and denial after it. Direct proxy authentication has no rule hint. Run each before/after request against the replica serving the admin write, where federation view updates are synchronous.

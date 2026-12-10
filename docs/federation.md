@@ -158,6 +158,26 @@ When an identity-aware reverse proxy (such as Cloudflare Access / WARP or Google
 - **Upstream stripping & reserved names**: Every configured `proxy_header` is automatically stripped before upstream forwarding across all proxy paths; reserved auth/protocol headers (`authorization`, `x-api-key`, `x-goog-api-key`, `cookie`, `host`, etc.) cannot be configured.
 - **Exchange-only isolation**: Issuers without `proxy_header` accept assertions only on `POST /v1/oauth/token` / `POST /anthropic/v1/oauth/token`.
 
+### Rule selection
+
+The issuer's `audiences` list is the trust gate. After verifying the assertion, `cc-lb` checks the issuer's enabled rules against the verified claims.
+
+| Rule field | Match |
+| --- | --- |
+| `sub_exact` / `sub_prefix` | Exact subject or subject prefix. If both are set, both must match. |
+| `email` / `email_domain` | Case-insensitive email or domain. Requires a verified email unless `allow_unverified_email` is enabled. |
+| `groups_any` | The token must have at least one listed group. An empty list adds no restriction. |
+| `audiences_any` | The token's `aud` must contain at least one listed audience, whether `aud` is a string or an array. Each value must be in the issuer's `audiences`. An empty list adds no restriction. |
+| `exact_claims` | All listed claims must equal their configured scalar values. Use `audiences_any` for an array-valued `aud`. |
+
+`cc-lb` trims and deduplicates `audiences_any` and rejects blank entries. Remove or replace any rule references before removing an audience from the issuer.
+
+For token exchange, an explicit `federation_rule_id` selects only that rule. It must belong to the issuer, be enabled, and match the assertion; otherwise the exchange is denied without trying another rule.
+
+Without a hint (including every `proxy_header` request), `cc-lb` picks the single most specific matching rule. A rule is strictly narrower if every token it matches also matches the broader rule, and the reverse is not true. For example, an exact subject under a matching subject prefix wins over the prefix; a constrained rule wins over a catch-all. Name order is for display only.
+
+If no rule matches, or if multiple rules remain after broader matches are removed, access is denied. Identical filters are ambiguous even when they map to the same principal. A token that carries both audiences can also match two incomparable rules that each list a different audience.
+
 ---
 
 ## 3. Install `cc-lb-auth` on workstations
@@ -296,6 +316,63 @@ assertion_file = "/var/run/secrets/cc-lb/token"
 `allow_insecure_http = true` permits `http://` for the cc-lb exchange endpoint (`proxy_url` and `token_endpoint`) only for loopback hosts and Kubernetes Service DNS names: `<service>.<namespace>.svc` or `<service>.<namespace>.svc.cluster.local`. Clusters with a custom DNS domain can use the `.svc` form, which the pod resolver's search path completes. OIDC issuer, authorization, device, and token endpoints receive refresh tokens and stay limited to loopback `http://`. IP addresses, external hostnames, and short names such as `http://cc-lb` stay rejected.
 
 Plain HTTP sends the federation assertion and the short-lived `cc-lb` bearer token unencrypted across the pod network. Anyone who can observe that traffic (a compromised node, a misconfigured CNI, or a sidecar that logs requests) can replay the token until it expires. The check matches the name, not the resolved address: an `ExternalName` Service with an allowed name can point off-cluster, and the credentials then leave the cluster in plaintext. Use the opt-in only when you control the Services in that namespace and the cluster network is trusted or encrypted underneath (for example a service mesh with mTLS); otherwise terminate TLS on the Service and keep `https://`.
+
+#### One ServiceAccount mapped to two principals
+
+For workloads that share one ServiceAccount but need different cc-lb policies, project one token per audience. This Pod spec assumes a ServiceAccount named `agent` in namespace `workloads` and mounts each token into the container that uses it:
+
+```yaml
+spec:
+  serviceAccountName: agent
+  automountServiceAccountToken: false
+  containers:
+    - name: build
+      image: example.com/build-agent:1
+      volumeMounts:
+        - { name: build-token, mountPath: /var/run/secrets/build, readOnly: true }
+    - name: review
+      image: example.com/review-agent:1
+      volumeMounts:
+        - { name: review-token, mountPath: /var/run/secrets/review, readOnly: true }
+  volumes:
+    - name: build-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: cc-lb-build, expirationSeconds: 3600, path: token }
+    - name: review-token
+      projected:
+        sources:
+          - serviceAccountToken: { audience: cc-lb-review, expirationSeconds: 3600, path: token }
+```
+
+Register both audiences on the same issuer and create two rules for existing principals:
+
+```toml
+[[federation.issuers]]
+name = "cluster"
+issuer_url = "https://<service-account-issuer>"
+audiences = ["cc-lb-build", "cc-lb-review"]
+
+[[federation.rules]]
+name = "build"
+issuer_id = "cluster"
+mapping_mode = "explicit_principal"
+target_principal_name = "build"
+[federation.rules.match_claims]
+sub_exact = "system:serviceaccount:workloads:agent"
+audiences_any = ["cc-lb-build"]
+
+[[federation.rules]]
+name = "review"
+issuer_id = "cluster"
+mapping_mode = "explicit_principal"
+target_principal_name = "review"
+[federation.rules.match_claims]
+sub_exact = "system:serviceaccount:workloads:agent"
+audiences_any = ["cc-lb-review"]
+```
+
+Set each container's `assertion_file` to its mounted `token` file. No `federation_rule_id` is needed: each projected token has one audience. Audience filters distinguish issued tokens; they do not isolate workloads that can obtain each other's tokens or mint both audiences for this ServiceAccount. Use separate ServiceAccounts if you need that isolation.
 
 ### Write config safely (preserving existing profiles)
 
@@ -508,7 +585,7 @@ Inputs (ask me if any value is missing before mutating state):
 - Admin API URL: `<your-cc-lb-admin-url>` (auth via `$CC_LB_ADMIN_TOKEN`)
 - Proxy URL: `<your-cc-lb-proxy-url>` (for token exchange verification and user handoff)
 - IdP issuer URL, audiences, and optional JWKS URI override
-- Claim matching criteria (`email_domain`, `groups_any`, `sub_exact`, `sub_prefix`, or `exact_claims`, plus `allow_unverified_email: true` if needed for Cloudflare Access) and mapping mode (`jit_human` or `explicit_principal`)
+- Claim matching criteria (`email`, `email_domain`, `groups_any`, `audiences_any`, `sub_exact`, `sub_prefix`, or `exact_claims`, plus `allow_unverified_email: true` if needed for Cloudflare Access) and mapping mode (`jit_human` or `explicit_principal`). Every `audiences_any` entry must be listed on the issuer.
 
 Steps:
 1. Inspect existing state (`GET /admin/v1/federation/issuers`, `/rules`, `/signing-keys`). Note that on a fresh deployment the first active Ed25519 key is minted on demand on first token exchange or via explicit `POST /admin/v1/federation/signing-keys/rotate`.
@@ -528,4 +605,5 @@ Steps:
 - **`invalid_grant` / `access_denied` on `POST /v1/oauth/token`**:
   - Verify the external token's `iss` and `aud` match the issuer's `issuer_url` and `audiences` (Okta ID tokens use the native client ID as `aud`).
   - For Cloudflare Access, set `jwks_uri` to `https://<team>.cloudflareaccess.com/cdn-cgi/access/certs`, and remember Cloudflare Access tokens omit `email_verified` (use `sub_exact`/`sub_prefix` or explicitly set `allow_unverified_email: true`).
+  - If the exchange audit records ambiguous rule selection, inspect the candidate rule IDs and compare their filters. Remove duplicate rules or make overlapping filters strictly nested or disjoint. For exchange clients that intentionally use one matching rule, set `federation_rule_id`; direct `proxy_header` authentication does not accept a hint.
 - **Rotating Ed25519 signing keys without downtime**: Use **Rotate** on `/federation` (or `POST /admin/v1/federation/signing-keys/rotate`). The previous key moves to `verify_only` so existing tokens remain valid until expiry before you retire it.

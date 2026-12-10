@@ -213,7 +213,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
                 "name": "Patch Issuer",
                 "issuer_url": "https://patch.example.com",
                 "inline_jwks": "{\"keys\":[]}",
-                "audiences": ["cc-lb"],
+                "audiences": ["cc-lb", "ci"],
                 "enabled": true
             }),
         )
@@ -237,6 +237,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
                 "match_claims": {
                     "email_domain": "example.com",
                     "groups_any": ["eng"],
+                    "audiences_any": [" cc-lb ", "cc-lb"],
                     "exact_claims": { "hd": "example.com", "tier": "staff" },
                     "allow_unverified_email": false
                 },
@@ -260,6 +261,10 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
         "create jit rule: {created_jit_rule}"
     );
     assert_eq!(created_jit_rule["jit_template"]["name_source"], "email");
+    assert_eq!(
+        created_jit_rule["match_claims"]["audiences_any"],
+        json!(["cc-lb"])
+    );
 
     let (status, _, patched_jit_rule) = server
         .client
@@ -271,6 +276,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
                 "match_claims": {
                     "email_domain": "example.com",
                     "groups_any": ["eng", "platform"],
+                    "audiences_any": [" ci "],
                     "allow_unverified_email": false
                 },
                 "mapping_mode": "jit_human",
@@ -288,6 +294,10 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
     assert_eq!(status, StatusCode::OK, "patch jit rule: {patched_jit_rule}");
     assert_eq!(patched_jit_rule["revision"], 1);
     assert_eq!(patched_jit_rule["name"], "jit-renamed");
+    assert_eq!(
+        patched_jit_rule["match_claims"]["audiences_any"],
+        json!(["ci"])
+    );
     assert_eq!(
         patched_jit_rule["match_claims"]["exact_claims"]["hd"],
         "example.com"
@@ -308,6 +318,29 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
         patched_jit_rule["jit_template"]["default_limits"][0]["cap_micros"].as_i64(),
         Some(high_precision_cap)
     );
+    for invalid in [" ", "\0ci", "outside-issuer"] {
+        let (status, _, body) = server
+            .client
+            .json(
+                "PATCH",
+                "/admin/v1/federation/rules/rule-jit-patch",
+                Some(json!({"match_claims": {"audiences_any": [invalid]}})),
+                &[("if-match", "W/\"1\"")],
+            )
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    let (status, _, body) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/issuers/patch-issuer",
+            Some(json!({"audiences": ["cc-lb"]})),
+            &[("if-match", "W/\"0\"")],
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert!(body.to_string().contains("used by a federation rule"));
 
     // 8. Audit events recorded for federation mutations
     let audits = server

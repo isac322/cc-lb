@@ -324,7 +324,7 @@ export function FederationSetupPanel({
 
                 <Field
                   label="Claim match JSON (optional)"
-                  labelHelp='JSON object, e.g. {"email_domain":"company.com"}'
+                  labelHelp='JSON object, e.g. {"audiences_any":["cc-lb"]}. Each audience must be listed on the issuer.'
                 >
                   <input
                     type="text"

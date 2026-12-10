@@ -239,6 +239,36 @@ describe('federation setupGenerators', () => {
     expect(emptyAllowed).toEqual({ claims: {}, error: null });
   });
 
+  test('accepts audiences as a claim constraint and rejects invalid audience lists', () => {
+    const parse = (json: string) =>
+      parseAndValidateMatchClaims(json, 'google_workspace', false);
+    expect(parse('{"audiences_any":[" cc-lb "] }')).toEqual({
+      claims: { audiences_any: ['cc-lb'] },
+      error: null,
+    });
+    for (const input of ['"cc-lb"', '[1]', '[" "]']) {
+      expect(parse(`{"audiences_any":${input}}`).error).toContain(
+        'Claim filter "audiences_any" must be an array of non-empty strings.',
+      );
+    }
+    expect(parse('{"audiences_any":[]}').error).toContain(
+      'Allow unrestricted rule',
+    );
+  });
+  test('generates a bootstrap rule with audience filters', () => {
+    const snippets = buildAdminManualSnippets({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      customAudiences: 'cc-lb',
+      mappingMode: 'jit_human',
+      matchHint: '{"audiences_any":["cc-lb"]}',
+    });
+    expect(
+      snippets.find((snippet) => snippet.id === 'toml-seed')?.code,
+    ).toContain('audiences_any = ["cc-lb"]');
+  });
+
   test('buildAuthCliConfigToml formats all three assertion modes, loopback flag, and Windows paths', () => {
     const cfToml = buildAuthCliConfigToml({
       proxyUrl: 'http://127.0.0.1:8080/',

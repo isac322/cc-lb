@@ -64,12 +64,14 @@ export interface MatchClaimsValidationResult {
   error: string | null;
 }
 
+const LIST_MATCH_KEYS = ['groups_any', 'audiences_any'] as const;
+
 const ALLOWED_MATCH_CLAIM_KEYS = new Set([
   'sub_exact',
   'sub_prefix',
   'email',
   'email_domain',
-  'groups_any',
+  ...LIST_MATCH_KEYS,
   'exact_claims',
   'allow_unverified_email',
 ]);
@@ -523,7 +525,7 @@ export function parseAndValidateMatchClaims(
     if (!ALLOWED_MATCH_CLAIM_KEYS.has(key)) {
       return {
         claims: {},
-        error: `Unknown claim filter key "${key}". Allowed keys: sub_exact, sub_prefix, email, email_domain, groups_any, exact_claims, allow_unverified_email.`,
+        error: `Unknown claim filter key "${key}". Allowed keys: ${[...ALLOWED_MATCH_CLAIM_KEYS].join(', ')}.`,
       };
     }
   }
@@ -544,19 +546,20 @@ export function parseAndValidateMatchClaims(
     }
   }
 
-  if ('groups_any' in obj && obj.groups_any !== undefined) {
+  for (const key of LIST_MATCH_KEYS) {
+    const values = obj[key];
+    if (values === undefined) continue;
     if (
-      !Array.isArray(obj.groups_any) ||
-      obj.groups_any.some((g) => typeof g !== 'string' || !g.trim())
+      !Array.isArray(values) ||
+      values.some((value) => typeof value !== 'string' || !value.trim())
     ) {
       return {
         claims: {},
-        error:
-          'Claim filter "groups_any" must be an array of non-empty strings.',
+        error: `Claim filter "${key}" must be an array of non-empty strings.`,
       };
     }
-    if (obj.groups_any.length > 0) {
-      normalized.groups_any = obj.groups_any.map((g) => (g as string).trim());
+    if (values.length > 0) {
+      normalized[key] = values.map((value) => (value as string).trim());
       hasConstraint = true;
     }
   }
@@ -622,7 +625,6 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   const subPrefix = claims.sub_prefix;
   const email = claims.email;
   const emailDomain = claims.email_domain;
-  const groupsAny = claims.groups_any;
   const allowUnverified = claims.allow_unverified_email;
   const exactClaims = claims.exact_claims;
 
@@ -638,10 +640,13 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   if (typeof emailDomain === 'string' && emailDomain) {
     lines.push(`email_domain = ${tomlQuote(emailDomain)}`);
   }
-  if (Array.isArray(groupsAny) && groupsAny.length > 0) {
-    lines.push(
-      `groups_any = [${groupsAny.map((g) => tomlQuote(String(g))).join(', ')}]`,
-    );
+  for (const key of LIST_MATCH_KEYS) {
+    const values = claims[key];
+    if (Array.isArray(values) && values.length > 0) {
+      lines.push(
+        `${key} = [${values.map((value) => tomlQuote(String(value))).join(', ')}]`,
+      );
+    }
   }
   if (typeof allowUnverified === 'boolean') {
     lines.push(`allow_unverified_email = ${allowUnverified}`);

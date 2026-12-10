@@ -179,6 +179,13 @@ where
             )
             .await?;
         ensure!(rule.revision == 0);
+        // Empty vectors are omitted on serialization, so this reads the legacy
+        // JSON shape through the adapter's normal decoder.
+        let legacy = storage
+            .get_federation_rule(&rule.id)
+            .await?
+            .expect("legacy-shaped rule exists");
+        ensure!(legacy.match_claims.audiences_any.is_empty());
         ensure!(storage.list_federation_rules(Some(&issuer.id)).await?.len() == 1);
 
         let upstream_id = Uuid::new_v4();
@@ -220,8 +227,10 @@ where
                 0,
                 FederationRuleUpdate {
                     name: Some("jit-after".to_owned()),
+                    enabled: Some(false),
                     match_claims_patch: Some(cc_lb_storage_api::FederationMatchClaimsPatch {
                         groups_any: Some(vec!["eng".to_owned()]),
+                        audiences_any: Some(vec![" cc-lb ".to_owned(), "cc-lb".to_owned()]),
                         ..Default::default()
                     }),
                     jit_template_patch: Some(Some(cc_lb_storage_api::FederationJitTemplatePatch {
@@ -245,6 +254,23 @@ where
                 == Some("example.com")
         );
         ensure!(patched_jit.match_claims.groups_any == vec!["eng"]);
+        let round_trip = storage
+            .get_federation_rule(&jit_rule.id)
+            .await?
+            .expect("patched rule exists");
+        ensure!(round_trip.match_claims.audiences_any == ["cc-lb"]);
+        let orphaning = storage
+            .update_federation_issuer(
+                &issuer.id,
+                reset.revision,
+                FederationIssuerUpdate {
+                    audiences: Some(vec!["cc-lb-staging".to_owned()]),
+                    ..Default::default()
+                },
+                BASE_TS + 15,
+            )
+            .await;
+        ensure!(matches!(orphaning, Err(StorageError::Conflict { .. })));
         let tpl = patched_jit.jit_template.expect("jit template preserved");
         ensure!(tpl.name_prefix.as_deref() == Some("after-"));
         ensure!(tpl.name_source == cc_lb_storage_api::FederationJitNameSource::EmailLocal);

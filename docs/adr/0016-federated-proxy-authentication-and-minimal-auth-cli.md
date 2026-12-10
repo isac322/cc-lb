@@ -90,3 +90,9 @@ Ship client-side token acquisition in a separate lightweight workspace crate (`c
   - An active short-lived JWT remains valid until `exp` unless its principal is disabled or its signing key is retired; per-token revocation (`jti` denylist) is deferred until required.
   - Adding `POST /v1/oauth/token` (and `/anthropic/v1/oauth/token`) expands the public proxy surface and requires strict rate/size/audit defenses.
   - Client releases track the server workspace tag (`cc-lb-v<version>`) rather than publishing `cc-lb-auth-cli` to crates.io.
+
+## Addendum: audience filters and rule selection (2026-12-10)
+
+Rules can restrict the verified `aud` claim with `audiences_any`, a list drawn from the issuer's trusted audiences. The same intersection check applies to string and array claims. `exact_claims` retains scalar equality.
+
+An exchange hint selects only the rule with that ID if it is enabled and matches. Without a hint, exchange and `proxy_header` authentication discard broader matching rules and require one most specific match. Equivalent or incomparable surviving rules deny access, even if they target the same principal. Rule names order the admin display only. Exchange audit records ambiguity and candidate rule IDs without disclosing them to clients.

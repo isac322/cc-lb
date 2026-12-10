@@ -81,6 +81,8 @@ pub struct FederationMatchClaims {
     pub email_domain: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub groups_any: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub audiences_any: Vec<String>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub exact_claims: BTreeMap<String, String>,
     pub allow_unverified_email: bool,
@@ -180,12 +182,41 @@ pub struct FederationMatchClaimsPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub groups_any: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audiences_any: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact_claims: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unverified_email: Option<bool>,
 }
 
 impl FederationMatchClaims {
+    /// Normalizes rule audiences and checks each against the issuer's allowed audiences.
+    pub fn normalize_audiences(&mut self, issuer_audiences: &[String]) -> StorageResult<()> {
+        let invalid = |reason| StorageError::InvalidInput {
+            field: "match_claims.audiences_any".to_owned(),
+            reason,
+        };
+        let mut normalized = Vec::with_capacity(self.audiences_any.len());
+        for audience in &self.audiences_any {
+            let audience = audience.trim();
+            if audience.is_empty() || audience.contains('\0') {
+                return Err(invalid(
+                    "audience must not be empty or contain NUL".to_owned(),
+                ));
+            }
+            if !issuer_audiences.iter().any(|value| value == audience) {
+                return Err(invalid(format!(
+                    "audience {audience:?} is not configured on the issuer"
+                )));
+            }
+            if !normalized.iter().any(|value| value == audience) {
+                normalized.push(audience.to_owned());
+            }
+        }
+        self.audiences_any = normalized;
+        Ok(())
+    }
+
     /// Applies a partial patch onto `self`, preserving untouched fields.
     #[must_use]
     pub fn apply_patch(mut self, patch: FederationMatchClaimsPatch) -> Self {
@@ -203,6 +234,9 @@ impl FederationMatchClaims {
         }
         if let Some(groups_any) = patch.groups_any {
             self.groups_any = groups_any;
+        }
+        if let Some(audiences_any) = patch.audiences_any {
+            self.audiences_any = audiences_any;
         }
         if let Some(exact_claims) = patch.exact_claims {
             self.exact_claims = exact_claims;
