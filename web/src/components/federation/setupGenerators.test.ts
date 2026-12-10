@@ -435,6 +435,9 @@ describe('federation setupGenerators', () => {
     expect(zeroCliPrompt).toContain('Zero-CLI');
     expect(zeroCliPrompt).toContain('cf-access-jwt-assertion');
     expect(zeroCliPrompt).toContain('"warp"');
+    expect(zeroCliPrompt).toContain('%{http_code} %{content_type}');
+    expect(zeroCliPrompt).toContain('"200 application/json"*');
+    expect(zeroCliPrompt).not.toContain('curl -fsS');
     expect(zeroCliPrompt).not.toContain('cc-lb-auth token');
 
     const zeroCliSnippets = buildUserManualSnippets({

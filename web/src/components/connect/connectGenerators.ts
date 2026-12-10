@@ -239,8 +239,28 @@ function buildClientPathsAndMergeBlock(
   const verifyGeminiHeaderFlag = isProxyHeader
     ? '-H "x-goog-api-key: warp"'
     : '-H "x-goog-api-key: $TOKEN"';
-  const verifyPrefix = isProxyHeader ? '' : `TOKEN="${credExpr}" && `;
+  const credAssignment = isProxyHeader ? null : `TOKEN="${credExpr}"`;
   const ompApiKeyValue = isProxyHeader ? 'warp' : `!${helperCmd}`;
+
+  function buildSingleVerifyCommand(curlArgs: string): string {
+    const prefix = credAssignment ? `${credAssignment} && ` : '';
+    return `( ${prefix}r=$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' ${curlArgs}) && case "$r" in "200 application/json"*) echo "OK" ;; *) echo "Unexpected response: $r" >&2; exit 1 ;; esac )`;
+  }
+
+  function buildMultiVerifyCommand(curlArgLines: readonly string[]): string {
+    const lines = [
+      '(',
+      '  cclb_check() { r=$(curl -sS -o /dev/null -w \'%{http_code} %{content_type}\' "$@") || return 1; case "$r" in "200 application/json"*) return 0 ;; *) echo "Unexpected response: $r" >&2; return 1 ;; esac; }',
+      ...(credAssignment ? [`  ${credAssignment}`] : []),
+      ...curlArgLines.map((args, idx) =>
+        idx === curlArgLines.length - 1
+          ? `  cclb_check ${args} && echo "OK"`
+          : `  cclb_check ${args} && \\`,
+      ),
+      ')',
+    ];
+    return lines.join('\n');
+  }
 
   switch (input.client) {
     case 'claude':
@@ -260,7 +280,9 @@ function buildClientPathsAndMergeBlock(
               `- Set \`"env"."ANTHROPIC_BASE_URL"\` to \`${JSON.stringify(anthropicUrl)}\``,
               `- Do NOT export a conflicting \`ANTHROPIC_API_KEY\` in shell rc files; clear it if present so \`apiKeyHelper\` takes precedence cleanly.`,
             ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && echo "OK"`,
+        verifyCommand: buildSingleVerifyCommand(
+          `${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)}`,
+        ),
       };
 
     case 'codex':
@@ -296,7 +318,9 @@ function buildClientPathsAndMergeBlock(
           `\`\`\``,
           `- Ensure the shell/wrapper launching \`codex\` exports \`export CC_LB_PROXY_KEY="${credExpr}"\` (keep it out of \`config.toml\`; \`OPENAI_BASE_URL\` is ignored by Codex).`,
         ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null && echo "OK"`,
+        verifyCommand: buildSingleVerifyCommand(
+          `${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)}`,
+        ),
       };
 
     case 'gemini':
@@ -309,7 +333,9 @@ function buildClientPathsAndMergeBlock(
           `- \`export GOOGLE_GEMINI_BASE_URL=${shellSingleQuote(geminiUrl)}\` (note: variable name is \`GOOGLE_GEMINI_BASE_URL\`, not \`GEMINI_API_BASE_URL\`)`,
           `- \`export GEMINI_API_KEY="${credExpr}"\` (cc-lb accepts both static keys and federated Ed25519 JWTs via \`x-goog-api-key\` / \`Authorization: Bearer\`).`,
         ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null && echo "OK"`,
+        verifyCommand: buildSingleVerifyCommand(
+          `${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)}`,
+        ),
       };
 
     case 'omp':
@@ -356,14 +382,13 @@ function buildClientPathsAndMergeBlock(
           `    api: openai-responses`,
           `\`\`\``,
         ],
-        verifyCommand: [
-          ...(isProxyHeader ? [] : [`TOKEN="${credExpr}"`]),
-          `curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
-        ].join(' && \\\n  '),
+        verifyCommand: buildMultiVerifyCommand([
+          `${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)}`,
+          `${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)}`,
+          `${verifyAuthHeaderFlag} -H "x-openai-actor-authorization: cclb" ${shellSingleQuote(`${codexBackendUrl}/models?client_version=0.100.0`)}`,
+          `${verifyAuthHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1/models`)}`,
+          `${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)}`,
+        ]),
       };
 
     case 'opencode':
@@ -413,7 +438,10 @@ function buildClientPathsAndMergeBlock(
           `\`\`\``,
           `Ensure the launch environment exports \`export CC_LB_PROXY_KEY="${credExpr}"\`.`,
         ],
-        verifyCommand: `${verifyPrefix}curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null && curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
+        verifyCommand: buildMultiVerifyCommand([
+          `${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)}`,
+          `${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)}`,
+        ]),
       };
 
     case 'sdk':
@@ -433,13 +461,12 @@ function buildClientPathsAndMergeBlock(
               `Update the project's \`.env\` / SDK client configuration with explicit provider paths (unprefixed \`/v1/models\` and xAI calls without \`/xai/v1\` return 404):`,
               `- Load credentials dynamically via \`${helperCmd}\` rather than hardcoding secrets.`,
             ],
-        verifyCommand: [
-          ...(isProxyHeader ? [] : [`TOKEN="${credExpr}"`]),
-          `curl -fsS ${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)} >/dev/null`,
-          `curl -fsS ${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)} >/dev/null`,
-          `curl -fsS ${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)} >/dev/null && echo "OK"`,
-        ].join(' && \\\n  '),
+        verifyCommand: buildMultiVerifyCommand([
+          `${verifyAuthHeaderFlag} -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${anthropicUrl}/v1/models`)}`,
+          `${verifyAuthHeaderFlag} ${shellSingleQuote(`${openaiV1Url}/models`)}`,
+          `${verifyGeminiHeaderFlag} ${shellSingleQuote(`${geminiUrl}/v1beta/models`)}`,
+          `${verifyAuthHeaderFlag} ${shellSingleQuote(`${xaiUrl}/models`)}`,
+        ]),
       };
   }
 }

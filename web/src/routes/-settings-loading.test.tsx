@@ -3602,3 +3602,30 @@ test('field errors mark only the failing control and risk is flagged by a badge'
   });
   expect(within(proxy as HTMLElement).getByText('Modified')).toBeDefined();
 });
+
+test('shows server public_proxy_url as Proxy origin URL placeholder while saving overrides locally', () => {
+  window.localStorage.removeItem('cclb.proxyOriginOverride.v1');
+  queryMocks.useStatus.mockReturnValue(
+    loadedResult({
+      ...loadedStatus,
+      public_proxy_url: 'https://proxy.example.com',
+    }),
+  );
+  queryMocks.useConfigEditor.mockReturnValue(loadedResult(editorResponse()));
+  queryMocks.useConfigHistory.mockReturnValue(loadedResult({ entries: [] }));
+
+  render(<SettingsComponent />);
+
+  const input = screen.getByLabelText('Proxy origin URL') as HTMLInputElement;
+  expect(input.placeholder).toBe('https://proxy.example.com');
+  expect(input.value).toBe('');
+
+  fireEvent.change(input, {
+    target: { value: 'https://custom-proxy.example.com/' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+  expect(window.localStorage.getItem('cclb.proxyOriginOverride.v1')).toBe(
+    'https://custom-proxy.example.com',
+  );
+  window.localStorage.removeItem('cclb.proxyOriginOverride.v1');
+});

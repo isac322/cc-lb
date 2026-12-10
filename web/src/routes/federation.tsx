@@ -70,6 +70,7 @@ import {
   usePrincipals,
   useRetireFederationSigningKey,
   useRotateFederationSigningKey,
+  useStatus,
   useUnlinkFederationIdentity,
   useUpdateFederationIssuer,
   useUpdateFederationRule,
@@ -225,6 +226,7 @@ export function FederationPage() {
   const identitiesQuery = useFederationIdentities();
   const signingKeysQuery = useFederationSigningKeys();
   const principalsQuery = usePrincipals();
+  const statusQuery = useStatus();
   const principalNameMap = usePrincipalNameMap();
 
   const refreshFederationData = () => {
@@ -952,6 +954,7 @@ export function FederationPage() {
               ruleCount={unfilteredRules.length}
               issuersStatus={issuersStatus}
               rulesStatus={unfilteredRulesStatus}
+              serverDefaultProxyOrigin={statusQuery.data?.public_proxy_url}
               onOpenConfiguration={() => setTab('config')}
             />
           </div>

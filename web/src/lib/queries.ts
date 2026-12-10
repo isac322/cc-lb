@@ -271,6 +271,7 @@ interface StatusResponse {
   uptime_secs: number;
   build: { rust_version: string; profile: string; target: string };
   generation: number;
+  public_proxy_url?: string | null;
   upstreams: StatusUpstream[];
 }
 

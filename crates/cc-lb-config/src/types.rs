@@ -153,8 +153,26 @@ pub struct ListenerConfig {
     pub admin_addr: SocketAddr,
     #[serde(default = "default_metrics_addr")]
     pub metrics_addr: SocketAddr,
+    /// Optional public base URL for the proxy listener (for example
+    /// `https://proxy.example.com`). Surfaced to the Admin UI as the
+    /// default Proxy origin for `/connect` and `/federation` when Admin and
+    /// Proxy use separate hostnames. Can be set via
+    /// `CC_LB_LISTENER__PUBLIC_PROXY_URL`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_proxy_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tls: Option<TlsConfig>,
+}
+
+impl ListenerConfig {
+    /// Returns `public_proxy_url` trimmed with trailing slashes stripped, or `None` if unset/blank.
+    pub fn normalized_public_proxy_url(&self) -> Option<String> {
+        self.public_proxy_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| value.trim_end_matches('/').to_owned())
+    }
 }
 
 impl Default for ListenerConfig {
@@ -163,6 +181,7 @@ impl Default for ListenerConfig {
             proxy_addr: default_proxy_addr(),
             admin_addr: default_admin_addr(),
             metrics_addr: default_metrics_addr(),
+            public_proxy_url: None,
             tls: None,
         }
     }

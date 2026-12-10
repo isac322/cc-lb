@@ -48,6 +48,7 @@ vi.mock('../lib/queries', async () => {
     useFederationIssuers: vi.fn(),
     useFederationRules: vi.fn(),
     usePrincipals: vi.fn(),
+    useStatus: vi.fn(),
   };
 });
 
@@ -123,6 +124,11 @@ beforeEach(() => {
   } as never);
   vi.mocked(queries.usePrincipals).mockReturnValue({
     data: { principals: [{ id: 'p_1', name: 'default' }] },
+    isPending: false,
+    isLoading: false,
+  } as never);
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: { uptime_secs: 120 },
     isPending: false,
     isLoading: false,
   } as never);
@@ -549,4 +555,35 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
   expect(
     screen.queryByRole('option', { name: 'Proxy header (Zero-CLI)' }),
   ).toBeNull();
+});
+
+test('uses server public_proxy_url as default Proxy origin and cfAppUrl while letting localStorage override take precedence', () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      uptime_secs: 120,
+      public_proxy_url: 'https://proxy.example.com/',
+    },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
+  const { unmount } = renderConnect();
+  const originWell = screen.getByTestId('connect-proxy-origin-inline');
+  expect(originWell.textContent).toContain('https://proxy.example.com');
+  const promptPanel = screen
+    .getByText('Claude Code prompt')
+    .closest('[role="tabpanel"]');
+  expect(promptPanel?.textContent).toContain(
+    'https://proxy.example.com/anthropic',
+  );
+  unmount();
+
+  window.localStorage.setItem(
+    'cclb.proxyOriginOverride.v1',
+    'https://browser-override.example.com',
+  );
+  renderConnect();
+  expect(
+    screen.getByTestId('connect-proxy-origin-inline').textContent,
+  ).toContain('https://browser-override.example.com');
 });

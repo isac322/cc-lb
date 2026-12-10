@@ -1,6 +1,7 @@
 import { ArrowRight, Check, ChevronRight, Copy } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import type { FederationMappingMode } from '../../lib/api';
+import { useProxyOrigin } from '../../lib/proxyOrigin';
 import { useCopyButton } from '../../lib/useCopyButton';
 import {
   Button,
@@ -97,6 +98,7 @@ export interface FederationSetupPanelProps {
   ruleCount?: number;
   issuersStatus?: FederationLiveStatus;
   rulesStatus?: FederationLiveStatus;
+  serverDefaultProxyOrigin?: string | null;
   onOpenConfiguration?: () => void;
 }
 
@@ -105,19 +107,28 @@ export function FederationSetupPanel({
   ruleCount = 0,
   issuersStatus = 'ready',
   rulesStatus = 'ready',
+  serverDefaultProxyOrigin,
   onOpenConfiguration,
 }: FederationSetupPanelProps) {
-  const defaultOrigin =
+  const { defaultProxyOrigin } = useProxyOrigin(serverDefaultProxyOrigin);
+  const adminDefaultOrigin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
       : 'https://cc-lb.example.com';
 
   const [outputTab, setOutputTab] = useState<OutputTab>('prompt');
-  const [proxyUrl, setProxyUrl] = useState(defaultOrigin);
+  const [proxyUrl, setProxyUrl] = useState(defaultProxyOrigin);
+  const [hasLocalProxyOverride, setHasLocalProxyOverride] = useState(false);
+
+  useEffect(() => {
+    if (!hasLocalProxyOverride) {
+      setProxyUrl(defaultProxyOrigin);
+    }
+  }, [defaultProxyOrigin, hasLocalProxyOverride]);
 
   const [idpPreset, setIdpPreset] =
     useState<AdminIdpPreset>('cloudflare_access');
-  const [adminUrl, setAdminUrl] = useState(defaultOrigin);
+  const [adminUrl, setAdminUrl] = useState(adminDefaultOrigin);
   const [mappingMode, setMappingMode] =
     useState<FederationMappingMode>('jit_human');
   const [customIssuerUrl, setCustomIssuerUrl] = useState('');
@@ -225,7 +236,10 @@ export function FederationSetupPanel({
               <input
                 type="url"
                 value={proxyUrl}
-                onChange={(e) => setProxyUrl(e.target.value)}
+                onChange={(e) => {
+                  setProxyUrl(e.target.value);
+                  setHasLocalProxyOverride(true);
+                }}
                 placeholder="https://proxy.example.com"
                 className={cx(INPUT_CLASS, 'font-mono text-data')}
               />

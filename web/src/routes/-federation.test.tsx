@@ -64,6 +64,7 @@ vi.mock('../lib/queries', async () => {
     useFederationSigningKeys: vi.fn(),
     usePrincipals: vi.fn(),
     usePrincipalNameMap: vi.fn(),
+    useStatus: vi.fn(),
     useCreateFederationIssuer: vi.fn(),
     useUpdateFederationIssuer: vi.fn(),
     useDeleteFederationIssuer: vi.fn(),
@@ -116,6 +117,10 @@ beforeEach(() => {
   vi.mocked(queries.usePrincipalNameMap).mockReturnValue(
     new Map([['00000000-0000-4000-8000-000000000001', 'alice']]),
   );
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: { uptime_secs: 120 },
+    isLoading: false,
+  } as never);
 
   vi.mocked(queries.useFederationIssuers).mockReturnValue({
     data: { issuers: [] },
@@ -1157,4 +1162,23 @@ test('supports selecting JIT principal name source on create/edit and displays n
       }),
     );
   });
+});
+
+test('Automated setup defaults Proxy URL from status.public_proxy_url while keeping Admin URL on window origin', () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      uptime_secs: 120,
+      public_proxy_url: 'https://proxy.example.com',
+    },
+    isLoading: false,
+  } as never);
+  routeMocks.search = { tab: 'setup' };
+  renderPage();
+
+  expect((screen.getByLabelText('Proxy URL') as HTMLInputElement).value).toBe(
+    'https://proxy.example.com',
+  );
+  expect((screen.getByLabelText('Admin URL') as HTMLInputElement).value).toBe(
+    window.location.origin,
+  );
 });

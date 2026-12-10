@@ -5,28 +5,28 @@ const FALLBACK_PROXY_ORIGIN = 'https://proxy.example.com';
 
 type ProxyOriginSnapshot = {
   override: string;
-  effective: string;
 };
 
 const SERVER_SNAPSHOT: ProxyOriginSnapshot = {
   override: '',
-  effective: FALLBACK_PROXY_ORIGIN,
 };
+
+export function normalizeOrigin(raw?: string | null): string {
+  return (raw ?? '').trim().replace(/\/+$/, '');
+}
 
 function readStoredOverride(): string {
   if (typeof window === 'undefined') return '';
   try {
-    return window.localStorage.getItem(STORAGE_KEY) ?? '';
+    return normalizeOrigin(window.localStorage.getItem(STORAGE_KEY));
   } catch {
     return '';
   }
 }
 
-function resolveEffectiveOrigin(override: string): string {
-  const cleaned = override.trim().replace(/\/+$/, '');
-  if (cleaned) return cleaned;
+function resolveBrowserOrigin(): string {
   if (typeof window !== 'undefined' && window.location?.origin) {
-    return window.location.origin;
+    return normalizeOrigin(window.location.origin) || FALLBACK_PROXY_ORIGIN;
   }
   return FALLBACK_PROXY_ORIGIN;
 }
@@ -36,14 +36,10 @@ const listeners = new Set<() => void>();
 
 function readSnapshot(): ProxyOriginSnapshot {
   const override = readStoredOverride();
-  const effective = resolveEffectiveOrigin(override);
-  if (
-    cachedSnapshot?.override === override &&
-    cachedSnapshot.effective === effective
-  ) {
+  if (cachedSnapshot?.override === override) {
     return cachedSnapshot;
   }
-  cachedSnapshot = { override, effective };
+  cachedSnapshot = { override };
   return cachedSnapshot;
 }
 
@@ -68,7 +64,7 @@ const proxyOriginStore = {
       : (cachedSnapshot ?? readSnapshot()),
   getServerSnapshot: (): ProxyOriginSnapshot => SERVER_SNAPSHOT,
   set: (next: string) => {
-    const normalized = next.trim().replace(/\/+$/, '');
+    const normalized = normalizeOrigin(next);
     if (typeof window !== 'undefined') {
       try {
         if (normalized) {
@@ -81,12 +77,8 @@ const proxyOriginStore = {
       }
     }
     const previous = cachedSnapshot;
-    const effective = resolveEffectiveOrigin(normalized);
-    if (
-      cachedSnapshot?.override !== normalized ||
-      cachedSnapshot.effective !== effective
-    ) {
-      cachedSnapshot = { override: normalized, effective };
+    if (cachedSnapshot?.override !== normalized) {
+      cachedSnapshot = { override: normalized };
     }
     if (cachedSnapshot !== previous) notify();
   },
@@ -108,7 +100,7 @@ const proxyOriginStore = {
   },
 };
 
-export function useProxyOrigin() {
+export function useProxyOrigin(serverDefault?: string | null) {
   const snapshot = useSyncExternalStore(
     proxyOriginStore.subscribe,
     proxyOriginStore.getSnapshot,
@@ -118,9 +110,16 @@ export function useProxyOrigin() {
     proxyOriginStore.set(next);
   }, []);
 
+  const serverDefaultProxyOrigin = normalizeOrigin(serverDefault);
+  const fallbackProxyOrigin =
+    serverDefaultProxyOrigin || resolveBrowserOrigin();
+  const defaultProxyOrigin = snapshot.override || fallbackProxyOrigin;
+
   return {
     proxyOriginOverride: snapshot.override,
-    defaultProxyOrigin: snapshot.effective,
+    serverDefaultProxyOrigin,
+    fallbackProxyOrigin,
+    defaultProxyOrigin,
     setProxyOriginOverride,
   };
 }

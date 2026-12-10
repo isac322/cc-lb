@@ -168,3 +168,21 @@ test('includes optional proxy_header in admin setup output and rejects invalid h
     screen.getByText(/"proxy_header": "cf-access-jwt-assertion"/),
   ).toBeDefined();
 });
+
+test('uses serverDefaultProxyOrigin for Proxy URL while keeping Admin URL on window origin', () => {
+  render(
+    <FederationSetupPanel
+      issuerCount={1}
+      ruleCount={1}
+      serverDefaultProxyOrigin="https://proxy.example.com"
+      onOpenConfiguration={() => {}}
+    />,
+  );
+
+  expect((screen.getByLabelText('Proxy URL') as HTMLInputElement).value).toBe(
+    'https://proxy.example.com',
+  );
+  expect((screen.getByLabelText('Admin URL') as HTMLInputElement).value).toBe(
+    window.location.origin,
+  );
+});

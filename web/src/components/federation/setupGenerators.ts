@@ -789,7 +789,7 @@ export function buildUserOnboardingPrompt(input: UserOnboardingInput): string {
       '2. Configure client base URLs using explicit provider prefixes and a non-managed placeholder API key (`warp`):',
       `   - Claude Code (\`~/.claude/settings.json\`): set \`env.ANTHROPIC_BASE_URL\` to \`${JSON.stringify(`${proxyUrl}/anthropic`)}\` and \`env.ANTHROPIC_API_KEY\` to \`"warp"\` (omit \`apiKeyHelper\`).`,
       `   - oh-my-pi (\`~/.omp/agent/models.yml\`): set \`baseUrl\` (for example \`${tomlQuote(`${proxyUrl}/anthropic`)}\`) and \`apiKey: "warp"\` with \`authHeader: true\`.`,
-      `3. Verify end-to-end readiness with \`curl -fsS -H "x-api-key: warp" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${proxyUrl}/anthropic/v1/models`)} >/dev/null && echo "OK"\` and report which files were changed.`,
+      `3. Verify end-to-end readiness with \`( r=$(curl -sS -o /dev/null -w '%{http_code} %{content_type}' -H "x-api-key: warp" -H "anthropic-version: 2023-06-01" ${shellSingleQuote(`${proxyUrl}/anthropic/v1/models`)}) && case "$r" in "200 application/json"*) echo "OK" ;; *) echo "Unexpected response: $r" >&2; exit 1 ;; esac )\` and report which files were changed.`,
     ].join('\n');
   }
 
