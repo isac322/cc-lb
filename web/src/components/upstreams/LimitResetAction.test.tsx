@@ -141,6 +141,7 @@ function observe(
     pending?: boolean;
     error?: boolean;
     inFlight?: boolean;
+    suppressed?: boolean;
     nowMs?: number;
   } = {},
 ) {
@@ -164,16 +165,18 @@ function observe(
           };
   }
   const nowMs = options.nowMs ?? NOW;
+  const derived = deriveCouponNudge(
+    couponInventory(data) ?? undefined,
+    windows,
+    nowMs,
+  );
+  const suppressed = options.suppressed ?? true;
   const state: CouponNudgeState = {
     resetsQ,
     nowMs,
-    suppressed: true,
-    nudge: null,
-    derived: deriveCouponNudge(
-      couponInventory(data) ?? undefined,
-      windows,
-      nowMs,
-    ),
+    suppressed,
+    nudge: suppressed ? null : derived,
+    derived,
     claimInFlight: options.inFlight ?? false,
   };
   vi.mocked(useCouponNudge).mockReturnValue(state);
@@ -649,5 +652,29 @@ describe('OpenAI inventory aging between polls', () => {
         .disabled,
     ).toBe(true);
     expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it('nudges the detail header button for OpenAI when a covered window reaches 100%', () => {
+    const data = inventory('openai', [grant()]);
+    const fullWeekly: CouponQuotaWindow[] = [
+      {
+        window: '7d',
+        utilization: 1,
+        state: 'fresh',
+        resets_at_unix_secs: NOW / 1000 + 4 * HOUR,
+      },
+    ];
+    observe(data, fullWeekly, { suppressed: false });
+    render(
+      <LimitResetAction
+        upstream={upstream}
+        credentialsStored
+        quotaWindows={fullWeekly}
+      />,
+    );
+    const button = screen.getByRole('button', { name: /Reset quota/ });
+    expect(button.getAttribute('title')).toContain(
+      'Weekly window resets on its own',
+    );
   });
 });

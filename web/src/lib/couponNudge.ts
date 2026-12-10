@@ -203,6 +203,34 @@ export function deriveCouponNudge(
         }
       }
     }
+    if (g.openai_credit?.reset_type === 'codex_rate_limits') {
+      for (const mw of g.openai_manual_redemption?.windows ?? []) {
+        const w = byWindow.get(mw.window);
+        if (w != null && w.state !== 'fresh') continue;
+        const used =
+          w?.state === 'fresh' &&
+          w.utilization != null &&
+          Number.isFinite(w.utilization)
+            ? w.utilization * 100
+            : mw.used_percent;
+        if (used == null || !Number.isFinite(used) || used < 100) continue;
+        const resetSecs =
+          w?.state === 'fresh' && w.resets_at_unix_secs != null
+            ? w.resets_at_unix_secs
+            : mw.resets_at_unix_secs;
+        if (resetSecs == null || !Number.isFinite(resetSecs)) continue;
+        const wait = resetSecs * 1000 - nowMs;
+        if (
+          wait >= LIMIT_MIN_WAIT_MS &&
+          (wait > limitedWaitMs ||
+            (wait === limitedWaitMs && limitedIsFableWeekly))
+        ) {
+          limitedWaitMs = wait;
+          limitedWindow = mw.window;
+          limitedIsFableWeekly = false;
+        }
+      }
+    }
   }
   if (limitedWindow != null) {
     return {
@@ -241,6 +269,7 @@ const nowListeners = new Set<() => void>();
 function subscribeNow(listener: () => void): () => void {
   nowListeners.add(listener);
   if (nowTimer == null) {
+    nowSnapshot = Date.now();
     nowTimer = setInterval(() => {
       nowSnapshot = Date.now();
       for (const l of nowListeners) l();

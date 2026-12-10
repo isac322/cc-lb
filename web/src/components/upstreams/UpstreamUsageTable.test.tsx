@@ -13,7 +13,15 @@ import type {
   QuotaSnapshot,
   SubscriptionQuotaWindow,
 } from '../../lib/api';
-import type { CouponInventory } from '../../lib/couponInventory';
+import {
+  type CouponInventory,
+  type CouponInventoryResponse,
+  couponInventoryForUpstream,
+} from '../../lib/couponInventory';
+import {
+  clearPendingLimitResetOp,
+  savePendingLimitResetOp,
+} from '../../lib/limitResets';
 import type { OAuthReconnectNudge } from '../../lib/oauthReconnect';
 import type { Upstream } from '../../lib/queries';
 import {
@@ -947,5 +955,228 @@ describe('Gemini and API-key coupon column removal', () => {
     expect(screen.getByTestId('upstream-usage-header').className).toContain(
       'pr-20',
     );
+  });
+});
+
+describe('UpstreamUsageTable coupon urgency nudges', () => {
+  const NOW = Date.now();
+
+  function makeCouponFleet(
+    entries: CouponInventoryResponse['upstreams'],
+    upstreams: readonly Upstream[],
+  ) {
+    const fleet: CouponInventoryResponse = { upstreams: entries };
+    return new Map(
+      upstreams.map((upstream) => [
+        upstream.id,
+        couponInventoryForUpstream({ upstream, fleet, nowMs: NOW }),
+      ]),
+    );
+  }
+
+  function anthropicEntry(
+    id: string,
+    {
+      endsAt = new Date(NOW + 7 * 86_400_000).toISOString(),
+      clears = ['7d'],
+      usableNow = true,
+      blocking = [] as string[],
+    } = {},
+  ): CouponInventoryResponse['upstreams'][number] {
+    return {
+      upstream_id: id,
+      provider: 'anthropic',
+      account_id: `${id}-acc`,
+      organization_id: `${id}-org`,
+      openai: null,
+      cedar_ember: {
+        eligible: true,
+        ineligible_reason: null,
+        at_limit: null,
+        grants: [
+          {
+            id: `${id}-grant`,
+            label: 'Weekly reset',
+            type: 'weekly',
+            gives_back_weekly: false,
+            unavailable_reason: null,
+            resets_total: 1,
+            resets_left: 1,
+            starts_at: null,
+            ends_at: endsAt,
+            clears,
+            paused: false,
+            usable_now: usableNow,
+            use_requires_limit: false,
+            percent_used: {},
+            blocking,
+          },
+        ],
+        next_grant_id: null,
+        weekly_resets_at: null,
+        cooldown_until: null,
+      },
+    };
+  }
+
+  function openaiEntry(
+    id: string,
+    {
+      expiresAt = new Date(NOW + 7 * 86_400_000).toISOString(),
+      usedPercent = 50,
+      resetInSecs = 4 * 3600,
+    } = {},
+  ): CouponInventoryResponse['upstreams'][number] {
+    return {
+      upstream_id: id,
+      provider: 'openai',
+      account_id: `${id}-acc`,
+      organization_id: null,
+      cedar_ember: null,
+      openai: {
+        available_count: 1,
+        manual_redemption: {
+          eligible: usedPercent > 20,
+          reason: usedPercent > 20 ? null : 'below_redemption_threshold',
+          windows: [
+            {
+              window: '7d',
+              used_percent: usedPercent,
+              resets_at_unix_secs: Math.floor(NOW / 1000) + resetInSecs,
+              duration_seconds: 604800,
+            },
+          ],
+        },
+        credits: [
+          {
+            id: `${id}-credit`,
+            reset_type: 'codex_rate_limits',
+            status: 'available',
+            is_supported_by_plan: true,
+            granted_at: null,
+            expires_at: expiresAt,
+            title: 'Full reset',
+            description: null,
+          },
+        ],
+      },
+    };
+  }
+
+  it('highlights quiet, limit, expiry, and limit+expiry states across Anthropic and OpenAI', () => {
+    const usageData = data([
+      ['anthropic-quiet', 'anthropic_oauth', true, 'active', 0.1, 0.2],
+      ['anthropic-limit', 'anthropic_oauth', true, 'active', 0.1, 1.0],
+      ['anthropic-expiry', 'anthropic_oauth', true, 'active', 0.1, 0.2],
+      ['anthropic-both', 'anthropic_oauth', true, 'active', 0.1, 1.0],
+      ['openai-quiet', 'openai_oauth', true, 'active', 0.1, 0.4],
+      ['openai-limit', 'openai_oauth', true, 'active', 0.1, 1.0],
+      ['openai-expiry', 'openai_oauth', true, 'active', 0.1, 0.4],
+    ]);
+    const soonIso = new Date(NOW + 4 * 3_600_000).toISOString();
+    const coupons = makeCouponFleet(
+      [
+        anthropicEntry('anthropic-quiet'),
+        anthropicEntry('anthropic-limit'),
+        anthropicEntry('anthropic-expiry', { endsAt: soonIso }),
+        anthropicEntry('anthropic-both', { endsAt: soonIso }),
+        openaiEntry('openai-quiet', { usedPercent: 40 }),
+        openaiEntry('openai-limit', { usedPercent: 100 }),
+        openaiEntry('openai-expiry', { expiresAt: soonIso, usedPercent: 40 }),
+      ],
+      usageData.rows.map((row) => row.upstream),
+    );
+
+    render(<UpstreamUsageTable data={{ ...usageData, coupons }} />);
+
+    const trigger = (id: string) =>
+      screen.getByRole('button', {
+        name: new RegExp(`^Coupons for ${id}:`),
+      });
+
+    expect(trigger('anthropic-quiet').dataset.nudge).toBe('quiet');
+    expect(trigger('anthropic-quiet').dataset.expiresSoon).toBeUndefined();
+    expect(trigger('anthropic-quiet').className).toContain('text-text-muted');
+
+    expect(trigger('anthropic-limit').dataset.nudge).toBe('limit');
+    expect(trigger('anthropic-limit').dataset.expiresSoon).toBeUndefined();
+    expect(trigger('anthropic-limit').className).toContain(
+      'border-border-strong',
+    );
+    expect(trigger('anthropic-limit').className).toContain('text-text');
+    expect(trigger('anthropic-limit').getAttribute('title')).toContain(
+      'Weekly window resets on its own',
+    );
+
+    expect(trigger('anthropic-expiry').dataset.nudge).toBe('expiry');
+    expect(trigger('anthropic-expiry').dataset.expiresSoon).toBe('true');
+    expect(trigger('anthropic-expiry').className).toContain('text-warn-text');
+    expect(trigger('anthropic-expiry').className).toContain('bg-warn/12');
+
+    expect(trigger('anthropic-both').dataset.nudge).toBe('limit');
+    expect(trigger('anthropic-both').dataset.expiresSoon).toBe('true');
+    expect(trigger('anthropic-both').className).toContain('text-warn-text');
+    expect(trigger('anthropic-both').getAttribute('title')).toContain(
+      'Expires',
+    );
+
+    expect(trigger('openai-quiet').dataset.nudge).toBe('quiet');
+    expect(trigger('openai-limit').dataset.nudge).toBe('limit');
+    expect(trigger('openai-limit').className).toContain('border-border-strong');
+    expect(trigger('openai-expiry').dataset.nudge).toBe('expiry');
+    expect(trigger('openai-expiry').dataset.expiresSoon).toBe('true');
+    expect(trigger('openai-expiry').className).toContain('text-warn-text');
+  });
+
+  it('suppresses nudges while quota is pending, errored, claiming, or awaiting pendingOp confirmation', () => {
+    const usageData = data([
+      ['claude-a', 'anthropic_oauth', true, 'active', 0.1, 1.0],
+      ['claude-b', 'anthropic_oauth', true, 'active', 0.1, 1.0],
+    ]);
+    const coupons = makeCouponFleet(
+      [anthropicEntry('claude-a'), anthropicEntry('claude-b')],
+      usageData.rows.map((row) => row.upstream),
+    );
+    savePendingLimitResetOp({
+      upstream_id: 'claude-b',
+      account_id: 'claude-b-acc',
+      organization_id: 'claude-b-org',
+      grant_id: 'claude-b-grant',
+      request_id: 'req-1',
+      started_at_unix_secs: Math.floor(NOW / 1000),
+    });
+
+    try {
+      const { rerender } = render(
+        <UpstreamUsageTable
+          data={{
+            ...usageData,
+            coupons,
+            claimingUpstreamIds: new Set(['claude-a']),
+          }}
+        />,
+      );
+      expect(
+        screen.getByRole('button', { name: /^Coupons for claude-a:/ }).dataset
+          .nudge,
+      ).toBe('quiet');
+      expect(
+        screen.getByRole('button', { name: /^Coupons for claude-b:/ }).dataset
+          .nudge,
+      ).toBe('quiet');
+
+      clearPendingLimitResetOp('claude-b');
+      rerender(
+        <UpstreamUsageTable
+          data={{ ...usageData, coupons, quotaError: true }}
+        />,
+      );
+      expect(
+        screen.getByRole('button', { name: /^Coupons for claude-a:/ }).dataset
+          .nudge,
+      ).toBe('quiet');
+    } finally {
+      clearPendingLimitResetOp('claude-b');
+    }
   });
 });

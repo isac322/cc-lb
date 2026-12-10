@@ -1,6 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { deriveCouponNudge, type NudgeQuotaWindow } from './couponNudge';
-import type { CedarEmberLimitResets, LimitResetGrant } from './limitResets';
+import { couponInventory } from './couponPresentation';
+import type {
+  CedarEmberLimitResets,
+  LimitResetGrant,
+  LimitResetsResponse,
+  OpenAIManualResetWindow,
+} from './limitResets';
 
 const NOW = Date.parse('2026-09-24T12:00:00Z');
 const HOUR = 3_600_000;
@@ -210,5 +216,180 @@ describe('deriveCouponNudge', () => {
     expect(fullWeeklyAndBucket.detail).toContain(
       'Fable reset restores its Fable portion',
     );
+  });
+
+  it('derives limit and expiry nudges for OpenAI codex_rate_limits coupons', () => {
+    const nowSecs = NOW / 1000;
+    const makeOpenAI = ({
+      expiresAt = new Date(NOW + 7 * 24 * HOUR).toISOString(),
+      windows = [
+        {
+          window: '7d',
+          used_percent: 100,
+          resets_at_unix_secs: nowSecs + 4 * 3600,
+          duration_seconds: 604800,
+        },
+      ] as OpenAIManualResetWindow[],
+      eligible = true,
+      reason = null as string | null,
+    } = {}): CedarEmberLimitResets => {
+      const response: LimitResetsResponse = {
+        provider: 'openai',
+        account_id: 'acc-1',
+        organization_id: null,
+        cedar_ember: null,
+        openai: {
+          available_count: 1,
+          manual_redemption: {
+            eligible,
+            reason,
+            windows,
+          },
+          credits: [
+            {
+              id: 'credit-1',
+              reset_type: 'codex_rate_limits',
+              status: 'available',
+              is_supported_by_plan: true,
+              granted_at: '2026-09-01T00:00:00Z',
+              expires_at: expiresAt,
+              title: 'Full reset',
+              description: null,
+            },
+          ],
+        },
+      };
+      return couponInventory(response)!;
+    };
+
+    const fullWeekly = deriveCouponNudge(makeOpenAI(), [], NOW);
+    expect(fullWeekly.kind).toBe('limit');
+    expect(fullWeekly.detail).toContain('Weekly');
+
+    // Natural reset inside 1 hour suppresses the limit nudge.
+    const resetsSoon = deriveCouponNudge(
+      makeOpenAI({
+        windows: [
+          {
+            window: '5h',
+            used_percent: 100,
+            resets_at_unix_secs: nowSecs + 1800,
+            duration_seconds: 18000,
+          },
+        ],
+      }),
+      [],
+      NOW,
+    );
+    expect(resetsSoon.kind).toBe('quiet');
+
+    // Fresh /latest windows take precedence over manual_redemption snapshots.
+    const freshOverride = deriveCouponNudge(
+      makeOpenAI({
+        windows: [
+          {
+            window: '7d',
+            used_percent: 80,
+            resets_at_unix_secs: nowSecs + 4 * 3600,
+            duration_seconds: 604800,
+          },
+        ],
+      }),
+      [
+        window({
+          window: '7d',
+          utilization: 1,
+          resets_at_unix_secs: nowSecs + 5 * 3600,
+        }),
+      ],
+      NOW,
+    );
+    expect(freshOverride.kind).toBe('limit');
+
+    const freshReset = deriveCouponNudge(
+      makeOpenAI(),
+      [
+        window({
+          window: '7d',
+          utilization: 0,
+          resets_at_unix_secs: nowSecs + 5 * 3600,
+        }),
+      ],
+      NOW,
+    );
+    expect(freshReset.kind).toBe('quiet');
+
+    const staleLatest = deriveCouponNudge(
+      makeOpenAI(),
+      [window({ window: '7d', state: 'stale', utilization: 1 })],
+      NOW,
+    );
+    expect(staleLatest.kind).toBe('quiet');
+
+    // Monthly windows absent from /latest still nudge when manual_redemption reports 100%.
+    const monthlyFull = deriveCouponNudge(
+      makeOpenAI({
+        windows: [
+          {
+            window: 'monthly',
+            used_percent: 100,
+            resets_at_unix_secs: nowSecs + 5 * 3600,
+            duration_seconds: 2592000,
+          },
+        ],
+      }),
+      [],
+      NOW,
+    );
+    expect(monthlyFull.kind).toBe('limit');
+    expect(monthlyFull.detail).toContain('Monthly');
+
+    // Expiry inside 24h surfaces as 'expiry' alone, or orthogonal expiresSoonAt on 'limit'.
+    const soonIso = new Date(NOW + 6 * HOUR).toISOString();
+    const expiryOnly = deriveCouponNudge(
+      makeOpenAI({
+        expiresAt: soonIso,
+        windows: [
+          {
+            window: '7d',
+            used_percent: 45,
+            resets_at_unix_secs: nowSecs + 4 * 3600,
+            duration_seconds: 604800,
+          },
+        ],
+      }),
+      [],
+      NOW,
+    );
+    expect(expiryOnly.kind).toBe('expiry');
+    expect(expiryOnly.expiresSoonAt).toBe(Date.parse(soonIso));
+
+    const limitAndExpiry = deriveCouponNudge(
+      makeOpenAI({ expiresAt: soonIso }),
+      [],
+      NOW,
+    );
+    expect(limitAndExpiry.kind).toBe('limit');
+    expect(limitAndExpiry.expiresSoonAt).toBe(Date.parse(soonIso));
+
+    // Below 20% usage is blocked by manual_usage_not_needed -> usableCount 0, quiet.
+    const lowUsage = deriveCouponNudge(
+      makeOpenAI({
+        eligible: false,
+        reason: 'below_redemption_threshold',
+        windows: [
+          {
+            window: '7d',
+            used_percent: 10,
+            resets_at_unix_secs: nowSecs + 4 * 3600,
+            duration_seconds: 604800,
+          },
+        ],
+      }),
+      [],
+      NOW,
+    );
+    expect(lowUsage.usableCount).toBe(0);
+    expect(lowUsage.kind).toBe('quiet');
   });
 });

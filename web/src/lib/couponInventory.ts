@@ -40,6 +40,7 @@ export interface CouponInventory {
   supported: boolean;
   groups: CouponInventoryGroup[];
   credentialsStored: boolean | undefined;
+  observation?: LimitResetsResponse;
 }
 
 /** One cached fleet read; each upstream keeps its own provider observation. */
@@ -141,7 +142,14 @@ export function couponInventoryForUpstream({
         resets: total - groups.length,
       });
     }
-    return { total, complete: true, supported, groups, credentialsStored };
+    return {
+      total,
+      complete: true,
+      supported,
+      groups,
+      credentialsStored,
+      observation,
+    };
   }
   const native = observation.cedar_ember;
   if (!native) return { ...unknown, credentialsStored };
@@ -167,6 +175,7 @@ export function couponInventoryForUpstream({
     supported,
     groups,
     credentialsStored,
+    observation,
   };
 }
 
