@@ -606,6 +606,19 @@ impl Lifecycle {
                 .is_candidate_degraded(upstream_id, now_unix_millis)
     }
 
+    pub(crate) fn is_upstream_not_healthy_or_rate_limited(
+        &self,
+        upstream_id: Uuid,
+        now_unix_secs: u64,
+        now_unix_millis: u64,
+    ) -> bool {
+        self.availability
+            .is_rate_limited_at_secs(upstream_id, now_unix_secs)
+            || !self
+                .availability
+                .is_candidate_healthy(upstream_id, now_unix_millis)
+    }
+
     pub(crate) fn finish_attempt_overload(
         &self,
         upstream_id: Uuid,
@@ -1698,6 +1711,33 @@ impl Lifecycle {
             body,
             upstream_id,
         );
+    }
+
+    pub(crate) fn clear_openai_session_hint_if_matches(
+        &self,
+        principal_id: &str,
+        headers: &HeaderMap,
+        body: &Value,
+        upstream_id: Uuid,
+    ) {
+        let identity = request_identity_metadata(
+            headers,
+            Some(body),
+            Some(ProviderCapability::OpenaiResponses),
+        );
+        for key in collect_provider_session_hint_keys(
+            Provider::Openai,
+            Some(body),
+            headers,
+            identity.observed_session_id.as_deref(),
+        ) {
+            self.openai_session_hint.clear_for_provider_if_matches(
+                Provider::Openai,
+                principal_id,
+                &key,
+                upstream_id,
+            );
+        }
     }
 
     pub(crate) fn record_xai_session_hint(
@@ -2893,13 +2933,22 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        let is_prewarm = is_openai && is_openai_prewarm_request(body);
         let is_candidate_blocked = |candidate: &UpstreamCandidate| {
             session_rate_limited_upstreams.contains(&candidate.upstream_id)
-                || self.is_upstream_degraded_or_rate_limited(
-                    candidate.upstream_id,
-                    now_unix_secs,
-                    now_unix_millis,
-                )
+                || if is_prewarm {
+                    self.is_upstream_not_healthy_or_rate_limited(
+                        candidate.upstream_id,
+                        now_unix_secs,
+                        now_unix_millis,
+                    )
+                } else {
+                    self.is_upstream_degraded_or_rate_limited(
+                        candidate.upstream_id,
+                        now_unix_secs,
+                        now_unix_millis,
+                    )
+                }
                 || (has_sub_pref
                     && subscription_hard_blocked(
                         canonical_model.as_str(),
@@ -3363,16 +3412,28 @@ impl Lifecycle {
             if has_non_rate_limited {
                 candidates.retain(|candidate| {
                     !session_rate_limited_upstreams.contains(&candidate.upstream_id)
-                        && !self.is_upstream_degraded_or_rate_limited(
-                            candidate.upstream_id,
-                            now_unix_secs,
-                            now_unix_millis,
-                        )
+                        && !if is_prewarm {
+                            self.is_upstream_not_healthy_or_rate_limited(
+                                candidate.upstream_id,
+                                now_unix_secs,
+                                now_unix_millis,
+                            )
+                        } else {
+                            self.is_upstream_degraded_or_rate_limited(
+                                candidate.upstream_id,
+                                now_unix_secs,
+                                now_unix_millis,
+                            )
+                        }
                 });
             } else if !self.availability.is_fast_all_healthy() {
                 candidates = self
                     .availability
-                    .partition_candidates(candidates, |c| c.upstream_id)
+                    .partition_candidates_with_probe_policy(
+                        candidates,
+                        |c| c.upstream_id,
+                        !is_prewarm,
+                    )
                     .selected;
             }
         }
@@ -4144,6 +4205,7 @@ impl Lifecycle {
             owner_epoch: Some(0),
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys: Vec::new(),
+            counts_for_health_recovery: true,
         };
         bind_upstream_affinity_keys(&context, &keys, unix_secs(self.clock.now()), None)
             .await
@@ -5439,6 +5501,9 @@ impl Lifecycle {
                 None,
             ));
         }
+        let counts_for_health_recovery = request_capability.counts_for_health_recovery()
+            && !(request_capability == ProviderCapability::OpenaiResponses
+                && body_view.value().is_some_and(is_openai_prewarm_request));
         let mut http_in_panic_mode = false;
         let mut pipeline_result = if let Some(precomputed) = precomputed_pipeline_result.take() {
             precomputed
@@ -5446,9 +5511,11 @@ impl Lifecycle {
             let filters = router_pipeline.filters_for(request_kind.provider());
             let mut degraded_fallback: Vec<cc_lb_domain::UpstreamCandidate> = Vec::new();
             if request_affinity.is_none() && !self.availability.is_fast_all_healthy() {
-                let partitioned = self
-                    .availability
-                    .partition_candidates(candidates, |candidate| candidate.upstream_id);
+                let partitioned = self.availability.partition_candidates_with_probe_policy(
+                    candidates,
+                    |candidate| candidate.upstream_id,
+                    counts_for_health_recovery,
+                );
                 http_in_panic_mode = partitioned.panic_mode;
                 if !http_in_panic_mode {
                     degraded_fallback = partitioned.degraded;
@@ -5465,9 +5532,11 @@ impl Lifecycle {
                 && result.failure.is_none()
                 && result.candidates.is_empty()
             {
-                let panic_part = self
-                    .availability
-                    .partition_candidates(degraded_fallback, |candidate| candidate.upstream_id);
+                let panic_part = self.availability.partition_candidates_with_probe_policy(
+                    degraded_fallback,
+                    |candidate| candidate.upstream_id,
+                    counts_for_health_recovery,
+                );
                 http_in_panic_mode = panic_part.panic_mode;
                 result = run_panic_filter_pipeline(filters, &ctx, &principal, panic_part.selected);
             }
@@ -5857,6 +5926,7 @@ impl Lifecycle {
                 }),
             observer: observer.as_ref(),
             handle_span: &handle_span,
+            counts_for_health_recovery,
             enabled: !single_owner
                 && ((request_affinity.is_none() && !single_unestablished_probe)
                     || strip_openai_reasoning_on_owner_failover),
@@ -5895,8 +5965,9 @@ impl Lifecycle {
             fanout_responses = None;
             overload_already_recorded = false;
             let mut pre_output_timing: Option<compat_response::CompatBodyTiming> = None;
-            let mut attempt_probe_guard =
-                self.availability.try_begin_probe(routed.route.upstream_id);
+            let mut attempt_probe_guard = counts_for_health_recovery
+                .then(|| self.availability.try_begin_probe(routed.route.upstream_id))
+                .flatten();
             let attempt_rl_epoch = self.availability.current_rate_limit_epoch();
             // A failed-over upstream is announced before its signer is built,
             // so a terminal failure here never reports the previous upstream's
@@ -7363,6 +7434,7 @@ impl Lifecycle {
             owner_epoch: routed_owner_epoch,
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys,
+            counts_for_health_recovery,
         };
         response = self
             .finish_success_response(
@@ -8713,7 +8785,8 @@ impl Lifecycle {
                     reason,
                     &mut probe_guard,
                 );
-            } else if !body_collect_failed
+            } else if response_affinity_context.counts_for_health_recovery
+                && !body_collect_failed
                 && parts.status.is_success()
                 && !non_error_status_response_failed
                 && !native_response_failed
@@ -9993,6 +10066,7 @@ impl Lifecycle {
         }
         let availability = Arc::clone(&self.availability);
         let health_upstream_id = response_affinity_context.upstream_id;
+        let counts_for_health_recovery = response_affinity_context.counts_for_health_recovery;
         let explicit_non_sse_non_json = parts.headers.contains_key(CONTENT_TYPE)
             && !upstream_is_sse
             && !has_json_content_type(&parts.headers);
@@ -10620,7 +10694,8 @@ impl Lifecycle {
                                         }
                                     }
                                 }
-                                if !health_recorded
+                                if counts_for_health_recovery
+                                    && !health_recorded
                                     && !provider_error_in_event
                                     && !stream_provider_error_seen
                                     && status.is_success()
@@ -11833,7 +11908,8 @@ impl Lifecycle {
                                     }
                                 }
                             }
-                            if !health_recorded
+                            if counts_for_health_recovery
+                                && !health_recorded
                                 && !provider_error_in_event
                                 && !stream_provider_error_seen
                                 && status.is_success()
@@ -12468,7 +12544,8 @@ impl Lifecycle {
                 );
             if sse_clean_terminal {
                 downstream_drop_guard.mark_upstream_terminal();
-                if !health_recorded
+                if counts_for_health_recovery
+                    && !health_recorded
                     && !stream_provider_error_seen
                     && stream_upstream_error.is_none()
                     && stream_transform_error.is_none()

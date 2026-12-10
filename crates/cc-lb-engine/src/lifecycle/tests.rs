@@ -2843,6 +2843,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         session_hint_keys: Vec::new(),
         owner_epoch: None,
         ttl_secs: 3_600,
+        counts_for_health_recovery: true,
     };
     let response = lifecycle.relay_response(
         response,

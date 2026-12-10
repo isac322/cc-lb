@@ -667,6 +667,7 @@ pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) transcription_oauth_disabled: bool,
     pub(super) observer: Option<&'a LifecycleContext>,
     pub(super) handle_span: &'a tracing::Span,
+    pub(super) counts_for_health_recovery: bool,
     /// False when request affinity pins the upstream (unless eligible
     /// encrypted-reasoning owner failover is enabled).
     pub(super) enabled: bool,
@@ -746,7 +747,11 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         if !lifecycle.availability.is_fast_all_healthy() {
             let partitioned = lifecycle
                 .availability
-                .partition_candidates(candidates, |candidate| candidate.upstream_id);
+                .partition_candidates_with_probe_policy(
+                    candidates,
+                    |candidate| candidate.upstream_id,
+                    self.counts_for_health_recovery,
+                );
             if partitioned.panic_mode
                 && matches!(
                     reason,

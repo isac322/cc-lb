@@ -19,8 +19,8 @@ use cc_lb_engine::upstream_health::{
     UpstreamAvailability, UpstreamHealthConfig, UpstreamHealthTransition,
 };
 use cc_lb_engine::{
-    ApiKeyAwareSignerFactory, Body, DispatchError, Lifecycle, LifecycleConfig, ProviderScope,
-    UpstreamDispatch,
+    ApiKeyAwareSignerFactory, Body, CodexBackendSurface, DispatchError, Lifecycle, LifecycleConfig,
+    ProviderScope, UpstreamDispatch,
 };
 use cc_lb_signer_anthropic_key::{
     AnthropicKeySignerFactory, ProviderKeyKind, ProviderKeySignerFactory,
@@ -1443,4 +1443,243 @@ fn s16_cluster_probe_lease_gate_and_local_fallback() {
         avail.slot_snapshot(id).expect("healed").lane_a,
         LaneAState::Healthy
     );
+}
+
+fn openai_get_models_req() -> Request<Bytes> {
+    let mut req = Request::builder()
+        .method("GET")
+        .uri("/v1/models")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::new())
+        .expect("GET /v1/models request builds");
+    req.extensions_mut().insert(ProviderScope(Provider::Openai));
+    req.extensions_mut().insert(CodexBackendSurface);
+    req
+}
+
+#[tokio::test]
+async fn s17_non_recovery_http_models_never_probe_or_heal_overloaded_upstream() {
+    let health_config = UpstreamHealthConfig {
+        failures_to_open: 2,
+        half_open_after: Duration::from_secs(30),
+        ..UpstreamHealthConfig::default()
+    };
+
+    // Part A: With a healthy peer available, GET /v1/models must route around ProbeReady
+    // (even though oa-probe has the smaller UUID under FirstPick) and must NOT claim probe.
+    let clock_multi = Arc::new(TestClock::new_at_secs(NOW));
+    let f_multi = SimFixture::with_clock_and_config(
+        vec![
+            openai_oauth(1, "oa-probe").replies(vec![SimReply::Body {
+                status: StatusCode::OK,
+                content_type: "application/json",
+                body: Bytes::from_static(br#"{"models":[]}"#),
+            }]),
+            openai_oauth(2, "oa-healthy").replies(vec![SimReply::Body {
+                status: StatusCode::OK,
+                content_type: "application/json",
+                body: Bytes::from_static(br#"{"models":[]}"#),
+            }]),
+        ],
+        clock_multi.clone(),
+        health_config,
+        None,
+    )
+    .await;
+
+    let probe_id = Uuid::from_u128(1);
+    f_multi
+        .availability
+        .record_overload(probe_id, None, HealthDegradationReason::Overload);
+    f_multi
+        .availability
+        .record_overload(probe_id, None, HealthDegradationReason::Overload);
+    clock_multi.advance(Duration::from_secs(35));
+    assert_eq!(
+        f_multi
+            .availability
+            .classify_candidate(probe_id, now_ms_u64(&clock_multi)),
+        CandidateHealth::ProbeReady
+    );
+
+    let (status, _, body) = f_multi.send_request(openai_get_models_req()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "GET /v1/models body: {:?}",
+        std::str::from_utf8(&body)
+    );
+    assert_eq!(f_multi.hosts(), vec![host("oa-healthy")]);
+    assert_eq!(
+        f_multi
+            .availability
+            .slot_snapshot(probe_id)
+            .expect("slot")
+            .lane_a,
+        LaneAState::Demoted,
+        "GET /v1/models must not claim probe or heal oa-probe"
+    );
+
+    // Part B: Even in Panic Mode (only oa-solo exists and is ProbeReady), GET /v1/models 200
+    // succeeds without claiming a probe, transitioning Demoted -> Healthy, or decaying CUSUM.
+    let clock_solo = Arc::new(TestClock::new_at_secs(NOW));
+    let f_solo = SimFixture::with_clock_and_config(
+        vec![openai_oauth(1, "oa-solo").replies(vec![
+            SimReply::Body {
+                status: StatusCode::OK,
+                content_type: "application/json",
+                body: Bytes::from_static(br#"{"models":[]}"#),
+            },
+            SimReply::Body {
+                status: StatusCode::OK,
+                content_type: "text/event-stream",
+                body: openai_sse_ok(),
+            },
+        ])],
+        clock_solo.clone(),
+        health_config,
+        None,
+    )
+    .await;
+
+    let solo_id = Uuid::from_u128(1);
+    f_solo
+        .availability
+        .record_overload(solo_id, None, HealthDegradationReason::Overload);
+    f_solo
+        .availability
+        .record_overload(solo_id, None, HealthDegradationReason::Overload);
+    clock_solo.advance(Duration::from_secs(35));
+    let before_panic_models = f_solo.availability.slot_snapshot(solo_id).expect("slot");
+    assert_eq!(before_panic_models.lane_a, LaneAState::Demoted);
+    assert!(before_panic_models.cusum_milli > 0);
+
+    let (panic_status, _, _) = f_solo.send_request(openai_get_models_req()).await;
+    assert_eq!(panic_status, StatusCode::OK);
+    let after_panic_models = f_solo.availability.slot_snapshot(solo_id).expect("slot");
+    assert_eq!(after_panic_models.lane_a, LaneAState::Demoted);
+    assert_eq!(
+        after_panic_models.cusum_milli, before_panic_models.cusum_milli,
+        "Panic-mode GET /v1/models 200 must neither probe nor decay CUSUM"
+    );
+
+    // Control: a real POST /v1/responses generation request DOES claim the probe and recover.
+    let (gen_status, _, _) = f_solo
+        .send_request(openai_json_req(
+            "/v1/responses",
+            br#"{"model":"gpt-5-codex","input":"hi","stream":true}"#,
+        ))
+        .await;
+    assert_eq!(gen_status, StatusCode::OK);
+    let after_gen = f_solo.availability.slot_snapshot(solo_id).expect("slot");
+    assert_eq!(after_gen.lane_a, LaneAState::Healthy);
+
+    // Healthy(CUSUM > 0): GET /v1/models 200 must also avoid decaying non-zero CUSUM.
+    let clock_cusum = Arc::new(TestClock::new_at_secs(NOW));
+    let f_cusum = SimFixture::with_clock_and_config(
+        vec![openai_oauth(1, "oa-cusum").replies(vec![SimReply::Body {
+            status: StatusCode::OK,
+            content_type: "application/json",
+            body: Bytes::from_static(br#"{"models":[]}"#),
+        }])],
+        clock_cusum,
+        health_config,
+        None,
+    )
+    .await;
+    let cusum_id = Uuid::from_u128(1);
+    f_cusum
+        .availability
+        .record_overload(cusum_id, None, HealthDegradationReason::Overload);
+    let before_healthy_models = f_cusum.availability.slot_snapshot(cusum_id).expect("slot");
+    assert_eq!(before_healthy_models.lane_a, LaneAState::Healthy);
+    assert!(before_healthy_models.cusum_milli > 0);
+    let (models_status, _, _) = f_cusum.send_request(openai_get_models_req()).await;
+    assert_eq!(models_status, StatusCode::OK);
+    let after_healthy_models = f_cusum.availability.slot_snapshot(cusum_id).expect("slot");
+    assert_eq!(
+        after_healthy_models.cusum_milli, before_healthy_models.cusum_milli,
+        "Healthy(CUSUM>0) GET /v1/models 200 must NOT decay CUSUM"
+    );
+}
+
+#[tokio::test]
+async fn s18_http_prewarm_and_count_tokens_never_probe_or_heal() {
+    let health_config = UpstreamHealthConfig {
+        failures_to_open: 2,
+        half_open_after: Duration::from_secs(30),
+        ..UpstreamHealthConfig::default()
+    };
+
+    // 1. Anthropic POST /v1/messages/count_tokens returning 200 must NOT claim probe or decay CUSUM.
+    let clock_ant = Arc::new(TestClock::new_at_secs(NOW));
+    let f_ant = SimFixture::with_clock_and_config(
+        vec![
+            anthropic_oauth(1, "ant-probe").replies(vec![SimReply::Body {
+                status: StatusCode::OK,
+                content_type: "application/json",
+                body: Bytes::from_static(br#"{"input_tokens":5}"#),
+            }]),
+        ],
+        clock_ant.clone(),
+        health_config,
+        None,
+    )
+    .await;
+    let ant_id = Uuid::from_u128(1);
+    f_ant
+        .availability
+        .record_overload(ant_id, None, HealthDegradationReason::Overload);
+    f_ant
+        .availability
+        .record_overload(ant_id, None, HealthDegradationReason::Overload);
+    clock_ant.advance(Duration::from_secs(35));
+    let ant_before = f_ant.availability.slot_snapshot(ant_id).expect("slot");
+    assert_eq!(ant_before.lane_a, LaneAState::Demoted);
+
+    let (ant_status, _, _) = f_ant
+        .send_request(json_req(
+            "/v1/messages/count_tokens",
+            br#"{"model":"claude-test","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .await;
+    assert_eq!(ant_status, StatusCode::OK);
+    let ant_after = f_ant.availability.slot_snapshot(ant_id).expect("slot");
+    assert_eq!(ant_after.lane_a, LaneAState::Demoted);
+    assert_eq!(ant_after.cusum_milli, ant_before.cusum_milli);
+
+    // 2. OpenAI HTTP POST /v1/responses with `"generate": false` returning 200 must NOT probe or heal.
+    let clock_oa = Arc::new(TestClock::new_at_secs(NOW));
+    let f_oa = SimFixture::with_clock_and_config(
+        vec![openai_oauth(2, "oa-prewarm").replies(vec![SimReply::Body {
+            status: StatusCode::OK,
+            content_type: "application/json",
+            body: Bytes::from_static(
+                br#"{"id":"resp_prewarm","object":"response","status":"completed","output":[]}"#,
+            ),
+        }])],
+        clock_oa.clone(),
+        health_config,
+        None,
+    )
+    .await;
+    let oa_id = Uuid::from_u128(2);
+    f_oa.availability
+        .record_overload(oa_id, None, HealthDegradationReason::Overload);
+    f_oa.availability
+        .record_overload(oa_id, None, HealthDegradationReason::Overload);
+    clock_oa.advance(Duration::from_secs(35));
+    let oa_before = f_oa.availability.slot_snapshot(oa_id).expect("slot");
+    assert_eq!(oa_before.lane_a, LaneAState::Demoted);
+
+    let (oa_status, _, _) = f_oa
+        .send_request(openai_json_req(
+            "/v1/responses",
+            br#"{"model":"gpt-5-codex","generate":false,"store":false,"input":[{"role":"user","content":"warm"}]}"#,
+        ))
+        .await;
+    assert_eq!(oa_status, StatusCode::OK);
+    let oa_after = f_oa.availability.slot_snapshot(oa_id).expect("slot");
+    assert_eq!(oa_after.lane_a, LaneAState::Demoted);
+    assert_eq!(oa_after.cusum_milli, oa_before.cusum_milli);
 }

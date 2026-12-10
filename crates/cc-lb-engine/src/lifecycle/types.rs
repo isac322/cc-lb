@@ -909,6 +909,7 @@ pub(super) struct ResponseAffinityContext {
     pub(super) owner_epoch: Option<u64>,
     pub(super) ttl_secs: u64,
     pub(super) session_hint_keys: Vec<String>,
+    pub(super) counts_for_health_recovery: bool,
 }
 
 pub(super) async fn bind_upstream_affinity_keys(

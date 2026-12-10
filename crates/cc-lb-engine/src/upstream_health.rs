@@ -630,6 +630,22 @@ impl UpstreamAvailability {
     where
         F: Fn(&T) -> Uuid,
     {
+        self.partition_candidates_with_probe_policy(candidates, id_of, true)
+    }
+
+    /// Partition `candidates` with explicit control over whether `ProbeReady` upstreams may be
+    /// placed into `selected` to claim a recovery probe. Non-recovery traffic (e.g. `GET /v1/models`
+    /// or `generate: false` prewarm) passes `allow_probe_ready = false` so it routes around
+    /// `ProbeReady` upstreams while healthy peers exist and only falls back to them in Panic Mode.
+    pub fn partition_candidates_with_probe_policy<T, F>(
+        &self,
+        candidates: Vec<T>,
+        id_of: F,
+        allow_probe_ready: bool,
+    ) -> PartitionOutcome<T>
+    where
+        F: Fn(&T) -> Uuid,
+    {
         if candidates.is_empty() || self.is_fast_all_healthy() {
             return PartitionOutcome {
                 selected: candidates,
@@ -660,9 +676,14 @@ impl UpstreamAvailability {
             };
             match health {
                 CandidateHealth::Healthy => selected.push(item),
-                CandidateHealth::ProbeReady => {
+                CandidateHealth::ProbeReady if allow_probe_ready => {
                     probe_ready_ids.push(upstream_id);
                     selected.push(item);
+                }
+                CandidateHealth::ProbeReady => {
+                    let degraded_idx = degraded.len();
+                    degraded.push(item);
+                    degraded_scores.push((degraded_idx, false, 0, 0));
                 }
                 CandidateHealth::Degraded {
                     remaining_ms,
@@ -1296,6 +1317,16 @@ impl UpstreamAvailability {
             let until_ms = slot.rate_limited_until_ms_atomic.load(Ordering::Acquire);
             until_ms > 0 && now_ms < until_ms
         })
+    }
+
+    /// Returns `true` when the upstream is strictly `Healthy` across both Lane A and Lane B
+    /// (excluding `ProbeReady` as well as `Demoted` and rate-limited states).
+    #[inline]
+    pub fn is_candidate_healthy(&self, upstream_id: Uuid, now_ms: u64) -> bool {
+        matches!(
+            self.classify_candidate(upstream_id, now_ms),
+            CandidateHealth::Healthy
+        )
     }
 
     /// Returns `true` when any upstream is degraded on Lane A or cooling down on Lane B.
