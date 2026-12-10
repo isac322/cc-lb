@@ -174,7 +174,7 @@ async fn captured_provider_costs_match_durable_rows() {
     }
     for xai_streaming in [false, true] {
         let raw_unlisted = XAI
-            .replace("grok-4.7", "grok-4.7-build-fast")
+            .replace("grok-4.7", "grok-unlisted-preview")
             .replace("8980000", "20360000");
         let wire_unlisted = if xai_streaming {
             format!(
@@ -185,7 +185,7 @@ async fn captured_provider_costs_match_durable_rows() {
         };
         let (xai_oauth_cost, xai_oauth_metric) = run_case(
             Provider::Xai,
-            "grok-4.7-build-fast",
+            "grok-unlisted-preview",
             xai_streaming,
             &wire_unlisted,
             false,
@@ -196,6 +196,35 @@ async fn captured_provider_costs_match_durable_rows() {
         )
         .await;
         assert_eq!((xai_oauth_cost, xai_oauth_metric), (Some(2036), Some(2036)));
+
+        let raw_build_fast = XAI
+            .replace("grok-4.7", "grok-4.7-build-fast")
+            .replace("8980000", "17960000");
+        let wire_build_fast = if xai_streaming {
+            format!(
+                "event: response.completed\ndata: {{\"type\":\"response.completed\",\"response\":{raw_build_fast}}}\n\n"
+            )
+        } else {
+            raw_build_fast
+        };
+        let (build_fast_row, build_fast_metric) = run_case_row(
+            Provider::Xai,
+            "grok-4.7-build-fast",
+            xai_streaming,
+            &wire_build_fast,
+            false,
+            65,
+            32,
+            1152,
+            Some(UpstreamKind::XaiOauth),
+        )
+        .await;
+        assert_eq!(build_fast_row.cost_usd_micros, Some(1_796));
+        assert_eq!(build_fast_row.cost_input_micros, Some(260));
+        assert_eq!(build_fast_row.cost_output_micros, Some(384));
+        assert_eq!(build_fast_row.cost_cache_read_micros, Some(1_152));
+        assert_eq!(build_fast_row.cost_source.as_deref(), Some("catalog"));
+        assert_eq!(build_fast_metric, Some(1_796));
     }
     let (cost, metric) = run_case(
         Provider::Gemini,
@@ -229,6 +258,33 @@ async fn run_case(
     cached: u64,
     kind_override: Option<UpstreamKind>,
 ) -> (Option<i64>, Option<u64>) {
+    let (row, virtual_cost) = run_case_row(
+        provider,
+        model,
+        streaming,
+        wire,
+        count_tokens,
+        input,
+        output,
+        cached,
+        kind_override,
+    )
+    .await;
+    (row.cost_usd_micros, virtual_cost)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_case_row(
+    provider: Provider,
+    model: &str,
+    streaming: bool,
+    wire: &str,
+    count_tokens: bool,
+    input: u64,
+    output: u64,
+    cached: u64,
+    kind_override: Option<UpstreamKind>,
+) -> (cc_lb_storage_api::RequestEvent, Option<u64>) {
     let recorder = DebuggingRecorder::new();
     let snapshot = recorder.snapshotter();
     let _guard = metrics::set_default_local_recorder(&recorder);
@@ -418,5 +474,6 @@ async fn run_case(
         sum("cclb_api_key_cost_usd_micro_total", None),
         virtual_cost.filter(|n| *n > 0)
     );
-    (rows[0].cost_usd_micros, virtual_cost)
+    let row = rows.into_iter().next().expect("stored request event");
+    (row, virtual_cost)
 }

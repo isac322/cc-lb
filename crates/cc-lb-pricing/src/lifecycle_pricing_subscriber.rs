@@ -1184,7 +1184,7 @@ mod tests {
     #[test]
     fn xai_oauth_unlisted_model_computes_total_only_cost_from_ticks() {
         let mut partial = Partial {
-            model: Some("grok-4.7-build-fast".to_owned()),
+            model: Some("grok-unlisted-preview".to_owned()),
             upstream_kind: Some("xai_oauth".to_owned()),
             usage_seen: true,
             input_tokens: 65,
@@ -1205,6 +1205,55 @@ mod tests {
             compute_cost(&partial),
             Some(cc_lb_request_log::CostBreakdown::default())
         );
+    }
+
+    #[test]
+    fn xai_oauth_grok_4_7_build_fast_emits_catalog_cost_categories() {
+        let _guard = crate::GLOBAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev = crate::global_catalog().current();
+        crate::global_catalog().install_snapshot(
+            parse_litellm_json(
+                br#"{
+                    "xai/grok-4.7": {
+                        "input_cost_per_token": 0.000002,
+                        "output_cost_per_token": 0.000006,
+                        "cache_read_input_token_cost": 0.0000005,
+                        "litellm_provider": "xai",
+                        "mode": "chat"
+                    }
+                }"#,
+                &TestClock::new_at_secs(1_700_000_000),
+            )
+            .expect("xai/grok-4.7 catalog"),
+        );
+
+        let partial = Partial {
+            model: Some("grok-4.7-build-fast".to_owned()),
+            upstream_kind: Some("xai_oauth".to_owned()),
+            usage_seen: true,
+            input_tokens: 65,
+            output_tokens: 32,
+            cache_read: 1152,
+            provider_cost_usd_ticks: Some(17_960_000),
+            ..Partial::default()
+        };
+        assert_eq!(
+            compute_cost(&partial),
+            Some(cc_lb_request_log::CostBreakdown {
+                total_micros: Some(1_796),
+                input_micros: Some(260),
+                output_micros: Some(384),
+                cache_creation_5m_micros: Some(0),
+                cache_creation_1h_micros: Some(0),
+                cache_read_micros: Some(1_152),
+                cost_source: Some("catalog".to_owned()),
+                ..cc_lb_request_log::CostBreakdown::default()
+            })
+        );
+
+        crate::global_catalog().install_snapshot((*prev).clone());
     }
 
     #[test]
