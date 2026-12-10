@@ -4501,8 +4501,10 @@ impl ResponsesWebSocketGateway {
                 }
             }
         }
-        let pre_output_failure = (kind == "error"
+        let pre_output_failure = (matches!(kind, "error" | "response.failed")
             && transform_error.is_none()
+            && turn.connection_id == Some(connection_id)
+            && turn.sent
             && turn.response_id.is_none()
             && !turn.response_created
             && !turn.provider_frame_forwarded)
@@ -4634,7 +4636,10 @@ impl ResponsesWebSocketGateway {
                 )
                 .with_stream(lane));
             }
-            if turn.response_id.is_none() && (kind != "error" || response.is_some()) {
+            if pre_output_failure.is_none()
+                && turn.response_id.is_none()
+                && (kind != "error" || response.is_some())
+            {
                 if !matches!(
                     kind,
                     "response.queued" | "response.created" | "response.in_progress"
@@ -22792,6 +22797,88 @@ pub(crate) mod tests {
             !fixture
                 .lifecycle
                 .is_ws_rate_limited(fixture.upstream_a, now_unix)
+        );
+
+        // Also verify pre-response.created `response.failed` (503/529) triggers the same
+        // live failover, Lane A overload recording, session exclusion, and hint clearing.
+        {
+            let mut guard = fixture.quota_cache.snapshots.lock().unwrap();
+            guard.insert(
+                fixture.upstream_a,
+                vec![
+                    prewarm_quota_snapshot("5h", 0.05, "allowed", 1_700_010_000),
+                    prewarm_quota_snapshot("7d", 0.05, "allowed", 1_700_100_000),
+                ],
+            );
+        }
+        fixture.lifecycle.record_openai_session_hint(
+            fixture.auth.principal_id(),
+            &headers,
+            &serde_json::json!({
+                "model": "gpt-5.4",
+                "prompt_cache_key": "qa4-hint-key"
+            }),
+            fixture.upstream_a,
+        );
+        let mut gw_failed_frame = fixture.gateway(headers.clone());
+        let d_failed_frame = gw_failed_frame
+            .client_message(
+                fixture.auth.clone(),
+                Bytes::from(
+                    serde_json::to_vec(&serde_json::json!({
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "prompt_cache_key": "qa4-hint-key",
+                        "store": false,
+                        "input": [{"role": "user", "content": "pre-created response.failed"}]
+                    }))
+                    .unwrap(),
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d_failed_frame.candidates[0].upstream_id, fixture.upstream_a);
+        gw_failed_frame.assign_connection(d_failed_frame.turn_id, 1, fixture.upstream_a, "oauth-a");
+        gw_failed_frame.commit_send_attempt(d_failed_frame.turn_id);
+        let _ = gw_failed_frame.sent(d_failed_frame.turn_id);
+        let res_failed_frame = gw_failed_frame
+            .provider_message(
+                1,
+                &Bytes::from(
+                    serde_json::json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": "resp_pre_created_503",
+                            "status": "failed",
+                            "store": false,
+                            "error": {
+                                "code": "server_is_overloaded",
+                                "message": "The server is currently overloaded."
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(!res_failed_frame.forward);
+        assert!(res_failed_frame.errors.is_empty());
+        assert_eq!(res_failed_frame.dispatches.len(), 1);
+        assert_eq!(
+            res_failed_frame.dispatches[0].candidates[0].upstream_id,
+            fixture.upstream_b
+        );
+        assert!(
+            gw_failed_frame
+                .session_overloaded_upstreams
+                .contains(&fixture.upstream_a)
+        );
+        assert!(
+            !gw_failed_frame
+                .session_rate_limited_upstreams
+                .contains(&fixture.upstream_a)
         );
 
         // Restore upstream_a quota to 0.80 (> upstream_b 0.10). A fresh socket's prewarm must now

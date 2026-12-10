@@ -1508,9 +1508,8 @@ async fn advance_one_dispatch(
                         .all(|rem| availability.is_candidate_degraded(rem.upstream_id, now_ms))
                 }
             };
-        let allow_probe_ready_without_claim = allow_degraded_panic
-            || (pending.remaining.is_empty()
-                && (!pending.dispatch.has_explicit_affinity || pending.dispatch.is_prewarm));
+        let allow_probe_ready_without_claim =
+            allow_degraded_panic || (pending.dispatch.is_prewarm && pending.remaining.is_empty());
         let permit = match acquire_websocket_availability_permit_with_panic(
             state,
             candidate.upstream_id,
