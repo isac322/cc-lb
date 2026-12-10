@@ -1219,6 +1219,16 @@ const CONFIG_FIELD_GUIDANCE: readonly {
     },
   },
   {
+    pattern: 'listener.public_proxy_url',
+    guidance: {
+      description:
+        'Optional public base URL for the proxy listener (for example https://proxy.example.com) used as the default Proxy origin in Connect and Federation.',
+      recommendation:
+        'Set via CC_LB_LISTENER__PUBLIC_PROXY_URL when Admin and Proxy are exposed on separate hostnames so every team member gets the proxy URL by default.',
+      impactDimensions: ['network', 'availability'],
+    },
+  },
+  {
     pattern: 'listener.tls.cert_path',
     guidance: {
       description:

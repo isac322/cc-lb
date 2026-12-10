@@ -842,6 +842,21 @@ describe('config field guidance', () => {
       expect.arrayContaining(['observability.request_diagnostics_log']),
     );
   });
+  it('expands listener.public_proxy_url from the committed schema and provides guidance', () => {
+    const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
+    expect(paths).toEqual(
+      expect.arrayContaining(['listener.public_proxy_url']),
+    );
+    const guidance = resolveConfigFieldGuidance(
+      'listener.public_proxy_url',
+      undefined,
+      'string',
+    );
+    expect(guidance.description).toContain('Proxy origin');
+    expect(guidance.recommendation).toContain(
+      'CC_LB_LISTENER__PUBLIC_PROXY_URL',
+    );
+  });
   it('provides guidance for every OpenAI OAuth compatibility leaf', () => {
     const keys = [
       'store_true',

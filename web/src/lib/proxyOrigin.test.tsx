@@ -59,4 +59,30 @@ describe('useProxyOrigin', () => {
     expect(result.current.proxyOriginOverride).toBe('');
     expect(result.current.defaultProxyOrigin).toBe(window.location.origin);
   });
+
+  it('uses normalized serverDefault as fallback when no browser override exists and lets browser override take precedence', () => {
+    const { result } = renderHook(() =>
+      useProxyOrigin('  https://proxy.example.com///  '),
+    );
+
+    expect(result.current.proxyOriginOverride).toBe('');
+    expect(result.current.serverDefaultProxyOrigin).toBe(
+      'https://proxy.example.com',
+    );
+    expect(result.current.fallbackProxyOrigin).toBe(
+      'https://proxy.example.com',
+    );
+    expect(result.current.defaultProxyOrigin).toBe('https://proxy.example.com');
+
+    act(() => {
+      result.current.setProxyOriginOverride('http://127.0.0.1:8080/');
+    });
+    expect(result.current.defaultProxyOrigin).toBe('http://127.0.0.1:8080');
+
+    act(() => {
+      result.current.setProxyOriginOverride('  ');
+    });
+    expect(result.current.proxyOriginOverride).toBe('');
+    expect(result.current.defaultProxyOrigin).toBe('https://proxy.example.com');
+  });
 });

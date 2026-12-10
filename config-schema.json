@@ -968,6 +968,13 @@
           "type": "string",
           "default": "[::]:8080"
         },
+        "public_proxy_url": {
+          "description": "Optional public base URL for the proxy listener (for example\n`https://proxy.example.com`). Surfaced to the Admin UI as the\ndefault Proxy origin for `/connect` and `/federation` when Admin and\nProxy use separate hostnames. Can be set via\n`CC_LB_LISTENER__PUBLIC_PROXY_URL`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "tls": {
           "anyOf": [
             {

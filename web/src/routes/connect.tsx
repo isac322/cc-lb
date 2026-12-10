@@ -53,6 +53,7 @@ import {
   useFederationIssuers,
   useFederationRules,
   usePrincipals,
+  useStatus,
 } from '../lib/queries';
 import { useCopyButton } from '../lib/useCopyButton';
 
@@ -165,7 +166,10 @@ function CodePanel({
 }
 
 function ConnectPage() {
-  const { defaultProxyOrigin } = useProxyOrigin();
+  const statusQuery = useStatus();
+  const { defaultProxyOrigin } = useProxyOrigin(
+    statusQuery.data?.public_proxy_url,
+  );
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
 
@@ -240,6 +244,8 @@ function ConnectPage() {
     '$HOME/.config/cc-lb-auth/config.toml',
   );
   const [cfAppUrl, setCfAppUrl] = useState(defaultProxyOrigin);
+  const [hasLocalCfAppUrlOverride, setHasLocalCfAppUrlOverride] =
+    useState(false);
   const [oidcClientId, setOidcClientId] = useState('');
   const [assertionFilePath, setAssertionFilePath] = useState(
     '/var/run/secrets/oidc/token',
@@ -254,6 +260,12 @@ function ConnectPage() {
       setProxyOrigin(defaultProxyOrigin);
     }
   }, [defaultProxyOrigin, hasLocalOverride]);
+
+  useEffect(() => {
+    if (!hasLocalCfAppUrlOverride) {
+      setCfAppUrl(defaultProxyOrigin);
+    }
+  }, [defaultProxyOrigin, hasLocalCfAppUrlOverride]);
 
   useEffect(() => {
     if (!editingOrigin) return;
@@ -459,7 +471,7 @@ function ConnectPage() {
               Proxy origin:
               <HelpIcon
                 label="Proxy origin default"
-                text="Defaults to this browser origin or the override saved in Settings."
+                text="Defaults to your browser override, then listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when set, or this browser origin."
               />
             </span>
             {editingOrigin ? (
@@ -671,7 +683,10 @@ function ConnectPage() {
                     <input
                       type="url"
                       value={cfAppUrl}
-                      onChange={(e) => setCfAppUrl(e.target.value)}
+                      onChange={(e) => {
+                        setCfAppUrl(e.target.value);
+                        setHasLocalCfAppUrlOverride(true);
+                      }}
                       className={cx(INPUT_CLASS, 'font-mono text-data')}
                     />
                   </Field>

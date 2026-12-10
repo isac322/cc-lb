@@ -37,6 +37,8 @@ struct StatusResponse {
     build: BuildInfo,
     replica_id: Option<String>,
     generation: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_proxy_url: Option<String>,
     upstreams: Vec<StatusUpstream>,
 }
 
@@ -228,6 +230,7 @@ async fn build_status(state: &AdminState) -> Result<StatusResponse, StatusError>
         build: build_info(state),
         replica_id: replica_identity.map(replica_id),
         generation: view.generation,
+        public_proxy_url: state.config.listener.normalized_public_proxy_url(),
         upstreams,
     })
 }

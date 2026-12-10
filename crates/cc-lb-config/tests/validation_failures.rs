@@ -275,3 +275,42 @@ upstream_connect_secs = 2
         "{zero_total_exceeding_err}"
     );
 }
+
+#[test]
+fn invalid_public_proxy_url_fails_validation_and_valid_urls_pass() {
+    for bad in [
+        "   ",
+        "ftp://proxy.example.com",
+        "https://user:pass@proxy.example.com",
+        "https://proxy.example.com?foo=bar",
+        "https://proxy.example.com#frag",
+        "https://proxy.example.com/{bad}",
+        "https://proxy.example.com/with space",
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            "[listener]\npublic_proxy_url = {}\n",
+            toml::Value::String(bad.to_owned())
+        ));
+        let err = Config::load(&path).unwrap_err().to_string();
+        assert!(err.contains("listener.public_proxy_url"), "{bad}: {err}");
+    }
+
+    for (raw, expected) in [
+        ("https://proxy.example.com/", "https://proxy.example.com"),
+        (
+            "http://192.168.1.10:8080/edge/",
+            "http://192.168.1.10:8080/edge",
+        ),
+        ("https://[::1]:8080/", "https://[::1]:8080"),
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            "[listener]\npublic_proxy_url = {}\n",
+            toml::Value::String(raw.to_owned())
+        ));
+        let cfg = Config::load(&path).expect("valid public_proxy_url");
+        assert_eq!(
+            cfg.listener.normalized_public_proxy_url().as_deref(),
+            Some(expected)
+        );
+    }
+}

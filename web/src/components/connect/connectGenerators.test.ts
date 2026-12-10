@@ -242,4 +242,26 @@ describe('connectGenerators', () => {
     expect(claudeManual[0]?.code).toContain('"ANTHROPIC_API_KEY": "warp"');
     expect(claudeManual[0]?.code).not.toContain('apiKeyHelper');
   });
+
+  test('verify commands require HTTP 200 application/json so 302 redirects and SPA HTML fallbacks fail', () => {
+    const clients: ConnectClientId[] = [
+      'claude',
+      'codex',
+      'gemini',
+      'omp',
+      'opencode',
+      'sdk',
+    ];
+    for (const client of clients) {
+      const prompt = buildConnectAgentPrompt({
+        authKind: 'static',
+        client,
+        proxyOrigin: 'https://proxy.example.com',
+        federation: baseFederation,
+      });
+      expect(prompt).toContain('%{http_code} %{content_type}');
+      expect(prompt).toContain('"200 application/json"*');
+      expect(prompt).not.toMatch(/curl -fsS .* >\/dev\/null && echo "OK"/);
+    }
+  });
 });

@@ -26,6 +26,7 @@ impl ValidationError {
 
 pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
     validate_admin_auth(config)?;
+    validate_listener(config)?;
     validate_body(config)?;
     validate_timeouts(config)?;
     validate_tls_filesystem(config)?;
@@ -43,6 +44,7 @@ pub fn validate_config(config: &Config) -> Result<(), ConfigError> {
 
 pub fn validate_config_without_filesystem(config: &Config) -> Result<(), ConfigError> {
     validate_admin_auth(config)?;
+    validate_listener(config)?;
     validate_body(config)?;
     validate_timeouts(config)?;
     validate_tls(config)?;
@@ -109,6 +111,60 @@ fn validate_admin_auth(config: &Config) -> Result<(), ValidationError> {
         }
     }
 
+    Ok(())
+}
+
+fn validate_listener(config: &Config) -> Result<(), ValidationError> {
+    let Some(raw) = config.listener.public_proxy_url.as_deref() else {
+        return Ok(());
+    };
+    let field = "listener.public_proxy_url";
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not be empty when set",
+        ));
+    }
+    if trimmed
+        .bytes()
+        .any(|b| b < 0x20 || b == 0x7f || b.is_ascii_whitespace())
+    {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not contain whitespace or control characters",
+        ));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| ValidationError::new(field, "public proxy URL must be a valid URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must use http:// or https:// with a valid host",
+        ));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not contain embedded URL credentials",
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL must not include a query string or fragment",
+        ));
+    }
+    let raw_path = trimmed
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|idx| &rest[idx..]))
+        .unwrap_or("");
+    if raw_path.contains(['[', ']', '{', '}']) || parsed.path().contains(['[', ']', '{', '}']) {
+        return Err(ValidationError::new(
+            field,
+            "public proxy URL path must not contain brackets",
+        ));
+    }
     Ok(())
 }
 

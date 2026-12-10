@@ -111,6 +111,20 @@ async fn status_reflects_in_memory_dynamic_view_generation_and_replica_id() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["generation"], 2);
     assert_eq!(body["replica_id"], replica.id.to_string());
+    assert!(body.get("public_proxy_url").is_none());
+}
+
+#[tokio::test]
+async fn status_exposes_normalized_public_proxy_url_when_configured() {
+    let (_dir, storage) = temp_storage().await;
+    let mut config = Config::default();
+    config.listener.public_proxy_url = Some("  https://proxy.example.com///  ".to_owned());
+    let state = test_state(config, Some(storage));
+
+    let (status, _, body, _) = authed_json(app(state), "GET", "/admin/v1/status", None).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["public_proxy_url"], "https://proxy.example.com");
 }
 
 #[tokio::test]

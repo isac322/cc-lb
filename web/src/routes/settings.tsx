@@ -29,7 +29,7 @@ import {
 import { type ConfigHistoryResponse, downloadJson } from '../lib/api';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
 import { useProxyOrigin } from '../lib/proxyOrigin';
-import { useConfigHistory } from '../lib/queries';
+import { useConfigHistory, useStatus } from '../lib/queries';
 
 const ALL_BCP47_LOCALES = [
   'af-ZA',
@@ -219,7 +219,13 @@ export const Route = createFileRoute('/settings')({
 });
 
 function ProxyEndpointSection() {
-  const { proxyOriginOverride, setProxyOriginOverride } = useProxyOrigin();
+  const statusQuery = useStatus();
+  const {
+    proxyOriginOverride,
+    serverDefaultProxyOrigin,
+    fallbackProxyOrigin,
+    setProxyOriginOverride,
+  } = useProxyOrigin(statusQuery.data?.public_proxy_url);
   const [draft, setDraft] = useState(proxyOriginOverride);
   useEffect(() => {
     setDraft(proxyOriginOverride);
@@ -241,17 +247,13 @@ function ProxyEndpointSection() {
           <div className="min-w-0 w-full sm:flex-1">
             <Field
               label="Proxy origin URL"
-              labelHelp="Defaults to this browser origin and is stored locally in your browser. Server bind sockets are configured under listener.proxy_addr below."
+              labelHelp="Stored locally in this browser. Defaults to listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when configured, otherwise this browser origin. Server bind sockets are configured under listener.proxy_addr below."
             >
               <input
                 type="url"
                 value={draft}
                 onChange={(e) => setDraft(e.target.value)}
-                placeholder={
-                  typeof window !== 'undefined'
-                    ? window.location.origin
-                    : 'https://proxy.example.com'
-                }
+                placeholder={fallbackProxyOrigin}
                 className={cx(INPUT_SM_CLASS, 'font-mono text-data')}
               />
             </Field>
@@ -273,7 +275,11 @@ function ProxyEndpointSection() {
                 onClick={() => {
                   setDraft('');
                   setProxyOriginOverride('');
-                  toast.success('Reset to browser origin');
+                  toast.success(
+                    serverDefaultProxyOrigin
+                      ? 'Reset to server default proxy URL'
+                      : 'Reset to browser origin',
+                  );
                 }}
               >
                 Reset
