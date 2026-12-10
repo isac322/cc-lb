@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 ## [Unreleased]
 
 ### Added
-- Federation rules accept `match_claims.audiences_any` to restrict a rule to one or more audiences already trusted by its issuer.
+- Federation rules accept `match_claims.audiences_any` to restrict a rule to one or more audiences already trusted by its issuer. Upgrade all proxy and admin replicas before creating or editing rules that use it. Older replicas ignore the restriction, and older admin replicas can drop it on `PATCH`. Before downgrading, disable affected rules or replace their audience filters with restrictions the older version supports.
 - The Helm chart accepts `extraInitContainers` and `extraContainers`, rendered as-is into the pod's `initContainers` and after the `cc-lb` container. Native sidecars (`restartPolicy: Always`, Kubernetes 1.29+) such as the Cloud SQL Auth Proxy are supported. Both default to empty, so existing renders are unchanged. ([#1468](https://github.com/isac322/cc-lb/issues/1468))
 - Gemini OAuth model-list routes now use project-scoped `FetchAvailableModels` and expose observed native catalog fields. Per-upstream quota reads retain separate timestamped `raw_summary` and `raw_fallback` provider snapshots, fenced to the current credential binding and OAuth profile. ([#1310](https://github.com/isac322/cc-lb/issues/1310))
 - `GET /admin/v1/subscription-quotas/latest` now includes optional `period_unknown_meters` for Gemini OAuth upstreams when provider buckets omit period labels. ([#1279](https://github.com/isac322/cc-lb/issues/1279))

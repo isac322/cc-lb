@@ -172,6 +172,8 @@ The issuer's `audiences` list is the trust gate. After verifying the assertion, 
 
 `cc-lb` trims and deduplicates `audiences_any` and rejects blank entries. Remove or replace any rule references before removing an audience from the issuer.
 
+**Rolling upgrades:** Upgrade every proxy and admin replica before creating or editing any rule with `audiences_any`. Older replicas ignore the field when matching, and an older admin replica can drop it on `PATCH`. Before downgrading, disable every rule that relies on `audiences_any`, or remove the field from each affected rule after replacing it with filters that preserve access on the older version.
+
 For token exchange, an explicit `federation_rule_id` selects only that rule. It must belong to the issuer, be enabled, and match the assertion; otherwise the exchange is denied without trying another rule.
 
 Without a hint (including every `proxy_header` request), `cc-lb` picks the single most specific matching rule. A rule is strictly narrower if every token it matches also matches the broader rule, and the reverse is not true. For example, an exact subject under a matching subject prefix wins over the prefix; a constrained rule wins over a catch-all. Name order is for display only.
@@ -344,6 +346,8 @@ spec:
         sources:
           - serviceAccountToken: { audience: cc-lb-review, expirationSeconds: 3600, path: token }
 ```
+
+Upgrade every proxy and admin replica before creating or editing these rules. Older replicas match without `audiences_any`, and older admin replicas can drop it on `PATCH`. Disable both rules before downgrading unless you have removed `audiences_any` and replaced it with filters that keep the two principals separate on the older version.
 
 Register both audiences on the same issuer and create two rules for existing principals:
 
