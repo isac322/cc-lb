@@ -160,13 +160,15 @@ fn acquire_websocket_availability_permit(
     state: &ProxyState,
     upstream_id: uuid::Uuid,
 ) -> Result<Option<cc_lb_engine::ProbeGuard>, WebSocketError> {
-    acquire_websocket_availability_permit_with_panic(state, upstream_id, false)
+    acquire_websocket_availability_permit_with_panic(state, upstream_id, false, true, false)
 }
 
 fn acquire_websocket_availability_permit_with_panic(
     state: &ProxyState,
     upstream_id: uuid::Uuid,
     allow_degraded_panic: bool,
+    allow_probe_claim: bool,
+    allow_probe_ready_without_claim: bool,
 ) -> Result<Option<cc_lb_engine::ProbeGuard>, WebSocketError> {
     let availability = state.lifecycle.upstream_availability();
     if availability.is_fast_all_healthy() {
@@ -177,9 +179,9 @@ fn acquire_websocket_availability_permit_with_panic(
     match availability.classify_lane_a(upstream_id, now_ms) {
         cc_lb_engine::CandidateHealth::Healthy => Ok(None),
         cc_lb_engine::CandidateHealth::ProbeReady => {
-            if let Some(guard) = availability.try_begin_probe(upstream_id) {
+            if allow_probe_claim && let Some(guard) = availability.try_begin_probe(upstream_id) {
                 Ok(Some(guard))
-            } else if allow_degraded_panic {
+            } else if allow_degraded_panic || allow_probe_ready_without_claim {
                 Ok(None)
             } else {
                 Err(WebSocketError::new(
@@ -1494,15 +1496,27 @@ async fn advance_one_dispatch(
                 let availability = state.lifecycle.upstream_availability();
                 let now_ms = u64::try_from(cc_lb_clock::unix_millis(availability.clock().now()))
                     .unwrap_or(u64::MAX);
-                pending
-                    .remaining
-                    .iter()
-                    .all(|rem| availability.is_candidate_degraded(rem.upstream_id, now_ms))
+                if pending.dispatch.is_prewarm {
+                    pending
+                        .remaining
+                        .iter()
+                        .all(|rem| !availability.is_candidate_healthy(rem.upstream_id, now_ms))
+                } else {
+                    pending
+                        .remaining
+                        .iter()
+                        .all(|rem| availability.is_candidate_degraded(rem.upstream_id, now_ms))
+                }
             };
+        let allow_probe_ready_without_claim = allow_degraded_panic
+            || (pending.remaining.is_empty()
+                && (!pending.dispatch.has_explicit_affinity || pending.dispatch.is_prewarm));
         let permit = match acquire_websocket_availability_permit_with_panic(
             state,
             candidate.upstream_id,
             allow_degraded_panic,
+            !pending.dispatch.is_prewarm,
+            allow_probe_ready_without_claim,
         ) {
             Ok(permit) => permit,
             Err(error) => {
@@ -2084,6 +2098,17 @@ async fn handle_connect_outcome(
                         &headers,
                         pending.active_upstream_id,
                         state.clock.now(),
+                    );
+                }
+            } else if contacted_upstream && matches!(error.status, 503 | 529) {
+                gateway.record_session_overloaded_for_turn(
+                    pending.primary.dispatch.turn_id,
+                    pending.active_upstream_id,
+                );
+                for entry in &pending.waiters {
+                    gateway.record_session_overloaded_for_turn(
+                        entry.dispatch.turn_id,
+                        pending.active_upstream_id,
                     );
                 }
             }

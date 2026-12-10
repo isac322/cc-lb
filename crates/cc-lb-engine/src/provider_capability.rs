@@ -215,6 +215,56 @@ impl ProviderCapability {
         }
     }
 
+    /// Returns whether successful completion of this operation reflects real
+    /// inference/generation compute health and may claim recovery probes or
+    /// decay overload CUSUM. Metadata/catalog/token-count/polling routes stay
+    /// excluded so e.g. `GET /v1/models` 200 cannot heal an overloaded inference
+    /// upstream.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn counts_for_health_recovery(self) -> bool {
+        match self {
+            Self::AnthropicMessages
+            | Self::AnthropicComplete
+            | Self::OpenaiResponses
+            | Self::OpenaiResponsesCompact
+            | Self::OpenaiChatCompletions
+            | Self::OpenaiAudioTranscriptions
+            | Self::OpenaiRealtimeCall
+            | Self::OpenaiCompletions
+            | Self::OpenaiEmbeddings
+            | Self::OpenaiModerations
+            | Self::OpenaiAudio
+            | Self::OpenaiImages
+            | Self::GeminiGenerateContent
+            | Self::GeminiEmbedContent
+            | Self::GeminiPredict
+            | Self::GeminiOpenaiChatCompletions
+            | Self::GeminiOpenaiEmbeddings
+            | Self::GeminiOpenaiImages
+            | Self::XaiResponses
+            | Self::XaiResponsesCompact
+            | Self::XaiChatCompletions
+            | Self::XaiImages
+            | Self::XaiVideos
+            | Self::XaiTts => true,
+            Self::AnthropicCountTokens
+            | Self::AnthropicModels
+            | Self::OpenaiResponsesInputTokens
+            | Self::OpenaiRealtimeHangup
+            | Self::OpenaiAccountOwned
+            | Self::OpenaiStoredResponse
+            | Self::OpenaiModels
+            | Self::OpenaiCodexAuxiliary
+            | Self::GeminiCountTokens
+            | Self::GeminiCachedContentsCreate
+            | Self::GeminiModels
+            | Self::GeminiOpenaiModels
+            | Self::XaiVideoPoll
+            | Self::XaiModels
+            | Self::XaiImageModels => false,
+        }
+    }
+
     pub(crate) const fn usage_shape(self) -> UsageShape {
         match self {
             Self::AnthropicMessages => UsageShape::AnthropicMessages,

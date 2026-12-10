@@ -418,6 +418,9 @@ pub struct WebSocketDispatch {
     /// Marks a failover recovery dispatch whose original upstream failure was
     /// already suppressed after checking pool capacity.
     pub is_failover_recovery: bool,
+    /// True when the dispatched turn is an OpenAI `generate: false` prewarm
+    /// (must never claim a Lane A recovery probe).
+    pub is_prewarm: bool,
 }
 
 /// Snapshot of in-flight relay dial slots outside `ResponsesWebSocketGateway`'s
@@ -1069,6 +1072,7 @@ pub struct ResponsesWebSocketGateway {
     session_oauth: bool,
     xai_connection: Option<(u64, Uuid)>,
     session_rate_limited_upstreams: HashSet<Uuid>,
+    session_overloaded_upstreams: HashSet<Uuid>,
     connection_signers: HashMap<u64, Arc<dyn Signer>>,
     successors: HashMap<String, u64>,
     activity_heartbeat_interval_ms: u64,
@@ -1105,6 +1109,7 @@ impl ResponsesWebSocketGateway {
             session_oauth: false,
             xai_connection: None,
             session_rate_limited_upstreams: HashSet::new(),
+            session_overloaded_upstreams: HashSet::new(),
             connections: HashMap::new(),
             connection_oauth: HashMap::new(),
             connection_signers: HashMap::new(),
@@ -1119,6 +1124,69 @@ impl ResponsesWebSocketGateway {
     fn is_session_oauth_effective(&self) -> bool {
         self.session_oauth
             || (!self.turns.is_empty() && self.turns.values().all(|turn| turn.all_candidates_oauth))
+    }
+
+    fn session_excluded_upstreams(&self) -> std::borrow::Cow<'_, HashSet<Uuid>> {
+        if self.session_overloaded_upstreams.is_empty() {
+            std::borrow::Cow::Borrowed(&self.session_rate_limited_upstreams)
+        } else {
+            let mut combined = self.session_rate_limited_upstreams.clone();
+            combined.extend(self.session_overloaded_upstreams.iter().copied());
+            std::borrow::Cow::Owned(combined)
+        }
+    }
+
+    pub fn record_session_overloaded(&mut self, upstream_id: Uuid) {
+        if !self.is_xai() {
+            self.session_overloaded_upstreams.insert(upstream_id);
+        }
+    }
+
+    pub fn record_session_overloaded_for_turn(&mut self, turn_id: u64, upstream_id: Uuid) {
+        self.record_session_overloaded(upstream_id);
+        if !self.is_xai()
+            && let Some(turn) = self.turns.get(&turn_id)
+        {
+            self.lifecycle.clear_openai_session_hint_if_matches(
+                turn.auth.principal_id(),
+                &self.headers,
+                &turn.body,
+                upstream_id,
+            );
+        }
+    }
+
+    fn record_turn_overload_and_session_exclusion(
+        &mut self,
+        turn_id: u64,
+        value: &Value,
+        status: u16,
+        is_xai: bool,
+    ) {
+        let Some(turn) = self.turns.get_mut(&turn_id) else {
+            return;
+        };
+        let Some(upstream_id) = turn.upstream_id else {
+            return;
+        };
+        if !turn.overload_recorded {
+            turn.overload_recorded = true;
+            let classified = crate::error_envelope::classify_provider_error(value, status, None);
+            self.lifecycle.record_upstream_overload(
+                upstream_id,
+                classified.retry_after,
+                crate::upstream_health::HealthDegradationReason::Overload,
+            );
+        }
+        if !is_xai {
+            self.session_overloaded_upstreams.insert(upstream_id);
+            self.lifecycle.clear_openai_session_hint_if_matches(
+                turn.auth.principal_id(),
+                &self.headers,
+                &turn.body,
+                upstream_id,
+            );
+        }
     }
 
     /// Preserve the downstream upgrade query after removing API-key parameters.
@@ -1374,7 +1442,7 @@ impl ResponsesWebSocketGateway {
                     },
                     &body,
                     owner_ref.upstream_id,
-                    &self.session_rate_limited_upstreams,
+                    &self.session_excluded_upstreams(),
                     true,
                 )
                 .await
@@ -1436,6 +1504,7 @@ impl ResponsesWebSocketGateway {
         };
         let session_unpinned = self.session_upstream.is_none();
         let other_turns_active = !self.turns.is_empty();
+        let session_excluded = self.session_excluded_upstreams().into_owned();
         let mut prepared = self
             .lifecycle
             .prepare_websocket_turn_with_surface_and_session(
@@ -1453,7 +1522,7 @@ impl ResponsesWebSocketGateway {
                 self.capability(),
                 session_unpinned,
                 other_turns_active,
-                &self.session_rate_limited_upstreams,
+                &session_excluded,
             )
             .await
             .map_err(|error| error.with_stream(lane.clone()))?;
@@ -1783,6 +1852,7 @@ impl ResponsesWebSocketGateway {
                 prefer_api_key_on_final_attempt: false,
                 has_explicit_affinity: false,
                 is_failover_recovery: false,
+                is_prewarm: false,
             }));
         }
         let body = owner.body.clone();
@@ -1982,6 +2052,7 @@ impl ResponsesWebSocketGateway {
             prefer_api_key_on_final_attempt: false,
             has_explicit_affinity: false,
             is_failover_recovery: false,
+            is_prewarm: false,
         }))
     }
 
@@ -2222,6 +2293,7 @@ impl ResponsesWebSocketGateway {
                 control: false,
                 prefer_api_key_on_final_attempt: false,
                 is_failover_recovery: false,
+                is_prewarm: false,
             }));
         }
         let Some((should_reapply_pin, turn_lane, has_explicit_affinity)) =
@@ -2312,6 +2384,7 @@ impl ResponsesWebSocketGateway {
         {
             return Err(error);
         }
+        let is_xai = self.is_xai();
         let Some(turn) = self.turns.get_mut(&turn_id) else {
             return Ok(None);
         };
@@ -2319,6 +2392,7 @@ impl ResponsesWebSocketGateway {
             turn.live_failover_candidates = live_failover_candidates;
         }
         let prefer_api_key_on_final_attempt = !self.codex_backend && turn.pinned.is_none();
+        let is_prewarm = !is_xai && is_prewarm_body(&turn.body);
         Ok(Some(WebSocketDispatch {
             turn_id,
             frame: turn.frame.clone(),
@@ -2329,6 +2403,7 @@ impl ResponsesWebSocketGateway {
             prefer_api_key_on_final_attempt,
             has_explicit_affinity,
             is_failover_recovery: false,
+            is_prewarm,
         }))
     }
 
@@ -3284,6 +3359,7 @@ impl ResponsesWebSocketGateway {
                 prefer_api_key_on_final_attempt: false,
                 has_explicit_affinity: false,
                 is_failover_recovery: false,
+                is_prewarm: false,
             });
         }
         ready
@@ -4398,6 +4474,10 @@ impl ResponsesWebSocketGateway {
                         }
                         None => {}
                     }
+                    let retry_is_prewarm = self
+                        .turns
+                        .get(&turn_id)
+                        .is_some_and(|t| !self.is_xai() && is_prewarm_body(&t.body));
                     let retry_connection_id = Some(connection_id);
                     let retry_dispatch = WebSocketDispatch {
                         turn_id,
@@ -4409,6 +4489,7 @@ impl ResponsesWebSocketGateway {
                         prefer_api_key_on_final_attempt: false,
                         has_explicit_affinity: false,
                         is_failover_recovery: false,
+                        is_prewarm: retry_is_prewarm,
                     };
                     return Ok(WebSocketEventResult {
                         forward: false,
@@ -4420,23 +4501,41 @@ impl ResponsesWebSocketGateway {
                 }
             }
         }
-        let rate_limited_upstream = (kind == "error"
+        let pre_output_failure = (kind == "error"
             && transform_error.is_none()
             && turn.response_id.is_none()
             && !turn.response_created
-            && !turn.provider_frame_forwarded
-            && is_openai_rate_or_usage_limit_ws_error(
-                &value,
-                &lane,
-                self.connection_signers.get(&connection_id).map(Arc::as_ref),
-            ))
-        .then_some(turn.upstream_id)
-        .flatten();
-        if let Some(failed_upstream_id) = rate_limited_upstream {
-            self.session_rate_limited_upstreams
-                .insert(failed_upstream_id);
-            self.lifecycle
-                .record_ws_rate_limit_cooldown(failed_upstream_id, Some(&value), None);
+            && !turn.provider_frame_forwarded)
+            .then(|| {
+                let upstream_id = turn.upstream_id?;
+                let signer = self.connection_signers.get(&connection_id).map(Arc::as_ref);
+                let terminal_err = native_terminal_error_with_signer(&value, &lane, signer);
+                if terminal_err.status == 429 {
+                    Some((upstream_id, true, terminal_err.status))
+                } else if matches!(terminal_err.status, 503 | 529) {
+                    Some((upstream_id, false, terminal_err.status))
+                } else {
+                    None
+                }
+            })
+            .flatten();
+        if let Some((failed_upstream_id, is_rate_limit, failure_status)) = pre_output_failure {
+            if is_rate_limit {
+                self.session_rate_limited_upstreams
+                    .insert(failed_upstream_id);
+                self.lifecycle.record_ws_rate_limit_cooldown(
+                    failed_upstream_id,
+                    Some(&value),
+                    None,
+                );
+            } else {
+                self.record_turn_overload_and_session_exclusion(
+                    turn_id,
+                    &value,
+                    failure_status,
+                    is_xai,
+                );
+            }
             // ADR 0017: xAI WebSockets stay pinned to their first connected
             // upstream; record cooldown for subsequent sessions without
             // entering OpenAI live failover recovery.
@@ -4738,6 +4837,7 @@ impl ResponsesWebSocketGateway {
         {
             turn.provider_frame_forwarded = true;
             if !turn.output_recorded
+                && !(!is_xai && is_prewarm_body(&turn.body))
                 && matches!(
                     crate::openai_compat::response::classify_early_event(&value),
                     crate::openai_compat::response::EarlyEvent::Output
@@ -4782,17 +4882,9 @@ impl ResponsesWebSocketGateway {
                 let (failure, _) = classify_terminal_frame(kind, &value, &lane, signer);
                 if let Some(err) = failure.as_ref()
                     && matches!(err.status, 503 | 529)
-                    && let Some(turn) = self.turns.get_mut(&turn_id)
-                    && !turn.overload_recorded
-                    && let Some(upstream_id) = turn.upstream_id
                 {
-                    turn.overload_recorded = true;
-                    let classified =
-                        crate::error_envelope::classify_provider_error(&value, err.status, None);
-                    self.lifecycle.record_upstream_overload(
-                        upstream_id,
-                        classified.retry_after,
-                        crate::upstream_health::HealthDegradationReason::Overload,
+                    self.record_turn_overload_and_session_exclusion(
+                        turn_id, &value, err.status, is_xai,
                     );
                 }
                 result.errors.extend(self.park_pending_error_terminal(
@@ -4819,7 +4911,8 @@ impl ResponsesWebSocketGateway {
                 {
                     let (upstream_id, should_record_success, rate_limit_epoch) =
                         if let Some(turn) = self.turns.get_mut(&turn_id) {
-                            let should = !turn.output_recorded;
+                            let should =
+                                !turn.output_recorded && !(!is_xai && is_prewarm_body(&turn.body));
                             turn.output_recorded = true;
                             (turn.upstream_id, should, turn.rate_limit_epoch)
                         } else {
@@ -4850,17 +4943,9 @@ impl ResponsesWebSocketGateway {
                     }
                 } else if let Some(err) = failure.as_ref()
                     && matches!(err.status, 503 | 529)
-                    && let Some(turn) = self.turns.get_mut(&turn_id)
-                    && !turn.overload_recorded
-                    && let Some(upstream_id) = turn.upstream_id
                 {
-                    turn.overload_recorded = true;
-                    let classified =
-                        crate::error_envelope::classify_provider_error(&value, err.status, None);
-                    self.lifecycle.record_upstream_overload(
-                        upstream_id,
-                        classified.retry_after,
-                        crate::upstream_health::HealthDegradationReason::Overload,
+                    self.record_turn_overload_and_session_exclusion(
+                        turn_id, &value, err.status, is_xai,
                     );
                 }
                 if let Some(turn) = self.turns.get_mut(&turn_id) {
@@ -5525,7 +5610,7 @@ impl ResponsesWebSocketGateway {
                 },
                 &body,
                 failed_upstream_id,
-                &self.session_rate_limited_upstreams,
+                &self.session_excluded_upstreams(),
                 false,
             )
             .await;
@@ -5767,7 +5852,7 @@ impl ResponsesWebSocketGateway {
         if new_dynamic.saturating_add(extra_retained_bytes) > headroom {
             return None;
         }
-        let mut excluded = self.session_rate_limited_upstreams.clone();
+        let mut excluded = self.session_excluded_upstreams().into_owned();
         excluded.insert(failed_upstream_id);
         excluded.insert(fallback.owner_upstream_id);
         excluded.extend(relay_pool.excluded_upstreams.iter().copied());
@@ -5808,6 +5893,7 @@ impl ResponsesWebSocketGateway {
         if new_dynamic.saturating_add(extra_retained_bytes) > post_wait_headroom {
             return None;
         }
+        let is_xai = self.is_xai();
         let turn = self.turns.get_mut(&turn_id)?;
         turn.owner_failover_fallback = None;
         let model = turn.prepared.model.clone();
@@ -5835,6 +5921,10 @@ impl ResponsesWebSocketGateway {
         turn.upstream_id = None;
         turn.sent = false;
         turn.attempted = false;
+        turn.response_created = false;
+        turn.output_recorded = false;
+        turn.overload_recorded = false;
+        turn.provider_frame_forwarded = false;
         turn.funding_ambiguous = false;
         turn.matched_funding = None;
         turn.matched_funding_response_id = None;
@@ -5853,6 +5943,7 @@ impl ResponsesWebSocketGateway {
             !available.is_empty() && available.iter().all(|candidate| candidate.socket_per_lane);
         turn.prepared.candidates = available.clone();
         turn.live_failover_candidates = available.clone();
+        let is_prewarm = !is_xai && is_prewarm_body(&turn.body);
         if self.session_upstream == Some(failed_upstream_id)
             || self.session_upstream == Some(fallback.owner_upstream_id)
         {
@@ -5874,6 +5965,7 @@ impl ResponsesWebSocketGateway {
             prefer_api_key_on_final_attempt: !self.codex_backend && !fallback.requires_api_key,
             has_explicit_affinity: false,
             is_failover_recovery: true,
+            is_prewarm,
         })
     }
 
@@ -5959,7 +6051,7 @@ impl ResponsesWebSocketGateway {
         if next_tier_bytes.saturating_add(extra_retained_bytes) > headroom {
             return None;
         }
-        let mut excluded = self.session_rate_limited_upstreams.clone();
+        let mut excluded = self.session_excluded_upstreams().into_owned();
         excluded.insert(failed_upstream_id);
         excluded.extend(relay_pool.excluded_upstreams.iter().copied());
         let mut available = self
@@ -6013,11 +6105,17 @@ impl ResponsesWebSocketGateway {
         {
             return None;
         }
+        let is_xai = self.is_xai();
         let turn = self.turns.get_mut(&turn_id)?;
+        let is_prewarm = !is_xai && is_prewarm_body(&turn.body);
         turn.connection_id = None;
         turn.upstream_id = None;
         turn.sent = false;
         turn.attempted = false;
+        turn.response_created = false;
+        turn.output_recorded = false;
+        turn.overload_recorded = false;
+        turn.provider_frame_forwarded = false;
         turn.funding_ambiguous = false;
         turn.matched_funding = None;
         turn.matched_funding_response_id = None;
@@ -6059,6 +6157,7 @@ impl ResponsesWebSocketGateway {
             prefer_api_key_on_final_attempt: !self.codex_backend && !requires_api_key,
             has_explicit_affinity: false,
             is_failover_recovery: true,
+            is_prewarm,
         })
     }
 
@@ -6458,6 +6557,7 @@ impl ResponsesWebSocketGateway {
         self.xai_connection = None;
         self.session_oauth = false;
         self.session_rate_limited_upstreams.clear();
+        self.session_overloaded_upstreams.clear();
         self.successors.clear();
         self.used_bytes = 0;
         self.control_slots = 0;
@@ -6620,6 +6720,7 @@ fn native_terminal_error(value: &Value, lane: &Option<String>) -> WebSocketError
     native_terminal_error_with_signer(value, lane, None)
 }
 
+#[cfg(test)]
 fn is_openai_rate_or_usage_limit_ws_error(
     value: &Value,
     lane: &Option<String>,
@@ -6892,6 +6993,7 @@ fn observed_response_usage_for_shape(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use cc_lb_clock::Clock as _;
     use cc_lb_control::api_keys::concurrent_guard::KeyConcurrencyManager;
     use std::fmt::Debug;
     use std::sync::{Arc, Mutex};
@@ -10397,6 +10499,7 @@ pub(crate) mod tests {
     }
 
     struct PrewarmMultiUpstreamFixture {
+        clock: Arc<cc_lb_clock::TestClock>,
         headers: HeaderMap,
         auth: Authenticated,
         lifecycle: Arc<Lifecycle>,
@@ -10520,6 +10623,13 @@ pub(crate) mod tests {
 
     impl PrewarmMultiUpstreamFixture {
         async fn new() -> Self {
+            Self::with_owner_policy(cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::default())
+                .await
+        }
+
+        async fn with_owner_policy(
+            unavailable_openai_reasoning_owner: cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy,
+        ) -> Self {
             use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
             use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
             use cc_lb_control::api_keys::principal_view::{
@@ -10679,6 +10789,7 @@ pub(crate) mod tests {
             let affinity_store = Arc::new(PrewarmAffinityStore::default());
             let config = crate::LifecycleConfig {
                 unknown_openai_reasoning: cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid,
+                unavailable_openai_reasoning_owner,
                 ..Default::default()
             };
             let lifecycle = Arc::new(
@@ -10687,11 +10798,12 @@ pub(crate) mod tests {
                     Arc::clone(&dynamic_view),
                     Arc::new(UnusedDispatcher),
                     config,
-                    clock,
+                    clock.clone(),
                 )
                 .with_upstream_affinity_store(affinity_store.clone()),
             );
             Self {
+                clock,
                 headers,
                 auth,
                 lifecycle,
@@ -22448,6 +22560,586 @@ pub(crate) mod tests {
                 .get("cf-access-client-secret")
                 .and_then(|v| v.to_str().ok()),
             Some("plugin-client-secret")
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_prewarm_never_probes_or_heals_probe_ready_or_cusum() {
+        use crate::upstream_health::{CandidateHealth, HealthDegradationReason, LaneAState};
+        let fixture = PrewarmMultiUpstreamFixture::new().await;
+        // upstream_b has lower quota (0.10 vs 0.80) so it would normally win.
+        // Push upstream_b into Demoted then advance clock past half_open_after (30s) -> ProbeReady.
+        for _ in 0..3 {
+            fixture.lifecycle.record_upstream_overload(
+                fixture.upstream_b,
+                None,
+                HealthDegradationReason::Overload,
+            );
+        }
+        fixture.clock.advance(std::time::Duration::from_secs(35));
+        let now_ms =
+            u64::try_from(cc_lb_clock::unix_millis(fixture.clock.now())).expect("clock ms");
+        assert_eq!(
+            fixture
+                .lifecycle
+                .upstream_availability()
+                .classify_candidate(fixture.upstream_b, now_ms),
+            CandidateHealth::ProbeReady
+        );
+        let cusum_before = fixture
+            .lifecycle
+            .upstream_availability()
+            .slot_snapshot(fixture.upstream_b)
+            .expect("slot b")
+            .cusum_milli;
+
+        // 1. WS prewarm (`generate: false`) must avoid ProbeReady upstream_b and pick healthy upstream_a.
+        let mut gw = fixture.gateway(fixture.headers.clone());
+        let prewarm_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "generate": false,
+                "store": false,
+                "input": [{"role": "user", "content": "warm"}]
+            }))
+            .unwrap(),
+        );
+        let d_prewarm = gw
+            .client_message(fixture.auth.clone(), prewarm_frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(d_prewarm.is_prewarm);
+        assert_eq!(d_prewarm.candidates[0].upstream_id, fixture.upstream_a);
+
+        // 2. Even if a prewarm turn completes on upstream_b (e.g. Panic Mode), it must NOT
+        //    call record_upstream_success_with_epoch or alter Demoted/CUSUM state.
+        complete_gateway_turn(
+            &mut gw,
+            &d_prewarm,
+            1,
+            fixture.upstream_b,
+            "oauth-b",
+            "resp_ws_prewarm_b",
+        )
+        .await;
+        let slot_after_prewarm = fixture
+            .lifecycle
+            .upstream_availability()
+            .slot_snapshot(fixture.upstream_b)
+            .expect("slot b after prewarm");
+        assert_eq!(slot_after_prewarm.lane_a, LaneAState::Demoted);
+        assert_eq!(slot_after_prewarm.cusum_milli, cusum_before);
+
+        // Control: real generation turn (no `generate: false`) marks is_prewarm = false and
+        // decrements CUSUM on `response.completed`.
+        let mut gw_gen = fixture.gateway(fixture.headers.clone());
+        let gen_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "store": false,
+                "input": [{"role": "user", "content": "real work"}]
+            }))
+            .unwrap(),
+        );
+        let d_gen = gw_gen
+            .client_message(fixture.auth.clone(), gen_frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!d_gen.is_prewarm);
+        complete_gateway_turn(
+            &mut gw_gen,
+            &d_gen,
+            2,
+            fixture.upstream_b,
+            "oauth-b",
+            "resp_ws_gen_b",
+        )
+        .await;
+        let slot_after_gen = fixture
+            .lifecycle
+            .upstream_availability()
+            .slot_snapshot(fixture.upstream_b)
+            .expect("slot b after gen");
+        assert!(
+            slot_after_gen.cusum_milli < cusum_before,
+            "real WS generation completion must decrement CUSUM"
+        );
+    }
+
+    #[tokio::test]
+    async fn codex_ws_pre_created_503_records_lane_a_excludes_session_clears_hint_and_fails_over() {
+        use crate::upstream_health::LaneAState;
+
+        let fixture = PrewarmMultiUpstreamFixture::new().await;
+        let mut headers = fixture.headers.clone();
+        headers.insert("session_id", "qa4-session".parse().unwrap());
+
+        // Seed openai_session_hint -> upstream_a (even though upstream_b has better quota 0.10 < 0.80).
+        fixture.lifecycle.record_openai_session_hint(
+            fixture.auth.principal_id(),
+            &headers,
+            &serde_json::json!({
+                "model": "gpt-5.4",
+                "prompt_cache_key": "qa4-hint-key"
+            }),
+            fixture.upstream_a,
+        );
+
+        let prewarm_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "generate": false,
+                "prompt_cache_key": "qa4-hint-key",
+                "store": false,
+                "input": []
+            }))
+            .unwrap(),
+        );
+        // Confirm hint initially steers reconnect prewarm to upstream_a despite worse quota (0.80 > 0.10).
+        let mut hint_before_gw = fixture.gateway(headers.clone());
+        let d_hint_before = hint_before_gw
+            .client_message(fixture.auth.clone(), prewarm_frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d_hint_before.candidates[0].upstream_id, fixture.upstream_a);
+        hint_before_gw.close();
+
+        // Give upstream_a lower utilization (0.05) for a real generation turn that hits 503.
+        {
+            let mut guard = fixture.quota_cache.snapshots.lock().unwrap();
+            guard.insert(
+                fixture.upstream_a,
+                vec![
+                    prewarm_quota_snapshot("5h", 0.05, "allowed", 1_700_010_000),
+                    prewarm_quota_snapshot("7d", 0.05, "allowed", 1_700_100_000),
+                ],
+            );
+        }
+
+        let mut gw = fixture.gateway(headers.clone());
+        let frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "prompt_cache_key": "qa4-hint-key",
+                "store": false,
+                "input": [{"role": "user", "content": "hello"}]
+            }))
+            .unwrap(),
+        );
+        let d1 = gw
+            .client_message(fixture.auth.clone(), frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d1.candidates[0].upstream_id, fixture.upstream_a);
+
+        gw.assign_connection(d1.turn_id, 1, fixture.upstream_a, "oauth-a");
+        gw.commit_send_attempt(d1.turn_id);
+        let _ = gw.sent(d1.turn_id);
+
+        // Pre-response.created 503 overload from upstream_a must live-failover to upstream_b,
+        // record Lane A only (NOT Lane B 429 cooldown), exclude upstream_a for this session,
+        // and clear the matching openai_session_hint.
+        let res = gw
+            .provider_message(
+                1,
+                &Bytes::from(
+                    serde_json::json!({
+                        "type": "error",
+                        "error": {
+                            "type": "server_is_overloaded",
+                            "code": "server_is_overloaded",
+                            "message": "The server is currently overloaded."
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(!res.forward);
+        assert!(res.errors.is_empty());
+        assert_eq!(res.dispatches.len(), 1);
+        assert_eq!(
+            res.dispatches[0].candidates[0].upstream_id,
+            fixture.upstream_b
+        );
+        assert!(
+            gw.session_overloaded_upstreams
+                .contains(&fixture.upstream_a)
+        );
+        assert!(
+            !gw.session_rate_limited_upstreams
+                .contains(&fixture.upstream_a)
+        );
+
+        let slot_a = fixture
+            .lifecycle
+            .upstream_availability()
+            .slot_snapshot(fixture.upstream_a)
+            .expect("slot a");
+        assert_eq!(slot_a.lane_a, LaneAState::Healthy);
+        assert!(slot_a.cusum_milli > 0);
+        let now_unix = cc_lb_clock::unix_secs(fixture.clock.now());
+        assert!(
+            !fixture
+                .lifecycle
+                .is_ws_rate_limited(fixture.upstream_a, now_unix)
+        );
+
+        // Restore upstream_a quota to 0.80 (> upstream_b 0.10). A fresh socket's prewarm must now
+        // pick upstream_b, proving openai_session_hint pointing to upstream_a was cleared.
+        {
+            let mut guard = fixture.quota_cache.snapshots.lock().unwrap();
+            guard.insert(
+                fixture.upstream_a,
+                vec![
+                    prewarm_quota_snapshot("5h", 0.80, "allowed", 1_700_010_000),
+                    prewarm_quota_snapshot("7d", 0.80, "allowed", 1_700_100_000),
+                ],
+            );
+        }
+        let mut fresh_gw = fixture.gateway(headers);
+        let fresh_dispatch = fresh_gw
+            .client_message(fixture.auth.clone(), prewarm_frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh_dispatch.candidates[0].upstream_id, fixture.upstream_b);
+    }
+
+    #[tokio::test]
+    async fn isac_pi_codex_ws_post_created_503_evicts_owner_clears_hint_and_escapes_while_globally_healthy()
+     {
+        use crate::upstream_health::LaneAState;
+
+        let fixture = PrewarmMultiUpstreamFixture::with_owner_policy(
+            cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover,
+        )
+        .await;
+        let bear = fixture.upstream_a;
+        let isac = fixture.upstream_b;
+        {
+            let mut guard = fixture.quota_cache.snapshots.lock().unwrap();
+            guard.insert(
+                bear,
+                vec![
+                    prewarm_quota_snapshot("5h", 0.05, "allowed", 1_700_010_000),
+                    prewarm_quota_snapshot("7d", 0.05, "allowed", 1_700_100_000),
+                ],
+            );
+            guard.insert(
+                isac,
+                vec![
+                    prewarm_quota_snapshot("5h", 0.20, "allowed", 1_700_010_000),
+                    prewarm_quota_snapshot("7d", 0.20, "allowed", 1_700_100_000),
+                ],
+            );
+        }
+
+        let mut headers = fixture.headers.clone();
+        headers.insert("session_id", "isac-pi-session".parse().unwrap());
+        let mut ws_gw = fixture.gateway(headers.clone());
+
+        // Turn 1 establishes session_upstream = bear, previous_response_id owner = bear, and session hint = bear.
+        let t1_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "prompt_cache_key": "isac-pi-cache",
+                "store": false,
+                "include": ["reasoning.encrypted_content"],
+                "input": [{"role": "user", "content": "turn1"}]
+            }))
+            .unwrap(),
+        );
+        let d1 = ws_gw
+            .client_message(fixture.auth.clone(), t1_frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d1.candidates[0].upstream_id, bear);
+        complete_gateway_turn(&mut ws_gw, &d1, 1, bear, "oauth-a", "resp_bear_t1").await;
+
+        // Turn 2 sends previous_response_id = resp_bear_t1, gets response.created then response.failed (503).
+        let t2_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "prompt_cache_key": "isac-pi-cache",
+                "previous_response_id": "resp_bear_t1",
+                "store": false,
+                "input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]
+            }))
+            .unwrap(),
+        );
+        let d2 = ws_gw
+            .client_message(fixture.auth.clone(), t2_frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d2.candidates[0].upstream_id, bear);
+        ws_gw.assign_connection(d2.turn_id, 1, bear, "oauth-a");
+        ws_gw.commit_send_attempt(d2.turn_id);
+        let _ = ws_gw.sent(d2.turn_id);
+        let _ = ws_gw
+            .provider_message(
+                1,
+                &Bytes::from(
+                    serde_json::json!({
+                        "type": "response.created",
+                        "response": {"id": "resp_bear_t2", "status": "in_progress", "store": false}
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        let ov_res = ws_gw
+            .provider_message(
+                1,
+                &Bytes::from(
+                    serde_json::json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": "resp_bear_t2",
+                            "status": "failed",
+                            "store": false,
+                            "error": {
+                                "code": "server_is_overloaded",
+                                "message": "The server is currently overloaded. Please try again later."
+                            }
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            ov_res.forward,
+            "post-response.created 503 forwards raw error frame"
+        );
+        assert!(ws_gw.session_overloaded_upstreams.contains(&bear));
+        let bear_slot = fixture
+            .lifecycle
+            .upstream_availability()
+            .slot_snapshot(bear)
+            .expect("bear slot");
+        assert_eq!(
+            bear_slot.lane_a,
+            LaneAState::Healthy,
+            "single 503 leaves bear globally Healthy (< failures_to_open=3)"
+        );
+        assert!(bear_slot.cusum_milli > 0);
+        let now_unix = cc_lb_clock::unix_secs(fixture.clock.now());
+        assert!(!fixture.lifecycle.is_ws_rate_limited(bear, now_unix));
+
+        // (a) Retry with previous_response_id=resp_bear_t1 returns 400 previous_response_not_found
+        //     (since resp_bear_t2 replaced recent and Turn 2's failure collected resp_bear_t1),
+        //     and referencing live owner resp_bear_t2 triggers evict_upstream_for_failover(bear),
+        //     clearing ws_gw.session_upstream immediately and returning 400 previous_response_not_found.
+        let prev_t1_err = ws_gw
+            .client_message(fixture.auth.clone(), t2_frame)
+            .await
+            .expect_err("collected resp_bear_t1 returns previous_response_not_found");
+        assert_eq!(prev_t1_err.status, 400);
+        assert_eq!(prev_t1_err.code, "previous_response_not_found");
+
+        let t2_owner_retry = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "prompt_cache_key": "isac-pi-cache",
+                "previous_response_id": "resp_bear_t2",
+                "store": false,
+                "input": [{"type": "function_call_output", "call_id": "c1", "output": "ok"}]
+            }))
+            .unwrap(),
+        );
+        let prev_t2_err = ws_gw
+            .client_message(fixture.auth.clone(), t2_owner_retry)
+            .await
+            .expect_err("live owner resp_bear_t2 in session_overloaded_upstreams evicts bear and returns previous_response_not_found");
+        assert_eq!(prev_t2_err.status, 400);
+        assert_eq!(prev_t2_err.code, "previous_response_not_found");
+        assert!(prev_t2_err.message.contains("unavailable"));
+        assert!(ws_gw.session_upstream.is_none());
+
+        // (b) Next turn (or replay) without previous_response_id escapes bear and routes to isac,
+        //     even though bear still has lower utilization (0.05 < 0.20) and is globally Healthy.
+        let escape_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "prompt_cache_key": "isac-pi-cache",
+                "store": false,
+                "input": [{"role": "user", "content": "replay turn2"}]
+            }))
+            .unwrap(),
+        );
+        let d_escape = ws_gw
+            .client_message(fixture.auth.clone(), escape_frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d_escape.candidates[0].upstream_id, isac);
+
+        // (c) Verify openai_session_hint for bear was cleared: if bear quota rises above isac,
+        //     a fresh socket's prewarm does NOT steer back to bear via stale hint.
+        {
+            let mut guard = fixture.quota_cache.snapshots.lock().unwrap();
+            guard.insert(
+                bear,
+                vec![
+                    prewarm_quota_snapshot("5h", 0.50, "allowed", 1_700_010_000),
+                    prewarm_quota_snapshot("7d", 0.50, "allowed", 1_700_100_000),
+                ],
+            );
+        }
+        let reconnect_prewarm = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "generate": false,
+                "prompt_cache_key": "isac-pi-cache",
+                "store": false,
+                "input": []
+            }))
+            .unwrap(),
+        );
+        let mut reconnect_gw = fixture.gateway(headers);
+        let d_reconnect = reconnect_gw
+            .client_message(fixture.auth.clone(), reconnect_prewarm)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(d_reconnect.candidates[0].upstream_id, isac);
+    }
+
+    #[tokio::test]
+    async fn ws_session_overloaded_panic_fallback_and_xai_pinning_preserved() {
+        use cc_lb_storage_api::upstream::{UpstreamKind as StorageRecordKind, UpstreamRecord};
+
+        let fixture = PrewarmMultiUpstreamFixture::new().await;
+
+        // Part A: When all upstreams are session-overloaded on Codex WS, Panic fallback still yields candidates.
+        let mut codex_gw = fixture.gateway(fixture.headers.clone());
+        codex_gw.record_session_overloaded(fixture.upstream_a);
+        codex_gw.record_session_overloaded(fixture.upstream_b);
+        let codex_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "gpt-5.4",
+                "store": false,
+                "input": [{"role": "user", "content": "panic fallback"}]
+            }))
+            .unwrap(),
+        );
+        let d_panic = codex_gw
+            .client_message(fixture.auth.clone(), codex_frame)
+            .await
+            .expect("all-session-overloaded Codex WS must fall back in Panic mode")
+            .unwrap();
+        assert!(!d_panic.candidates.is_empty());
+
+        // Part B: xAI WS pinning (ADR 0017) is preserved: record_session_overloaded and post-created 503
+        // never populate session_overloaded_upstreams, and generate:false sets is_prewarm = false.
+        let xai_a = Uuid::from_u128(0xAAA1);
+        let xai_b = Uuid::from_u128(0xBBB2);
+        let xai_upstreams = vec![
+            UpstreamRecord {
+                id: xai_a,
+                name: "xai-a".to_owned(),
+                kind: StorageRecordKind::XaiApiKey,
+                enabled: true,
+                ..Default::default()
+            },
+            UpstreamRecord {
+                id: xai_b,
+                name: "xai-b".to_owned(),
+                kind: StorageRecordKind::XaiApiKey,
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        let current = fixture.dynamic_view.load();
+        fixture.dynamic_view.store(
+            cc_lb_control::dynamic_view::DynamicViewBuilder::from_view(&current)
+                .upstream_records(xai_upstreams)
+                .build(),
+        );
+
+        let mut xai_gw = ResponsesWebSocketGateway::new(
+            fixture.lifecycle.clone(),
+            &fixture.auth,
+            fixture.headers.clone(),
+            1_024 * 1_024,
+            16,
+        )
+        .with_provider(Some(cc_lb_domain::Provider::Xai));
+        xai_gw.record_session_overloaded(xai_a);
+        assert!(xai_gw.session_overloaded_upstreams.is_empty());
+
+        let xai_frame = Bytes::from(
+            serde_json::to_vec(&serde_json::json!({
+                "type": "response.create",
+                "model": "grok-4.7",
+                "generate": false,
+                "store": true,
+                "input": [{"role": "user", "content": "xai turn"}]
+            }))
+            .unwrap(),
+        );
+        let d_xai = xai_gw
+            .client_message(fixture.auth.clone(), xai_frame)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!d_xai.is_prewarm);
+        xai_gw.assign_connection(d_xai.turn_id, 1, xai_a, "xai-a");
+        xai_gw.commit_send_attempt(d_xai.turn_id);
+        let _ = xai_gw.sent(d_xai.turn_id);
+        let _ = xai_gw
+            .provider_message(
+                1,
+                &Bytes::from(
+                    serde_json::json!({
+                        "type": "response.created",
+                        "response": {"id": "resp_xai_1", "status": "in_progress", "store": true}
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        let _ = xai_gw
+            .provider_message(
+                1,
+                &Bytes::from(
+                    serde_json::json!({
+                        "type": "response.failed",
+                        "response": {
+                            "id": "resp_xai_1",
+                            "status": "failed",
+                            "error": {"code": "server_is_overloaded", "message": "overloaded"}
+                        }
+                    })
+                    .to_string(),
+                ),
+            )
+            .await
+            .unwrap();
+        assert!(
+            xai_gw.session_overloaded_upstreams.is_empty(),
+            "xAI WS must never enter session_overloaded_upstreams"
         );
     }
 }

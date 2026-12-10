@@ -722,6 +722,28 @@ impl OpenaiSessionHintCache {
         (now_unix_secs.saturating_sub(entry.observed_at_unix_secs) <= ttl_secs)
             .then_some(entry.upstream_id)
     }
+
+    pub(super) fn clear_for_provider_if_matches(
+        &self,
+        provider: Provider,
+        principal_id: &str,
+        raw_key: &str,
+        upstream_id: Uuid,
+    ) {
+        let Some(key) = Self::key(provider, principal_id, raw_key) else {
+            return;
+        };
+        let shard = &self.shards[Self::shard_index(&key)];
+        let mut shard = shard
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if shard
+            .get(&key)
+            .is_some_and(|entry| entry.upstream_id == upstream_id)
+        {
+            shard.remove(&key);
+        }
+    }
 }
 
 pub(crate) const DEFAULT_WS_RATE_LIMIT_COOLDOWN_SECS: u64 = 60;
