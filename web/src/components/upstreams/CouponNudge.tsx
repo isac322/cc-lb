@@ -48,14 +48,6 @@ const TONE: Record<
     fill: 'fill-[var(--color-panel-strong)] group-hover/coupon:fill-[var(--color-hover-bg)]',
     stroke: 'stroke-[color-mix(in_oklab,var(--color-warn)_50%,transparent)]',
   },
-  // A usable reset is news, not a warning: ink and the strong line, no
-  // accent (it is reserved for focus, the switch and the one primary action).
-  limit: {
-    icon: 'text-text',
-    divider: 'border-[color:var(--color-border-strong)]',
-    fill: 'fill-[var(--color-panel-strong)] group-hover/coupon:fill-[var(--color-hover-bg)]',
-    stroke: 'stroke-[var(--color-border-strong)]',
-  },
 };
 
 export interface CouponNudgeState {

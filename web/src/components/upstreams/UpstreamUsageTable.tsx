@@ -4,6 +4,7 @@
 // (problems first, API-key and disabled upstreams last) and link to the
 // upstream. Below the container's wide breakpoint a row stacks: the name line,
 // then one line per window repeating its label.
+import { useMutationState } from '@tanstack/react-query';
 import { Link } from '@tanstack/react-router';
 import {
   type CSSProperties,
@@ -30,8 +31,18 @@ import {
   type CouponInventory,
   useUpstreamCouponInventory,
 } from '../../lib/couponInventory';
+import {
+  type CouponNudge,
+  deriveCouponNudge,
+  useCouponNow,
+} from '../../lib/couponNudge';
+import { couponInventory } from '../../lib/couponPresentation';
 import { type CreditMiniData, creditMiniData } from '../../lib/creditHistory';
 import { sumTokens } from '../../lib/format';
+import {
+  LIMIT_RESET_CLAIM_MUTATION_KEY,
+  loadPendingLimitResetOp,
+} from '../../lib/limitResets';
 import { useTimezone } from '../../lib/locale';
 import {
   isTerminalOAuthReconnectReason,
@@ -168,6 +179,7 @@ export interface UpstreamUsageData {
   creditHistoryPending?: boolean;
   coupons?: ReadonlyMap<string, CouponInventory>;
   couponsLoading?: boolean;
+  claimingUpstreamIds?: ReadonlySet<string>;
 }
 
 interface RuntimeStatusEntry {
@@ -281,6 +293,20 @@ export function useUpstreamUsageData(
     'totals',
   );
   const { nudges } = useOAuthReconnectNudges(upstreams);
+  const claimingIds = useMutationState({
+    filters: {
+      mutationKey: LIMIT_RESET_CLAIM_MUTATION_KEY,
+      status: 'pending',
+    },
+    select: (mutation) =>
+      (mutation.state.variables as { upstreamId?: string } | undefined)
+        ?.upstreamId,
+  });
+  const claimingUpstreamIds = useMemo(
+    () =>
+      new Set(claimingIds.filter((id): id is string => typeof id === 'string')),
+    [claimingIds],
+  );
   const { range } = useSharedTimeRange();
   const creditQ = useCreditHistory(
     creditHistory
@@ -331,6 +357,7 @@ export function useUpstreamUsageData(
     rows,
     coupons: coupons.inventories,
     couponsLoading: coupons.loading,
+    claimingUpstreamIds,
     isLoading: upstreamsQ.isLoading,
     quotaPending: latestQ.isLoading,
     statusPending: statusQ.data === undefined && statusQ.isPending,
@@ -585,8 +612,12 @@ function WindowCell({
     (creditFacts != null || creditHistory != null || creditHistoryPending)
   ) {
     return (
-      <div className="min-w-0" data-testid="usage-cell" data-window="unified">
-        <span className="mb-1.5 block text-label text-text-muted @4xl:hidden">
+      <div
+        className="min-w-0 flex items-baseline gap-3 @xl:block"
+        data-testid="usage-cell"
+        data-window="unified"
+      >
+        <span className="w-[4.5rem] shrink-0 text-label text-text-muted @xl:mb-1.5 @xl:block @xl:w-auto @4xl:hidden">
           {windowLabel(windowName)}
         </span>
         <CodexCreditMini
@@ -950,6 +981,35 @@ export function UpstreamUsageTable(props: UpstreamUsageTableProps) {
   );
 }
 
+function rowCouponNudge(
+  row: UpstreamUsageRow,
+  inventory: CouponInventory | undefined,
+  data: UpstreamUsageData,
+  nowMs: number,
+): CouponNudge | null {
+  if (!capabilitiesOf(row.upstream.kind).limitReset) return null;
+  if (
+    data.couponsLoading ||
+    data.quotaPending ||
+    data.quotaError ||
+    data.claimingUpstreamIds?.has(row.upstream.id)
+  ) {
+    return null;
+  }
+  const observation = inventory?.observation;
+  if (!observation) return null;
+  const pendingOp = loadPendingLimitResetOp(row.upstream.id);
+  if (
+    pendingOp != null &&
+    pendingOp.account_id === observation.account_id &&
+    pendingOp.organization_id === observation.organization_id
+  ) {
+    return null;
+  }
+  const ember = couponInventory(observation);
+  return ember ? deriveCouponNudge(ember, row.windows, nowMs) : null;
+}
+
 /**
  * Every upstream's usage per window, most-used first. Rows link into the
  * upstream's detail. Past `collapsedRows` the rest sit behind an inline
@@ -969,7 +1029,8 @@ function UpstreamUsageRows({
   ) => void;
 }) {
   const { effective: timeZone } = useTimezone();
-  const nowUnixSecs = Math.floor(Date.now() / 1000);
+  const nowMs = useCouponNow();
+  const nowUnixSecs = Math.floor(nowMs / 1000);
   const [expanded, setExpanded] = useState(false);
   const listId = useId();
   const sorted = useMemo(() => sortUpstreamRowsByUsage(data.rows), [data.rows]);
@@ -1076,45 +1137,55 @@ function UpstreamUsageRows({
         ) : null}
       </div>
       <ul aria-label={ariaLabel} className="flex flex-col" id={listId}>
-        {shown.map((row) => (
-          <li
-            key={row.upstream.id}
-            className="relative border-t border-row first:border-t-0"
-            data-testid="upstream-usage-row"
-          >
-            <Link
-              className={cx(
-                ROW_CLASS,
-                rowGrid,
-                'hover:bg-overlay-2',
-                // Desktop rows share equal-width grid tracks with the header; keeping
-                // the coupon gutter across every row preserves column alignment.
-                hasCouponColumn && '@4xl:pr-20',
-              )}
-              search={{ selectedId: row.upstream.id }}
-              title={row.runtimeError ?? undefined}
-              to="/upstreams"
+        {shown.map((row) => {
+          const couponInventoryForRow = data.coupons?.get(row.upstream.id);
+          const couponNudge = rowCouponNudge(
+            row,
+            couponInventoryForRow,
+            data,
+            nowMs,
+          );
+          return (
+            <li
+              key={row.upstream.id}
+              className="relative border-t border-row first:border-t-0"
+              data-testid="upstream-usage-row"
             >
-              <RowBody
-                nowUnixSecs={nowUnixSecs}
-                pending={data.quotaPending}
-                row={row}
-                timeZone={timeZone}
-                tableWindows={tableWindows}
-              />
-            </Link>
-            {capabilitiesOf(row.upstream.kind).limitReset ? (
-              <div className="absolute right-0 top-1 w-max @4xl:right-3 @4xl:top-1/2 @4xl:-translate-y-1/2">
-                <UpstreamCouponTrigger
-                  upstream={row.upstream}
-                  inventory={data.coupons?.get(row.upstream.id)}
-                  loading={data.couponsLoading}
-                  onClick={(trigger) => onCouponClick(row, trigger)}
+              <Link
+                className={cx(
+                  ROW_CLASS,
+                  rowGrid,
+                  'hover:bg-overlay-2',
+                  // Desktop rows share equal-width grid tracks with the header; keeping
+                  // the coupon gutter across every row preserves column alignment.
+                  hasCouponColumn && '@4xl:pr-20',
+                )}
+                search={{ selectedId: row.upstream.id }}
+                title={row.runtimeError ?? undefined}
+                to="/upstreams"
+              >
+                <RowBody
+                  nowUnixSecs={nowUnixSecs}
+                  pending={data.quotaPending}
+                  row={row}
+                  timeZone={timeZone}
+                  tableWindows={tableWindows}
                 />
-              </div>
-            ) : null}
-          </li>
-        ))}
+              </Link>
+              {capabilitiesOf(row.upstream.kind).limitReset ? (
+                <div className="absolute right-0 top-1 w-max @4xl:right-3 @4xl:top-1/2 @4xl:-translate-y-1/2">
+                  <UpstreamCouponTrigger
+                    upstream={row.upstream}
+                    inventory={couponInventoryForRow}
+                    loading={data.couponsLoading}
+                    nudge={couponNudge}
+                    onClick={(trigger) => onCouponClick(row, trigger)}
+                  />
+                </div>
+              ) : null}
+            </li>
+          );
+        })}
       </ul>
       {/* One pace key per table, beside the "Show all" toggle when there is one. */}
       {collapsible || hasQuotaRows ? (

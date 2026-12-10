@@ -141,6 +141,7 @@ function observe(
     pending?: boolean;
     error?: boolean;
     inFlight?: boolean;
+    suppressed?: boolean;
     nowMs?: number;
   } = {},
 ) {
@@ -164,16 +165,18 @@ function observe(
           };
   }
   const nowMs = options.nowMs ?? NOW;
+  const derived = deriveCouponNudge(
+    couponInventory(data) ?? undefined,
+    windows,
+    nowMs,
+  );
+  const suppressed = options.suppressed ?? true;
   const state: CouponNudgeState = {
     resetsQ,
     nowMs,
-    suppressed: true,
-    nudge: null,
-    derived: deriveCouponNudge(
-      couponInventory(data) ?? undefined,
-      windows,
-      nowMs,
-    ),
+    suppressed,
+    nudge: suppressed ? null : derived,
+    derived,
     claimInFlight: options.inFlight ?? false,
   };
   vi.mocked(useCouponNudge).mockReturnValue(state);
@@ -441,9 +444,9 @@ describe('approved nonblocking guidance', () => {
     ).toBe(false);
   });
 
-  it('uses informational styling for useful-now without changing eligibility', async () => {
+  it('omits redundant guidance on full limits unless the coupon expires before reset', async () => {
     observe(inventory('anthropic'), quota(100, 3 * HOUR));
-    render(
+    const view = render(
       <LimitResetAction
         upstream={makeOauthUpstream()}
         credentialsStored
@@ -451,17 +454,33 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={quota(100, 3 * HOUR)}
       />,
     );
-    const group = await screen.findByRole('group', { name: 'Coupon guidance' });
-    expect(within(group).getByRole('status').getAttribute('data-tone')).toBe(
-      'info',
-    );
+    await screen.findByRole('dialog', { name: 'Use a reset coupon?' });
+    expect(screen.queryByRole('group', { name: 'Coupon guidance' })).toBeNull();
     expect(
       (screen.getByRole('button', { name: 'Use coupon' }) as HTMLButtonElement)
         .disabled,
     ).toBe(false);
+
+    const expiringGrant = grant({
+      ends_at: new Date(NOW + 2 * HOUR).toISOString(),
+    });
+    observe(inventory('anthropic', [expiringGrant]), quota(100, 48 * HOUR));
+    view.rerender(
+      <LimitResetAction
+        upstream={makeOauthUpstream()}
+        credentialsStored
+        defaultOpen
+        quotaWindows={quota(100, 48 * HOUR)}
+      />,
+    );
+    const group = await screen.findByRole('group', { name: 'Coupon guidance' });
+    expect(within(group).getByRole('status').getAttribute('data-tone')).toBe(
+      'warning',
+    );
+    expect(group.textContent).toContain('Check coupon expiry');
   });
 
-  it('shows info guidance when Fable unblocks full 7d and hides uncertain guidance on intermediate Fable usage', async () => {
+  it('shows warning expiry guidance when Fable unblocks an expiring full 7d and hides redundant banners otherwise', async () => {
     const fableGrant = grant({
       id: 'fable',
       label: 'Fable launch reset',
@@ -492,11 +511,27 @@ describe('approved nonblocking guidance', () => {
         quotaWindows={fullWeekly}
       />,
     );
+    await screen.findByRole('dialog', { name: 'Use a reset coupon?' });
+    expect(screen.queryByRole('group', { name: 'Coupon guidance' })).toBeNull();
+
+    const expiringFable = grant({
+      ...fableGrant,
+      ends_at: new Date(NOW + 2 * 86400000).toISOString(),
+    });
+    observe(inventory('anthropic', [expiringFable]), fullWeekly);
+    view.rerender(
+      <LimitResetAction
+        upstream={makeOauthUpstream()}
+        credentialsStored
+        defaultOpen
+        quotaWindows={fullWeekly}
+      />,
+    );
     const group = await screen.findByRole('group', { name: 'Coupon guidance' });
     expect(within(group).getByRole('status').getAttribute('data-tone')).toBe(
-      'info',
+      'warning',
     );
-    expect(group.textContent).toContain('Restores a full limit');
+    expect(group.textContent).toContain('Check coupon expiry');
     expect(group.textContent).not.toContain('Not enough information');
     expect(group.textContent).not.toContain('cannot be estimated');
 
@@ -649,5 +684,34 @@ describe('OpenAI inventory aging between polls', () => {
         .disabled,
     ).toBe(true);
     expect(mutate).not.toHaveBeenCalled();
+  });
+
+  it('nudges the detail header button for OpenAI only when the coupon expires before reset or within 24h', () => {
+    const data = inventory('openai', [
+      grant({ ends_at: new Date(NOW + 2 * 86400000).toISOString() }),
+    ]);
+    if (data.openai?.manual_redemption?.windows[0]) {
+      data.openai.manual_redemption.windows[0].resets_at_unix_secs =
+        NOW / 1000 + 5 * 86400;
+    }
+    const fullWeekly: CouponQuotaWindow[] = [
+      {
+        window: '7d',
+        utilization: 1,
+        state: 'fresh',
+        resets_at_unix_secs: NOW / 1000 + 5 * 86400,
+      },
+    ];
+    observe(data, fullWeekly, { suppressed: false });
+    render(
+      <LimitResetAction
+        upstream={upstream}
+        credentialsStored
+        quotaWindows={fullWeekly}
+      />,
+    );
+    const button = screen.getByRole('button', { name: /Reset quota/ });
+    expect(button.getAttribute('title')).toContain('before natural reset');
+    expect(screen.getByText(/Expires in ~2d/)).toBeDefined();
   });
 });
