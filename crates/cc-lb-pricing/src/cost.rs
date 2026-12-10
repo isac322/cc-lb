@@ -208,12 +208,12 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     pricing_context: PricingContext,
 ) -> Option<ComputedCostBreakdown> {
     let normalized = normalize_model_id(model);
-    let Some((model_key, pricing)) =
-        snapshot.lookup_model_entry_for_context(model, pricing_context)
+    let Some(resolved_entry) = snapshot.resolve_model_entry_for_context(model, pricing_context)
     else {
         record_missing_price_field(&normalized, "model");
         return None;
     };
+    let pricing = resolved_entry.pricing.as_ref();
 
     let tier = canonical_service_tier(service_tier);
     let speed_override = included_speed_multiplier(&normalized, tier.as_deref(), pricing_context);
@@ -227,13 +227,10 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     let mut input_price = base_rate.input_per_million_usd;
     let mut output_price = base_rate.output_per_million_usd;
     let mut cache_creation_price = resolve_optional_price(
-        snapshot
-            .cache_creation_per_million_usd
-            .get(model_key)
-            .copied(),
-        snapshot
+        resolved_entry.cache_creation_per_million_usd,
+        resolved_entry
             .cache_creation_per_million_usd_by_tier
-            .get(model_key),
+            .as_deref(),
         effective_tier,
     );
     let native_pricing = pricing.native.as_ref().filter(|native| {
@@ -246,8 +243,8 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
     });
     let mut cache_read_price = if native_pricing.is_none() {
         resolve_optional_price(
-            snapshot.cache_read_per_million_usd.get(model_key).copied(),
-            snapshot.cache_read_per_million_usd_by_tier.get(model_key),
+            resolved_entry.cache_read_per_million_usd,
+            resolved_entry.cache_read_per_million_usd_by_tier.as_deref(),
             effective_tier,
         )
     } else {
@@ -289,7 +286,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         .saturating_add(write_total);
     if !skip_long_context {
         apply_threshold_bands(
-            snapshot.above_tokens_rates.get(model_key),
+            resolved_entry.above_tokens_rates.as_deref(),
             gross_input_tokens,
             effective_tier,
             &mut input_price,
@@ -355,7 +352,7 @@ pub(crate) fn virtual_cost_micros_full_with_context_and_provider_writes_in_snaps
         (0, 0)
     };
     let is_xai = pricing_context == PricingContext::Xai
-        || model_key.starts_with("xai/")
+        || resolved_entry.model_key.starts_with("xai/")
         || model.starts_with("xai/");
     if (native_pricing.is_some() || is_xai) && cache_read_input > 0 && cache_read_price.is_none() {
         record_missing_price_field(&normalized, "cache_read_per_million_usd");
@@ -606,12 +603,47 @@ mod tests {
             ..UsageSnapshot::default()
         };
         let fallback_cost = crate::compute_usage_snapshot_cost_with_context(
-            "grok-4.7-build-fast",
+            "grok-unlisted-preview",
             &unlisted_with_ticks,
             true,
             PricingContext::from_upstream_kind(cc_lb_storage_api::UpstreamKind::XaiOauth, None),
         );
         assert_eq!(fallback_cost, ComputedCostBreakdown::known_total_only(2036));
+
+        global_catalog().install_snapshot(
+            parse_litellm_json(
+                br#"{
+                    "xai/grok-4.7": {
+                        "input_cost_per_token": 0.000002,
+                        "output_cost_per_token": 0.000006,
+                        "cache_read_input_token_cost": 0.0000005,
+                        "litellm_provider": "xai",
+                        "mode": "chat"
+                    }
+                }"#,
+                &cc_lb_clock::TestClock::new_at_secs(1_700_000_000),
+            )
+            .expect("xai/grok-4.7 catalog"),
+        );
+        let derived_usage = UsageSnapshot {
+            input_tokens: 65,
+            output_tokens: 32,
+            cache_read_input_tokens: 1152,
+            provider_cost_usd_ticks: Some(17_960_000),
+            ..UsageSnapshot::default()
+        };
+        let derived_cost = crate::compute_usage_snapshot_cost_with_context(
+            "grok-4.7-build-fast",
+            &derived_usage,
+            true,
+            PricingContext::from_upstream_kind(cc_lb_storage_api::UpstreamKind::XaiOauth, None),
+        );
+        assert_eq!(derived_cost.pricing_status, PricingStatus::Known);
+        assert!(!derived_cost.total_only);
+        assert_eq!(derived_cost.input_micros, 260);
+        assert_eq!(derived_cost.output_micros, 384);
+        assert_eq!(derived_cost.cache_read_micros, 1_152);
+        assert_eq!(derived_cost.total_micros, 1_796);
     }
     use crate::{
         CatalogSnapshot, CatalogStatus, GLOBAL_TEST_LOCK, LocalCacheInputEstimate, Pricing,
