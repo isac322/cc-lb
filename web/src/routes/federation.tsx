@@ -158,6 +158,9 @@ function summarizeRuleClaims(rule: FederationRule): string {
   if (mc.groups_any && mc.groups_any.length > 0) {
     parts.push(`groups:[${mc.groups_any.join(',')}]`);
   }
+  if (mc.audiences_any?.length) {
+    parts.push(`aud:[${mc.audiences_any.join(',')}]`);
+  }
   if (mc.exact_claims) {
     for (const [k, v] of Object.entries(mc.exact_claims)) {
       parts.push(`${k}=${v}`);
@@ -186,6 +189,46 @@ interface IssuerFormState {
   enabled: boolean;
 }
 
+const RULE_LIST_FIELDS = [
+  {
+    key: 'groups_any',
+    label: 'groups any',
+    item: 'group',
+    hint: 'Each entry is preserved literally (including commas in directory DNs).',
+    placeholder: 'CN=Engineering,OU=Groups,DC=example,DC=com',
+  },
+  {
+    key: 'audiences_any',
+    label: 'audiences any',
+    item: 'audience',
+    hint: 'Token aud must include one of these; each must be listed on the issuer',
+    placeholder: 'cc-lb',
+  },
+] as const;
+
+type RuleListKey = (typeof RULE_LIST_FIELDS)[number]['key'];
+type RuleListState = { values: string[]; draft: string; dirty: boolean };
+
+function ruleClaimLists(
+  claims?: FederationMatchClaims,
+): Record<RuleListKey, RuleListState> {
+  return {
+    groups_any: { values: claims?.groups_any ?? [], draft: '', dirty: false },
+    audiences_any: {
+      values: claims?.audiences_any ?? [],
+      draft: '',
+      dirty: false,
+    },
+  };
+}
+
+function resolveRuleList({ values, draft }: RuleListState): string[] {
+  const candidate = draft.trim();
+  return candidate && !values.includes(candidate)
+    ? [...values, candidate]
+    : values;
+}
+
 interface RuleFormState {
   mode: 'create' | 'edit';
   rule?: FederationRule;
@@ -200,9 +243,7 @@ interface RuleFormState {
   subPrefix: string;
   email: string;
   emailDomain: string;
-  groupsAny: string[];
-  groupDraft: string;
-  groupsAnyDirty: boolean;
+  claimLists: Record<RuleListKey, RuleListState>;
   allowUnverifiedEmail: boolean;
   tokenTtlSecs: string;
   enabled: boolean;
@@ -570,9 +611,7 @@ export function FederationPage() {
       subPrefix: '',
       email: '',
       emailDomain: '',
-      groupsAny: [],
-      groupDraft: '',
-      groupsAnyDirty: false,
+      claimLists: ruleClaimLists(),
       allowUnverifiedEmail: false,
       tokenTtlSecs: '900',
       enabled: true,
@@ -598,9 +637,7 @@ export function FederationPage() {
       subPrefix: rule.match_claims.sub_prefix ?? '',
       email: rule.match_claims.email ?? '',
       emailDomain: rule.match_claims.email_domain ?? '',
-      groupsAny: rule.match_claims.groups_any ?? [],
-      groupDraft: '',
-      groupsAnyDirty: false,
+      claimLists: ruleClaimLists(rule.match_claims),
       allowUnverifiedEmail: Boolean(rule.match_claims.allow_unverified_email),
       tokenTtlSecs: String(rule.token_ttl_secs),
       enabled: rule.enabled,
@@ -662,9 +699,7 @@ export function FederationPage() {
       subPrefix: latest.match_claims.sub_prefix ?? '',
       email: latest.match_claims.email ?? '',
       emailDomain: latest.match_claims.email_domain ?? '',
-      groupsAny: latest.match_claims.groups_any ?? [],
-      groupDraft: '',
-      groupsAnyDirty: false,
+      claimLists: ruleClaimLists(latest.match_claims),
       allowUnverifiedEmail: Boolean(latest.match_claims.allow_unverified_email),
       tokenTtlSecs: String(latest.token_ttl_secs),
       enabled: latest.enabled,
@@ -674,27 +709,11 @@ export function FederationPage() {
     );
   };
 
-  const addRuleGroupDraft = () => {
-    if (!ruleModal) return;
-    const candidate = ruleModal.groupDraft.trim();
-    if (!candidate) return;
-    const nextGroups = ruleModal.groupsAny.includes(candidate)
-      ? ruleModal.groupsAny
-      : [...ruleModal.groupsAny, candidate];
-    setRuleModal({
-      ...ruleModal,
-      groupsAny: nextGroups,
-      groupDraft: '',
-      groupsAnyDirty: true,
-    });
-  };
-
-  const removeRuleGroup = (index: number) => {
+  const updateRuleList = (key: RuleListKey, list: RuleListState) => {
     if (!ruleModal) return;
     setRuleModal({
       ...ruleModal,
-      groupsAny: ruleModal.groupsAny.filter((_, idx) => idx !== index),
-      groupsAnyDirty: true,
+      claimLists: { ...ruleModal.claimLists, [key]: list },
     });
   };
 
@@ -729,21 +748,20 @@ export function FederationPage() {
       return;
     }
 
-    const pendingDraft = ruleModal.groupDraft.trim();
-    const resolvedGroupsAny =
-      pendingDraft && !ruleModal.groupsAny.includes(pendingDraft)
-        ? [...ruleModal.groupsAny, pendingDraft]
-        : ruleModal.groupsAny;
-    const groupsChanged = ruleModal.groupsAnyDirty || pendingDraft.length > 0;
+    const listClaims: Partial<Record<RuleListKey, string[]>> = {};
+    for (const { key } of RULE_LIST_FIELDS) {
+      const list = ruleModal.claimLists[key];
+      if (ruleModal.mode === 'create' || list.dirty || list.draft.trim()) {
+        listClaims[key] = resolveRuleList(list);
+      }
+    }
 
     const matchClaims: FederationMatchClaims = {
       sub_exact: ruleModal.subExact.trim() || null,
       sub_prefix: ruleModal.subPrefix.trim() || null,
       email: ruleModal.email.trim() || null,
       email_domain: ruleModal.emailDomain.trim() || null,
-      ...(ruleModal.mode === 'create' || groupsChanged
-        ? { groups_any: resolvedGroupsAny }
-        : {}),
+      ...listClaims,
       allow_unverified_email: ruleModal.allowUnverifiedEmail,
     };
 
@@ -2189,57 +2207,77 @@ export function FederationPage() {
             </div>
 
             <div className="grid gap-4 sm:grid-cols-2">
-              <div className="space-y-2">
-                <Field
-                  label="groups any"
-                  hint="Each entry is preserved literally (including commas in directory DNs)."
-                >
-                  <input
-                    id="fed-rule-groups"
-                    className={INPUT_CLASS}
-                    placeholder="CN=Engineering,OU=Groups,DC=example,DC=com"
-                    value={ruleModal.groupDraft}
-                    onChange={(e) =>
-                      setRuleModal({
-                        ...ruleModal,
-                        groupDraft: e.target.value,
-                      })
-                    }
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter') {
-                        e.preventDefault();
-                        addRuleGroupDraft();
-                      }
-                    }}
-                  />
-                </Field>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={addRuleGroupDraft}
-                    disabled={!ruleModal.groupDraft.trim()}
-                  >
-                    Add group
-                  </Button>
-                  {ruleModal.groupsAny.map((group, idx) => (
-                    <span
-                      key={`${group}-${idx}`}
-                      className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-overlay-3 px-2 py-0.5 text-caption text-text"
-                    >
-                      <span className="font-mono break-all">{group}</span>
-                      <button
-                        type="button"
-                        aria-label={`Remove group ${group}`}
-                        onClick={() => removeRuleGroup(idx)}
-                        className="rounded-sm p-0.5 text-text-muted hover:text-text"
-                      >
-                        <X className="h-3 w-3" />
-                      </button>
-                    </span>
-                  ))}
-                </div>
-              </div>
+              {RULE_LIST_FIELDS.map(
+                ({ key, label, item, hint, placeholder }) => {
+                  const list = ruleModal.claimLists[key];
+                  const addDraft = () => {
+                    if (!list.draft.trim()) return;
+                    updateRuleList(key, {
+                      values: resolveRuleList(list),
+                      draft: '',
+                      dirty: true,
+                    });
+                  };
+                  return (
+                    <div key={key} className="min-w-0 space-y-2">
+                      <Field label={label} hint={hint}>
+                        <input
+                          id={`fed-rule-${key}`}
+                          className={INPUT_CLASS}
+                          placeholder={placeholder}
+                          value={list.draft}
+                          onChange={(e) =>
+                            updateRuleList(key, {
+                              ...list,
+                              draft: e.target.value,
+                            })
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              addDraft();
+                            }
+                          }}
+                        />
+                      </Field>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={addDraft}
+                          disabled={!list.draft.trim()}
+                        >
+                          Add {item}
+                        </Button>
+                        {list.values.map((value, idx) => (
+                          <span
+                            key={`${value}-${idx}`}
+                            className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-overlay-3 px-2 py-0.5 text-caption text-text"
+                          >
+                            <span className="font-mono break-all">{value}</span>
+                            <button
+                              type="button"
+                              aria-label={`Remove ${item} ${value}`}
+                              onClick={() =>
+                                updateRuleList(key, {
+                                  ...list,
+                                  values: list.values.filter(
+                                    (_, index) => index !== idx,
+                                  ),
+                                  dirty: true,
+                                })
+                              }
+                              className="rounded-sm p-0.5 text-text-muted hover:text-text"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                },
+              )}
               <Field
                 label="Token TTL (seconds)"
                 hint="Default 900s, hard cap 3600s."

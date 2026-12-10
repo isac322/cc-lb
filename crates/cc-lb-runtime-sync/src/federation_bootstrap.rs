@@ -306,6 +306,7 @@ fn convert_match_claims(cfg: &FederationMatchClaimsConfig) -> FederationMatchCla
         email: cfg.email.clone(),
         email_domain: cfg.email_domain.clone(),
         groups_any: cfg.groups_any.clone(),
+        audiences_any: cfg.audiences_any.clone(),
         exact_claims: cfg.exact_claims.clone(),
         allow_unverified_email: cfg.allow_unverified_email,
     }

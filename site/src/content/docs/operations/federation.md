@@ -20,10 +20,18 @@ For the full CLI flags, Windows PowerShell setup, TOML bootstrap schema, and cop
 2. Register your OIDC **issuer** (`issuer_url`, `audiences`, explicit `jwks_uri` such as `/cdn-cgi/access/certs` for Cloudflare Access or `https://www.gstatic.com/iap/verify/public_key-jwk` for Google IAP, and optional `proxy_header` when authenticating directly from an edge-injected IAP JWT header).
    - Ensure the reverse proxy strips/overwrites any client-supplied `proxy_header` at the ingress edge so untrusted callers cannot spoof it.
    - Credential precedence is fail-closed: real `cclb_` / `sk-cclb-` keys and compact JWTs authenticate normally without falling back to `proxy_header`, whereas missing credentials or non-managed placeholder keys (e.g. `"warp"`) use `proxy_header`.
-3. Create a **mapping rule** selecting `jit_human` (auto-provisions human principals named after the email claim by default—configurable via `jit_template.name_source` and optional `name_prefix`, with an automatic suffix only on active-name collisions; during rolling upgrades, upgrade all admin replicas before configuring a non-default `name_source`—and copies default models/limits) or `explicit_principal`, claim filters (`sub_exact`, `sub_prefix`, `email`, `email_domain`, `groups_any`, `exact_claims`), and `token_ttl_secs` (1–3600).
+3. Create a **mapping rule** selecting `jit_human` (auto-provisions human principals named after the email claim by default—configurable via `jit_template.name_source` and optional `name_prefix`, with an automatic suffix only on active-name collisions; during rolling upgrades, upgrade all admin replicas before configuring a non-default `name_source`—and copies default models/limits) or `explicit_principal`, claim filters (`sub_exact`, `sub_prefix`, `email`, `email_domain`, `groups_any`, `audiences_any`, `exact_claims`), and `token_ttl_secs` (1–3600).
    - Claims matching `email` or `email_domain` require `email_verified == true` unless `allow_unverified_email` is explicitly enabled on the rule (required for Cloudflare Access application JWTs when matching by email).
+   - `audiences_any` requires at least one listed value in the verified token's `aud`, whether it is a string or an array. Every entry must be listed on the issuer. An empty list adds no restriction.
+   - During rolling upgrades, upgrade all proxy and admin replicas before creating or editing rules with `audiences_any`. Older replicas match without the audience restriction, and older admin replicas can drop it on `PATCH`. Before downgrading, disable affected rules or replace their audience filters with restrictions the older version supports.
 4. On a fresh deployment, the first active Ed25519 signing key is minted on demand during the first exchange or proactively via `POST /admin/v1/federation/signing-keys/rotate`.
 5. Follow **User onboarding in Connect** (`/connect`) and select **Federation** to copy a pre-populated agent onboarding prompt or manual shell commands (`Proxy header (Zero-CLI)` when the issuer configures `proxy_header`, or `cc-lb-auth` otherwise).
+
+### Rule selection
+
+If an exchange supplies `federation_rule_id`, that rule must be enabled and match; no other rule is tried. Otherwise, including for `proxy_header`, the server discards broader matches and picks the single most specific matching rule. For example, a rule with an exact subject wins over a matching catch-all. The server denies access if no rule matches or if multiple equally specific or incomparable rules remain. Rule names affect display order only.
+
+If an exchange audit records ambiguity, use the candidate IDs to find the overlapping rules. Make them strictly nested or disjoint, or send a hint with the exchange. See the [two-principal Kubernetes example](https://github.com/isac322/cc-lb/blob/master/docs/federation.md#one-serviceaccount-mapped-to-two-principals) for distinct projected audiences on one ServiceAccount.
 
 ## Direct proxy-header setup (Zero-CLI)
 

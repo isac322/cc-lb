@@ -114,9 +114,11 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
   const issuerLabel = input.federation.issuer
     ? `${input.federation.issuer.name} (${input.federation.issuer.issuer_url})`
     : 'configured federation issuer';
+  const automaticRuleSelection =
+    'the server picks the single most specific matching rule and denies access if it cannot pick one';
   const ruleLabel = input.federation.rule
     ? `${input.federation.rule.name} (${input.federation.rule.id})`
-    : 'auto-matched server rule';
+    : `Automatic (${automaticRuleSelection})`;
 
   if (input.federation.authMode === 'proxy_header') {
     const headerName =
@@ -126,7 +128,7 @@ function buildFederationPrepSteps(input: ConnectGeneratorInput): {
       contextLines: [
         `- Proxy Origin: \`${origin}\``,
         `- Authentication: Direct IAP proxy header (\`${headerName}\`, Zero-CLI — no \`cc-lb-auth\` or static key required)`,
-        `- Issuer: ${issuerLabel} · Rule matching: Automatic (matched by server on request)`,
+        `- Issuer: ${issuerLabel} · Rule matching: Automatic (${automaticRuleSelection})`,
       ],
       setupSteps: [
         `1. Confirm requests to \`${origin}\` traverse your IAP / WARP tunnel so upstream injects \`${headerName}\`.`,

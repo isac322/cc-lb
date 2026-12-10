@@ -24,6 +24,29 @@ use crate::{
 
 use super::principals::{notify_principal_changed, principal_from_row};
 
+async fn validate_rule_audiences(
+    conn: &mut sqlx::PgConnection,
+    issuer_id: &str,
+    claims: &mut FederationMatchClaims,
+) -> StorageResult<()> {
+    if claims.audiences_any.is_empty() {
+        return Ok(());
+    }
+    // Conflicts with the issuer's FOR UPDATE lock, including when the rule's
+    // write would not otherwise need to check its issuer foreign key.
+    let audiences: sqlx::types::Json<Vec<String>> =
+        sqlx::query_scalar("SELECT audiences FROM federation_issuers_v1 WHERE id = $1 FOR SHARE")
+            .bind(issuer_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| StorageError::InvalidInput {
+                field: "issuer_id".to_owned(),
+                reason: "federation issuer does not exist".to_owned(),
+            })?;
+    claims.normalize_audiences(&audiences.0)
+}
+
 #[async_trait]
 impl FederationStore for PostgresStorage {
     async fn create_federation_issuer(
@@ -134,11 +157,26 @@ impl FederationStore for PostgresStorage {
             Some(next) => normalize_and_validate_proxy_header(next.as_deref())?,
             None => current.proxy_header,
         };
+        let audiences_changed = update
+            .audiences
+            .as_ref()
+            .is_some_and(|next| next != &current.audiences);
         let audiences = update.audiences.unwrap_or(current.audiences);
         let enabled = update.enabled.unwrap_or(current.enabled);
         let seeded_by_config = update.seeded_by_config.unwrap_or(current.seeded_by_config);
         validate_federation_issuer_fields(&name, &issuer_url, &audiences)?;
         let audiences_val = serde_json::to_value(&audiences)?;
+        if audiences_changed && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM federation_rules_v1 AS r, jsonb_array_elements_text(r.match_claims->'audiences_any') AS used(value) WHERE r.issuer_id = $1 AND NOT ($2::jsonb ? used.value))",
+        )
+        .bind(id)
+        .bind(&audiences_val)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        {
+            return Err(conflict("cannot remove an issuer audience used by a federation rule"));
+        }
 
         let Some(row) = sqlx::query(
             "UPDATE federation_issuers_v1 SET name = $1, issuer_url = $2, jwks_uri = $3, inline_jwks = $4, proxy_header = $5, audiences = $6, enabled = $7, seeded_by_config = $8, revision = revision + 1, updated_at = $9 WHERE id = $10 AND revision = $11 RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at",
@@ -208,9 +246,11 @@ impl FederationStore for PostgresStorage {
         Ok(true)
     }
 
+    // Rule writes lock the issuer before updating a rule row so they serialize
+    // with issuer audience changes and deletes.
     async fn create_federation_rule(
         &self,
-        input: FederationRuleCreate,
+        mut input: FederationRuleCreate,
         now_unix_secs: u64,
     ) -> StorageResult<FederationRuleRecord> {
         validate_federation_rule_fields(
@@ -222,7 +262,6 @@ impl FederationStore for PostgresStorage {
         )?;
         let id = resolve_record_id(input.id.as_deref(), "federation_rule.id")?;
         let now = unix_secs_to_datetime(now_unix_secs, "federation_rule.created_at")?;
-        let match_claims = serde_json::to_value(&input.match_claims)?;
         let jit_template = input
             .jit_template
             .as_ref()
@@ -231,6 +270,8 @@ impl FederationStore for PostgresStorage {
         let ttl = u64_to_i64(input.token_ttl_secs, "federation_rule.token_ttl_secs")?;
 
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
+        validate_rule_audiences(&mut tx, &input.issuer_id, &mut input.match_claims).await?;
+        let match_claims = serde_json::to_value(&input.match_claims)?;
         if let Some(principal_id) = input.target_principal_id {
             ensure_live_principal_in_tx(&mut tx, principal_id).await?;
         }
@@ -304,7 +345,7 @@ impl FederationStore for PostgresStorage {
         let now = unix_secs_to_datetime(now_unix_secs, "federation_rule.updated_at")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
         let Some(existing_row) = sqlx::query(
-            "SELECT id, issuer_id, name, match_claims, mapping_mode, target_principal_id, jit_template, token_ttl_secs, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_rules_v1 WHERE id = $1 FOR UPDATE",
+            "SELECT id, issuer_id, name, match_claims, mapping_mode, target_principal_id, jit_template, token_ttl_secs, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_rules_v1 WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -325,7 +366,7 @@ impl FederationStore for PostgresStorage {
 
         let cc_lb_storage_api::federation::ResolvedFederationRuleFields {
             name,
-            match_claims,
+            mut match_claims,
             mapping_mode,
             target_principal_id,
             jit_template,
@@ -341,6 +382,7 @@ impl FederationStore for PostgresStorage {
             jit_template.as_ref(),
             token_ttl_secs,
         )?;
+        validate_rule_audiences(&mut tx, &current.issuer_id, &mut match_claims).await?;
         if let Some(principal_id) = target_principal_id {
             ensure_live_principal_in_tx(&mut tx, principal_id).await?;
         }

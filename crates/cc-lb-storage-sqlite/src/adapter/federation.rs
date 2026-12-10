@@ -16,6 +16,28 @@ use crate::{SqliteStorage, map_sqlx_error};
 
 use super::principals::principal_from_row;
 
+async fn validate_rule_audiences(
+    conn: &mut sqlx::SqliteConnection,
+    issuer_id: &str,
+    claims: &mut FederationMatchClaims,
+) -> StorageResult<()> {
+    if claims.audiences_any.is_empty() {
+        return Ok(());
+    }
+    let audiences: String =
+        sqlx::query_scalar("SELECT audiences_json FROM federation_issuers_v1 WHERE id = ?")
+            .bind(issuer_id)
+            .fetch_optional(conn)
+            .await
+            .map_err(map_sqlx_error)?
+            .ok_or_else(|| StorageError::InvalidInput {
+                field: "issuer_id".to_owned(),
+                reason: "federation issuer does not exist".to_owned(),
+            })?;
+    let audiences: Vec<String> = serde_json::from_str(&audiences)?;
+    claims.normalize_audiences(&audiences)
+}
+
 #[async_trait]
 impl FederationStore for SqliteStorage {
     async fn create_federation_issuer(
@@ -121,11 +143,28 @@ impl FederationStore for SqliteStorage {
             Some(next) => normalize_and_validate_proxy_header(next.as_deref())?,
             None => current.proxy_header,
         };
+        let audiences_changed = update
+            .audiences
+            .as_ref()
+            .is_some_and(|next| next != &current.audiences);
         let audiences = update.audiences.unwrap_or(current.audiences);
         let enabled = update.enabled.unwrap_or(current.enabled);
         let seeded_by_config = update.seeded_by_config.unwrap_or(current.seeded_by_config);
         validate_federation_issuer_fields(&name, &issuer_url, &audiences)?;
         let audiences_json = serde_json::to_string(&audiences)?;
+        if audiences_changed && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT 1 FROM federation_rules_v1 AS r, json_each(r.match_claims_json, '$.audiences_any') AS used WHERE r.issuer_id = ? AND used.value NOT IN (SELECT value FROM json_each(?)))",
+        )
+        .bind(id)
+        .bind(&audiences_json)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?
+        {
+            return Err(StorageError::Conflict {
+                message: "cannot remove an issuer audience used by a federation rule".to_owned(),
+            });
+        }
 
         let row = sqlx::query(
             "UPDATE federation_issuers_v1 SET name = ?, issuer_url = ?, jwks_uri = ?, inline_jwks = ?, proxy_header = ?, audiences_json = ?, enabled = ?, seeded_by_config = ?, revision = revision + 1, updated_at = ? WHERE id = ? AND revision = ? RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences_json, enabled, seeded_by_config, revision, created_at, updated_at",
@@ -189,9 +228,10 @@ impl FederationStore for SqliteStorage {
         Ok(true)
     }
 
+    // Audience integrity is checked in the same write transaction as each rule.
     async fn create_federation_rule(
         &self,
-        input: FederationRuleCreate,
+        mut input: FederationRuleCreate,
         now_unix_secs: u64,
     ) -> StorageResult<FederationRuleRecord> {
         validate_federation_rule_fields(
@@ -203,7 +243,6 @@ impl FederationStore for SqliteStorage {
         )?;
         let id = resolve_record_id(input.id.as_deref(), "federation_rule.id")?;
         let now = u64_to_i64(now_unix_secs, "federation_rule.created_at")?;
-        let match_claims_json = serde_json::to_string(&input.match_claims)?;
         let jit_template_json = input
             .jit_template
             .as_ref()
@@ -212,6 +251,8 @@ impl FederationStore for SqliteStorage {
         let ttl = u64_to_i64(input.token_ttl_secs, "federation_rule.token_ttl_secs")?;
 
         let mut tx = self.begin_immediate().await?;
+        validate_rule_audiences(&mut tx, &input.issuer_id, &mut input.match_claims).await?;
+        let match_claims_json = serde_json::to_string(&input.match_claims)?;
         if let Some(principal_id) = input.target_principal_id {
             ensure_live_principal_in_tx(&mut tx, principal_id).await?;
         }
@@ -301,7 +342,7 @@ impl FederationStore for SqliteStorage {
 
         let cc_lb_storage_api::federation::ResolvedFederationRuleFields {
             name,
-            match_claims,
+            mut match_claims,
             mapping_mode,
             target_principal_id,
             jit_template,
@@ -317,6 +358,7 @@ impl FederationStore for SqliteStorage {
             jit_template.as_ref(),
             token_ttl_secs,
         )?;
+        validate_rule_audiences(&mut tx, &current.issuer_id, &mut match_claims).await?;
         if let Some(principal_id) = target_principal_id {
             ensure_live_principal_in_tx(&mut tx, principal_id).await?;
         }

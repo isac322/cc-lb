@@ -2006,6 +2006,7 @@ export interface FederationMatchClaims {
   email?: string | null;
   email_domain?: string | null;
   groups_any?: string[];
+  audiences_any?: string[];
   exact_claims?: Record<string, string>;
   allow_unverified_email?: boolean;
 }

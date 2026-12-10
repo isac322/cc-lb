@@ -665,7 +665,10 @@ function ConnectPage() {
                     />
                   </Field>
                 ) : (
-                  <Field label="Mapping rule (optional)">
+                  <Field
+                    label="Mapping rule (optional)"
+                    hint="By default, the server picks the single most specific matching rule and denies access if it cannot pick one."
+                  >
                     <Select
                       aria-label="Mapping rule"
                       value={selectedRuleId}

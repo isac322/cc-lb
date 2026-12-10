@@ -538,6 +538,26 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
                 ),
             ));
         }
+        let issuer = fed.issuers.iter().find(|issuer| {
+            issuer.id.as_deref() == Some(rule.issuer_id.as_str()) || issuer.name == rule.issuer_id
+        });
+        for audience in &rule.match_claims.audiences_any {
+            let audience = audience.trim();
+            if audience.is_empty() || audience.contains('\0') {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.audiences_any"),
+                    "audiences_any entries must not be empty or contain NUL",
+                ));
+            }
+            // Bootstrap validates rules against storage if no issuers are configured.
+            if issuer.is_some_and(|issuer| !issuer.audiences.iter().any(|value| value == audience))
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.audiences_any"),
+                    format!("audience {audience:?} is not configured on the issuer"),
+                ));
+            }
+        }
         if rule.name.trim().is_empty() || rule.name.contains('\0') {
             return Err(ValidationError::new(
                 format!("{prefix}.name"),

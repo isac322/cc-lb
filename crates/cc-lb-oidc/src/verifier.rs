@@ -55,6 +55,7 @@ pub struct VerifiedOidcClaims {
     pub email: Option<String>,
     pub email_verified: Option<bool>,
     pub groups: Vec<String>,
+    pub audiences: Vec<String>,
     pub raw_claims: serde_json::Value,
 }
 
@@ -184,6 +185,10 @@ impl OidcVerifier {
             email: standard.email,
             email_verified,
             groups: standard.groups.unwrap_or_default(),
+            audiences: match standard.audience {
+                Audience::One(audience) => vec![audience],
+                Audience::Many(audiences) => audiences,
+            },
             raw_claims,
         })
     }

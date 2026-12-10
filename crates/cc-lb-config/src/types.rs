@@ -1069,6 +1069,8 @@ pub struct FederationMatchClaimsConfig {
     #[serde(default)]
     pub groups_any: Vec<String>,
     #[serde(default)]
+    pub audiences_any: Vec<String>,
+    #[serde(default)]
     pub exact_claims: BTreeMap<String, String>,
     #[serde(default)]
     pub allow_unverified_email: bool,

@@ -30,6 +30,42 @@ impl Drop for EnvGuard {
 }
 
 #[test]
+fn federation_rule_audiences_must_belong_to_the_referenced_issuer() {
+    for (key, audiences, valid) in [
+        ("audiences_any", r#"[" ci ", "ci"]"#, true),
+        ("audiences_any", r#"["unknown"]"#, false),
+        ("audiences_any", r#"[" "]"#, false),
+        ("audiences_any", r#"["\u0000"]"#, false),
+        ("audiences_typo", r#"["ci"]"#, false),
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{{"keys":[]}}'
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "ci"
+mapping_mode = "jit_human"
+jit_template = {{}}
+match_claims = {{ {key} = {audiences} }}
+"#,
+        ));
+        let result = Config::load(&path);
+        if valid {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains(key), "{error}");
+        }
+    }
+}
+
+#[test]
 fn missing_tls_files_fail_with_field_path() {
     let (_dir, path) = crate::common::temp_config(
         r#"[listener.tls]
