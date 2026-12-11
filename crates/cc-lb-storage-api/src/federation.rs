@@ -23,6 +23,8 @@ pub struct FederationIssuerRecord {
     pub inline_jwks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_subject_claim: Option<String>,
     pub audiences: Vec<String>,
     pub enabled: bool,
     pub seeded_by_config: bool,
@@ -43,6 +45,8 @@ pub struct FederationIssuerCreate {
     pub inline_jwks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_subject_claim: Option<String>,
     pub audiences: Vec<String>,
     pub enabled: bool,
     #[serde(default)]
@@ -63,6 +67,12 @@ pub struct FederationIssuerUpdate {
         skip_serializing_if = "Option::is_none"
     )]
     pub proxy_header: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fallback_subject_claim: Option<Option<String>>,
     pub audiences: Option<Vec<String>>,
     pub enabled: Option<bool>,
     pub seeded_by_config: Option<bool>,
@@ -86,6 +96,8 @@ pub struct FederationMatchClaims {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub exact_claims: BTreeMap<String, String>,
     pub allow_unverified_email: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_fallback_subject: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,6 +199,8 @@ pub struct FederationMatchClaimsPatch {
     pub exact_claims: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unverified_email: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_fallback_subject: Option<bool>,
 }
 
 impl FederationMatchClaims {
@@ -243,6 +257,9 @@ impl FederationMatchClaims {
         }
         if let Some(allow_unverified_email) = patch.allow_unverified_email {
             self.allow_unverified_email = allow_unverified_email;
+        }
+        if let Some(allow_fallback_subject) = patch.allow_fallback_subject {
+            self.allow_fallback_subject = allow_fallback_subject;
         }
         self
     }
@@ -497,6 +514,17 @@ pub fn normalize_and_validate_proxy_header(raw: Option<&str>) -> StorageResult<O
     })
 }
 
+pub fn normalize_and_validate_fallback_subject_claim(
+    raw: Option<&str>,
+) -> StorageResult<Option<String>> {
+    cc_lb_domain::normalize_and_validate_fallback_subject_claim(raw).map_err(|reason| {
+        StorageError::InvalidInput {
+            field: "federation_issuer.fallback_subject_claim".to_owned(),
+            reason: reason.to_owned(),
+        }
+    })
+}
+
 pub fn validate_federation_issuer_fields(
     name: &str,
     issuer_url: &str,
@@ -514,6 +542,7 @@ pub fn validate_federation_issuer_fields(
 
 pub fn validate_federation_rule_fields(
     name: &str,
+    match_claims: &FederationMatchClaims,
     mapping_mode: FederationMappingMode,
     target_principal_id: Option<Uuid>,
     jit_template: Option<&FederationJitTemplate>,
@@ -521,6 +550,25 @@ pub fn validate_federation_rule_fields(
 ) -> StorageResult<()> {
     validate_identifier("federation_rule.name", name)?;
     validate_federation_ttl(token_ttl_secs)?;
+    if match_claims.allow_fallback_subject {
+        if mapping_mode != FederationMappingMode::ExplicitPrincipal {
+            return Err(StorageError::InvalidInput {
+                field: "federation_rule.match_claims.allow_fallback_subject".to_owned(),
+                reason: "allow_fallback_subject requires mapping_mode = explicit_principal"
+                    .to_owned(),
+            });
+        }
+        if match_claims
+            .sub_exact
+            .as_deref()
+            .is_none_or(|sub| sub.trim().is_empty())
+        {
+            return Err(StorageError::InvalidInput {
+                field: "federation_rule.match_claims.allow_fallback_subject".to_owned(),
+                reason: "allow_fallback_subject requires non-empty sub_exact".to_owned(),
+            });
+        }
+    }
     match mapping_mode {
         FederationMappingMode::ExplicitPrincipal => {
             if target_principal_id.is_none() {

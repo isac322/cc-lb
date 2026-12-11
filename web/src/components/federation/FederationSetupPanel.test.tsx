@@ -5,6 +5,7 @@ import {
   screen,
   waitFor,
 } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { FederationSetupPanel } from './FederationSetupPanel';
 
@@ -134,7 +135,8 @@ test('distinguishes loading and error live-state status instead of asserting emp
   ).toBeDefined();
 });
 
-test('includes optional proxy_header in admin setup output and rejects invalid header names', () => {
+test('includes optional proxy_header and fallback_subject_claim and enforces explicit_principal + sub_exact', async () => {
+  const user = userEvent.setup();
   render(
     <FederationSetupPanel
       issuerCount={0}
@@ -166,6 +168,57 @@ test('includes optional proxy_header in admin setup output and rejects invalid h
   });
   expect(
     screen.getByText(/"proxy_header": "cf-access-jwt-assertion"/),
+  ).toBeDefined();
+
+  const fallbackSubInput = screen.getByLabelText(
+    'Fallback subject claim (optional)',
+  );
+  fireEvent.change(fallbackSubInput, { target: { value: 'sub' } });
+  expect(
+    screen.getByText(/reserved JWT or standard identity claim/),
+  ).toBeDefined();
+
+  // Default jit_human rejects fallback_subject_claim before generating output.
+  fireEvent.change(fallbackSubInput, { target: { value: 'common_name' } });
+  expect(
+    screen.getByText(
+      /Fallback subject claim requires mapping mode "explicit_principal"/,
+    ),
+  ).toBeDefined();
+
+  // Switch Mapping mode to explicit_principal with non-sub_exact claims -> requires sub_exact.
+  await user.click(screen.getByLabelText('Mapping mode'));
+  await user.click(
+    await screen.findByRole('option', {
+      name: 'explicit_principal (fixed binding)',
+    }),
+  );
+  const claimInput = screen.getByLabelText('Claim match JSON (optional)');
+  fireEvent.change(claimInput, {
+    target: { value: '{"email_domain":"example.com"}' },
+  });
+  expect(
+    screen.getByText(/Fallback subject claim requires a "sub_exact" filter/),
+  ).toBeDefined();
+
+  // Supplying sub_exact enables generation with allow_fallback_subject: true.
+  fireEvent.change(claimInput, {
+    target: { value: '{"sub_exact":"svc-123.access"}' },
+  });
+  expect(
+    screen.getByText(/"fallback_subject_claim": "common_name"/),
+  ).toBeDefined();
+  expect(screen.getByText(/"allow_fallback_subject": true/)).toBeDefined();
+
+  // Explicit allow_fallback_subject: true in Claim match JSON validates sub_exact even without fallback_subject_claim set.
+  fireEvent.change(fallbackSubInput, { target: { value: '' } });
+  fireEvent.change(claimInput, {
+    target: {
+      value: '{"email_domain":"example.com","allow_fallback_subject":true}',
+    },
+  });
+  expect(
+    screen.getByText(/Fallback subject claim requires a "sub_exact" filter/),
   ).toBeDefined();
 });
 

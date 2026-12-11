@@ -666,6 +666,13 @@
           "type": "boolean",
           "default": true
         },
+        "fallback_subject_claim": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "id": {
           "type": [
             "string",
@@ -784,6 +791,10 @@
     "FederationMatchClaimsConfig": {
       "type": "object",
       "properties": {
+        "allow_fallback_subject": {
+          "type": "boolean",
+          "default": false
+        },
         "allow_unverified_email": {
           "type": "boolean",
           "default": false
@@ -876,6 +887,7 @@
         "match_claims": {
           "$ref": "#/$defs/FederationMatchClaimsConfig",
           "default": {
+            "allow_fallback_subject": false,
             "allow_unverified_email": false,
             "audiences_any": [],
             "email": null,

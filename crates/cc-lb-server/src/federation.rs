@@ -593,7 +593,8 @@ impl FederationService {
 
         let jwks = self.jwks_cache_for_issuer(&issuer, config.allow_loopback_jwks_http);
         let verifier = OidcVerifier::new(
-            OidcVerificationConfig::new(issuer.issuer_url.clone(), issuer.audiences.clone()),
+            OidcVerificationConfig::new(issuer.issuer_url.clone(), issuer.audiences.clone())
+                .with_fallback_subject_claim(issuer.fallback_subject_claim.clone()),
             jwks,
         );
         let clock = Arc::clone(&self.clock);
@@ -868,7 +869,8 @@ impl FederationService {
         let cache = self.jwks_cache_for_issuer(&issuer, config.allow_loopback_jwks_http);
 
         let verifier = OidcVerifier::new(
-            OidcVerificationConfig::new(issuer.issuer_url.clone(), issuer.audiences.clone()),
+            OidcVerificationConfig::new(issuer.issuer_url.clone(), issuer.audiences.clone())
+                .with_fallback_subject_claim(issuer.fallback_subject_claim.clone()),
             cache,
         );
         let clock = Arc::clone(&self.clock);
@@ -1475,6 +1477,11 @@ impl FederationService {
                 Ok((principal, false))
             }
             FederationMappingMode::JitHuman => {
+                if claims.used_fallback_subject {
+                    return Err(TokenExchangeError::AccessDenied(
+                        "fallback subject tokens cannot use jit_human mapping",
+                    ));
+                }
                 let template = rule.jit_template.clone().unwrap_or_default();
                 let name = jit_principal_name(
                     template.name_prefix.as_deref(),
@@ -1814,6 +1821,17 @@ enum RuleSelection<'a> {
     Ambiguous { candidate_ids: Vec<&'a str> },
 }
 
+fn rule_accepts_claims(rule: &FederationRuleRecord, claims: &VerifiedOidcClaims) -> bool {
+    if claims.used_fallback_subject
+        && (!rule.match_claims.allow_fallback_subject
+            || rule.mapping_mode != FederationMappingMode::ExplicitPrincipal
+            || rule.match_claims.sub_exact.is_none())
+    {
+        return false;
+    }
+    matches_rule(claims, &rule.match_claims)
+}
+
 fn select_matching_rule_with_hint<'a>(
     rules: &'a [FederationRuleRecord],
     claims: &VerifiedOidcClaims,
@@ -1822,7 +1840,7 @@ fn select_matching_rule_with_hint<'a>(
     let mut matching = rules.iter().filter(|rule| {
         rule.enabled
             && rule_id_hint.is_none_or(|hint| rule.id == hint)
-            && matches_rule(claims, &rule.match_claims)
+            && rule_accepts_claims(rule, claims)
     });
     let Some(first) = matching.next() else {
         return RuleSelection::NoMatch;
@@ -1879,6 +1897,7 @@ fn match_claims_narrower(b: &FederationMatchClaims, a: &FederationMatchClaims) -
                 .is_some_and(|s| s.starts_with(prefix))
         })
         && (!requires_verified_email(a) || requires_verified_email(b))
+        && (a.allow_fallback_subject || !b.allow_fallback_subject)
         && a.email.as_deref().is_none_or(|email| {
             b.email
                 .as_deref()
@@ -2156,6 +2175,7 @@ mod tests {
         VerifiedOidcClaims {
             iss: "https://accounts.google.com".to_owned(),
             sub: "user-123".to_owned(),
+            used_fallback_subject: false,
             exp: 2_000_000_000,
             nbf: None,
             iat: Some(1_900_000_000),
@@ -2211,6 +2231,90 @@ mod tests {
         assert!(matches!(
             select_matching_rule_with_hint(&rules, &claims, None),
             RuleSelection::Ambiguous { candidate_ids } if candidate_ids == ["b", "c"]
+        ));
+    }
+
+    #[test]
+    fn fallback_subject_requires_explicit_rule_opt_in_and_isolates_primary_rules() {
+        let mut fallback_claims = sample_claims();
+        fallback_claims.used_fallback_subject = true;
+        let primary_claims = sample_claims();
+
+        let mut jit_exact = rule(
+            "jit",
+            FederationMatchClaims {
+                sub_exact: Some("user-123".into()),
+                allow_fallback_subject: true,
+                ..Default::default()
+            },
+        );
+        jit_exact.mapping_mode = FederationMappingMode::JitHuman;
+
+        let explicit_prefix = rule(
+            "prefix",
+            FederationMatchClaims {
+                sub_prefix: Some("user-".into()),
+                allow_fallback_subject: true,
+                ..Default::default()
+            },
+        );
+
+        let primary_only_exact = rule(
+            "primary-exact",
+            FederationMatchClaims {
+                sub_exact: Some("user-123".into()),
+                allow_fallback_subject: false,
+                ..Default::default()
+            },
+        );
+
+        let fallback_exact = rule(
+            "fallback-exact",
+            FederationMatchClaims {
+                sub_exact: Some("user-123".into()),
+                allow_fallback_subject: true,
+                ..Default::default()
+            },
+        );
+
+        // Collision guard: enabling fallback on an issuer must not allow an empty-sub fallback
+        // token whose fallback claim matches an existing primary sub_exact rule.
+        assert!(matches!(
+            select_matching_rule_with_hint(
+                &[
+                    jit_exact.clone(),
+                    explicit_prefix.clone(),
+                    primary_only_exact.clone()
+                ],
+                &fallback_claims,
+                None
+            ),
+            RuleSelection::NoMatch
+        ));
+
+        // When both a primary-only rule and a fallback-capable rule exist for the same sub_exact,
+        // fallback tokens select only the opted-in rule while primary tokens prefer the narrower
+        // primary-only rule without ambiguity.
+        assert!(matches!(
+            select_matching_rule_with_hint(
+                &[
+                    jit_exact,
+                    explicit_prefix,
+                    primary_only_exact.clone(),
+                    fallback_exact.clone(),
+                ],
+                &fallback_claims,
+                None
+            ),
+            RuleSelection::Selected(r) if r.id == "fallback-exact"
+        ));
+        assert!(matches!(
+            select_matching_rule_with_hint(
+                &[primary_only_exact, fallback_exact],
+                &primary_claims,
+                None
+            ),
+            RuleSelection::Selected(r) if r.id == "primary-exact"
         ));
     }
 
@@ -2515,6 +2619,7 @@ mod tests {
             jwks_uri: None,
             inline_jwks: Some(jwks1),
             proxy_header: None,
+            fallback_subject_claim: None,
             audiences: vec!["cc-lb".to_owned()],
             enabled: true,
             seeded_by_config: false,
@@ -2555,6 +2660,7 @@ mod tests {
                     jwks_uri: None,
                     inline_jwks: Some(jwks),
                     proxy_header: None,
+                    fallback_subject_claim: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,
@@ -2756,6 +2862,7 @@ mod tests {
             jwks_uri: None,
             inline_jwks: Some(jwks_old),
             proxy_header: None,
+            fallback_subject_claim: None,
             audiences: vec!["cc-lb".to_owned()],
             enabled: true,
             seeded_by_config: false,
@@ -2863,6 +2970,7 @@ mod tests {
                     jwks_uri: None,
                     inline_jwks: Some(jwks),
                     proxy_header: None,
+                    fallback_subject_claim: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,

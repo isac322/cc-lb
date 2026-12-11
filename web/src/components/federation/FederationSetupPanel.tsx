@@ -18,6 +18,7 @@ import {
   buildAdminManualSnippets,
   buildAdminSetupPrompt,
   IDP_PRESETS,
+  normalizeAndValidateFallbackSubjectClaim,
   normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   validateEndpointInput,
@@ -134,6 +135,7 @@ export function FederationSetupPanel({
   const [customIssuerUrl, setCustomIssuerUrl] = useState('');
   const [customAudiences, setCustomAudiences] = useState('');
   const [proxyHeader, setProxyHeader] = useState('');
+  const [fallbackSubjectClaim, setFallbackSubjectClaim] = useState('');
   const [matchHint, setMatchHint] = useState('');
   const [allowUnrestricted, setAllowUnrestricted] = useState(false);
 
@@ -155,13 +157,37 @@ export function FederationSetupPanel({
     const headerErr = normalizeAndValidateProxyHeader(proxyHeader).error;
     if (headerErr) return headerErr;
 
-    return parseAndValidateMatchClaims(matchHint, idpPreset, allowUnrestricted)
-      .error;
+    const fallbackSub =
+      normalizeAndValidateFallbackSubjectClaim(fallbackSubjectClaim);
+    if (fallbackSub.error) return fallbackSub.error;
+
+    const matchParsed = parseAndValidateMatchClaims(
+      matchHint,
+      idpPreset,
+      allowUnrestricted,
+    );
+    if (matchParsed.error) return matchParsed.error;
+
+    if (
+      fallbackSub.value ||
+      matchParsed.claims.allow_fallback_subject === true
+    ) {
+      if (mappingMode !== 'explicit_principal') {
+        return 'Fallback subject claim requires mapping mode "explicit_principal" (jit_human rejects fallback-subject tokens).';
+      }
+      if (!matchParsed.claims.sub_exact) {
+        return 'Fallback subject claim requires a "sub_exact" filter in Claim match JSON (e.g. {"sub_exact": "<client_id>.access", "allow_fallback_subject": true}).';
+      }
+    }
+
+    return null;
   }, [
     proxyUrl,
     adminUrl,
     customIssuerUrl,
     proxyHeader,
+    fallbackSubjectClaim,
+    mappingMode,
     matchHint,
     idpPreset,
     allowUnrestricted,
@@ -176,6 +202,7 @@ export function FederationSetupPanel({
       customIssuerUrl,
       customAudiences,
       proxyHeader,
+      fallbackSubjectClaim,
       matchHint,
       allowUnrestricted,
     }),
@@ -187,6 +214,7 @@ export function FederationSetupPanel({
       customIssuerUrl,
       customAudiences,
       proxyHeader,
+      fallbackSubjectClaim,
       matchHint,
       allowUnrestricted,
     ],
@@ -263,6 +291,7 @@ export function FederationSetupPanel({
                 customIssuerUrl.trim() ||
                   customAudiences.trim() ||
                   proxyHeader.trim() ||
+                  fallbackSubjectClaim.trim() ||
                   matchHint.trim() ||
                   allowUnrestricted,
               ) || undefined
@@ -334,6 +363,23 @@ export function FederationSetupPanel({
                       idpPreset === 'cloudflare_access'
                         ? '{"sub_exact":"<cloudflare-access-sub>"}'
                         : '{"email_domain":"<your-company.com>"}'
+                    }
+                    className={cx(INPUT_CLASS, 'font-mono text-data')}
+                  />
+                </Field>
+
+                <Field
+                  label="Fallback subject claim (optional)"
+                  labelHelp="Claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Requires explicit_principal with sub_exact and allow_fallback_subject enabled."
+                >
+                  <input
+                    type="text"
+                    value={fallbackSubjectClaim}
+                    onChange={(e) => setFallbackSubjectClaim(e.target.value)}
+                    placeholder={
+                      idpPreset === 'cloudflare_access'
+                        ? 'common_name'
+                        : 'client_id'
                     }
                     className={cx(INPUT_CLASS, 'font-mono text-data')}
                   />

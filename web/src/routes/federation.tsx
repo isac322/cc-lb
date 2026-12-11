@@ -165,7 +165,9 @@ interface IssuerFormState {
   audiencesText: string;
   jwksUri: string;
   proxyHeader: string;
+  fallbackSubjectClaim: string;
   inlineJwks: string;
+  advancedOpen: boolean;
   enabled: boolean;
 }
 
@@ -225,6 +227,7 @@ interface RuleFormState {
   emailDomain: string;
   claimLists: Record<RuleListKey, RuleListState>;
   allowUnverifiedEmail: boolean;
+  allowFallbackSubject: boolean;
   tokenTtlSecs: string;
   enabled: boolean;
 }
@@ -387,7 +390,9 @@ export function FederationPage() {
       audiencesText: '',
       jwksUri: '',
       proxyHeader: '',
+      fallbackSubjectClaim: '',
       inlineJwks: '',
+      advancedOpen: false,
       enabled: true,
     });
   };
@@ -403,7 +408,11 @@ export function FederationPage() {
       audiencesText: issuer.audiences.join(', '),
       jwksUri: issuer.jwks_uri ?? '',
       proxyHeader: issuer.proxy_header ?? '',
+      fallbackSubjectClaim: issuer.fallback_subject_claim ?? '',
       inlineJwks: issuer.inline_jwks ?? '',
+      advancedOpen: Boolean(
+        issuer.inline_jwks?.trim() || issuer.fallback_subject_claim?.trim(),
+      ),
       enabled: issuer.enabled,
     });
   };
@@ -451,7 +460,13 @@ export function FederationPage() {
       audiencesText: latest.audiences.join(', '),
       jwksUri: latest.jwks_uri ?? '',
       proxyHeader: latest.proxy_header ?? '',
+      fallbackSubjectClaim: latest.fallback_subject_claim ?? '',
       inlineJwks: latest.inline_jwks ?? '',
+      advancedOpen: Boolean(
+        issuerModal?.advancedOpen ||
+          latest.inline_jwks?.trim() ||
+          latest.fallback_subject_claim?.trim(),
+      ),
       enabled: latest.enabled,
     });
     setIssuerReviewNote(
@@ -468,6 +483,7 @@ export function FederationPage() {
     const audiences = splitCsv(issuerModal.audiencesText);
     const jwksUri = issuerModal.jwksUri.trim();
     const proxyHeader = issuerModal.proxyHeader.trim();
+    const fallbackSubjectClaim = issuerModal.fallbackSubjectClaim.trim();
     const inlineJwks = issuerModal.inlineJwks.trim();
 
     if (!name || !issuerUrl || audiences.length === 0) {
@@ -486,6 +502,7 @@ export function FederationPage() {
           audiences,
           jwks_uri: jwksUri || null,
           proxy_header: proxyHeader || null,
+          fallback_subject_claim: fallbackSubjectClaim || null,
           inline_jwks: inlineJwks || null,
           enabled: issuerModal.enabled,
         });
@@ -500,6 +517,7 @@ export function FederationPage() {
             audiences,
             jwks_uri: jwksUri || null,
             proxy_header: proxyHeader || null,
+            fallback_subject_claim: fallbackSubjectClaim || null,
             inline_jwks: inlineJwks || null,
             enabled: issuerModal.enabled,
           },
@@ -593,6 +611,7 @@ export function FederationPage() {
       emailDomain: '',
       claimLists: ruleClaimLists(),
       allowUnverifiedEmail: false,
+      allowFallbackSubject: false,
       tokenTtlSecs: '900',
       enabled: true,
     });
@@ -619,6 +638,7 @@ export function FederationPage() {
       emailDomain: rule.match_claims.email_domain ?? '',
       claimLists: ruleClaimLists(rule.match_claims),
       allowUnverifiedEmail: Boolean(rule.match_claims.allow_unverified_email),
+      allowFallbackSubject: Boolean(rule.match_claims.allow_fallback_subject),
       tokenTtlSecs: String(rule.token_ttl_secs),
       enabled: rule.enabled,
     });
@@ -681,6 +701,7 @@ export function FederationPage() {
       emailDomain: latest.match_claims.email_domain ?? '',
       claimLists: ruleClaimLists(latest.match_claims),
       allowUnverifiedEmail: Boolean(latest.match_claims.allow_unverified_email),
+      allowFallbackSubject: Boolean(latest.match_claims.allow_fallback_subject),
       tokenTtlSecs: String(latest.token_ttl_secs),
       enabled: latest.enabled,
     });
@@ -728,6 +749,24 @@ export function FederationPage() {
       return;
     }
 
+    if (
+      ruleModal.allowFallbackSubject &&
+      ruleModal.mappingMode !== 'explicit_principal'
+    ) {
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Allow fallback subject claim requires explicit_principal.',
+      });
+      return;
+    }
+    if (ruleModal.allowFallbackSubject && !ruleModal.subExact.trim()) {
+      setRuleFormError({
+        isStaleRevision: false,
+        message: 'Allow fallback subject claim requires sub exact.',
+      });
+      return;
+    }
+
     const listClaims: Partial<Record<RuleListKey, string[]>> = {};
     for (const { key } of RULE_LIST_FIELDS) {
       const list = ruleModal.claimLists[key];
@@ -743,6 +782,10 @@ export function FederationPage() {
       email_domain: ruleModal.emailDomain.trim() || null,
       ...listClaims,
       allow_unverified_email: ruleModal.allowUnverifiedEmail,
+      allow_fallback_subject:
+        ruleModal.mappingMode === 'explicit_principal'
+          ? ruleModal.allowFallbackSubject
+          : false,
     };
 
     const targetPrincipalId =
@@ -1100,6 +1143,11 @@ export function FederationPage() {
                                   header: {issuer.proxy_header}
                                 </Badge>
                               ) : null}
+                              {issuer.fallback_subject_claim ? (
+                                <Badge tone="mono">
+                                  fallback sub: {issuer.fallback_subject_claim}
+                                </Badge>
+                              ) : null}
                             </div>
                           </TableCell>
                           <TableCell
@@ -1358,7 +1406,12 @@ export function FederationPage() {
                                 'font-mono text-caption text-text-muted @max-3xl:order-6 @max-3xl:min-w-0 @max-3xl:max-w-full @max-3xl:basis-full @max-3xl:[overflow-wrap:anywhere]',
                               )}
                             >
-                              {summarizeRuleClaims(rule)}
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{summarizeRuleClaims(rule)}</span>
+                                {rule.match_claims.allow_fallback_subject ? (
+                                  <Badge tone="mono">fallback sub</Badge>
+                                ) : null}
+                              </div>
                             </TableCell>
                             <TableCell
                               className={cx(
@@ -1859,11 +1912,39 @@ export function FederationPage() {
                 }
               />
             </Field>
-            <details className="rounded-sm border border-subtle p-3">
+            <details
+              open={issuerModal.advancedOpen}
+              onToggle={(e) => {
+                const isOpen = e.currentTarget.open;
+                setIssuerModal((prev) =>
+                  prev && prev.advancedOpen !== isOpen
+                    ? { ...prev, advancedOpen: isOpen }
+                    : prev,
+                );
+              }}
+              className="rounded-sm border border-subtle p-3"
+            >
               <summary className="cursor-pointer text-body-sm font-medium text-text">
-                Advanced: Inline JWKS (offline / air-gapped JSON)
+                Advanced: Inline JWKS &amp; fallback subject claim
               </summary>
-              <div className="mt-3">
+              <div className="mt-3 space-y-3">
+                <Field
+                  label="Fallback subject claim (optional)"
+                  hint="Optional claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Matches explicit_principal sub_exact rules with allow_fallback_subject enabled."
+                >
+                  <input
+                    id="fed-issuer-fallback-subject-claim"
+                    className={`${INPUT_CLASS} font-mono`}
+                    placeholder="common_name"
+                    value={issuerModal.fallbackSubjectClaim}
+                    onChange={(e) =>
+                      setIssuerModal({
+                        ...issuerModal,
+                        fallbackSubjectClaim: e.target.value,
+                      })
+                    }
+                  />
+                </Field>
                 <Field
                   label="Inline JWKS JSON"
                   hint='Optional {"keys": [...]} JSON set. Avoids outbound JWKS HTTP fetches.'
@@ -2035,15 +2116,20 @@ export function FederationPage() {
                       label: 'explicit_principal (fixed target)',
                     },
                   ]}
-                  onChange={(value) =>
+                  onChange={(value) => {
+                    const nextMode =
+                      value === 'explicit_principal'
+                        ? 'explicit_principal'
+                        : 'jit_human';
                     setRuleModal({
                       ...ruleModal,
-                      mappingMode:
-                        value === 'explicit_principal'
-                          ? 'explicit_principal'
-                          : 'jit_human',
-                    })
-                  }
+                      mappingMode: nextMode,
+                      allowFallbackSubject:
+                        nextMode === 'explicit_principal'
+                          ? ruleModal.allowFallbackSubject
+                          : false,
+                    });
+                  }}
                 />
               </Field>
             </div>
@@ -2307,6 +2393,22 @@ export function FederationPage() {
                 setRuleModal({
                   ...ruleModal,
                   allowUnverifiedEmail: e.target.checked,
+                })
+              }
+            />
+            <ToggleSwitch
+              label="Allow fallback subject claim"
+              description="Permits empty-sub tokens resolved via the issuer's fallback_subject_claim. Requires explicit_principal and sub_exact."
+              checked={
+                ruleModal.mappingMode === 'explicit_principal'
+                  ? ruleModal.allowFallbackSubject
+                  : false
+              }
+              disabled={ruleModal.mappingMode !== 'explicit_principal'}
+              onChange={(e) =>
+                setRuleModal({
+                  ...ruleModal,
+                  allowFallbackSubject: e.target.checked,
                 })
               }
             />

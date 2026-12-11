@@ -38,6 +38,7 @@ export interface AdminSetupInput {
   customIssuerUrl?: string;
   customAudiences?: string;
   proxyHeader?: string;
+  fallbackSubjectClaim?: string;
   matchHint?: string;
   allowUnrestricted?: boolean;
 }
@@ -74,6 +75,7 @@ const ALLOWED_MATCH_CLAIM_KEYS = new Set([
   ...LIST_MATCH_KEYS,
   'exact_claims',
   'allow_unverified_email',
+  'allow_fallback_subject',
 ]);
 
 const STRING_MATCH_KEYS = [
@@ -175,6 +177,52 @@ export function normalizeAndValidateProxyHeader(raw?: string): {
     };
   }
   return { value: normalized, error: null };
+}
+
+const RESERVED_FALLBACK_SUBJECT_CLAIMS = new Set([
+  'sub',
+  'iss',
+  'aud',
+  'exp',
+  'nbf',
+  'iat',
+  'jti',
+  'email',
+  'email_verified',
+  'groups',
+  'type',
+  'scope',
+  'scp',
+]);
+
+export function normalizeAndValidateFallbackSubjectClaim(raw?: string): {
+  value: string | null;
+  error: string | null;
+} {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) {
+    return { value: null, error: null };
+  }
+  if (trimmed.length > 64) {
+    return {
+      value: null,
+      error: 'Fallback subject claim cannot exceed 64 characters.',
+    };
+  }
+  if (!/^[A-Za-z_][A-Za-z0-9_.-]*$/.test(trimmed)) {
+    return {
+      value: null,
+      error:
+        'Fallback subject claim must start with an ASCII letter or underscore and use only ASCII letters, digits, underscores, hyphens, or periods.',
+    };
+  }
+  if (RESERVED_FALLBACK_SUBJECT_CLAIMS.has(trimmed.toLowerCase())) {
+    return {
+      value: null,
+      error: `Fallback subject claim "${trimmed}" is a reserved JWT or standard identity claim.`,
+    };
+  }
+  return { value: trimmed, error: null };
 }
 
 export const IDP_PRESETS: Record<AdminIdpPreset, IdpPresetDefaults> = {
@@ -608,6 +656,19 @@ export function parseAndValidateMatchClaims(
     normalized.allow_unverified_email = obj.allow_unverified_email;
   }
 
+  if (
+    'allow_fallback_subject' in obj &&
+    obj.allow_fallback_subject !== undefined
+  ) {
+    if (typeof obj.allow_fallback_subject !== 'boolean') {
+      return {
+        claims: {},
+        error: 'Claim filter "allow_fallback_subject" must be true or false.',
+      };
+    }
+    normalized.allow_fallback_subject = obj.allow_fallback_subject;
+  }
+
   if (!hasConstraint && !allowUnrestricted) {
     return {
       claims: {},
@@ -626,6 +687,7 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   const email = claims.email;
   const emailDomain = claims.email_domain;
   const allowUnverified = claims.allow_unverified_email;
+  const allowFallbackSubject = claims.allow_fallback_subject;
   const exactClaims = claims.exact_claims;
 
   if (typeof subExact === 'string' && subExact) {
@@ -650,6 +712,9 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   }
   if (typeof allowUnverified === 'boolean') {
     lines.push(`allow_unverified_email = ${allowUnverified}`);
+  }
+  if (typeof allowFallbackSubject === 'boolean' && allowFallbackSubject) {
+    lines.push(`allow_fallback_subject = true`);
   }
   if (
     exactClaims &&
@@ -877,21 +942,31 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
   const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
+  const fallbackSubjectClaim = normalizeAndValidateFallbackSubjectClaim(
+    input.fallbackSubjectClaim,
+  ).value;
 
   const issuerPayload = {
     name: `${preset.id}-default`,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
     ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
+    ...(fallbackSubjectClaim
+      ? { fallback_subject_claim: fallbackSubjectClaim }
+      : {}),
     audiences,
     enabled: true,
   };
 
-  const { claims: matchClaims } = parseAndValidateMatchClaims(
+  const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
     input.idpPreset,
     input.allowUnrestricted,
   );
+  const matchClaims =
+    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
+      ? { ...parsedMatchClaims, allow_fallback_subject: true }
+      : parsedMatchClaims;
   const mappingPayload =
     input.mappingMode === 'jit_human'
       ? {
@@ -929,13 +1004,13 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     'Steps:',
     `1. Inspect current state with \`GET ${adminUrl}/admin/v1/federation/issuers\`, \`/rules\`, and \`/signing-keys\` (on a fresh deployment, the first active Ed25519 key is minted on demand during the first token exchange or via explicit \`POST /admin/v1/federation/signing-keys/rotate\`).`,
     `2. Resolve the OIDC issuer safely without repointing unrelated trust configurations:`,
-    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/${proxyHeader ? `\`proxy_header\` (\`"${proxyHeader}"\`)/` : ''}\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`; direct proxy-header auth stays inactive until \`proxy_header\` matches).`,
+    `   - Check exact \`issuer_url\` matches in \`GET ${adminUrl}/admin/v1/federation/issuers\`. If an exact \`issuer_url\` match already exists, reuse its \`id\` (confirm with the operator before updating its \`audiences\`/\`jwks_uri\`/${proxyHeader ? `\`proxy_header\` (\`"${proxyHeader}"\`)/` : ''}${fallbackSubjectClaim ? `\`fallback_subject_claim\` (\`"${fallbackSubjectClaim}"\`)/` : ''}\`enabled\` via \`PATCH ${adminUrl}/admin/v1/federation/issuers/{id}\` with \`If-Match: W/"<revision>"\`; direct proxy-header auth stays inactive until \`proxy_header\` matches).`,
     `   - If the target \`name\` already belongs to a DIFFERENT \`issuer_url\`, STOP and ask the operator for a distinct issuer \`name\` or explicit migration rather than overwriting existing rules' issuer trust.`,
     `   - Otherwise create the issuer with \`POST ${adminUrl}/admin/v1/federation/issuers\`:`,
     '```json',
     JSON.stringify(issuerPayload, null, 2),
     '```',
-    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision):`,
+    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
     '```json',
     JSON.stringify(mappingPayload, null, 2),
     '```',
@@ -1341,7 +1416,7 @@ export function buildAdminManualSnippets(
     .filter(Boolean);
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
-  const { claims: matchClaims } = parseAndValidateMatchClaims(
+  const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
     input.idpPreset,
     input.allowUnrestricted,
@@ -1349,11 +1424,21 @@ export function buildAdminManualSnippets(
 
   const issuerName = `${preset.id}-default`;
   const proxyHeader = normalizeAndValidateProxyHeader(input.proxyHeader).value;
+  const fallbackSubjectClaim = normalizeAndValidateFallbackSubjectClaim(
+    input.fallbackSubjectClaim,
+  ).value;
+  const matchClaims =
+    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
+      ? { ...parsedMatchClaims, allow_fallback_subject: true }
+      : parsedMatchClaims;
   const issuerPayload = {
     name: issuerName,
     issuer_url: issuerUrl,
     ...(effectiveJwksUri ? { jwks_uri: effectiveJwksUri } : {}),
     ...(proxyHeader ? { proxy_header: proxyHeader } : {}),
+    ...(fallbackSubjectClaim
+      ? { fallback_subject_claim: fallbackSubjectClaim }
+      : {}),
     audiences,
     enabled: true,
   };
@@ -1404,23 +1489,45 @@ export function buildAdminManualSnippets(
     '    -H "content-type: application/json" \\',
     `    -d ${shellSingleQuote(JSON.stringify(issuerPayload, null, 2))})"`,
     '  ISSUER_ID="$(printf \'%s\\n\' "$create_resp" | jq -er .id)"',
-    ...(proxyHeader
+    ...(proxyHeader || fallbackSubjectClaim
       ? [
           'else',
-          `  TARGET_PROXY_HEADER=${shellSingleQuote(proxyHeader)}`,
-          '  cur_hdr="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.proxy_header // "")\')"',
           '  cur_rev="$(printf \'%s\\n\' "$existing_json" | jq -er --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | .revision\')"',
-          '  if [ -n "$cur_hdr" ] && [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ] && [ "${REPLACE_PROXY_HEADER:-0}" != "1" ]; then',
-          '    echo "Issuer $ISSUER_ID already configures proxy_header=$cur_hdr; set REPLACE_PROXY_HEADER=1 to replace with $TARGET_PROXY_HEADER." >&2',
-          '    exit 1',
-          '  fi',
-          '  if [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ]; then',
-          '    curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
-          '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
-          '      -H "If-Match: W/\\"$cur_rev\\"" \\',
-          '      -H "content-type: application/json" \\',
-          '      -d "$(jq -nc --arg hdr "$TARGET_PROXY_HEADER" \'{proxy_header: $hdr}\')" >/dev/null',
-          '  fi',
+          ...(proxyHeader
+            ? [
+                `  TARGET_PROXY_HEADER=${shellSingleQuote(proxyHeader)}`,
+                '  cur_hdr="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.proxy_header // "")\')"',
+                '  if [ -n "$cur_hdr" ] && [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ] && [ "${REPLACE_PROXY_HEADER:-0}" != "1" ]; then',
+                '    echo "Issuer $ISSUER_ID already configures proxy_header=$cur_hdr; set REPLACE_PROXY_HEADER=1 to replace with $TARGET_PROXY_HEADER." >&2',
+                '    exit 1',
+                '  fi',
+                '  if [ "$cur_hdr" != "$TARGET_PROXY_HEADER" ]; then',
+                '    resp="$(curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
+                '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+                '      -H "If-Match: W/\\"$cur_rev\\"" \\',
+                '      -H "content-type: application/json" \\',
+                '      -d "$(jq -nc --arg hdr "$TARGET_PROXY_HEADER" \'{proxy_header: $hdr}\')")"',
+                '    cur_rev="$(printf \'%s\\n\' "$resp" | jq -er .revision)"',
+                '  fi',
+              ]
+            : []),
+          ...(fallbackSubjectClaim
+            ? [
+                `  TARGET_FALLBACK_SUB=${shellSingleQuote(fallbackSubjectClaim)}`,
+                '  cur_fsub="$(printf \'%s\\n\' "$existing_json" | jq -r --arg id "$ISSUER_ID" \'.issuers[]? | select(.id == $id) | (.fallback_subject_claim // "")\')"',
+                '  if [ -n "$cur_fsub" ] && [ "$cur_fsub" != "$TARGET_FALLBACK_SUB" ] && [ "${REPLACE_FALLBACK_SUBJECT_CLAIM:-0}" != "1" ]; then',
+                '    echo "Issuer $ISSUER_ID already configures fallback_subject_claim=$cur_fsub; set REPLACE_FALLBACK_SUBJECT_CLAIM=1 to replace with $TARGET_FALLBACK_SUB." >&2',
+                '    exit 1',
+                '  fi',
+                '  if [ "$cur_fsub" != "$TARGET_FALLBACK_SUB" ]; then',
+                '    curl -fsS --globoff -X PATCH "$ISSUERS_URL/$ISSUER_ID" \\',
+                '      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\',
+                '      -H "If-Match: W/\\"$cur_rev\\"" \\',
+                '      -H "content-type: application/json" \\',
+                '      -d "$(jq -nc --arg fsub "$TARGET_FALLBACK_SUB" \'{fallback_subject_claim: $fsub}\')" >/dev/null',
+                '  fi',
+              ]
+            : []),
         ]
       : []),
     'fi',
@@ -1455,6 +1562,9 @@ export function buildAdminManualSnippets(
     `issuer_url = ${tomlQuote(issuerUrl)}`,
     ...(effectiveJwksUri ? [`jwks_uri = ${tomlQuote(effectiveJwksUri)}`] : []),
     ...(proxyHeader ? [`proxy_header = ${tomlQuote(proxyHeader)}`] : []),
+    ...(fallbackSubjectClaim
+      ? [`fallback_subject_claim = ${tomlQuote(fallbackSubjectClaim)}`]
+      : []),
     `audiences = [${audiences.map((a) => tomlQuote(a)).join(', ')}]`,
     'enabled = true',
     '',

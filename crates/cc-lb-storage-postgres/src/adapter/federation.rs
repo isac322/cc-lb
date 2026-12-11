@@ -4,9 +4,9 @@ use cc_lb_storage_api::{
     FederationMatchClaims, FederationRuleCreate, FederationRuleRecord, FederationRuleUpdate,
     FederationSigningKeyCreate, FederationSigningKeyRecord, FederationStore, JitIdentityOutcome,
     PrincipalCreate, PrincipalExternalIdentityRecord, PrincipalKind, PrincipalRecord,
-    SigningKeyStatus, StorageError, StorageResult, normalize_and_validate_proxy_header,
-    validate_federation_id, validate_federation_issuer_fields, validate_federation_rule_fields,
-    validate_identifier, validate_limits,
+    SigningKeyStatus, StorageError, StorageResult, normalize_and_validate_fallback_subject_claim,
+    normalize_and_validate_proxy_header, validate_federation_id, validate_federation_issuer_fields,
+    validate_federation_rule_fields, validate_identifier, validate_limits,
 };
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -56,12 +56,14 @@ impl FederationStore for PostgresStorage {
     ) -> StorageResult<FederationIssuerRecord> {
         validate_federation_issuer_fields(&input.name, &input.issuer_url, &input.audiences)?;
         let proxy_header = normalize_and_validate_proxy_header(input.proxy_header.as_deref())?;
+        let fallback_subject_claim =
+            normalize_and_validate_fallback_subject_claim(input.fallback_subject_claim.as_deref())?;
         let id = resolve_record_id(input.id.as_deref(), "federation_issuer.id")?;
         let now = unix_secs_to_datetime(now_unix_secs, "federation_issuer.created_at")?;
         let audiences = serde_json::to_value(&input.audiences)?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
         let row = sqlx::query(
-            "INSERT INTO federation_issuers_v1 (id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 0, $10, $10) RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at",
+            "INSERT INTO federation_issuers_v1 (id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, fallback_subject_claim, audiences, enabled, seeded_by_config, revision, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, $11, $11) RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, fallback_subject_claim, audiences, enabled, seeded_by_config, revision, created_at, updated_at",
         )
         .bind(&id)
         .bind(input.name)
@@ -69,6 +71,7 @@ impl FederationStore for PostgresStorage {
         .bind(input.jwks_uri)
         .bind(input.inline_jwks)
         .bind(proxy_header)
+        .bind(fallback_subject_claim)
         .bind(audiences)
         .bind(input.enabled)
         .bind(input.seeded_by_config)
@@ -87,7 +90,7 @@ impl FederationStore for PostgresStorage {
         id: &str,
     ) -> StorageResult<Option<FederationIssuerRecord>> {
         let row = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = $1",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, fallback_subject_claim, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = $1",
         )
         .bind(id)
         .fetch_optional(&self.pool)
@@ -101,7 +104,7 @@ impl FederationStore for PostgresStorage {
         issuer_url: &str,
     ) -> StorageResult<Option<FederationIssuerRecord>> {
         let row = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE issuer_url = $1",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, fallback_subject_claim, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE issuer_url = $1",
         )
         .bind(issuer_url)
         .fetch_optional(&self.pool)
@@ -112,7 +115,7 @@ impl FederationStore for PostgresStorage {
 
     async fn list_federation_issuers(&self) -> StorageResult<Vec<FederationIssuerRecord>> {
         let rows = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 ORDER BY name ASC, id ASC",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, fallback_subject_claim, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 ORDER BY name ASC, id ASC",
         )
         .fetch_all(&self.pool)
         .await
@@ -130,7 +133,7 @@ impl FederationStore for PostgresStorage {
         let now = unix_secs_to_datetime(now_unix_secs, "federation_issuer.updated_at")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
         let Some(existing_row) = sqlx::query(
-            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = $1 FOR UPDATE",
+            "SELECT id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, fallback_subject_claim, audiences, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_issuers_v1 WHERE id = $1 FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -157,6 +160,10 @@ impl FederationStore for PostgresStorage {
             Some(next) => normalize_and_validate_proxy_header(next.as_deref())?,
             None => current.proxy_header,
         };
+        let fallback_subject_claim = match update.fallback_subject_claim {
+            Some(next) => normalize_and_validate_fallback_subject_claim(next.as_deref())?,
+            None => current.fallback_subject_claim,
+        };
         let audiences_changed = update
             .audiences
             .as_ref()
@@ -179,13 +186,14 @@ impl FederationStore for PostgresStorage {
         }
 
         let Some(row) = sqlx::query(
-            "UPDATE federation_issuers_v1 SET name = $1, issuer_url = $2, jwks_uri = $3, inline_jwks = $4, proxy_header = $5, audiences = $6, enabled = $7, seeded_by_config = $8, revision = revision + 1, updated_at = $9 WHERE id = $10 AND revision = $11 RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, audiences, enabled, seeded_by_config, revision, created_at, updated_at",
+            "UPDATE federation_issuers_v1 SET name = $1, issuer_url = $2, jwks_uri = $3, inline_jwks = $4, proxy_header = $5, fallback_subject_claim = $6, audiences = $7, enabled = $8, seeded_by_config = $9, revision = revision + 1, updated_at = $10 WHERE id = $11 AND revision = $12 RETURNING id, name, issuer_url, jwks_uri, inline_jwks, proxy_header, fallback_subject_claim, audiences, enabled, seeded_by_config, revision, created_at, updated_at",
         )
         .bind(name)
         .bind(issuer_url)
         .bind(jwks_uri)
         .bind(inline_jwks)
         .bind(proxy_header)
+        .bind(fallback_subject_claim)
         .bind(audiences_val)
         .bind(enabled)
         .bind(seeded_by_config)
@@ -255,6 +263,7 @@ impl FederationStore for PostgresStorage {
     ) -> StorageResult<FederationRuleRecord> {
         validate_federation_rule_fields(
             &input.name,
+            &input.match_claims,
             input.mapping_mode,
             input.target_principal_id,
             input.jit_template.as_ref(),
@@ -377,6 +386,7 @@ impl FederationStore for PostgresStorage {
 
         validate_federation_rule_fields(
             &name,
+            &match_claims,
             mapping_mode,
             target_principal_id,
             jit_template.as_ref(),
@@ -1156,6 +1166,9 @@ fn issuer_from_row(row: PgRow) -> StorageResult<FederationIssuerRecord> {
         jwks_uri: row.try_get("jwks_uri").map_err(map_sqlx_error)?,
         inline_jwks: row.try_get("inline_jwks").map_err(map_sqlx_error)?,
         proxy_header: row.try_get("proxy_header").map_err(map_sqlx_error)?,
+        fallback_subject_claim: row
+            .try_get("fallback_subject_claim")
+            .map_err(map_sqlx_error)?,
         audiences: serde_json::from_value(audiences_val)?,
         enabled: row.try_get("enabled").map_err(map_sqlx_error)?,
         seeded_by_config: row.try_get("seeded_by_config").map_err(map_sqlx_error)?,

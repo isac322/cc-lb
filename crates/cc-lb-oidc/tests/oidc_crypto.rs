@@ -362,6 +362,126 @@ mod fetch_tests {
             Err(OidcVerificationError::InvalidToken)
         ));
     }
+
+    #[tokio::test]
+    async fn oidc_verifier_handles_opt_in_fallback_subject_claim() {
+        let rng = SystemRandom::new();
+        let rsa_der = STANDARD.decode(TEST_RSA_PKCS8_B64).unwrap();
+        let rsa_key = RsaKeyPair::from_pkcs8(&rsa_der).unwrap();
+
+        let jwks = json!({
+            "keys": [
+                {
+                    "kid": "sig-rsa", "kty": "RSA", "alg": "RS256", "use": "sig",
+                    "n": TEST_RSA_N, "e": TEST_RSA_E
+                }
+            ]
+        });
+
+        let mock = MockServer::start().await;
+        let fetches = Arc::new(AtomicUsize::new(0));
+        let fetches_srv = Arc::clone(&fetches);
+        Mock::given(method("GET"))
+            .and(path("/jwks.json"))
+            .respond_with(move |_: &wiremock::Request| {
+                fetches_srv.fetch_add(1, Ordering::SeqCst);
+                ResponseTemplate::new(200).set_body_json(jwks.clone())
+            })
+            .mount(&mock)
+            .await;
+
+        let now = 1_700_000_000_u64;
+        let sign_claims = |claims: Value| {
+            sign_compact(json!({"alg": "RS256", "kid": "sig-rsa"}), claims, |m| {
+                let mut out = vec![0; rsa_key.public().modulus_len()];
+                rsa_key.sign(&RSA_PKCS1_SHA256, &rng, m, &mut out).unwrap();
+                out
+            })
+        };
+
+        let service_tok = sign_claims(json!({
+            "iss": "https://team.cloudflareaccess.com",
+            "aud": ["aud-1"],
+            "sub": "",
+            "common_name": "svc-123.access",
+            "type": "app",
+            "exp": now + 300,
+        }));
+
+        // 1. Default fail-closed (fallback_subject_claim = None): rejects before any JWKS fetch.
+        let strict_verifier = OidcVerifier::new(
+            OidcVerificationConfig::new(
+                "https://team.cloudflareaccess.com".to_owned(),
+                vec!["aud-1".to_owned()],
+            ),
+            Arc::new(JwksCache::with_policy(
+                format!("{}/jwks.json", mock.uri()),
+                JwksFetchPolicy::https_or_loopback_http(),
+            )),
+        );
+        assert!(matches!(
+            strict_verifier
+                .verify_with_clock(&service_tok, || Some(now))
+                .await,
+            Err(OidcVerificationError::InvalidToken)
+        ));
+        assert_eq!(fetches.load(Ordering::SeqCst), 0);
+
+        // 2. Opt-in fallback_subject_claim = Some("common_name")
+        let fallback_verifier = OidcVerifier::new(
+            OidcVerificationConfig::new(
+                "https://team.cloudflareaccess.com".to_owned(),
+                vec!["aud-1".to_owned()],
+            )
+            .with_fallback_subject_claim(Some("common_name".to_owned())),
+            Arc::new(JwksCache::with_policy(
+                format!("{}/jwks.json", mock.uri()),
+                JwksFetchPolicy::https_or_loopback_http(),
+            )),
+        );
+
+        let verified_svc = fallback_verifier
+            .verify_with_clock(&service_tok, || Some(now))
+            .await
+            .expect("service token with empty sub and common_name verifies");
+        assert_eq!(verified_svc.sub, "svc-123.access");
+        assert!(verified_svc.used_fallback_subject);
+        assert_eq!(fetches.load(Ordering::SeqCst), 1);
+
+        // 3. Non-empty sub never falls back to common_name
+        let human_tok = sign_claims(json!({
+            "iss": "https://team.cloudflareaccess.com",
+            "aud": ["aud-1"],
+            "sub": "human-1",
+            "common_name": "ignored.access",
+            "email": "alice@example.com",
+            "exp": now + 300,
+        }));
+        let verified_human = fallback_verifier
+            .verify_with_clock(&human_tok, || Some(now))
+            .await
+            .expect("human token keeps primary sub");
+        assert_eq!(verified_human.sub, "human-1");
+        assert!(!verified_human.used_fallback_subject);
+
+        // 4. Empty/whitespace/non-string/missing fallback claim rejected before JWKS fetch
+        let fetches_before_invalid = fetches.load(Ordering::SeqCst);
+        for bad_claims in [
+            json!({"iss": "https://team.cloudflareaccess.com", "aud": ["aud-1"], "sub": "", "exp": now + 300}),
+            json!({"iss": "https://team.cloudflareaccess.com", "aud": ["aud-1"], "sub": "   ", "common_name": "  ", "exp": now + 300}),
+            json!({"iss": "https://team.cloudflareaccess.com", "aud": ["aud-1"], "sub": "", "common_name": 123, "exp": now + 300}),
+            json!({"iss": "https://team.cloudflareaccess.com", "aud": ["aud-1"], "sub": "", "common_name": ["a"], "exp": now + 300}),
+        ] {
+            let bad_tok = sign_claims(bad_claims);
+            assert!(matches!(
+                fallback_verifier
+                    .verify_with_clock(&bad_tok, || Some(now))
+                    .await,
+                Err(OidcVerificationError::InvalidToken)
+            ));
+        }
+        assert_eq!(fetches.load(Ordering::SeqCst), fetches_before_invalid);
+    }
 }
 
 #[test]

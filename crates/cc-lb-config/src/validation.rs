@@ -490,6 +490,12 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
         }
         cc_lb_domain::normalize_and_validate_proxy_header(issuer.proxy_header.as_deref())
             .map_err(|reason| ValidationError::new(format!("{prefix}.proxy_header"), reason))?;
+        cc_lb_domain::normalize_and_validate_fallback_subject_claim(
+            issuer.fallback_subject_claim.as_deref(),
+        )
+        .map_err(|reason| {
+            ValidationError::new(format!("{prefix}.fallback_subject_claim"), reason)
+        })?;
         if issuer.audiences.is_empty()
             || issuer
                 .audiences
@@ -569,6 +575,28 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
                 format!("{prefix}.token_ttl_secs"),
                 "token_ttl_secs must be between 1 and 3600",
             ));
+        }
+        if rule.match_claims.allow_fallback_subject {
+            if !matches!(
+                rule.mapping_mode,
+                crate::types::FederationMappingModeConfig::ExplicitPrincipal
+            ) {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.allow_fallback_subject"),
+                    "allow_fallback_subject requires mapping_mode = explicit_principal",
+                ));
+            }
+            if rule
+                .match_claims
+                .sub_exact
+                .as_deref()
+                .is_none_or(|sub| sub.trim().is_empty())
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.allow_fallback_subject"),
+                    "allow_fallback_subject requires non-empty sub_exact",
+                ));
+            }
         }
         match rule.mapping_mode {
             crate::types::FederationMappingModeConfig::ExplicitPrincipal => {
