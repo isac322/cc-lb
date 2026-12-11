@@ -2617,6 +2617,7 @@ export function useCreateFederationIssuer() {
   return useMutation({
     mutationFn: (body: CreateFederationIssuerInput) =>
       createFederationIssuer(body),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
   });
@@ -2634,6 +2635,7 @@ export function useUpdateFederationIssuer() {
       revision: number;
       body: UpdateFederationIssuerInput;
     }) => updateFederationIssuer(id, revision, body),
+    meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
@@ -2647,6 +2649,7 @@ export function useDeleteFederationIssuer() {
   return useMutation({
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteFederationIssuer(id, revision),
+    meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
         qc.invalidateQueries({ queryKey: ['federation', 'issuers'] }),
@@ -2659,6 +2662,7 @@ export function useCreateFederationRule() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (body: CreateFederationRuleInput) => createFederationRule(body),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
   });
@@ -2676,6 +2680,7 @@ export function useUpdateFederationRule() {
       revision: number;
       body: UpdateFederationRuleInput;
     }) => updateFederationRule(id, revision, body),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
   });
@@ -2686,6 +2691,7 @@ export function useDeleteFederationRule() {
   return useMutation({
     mutationFn: ({ id, revision }: { id: string; revision: number }) =>
       deleteFederationRule(id, revision),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: ['federation', 'rules'] }),
   });
@@ -2695,6 +2701,7 @@ export function useUnlinkFederationIdentity() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (id: string) => deleteFederationIdentity(id),
+    meta: { inlineError: true },
     onSuccess: () =>
       Promise.all([
         qc.invalidateQueries({ queryKey: ['federation', 'identities'] }),
@@ -2707,6 +2714,7 @@ export function useRotateFederationSigningKey() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: () => rotateFederationSigningKey(),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: qk.federationSigningKeys }),
   });
@@ -2716,6 +2724,7 @@ export function useRetireFederationSigningKey() {
   const qc = useQueryClient();
   return useMutation({
     mutationFn: (kid: string) => retireFederationSigningKey(kid),
+    meta: { inlineError: true },
     onSuccess: () =>
       qc.invalidateQueries({ queryKey: qk.federationSigningKeys }),
   });

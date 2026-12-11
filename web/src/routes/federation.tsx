@@ -17,10 +17,15 @@ import {
   FederationSetupPanel,
 } from '../components/federation/FederationSetupPanel';
 import { DefaultPluginChainsSummary } from '../components/plugins/DefaultPluginChainsEditor';
+import {
+  LimitsEditor,
+  PENDING_INPUT_CLASS,
+} from '../components/principals/LimitsEditor';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import {
   Badge,
   Button,
+  buttonClassName,
   ConfirmDialog,
   cx,
   EmptyState,
@@ -50,6 +55,7 @@ import { Tabs, tabPanelProps } from '../components/ui/Tabs';
 import {
   ApiError,
   apiErrorDetail,
+  type FederationJitLimit,
   type FederationJitNameSource,
   type FederationMatchClaims,
 } from '../lib/api';
@@ -75,6 +81,7 @@ import {
   useUnlinkFederationIdentity,
   useUpdateFederationIssuer,
   useUpdateFederationRule,
+  useUpstreams,
 } from '../lib/queries';
 
 export type FederationTab = 'config' | 'setup';
@@ -115,12 +122,28 @@ function classifyDialogError(
   if (error instanceof ApiError) {
     const detail = apiErrorDetail(error);
     if (error.status === 409) {
-      const isStaleRevision = !detail || /revision|stale/i.test(detail);
+      const bodyObj =
+        error.body && typeof error.body === 'object'
+          ? (error.body as Record<string, unknown>)
+          : null;
+      const bodyCurrentRev =
+        typeof bodyObj?.current_revision === 'number'
+          ? bodyObj.current_revision
+          : null;
+      const isStaleRevision =
+        error.code === 'stale_revision' ||
+        !detail ||
+        /revision|stale/i.test(detail);
+      const staleDetail =
+        detail ??
+        (bodyCurrentRev != null
+          ? `current revision is ${bodyCurrentRev}`
+          : null);
       return {
         isStaleRevision,
         message: isStaleRevision
-          ? detail
-            ? `Revision conflict (409): ${detail}. Reload the latest revision to review changes before retrying.`
+          ? staleDetail
+            ? `Revision conflict (409): ${staleDetail}. Reload the latest revision to review changes before retrying.`
             : 'Revision conflict (409): this record changed elsewhere. Reload the latest revision before retrying.'
           : detail
             ? `Conflict (409): ${detail}.`
@@ -211,6 +234,25 @@ function resolveRuleList({ values, draft }: RuleListState): string[] {
     : values;
 }
 
+interface ExactClaimEntry {
+  key: string;
+  value: string;
+}
+
+function exactClaimsFromRecord(
+  record?: Record<string, string>,
+): ExactClaimEntry[] {
+  return Object.entries(record ?? {}).map(([key, value]) => ({ key, value }));
+}
+
+function ruleHasAdvancedFields(rule: FederationRule): boolean {
+  return (
+    Object.keys(rule.match_claims.exact_claims ?? {}).length > 0 ||
+    (rule.jit_template?.allowed_upstreams?.length ?? 0) > 0 ||
+    (rule.jit_template?.default_limits?.length ?? 0) > 0
+  );
+}
+
 interface RuleFormState {
   mode: 'create' | 'edit';
   rule?: FederationRule;
@@ -221,11 +263,20 @@ interface RuleFormState {
   jitNameSource: FederationJitNameSource;
   jitNamePrefix: string;
   jitAllowedModelsText: string;
+  jitAllowedUpstreams: string[];
+  jitAllowedUpstreamsDirty: boolean;
+  jitDefaultLimits: FederationJitLimit[];
+  jitDefaultLimitsDirty: boolean;
   subExact: string;
   subPrefix: string;
   email: string;
   emailDomain: string;
   claimLists: Record<RuleListKey, RuleListState>;
+  exactClaims: ExactClaimEntry[];
+  exactClaimKeyDraft: string;
+  exactClaimValueDraft: string;
+  exactClaimsDirty: boolean;
+  advancedOpen: boolean;
   allowUnverifiedEmail: boolean;
   allowFallbackSubject: boolean;
   tokenTtlSecs: string;
@@ -250,6 +301,7 @@ export function FederationPage() {
   const identitiesQuery = useFederationIdentities();
   const signingKeysQuery = useFederationSigningKeys();
   const principalsQuery = usePrincipals();
+  const upstreamsQuery = useUpstreams();
   const statusQuery = useStatus();
   const principalNameMap = usePrincipalNameMap();
 
@@ -343,6 +395,7 @@ export function FederationPage() {
   const identities = identitiesQuery.data?.identities ?? [];
   const signingKeys = signingKeysQuery.data?.signing_keys ?? [];
   const principals = principalsQuery.data?.principals ?? [];
+  const upstreams = upstreamsQuery.data?.upstreams ?? [];
 
   const resolveLiveStatus = (query: {
     isError: boolean;
@@ -586,7 +639,6 @@ export function FederationPage() {
     } catch (error) {
       const classified = classifyDialogError(error, 'Failed to delete issuer.');
       setDeleteIssuerError(classified);
-      toast.error(classified.message);
       if (classified.isStaleRevision) {
         setConflictBanner(classified.message);
       }
@@ -605,11 +657,20 @@ export function FederationPage() {
       jitNameSource: 'email',
       jitNamePrefix: '',
       jitAllowedModelsText: '',
+      jitAllowedUpstreams: [],
+      jitAllowedUpstreamsDirty: false,
+      jitDefaultLimits: [],
+      jitDefaultLimitsDirty: false,
       subExact: '',
       subPrefix: '',
       email: '',
       emailDomain: '',
       claimLists: ruleClaimLists(),
+      exactClaims: [],
+      exactClaimKeyDraft: '',
+      exactClaimValueDraft: '',
+      exactClaimsDirty: false,
+      advancedOpen: false,
       allowUnverifiedEmail: false,
       allowFallbackSubject: false,
       tokenTtlSecs: '900',
@@ -632,11 +693,22 @@ export function FederationPage() {
       jitAllowedModelsText: (rule.jit_template?.allowed_models ?? []).join(
         ', ',
       ),
+      jitAllowedUpstreams: rule.jit_template?.allowed_upstreams ?? [],
+      jitAllowedUpstreamsDirty: false,
+      jitDefaultLimits: (rule.jit_template?.default_limits ?? []).map((l) => ({
+        ...l,
+      })),
+      jitDefaultLimitsDirty: false,
       subExact: rule.match_claims.sub_exact ?? '',
       subPrefix: rule.match_claims.sub_prefix ?? '',
       email: rule.match_claims.email ?? '',
       emailDomain: rule.match_claims.email_domain ?? '',
       claimLists: ruleClaimLists(rule.match_claims),
+      exactClaims: exactClaimsFromRecord(rule.match_claims.exact_claims),
+      exactClaimKeyDraft: '',
+      exactClaimValueDraft: '',
+      exactClaimsDirty: false,
+      advancedOpen: ruleHasAdvancedFields(rule),
       allowUnverifiedEmail: Boolean(rule.match_claims.allow_unverified_email),
       allowFallbackSubject: Boolean(rule.match_claims.allow_fallback_subject),
       tokenTtlSecs: String(rule.token_ttl_secs),
@@ -695,11 +767,24 @@ export function FederationPage() {
       jitAllowedModelsText: (latest.jit_template?.allowed_models ?? []).join(
         ', ',
       ),
+      jitAllowedUpstreams: latest.jit_template?.allowed_upstreams ?? [],
+      jitAllowedUpstreamsDirty: false,
+      jitDefaultLimits: (latest.jit_template?.default_limits ?? []).map(
+        (l) => ({ ...l }),
+      ),
+      jitDefaultLimitsDirty: false,
       subExact: latest.match_claims.sub_exact ?? '',
       subPrefix: latest.match_claims.sub_prefix ?? '',
       email: latest.match_claims.email ?? '',
       emailDomain: latest.match_claims.email_domain ?? '',
       claimLists: ruleClaimLists(latest.match_claims),
+      exactClaims: exactClaimsFromRecord(latest.match_claims.exact_claims),
+      exactClaimKeyDraft: '',
+      exactClaimValueDraft: '',
+      exactClaimsDirty: false,
+      advancedOpen: Boolean(
+        ruleModal?.advancedOpen || ruleHasAdvancedFields(latest),
+      ),
       allowUnverifiedEmail: Boolean(latest.match_claims.allow_unverified_email),
       allowFallbackSubject: Boolean(latest.match_claims.allow_fallback_subject),
       tokenTtlSecs: String(latest.token_ttl_secs),
@@ -775,12 +860,36 @@ export function FederationPage() {
       }
     }
 
+    const draftKey = ruleModal.exactClaimKeyDraft.trim();
+    const draftVal = ruleModal.exactClaimValueDraft.trim();
+    const resolvedExactEntries =
+      draftKey && draftVal
+        ? [
+            ...ruleModal.exactClaims.filter((entry) => entry.key !== draftKey),
+            { key: draftKey, value: draftVal },
+          ]
+        : ruleModal.exactClaims;
+    const includeExactClaims =
+      ruleModal.mode === 'create' ||
+      ruleModal.exactClaimsDirty ||
+      Boolean(draftKey && draftVal);
+    const exactClaimsPayload = includeExactClaims
+      ? Object.fromEntries(
+          resolvedExactEntries
+            .filter((entry) => entry.key.trim() && entry.value.trim())
+            .map((entry) => [entry.key.trim(), entry.value.trim()]),
+        )
+      : undefined;
+
     const matchClaims: FederationMatchClaims = {
       sub_exact: ruleModal.subExact.trim() || null,
       sub_prefix: ruleModal.subPrefix.trim() || null,
       email: ruleModal.email.trim() || null,
       email_domain: ruleModal.emailDomain.trim() || null,
       ...listClaims,
+      ...(exactClaimsPayload !== undefined
+        ? { exact_claims: exactClaimsPayload }
+        : {}),
       allow_unverified_email: ruleModal.allowUnverifiedEmail,
       allow_fallback_subject:
         ruleModal.mappingMode === 'explicit_principal'
@@ -801,8 +910,8 @@ export function FederationPage() {
                 name_prefix: ruleModal.jitNamePrefix.trim() || null,
                 name_source: ruleModal.jitNameSource,
                 allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
-                allowed_upstreams: [],
-                default_limits: [],
+                allowed_upstreams: ruleModal.jitAllowedUpstreams,
+                default_limits: ruleModal.jitDefaultLimits,
               }
             : null;
         await createRule.mutateAsync({
@@ -823,6 +932,12 @@ export function FederationPage() {
                 name_prefix: ruleModal.jitNamePrefix.trim() || null,
                 name_source: ruleModal.jitNameSource,
                 allowed_models: splitCsv(ruleModal.jitAllowedModelsText),
+                ...(ruleModal.jitAllowedUpstreamsDirty
+                  ? { allowed_upstreams: ruleModal.jitAllowedUpstreams }
+                  : {}),
+                ...(ruleModal.jitDefaultLimitsDirty
+                  ? { default_limits: ruleModal.jitDefaultLimits }
+                  : {}),
               }
             : null;
         await updateRule.mutateAsync({
@@ -902,7 +1017,6 @@ export function FederationPage() {
     } catch (error) {
       const classified = classifyDialogError(error, 'Failed to delete rule.');
       setDeleteRuleError(classified);
-      toast.error(classified.message);
       if (classified.isStaleRevision) {
         setConflictBanner(classified.message);
       }
@@ -1226,9 +1340,9 @@ export function FederationPage() {
             <Section
               title="Mapping rules"
               action={
-                rules.length > 0 ? (
+                rules.length > 0 || issuerFilter !== '' ? (
                   <div className="flex flex-wrap items-center gap-2">
-                    {issuers.length > 1 ? (
+                    {issuers.length > 1 || issuerFilter !== '' ? (
                       <Select
                         aria-label="Filter rules by issuer"
                         className="w-full sm:w-48"
@@ -1280,14 +1394,38 @@ export function FederationPage() {
                 <div className="glass rounded-md">
                   <EmptyState
                     icon={<ShieldCheck />}
-                    title="No mapping rules"
+                    title={
+                      issuerFilter
+                        ? 'No mapping rules for this issuer'
+                        : 'No mapping rules'
+                    }
                     description={
-                      issuers.length === 0
-                        ? 'Create an OIDC issuer first before adding mapping rules.'
-                        : 'Add a rule to map incoming OIDC claims to principals and token TTLs.'
+                      issuerFilter
+                        ? 'Clear the issuer filter to see all rules, or create a rule for this issuer.'
+                        : issuers.length === 0
+                          ? 'Create an OIDC issuer first before adding mapping rules.'
+                          : 'Add a rule to map incoming OIDC claims to principals and token TTLs.'
                     }
                     action={
-                      issuers.length > 0 ? (
+                      issuerFilter ? (
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          <Button
+                            variant="secondary"
+                            onClick={() => setIssuerFilter('')}
+                          >
+                            Show all issuers
+                          </Button>
+                          {issuers.length > 0 ? (
+                            <Button
+                              variant="secondary"
+                              iconLeft={<Plus />}
+                              onClick={openCreateRule}
+                            >
+                              Add rule
+                            </Button>
+                          ) : null}
+                        </div>
+                      ) : issuers.length > 0 ? (
                         <Button
                           variant="secondary"
                           iconLeft={<Plus />}
@@ -1842,7 +1980,8 @@ export function FederationPage() {
             <Field label="Display name">
               <input
                 id="fed-issuer-name"
-                className={INPUT_CLASS}
+                disabled={issuerPending}
+                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                 placeholder="Google Workspace"
                 value={issuerModal.name}
                 onChange={(e) =>
@@ -1856,7 +1995,8 @@ export function FederationPage() {
             >
               <input
                 id="fed-issuer-url"
-                className={INPUT_CLASS}
+                disabled={issuerPending}
+                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                 placeholder="https://accounts.google.com"
                 value={issuerModal.issuerUrl}
                 onChange={(e) =>
@@ -1870,7 +2010,8 @@ export function FederationPage() {
             >
               <input
                 id="fed-issuer-audiences"
-                className={INPUT_CLASS}
+                disabled={issuerPending}
+                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                 placeholder="cc-lb-proxy, api://cc-lb"
                 value={issuerModal.audiencesText}
                 onChange={(e) =>
@@ -1887,7 +2028,8 @@ export function FederationPage() {
             >
               <input
                 id="fed-issuer-jwks-uri"
-                className={INPUT_CLASS}
+                disabled={issuerPending}
+                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                 placeholder="https://team.cloudflareaccess.com/cdn-cgi/access/certs"
                 value={issuerModal.jwksUri}
                 onChange={(e) =>
@@ -1901,7 +2043,8 @@ export function FederationPage() {
             >
               <input
                 id="fed-issuer-proxy-header"
-                className={`${INPUT_CLASS} font-mono`}
+                disabled={issuerPending}
+                className={cx(INPUT_CLASS, PENDING_INPUT_CLASS, 'font-mono')}
                 placeholder="cf-access-jwt-assertion"
                 value={issuerModal.proxyHeader}
                 onChange={(e) =>
@@ -1934,7 +2077,12 @@ export function FederationPage() {
                 >
                   <input
                     id="fed-issuer-fallback-subject-claim"
-                    className={`${INPUT_CLASS} font-mono`}
+                    disabled={issuerPending}
+                    className={cx(
+                      INPUT_CLASS,
+                      PENDING_INPUT_CLASS,
+                      'font-mono',
+                    )}
                     placeholder="common_name"
                     value={issuerModal.fallbackSubjectClaim}
                     onChange={(e) =>
@@ -1951,7 +2099,12 @@ export function FederationPage() {
                 >
                   <textarea
                     id="fed-issuer-inline-jwks"
-                    className={`${INPUT_CLASS} h-24 py-2 font-mono text-caption`}
+                    disabled={issuerPending}
+                    className={cx(
+                      INPUT_CLASS,
+                      PENDING_INPUT_CLASS,
+                      'h-24 py-2 font-mono text-caption',
+                    )}
                     placeholder='{"keys": [...]}'
                     value={issuerModal.inlineJwks}
                     onChange={(e) =>
@@ -1966,6 +2119,7 @@ export function FederationPage() {
             </details>
             <ToggleSwitch
               label="Enabled"
+              disabled={issuerPending}
               checked={issuerModal.enabled}
               onChange={(e) =>
                 setIssuerModal({ ...issuerModal, enabled: e.target.checked })
@@ -2084,6 +2238,7 @@ export function FederationPage() {
                 <Select
                   id="fed-rule-issuer"
                   className="w-full"
+                  disabled={rulePending}
                   value={ruleModal.issuerId}
                   options={issuerSelectOptions}
                   onChange={(value) =>
@@ -2096,7 +2251,8 @@ export function FederationPage() {
               <Field label="Rule name">
                 <input
                   id="fed-rule-name"
-                  className={INPUT_CLASS}
+                  disabled={rulePending}
+                  className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                   placeholder="eng-humans"
                   value={ruleModal.name}
                   onChange={(e) =>
@@ -2108,6 +2264,7 @@ export function FederationPage() {
                 <Select
                   id="fed-rule-mode"
                   className="w-full"
+                  disabled={rulePending}
                   value={ruleModal.mappingMode}
                   options={[
                     { value: 'jit_human', label: 'jit_human (auto-provision)' },
@@ -2135,18 +2292,48 @@ export function FederationPage() {
             </div>
 
             {ruleModal.mappingMode === 'explicit_principal' ? (
-              <Field label="Target principal">
-                <Select
-                  id="fed-rule-principal"
-                  className="w-full"
-                  value={ruleModal.targetPrincipalId}
-                  options={principalSelectOptions}
-                  placeholder="Select principal…"
-                  onChange={(value) =>
-                    setRuleModal({ ...ruleModal, targetPrincipalId: value })
+              principals.length === 0 ? (
+                <Notice
+                  tone="info"
+                  title="No principals available"
+                  action={
+                    <Link
+                      to="/principals"
+                      aria-disabled={rulePending || undefined}
+                      onClick={(e) => {
+                        if (rulePending) {
+                          e.preventDefault();
+                          return;
+                        }
+                        setRuleModalSession(null);
+                      }}
+                      className={cx(
+                        buttonClassName('secondary', 'sm'),
+                        rulePending && 'control-disabled',
+                      )}
+                    >
+                      <span>Create principal</span>
+                      <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                    </Link>
                   }
-                />
-              </Field>
+                >
+                  Create a principal before binding an explicit_principal rule.
+                </Notice>
+              ) : (
+                <Field label="Target principal">
+                  <Select
+                    id="fed-rule-principal"
+                    className="w-full"
+                    disabled={rulePending}
+                    value={ruleModal.targetPrincipalId}
+                    options={principalSelectOptions}
+                    placeholder="Select principal…"
+                    onChange={(value) =>
+                      setRuleModal({ ...ruleModal, targetPrincipalId: value })
+                    }
+                  />
+                </Field>
+              )
             ) : (
               <div className="space-y-4">
                 <div className="grid gap-4 sm:grid-cols-2">
@@ -2157,6 +2344,7 @@ export function FederationPage() {
                     <Select
                       id="fed-rule-jit-name-source"
                       className="w-full"
+                      disabled={rulePending}
                       value={ruleModal.jitNameSource}
                       options={[
                         {
@@ -2186,7 +2374,8 @@ export function FederationPage() {
                   <Field label="JIT name prefix (optional)">
                     <input
                       id="fed-rule-jit-prefix"
-                      className={INPUT_CLASS}
+                      disabled={rulePending}
+                      className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                       placeholder="warp-"
                       value={ruleModal.jitNamePrefix}
                       onChange={(e) =>
@@ -2204,7 +2393,8 @@ export function FederationPage() {
                 >
                   <input
                     id="fed-rule-jit-models"
-                    className={INPUT_CLASS}
+                    disabled={rulePending}
+                    className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                     placeholder="claude-*"
                     value={ruleModal.jitAllowedModelsText}
                     onChange={(e) =>
@@ -2252,7 +2442,8 @@ export function FederationPage() {
               <Field label="sub exact">
                 <input
                   id="fed-rule-sub-exact"
-                  className={INPUT_CLASS}
+                  disabled={rulePending}
+                  className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                   placeholder="Optional exact subject"
                   value={ruleModal.subExact}
                   onChange={(e) =>
@@ -2263,7 +2454,8 @@ export function FederationPage() {
               <Field label="sub prefix">
                 <input
                   id="fed-rule-sub-prefix"
-                  className={INPUT_CLASS}
+                  disabled={rulePending}
+                  className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                   placeholder="repo:org/"
                   value={ruleModal.subPrefix}
                   onChange={(e) =>
@@ -2274,7 +2466,8 @@ export function FederationPage() {
               <Field label="email">
                 <input
                   id="fed-rule-email"
-                  className={INPUT_CLASS}
+                  disabled={rulePending}
+                  className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                   placeholder="alice@example.com"
                   value={ruleModal.email}
                   onChange={(e) =>
@@ -2285,7 +2478,8 @@ export function FederationPage() {
               <Field label="email domain">
                 <input
                   id="fed-rule-email-domain"
-                  className={INPUT_CLASS}
+                  disabled={rulePending}
+                  className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                   placeholder="example.com"
                   value={ruleModal.emailDomain}
                   onChange={(e) =>
@@ -2300,7 +2494,7 @@ export function FederationPage() {
                 ({ key, label, item, hint, placeholder }) => {
                   const list = ruleModal.claimLists[key];
                   const addDraft = () => {
-                    if (!list.draft.trim()) return;
+                    if (rulePending || !list.draft.trim()) return;
                     updateRuleList(key, {
                       values: resolveRuleList(list),
                       draft: '',
@@ -2312,7 +2506,8 @@ export function FederationPage() {
                       <Field label={label} hint={hint}>
                         <input
                           id={`fed-rule-${key}`}
-                          className={INPUT_CLASS}
+                          disabled={rulePending}
+                          className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                           placeholder={placeholder}
                           value={list.draft}
                           onChange={(e) =>
@@ -2334,7 +2529,7 @@ export function FederationPage() {
                           size="sm"
                           variant="secondary"
                           onClick={addDraft}
-                          disabled={!list.draft.trim()}
+                          disabled={rulePending || !list.draft.trim()}
                         >
                           Add {item}
                         </Button>
@@ -2346,6 +2541,7 @@ export function FederationPage() {
                             <span className="font-mono break-all">{value}</span>
                             <button
                               type="button"
+                              disabled={rulePending}
                               aria-label={`Remove ${item} ${value}`}
                               onClick={() =>
                                 updateRuleList(key, {
@@ -2356,7 +2552,10 @@ export function FederationPage() {
                                   dirty: true,
                                 })
                               }
-                              className="rounded-sm p-0.5 text-text-muted hover:text-text"
+                              className={cx(
+                                'rounded-sm p-0.5 text-text-muted hover:text-text',
+                                rulePending && 'control-disabled',
+                              )}
                             >
                               <X className="h-3 w-3" />
                             </button>
@@ -2376,7 +2575,8 @@ export function FederationPage() {
                   type="number"
                   min={1}
                   max={3600}
-                  className={INPUT_CLASS}
+                  disabled={rulePending}
+                  className={cx(INPUT_CLASS, PENDING_INPUT_CLASS)}
                   value={ruleModal.tokenTtlSecs}
                   onChange={(e) =>
                     setRuleModal({ ...ruleModal, tokenTtlSecs: e.target.value })
@@ -2385,8 +2585,263 @@ export function FederationPage() {
               </Field>
             </div>
 
+            <details
+              open={ruleModal.advancedOpen}
+              onToggle={(e) => {
+                const isOpen = e.currentTarget.open;
+                setRuleModal((prev) =>
+                  prev && prev.advancedOpen !== isOpen
+                    ? { ...prev, advancedOpen: isOpen }
+                    : prev,
+                );
+              }}
+              className="rounded-sm border border-subtle p-3"
+            >
+              <summary className="cursor-pointer text-body-sm font-medium text-text">
+                Advanced claims &amp; JIT defaults
+              </summary>
+              <div className="mt-3 space-y-4">
+                <div
+                  role="group"
+                  aria-label="Exact claims (key = value)"
+                  className="space-y-2"
+                >
+                  <div className="flex flex-col gap-1">
+                    <div className="flex flex-col gap-1.5">
+                      <span className="text-label text-text-muted">
+                        Exact claims (key = value)
+                      </span>
+                      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+                        <input
+                          id="fed-rule-exact-claim-key"
+                          disabled={rulePending}
+                          className={cx(
+                            INPUT_CLASS,
+                            PENDING_INPUT_CLASS,
+                            'font-mono',
+                          )}
+                          placeholder="hd"
+                          aria-label="Exact claim key"
+                          value={ruleModal.exactClaimKeyDraft}
+                          onChange={(e) =>
+                            setRuleModal({
+                              ...ruleModal,
+                              exactClaimKeyDraft: e.target.value,
+                            })
+                          }
+                        />
+                        <input
+                          id="fed-rule-exact-claim-value"
+                          disabled={rulePending}
+                          className={cx(
+                            INPUT_CLASS,
+                            PENDING_INPUT_CLASS,
+                            'font-mono',
+                          )}
+                          placeholder="example.com"
+                          aria-label="Exact claim value"
+                          value={ruleModal.exactClaimValueDraft}
+                          onChange={(e) =>
+                            setRuleModal({
+                              ...ruleModal,
+                              exactClaimValueDraft: e.target.value,
+                            })
+                          }
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={
+                            rulePending ||
+                            !ruleModal.exactClaimKeyDraft.trim() ||
+                            !ruleModal.exactClaimValueDraft.trim()
+                          }
+                          onClick={() => {
+                            const key = ruleModal.exactClaimKeyDraft.trim();
+                            const value = ruleModal.exactClaimValueDraft.trim();
+                            if (!key || !value) return;
+                            setRuleModal({
+                              ...ruleModal,
+                              exactClaims: [
+                                ...ruleModal.exactClaims.filter(
+                                  (entry) => entry.key !== key,
+                                ),
+                                { key, value },
+                              ],
+                              exactClaimKeyDraft: '',
+                              exactClaimValueDraft: '',
+                              exactClaimsDirty: true,
+                            });
+                          }}
+                        >
+                          Add exact claim
+                        </Button>
+                      </div>
+                    </div>
+                    <span className="text-caption text-text-faint">
+                      Every listed claim must equal the scalar JWT claim value.
+                    </span>
+                  </div>
+                  {ruleModal.exactClaims.length > 0 ? (
+                    <div className="flex flex-wrap items-center gap-2">
+                      {ruleModal.exactClaims.map((entry) => (
+                        <span
+                          key={entry.key}
+                          className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-overlay-3 px-2 py-0.5 text-caption text-text"
+                        >
+                          <span className="font-mono break-all">
+                            {entry.key}={entry.value}
+                          </span>
+                          <button
+                            type="button"
+                            disabled={rulePending}
+                            aria-label={`Remove exact claim ${entry.key}`}
+                            onClick={() =>
+                              setRuleModal({
+                                ...ruleModal,
+                                exactClaims: ruleModal.exactClaims.filter(
+                                  (item) => item.key !== entry.key,
+                                ),
+                                exactClaimsDirty: true,
+                              })
+                            }
+                            className={cx(
+                              'rounded-sm p-0.5 text-text-muted hover:text-text',
+                              rulePending && 'control-disabled',
+                            )}
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </span>
+                      ))}
+                    </div>
+                  ) : null}
+                </div>
+
+                {ruleModal.mappingMode === 'jit_human' ? (
+                  <>
+                    <div
+                      role="group"
+                      aria-label="Default allowed upstreams (optional)"
+                      className="flex flex-col gap-1"
+                    >
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-label text-text-muted">
+                          Default allowed upstreams (optional)
+                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          {upstreams.map((upstream) => {
+                            const selected =
+                              ruleModal.jitAllowedUpstreams.includes(
+                                upstream.id,
+                              );
+                            return (
+                              <Button
+                                key={upstream.id}
+                                size="sm"
+                                variant={selected ? 'primary' : 'secondary'}
+                                aria-pressed={selected}
+                                disabled={rulePending}
+                                onClick={() => {
+                                  const next = selected
+                                    ? ruleModal.jitAllowedUpstreams.filter(
+                                        (id) => id !== upstream.id,
+                                      )
+                                    : [
+                                        ...ruleModal.jitAllowedUpstreams,
+                                        upstream.id,
+                                      ];
+                                  setRuleModal({
+                                    ...ruleModal,
+                                    jitAllowedUpstreams: next,
+                                    jitAllowedUpstreamsDirty: true,
+                                  });
+                                }}
+                              >
+                                {upstream.name}
+                              </Button>
+                            );
+                          })}
+                          {ruleModal.jitAllowedUpstreams
+                            .filter((id) => !upstreams.some((u) => u.id === id))
+                            .map((unknownId) => (
+                              <span
+                                key={unknownId}
+                                className="inline-flex items-center gap-1 rounded-sm border border-subtle bg-overlay-3 px-2 py-0.5 text-caption text-text"
+                              >
+                                <span className="font-mono break-all">
+                                  {unknownId}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={rulePending}
+                                  aria-label={`Remove upstream ${unknownId}`}
+                                  onClick={() =>
+                                    setRuleModal({
+                                      ...ruleModal,
+                                      jitAllowedUpstreams:
+                                        ruleModal.jitAllowedUpstreams.filter(
+                                          (id) => id !== unknownId,
+                                        ),
+                                      jitAllowedUpstreamsDirty: true,
+                                    })
+                                  }
+                                  className={cx(
+                                    'rounded-sm p-0.5 text-text-muted hover:text-text',
+                                    rulePending && 'control-disabled',
+                                  )}
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </span>
+                            ))}
+                          {upstreams.length === 0 &&
+                          ruleModal.jitAllowedUpstreams.length === 0 ? (
+                            <span className="text-caption text-text-muted">
+                              No upstreams configured (unrestricted by default).
+                            </span>
+                          ) : null}
+                        </div>
+                      </div>
+                      <span className="text-caption text-text-faint">
+                        Select specific upstreams for newly provisioned JIT
+                        principals; leave empty to allow any upstream.
+                      </span>
+                    </div>
+
+                    <div
+                      role="group"
+                      aria-label="Default limits (optional)"
+                      className="flex flex-col gap-1"
+                    >
+                      <div className="flex flex-col gap-1.5">
+                        <span className="text-label text-text-muted">
+                          Default limits (optional)
+                        </span>
+                        <LimitsEditor
+                          value={ruleModal.jitDefaultLimits}
+                          disabled={rulePending}
+                          onChange={(next) =>
+                            setRuleModal({
+                              ...ruleModal,
+                              jitDefaultLimits: next,
+                              jitDefaultLimitsDirty: true,
+                            })
+                          }
+                        />
+                      </div>
+                      <span className="text-caption text-text-faint">
+                        Applied to newly created JIT principals.
+                      </span>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            </details>
+
             <ToggleSwitch
               label="Allow unverified email claims"
+              disabled={rulePending}
               description="Unsafe unless the IdP verifies emails without emitting email_verified=true (e.g., Cloudflare Access)."
               checked={ruleModal.allowUnverifiedEmail}
               onChange={(e) =>
@@ -2404,7 +2859,9 @@ export function FederationPage() {
                   ? ruleModal.allowFallbackSubject
                   : false
               }
-              disabled={ruleModal.mappingMode !== 'explicit_principal'}
+              disabled={
+                rulePending || ruleModal.mappingMode !== 'explicit_principal'
+              }
               onChange={(e) =>
                 setRuleModal({
                   ...ruleModal,
@@ -2414,6 +2871,7 @@ export function FederationPage() {
             />
             <ToggleSwitch
               label="Enabled"
+              disabled={rulePending}
               checked={ruleModal.enabled}
               onChange={(e) =>
                 setRuleModal({ ...ruleModal, enabled: e.target.checked })

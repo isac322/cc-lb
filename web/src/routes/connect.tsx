@@ -37,6 +37,7 @@ import {
   SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
+  SkeletonRow,
 } from '../components/ui/primitives';
 import { Select } from '../components/ui/Select';
 import {
@@ -196,7 +197,9 @@ function ConnectPage() {
     [enabledRules, enabledIssuerIds],
   );
 
-  const federationLoaded = !issuersQuery.isPending && !rulesQuery.isPending;
+  const federationError = Boolean(issuersQuery.isError || rulesQuery.isError);
+  const federationLoaded =
+    !issuersQuery.isPending && !rulesQuery.isPending && !federationError;
   const preferredIssuerId = useMemo(
     () => selectPreferredIssuerId(enabledIssuers, enabledRules),
     [enabledIssuers, enabledRules],
@@ -428,7 +431,13 @@ function ConnectPage() {
   const selectedClientLabel =
     CLIENT_OPTIONS.find((option) => option.value === client)?.label ?? 'Client';
   const principalsCount = principalsQuery.data?.principals.length ?? 0;
-  const federationBlocked = authKind === 'federation' && !hasWorkingFederation;
+  const federationLoading =
+    authKind === 'federation' && !federationError && !federationLoaded;
+  const federationBlocked =
+    authKind === 'federation' &&
+    federationLoaded &&
+    !federationError &&
+    !hasWorkingFederation;
   const idPrefix = 'connect-setup';
 
   return (
@@ -564,7 +573,31 @@ function ConnectPage() {
           </div>
         </div>
 
-        {federationBlocked ? (
+        {authKind === 'federation' && federationError ? (
+          <Notice
+            tone="danger"
+            title="Failed to load federation status"
+            action={
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => {
+                  void issuersQuery.refetch();
+                  void rulesQuery.refetch();
+                }}
+              >
+                Retry
+              </Button>
+            }
+          >
+            Could not verify configured OIDC issuers and mapping rules.
+          </Notice>
+        ) : federationLoading ? (
+          <div className="well space-y-2 p-3.5" aria-busy="true">
+            <SkeletonRow />
+            <SkeletonRow />
+          </div>
+        ) : federationBlocked ? (
           <Notice
             tone="warning"
             title="Federation is not configured yet"
