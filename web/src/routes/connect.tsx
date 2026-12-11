@@ -37,7 +37,7 @@ import {
   SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
-  SkeletonRow,
+  Skeleton,
 } from '../components/ui/primitives';
 import { Select } from '../components/ui/Select';
 import {
@@ -594,8 +594,8 @@ function ConnectPage() {
           </Notice>
         ) : federationLoading ? (
           <div className="well space-y-2 p-3.5" aria-busy="true">
-            <SkeletonRow />
-            <SkeletonRow />
+            <Skeleton className="h-4 w-48" />
+            <Skeleton className="h-4 w-72" />
           </div>
         ) : federationBlocked ? (
           <Notice
