@@ -29,6 +29,40 @@ function cacheHitPercent(b: TokenBreakdown, promptTokens: number) {
   return Math.floor((b.cache_read / promptTokens) * 100);
 }
 
+type CompactVariant = '9col' | '10col';
+
+const TOKEN_COMPACT_CLASSES: Record<
+  CompactVariant,
+  {
+    unit: string;
+    inSlot: string;
+    arrow: string;
+    outSlot: string;
+    hit: string;
+    hitWord: string;
+  }
+> = {
+  '9col': {
+    unit: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[1ch]',
+    inSlot: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[4.75ch]',
+    arrow: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[1.5ch]',
+    outSlot: '@min-[43.25rem]/events:@max-[57.5rem]/events:w-[4.25ch]',
+    hit: '@min-[43.25rem]/events:@max-[57.5rem]/events:ml-1 @min-[43.25rem]/events:@max-[57.5rem]/events:w-[3.5ch]',
+    hitWord: '@min-[43.25rem]/events:@max-[57.5rem]/events:hidden',
+  },
+  '10col': {
+    unit: '@min-[43.25rem]/events:@max-[64.25rem]/events:w-[1ch]',
+    inSlot:
+      '@min-[43.25rem]/events:@max-[52rem]/events:w-[4.75ch] @min-[52rem]/events:@max-[64.25rem]/events:w-[4.75ch]',
+    arrow:
+      '@min-[43.25rem]/events:@max-[52rem]/events:w-[1.25ch] @min-[52rem]/events:@max-[64.25rem]/events:w-[1.5ch]',
+    outSlot:
+      '@min-[43.25rem]/events:@max-[52rem]/events:w-[3.75ch] @min-[52rem]/events:@max-[64.25rem]/events:w-[4.25ch]',
+    hit: '@min-[43.25rem]/events:@max-[52rem]/events:ml-0.5 @min-[43.25rem]/events:@max-[52rem]/events:w-[3.5ch] @min-[52rem]/events:@max-[64.25rem]/events:ml-1 @min-[52rem]/events:@max-[64.25rem]/events:w-[3.5ch]',
+    hitWord: '@min-[43.25rem]/events:@max-[64.25rem]/events:hidden',
+  },
+};
+
 /**
  * One token count in a fixed-width slot: the figure right-aligned, its k / m
  * unit in a fixed trailing slot, so every row's digits line up whatever the
@@ -37,10 +71,12 @@ function cacheHitPercent(b: TokenBreakdown, promptTokens: number) {
 function TokenFigure({
   tokens,
   slot,
+  unitClassName,
   className,
 }: {
   tokens: number;
   slot: string;
+  unitClassName: string;
   className?: string;
 }) {
   const { value, unit } = splitNum(tokens);
@@ -48,12 +84,17 @@ function TokenFigure({
     <span
       data-slot={slot}
       className={cx(
-        'inline-flex w-[5.5ch] shrink-0 justify-end @max-[42rem]/events:w-auto',
+        'inline-flex w-[5.5ch] shrink-0 justify-end @max-[43.25rem]/events:w-auto',
         className,
       )}
     >
       <span className="text-text">{value}</span>
-      <span className="w-[1.5ch] shrink-0 text-left text-text-muted @max-[42rem]/events:w-auto @min-[42rem]/events:@max-[66rem]/events:w-[1ch]">
+      <span
+        className={cx(
+          'w-[1.5ch] shrink-0 text-left text-text-muted @max-[43.25rem]/events:w-auto',
+          unitClassName,
+        )}
+      >
         {unit}
       </span>
     </span>
@@ -71,10 +112,13 @@ function TokenFigure({
 export function TokenCell({
   event,
   className,
+  compactVariant = '10col',
 }: {
   event: RequestEventWithPhase;
   className?: string;
+  compactVariant?: CompactVariant;
 }) {
+  const compact = TOKEN_COMPACT_CLASSES[compactVariant];
   const b = tokenBreakdown(event);
   const nativeWrite = event.cache_write_input_tokens ?? 0;
   const prompt =
@@ -127,39 +171,45 @@ export function TokenCell({
       popover={popover}
       segments={segments}
     >
-      <span className="inline-flex items-baseline @max-[42rem]/events:flex @max-[42rem]/events:w-full">
+      <span className="inline-flex items-baseline @max-[43.25rem]/events:flex @max-[43.25rem]/events:w-full">
         <TokenFigure
           tokens={prompt}
           slot="in"
-          className="@min-[42rem]/events:@max-[66rem]/events:w-[4.75ch]"
+          unitClassName={compact.unit}
+          className={compact.inSlot}
         />
         <span
           aria-hidden="true"
-          className="w-[2ch] shrink-0 text-center text-text-faint @min-[42rem]/events:@max-[66rem]/events:w-[1.5ch]"
+          className={cx(
+            'w-[2ch] shrink-0 text-center text-text-faint',
+            compact.arrow,
+          )}
         >
           →
         </span>
         <TokenFigure
           tokens={b.output}
           slot="out"
-          className="@min-[42rem]/events:@max-[66rem]/events:w-[4.25ch]"
+          unitClassName={compact.unit}
+          className={compact.outSlot}
         />
         <span
           aria-hidden="true"
-          className="hidden text-caption text-text-faint @max-[42rem]/events:ml-1.5 @max-[42rem]/events:inline"
+          className="hidden text-caption text-text-faint @max-[43.25rem]/events:ml-1.5 @max-[43.25rem]/events:inline"
         >
           tokens
         </span>
         <span
           data-slot="hit"
           className={cx(
-            'ml-2 w-[4.5ch] shrink-0 text-right @max-[42rem]/events:ml-auto @max-[42rem]/events:w-auto @min-[42rem]/events:@max-[66rem]/events:ml-1 @min-[42rem]/events:@max-[66rem]/events:w-[3.5ch]',
+            'ml-2 w-[4.5ch] shrink-0 text-right @max-[43.25rem]/events:ml-auto @max-[43.25rem]/events:w-auto',
+            compact.hit,
             hit == null
               ? 'text-text-faint'
               : hit < 30
-                ? 'text-text @max-[42rem]/events:font-medium @max-[42rem]/events:text-danger-text'
+                ? 'text-text @max-[43.25rem]/events:font-medium @max-[43.25rem]/events:text-danger-text'
                 : hit < 80
-                  ? 'text-text @max-[42rem]/events:font-medium @max-[42rem]/events:text-warn-text'
+                  ? 'text-text @max-[43.25rem]/events:font-medium @max-[43.25rem]/events:text-warn-text'
                   : 'text-text',
           )}
         >
@@ -167,18 +217,19 @@ export function TokenCell({
         </span>
         <span
           className={cx(
-            'ml-1 text-caption text-text-faint @min-[42rem]/events:@max-[66rem]/events:hidden',
+            'ml-1 text-caption text-text-faint',
+            compact.hitWord,
             hit == null ? 'invisible' : '',
             hit != null && hit < 30
-              ? '@max-[42rem]/events:text-danger-text'
+              ? '@max-[43.25rem]/events:text-danger-text'
               : hit != null && hit < 80
-                ? '@max-[42rem]/events:text-warn-text'
+                ? '@max-[43.25rem]/events:text-warn-text'
                 : '',
           )}
         >
           <span
             aria-hidden="true"
-            className="hidden @max-[42rem]/events:inline"
+            className="hidden @max-[43.25rem]/events:inline"
           >
             cache{' '}
           </span>

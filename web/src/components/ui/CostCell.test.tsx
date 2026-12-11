@@ -174,7 +174,7 @@ describe('CostCell breakdown', () => {
 });
 
 describe('CostCell alignment', () => {
-  it('ends the figure on the cell edge while staying a breakdown button', () => {
+  it('forwards caller padding classes without forcing *:pr-0!', () => {
     const { container } = renderCostCell({
       ...baseEvent,
       cost_usd_micros: 4_000,
@@ -182,10 +182,8 @@ describe('CostCell alignment', () => {
 
     const cell = container.querySelector('td');
     const classes = cell?.className.split(/\s+/) ?? [];
-    // The trigger drops only its right inset, so the last digit lands on the
-    // cell's own (header-matching) right edge.
     expect(classes).toContain('text-right');
-    expect(classes).toContain('*:pr-0!');
+    expect(classes).not.toContain('*:pr-0!');
 
     const trigger = within(cell as HTMLElement).getByRole('button', {
       name: 'Cost $0.0040, show breakdown',
@@ -194,11 +192,11 @@ describe('CostCell alignment', () => {
     expect(trigger.getAttribute('type')).toBe('button');
   });
 
-  it('keeps the empty placeholder on the same edge', () => {
+  it('keeps the empty placeholder without forcing *:pr-0!', () => {
     const { container } = renderCostCell(baseEvent);
 
     const cell = container.querySelector('td');
-    expect(cell?.className.split(/\s+/)).toContain('*:pr-0!');
+    expect(cell?.className.split(/\s+/)).not.toContain('*:pr-0!');
     expect(cell?.textContent).toBe('—');
     expect(screen.queryByRole('button')).toBeNull();
   });
