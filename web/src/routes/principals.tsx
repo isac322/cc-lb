@@ -59,6 +59,7 @@ import {
   IconButton,
   INPUT_CLASS,
   Modal,
+  Notice,
   SECTION_LINK_CLASS,
   Skeleton,
   SkeletonRow,
@@ -83,6 +84,7 @@ import {
 } from '../components/ui/Table';
 import { useDesign } from '../designs/registry';
 import { patchJson } from '../lib/api';
+import { summarizeRuleClaims } from '../lib/federationRuleSummary';
 import { formatCount } from '../lib/format';
 import { isGenerationRequestKind } from '../lib/logRows';
 import { useProviderScope } from '../lib/previewControls';
@@ -95,6 +97,7 @@ import {
 import {
   type ChainSlot,
   type FederationExternalIdentity,
+  type FederationIssuer,
   type LimitKind,
   type PluginEntry,
   type Principal,
@@ -104,6 +107,8 @@ import {
   useDeleteChainEntry,
   useDeletePrincipal,
   useFederationIdentities,
+  useFederationIssuers,
+  useFederationRules,
   useInsertChainEntry,
   useIssueKey,
   usePluginChain,
@@ -639,6 +644,16 @@ function PrincipalDetail({
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const routerChain = usePluginChain(principal.id, 'router');
   const shapeChain = usePluginChain(principal.id, 'shape');
+  const federationRules = useFederationRules();
+  const targetingFederationRules = useMemo(
+    () =>
+      (federationRules.data?.rules ?? []).filter(
+        (rule) =>
+          rule.mapping_mode === 'explicit_principal' &&
+          rule.target_principal_id === principal.id,
+      ),
+    [federationRules.data?.rules, principal.id],
+  );
   const deleteChainCount =
     (routerChain.data?.entries.length ?? 0) +
     (shapeChain.data?.entries.length ?? 0);
@@ -740,6 +755,13 @@ function PrincipalDetail({
             <span className="block mt-2 text-text-muted">
               {deleteChainCountLabel}
             </span>
+            {targetingFederationRules.length > 0 ? (
+              <span className="block mt-2 text-text-muted">
+                {targetingFederationRules.length} explicit federation{' '}
+                {targetingFederationRules.length === 1 ? 'rule' : 'rules'}{' '}
+                targeting this principal will stop issuing tokens.
+              </span>
+            ) : null}
           </>
         }
         confirmLabel="Delete"
@@ -786,7 +808,7 @@ function PrincipalDetail({
         />
         <ShapeSlotEditor principalId={principal.id} />
         <ApiKeysCard principal={principal} />
-        <FederatedIdentitiesCard principal={principal} />
+        <PrincipalFederationCard principal={principal} />
         <AccessCard principal={principal} />
       </DetailSectionGrid>
     </DetailPane>
@@ -3300,12 +3322,38 @@ function CreatePrincipalModal({
   );
 }
 
-function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
+function PrincipalFederationCard({ principal }: { principal: Principal }) {
+  const rulesQuery = useFederationRules();
+  const issuersQuery = useFederationIssuers();
   const identitiesQuery = useFederationIdentities(principal.id);
   const unlinkMutation = useUnlinkFederationIdentity();
   const [pendingUnlink, setPendingUnlink] =
     useState<FederationExternalIdentity | null>(null);
+
+  const issuerById = useMemo(() => {
+    const map = new Map<string, FederationIssuer>();
+    for (const issuer of issuersQuery.data?.issuers ?? []) {
+      map.set(issuer.id, issuer);
+    }
+    return map;
+  }, [issuersQuery.data?.issuers]);
+
+  const targetRules = useMemo(
+    () =>
+      (rulesQuery.data?.rules ?? []).filter(
+        (rule) =>
+          rule.mapping_mode === 'explicit_principal' &&
+          rule.target_principal_id === principal.id,
+      ),
+    [rulesQuery.data?.rules, principal.id],
+  );
   const identities = identitiesQuery.data?.identities ?? [];
+  const hasError =
+    rulesQuery.isError || identitiesQuery.isError || issuersQuery.isError;
+  const isInitialLoading =
+    !hasError &&
+    ((identitiesQuery.isLoading && identitiesQuery.data === undefined) ||
+      (rulesQuery.isLoading && rulesQuery.data === undefined));
 
   const confirmUnlink = () => {
     if (!pendingUnlink) return;
@@ -3324,74 +3372,191 @@ function FederatedIdentitiesCard({ principal }: { principal: Principal }) {
   return (
     <DetailSection
       span="full"
-      title="Federated identities"
+      title="Federation"
       titleAddon={
         <HelpIcon
-          label="Federated identities info"
-          text="External OIDC (authority, subject) bindings mapped to this principal via OIDC logins or WIF exchanges."
+          label="Federation info"
+          text="OIDC mapping rules targeting this principal (explicit_principal) and linked external identities created via jit_human sign-ins."
         />
       }
+      action={
+        <Link
+          to="/federation"
+          className={cx(
+            buttonClassName('ghost', 'sm'),
+            'text-accent-text hover:text-accent-text',
+          )}
+        >
+          <span>Manage in Federation</span>
+          <ArrowUpRight className="size-3.5" aria-hidden="true" />
+        </Link>
+      }
     >
-      {identitiesQuery.isLoading ? (
+      {isInitialLoading ? (
         <div className="space-y-2">
           <Skeleton className="h-9" />
           <Skeleton className="h-9" />
         </div>
-      ) : identities.length === 0 ? (
+      ) : !hasError && targetRules.length === 0 && identities.length === 0 ? (
         <p className="text-body-sm text-text-muted">
-          No linked external identities.
+          No federation rules or linked external identities.
         </p>
       ) : (
-        <div className="@container glass rounded-md overflow-x-auto">
-          <Table className="@max-2xl:block">
-            <TableHead className="@max-2xl:hidden">
-              <TableRow>
-                <TableHeadCell>Subject</TableHeadCell>
-                <TableHeadCell>Authority</TableHeadCell>
-                <TableHeadCell>Last seen</TableHeadCell>
-                <TableHeadCell className="text-right">Actions</TableHeadCell>
-              </TableRow>
-            </TableHead>
-            <tbody className="@max-2xl:block">
-              {identities.map((identity) => (
-                <TableRow
-                  key={identity.id}
-                  className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
+        <div className="space-y-4">
+          {hasError ? (
+            <Notice
+              tone="danger"
+              title="Failed to load federation state"
+              action={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() =>
+                    void Promise.all([
+                      rulesQuery.refetch(),
+                      identitiesQuery.refetch(),
+                      issuersQuery.refetch(),
+                    ])
+                  }
                 >
-                  <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
-                    <div className="font-mono text-data text-text break-all">
-                      {identity.subject}
-                    </div>
-                    {identity.email_snapshot ? (
-                      <div className="text-caption text-text-muted break-all">
-                        {identity.email_snapshot}
-                      </div>
-                    ) : null}
-                  </TableCell>
-                  <TableCell className="@max-2xl:p-0! font-mono text-data text-text-muted @max-2xl:order-3 @max-2xl:basis-full @max-2xl:break-all">
-                    {identity.authority}
-                  </TableCell>
-                  <TableCell className="@max-2xl:p-0! @max-2xl:order-4 @max-2xl:basis-full @max-2xl:text-caption @max-2xl:text-text-muted">
-                    <span className="hidden @max-2xl:inline">Last seen </span>
-                    <RelativeTime
-                      ts={identity.last_seen_unix_secs * 1000}
-                      compact
-                    />
-                  </TableCell>
-                  <TableCell className="@max-2xl:p-0! text-right @max-2xl:order-2 @max-2xl:shrink-0">
-                    <Button
-                      size="sm"
-                      variant="danger"
-                      iconLeft={<Unlink />}
-                      onClick={() => setPendingUnlink(identity)}
-                    >
-                      Unlink
-                    </Button>
-                  </TableCell>
-                </TableRow>
-              ))}
-            </tbody>
-          </Table>
+                  Retry
+                </Button>
+              }
+            >
+              Could not load federation rules or linked external identities.
+            </Notice>
+          ) : null}
+
+          {targetRules.length > 0 ? (
+            <div className="space-y-2">
+              <h4 className="text-caption font-medium text-text-muted">
+                Mapping rules
+              </h4>
+              <div className="@container glass rounded-md overflow-x-auto">
+                <Table className="@max-2xl:block">
+                  <TableHead className="@max-2xl:hidden">
+                    <TableRow>
+                      <TableHeadCell>Rule</TableHeadCell>
+                      <TableHeadCell>Issuer</TableHeadCell>
+                      <TableHeadCell>Match claims</TableHeadCell>
+                      <TableHeadCell className="text-right">TTL</TableHeadCell>
+                    </TableRow>
+                  </TableHead>
+                  <tbody className="@max-2xl:block">
+                    {targetRules.map((rule) => {
+                      const issuer = issuerById.get(rule.issuer_id);
+                      const issuerLabel = issuer?.name ?? rule.issuer_id;
+                      return (
+                        <TableRow
+                          key={rule.id}
+                          className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-start @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
+                        >
+                          <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-medium text-text break-all">
+                                {rule.name}
+                              </span>
+                              {!rule.enabled ? (
+                                <StatusBadge tone="neutral" label="Disabled" />
+                              ) : null}
+                            </div>
+                            <div className="mt-0.5 font-mono text-caption text-text-muted break-all">
+                              {rule.id}
+                            </div>
+                          </TableCell>
+                          <TableCell className="@max-2xl:p-0! @max-2xl:order-3 @max-2xl:basis-full @max-2xl:min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-body-sm text-text break-all">
+                                {issuerLabel}
+                              </span>
+                              {issuer && !issuer.enabled ? (
+                                <Badge tone="warn">Issuer disabled</Badge>
+                              ) : null}
+                            </div>
+                            {issuer?.issuer_url ? (
+                              <div className="mt-0.5 font-mono text-caption text-text-muted break-all">
+                                {issuer.issuer_url}
+                              </div>
+                            ) : null}
+                          </TableCell>
+                          <TableCell className="@max-2xl:p-0! font-mono text-data text-text-muted break-all [overflow-wrap:anywhere] @max-2xl:order-4 @max-2xl:basis-full @max-2xl:min-w-0">
+                            {summarizeRuleClaims(rule)}
+                          </TableCell>
+                          <TableCell className="@max-2xl:p-0! text-right tabular-nums text-body-sm text-text-muted @max-2xl:order-2 @max-2xl:shrink-0 @max-2xl:text-caption">
+                            <span className="hidden @max-2xl:inline">TTL </span>
+                            {rule.token_ttl_secs}s
+                          </TableCell>
+                        </TableRow>
+                      );
+                    })}
+                  </tbody>
+                </Table>
+              </div>
+            </div>
+          ) : null}
+
+          {identities.length > 0 ? (
+            <div className="space-y-2">
+              <h4 className="text-caption font-medium text-text-muted">
+                Linked external identities
+              </h4>
+              <div className="@container glass rounded-md overflow-x-auto">
+                <Table className="@max-2xl:block">
+                  <TableHead className="@max-2xl:hidden">
+                    <TableRow>
+                      <TableHeadCell>Subject</TableHeadCell>
+                      <TableHeadCell>Authority</TableHeadCell>
+                      <TableHeadCell>Last seen</TableHeadCell>
+                      <TableHeadCell className="text-right">
+                        Actions
+                      </TableHeadCell>
+                    </TableRow>
+                  </TableHead>
+                  <tbody className="@max-2xl:block">
+                    {identities.map((identity) => (
+                      <TableRow
+                        key={identity.id}
+                        className="@max-2xl:flex @max-2xl:h-auto @max-2xl:flex-wrap @max-2xl:items-center @max-2xl:gap-x-3 @max-2xl:gap-y-1.5 @max-2xl:p-4"
+                      >
+                        <TableCell className="@max-2xl:p-0! @max-2xl:order-1 @max-2xl:min-w-0 @max-2xl:flex-1">
+                          <div className="font-mono text-data text-text break-all">
+                            {identity.subject}
+                          </div>
+                          {identity.email_snapshot ? (
+                            <div className="text-caption text-text-muted break-all">
+                              {identity.email_snapshot}
+                            </div>
+                          ) : null}
+                        </TableCell>
+                        <TableCell className="@max-2xl:p-0! font-mono text-data text-text-muted @max-2xl:order-3 @max-2xl:basis-full @max-2xl:break-all">
+                          {identity.authority}
+                        </TableCell>
+                        <TableCell className="@max-2xl:p-0! @max-2xl:order-4 @max-2xl:basis-full @max-2xl:text-caption @max-2xl:text-text-muted">
+                          <span className="hidden @max-2xl:inline">
+                            Last seen{' '}
+                          </span>
+                          <RelativeTime
+                            ts={identity.last_seen_unix_secs * 1000}
+                            compact
+                          />
+                        </TableCell>
+                        <TableCell className="@max-2xl:p-0! text-right @max-2xl:order-2 @max-2xl:shrink-0">
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            iconLeft={<Unlink />}
+                            onClick={() => setPendingUnlink(identity)}
+                          >
+                            Unlink
+                          </Button>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </tbody>
+                </Table>
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
 

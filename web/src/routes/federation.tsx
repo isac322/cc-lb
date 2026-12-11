@@ -53,6 +53,7 @@ import {
   type FederationJitNameSource,
   type FederationMatchClaims,
 } from '../lib/api';
+import { summarizeRuleClaims } from '../lib/federationRuleSummary';
 import {
   type FederationExternalIdentity,
   type FederationIssuer,
@@ -146,27 +147,6 @@ function splitCsv(raw: string): string[] {
     .split(/[\n,]/)
     .map((item) => item.trim())
     .filter(Boolean);
-}
-
-function summarizeRuleClaims(rule: FederationRule): string {
-  const parts: string[] = [];
-  const mc = rule.match_claims;
-  if (mc.sub_exact) parts.push(`sub=${mc.sub_exact}`);
-  if (mc.sub_prefix) parts.push(`sub~${mc.sub_prefix}*`);
-  if (mc.email) parts.push(`email=${mc.email}`);
-  if (mc.email_domain) parts.push(`@${mc.email_domain}`);
-  if (mc.groups_any && mc.groups_any.length > 0) {
-    parts.push(`groups:[${mc.groups_any.join(',')}]`);
-  }
-  if (mc.audiences_any?.length) {
-    parts.push(`aud:[${mc.audiences_any.join(',')}]`);
-  }
-  if (mc.exact_claims) {
-    for (const [k, v] of Object.entries(mc.exact_claims)) {
-      parts.push(`${k}=${v}`);
-    }
-  }
-  return parts.length > 0 ? parts.join(' · ') : 'any valid token';
 }
 
 function signingKeyTone(
@@ -1335,10 +1315,16 @@ export function FederationPage() {
                               >
                                 {rule.mapping_mode}
                               </Badge>
-                              {targetName ? (
-                                <div className="mt-0.5 text-caption text-text-muted break-all">
+                              {rule.target_principal_id && targetName ? (
+                                <Link
+                                  to="/principals"
+                                  search={{
+                                    selectedId: rule.target_principal_id,
+                                  }}
+                                  className="mt-0.5 inline-block text-caption text-accent-text hover:underline break-all"
+                                >
                                   → {targetName}
-                                </div>
+                                </Link>
                               ) : rule.jit_template?.name_prefix ||
                                 (rule.jit_template?.name_source &&
                                   rule.jit_template.name_source !== 'email') ? (
@@ -1424,7 +1410,15 @@ export function FederationPage() {
               )}
             </Section>
 
-            <Section title="External identities">
+            <Section
+              title="External identities"
+              titleAddon={
+                <HelpIcon
+                  label="External identities info"
+                  text="Per-user (authority, subject) bindings created by jit_human rules. Fixed explicit_principal mappings are listed under Mapping rules above."
+                />
+              }
+            >
               {identitiesQuery.isLoading ? (
                 <div className="glass rounded-md overflow-hidden">
                   <SkeletonRow />
@@ -1452,7 +1446,7 @@ export function FederationPage() {
                 <EmptyState
                   icon={<Unlink />}
                   title="No federated external identities yet"
-                  description="Identities appear automatically after a user or workload exchanges an OIDC token via a JIT rule."
+                  description="Identities appear automatically after a user signs in via a jit_human rule. Fixed explicit_principal mappings are shown in Mapping rules above."
                 />
               ) : (
                 <div className={FED_TABLE_WRAPPER_CLASS}>

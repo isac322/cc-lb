@@ -43,16 +43,24 @@ vi.mock('@tanstack/react-router', async () => {
     Link: ({
       children,
       to,
+      search,
       ...rest
     }: {
       children: React.ReactNode;
       to?: string;
+      search?: Record<string, string>;
       [key: string]: unknown;
-    }) => (
-      <a href={typeof to === 'string' ? to : '#'} {...rest}>
-        {children}
-      </a>
-    ),
+    }) => {
+      const base = typeof to === 'string' ? to : '#';
+      const href = search
+        ? `${base}?${new URLSearchParams(search).toString()}`
+        : base;
+      return (
+        <a href={href} {...rest}>
+          {children}
+        </a>
+      );
+    },
     useNavigate: () => navigateMock,
   };
 });
@@ -86,6 +94,8 @@ vi.mock('../lib/queries', async () => {
     useRevokeKey: vi.fn(),
     useUsage: vi.fn(),
     useUpstreams: vi.fn(),
+    useFederationIssuers: vi.fn(),
+    useFederationRules: vi.fn(),
     useFederationIdentities: vi.fn(),
     useUnlinkFederationIdentity: vi.fn(),
   };
@@ -314,10 +324,26 @@ beforeEach(() => {
     mutate: vi.fn(),
     isPending: false,
   } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [] },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [] },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
   vi.mocked(queries.useFederationIdentities).mockReturnValue({
     data: { identities: [] },
     isLoading: false,
     isPending: false,
+    isError: false,
+    refetch: vi.fn(),
   } as never);
   vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
     mutate: vi.fn(),
@@ -425,7 +451,7 @@ test('principal detail reads keepalive to access with every section expanded', (
     'Router',
     'Shape',
     'Proxy keys',
-    'Federated identities',
+    'Federation',
     'Access',
   ]);
   // Nothing is folded away: no disclosure, and Shape content renders without
@@ -763,10 +789,26 @@ test('API key loading keeps the table header and per-column skeleton rows', () =
     mutate: vi.fn(),
     isPending: false,
   } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [] },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [] },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
   vi.mocked(queries.useFederationIdentities).mockReturnValue({
     data: { identities: [] },
     isLoading: false,
     isPending: false,
+    isError: false,
+    refetch: vi.fn(),
   } as never);
   vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
     mutate: vi.fn(),
@@ -2344,4 +2386,317 @@ test('LimitsEditor displays 7-day hint and clamps window_secs above 604,800', ()
     },
     expect.anything(),
   );
+});
+
+const federationIssuersFixture: queries.FederationIssuer[] = [
+  {
+    id: 'iss-active',
+    name: 'gke-demo',
+    issuer_url: 'https://issuer.example.test/cluster',
+    audiences: [
+      'https://proxy.example.test/app',
+      'https://proxy.example.test/measure',
+    ],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1_700_000_000,
+    updated_at_unix_secs: 1_700_000_000,
+  },
+  {
+    id: 'iss-disabled',
+    name: 'gke-legacy',
+    issuer_url: 'https://legacy.example.test/cluster',
+    audiences: ['https://proxy.example.test'],
+    enabled: false,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1_700_000_000,
+    updated_at_unix_secs: 1_700_000_000,
+  },
+];
+
+function ruleFixture(
+  overrides: Partial<queries.FederationRule>,
+): queries.FederationRule {
+  return {
+    id: 'rule-default',
+    issuer_id: 'iss-active',
+    name: 'default-rule',
+    match_claims: {},
+    mapping_mode: 'explicit_principal',
+    target_principal_id: 'p-1',
+    jit_template: null,
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1_700_000_000,
+    updated_at_unix_secs: 1_700_000_000,
+    ...overrides,
+  };
+}
+
+test('Federation section displays explicit_principal rules targeting this principal and omits unrelated rules', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: federationIssuersFixture },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        ruleFixture({
+          id: 'rule-app',
+          name: 'app-worker-rule',
+          issuer_id: 'iss-active',
+          target_principal_id: 'p-1',
+          match_claims: {
+            sub_exact: 'system:serviceaccount:workloads:runner',
+            audiences_any: ['https://proxy.example.test/app'],
+          },
+          token_ttl_secs: 600,
+        }),
+        ruleFixture({
+          id: 'rule-measure',
+          name: 'measure-worker-rule',
+          issuer_id: 'iss-active',
+          target_principal_id: 'p-2',
+          match_claims: {
+            sub_exact: 'system:serviceaccount:workloads:runner',
+            audiences_any: ['https://proxy.example.test/measure'],
+          },
+        }),
+        ruleFixture({
+          id: 'rule-jit',
+          name: 'human-jit-rule',
+          issuer_id: 'iss-active',
+          mapping_mode: 'jit_human',
+          target_principal_id: null,
+          match_claims: { email_domain: 'example.test' },
+        }),
+      ],
+    },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
+  const card = cardNamed('Federation');
+
+  expect(card.getByText('Mapping rules')).toBeDefined();
+  expect(card.getByText('app-worker-rule')).toBeDefined();
+  expect(card.getByText('rule-app')).toBeDefined();
+  expect(card.getByText('gke-demo')).toBeDefined();
+  expect(card.getByText('https://issuer.example.test/cluster')).toBeDefined();
+  expect(
+    card.getByText(
+      'sub=system:serviceaccount:workloads:runner · aud:[https://proxy.example.test/app]',
+    ),
+  ).toBeDefined();
+  expect(card.getByText('600s')).toBeDefined();
+
+  // Exception-first: active rule/issuer do not repeat Enabled badges.
+  expect(card.queryByText('Enabled')).toBeNull();
+  expect(card.queryByText('Disabled')).toBeNull();
+  expect(card.queryByText('Issuer disabled')).toBeNull();
+
+  // Unrelated principal rule, JIT rule, empty state, and Unlink are absent.
+  expect(card.queryByText('measure-worker-rule')).toBeNull();
+  expect(card.queryByText('human-jit-rule')).toBeNull();
+  expect(
+    card.queryByText('No federation rules or linked external identities.'),
+  ).toBeNull();
+  expect(card.queryByRole('button', { name: 'Unlink' })).toBeNull();
+
+  const manageLink = card.getByRole('link', { name: /Manage in Federation/ });
+  expect(manageLink.getAttribute('href')).toBe('/federation');
+});
+
+test('Federation section flags disabled rules and disabled issuers without showing Enabled', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: federationIssuersFixture },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        ruleFixture({
+          id: 'rule-disabled',
+          name: 'paused-rule',
+          issuer_id: 'iss-active',
+          target_principal_id: 'p-1',
+          enabled: false,
+        }),
+        ruleFixture({
+          id: 'rule-iss-disabled',
+          name: 'legacy-issuer-rule',
+          issuer_id: 'iss-disabled',
+          target_principal_id: 'p-1',
+          enabled: true,
+        }),
+      ],
+    },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
+  const card = cardNamed('Federation');
+
+  expect(card.getByText('Disabled')).toBeDefined();
+  expect(card.getByText('Issuer disabled')).toBeDefined();
+  expect(card.queryByText('Enabled')).toBeNull();
+});
+
+test('Federation section renders both mapping rules and linked external identities when both exist', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: federationIssuersFixture },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        ruleFixture({
+          id: 'rule-hybrid',
+          name: 'hybrid-explicit-rule',
+          issuer_id: 'iss-active',
+          target_principal_id: 'p-1',
+          match_claims: { sub_exact: 'user-1' },
+        }),
+      ],
+    },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationIdentities).mockReturnValue({
+    data: {
+      identities: [
+        {
+          id: 'ext-1',
+          authority: 'https://idp.example.test',
+          subject: 'user-1',
+          principal_id: 'p-1',
+          issuer_id: 'iss-active',
+          rule_id: 'rule-jit',
+          email_snapshot: 'user-1@example.test',
+          created_at_unix_secs: 1_700_000_000,
+          last_seen_unix_secs: 1_700_000_100,
+        },
+      ],
+    },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPrincipalDetail(
+    principalFixture({ id: 'p-1', name: 'hybrid-user', kind: 'human' }),
+  );
+  const card = cardNamed('Federation');
+
+  expect(card.getByText('Mapping rules')).toBeDefined();
+  expect(card.getByText('Linked external identities')).toBeDefined();
+  expect(card.getByText('hybrid-explicit-rule')).toBeDefined();
+  expect(card.getByText('user-1@example.test')).toBeDefined();
+  expect(card.getAllByRole('button', { name: 'Unlink' })).toHaveLength(1);
+});
+
+test('Federation section renders empty state when neither rules nor linked identities exist', () => {
+  renderPrincipalDetail(
+    principalFixture({ id: 'p-1', name: 'plain-principal' }),
+  );
+  const card = cardNamed('Federation');
+
+  expect(
+    card.getByText('No federation rules or linked external identities.'),
+  ).toBeDefined();
+});
+
+test('Federation section surfaces query errors with retry instead of showing an empty state', () => {
+  const refetchRules = vi.fn().mockResolvedValue({});
+  const refetchIdentities = vi.fn().mockResolvedValue({});
+  const refetchIssuers = vi.fn().mockResolvedValue({});
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isPending: false,
+    isError: true,
+    error: new Error('rules failed'),
+    refetch: refetchRules,
+  } as never);
+  vi.mocked(queries.useFederationIdentities).mockReturnValue({
+    data: { identities: [] },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: refetchIdentities,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: [] },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: refetchIssuers,
+  } as never);
+
+  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
+  const card = cardNamed('Federation');
+
+  expect(card.getByText('Failed to load federation state')).toBeDefined();
+  expect(
+    card.queryByText('No federation rules or linked external identities.'),
+  ).toBeNull();
+  fireEvent.click(card.getByRole('button', { name: 'Retry' }));
+  expect(refetchRules).toHaveBeenCalledTimes(1);
+  expect(refetchIdentities).toHaveBeenCalledTimes(1);
+  expect(refetchIssuers).toHaveBeenCalledTimes(1);
+});
+
+test('Delete principal confirmation warns when explicit_principal federation rules target it', () => {
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        ruleFixture({
+          id: 'rule-1',
+          name: 'r1',
+          target_principal_id: 'p-1',
+        }),
+        ruleFixture({
+          id: 'rule-2',
+          name: 'r2',
+          target_principal_id: 'p-1',
+        }),
+      ],
+    },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+
+  const dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
+  expect(
+    within(dialog).getByText(
+      '2 explicit federation rules targeting this principal will stop issuing tokens.',
+    ),
+  ).toBeDefined();
 });

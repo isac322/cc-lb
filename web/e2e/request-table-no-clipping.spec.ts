@@ -263,6 +263,15 @@ async function installMockAdmin(page: Page, theme: 'dark' | 'light') {
     if (/^\/admin\/v1\/principals\/[^/]+\/keys$/.test(path)) {
       return json({ keys: [] });
     }
+    if (path === '/admin/v1/federation/issuers') {
+      return json({ issuers: [] });
+    }
+    if (path === '/admin/v1/federation/rules') {
+      return json({ rules: [] });
+    }
+    if (path === '/admin/v1/federation/identities') {
+      return json({ identities: [] });
+    }
     if (/^\/admin\/v1\/principals\/[^/]+\/plugin-chain$/.test(path)) {
       return json({ entries: [] });
     }
