@@ -1262,3 +1262,58 @@ test('explicit_principal mapping rule target links to the principal detail page 
     ),
   ).toBeDefined();
 });
+
+test('explicit_principal rule targeting a deleted or missing principal renders unavailable text without linking', () => {
+  const missingPrincipalId = '00000000-0000-4000-8000-000000000999';
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'k8s-demo',
+          issuer_url: 'https://issuer.example.test',
+          audiences: ['https://proxy.example.test'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'rule_orphan',
+          issuer_id: 'fdis_1',
+          name: 'orphan-rule',
+          match_claims: { sub_exact: 'system:serviceaccount:ns:old' },
+          mapping_mode: 'explicit_principal',
+          target_principal_id: missingPrincipalId,
+          jit_template: null,
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  expect(
+    screen.queryByRole('link', { name: new RegExp(missingPrincipalId) }),
+  ).toBeNull();
+  expect(
+    screen.getByText(`→ ${missingPrincipalId} (unavailable)`),
+  ).toBeDefined();
+});

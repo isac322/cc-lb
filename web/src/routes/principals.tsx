@@ -755,7 +755,20 @@ function PrincipalDetail({
             <span className="block mt-2 text-text-muted">
               {deleteChainCountLabel}
             </span>
-            {targetingFederationRules.length > 0 ? (
+            {federationRules.isLoading && federationRules.data === undefined ? (
+              <span className="block mt-2 text-text-muted">
+                <span
+                  className="skeleton inline-block h-3 w-52"
+                  data-testid="federation-rule-count-skeleton"
+                  aria-hidden="true"
+                />
+              </span>
+            ) : federationRules.isError ? (
+              <span className="block mt-2 text-warn-text">
+                Could not verify whether explicit federation rules target this
+                principal.
+              </span>
+            ) : targetingFederationRules.length > 0 ? (
               <span className="block mt-2 text-text-muted">
                 {targetingFederationRules.length} explicit federation{' '}
                 {targetingFederationRules.length === 1 ? 'rule' : 'rules'}{' '}

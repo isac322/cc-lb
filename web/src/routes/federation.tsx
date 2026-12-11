@@ -1269,10 +1269,9 @@ export function FederationPage() {
                     </TableHead>
                     <tbody className={FED_TBODY_CLASS}>
                       {rules.map((rule) => {
-                        const targetName = rule.target_principal_id
-                          ? (principalNameMap.get(rule.target_principal_id) ??
-                            rule.target_principal_id)
-                          : null;
+                        const resolvedTargetName = rule.target_principal_id
+                          ? principalNameMap.get(rule.target_principal_id)
+                          : undefined;
                         return (
                           <TableRow
                             key={rule.id}
@@ -1315,16 +1314,26 @@ export function FederationPage() {
                               >
                                 {rule.mapping_mode}
                               </Badge>
-                              {rule.target_principal_id && targetName ? (
-                                <Link
-                                  to="/principals"
-                                  search={{
-                                    selectedId: rule.target_principal_id,
-                                  }}
-                                  className="mt-0.5 inline-block text-caption text-accent-text hover:underline break-all"
-                                >
-                                  → {targetName}
-                                </Link>
+                              {rule.target_principal_id ? (
+                                resolvedTargetName ? (
+                                  <Link
+                                    to="/principals"
+                                    search={{
+                                      selectedId: rule.target_principal_id,
+                                    }}
+                                    className="mt-0.5 inline-block text-caption text-accent-text hover:underline break-all"
+                                  >
+                                    → {resolvedTargetName}
+                                  </Link>
+                                ) : (
+                                  <div className="mt-0.5 text-caption text-text-muted break-all">
+                                    → {rule.target_principal_id}
+                                    {!principalsQuery.isLoading &&
+                                    !principalsQuery.isError
+                                      ? ' (unavailable)'
+                                      : ''}
+                                  </div>
+                                )
                               ) : rule.jit_template?.name_prefix ||
                                 (rule.jit_template?.name_source &&
                                   rule.jit_template.name_source !== 'email') ? (

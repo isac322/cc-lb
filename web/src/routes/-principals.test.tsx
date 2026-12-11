@@ -2700,3 +2700,41 @@ test('Delete principal confirmation warns when explicit_principal federation rul
     ),
   ).toBeDefined();
 });
+
+test('Delete principal confirmation shows loading skeleton and error warning when federation rules are unavailable', () => {
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: undefined,
+    isLoading: true,
+    isPending: true,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  const loadingView = renderPrincipalDetail(
+    principalFixture({ id: 'p-1', name: 'app-worker' }),
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+  let dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
+  expect(
+    within(dialog).getByTestId('federation-rule-count-skeleton'),
+  ).toBeDefined();
+  loadingView.unmount();
+
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isPending: false,
+    isError: true,
+    error: new Error('rules unavailable'),
+    refetch: vi.fn(),
+  } as never);
+
+  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
+  fireEvent.click(screen.getByRole('button', { name: 'Delete' }));
+  dialog = screen.getByRole('alertdialog', { name: 'Delete principal?' });
+  expect(
+    within(dialog).getByText(
+      'Could not verify whether explicit federation rules target this principal.',
+    ),
+  ).toBeDefined();
+});
