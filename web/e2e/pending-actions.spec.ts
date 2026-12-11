@@ -251,6 +251,15 @@ async function installPrincipalFixtures(page: Page) {
         next_cursor: null,
       });
     }
+    if (method === 'GET' && pathname === '/admin/v1/federation/issuers') {
+      return json(200, { issuers: [] });
+    }
+    if (method === 'GET' && pathname === '/admin/v1/federation/rules') {
+      return json(200, { rules: [] });
+    }
+    if (method === 'GET' && pathname === '/admin/v1/federation/identities') {
+      return json(200, { identities: [] });
+    }
     if (method === 'GET' && pathname === '/admin/v1/events/recent') {
       return json(200, { events: [], observed: true, count: 0, limit: 5 });
     }

@@ -116,6 +116,15 @@ async function installFixtures(page: Page) {
     if (/^\/admin\/v1\/principals\/[^/]+\/keys$/.test(pathname)) {
       return json({ keys: [] });
     }
+    if (pathname === '/admin/v1/federation/issuers') {
+      return json({ issuers: [] });
+    }
+    if (pathname === '/admin/v1/federation/rules') {
+      return json({ rules: [] });
+    }
+    if (pathname === '/admin/v1/federation/identities') {
+      return json({ identities: [] });
+    }
     if (pathname === '/admin/v1/dashboard/usage') {
       return json({
         range: '24h',

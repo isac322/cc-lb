@@ -40,13 +40,18 @@ vi.mock('@tanstack/react-router', async () => {
     Link: ({
       children,
       to,
+      search,
       ...rest
     }: {
       children: React.ReactNode;
       to: string;
+      search?: Record<string, string>;
       [key: string]: unknown;
     }) => (
-      <a href={to} {...rest}>
+      <a
+        href={search ? `${to}?${new URLSearchParams(search).toString()}` : to}
+        {...rest}
+      >
         {children}
       </a>
     ),
@@ -730,7 +735,7 @@ test('separates Configuration and Automated setup into tabs with Connect link in
   const connectLink = screen.getByRole('link', {
     name: /User onboarding in Connect/,
   });
-  expect(connectLink.getAttribute('href')).toBe('/connect');
+  expect(connectLink.getAttribute('href')).toBe('/connect?auth=federation');
   expect(tablist.contains(connectLink)).toBe(false);
   expect(within(tablist).queryByRole('link')).toBeNull();
 
@@ -1196,4 +1201,119 @@ test('Automated setup defaults Proxy URL from status.public_proxy_url while keep
   expect((screen.getByLabelText('Admin URL') as HTMLInputElement).value).toBe(
     window.location.origin,
   );
+});
+
+test('explicit_principal mapping rule target links to the principal detail page and External identities explains jit_human scope', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'k8s-demo',
+          issuer_url: 'https://issuer.example.test',
+          audiences: ['https://proxy.example.test'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'rule_exp',
+          issuer_id: 'fdis_1',
+          name: 'worker-rule',
+          match_claims: { sub_exact: 'system:serviceaccount:ns:sa' },
+          mapping_mode: 'explicit_principal',
+          target_principal_id: '00000000-0000-4000-8000-000000000001',
+          jit_template: null,
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  const targetLink = screen.getByRole('link', { name: '→ alice' });
+  expect(targetLink.getAttribute('href')).toBe(
+    '/principals?selectedId=00000000-0000-4000-8000-000000000001',
+  );
+  expect(
+    screen.getByRole('button', { name: 'External identities info' }),
+  ).toBeDefined();
+  expect(
+    screen.getByText(
+      'Identities appear automatically after a user signs in via a jit_human rule. Fixed explicit_principal mappings are shown in Mapping rules above.',
+    ),
+  ).toBeDefined();
+});
+
+test('explicit_principal rule targeting a deleted or missing principal renders unavailable text without linking', () => {
+  const missingPrincipalId = '00000000-0000-4000-8000-000000000999';
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: {
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'k8s-demo',
+          issuer_url: 'https://issuer.example.test',
+          audiences: ['https://proxy.example.test'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        {
+          id: 'rule_orphan',
+          issuer_id: 'fdis_1',
+          name: 'orphan-rule',
+          match_claims: { sub_exact: 'system:serviceaccount:ns:old' },
+          mapping_mode: 'explicit_principal',
+          target_principal_id: missingPrincipalId,
+          jit_template: null,
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
+
+  renderPage();
+
+  expect(
+    screen.queryByRole('link', { name: new RegExp(missingPrincipalId) }),
+  ).toBeNull();
+  expect(
+    screen.getByText(`→ ${missingPrincipalId} (unavailable)`),
+  ).toBeDefined();
 });

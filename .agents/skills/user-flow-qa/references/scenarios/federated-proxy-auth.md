@@ -25,7 +25,7 @@ Start an isolated `cc-lb` server (disposable SQLite DB + ports, or PostgreSQL wh
 2. Assert `200 OK`, `Cache-Control: no-store`, `Pragma: no-cache`, and an Ed25519 `at+jwt` (`typ = "at+jwt"`).
 3. Send `POST /v1/messages` authenticated via `Authorization: Bearer <at+jwt>` (and `GET /api/oauth/usage`, allowed for `human` principals). Assert `200 OK` and confirm upstream never received the bearer token or ingress headers.
 4. Refresh `/federation` and navigate via the External Identities link to `/principals?selectedId=<principal_id>`.
-5. Assert the **Federated identities** card displays `(authority, subject)` and the Logs page shows `key_id = —` (`NULL`) attributed to the JIT principal.
+5. Assert the **Federation** card displays the linked external `(authority, subject)` identity and the Logs page shows `key_id = —` (`NULL`) attributed to the JIT principal.
 
 ## 3. Revision conflict (`409`), principal disable & signing key lifecycle
 
@@ -49,3 +49,9 @@ Start an isolated `cc-lb` server (disposable SQLite DB + ports, or PostgreSQL wh
 3. PATCH `a-fallback` with its current `If-Match` revision so its matcher is identical to `z-specific`. Verify the new matcher and revision in storage and the admin API, then refresh the UI and verify both rows show the same filters.
 4. Repeat the same exchange without a hint. Expect `access_denied`, no downstream token, and an exchange audit entry identifying both candidate rule IDs. Repeat with the `z-specific` rule ID as the hint and confirm it succeeds.
 5. If the test issuer also configures `proxy_header`, repeat the same before/after sequence through the trusted local edge with the mock assertion header: expect the specific principal before the PATCH and denial after it. Direct proxy authentication has no rule hint. Run each before/after request against the replica serving the admin write, where federation view updates are synchronous.
+
+## 5. `explicit_principal` visibility and bidirectional navigation (`/federation` ↔ `/principals`)
+
+1. From `/federation`, verify the `→ <principal>` target link on an `explicit_principal` mapping rule navigates to `/principals?selectedId=<principal_id>`.
+2. On `/principals?selectedId=<principal_id>`, verify the **Federation** section lists only `explicit_principal` rules targeting that principal (rule name, ID, issuer name/URL, claim summary, TTL, and `Manage in Federation` link) without rendering `Unlink` buttons on rule rows or a redundant `Enabled` badge on active rules/issuers.
+3. Disable the targeting rule (or parent issuer) via Admin API (`PATCH` with `If-Match`) and refresh `/principals`; verify the `Disabled` (or `Issuer disabled`) exception badge appears immediately. Delete the rule and verify the section transitions to `"No federation rules or linked external identities."` (unless `jit_human` external identities remain linked).

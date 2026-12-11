@@ -36,7 +36,7 @@ You can configure issuers and mapping rules through the Admin Web `/federation` 
 
 1. Open **Federation** (`/federation`) in the Admin Web UI. The page separates daily operations (`Configuration` tab) from one-time setup (`Automated setup` tab, `?tab=setup`).
    - To bootstrap via an AI agent or `curl` snippets, open the **Automated setup** tab (or click **Set up with AI agent** in the empty state), select your IdP preset and mapping mode, and copy the generated prompt or commands.
-   - To configure manually or inspect live state, stay on **Configuration** (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`), enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access), then create a mapping rule choosing `jit_human` (auto-provisions human principals on first exchange) or `explicit_principal` (binds to an existing principal), claim filters, and `token_ttl_secs` (1–3600, default `900`).
+   - To configure manually or inspect live state, stay on **Configuration** (`OIDC Issuers`, `Mapping Rules`, `External Identities`, `Signing Keys`), enter the IdP `name`, `issuer_url`, `audiences` (and `jwks_uri` for Cloudflare Access), then create a mapping rule choosing `jit_human` (auto-provisions human principals on first exchange and records `(authority, subject)` bindings under `External Identities` and the principal's **Federation** section) or `explicit_principal` (binds to an existing principal via `target_principal_id`, shown under `Mapping Rules` on `/federation` and the target principal's **Federation** section on `/principals`), claim filters, and `token_ttl_secs` (1–3600, default `900`).
 2. Follow **User onboarding in Connect** (`/connect`) from the Federation tab bar (or sidebar `Use → Connect`), select **Federation**, and copy an agent prompt or manual shell snippets pre-populated from your selected issuer and rule.
 
 ### Option B: Admin REST API (`curl`)
@@ -376,7 +376,7 @@ sub_exact = "system:serviceaccount:workloads:agent"
 audiences_any = ["cc-lb-review"]
 ```
 
-Set each container's `assertion_file` to its mounted `token` file. No `federation_rule_id` is needed: each projected token has one audience. Audience filters distinguish issued tokens; they do not isolate workloads that can obtain each other's tokens or mint both audiences for this ServiceAccount. Use separate ServiceAccounts if you need that isolation.
+Set each container's `assertion_file` to its mounted `token` file. No `federation_rule_id` is needed: each projected token has one audience. Audience filters distinguish issued tokens; they do not isolate workloads that can obtain each other's tokens or mint both audiences for this ServiceAccount. Use separate ServiceAccounts if you need that isolation. Both `build` and `review` list their targeting `explicit_principal` rule in their `/principals` **Federation** section (while `External Identities` tracks `jit_human` bindings).
 
 ### Write config safely (preserving existing profiles)
 
