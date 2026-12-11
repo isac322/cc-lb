@@ -572,9 +572,11 @@ describe('federation setupGenerators', () => {
       mappingMode: 'explicit_principal',
       proxyHeader: 'cf-access-jwt-assertion',
       fallbackSubjectClaim: 'common_name',
+      matchHint: '{"sub_exact":"svc-123.access"}',
     });
     expect(prompt).toContain('"fallback_subject_claim": "common_name"');
     expect(prompt).toContain('`fallback_subject_claim` (`"common_name"`)');
+    expect(prompt).toContain('"allow_fallback_subject": true');
 
     const snippets = buildAdminManualSnippets({
       adminUrl: 'https://admin.example.com',
@@ -582,13 +584,16 @@ describe('federation setupGenerators', () => {
       idpPreset: 'cloudflare_access',
       mappingMode: 'explicit_principal',
       fallbackSubjectClaim: 'common_name',
+      matchHint: '{"sub_exact":"svc-123.access","allow_fallback_subject":true}',
     });
     expect(snippets[0]?.code).toContain(
       '"fallback_subject_claim": "common_name"',
     );
+    expect(snippets[0]?.code).toContain('"allow_fallback_subject":true');
     expect(snippets[0]?.code).toContain('REPLACE_FALLBACK_SUBJECT_CLAIM');
     expect(snippets[1]?.code).toContain(
       'fallback_subject_claim = "common_name"',
     );
+    expect(snippets[1]?.code).toContain('allow_fallback_subject = true');
   });
 });

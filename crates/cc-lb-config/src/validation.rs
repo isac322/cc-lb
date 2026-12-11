@@ -576,6 +576,28 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
                 "token_ttl_secs must be between 1 and 3600",
             ));
         }
+        if rule.match_claims.allow_fallback_subject {
+            if !matches!(
+                rule.mapping_mode,
+                crate::types::FederationMappingModeConfig::ExplicitPrincipal
+            ) {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.allow_fallback_subject"),
+                    "allow_fallback_subject requires mapping_mode = explicit_principal",
+                ));
+            }
+            if rule
+                .match_claims
+                .sub_exact
+                .as_deref()
+                .is_none_or(|sub| sub.trim().is_empty())
+            {
+                return Err(ValidationError::new(
+                    format!("{prefix}.match_claims.allow_fallback_subject"),
+                    "allow_fallback_subject requires non-empty sub_exact",
+                ));
+            }
+        }
         match rule.mapping_mode {
             crate::types::FederationMappingModeConfig::ExplicitPrincipal => {
                 if rule.target_principal_id.is_none() && rule.target_principal_name.is_none() {

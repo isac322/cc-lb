@@ -1823,7 +1823,8 @@ enum RuleSelection<'a> {
 
 fn rule_accepts_claims(rule: &FederationRuleRecord, claims: &VerifiedOidcClaims) -> bool {
     if claims.used_fallback_subject
-        && (rule.mapping_mode != FederationMappingMode::ExplicitPrincipal
+        && (!rule.match_claims.allow_fallback_subject
+            || rule.mapping_mode != FederationMappingMode::ExplicitPrincipal
             || rule.match_claims.sub_exact.is_none())
     {
         return false;
@@ -1896,6 +1897,7 @@ fn match_claims_narrower(b: &FederationMatchClaims, a: &FederationMatchClaims) -
                 .is_some_and(|s| s.starts_with(prefix))
         })
         && (!requires_verified_email(a) || requires_verified_email(b))
+        && (a.allow_fallback_subject || !b.allow_fallback_subject)
         && a.email.as_deref().is_none_or(|email| {
             b.email
                 .as_deref()
@@ -2233,46 +2235,86 @@ mod tests {
     }
 
     #[test]
-    fn fallback_subject_only_matches_explicit_principal_sub_exact() {
-        let mut claims = sample_claims();
-        claims.used_fallback_subject = true;
+    fn fallback_subject_requires_explicit_rule_opt_in_and_isolates_primary_rules() {
+        let mut fallback_claims = sample_claims();
+        fallback_claims.used_fallback_subject = true;
+        let primary_claims = sample_claims();
+
         let mut jit_exact = rule(
             "jit",
             FederationMatchClaims {
                 sub_exact: Some("user-123".into()),
+                allow_fallback_subject: true,
                 ..Default::default()
             },
         );
         jit_exact.mapping_mode = FederationMappingMode::JitHuman;
+
         let explicit_prefix = rule(
             "prefix",
             FederationMatchClaims {
                 sub_prefix: Some("user-".into()),
+                allow_fallback_subject: true,
                 ..Default::default()
             },
         );
-        let explicit_exact = rule(
-            "exact",
+
+        let primary_only_exact = rule(
+            "primary-exact",
             FederationMatchClaims {
                 sub_exact: Some("user-123".into()),
+                allow_fallback_subject: false,
                 ..Default::default()
             },
         );
+
+        let fallback_exact = rule(
+            "fallback-exact",
+            FederationMatchClaims {
+                sub_exact: Some("user-123".into()),
+                allow_fallback_subject: true,
+                ..Default::default()
+            },
+        );
+
+        // Collision guard: enabling fallback on an issuer must not allow an empty-sub fallback
+        // token whose fallback claim matches an existing primary sub_exact rule.
         assert!(matches!(
             select_matching_rule_with_hint(
-                &[jit_exact.clone(), explicit_prefix.clone()],
-                &claims,
+                &[
+                    jit_exact.clone(),
+                    explicit_prefix.clone(),
+                    primary_only_exact.clone()
+                ],
+                &fallback_claims,
                 None
             ),
             RuleSelection::NoMatch
         ));
+
+        // When both a primary-only rule and a fallback-capable rule exist for the same sub_exact,
+        // fallback tokens select only the opted-in rule while primary tokens prefer the narrower
+        // primary-only rule without ambiguity.
         assert!(matches!(
             select_matching_rule_with_hint(
-                &[jit_exact, explicit_prefix, explicit_exact],
-                &claims,
+                &[
+                    jit_exact,
+                    explicit_prefix,
+                    primary_only_exact.clone(),
+                    fallback_exact.clone(),
+                ],
+                &fallback_claims,
                 None
             ),
-            RuleSelection::Selected(r) if r.id == "exact"
+            RuleSelection::Selected(r) if r.id == "fallback-exact"
+        ));
+        assert!(matches!(
+            select_matching_rule_with_hint(
+                &[primary_only_exact, fallback_exact],
+                &primary_claims,
+                None
+            ),
+            RuleSelection::Selected(r) if r.id == "primary-exact"
         ));
     }
 

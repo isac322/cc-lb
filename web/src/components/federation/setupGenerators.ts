@@ -75,6 +75,7 @@ const ALLOWED_MATCH_CLAIM_KEYS = new Set([
   ...LIST_MATCH_KEYS,
   'exact_claims',
   'allow_unverified_email',
+  'allow_fallback_subject',
 ]);
 
 const STRING_MATCH_KEYS = [
@@ -655,6 +656,19 @@ export function parseAndValidateMatchClaims(
     normalized.allow_unverified_email = obj.allow_unverified_email;
   }
 
+  if (
+    'allow_fallback_subject' in obj &&
+    obj.allow_fallback_subject !== undefined
+  ) {
+    if (typeof obj.allow_fallback_subject !== 'boolean') {
+      return {
+        claims: {},
+        error: 'Claim filter "allow_fallback_subject" must be true or false.',
+      };
+    }
+    normalized.allow_fallback_subject = obj.allow_fallback_subject;
+  }
+
   if (!hasConstraint && !allowUnrestricted) {
     return {
       claims: {},
@@ -673,6 +687,7 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   const email = claims.email;
   const emailDomain = claims.email_domain;
   const allowUnverified = claims.allow_unverified_email;
+  const allowFallbackSubject = claims.allow_fallback_subject;
   const exactClaims = claims.exact_claims;
 
   if (typeof subExact === 'string' && subExact) {
@@ -697,6 +712,9 @@ function buildTomlMatchClaimsLines(claims: Record<string, unknown>): string[] {
   }
   if (typeof allowUnverified === 'boolean') {
     lines.push(`allow_unverified_email = ${allowUnverified}`);
+  }
+  if (typeof allowFallbackSubject === 'boolean' && allowFallbackSubject) {
+    lines.push(`allow_fallback_subject = true`);
   }
   if (
     exactClaims &&
@@ -940,11 +958,15 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     enabled: true,
   };
 
-  const { claims: matchClaims } = parseAndValidateMatchClaims(
+  const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
     input.idpPreset,
     input.allowUnrestricted,
   );
+  const matchClaims =
+    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
+      ? { ...parsedMatchClaims, allow_fallback_subject: true }
+      : parsedMatchClaims;
   const mappingPayload =
     input.mappingMode === 'jit_human'
       ? {
@@ -988,7 +1010,7 @@ export function buildAdminSetupPrompt(input: AdminSetupInput): string {
     '```json',
     JSON.stringify(issuerPayload, null, 2),
     '```',
-    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision):`,
+    `3. Verify step 2 produced a non-empty \`issuer_id\`, then create the mapping rule via \`POST ${adminUrl}/admin/v1/federation/rules\` (or update an existing rule on that exact issuer with \`PATCH ${adminUrl}/admin/v1/federation/rules/{id}\` and revision${fallbackSubjectClaim ? '; fallback-subject tokens require `mapping_mode: "explicit_principal"` with `match_claims.sub_exact` and `match_claims.allow_fallback_subject: true`' : ''}):`,
     '```json',
     JSON.stringify(mappingPayload, null, 2),
     '```',
@@ -1394,7 +1416,7 @@ export function buildAdminManualSnippets(
     .filter(Boolean);
   const audiences =
     parsedAudiences.length > 0 ? parsedAudiences : [preset.audienceExample];
-  const { claims: matchClaims } = parseAndValidateMatchClaims(
+  const { claims: parsedMatchClaims } = parseAndValidateMatchClaims(
     input.matchHint,
     input.idpPreset,
     input.allowUnrestricted,
@@ -1405,6 +1427,10 @@ export function buildAdminManualSnippets(
   const fallbackSubjectClaim = normalizeAndValidateFallbackSubjectClaim(
     input.fallbackSubjectClaim,
   ).value;
+  const matchClaims =
+    fallbackSubjectClaim && input.mappingMode === 'explicit_principal'
+      ? { ...parsedMatchClaims, allow_fallback_subject: true }
+      : parsedMatchClaims;
   const issuerPayload = {
     name: issuerName,
     issuer_url: issuerUrl,

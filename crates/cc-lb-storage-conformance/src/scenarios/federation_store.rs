@@ -326,6 +326,97 @@ where
         ensure!(storage.delete_federation_rule(&rule.id, 1).await?);
         ensure!(!storage.delete_federation_rule(&rule.id, 1).await?);
 
+        let bad_fallback_jit = storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some("bad-fallback-jit".to_owned()),
+                    issuer_id: issuer.id.clone(),
+                    name: "bad-fallback-jit".to_owned(),
+                    match_claims: FederationMatchClaims {
+                        sub_exact: Some("svc-123.access".to_owned()),
+                        allow_fallback_subject: true,
+                        ..Default::default()
+                    },
+                    mapping_mode: FederationMappingMode::JitHuman,
+                    target_principal_id: None,
+                    jit_template: Some(FederationJitTemplate::default()),
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                BASE_TS + 15,
+            )
+            .await;
+        ensure!(
+            matches!(bad_fallback_jit, Err(StorageError::InvalidInput { .. })),
+            "expected InvalidInput when allow_fallback_subject is used with jit_human: {bad_fallback_jit:?}"
+        );
+
+        let bad_fallback_no_sub = storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some("bad-fallback-no-sub".to_owned()),
+                    issuer_id: issuer.id.clone(),
+                    name: "bad-fallback-no-sub".to_owned(),
+                    match_claims: FederationMatchClaims {
+                        allow_fallback_subject: true,
+                        ..Default::default()
+                    },
+                    mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                    target_principal_id: Some(target.id),
+                    jit_template: None,
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                BASE_TS + 16,
+            )
+            .await;
+        ensure!(
+            matches!(bad_fallback_no_sub, Err(StorageError::InvalidInput { .. })),
+            "expected InvalidInput when allow_fallback_subject lacks sub_exact: {bad_fallback_no_sub:?}"
+        );
+
+        let ok_fallback_rule = storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some("ok-fallback-rule".to_owned()),
+                    issuer_id: issuer.id.clone(),
+                    name: "ok-fallback-rule".to_owned(),
+                    match_claims: FederationMatchClaims {
+                        sub_exact: Some("svc-123.access".to_owned()),
+                        allow_fallback_subject: true,
+                        ..Default::default()
+                    },
+                    mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                    target_principal_id: Some(target.id),
+                    jit_template: None,
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                BASE_TS + 17,
+            )
+            .await?;
+        ensure!(ok_fallback_rule.match_claims.allow_fallback_subject);
+        let patched_fallback = storage
+            .update_federation_rule(
+                &ok_fallback_rule.id,
+                0,
+                FederationRuleUpdate {
+                    match_claims_patch: Some(cc_lb_storage_api::FederationMatchClaimsPatch {
+                        allow_fallback_subject: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                BASE_TS + 18,
+            )
+            .await?
+            .expect("fallback rule updated");
+        ensure!(!patched_fallback.match_claims.allow_fallback_subject);
+        ensure!(storage.delete_federation_rule(&ok_fallback_rule.id, 1).await?);
+
         ensure!(storage.delete_federation_issuer(&issuer.id, 3).await?);
         ensure!(storage.list_federation_issuers().await?.is_empty());
 

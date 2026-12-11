@@ -97,6 +97,74 @@ audiences = ["ci"]
 }
 
 #[test]
+fn federation_rule_allow_fallback_subject_requires_explicit_principal_and_sub_exact() {
+    let (_dir_ok, ok_path) = crate::common::temp_config(
+        r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{"keys":[]}'
+fallback_subject_claim = "common_name"
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "svc-rule"
+mapping_mode = "explicit_principal"
+target_principal_name = "svc-principal"
+match_claims = { sub_exact = "svc-123.access", allow_fallback_subject = true }
+"#,
+    );
+    assert!(Config::load(&ok_path).is_ok());
+
+    let (_dir_jit, jit_path) = crate::common::temp_config(
+        r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{"keys":[]}'
+fallback_subject_claim = "common_name"
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "bad-jit"
+mapping_mode = "jit_human"
+jit_template = {}
+match_claims = { sub_exact = "svc-123.access", allow_fallback_subject = true }
+"#,
+    );
+    let jit_err = Config::load(&jit_path).unwrap_err().to_string();
+    assert!(jit_err.contains("allow_fallback_subject"), "{jit_err}");
+
+    let (_dir_no_sub, no_sub_path) = crate::common::temp_config(
+        r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{"keys":[]}'
+fallback_subject_claim = "common_name"
+audiences = ["ci"]
+
+[[federation.rules]]
+issuer_id = "issuer-name"
+name = "bad-no-sub"
+mapping_mode = "explicit_principal"
+target_principal_name = "svc-principal"
+match_claims = { sub_exact = "   ", allow_fallback_subject = true }
+"#,
+    );
+    let no_sub_err = Config::load(&no_sub_path).unwrap_err().to_string();
+    assert!(
+        no_sub_err.contains("allow_fallback_subject"),
+        "{no_sub_err}"
+    );
+}
+
+#[test]
 fn missing_tls_files_fail_with_field_path() {
     let (_dir, path) = crate::common::temp_config(
         r#"[listener.tls]

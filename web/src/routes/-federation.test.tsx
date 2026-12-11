@@ -1436,3 +1436,140 @@ test('explicit_principal rule targeting a deleted or missing principal renders u
     screen.getByText(`→ ${missingPrincipalId} (unavailable)`),
   ).toBeDefined();
 });
+
+test('gates Allow fallback subject claim behind explicit_principal + sub_exact and renders fallback sub badge', async () => {
+  const createRuleMutate = vi.fn().mockResolvedValue({
+    id: 'rule_fallback',
+    issuer_id: 'fdis_cf',
+    name: 'homelab-svc',
+    match_claims: {
+      sub_exact: 'svc-123.access',
+      allow_fallback_subject: true,
+    },
+    mapping_mode: 'explicit_principal',
+    target_principal_id: 'prin_1',
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+  vi.mocked(queries.useCreateFederationRule).mockReturnValue({
+    mutateAsync: createRuleMutate,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_cf',
+          name: 'cloudflare-access',
+          issuer_url: 'https://team.cloudflareaccess.com',
+          proxy_header: 'cf-access-jwt-assertion',
+          fallback_subject_claim: 'common_name',
+          audiences: ['aud-1'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.usePrincipals).mockReturnValue(
+    successQuery({
+      principals: [
+        {
+          id: 'prin_1',
+          name: 'homelab-k3s',
+          kind: 'machine',
+          enabled: true,
+          revision: 0,
+          allowed_models: [],
+          allowed_upstreams: [],
+          default_limits: [],
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({
+      rules: [
+        {
+          id: 'rule_existing',
+          issuer_id: 'fdis_cf',
+          name: 'existing-svc',
+          match_claims: {
+            sub_exact: 'existing-svc.access',
+            allow_fallback_subject: true,
+          },
+          mapping_mode: 'explicit_principal',
+          target_principal_id: 'prin_1',
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+  expect(screen.getByText('fallback sub')).toBeDefined();
+
+  const user = userEvent.setup();
+  await user.click(screen.getByRole('button', { name: 'Add rule' }));
+  fireEvent.change(screen.getByLabelText('Rule name'), {
+    target: { value: 'homelab-svc' },
+  });
+
+  // Disabled under default jit_human mode.
+  const fallbackSwitch = screen.getByRole('checkbox', {
+    name: /Allow fallback subject claim/,
+  }) as HTMLInputElement;
+  expect(fallbackSwitch.disabled).toBe(true);
+  expect(fallbackSwitch.checked).toBe(false);
+
+  // Switch to explicit_principal -> switch unlocks.
+  const modeTrigger = document.getElementById('fed-rule-mode');
+  expect(modeTrigger).not.toBeNull();
+  await user.click(modeTrigger as HTMLElement);
+  await user.click(
+    await screen.findByRole('option', {
+      name: 'explicit_principal (fixed target)',
+    }),
+  );
+  expect(fallbackSwitch.disabled).toBe(false);
+
+  // Enabling without sub_exact shows inline error and blocks submit.
+  await user.click(fallbackSwitch);
+  expect(fallbackSwitch.checked).toBe(true);
+  await user.click(screen.getByRole('button', { name: 'Create rule' }));
+  expect(
+    screen.getByText('Allow fallback subject claim requires sub exact.'),
+  ).toBeDefined();
+  expect(createRuleMutate).not.toHaveBeenCalled();
+
+  // Supplying sub_exact allows submission with allow_fallback_subject: true.
+  fireEvent.change(screen.getByLabelText('sub exact'), {
+    target: { value: 'svc-123.access' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Create rule' }));
+  await waitFor(() => {
+    expect(createRuleMutate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        name: 'homelab-svc',
+        mapping_mode: 'explicit_principal',
+        target_principal_id: 'prin_1',
+        match_claims: expect.objectContaining({
+          sub_exact: 'svc-123.access',
+          allow_fallback_subject: true,
+        }),
+      }),
+    );
+  });
+});

@@ -157,18 +157,37 @@ export function FederationSetupPanel({
     const headerErr = normalizeAndValidateProxyHeader(proxyHeader).error;
     if (headerErr) return headerErr;
 
-    const fallbackSubErr =
-      normalizeAndValidateFallbackSubjectClaim(fallbackSubjectClaim).error;
-    if (fallbackSubErr) return fallbackSubErr;
+    const fallbackSub =
+      normalizeAndValidateFallbackSubjectClaim(fallbackSubjectClaim);
+    if (fallbackSub.error) return fallbackSub.error;
 
-    return parseAndValidateMatchClaims(matchHint, idpPreset, allowUnrestricted)
-      .error;
+    const matchParsed = parseAndValidateMatchClaims(
+      matchHint,
+      idpPreset,
+      allowUnrestricted,
+    );
+    if (matchParsed.error) return matchParsed.error;
+
+    if (
+      fallbackSub.value ||
+      matchParsed.claims.allow_fallback_subject === true
+    ) {
+      if (mappingMode !== 'explicit_principal') {
+        return 'Fallback subject claim requires mapping mode "explicit_principal" (jit_human rejects fallback-subject tokens).';
+      }
+      if (!matchParsed.claims.sub_exact) {
+        return 'Fallback subject claim requires a "sub_exact" filter in Claim match JSON (e.g. {"sub_exact": "<client_id>.access", "allow_fallback_subject": true}).';
+      }
+    }
+
+    return null;
   }, [
     proxyUrl,
     adminUrl,
     customIssuerUrl,
     proxyHeader,
     fallbackSubjectClaim,
+    mappingMode,
     matchHint,
     idpPreset,
     allowUnrestricted,
@@ -351,7 +370,7 @@ export function FederationSetupPanel({
 
                 <Field
                   label="Fallback subject claim (optional)"
-                  labelHelp="Claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Matches explicit_principal sub_exact rules only."
+                  labelHelp="Claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Requires explicit_principal with sub_exact and allow_fallback_subject enabled."
                 >
                   <input
                     type="text"

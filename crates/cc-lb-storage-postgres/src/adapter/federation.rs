@@ -263,6 +263,7 @@ impl FederationStore for PostgresStorage {
     ) -> StorageResult<FederationRuleRecord> {
         validate_federation_rule_fields(
             &input.name,
+            &input.match_claims,
             input.mapping_mode,
             input.target_principal_id,
             input.jit_template.as_ref(),
@@ -385,6 +386,7 @@ impl FederationStore for PostgresStorage {
 
         validate_federation_rule_fields(
             &name,
+            &match_claims,
             mapping_mode,
             target_principal_id,
             jit_template.as_ref(),

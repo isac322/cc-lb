@@ -310,6 +310,7 @@ fn convert_match_claims(cfg: &FederationMatchClaimsConfig) -> FederationMatchCla
         audiences_any: cfg.audiences_any.clone(),
         exact_claims: cfg.exact_claims.clone(),
         allow_unverified_email: cfg.allow_unverified_email,
+        allow_fallback_subject: cfg.allow_fallback_subject,
     }
 }
 

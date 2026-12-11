@@ -1077,6 +1077,8 @@ pub struct FederationMatchClaimsConfig {
     pub exact_claims: BTreeMap<String, String>,
     #[serde(default)]
     pub allow_unverified_email: bool,
+    #[serde(default)]
+    pub allow_fallback_subject: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

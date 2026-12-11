@@ -96,6 +96,8 @@ pub struct FederationMatchClaims {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub exact_claims: BTreeMap<String, String>,
     pub allow_unverified_email: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_fallback_subject: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,6 +199,8 @@ pub struct FederationMatchClaimsPatch {
     pub exact_claims: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_unverified_email: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_fallback_subject: Option<bool>,
 }
 
 impl FederationMatchClaims {
@@ -253,6 +257,9 @@ impl FederationMatchClaims {
         }
         if let Some(allow_unverified_email) = patch.allow_unverified_email {
             self.allow_unverified_email = allow_unverified_email;
+        }
+        if let Some(allow_fallback_subject) = patch.allow_fallback_subject {
+            self.allow_fallback_subject = allow_fallback_subject;
         }
         self
     }
@@ -535,6 +542,7 @@ pub fn validate_federation_issuer_fields(
 
 pub fn validate_federation_rule_fields(
     name: &str,
+    match_claims: &FederationMatchClaims,
     mapping_mode: FederationMappingMode,
     target_principal_id: Option<Uuid>,
     jit_template: Option<&FederationJitTemplate>,
@@ -542,6 +550,25 @@ pub fn validate_federation_rule_fields(
 ) -> StorageResult<()> {
     validate_identifier("federation_rule.name", name)?;
     validate_federation_ttl(token_ttl_secs)?;
+    if match_claims.allow_fallback_subject {
+        if mapping_mode != FederationMappingMode::ExplicitPrincipal {
+            return Err(StorageError::InvalidInput {
+                field: "federation_rule.match_claims.allow_fallback_subject".to_owned(),
+                reason: "allow_fallback_subject requires mapping_mode = explicit_principal"
+                    .to_owned(),
+            });
+        }
+        if match_claims
+            .sub_exact
+            .as_deref()
+            .is_none_or(|sub| sub.trim().is_empty())
+        {
+            return Err(StorageError::InvalidInput {
+                field: "federation_rule.match_claims.allow_fallback_subject".to_owned(),
+                reason: "allow_fallback_subject requires non-empty sub_exact".to_owned(),
+            });
+        }
+    }
     match mapping_mode {
         FederationMappingMode::ExplicitPrincipal => {
             if target_principal_id.is_none() {

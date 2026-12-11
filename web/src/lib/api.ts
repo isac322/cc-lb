@@ -2012,6 +2012,7 @@ export interface FederationMatchClaims {
   audiences_any?: string[];
   exact_claims?: Record<string, string>;
   allow_unverified_email?: boolean;
+  allow_fallback_subject?: boolean;
 }
 
 export interface FederationJitLimit {

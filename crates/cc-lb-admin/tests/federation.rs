@@ -368,6 +368,55 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert!(body.to_string().contains("used by a federation rule"));
 
+    // 3b. allow_fallback_subject requires explicit_principal + non-empty sub_exact
+    for bad_rule in [
+        json!({
+            "id": "bad-fallback-jit",
+            "issuer_id": "patch-issuer",
+            "name": "bad-fallback-jit",
+            "match_claims": { "sub_exact": "svc-1.access", "allow_fallback_subject": true },
+            "mapping_mode": "jit_human",
+            "jit_template": { "name_source": "sub" },
+            "token_ttl_secs": 900,
+            "enabled": true
+        }),
+        json!({
+            "id": "bad-fallback-no-sub",
+            "issuer_id": "patch-issuer",
+            "name": "bad-fallback-no-sub",
+            "match_claims": { "allow_fallback_subject": true },
+            "mapping_mode": "explicit_principal",
+            "target_principal_id": principal_id,
+            "token_ttl_secs": 900,
+            "enabled": true
+        }),
+    ] {
+        let (bad_status, _, bad_body) = server
+            .client
+            .post_json("/admin/v1/federation/rules", bad_rule)
+            .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST, "{bad_body}");
+    }
+
+    let (ok_fb_status, _, ok_fb_rule) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/rules",
+            json!({
+                "id": "ok-fallback-rule",
+                "issuer_id": "patch-issuer",
+                "name": "ok-fallback-rule",
+                "match_claims": { "sub_exact": "svc-1.access", "allow_fallback_subject": true },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": principal_id,
+                "token_ttl_secs": 900,
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(ok_fb_status, StatusCode::CREATED, "{ok_fb_rule}");
+    assert_eq!(ok_fb_rule["match_claims"]["allow_fallback_subject"], true);
+
     // 8. Audit events recorded for federation mutations
     let audits = server
         .storage

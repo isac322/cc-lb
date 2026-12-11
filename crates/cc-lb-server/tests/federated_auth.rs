@@ -3177,6 +3177,22 @@ async fn fallback_subject_claim_service_token_e2e_and_fail_closed_invariants() {
         .unwrap()
         .to_owned();
 
+    let primary_principal_resp = client
+        .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "alice-primary-principal",
+            "kind": "machine",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(primary_principal_resp.status(), 201);
+    let primary_principal_id = primary_principal_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
     let idp = MockOidcIdp::new("cf-kid-1", "https://team.cloudflareaccess.com");
 
     // 1. Start with fallback_subject_claim omitted (None -> fail-closed) and proxy_header enabled.
@@ -3279,6 +3295,31 @@ async fn fallback_subject_claim_service_token_e2e_and_fail_closed_invariants() {
             .status(),
         201
     );
+    // Existing explicit_principal + sub_exact rule without allow_fallback_subject (default false)
+    // must keep matching primary `sub` tokens but must NEVER accept fallback-subject tokens.
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-primary-alice",
+                "issuer_id": "cf-access",
+                "name": "02b-cf-primary-alice",
+                "match_claims": { "sub_exact": "alice-primary" },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": primary_principal_id,
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
 
     let service_token_jwt = idp.sign_assertion(json!({
         "iss": idp.issuer,
@@ -3349,8 +3390,56 @@ async fn fallback_subject_claim_service_token_e2e_and_fail_closed_invariants() {
         .unwrap();
     assert_eq!(denied_no_exact_hdr.status(), 403);
 
-    // 3. Add explicit_principal rule with sub_exact -> both RFC 7523 exchange and proxy_header succeed,
-    //    and cf-access-jwt-assertion is stripped upstream.
+    // 2b. Collision check: an empty-sub fallback token whose common_name matches an existing
+    //     primary `sub_exact` rule (`alice-primary`, allow_fallback_subject = false) is REJECTED
+    //     on both exchange and proxy_header paths, whereas a real primary `sub` token succeeds.
+    let colliding_fallback_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "",
+        "common_name": "alice-primary",
+        "type": "app",
+        "exp": now + 600,
+        "iat": now,
+    }));
+    let denied_colliding_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &colliding_fallback_jwt,
+    )
+    .await;
+    assert_eq!(denied_colliding_ex.status(), 403);
+
+    let denied_colliding_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &colliding_fallback_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_colliding_hdr.status(), 403);
+
+    let real_primary_alice_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "alice-primary",
+        "exp": now + 600,
+        "iat": now,
+    }));
+    let ok_primary_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &real_primary_alice_jwt,
+    )
+    .await;
+    assert_eq!(ok_primary_ex.status(), 200);
+
+    // 3. Add explicit_principal rule with sub_exact AND allow_fallback_subject: true ->
+    //    both RFC 7523 exchange and proxy_header succeed, and cf-access-jwt-assertion is stripped upstream.
     assert_eq!(
         client
             .post(format!(
@@ -3362,7 +3451,10 @@ async fn fallback_subject_claim_service_token_e2e_and_fail_closed_invariants() {
                 "id": "cf-svc-exact",
                 "issuer_id": "cf-access",
                 "name": "03-cf-svc-exact",
-                "match_claims": { "sub_exact": "svc-123.access" },
+                "match_claims": {
+                    "sub_exact": "svc-123.access",
+                    "allow_fallback_subject": true,
+                },
                 "mapping_mode": "explicit_principal",
                 "target_principal_id": svc_principal_id,
                 "token_ttl_secs": 900,
