@@ -414,16 +414,17 @@ describe('RequestEventsTable', () => {
     ].findIndex((th) => th.textContent === 'Kind');
     const kindCol = container.querySelectorAll('colgroup col')[kindColumnIndex];
     const kindWidth = kindCol?.getAttribute('style') ?? '';
-    expect(kindWidth).toContain('4rem');
+    expect(kindWidth).toContain('3.5rem');
     const shareMatch = /\* (0\.\d+)/.exec(kindWidth);
     const tableStyle =
       container.querySelector('table')?.getAttribute('style') ?? '';
-    expect(tableStyle).toContain('--events-desktop-w: 71.5rem');
+    expect(tableStyle).toContain('--events-min-w: 43.25rem');
+    expect(tableStyle).toContain('--events-desktop-w: 64.25rem');
     const tabletSpanMatch = /--events-tablet-span:\s*([\d.]+)rem/.exec(
       tableStyle,
     );
     expect(
-      4 + Number(tabletSpanMatch?.[1]) * Number(shareMatch?.[1]),
+      3.5 + Number(tabletSpanMatch?.[1]) * Number(shareMatch?.[1]),
     ).toBeCloseTo(4.75, 5);
     const unclassifiedRow = container.querySelectorAll('tbody > tr')[1];
     expect(
@@ -1566,6 +1567,56 @@ describe('RequestEventsTable', () => {
       expect(screen.queryByText('priority')).toBeNull();
       expect(screen.queryByText('standard')).toBeNull();
       expect(screen.queryByText('batch')).toBeNull();
+    });
+  });
+
+  describe('Responsive table floor and Cost cell edge padding', () => {
+    it('keeps min-w at the 43.25rem card threshold for 9-col and 10-col layouts without *:pr-0! on Cost', () => {
+      const event: RequestEventWithPhase = {
+        event_id: 'evt_floor',
+        request_id: 'req_floor',
+        ts: 1718553120,
+        ts_ms: 1718553120000,
+        status: 200,
+        duration_ms: 100,
+        cost_usd_micros: 4_000,
+        _phase: 'final',
+      };
+
+      const { container, rerender } = render(
+        <RequestEventsTable
+          events={[event]}
+          principalNameMap={principalNameMap}
+        />,
+      );
+
+      const tenColStyle =
+        container.querySelector('table')?.getAttribute('style') ?? '';
+      expect(tenColStyle).toContain('--events-min-w: 43.25rem');
+      expect(tenColStyle).toContain('--events-desktop-w: 64.25rem');
+      const tenColCostTd = container.querySelector('tbody tr td:last-child');
+      expect(tenColCostTd?.className.split(/\s+/)).not.toContain('*:pr-0!');
+      expect(tenColCostTd?.className.split(/\s+/)).toContain(
+        '@min-[43.25rem]/events:p-0!',
+      );
+
+      rerender(
+        <RequestEventsTable
+          events={[event]}
+          principalNameMap={principalNameMap}
+          columns={{ principal: false }}
+        />,
+      );
+
+      const nineColStyle =
+        container.querySelector('table')?.getAttribute('style') ?? '';
+      expect(nineColStyle).toContain('--events-min-w: 43.25rem');
+      expect(nineColStyle).toContain('--events-desktop-w: 57.5rem');
+      const nineColCostTd = container.querySelector('tbody tr td:last-child');
+      expect(nineColCostTd?.className.split(/\s+/)).not.toContain('*:pr-0!');
+      expect(nineColCostTd?.className.split(/\s+/)).toContain(
+        '@min-[57.5rem]/events:last:*:pr-4',
+      );
     });
   });
 });

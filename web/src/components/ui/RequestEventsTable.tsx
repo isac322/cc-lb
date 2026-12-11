@@ -49,7 +49,7 @@ const RESERVED_ROW_REM = 2.5;
  * Layout follows the table's own wrapper (`@container/events`), not the
  * viewport, so every callsite gets the same rule:
  *
- * - Below 42rem (phones and narrow split panes) each row is a three-line
+ * - Below 43.25rem (phones and narrow split panes) each row is a three-line
  *   session-and-cache-efficiency card (M4) on a seven-track grid
  *   (`auto / auto / auto / 1fr / auto / auto / auto`):
  *   line 1 holds the session chip, request kind, model, relative time and
@@ -57,16 +57,25 @@ const RESERVED_ROW_REM = 2.5;
  *   latency and cost on the right; line 3 spans the full card width with
  *   `in → out tokens`, `N% cache hit`, and the full-width token composition
  *   bar. Cells keep their DOM order and are only placed on the grid.
- * - From 42rem (tablets in portrait or landscape, and desktops) it is a
- *   `table-fixed` table sized by its `<colgroup>`, so no column width depends
- *   on row content. Each column starts at its compact `rem` minimum (61rem
- *   with both entities, 53rem with one), ramps smoothly to its desktop
- *   baseline (`remDesktop`, 71.5rem with both entities and 63.5rem with one) where
- *   fixed metric and timestamp columns (`Tokens` 12rem, `Latency` 5.25rem,
- *   `Cost` 5.75rem, `Timestamp` 5rem, `Status` 3.5rem, `Kind` 4.75rem) cap,
- *   and splits any width above the desktop baseline among `Session`,
- *   `Principal`, `Upstream` and `Model`. Between 42rem and 66rem cell
- *   horizontal padding tightens so all ten columns fit comfortably.
+ * - From 43.25rem (tablets, split panes wide enough for table mode, and
+ *   desktops) it is a `table-fixed` table sized by its `<colgroup>`, so no
+ *   column width depends on row content. Both 10-column (both entities) and
+ *   9-column (single entity) layouts have a 43.25rem floor so switching out of
+ *   card mode never overflows the container (`table.scrollWidth <= containerWidth`).
+ *   - 10-column tables step through three disjoint tiers:
+ *     - 43.25rem–52rem: ultra-compact 12px (`text-caption`) with tight cell
+ *       insets, 5.5rem `Tokens` ("hit" omitted), and 4.75rem `Cost`.
+ *     - 52rem–64.25rem: compact 14px (`text-body`) with 7.5rem `Tokens` ("hit"
+ *       omitted) and 5.875rem `Cost`.
+ *     - ≥ 64.25rem: full desktop 14px with 11.25rem `Tokens` ("hit" shown),
+ *       6.75rem `Cost`, and extra width split among `Session`, `Principal`,
+ *       `Upstream`, and `Model`.
+ *   - 9-column tables step through two disjoint tiers:
+ *     - 43.25rem–57.5rem: compact 14px with 7.375rem `Tokens` ("hit" omitted)
+ *       and 5.875rem `Cost`.
+ *     - ≥ 57.5rem: full desktop 14px with 11.25rem `Tokens` ("hit" shown) and
+ *       6.75rem `Cost` so split panes on `/principals` and `/upstreams` reach
+ *       desktop mode.
  */
 type ColumnKey =
   | 'time'
@@ -82,9 +91,11 @@ type ColumnKey =
 
 interface Column {
   label: string;
-  /** Compact tablet minimum width in rem; null = Session, which takes the remainder. */
+  /** Minimum width in rem at 43.25rem (10-col); null = Session, which takes the remainder. */
   rem: number | null;
-  /** Desktop baseline width in rem (reached at 71.5rem / 63.5rem). */
+  /** Minimum width in rem at 43.25rem (9-col); falls back to `rem`. */
+  rem9?: number;
+  /** Desktop baseline width in rem (reached at 64.25rem for 10-col / 57.5rem for 9-col). */
   remDesktop: number;
   /**
    * Share of the width above the desktop baseline (`--events-desktop-w`).
@@ -92,93 +103,100 @@ interface Column {
    */
   grow?: number;
   numeric?: boolean;
-  /** Card placement, every class prefixed `@max-[42rem]/events:`. */
+  /** Card placement, every class prefixed `@max-[43.25rem]/events:`. */
   card: string;
   /** Card placement when both principal and upstream are shown. */
   cardBoth?: string;
 }
 
-/** Session never shrinks below this in the compact tablet table. */
-const SESSION_FLOOR_REM = 4.125;
+/** Session never shrinks below these floors at the 43.25rem table threshold. */
+const SESSION_FLOOR_REM_10 = 2.75;
+const SESSION_FLOOR_REM_9 = 3.125;
 /** Session baseline width at the desktop threshold before desktop slack. */
-const SESSION_DESKTOP_REM = 6.5;
+const SESSION_DESKTOP_REM = 4.25;
 
-// Tablet tables keep readable identity columns and scroll within their panel
-// when all columns cannot fit. Numeric columns retain their compact budgets.
-// Below 42rem rows stack into the existing three-line mobile cards.
 const COLUMNS = {
   time: {
     label: 'Timestamp',
-    rem: 4.5,
-    remDesktop: 5,
-    card: '@max-[42rem]/events:row-start-1 @max-[42rem]/events:col-start-6 @max-[42rem]/events:justify-self-end @max-[42rem]/events:text-caption @max-[42rem]/events:text-text-faint',
+    rem: 4.625,
+    rem9: 5.125,
+    remDesktop: 5.75,
+    card: '@max-[43.25rem]/events:row-start-1 @max-[43.25rem]/events:col-start-6 @max-[43.25rem]/events:justify-self-end @max-[43.25rem]/events:text-caption @max-[43.25rem]/events:text-text-faint',
   },
   principal: {
     label: 'Principal',
-    rem: 8,
-    remDesktop: 8,
-    grow: 1.5,
-    card: '@max-[42rem]/events:row-start-2 @max-[42rem]/events:col-start-1 @max-[42rem]/events:col-span-4 @max-[42rem]/events:font-medium @max-[42rem]/events:text-text',
+    rem: 4.75,
+    rem9: 5,
+    remDesktop: 6.75,
+    grow: 1.6,
+    card: '@max-[43.25rem]/events:row-start-2 @max-[43.25rem]/events:col-start-1 @max-[43.25rem]/events:col-span-4 @max-[43.25rem]/events:font-medium @max-[43.25rem]/events:text-text',
     cardBoth:
-      '@max-[42rem]/events:row-start-2 @max-[42rem]/events:col-start-1 @max-[42rem]/events:max-w-[42cqw] @max-[42rem]/events:font-medium @max-[42rem]/events:text-text',
+      '@max-[43.25rem]/events:row-start-2 @max-[43.25rem]/events:col-start-1 @max-[43.25rem]/events:max-w-[42cqw] @max-[43.25rem]/events:font-medium @max-[43.25rem]/events:text-text',
   },
   upstream: {
     label: 'Upstream',
-    rem: 8,
-    remDesktop: 8,
-    grow: 1.3,
-    card: '@max-[42rem]/events:row-start-2 @max-[42rem]/events:col-start-1 @max-[42rem]/events:col-span-4 @max-[42rem]/events:font-medium @max-[42rem]/events:text-text',
+    rem: 4.75,
+    rem9: 5,
+    remDesktop: 6.75,
+    grow: 1.6,
+    card: '@max-[43.25rem]/events:row-start-2 @max-[43.25rem]/events:col-start-1 @max-[43.25rem]/events:col-span-4 @max-[43.25rem]/events:font-medium @max-[43.25rem]/events:text-text',
     // Reads "principal → upstream" when both cells are shown.
     cardBoth:
-      '@max-[42rem]/events:row-start-2 @max-[42rem]/events:col-start-2 @max-[42rem]/events:col-span-3 @max-[42rem]/events:before:content-["→_"] @max-[42rem]/events:before:text-text-faint',
+      '@max-[43.25rem]/events:row-start-2 @max-[43.25rem]/events:col-start-2 @max-[43.25rem]/events:col-span-3 @max-[43.25rem]/events:before:content-["→_"] @max-[43.25rem]/events:before:text-text-faint',
   },
   session: {
     label: 'Session',
     rem: null,
     remDesktop: SESSION_DESKTOP_REM,
-    grow: 3.2,
-    card: '@max-[42rem]/events:row-start-1 @max-[42rem]/events:col-start-1 @max-[42rem]/events:col-span-2 @max-[42rem]/events:max-w-24',
+    grow: 1.2,
+    card: '@max-[43.25rem]/events:row-start-1 @max-[43.25rem]/events:col-start-1 @max-[43.25rem]/events:col-span-2 @max-[43.25rem]/events:max-w-24',
   },
   kind: {
     label: 'Kind',
-    rem: 4,
+    rem: 3.5,
+    rem9: 3.75,
     remDesktop: 4.75,
-    card: '@max-[42rem]/events:row-start-1 @max-[42rem]/events:col-start-3 @max-[42rem]/events:justify-self-start @max-[42rem]/events:max-w-full',
+    card: '@max-[43.25rem]/events:row-start-1 @max-[43.25rem]/events:col-start-3 @max-[43.25rem]/events:justify-self-start @max-[43.25rem]/events:max-w-full',
   },
   model: {
     label: 'Model',
-    rem: 11.75,
-    remDesktop: 12.75,
-    grow: 2,
-    card: '@max-[42rem]/events:row-start-1 @max-[42rem]/events:col-start-4 @max-[42rem]/events:col-span-2 @max-[42rem]/events:text-left @max-[42rem]/events:text-caption',
+    rem: 7,
+    rem9: 6.875,
+    remDesktop: 10,
+    grow: 2.6,
+    card: '@max-[43.25rem]/events:row-start-1 @max-[43.25rem]/events:col-start-4 @max-[43.25rem]/events:col-span-2 @max-[43.25rem]/events:text-left @max-[43.25rem]/events:text-caption',
   },
   status: {
     label: 'Status',
-    rem: 2.75,
+    rem: 2.5,
+    rem9: 2.75,
     remDesktop: 3.5,
     numeric: true,
-    card: '@max-[42rem]/events:row-start-1 @max-[42rem]/events:col-start-7 @max-[42rem]/events:justify-self-end @max-[42rem]/events:text-caption',
+    card: '@max-[43.25rem]/events:row-start-1 @max-[43.25rem]/events:col-start-7 @max-[43.25rem]/events:justify-self-end @max-[43.25rem]/events:text-caption',
   },
   latency: {
     label: 'Latency',
-    rem: 4.125,
-    remDesktop: 5.25,
+    rem: 3.125,
+    rem9: 3.375,
+    remDesktop: 4.5,
     numeric: true,
-    card: '@max-[42rem]/events:row-start-2 @max-[42rem]/events:col-start-5 @max-[42rem]/events:justify-self-end @max-[42rem]/events:[&_[data-cell-bar]]:hidden',
+    card: '@max-[43.25rem]/events:row-start-2 @max-[43.25rem]/events:col-start-5 @max-[43.25rem]/events:justify-self-end @max-[43.25rem]/events:[&_[data-cell-bar]]:hidden',
   },
   tokens: {
     label: 'Tokens',
-    rem: 9.25,
-    remDesktop: 12,
+    rem: 5.5,
+    rem9: 7.375,
+    remDesktop: 11.25,
     numeric: true,
-    card: '@max-[42rem]/events:row-start-3 @max-[42rem]/events:col-start-1 @max-[42rem]/events:col-span-7 @max-[42rem]/events:w-full @max-[42rem]/events:text-left',
+    card: '@max-[43.25rem]/events:row-start-3 @max-[43.25rem]/events:col-start-1 @max-[43.25rem]/events:col-span-7 @max-[43.25rem]/events:w-full @max-[43.25rem]/events:text-left',
   },
   cost: {
     label: 'Cost',
-    rem: 4.5,
-    remDesktop: 5.75,
+    rem: 4.75,
+    rem9: 5.875,
+    remDesktop: 6.75,
     numeric: true,
-    card: '@max-[42rem]/events:row-start-2 @max-[42rem]/events:col-start-6 @max-[42rem]/events:col-span-2 @max-[42rem]/events:justify-self-end @max-[42rem]/events:font-semibold @max-[42rem]/events:text-text @max-[42rem]/events:[&_[data-cell-bar]]:hidden',
+    card: '@max-[43.25rem]/events:row-start-2 @max-[43.25rem]/events:col-start-6 @max-[43.25rem]/events:col-span-2 @max-[43.25rem]/events:justify-self-end @max-[43.25rem]/events:font-semibold @max-[43.25rem]/events:text-text @max-[43.25rem]/events:[&_[data-cell-bar]]:hidden',
   },
 } satisfies Record<ColumnKey, Column>;
 
@@ -196,28 +214,31 @@ const COLUMN_ORDER: readonly ColumnKey[] = [
 ];
 
 const CARD_ROW =
-  '@max-[42rem]/events:grid @max-[42rem]/events:h-auto @max-[42rem]/events:grid-cols-[auto_auto_auto_minmax(0,1fr)_auto_auto_auto] @max-[42rem]/events:items-center @max-[42rem]/events:gap-x-1.5 @max-[42rem]/events:gap-y-1.5 @max-[42rem]/events:px-4 @max-[42rem]/events:py-2.5';
+  '@max-[43.25rem]/events:grid @max-[43.25rem]/events:h-auto @max-[43.25rem]/events:grid-cols-[auto_auto_auto_minmax(0,1fr)_auto_auto_auto] @max-[43.25rem]/events:items-center @max-[43.25rem]/events:gap-x-1.5 @max-[43.25rem]/events:gap-y-1.5 @max-[43.25rem]/events:px-4 @max-[43.25rem]/events:py-2.5';
 // `p-0!` must beat `Table`'s `[&_td:first-child]:pl-4` / `last-child:pr-4`,
 // descendant selectors with higher specificity than a plain utility.
-const CARD_CELL = '@max-[42rem]/events:p-0! @max-[42rem]/events:min-w-0';
-// Between 42rem and 66rem (tablet portrait/landscape and compact laptop)
-// tighten horizontal cell padding while keeping the first cell's 16px leading
-// inset for the status dot / spinner.
-const COMPACT_CELL =
-  '@min-[42rem]/events:@max-[66rem]/events:px-1.5! @min-[42rem]/events:@max-[66rem]/events:first:pl-4! @min-[42rem]/events:@max-[66rem]/events:last:pr-2.5!';
+const CARD_CELL = '@max-[43.25rem]/events:p-0! @max-[43.25rem]/events:min-w-0';
+// Disjoint compact padding tiers keep `Timestamp` and `Cost` aligned with
+// `thead` without `!important` conflicts against desktop `last:pr-4`.
+const COMPACT_CELL_10 =
+  '@min-[43.25rem]/events:@max-[52rem]/events:px-1! @min-[43.25rem]/events:@max-[52rem]/events:first:pl-3! @min-[43.25rem]/events:@max-[52rem]/events:last:pr-2! @min-[52rem]/events:@max-[64.25rem]/events:px-1.5! @min-[52rem]/events:@max-[64.25rem]/events:first:pl-4! @min-[52rem]/events:@max-[64.25rem]/events:last:pr-2.5!';
+const COMPACT_CELL_9 =
+  '@min-[43.25rem]/events:@max-[57.5rem]/events:px-1.5! @min-[43.25rem]/events:@max-[57.5rem]/events:first:pl-4! @min-[43.25rem]/events:@max-[57.5rem]/events:last:pr-2.5!';
 // `MetricCell` puts its horizontal padding and `min-w-18` (72px) on the inner
-// `<button>` / `<span>` while keeping `p-0` on the `<td>`. Target the child in
-// the 42rem–66rem band and keep `p-0!` on the `<td>` so `Table`'s
-// `[&_td:last-child]:pr-4` does not double-pad the Cost column.
-const COMPACT_METRIC =
-  '@min-[42rem]/events:@max-[66rem]/events:p-0! @min-[42rem]/events:@max-[66rem]/events:*:min-w-0 @min-[42rem]/events:@max-[66rem]/events:*:px-1.5 @min-[42rem]/events:@max-[66rem]/events:last:*:pr-2.5';
+// `<button>` / `<span>`. Keep `p-0!` on `<td>` across all table widths so
+// `Table`'s `[&_td:last-child]:pr-4` never double-pads, and mirror the header's
+// right inset on the inner control in each tier.
+const COMPACT_METRIC_10 =
+  '@min-[43.25rem]/events:p-0! @min-[43.25rem]/events:@max-[52rem]/events:*:min-w-0 @min-[43.25rem]/events:@max-[52rem]/events:*:px-0.5 @min-[43.25rem]/events:@max-[52rem]/events:last:*:pr-2 @min-[52rem]/events:@max-[64.25rem]/events:*:min-w-0 @min-[52rem]/events:@max-[64.25rem]/events:*:px-1.5 @min-[52rem]/events:@max-[64.25rem]/events:last:*:pr-2.5 @min-[64.25rem]/events:last:*:pr-4';
+const COMPACT_METRIC_9 =
+  '@min-[43.25rem]/events:p-0! @min-[43.25rem]/events:@max-[57.5rem]/events:*:min-w-0 @min-[43.25rem]/events:@max-[57.5rem]/events:*:px-1.5 @min-[43.25rem]/events:@max-[57.5rem]/events:last:*:pr-2.5 @min-[57.5rem]/events:last:*:pr-4';
 /*
  * A card's metric button is only its figure and bar; `*:min-w-0` drops the
  * button's 72px floor, and padding pulled back by a negative margin makes the
  * touch target 43px without moving the card's lines.
  */
 const CARD_METRIC =
-  '@max-[42rem]/events:*:p-0 @max-[42rem]/events:*:min-w-0 @max-[42rem]/events:*:-my-2 @max-[42rem]/events:*:py-2';
+  '@max-[43.25rem]/events:*:p-0 @max-[43.25rem]/events:*:min-w-0 @max-[43.25rem]/events:*:-my-2 @max-[43.25rem]/events:*:py-2';
 const CLAUDE_PREFIX_RE = /^claude-/;
 
 /** Radii offered by the per-row time anchor, as [label, seconds either side]. */
@@ -266,8 +287,14 @@ interface RequestEventsTableProps {
  * when the number alone would mislead. In-flight rows leave it empty; the
  * timestamp's spinner marks them.
  */
-function RequestStatusCell({ outcome }: { outcome: RequestOutcome }) {
-  const base = cx(CARD_CELL, COMPACT_CELL, COLUMNS.status.card);
+function RequestStatusCell({
+  outcome,
+  compactCellClass,
+}: {
+  outcome: RequestOutcome;
+  compactCellClass: string;
+}) {
+  const base = cx(CARD_CELL, compactCellClass, COLUMNS.status.card);
   if (outcome.type === 'partial') {
     return (
       <TableCell numeric className={base}>
@@ -456,6 +483,10 @@ const RequestEventRow = memo(function RequestEventRow({
   const modelFloorCh = modelName == null ? 0 : Math.min(modelName.length, 11);
   const at = eventTime(event);
   const bothEntities = showPrincipal && showUpstream;
+  const compactCellClass = bothEntities ? COMPACT_CELL_10 : COMPACT_CELL_9;
+  const compactMetricClass = bothEntities
+    ? COMPACT_METRIC_10
+    : COMPACT_METRIC_9;
 
   return (
     <TableRow
@@ -486,7 +517,7 @@ const RequestEventRow = memo(function RequestEventRow({
         className={cx(
           'group/ts relative text-text-muted tabular-nums',
           CARD_CELL,
-          COMPACT_CELL,
+          compactCellClass,
           COLUMNS.time.card,
         )}
       >
@@ -496,10 +527,14 @@ const RequestEventRow = memo(function RequestEventRow({
         {tone !== 'ok' && (
           <span
             aria-hidden="true"
-            className="absolute top-1/2 left-px flex size-3.5 -translate-y-1/2 items-center justify-center @max-[42rem]/events:-left-3.5"
+            className={cx(
+              'absolute top-1/2 left-0.5 flex size-3 -translate-y-1/2 items-center justify-center @max-[43.25rem]/events:-left-3.5 @max-[43.25rem]/events:size-3.5',
+              bothEntities &&
+                '@min-[43.25rem]/events:@max-[52rem]/events:left-px @min-[43.25rem]/events:@max-[52rem]/events:size-2.5',
+            )}
           >
             {outcome.type === 'partial' ? (
-              <Spinner className="size-3.5 text-text motion-reduce:animate-none" />
+              <Spinner className="size-full text-text motion-reduce:animate-none" />
             ) : (
               <span className={cx('status-dot', tone)} />
             )}
@@ -507,7 +542,7 @@ const RequestEventRow = memo(function RequestEventRow({
         )}
         <RelativeTime compact ts={at} className="block truncate" />
         {onAnchorRange != null && at != null && (
-          <span className="absolute inset-y-0 left-0 z-1 flex items-center gap-0.5 whitespace-nowrap bg-bg-sub pl-[inherit] pr-1 opacity-0 transition-opacity group-hover/ts:opacity-100 group-focus-within/ts:opacity-100 @max-[42rem]/events:right-0 @max-[42rem]/events:left-auto">
+          <span className="absolute inset-y-0 left-0 z-1 flex items-center gap-0.5 whitespace-nowrap bg-bg-sub pl-[inherit] pr-1 opacity-0 transition-opacity group-hover/ts:opacity-100 group-focus-within/ts:opacity-100 @max-[43.25rem]/events:right-0 @max-[43.25rem]/events:left-auto">
             {ANCHOR_RADII_SECS.map(([label, radius]) => (
               <button
                 key={label}
@@ -531,7 +566,7 @@ const RequestEventRow = memo(function RequestEventRow({
           className={cx(
             'truncate',
             CARD_CELL,
-            COMPACT_CELL,
+            compactCellClass,
             bothEntities ? COLUMNS.principal.cardBoth : COLUMNS.principal.card,
           )}
           title={principalName ?? undefined}
@@ -544,7 +579,7 @@ const RequestEventRow = memo(function RequestEventRow({
           className={cx(
             'truncate',
             CARD_CELL,
-            COMPACT_CELL,
+            compactCellClass,
             bothEntities ? COLUMNS.upstream.cardBoth : COLUMNS.upstream.card,
           )}
           title={upstreamName ?? undefined}
@@ -556,7 +591,7 @@ const RequestEventRow = memo(function RequestEventRow({
         className={cx(
           'overflow-hidden',
           CARD_CELL,
-          COMPACT_CELL,
+          compactCellClass,
           COLUMNS.session.card,
         )}
       >
@@ -566,7 +601,7 @@ const RequestEventRow = memo(function RequestEventRow({
         className={cx(
           'overflow-hidden',
           CARD_CELL,
-          COMPACT_CELL,
+          compactCellClass,
           COLUMNS.kind.card,
         )}
       >
@@ -576,7 +611,7 @@ const RequestEventRow = memo(function RequestEventRow({
         className={cx(
           'overflow-hidden text-text-muted',
           CARD_CELL,
-          COMPACT_CELL,
+          compactCellClass,
           COLUMNS.model.card,
         )}
       >
@@ -626,19 +661,23 @@ const RequestEventRow = memo(function RequestEventRow({
           )}
         </span>
       </TableCell>
-      <RequestStatusCell outcome={outcome} />
+      <RequestStatusCell
+        outcome={outcome}
+        compactCellClass={compactCellClass}
+      />
       <LatencyCell
         event={event}
-        className={cx(CARD_METRIC, COMPACT_METRIC, COLUMNS.latency.card)}
+        className={cx(CARD_METRIC, compactMetricClass, COLUMNS.latency.card)}
       />
       <TokenCell
         event={event}
-        className={cx(CARD_METRIC, COMPACT_METRIC, COLUMNS.tokens.card)}
+        compactVariant={bothEntities ? '10col' : '9col'}
+        className={cx(CARD_METRIC, compactMetricClass, COLUMNS.tokens.card)}
       />
       <CostCell
         event={event}
         isPartial={isPartial}
-        className={cx(CARD_METRIC, COMPACT_METRIC, COLUMNS.cost.card)}
+        className={cx(CARD_METRIC, compactMetricClass, COLUMNS.cost.card)}
       />
     </TableRow>
   );
@@ -669,16 +708,24 @@ export const RequestEventsTable = memo(function RequestEventsTable({
     : null;
   const showPrincipal = columns?.principal ?? true;
   const showUpstream = columns?.upstream ?? true;
+  const bothEntities = showPrincipal && showUpstream;
+  const compactCellClass = bothEntities ? COMPACT_CELL_10 : COMPACT_CELL_9;
   const visible = COLUMN_ORDER.filter(
     (k) =>
       (k !== 'principal' || showPrincipal) &&
       (k !== 'upstream' || showUpstream),
   );
   const colCount = visible.length;
-  // The feed's scroll viewport preserves readable floors and sticky headers.
+  const minColWidth = (column: Column): number =>
+    bothEntities ? (column.rem ?? 0) : (column.rem9 ?? column.rem ?? 0);
+  const sessionFloorRem = bothEntities
+    ? SESSION_FLOOR_REM_10
+    : SESSION_FLOOR_REM_9;
+  // Both 9-column and 10-column layouts keep a 43.25rem floor so table mode
+  // never overflows its container at any width >= 43.25rem.
   const minWidthRem = visible.reduce(
-    (sum, k) => sum + (COLUMNS[k].rem ?? 0),
-    SESSION_FLOOR_REM,
+    (sum, k) => sum + (COLUMNS[k].rem == null ? 0 : minColWidth(COLUMNS[k])),
+    sessionFloorRem,
   );
   const desktopWidthRem = visible.reduce(
     (sum, k) => sum + COLUMNS[k].remDesktop,
@@ -698,7 +745,12 @@ export const RequestEventsTable = memo(function RequestEventsTable({
     <>
       <div className="@container/events">
         <Table
-          className="table-fixed @min-[42rem]/events:min-w-(--events-min-w) @max-[42rem]/events:block"
+          className={cx(
+            'table-fixed @min-[43.25rem]/events:min-w-(--events-min-w) @max-[43.25rem]/events:block',
+            bothEntities
+              ? '@min-[43.25rem]/events:@max-[52rem]/events:text-caption @min-[52rem]/events:@max-[64.25rem]/events:[--events-tokens-w:7.5rem] @min-[64.25rem]/events:[--events-tokens-w:11.25rem] @min-[52rem]/events:@max-[64.25rem]/events:[--events-cost-w:5.875rem] @min-[64.25rem]/events:[--events-cost-w:6.75rem]'
+              : '@min-[57.5rem]/events:[--events-tokens-w:11.25rem] @min-[57.5rem]/events:[--events-cost-w:6.75rem]',
+          )}
           style={
             {
               '--events-min-w': `${minWidthRem}rem`,
@@ -707,20 +759,38 @@ export const RequestEventsTable = memo(function RequestEventsTable({
             } as React.CSSProperties
           }
         >
-          <colgroup className="@max-[42rem]/events:hidden">
+          <colgroup className="@max-[43.25rem]/events:hidden">
             {visible.map((k) => {
-              const { rem, remDesktop, grow }: Column = COLUMNS[k];
-              if (rem == null) return <col key={k} />;
-              const tabletShare = (remDesktop - rem) / tabletSpanRem;
-              const desktopShare = totalGrow > 0 ? (grow ?? 0) / totalGrow : 0;
+              const column: Column = COLUMNS[k];
+              if (column.rem == null) return <col key={k} />;
+              const minRem = minColWidth(column);
+              if (k === 'tokens') {
+                return (
+                  <col
+                    key={k}
+                    style={{ width: `var(--events-tokens-w, ${minRem}rem)` }}
+                  />
+                );
+              }
+              if (k === 'cost') {
+                return (
+                  <col
+                    key={k}
+                    style={{ width: `var(--events-cost-w, ${minRem}rem)` }}
+                  />
+                );
+              }
+              const tabletShare = (column.remDesktop - minRem) / tabletSpanRem;
+              const desktopShare =
+                totalGrow > 0 ? (column.grow ?? 0) / totalGrow : 0;
               const width =
                 desktopShare > 0
-                  ? `calc(${rem}rem + clamp(0rem, 100cqw - var(--events-min-w), var(--events-tablet-span)) * ${tabletShare} + max(0rem, 100cqw - var(--events-desktop-w)) * ${desktopShare})`
-                  : `calc(${rem}rem + clamp(0rem, 100cqw - var(--events-min-w), var(--events-tablet-span)) * ${tabletShare})`;
+                  ? `calc(${minRem}rem + clamp(0rem, 100cqw - var(--events-min-w), var(--events-tablet-span)) * ${tabletShare} + max(0rem, 100cqw - var(--events-desktop-w)) * ${desktopShare})`
+                  : `calc(${minRem}rem + clamp(0rem, 100cqw - var(--events-min-w), var(--events-tablet-span)) * ${tabletShare})`;
               return <col key={k} style={{ width }} />;
             })}
           </colgroup>
-          <TableHead className="@max-[42rem]/events:hidden">
+          <TableHead className="@max-[43.25rem]/events:hidden">
             <tr>
               {visible.map((k) => {
                 const column: Column = COLUMNS[k];
@@ -728,7 +798,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                   <TableHeadCell
                     key={k}
                     numeric={column.numeric}
-                    className={COMPACT_CELL}
+                    className={compactCellClass}
                   >
                     {column.label}
                   </TableHeadCell>
@@ -738,7 +808,7 @@ export const RequestEventsTable = memo(function RequestEventsTable({
           </TableHead>
           <tbody
             style={reservedBodyStyle}
-            className="@max-[42rem]/events:block"
+            className="@max-[43.25rem]/events:block"
           >
             {loading ? (
               Array.from({ length: reservedRowCount }).map((_, i) => (
@@ -747,11 +817,11 @@ export const RequestEventsTable = memo(function RequestEventsTable({
                   cols={colCount}
                   // In the card arrangement the placeholder is one line of the
                   // first three cells.
-                  className="h-10 @max-[42rem]/events:flex @max-[42rem]/events:items-center @max-[42rem]/events:px-1"
+                  className="h-10 @max-[43.25rem]/events:flex @max-[43.25rem]/events:items-center @max-[43.25rem]/events:px-1"
                   cellClassNames={visible.map((_, index) =>
                     index < 3
-                      ? '@max-[42rem]/events:flex-1'
-                      : '@max-[42rem]/events:hidden',
+                      ? '@max-[43.25rem]/events:flex-1'
+                      : '@max-[43.25rem]/events:hidden',
                   )}
                   skeletonClassNames={visible.map((k) => {
                     const column: Column = COLUMNS[k];
