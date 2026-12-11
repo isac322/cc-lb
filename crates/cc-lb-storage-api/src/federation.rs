@@ -23,6 +23,8 @@ pub struct FederationIssuerRecord {
     pub inline_jwks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_subject_claim: Option<String>,
     pub audiences: Vec<String>,
     pub enabled: bool,
     pub seeded_by_config: bool,
@@ -43,6 +45,8 @@ pub struct FederationIssuerCreate {
     pub inline_jwks: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_header: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_subject_claim: Option<String>,
     pub audiences: Vec<String>,
     pub enabled: bool,
     #[serde(default)]
@@ -63,6 +67,12 @@ pub struct FederationIssuerUpdate {
         skip_serializing_if = "Option::is_none"
     )]
     pub proxy_header: Option<Option<String>>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fallback_subject_claim: Option<Option<String>>,
     pub audiences: Option<Vec<String>>,
     pub enabled: Option<bool>,
     pub seeded_by_config: Option<bool>,
@@ -492,6 +502,17 @@ pub fn normalize_and_validate_proxy_header(raw: Option<&str>) -> StorageResult<O
     cc_lb_domain::normalize_and_validate_proxy_header(raw).map_err(|reason| {
         StorageError::InvalidInput {
             field: "federation_issuer.proxy_header".to_owned(),
+            reason: reason.to_owned(),
+        }
+    })
+}
+
+pub fn normalize_and_validate_fallback_subject_claim(
+    raw: Option<&str>,
+) -> StorageResult<Option<String>> {
+    cc_lb_domain::normalize_and_validate_fallback_subject_claim(raw).map_err(|reason| {
+        StorageError::InvalidInput {
+            field: "federation_issuer.fallback_subject_claim".to_owned(),
             reason: reason.to_owned(),
         }
     })

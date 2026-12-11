@@ -1027,6 +1027,8 @@ pub struct FederationIssuerBootstrapConfig {
     #[serde(default)]
     pub proxy_header: Option<String>,
     #[serde(default)]
+    pub fallback_subject_claim: Option<String>,
+    #[serde(default)]
     pub audiences: Vec<String>,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -1041,6 +1043,7 @@ impl Default for FederationIssuerBootstrapConfig {
             jwks_uri: None,
             inline_jwks: None,
             proxy_header: None,
+            fallback_subject_claim: None,
             audiences: Vec::new(),
             enabled: true,
         }
@@ -1597,6 +1600,7 @@ allow_loopback_jwks_http = false
 id = "google"
 name = "google-corp"
 issuer_url = "https://accounts.google.com"
+fallback_subject_claim = "common_name"
 audiences = ["cc-lb"]
 
 [[federation.rules]]
@@ -1616,6 +1620,12 @@ name_prefix = "eng"
         .expect("valid federation config loads");
         assert_eq!(loaded.federation.token_issuer, "cc-lb-prod");
         assert_eq!(loaded.federation.issuers.len(), 1);
+        assert_eq!(
+            loaded.federation.issuers[0]
+                .fallback_subject_claim
+                .as_deref(),
+            Some("common_name")
+        );
         assert_eq!(loaded.federation.rules.len(), 1);
 
         // Reject cross-issuer name/id alias collision.

@@ -46,6 +46,7 @@ where
                     jwks_uri: Some("https://www.googleapis.com/oauth2/v3/certs".to_owned()),
                     inline_jwks: None,
                     proxy_header: Some("Cf-Access-Jwt-Assertion".to_owned()),
+                    fallback_subject_claim: Some("common_name".to_owned()),
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: true,
@@ -57,6 +58,7 @@ where
         ensure!(issuer.revision == 0);
         ensure!(issuer.seeded_by_config);
         ensure!(issuer.proxy_header.as_deref() == Some("cf-access-jwt-assertion"));
+        ensure!(issuer.fallback_subject_claim.as_deref() == Some("common_name"));
 
         ensure!(storage.get_federation_issuer(&issuer.id).await? == Some(issuer.clone()));
         ensure!(
@@ -81,6 +83,7 @@ where
         ensure!(updated.revision == 1);
         ensure!(updated.audiences.len() == 2);
         ensure!(updated.proxy_header.as_deref() == Some("cf-access-jwt-assertion"));
+        ensure!(updated.fallback_subject_claim.as_deref() == Some("common_name"));
 
         let cleared = storage
             .update_federation_issuer(
@@ -88,6 +91,7 @@ where
                 1,
                 FederationIssuerUpdate {
                     proxy_header: Some(None),
+                    fallback_subject_claim: Some(None),
                     ..Default::default()
                 },
                 BASE_TS + 11,
@@ -96,6 +100,7 @@ where
             .expect("issuer exists");
         ensure!(cleared.revision == 2);
         ensure!(cleared.proxy_header.is_none());
+        ensure!(cleared.fallback_subject_claim.is_none());
 
         let reset = storage
             .update_federation_issuer(
@@ -103,6 +108,7 @@ where
                 2,
                 FederationIssuerUpdate {
                     proxy_header: Some(Some("X-Goog-IAP-JWT-Assertion".to_owned())),
+                    fallback_subject_claim: Some(Some("clientId".to_owned())),
                     ..Default::default()
                 },
                 BASE_TS + 12,
@@ -111,6 +117,7 @@ where
             .expect("issuer exists");
         ensure!(reset.revision == 3);
         ensure!(reset.proxy_header.as_deref() == Some("x-goog-iap-jwt-assertion"));
+        ensure!(reset.fallback_subject_claim.as_deref() == Some("clientId"));
 
         for bad_hdr in ["", "Authorization", "x-api-key", "bad header", "-bad"] {
             let rejected = storage
@@ -127,6 +134,24 @@ where
             ensure!(
                 matches!(rejected, Err(StorageError::InvalidInput { .. })),
                 "expected InvalidInput for invalid proxy_header {bad_hdr:?}, got {rejected:?}"
+            );
+        }
+
+        for bad_claim in ["", "sub", "SUB", "email", "1bad", "bad claim"] {
+            let rejected = storage
+                .update_federation_issuer(
+                    &issuer.id,
+                    3,
+                    FederationIssuerUpdate {
+                        fallback_subject_claim: Some(Some(bad_claim.to_owned())),
+                        ..Default::default()
+                    },
+                    BASE_TS + 13,
+                )
+                .await;
+            ensure!(
+                matches!(rejected, Err(StorageError::InvalidInput { .. })),
+                "expected InvalidInput for invalid fallback_subject_claim {bad_claim:?}, got {rejected:?}"
             );
         }
 
@@ -314,6 +339,7 @@ where
                         jwks_uri: None,
                         inline_jwks: Some("{\"keys\":[]}".to_owned()),
                         proxy_header: None,
+                        fallback_subject_claim: None,
                         audiences: vec!["cc-lb".to_owned()],
                         enabled: true,
                         seeded_by_config: false,
@@ -346,6 +372,7 @@ where
                     jwks_uri: None,
                     inline_jwks: Some("{\"keys\":[]}".to_owned()),
                     proxy_header: None,
+                    fallback_subject_claim: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,
@@ -400,6 +427,7 @@ where
                     jwks_uri: None,
                     inline_jwks: Some("{\"keys\":[]}".to_owned()),
                     proxy_header: None,
+                    fallback_subject_claim: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,
@@ -626,6 +654,7 @@ where
                     jwks_uri: None,
                     inline_jwks: Some("{\"keys\":[]}".to_owned()),
                     proxy_header: None,
+                    fallback_subject_claim: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,
@@ -847,6 +876,7 @@ where
                     jwks_uri: None,
                     inline_jwks: Some("{\"keys\":[]}".to_owned()),
                     proxy_header: None,
+                    fallback_subject_claim: None,
                     audiences: vec!["cc-lb".to_owned()],
                     enabled: true,
                     seeded_by_config: false,

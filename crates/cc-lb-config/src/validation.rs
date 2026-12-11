@@ -490,6 +490,12 @@ fn validate_federation(config: &Config) -> Result<(), ValidationError> {
         }
         cc_lb_domain::normalize_and_validate_proxy_header(issuer.proxy_header.as_deref())
             .map_err(|reason| ValidationError::new(format!("{prefix}.proxy_header"), reason))?;
+        cc_lb_domain::normalize_and_validate_fallback_subject_claim(
+            issuer.fallback_subject_claim.as_deref(),
+        )
+        .map_err(|reason| {
+            ValidationError::new(format!("{prefix}.fallback_subject_claim"), reason)
+        })?;
         if issuer.audiences.is_empty()
             || issuer
                 .audiences

@@ -222,6 +222,7 @@ test('renders populated federation tables and submits create issuer modal', asyn
       audiences: ['cc-lb', 'mcp'],
       jwks_uri: null,
       proxy_header: null,
+      fallback_subject_claim: null,
       inline_jwks: null,
       enabled: true,
     });
@@ -1044,8 +1045,126 @@ test('renders proxy_header badge on issuer row and submits proxy_header on creat
       audiences: ['aud-cf'],
       jwks_uri: null,
       proxy_header: 'cf-access-jwt-assertion',
+      fallback_subject_claim: null,
       inline_jwks: null,
       enabled: true,
+    });
+  });
+});
+
+test('renders fallback_subject_claim badge and submits create/edit/clear payloads', async () => {
+  const createMutateAsync = vi.fn().mockResolvedValue({
+    id: 'fdis_svc',
+    name: 'CF Service Token',
+    issuer_url: 'https://svc.cloudflareaccess.com',
+    proxy_header: 'cf-access-jwt-assertion',
+    fallback_subject_claim: 'common_name',
+    audiences: ['aud-svc'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  });
+  const updateMutateAsync = vi.fn().mockResolvedValue({
+    id: 'fdis_existing',
+    name: 'CF WARP',
+    issuer_url: 'https://team.cloudflareaccess.com',
+    proxy_header: 'cf-access-jwt-assertion',
+    fallback_subject_claim: null,
+    audiences: ['aud-1'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 1,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000010,
+  });
+  vi.mocked(queries.useCreateFederationIssuer).mockReturnValue({
+    mutateAsync: createMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useUpdateFederationIssuer).mockReturnValue({
+    mutateAsync: updateMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_existing',
+          name: 'CF WARP',
+          issuer_url: 'https://team.cloudflareaccess.com',
+          proxy_header: 'cf-access-jwt-assertion',
+          fallback_subject_claim: 'common_name',
+          audiences: ['aud-1'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+
+  expect(screen.getByText('fallback sub: common_name')).toBeDefined();
+
+  // Create with fallback_subject_claim inside Advanced disclosure
+  fireEvent.click(screen.getByRole('button', { name: 'Add issuer' }));
+  fireEvent.change(screen.getByLabelText('Display name'), {
+    target: { value: 'CF Service Token' },
+  });
+  fireEvent.change(screen.getByLabelText('Issuer URL'), {
+    target: { value: 'https://svc.cloudflareaccess.com' },
+  });
+  fireEvent.change(screen.getByLabelText('Accepted audiences'), {
+    target: { value: 'aud-svc' },
+  });
+  fireEvent.change(screen.getByLabelText('Fallback subject claim (optional)'), {
+    target: { value: 'common_name' },
+  });
+  fireEvent.click(screen.getByRole('button', { name: 'Create issuer' }));
+
+  await waitFor(() => {
+    expect(createMutateAsync).toHaveBeenCalledWith({
+      name: 'CF Service Token',
+      issuer_url: 'https://svc.cloudflareaccess.com',
+      audiences: ['aud-svc'],
+      jwks_uri: null,
+      proxy_header: null,
+      fallback_subject_claim: 'common_name',
+      inline_jwks: null,
+      enabled: true,
+    });
+  });
+
+  // Edit existing issuer: Advanced disclosure opens automatically and clearing sends null
+  fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
+  const editInput = screen.getByLabelText(
+    'Fallback subject claim (optional)',
+  ) as HTMLInputElement;
+  expect(editInput.value).toBe('common_name');
+  expect(editInput.closest('details')?.open).toBe(true);
+  fireEvent.change(editInput, { target: { value: '' } });
+  expect(editInput.closest('details')?.open).toBe(true);
+  fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
+
+  await waitFor(() => {
+    expect(updateMutateAsync).toHaveBeenCalledWith({
+      id: 'fdis_existing',
+      revision: 0,
+      body: {
+        name: 'CF WARP',
+        issuer_url: 'https://team.cloudflareaccess.com',
+        audiences: ['aud-1'],
+        jwks_uri: null,
+        proxy_header: 'cf-access-jwt-assertion',
+        fallback_subject_claim: null,
+        inline_jwks: null,
+        enabled: true,
+      },
     });
   });
 });

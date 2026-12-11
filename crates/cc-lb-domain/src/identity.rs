@@ -129,9 +129,59 @@ pub fn normalize_and_validate_proxy_header(
     Ok(Some(normalized))
 }
 
+const RESERVED_FALLBACK_SUBJECT_CLAIMS: &[&str] = &[
+    "sub",
+    "iss",
+    "aud",
+    "exp",
+    "nbf",
+    "iat",
+    "jti",
+    "email",
+    "email_verified",
+    "groups",
+    "type",
+    "scope",
+    "scp",
+];
+
+/// Validates an optional top-level JWT claim name used only when `sub` is empty.
+///
+/// Preserves case sensitivity because JSON claim keys are case-sensitive.
+pub fn normalize_and_validate_fallback_subject_claim(
+    raw: Option<&str>,
+) -> Result<Option<String>, &'static str> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("fallback_subject_claim cannot be empty");
+    }
+    if trimmed.len() > 64 {
+        return Err("fallback_subject_claim cannot exceed 64 characters");
+    }
+    let bytes = trimmed.as_bytes();
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        || !bytes
+            .iter()
+            .all(|b| matches!(b, b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'_' | b'-' | b'.'))
+    {
+        return Err(
+            "fallback_subject_claim must start with an ASCII letter or '_' and contain only ASCII letters, digits, '_', '-', or '.'",
+        );
+    }
+    if RESERVED_FALLBACK_SUBJECT_CLAIMS.contains(&trimmed.to_ascii_lowercase().as_str()) {
+        return Err("fallback_subject_claim cannot use a reserved JWT or standard identity claim");
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::normalize_and_validate_proxy_header;
+    use super::{
+        normalize_and_validate_fallback_subject_claim, normalize_and_validate_proxy_header,
+    };
 
     #[test]
     fn proxy_header_validation_rejects_reserved_and_malformed_headers() {
@@ -159,6 +209,56 @@ mod tests {
         ] {
             assert!(
                 normalize_and_validate_proxy_header(Some(rejected)).is_err(),
+                "{rejected:?} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_subject_claim_validation_preserves_case_and_rejects_reserved_or_malformed() {
+        assert_eq!(
+            normalize_and_validate_fallback_subject_claim(None),
+            Ok(None)
+        );
+        assert_eq!(
+            normalize_and_validate_fallback_subject_claim(Some("  common_name  ")),
+            Ok(Some("common_name".to_owned()))
+        );
+        assert_eq!(
+            normalize_and_validate_fallback_subject_claim(Some("customClaim.v1-id")),
+            Ok(Some("customClaim.v1-id".to_owned()))
+        );
+        assert_eq!(
+            normalize_and_validate_fallback_subject_claim(Some("_client_id")),
+            Ok(Some("_client_id".to_owned()))
+        );
+        let too_long = "a".repeat(65);
+        for rejected in [
+            "",
+            "   ",
+            too_long.as_str(),
+            "1claim",
+            "-claim",
+            ".claim",
+            "bad claim",
+            "bad\0claim",
+            "sub",
+            "SUB",
+            "iss",
+            "aud",
+            "exp",
+            "nbf",
+            "iat",
+            "jti",
+            "email",
+            "email_verified",
+            "groups",
+            "type",
+            "scope",
+            "scp",
+        ] {
+            assert!(
+                normalize_and_validate_fallback_subject_claim(Some(rejected)).is_err(),
                 "{rejected:?} should be rejected"
             );
         }

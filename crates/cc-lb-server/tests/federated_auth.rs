@@ -118,6 +118,7 @@ async fn federation_exchange_rule_specificity() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: None,
+                fallback_subject_claim: None,
                 audiences: vec!["a".into(), "b".into()],
                 enabled: true,
                 seeded_by_config: false,
@@ -283,6 +284,7 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: None,
+                fallback_subject_claim: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -797,6 +799,7 @@ async fn federated_qa_protocol_abuse_scrubbing_sse_and_audit() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: None,
+                fallback_subject_claim: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -1337,6 +1340,7 @@ async fn federated_websocket_handshake_and_revocation() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: None,
+                fallback_subject_claim: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -1522,6 +1526,7 @@ async fn federation_bootstrap_idempotency_never_reenables_disabled_records() {
             jwks_uri: None,
             inline_jwks: Some(idp.inline_jwks_json()),
             proxy_header: None,
+            fallback_subject_claim: None,
             audiences: vec!["cc-lb".to_owned()],
             enabled: true,
         }],
@@ -2998,6 +3003,7 @@ async fn federated_xai_http_and_websocket_work_with_jwt_and_proxy_header() {
                 jwks_uri: None,
                 inline_jwks: Some(idp.inline_jwks_json()),
                 proxy_header: Some("x-goog-iap-jwt-assertion".to_owned()),
+                fallback_subject_claim: None,
                 audiences: vec!["https://cc-lb.local".to_owned()],
                 enabled: true,
                 seeded_by_config: false,
@@ -3139,4 +3145,326 @@ async fn federated_xai_http_and_websocket_work_with_jwt_and_proxy_header() {
         assert!(iap.is_none(), "proxy_header leaked to upstream {transport}");
     }
     fake_task.abort();
+}
+
+#[tokio::test]
+async fn fallback_subject_claim_service_token_e2e_and_fail_closed_invariants() {
+    let recorder = fake_anthropic::RequestRecorder::new();
+    let server = common::spawn_inprocess_server_with_fake_config(
+        "",
+        fake_anthropic::AppConfig {
+            recorder: recorder.clone(),
+            ..fake_anthropic::AppConfig::default()
+        },
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let now = now_unix_secs();
+
+    let svc_principal_resp = client
+        .post(format!("http://{}/admin/v1/principals", server.admin_addr))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "name": "homelab-service-token",
+            "kind": "machine",
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(svc_principal_resp.status(), 201);
+    let svc_principal_id = svc_principal_resp.json::<Value>().await.unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let idp = MockOidcIdp::new("cf-kid-1", "https://team.cloudflareaccess.com");
+
+    // 1. Start with fallback_subject_claim omitted (None -> fail-closed) and proxy_header enabled.
+    let issuer_resp = client
+        .post(format!(
+            "http://{}/admin/v1/federation/issuers",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .json(&json!({
+            "id": "cf-access",
+            "name": "cf-access",
+            "issuer_url": idp.issuer,
+            "inline_jwks": idp.inline_jwks_json(),
+            "proxy_header": "cf-access-jwt-assertion",
+            "audiences": ["cf-aud-tag"],
+            "enabled": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(issuer_resp.status(), 201);
+    let issuer_json: Value = issuer_resp.json().await.unwrap();
+    let mut issuer_rev = issuer_json["revision"].as_u64().unwrap();
+
+    // Add both a JIT human rule (even with sub_exact!) and an explicit_principal prefix rule
+    // to prove fallback-subject tokens never match either.
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-jit-human",
+                "issuer_id": "cf-access",
+                "name": "00-cf-jit",
+                "match_claims": {
+                    "sub_exact": "svc-123.access",
+                    "allow_unverified_email": true,
+                },
+                "mapping_mode": "jit_human",
+                "jit_template": { "name_source": "sub" },
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-human-domain",
+                "issuer_id": "cf-access",
+                "name": "01-cf-human-domain",
+                "match_claims": {
+                    "email_domain": "example.com",
+                    "allow_unverified_email": true,
+                },
+                "mapping_mode": "jit_human",
+                "jit_template": { "name_source": "email" },
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-svc-prefix",
+                "issuer_id": "cf-access",
+                "name": "02-cf-svc-prefix",
+                "match_claims": { "sub_prefix": "svc-" },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": svc_principal_id,
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    let service_token_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "",
+        "common_name": "svc-123.access",
+        "type": "app",
+        "exp": now + 600,
+        "iat": now,
+    }));
+
+    // With fallback_subject_claim = None, both token exchange and proxy_header reject.
+    let denied_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &service_token_jwt,
+    )
+    .await;
+    assert_eq!(denied_ex.status(), 400);
+
+    let denied_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_hdr.status(), 401);
+
+    // 2. Enable fallback_subject_claim = "common_name" -> still denied (403) while only jit_human
+    //    and explicit_principal(sub_prefix) rules exist.
+    let patch_enable = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/cf-access",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", format!("W/\"{issuer_rev}\""))
+        .json(&json!({ "fallback_subject_claim": "common_name" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_enable.status(), 200);
+    issuer_rev = patch_enable.json::<Value>().await.unwrap()["revision"]
+        .as_u64()
+        .unwrap();
+
+    let denied_no_exact_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &service_token_jwt,
+    )
+    .await;
+    assert_eq!(denied_no_exact_ex.status(), 403);
+
+    let denied_no_exact_hdr = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(denied_no_exact_hdr.status(), 403);
+
+    // 3. Add explicit_principal rule with sub_exact -> both RFC 7523 exchange and proxy_header succeed,
+    //    and cf-access-jwt-assertion is stripped upstream.
+    assert_eq!(
+        client
+            .post(format!(
+                "http://{}/admin/v1/federation/rules",
+                server.admin_addr
+            ))
+            .bearer_auth(server.admin_token)
+            .json(&json!({
+                "id": "cf-svc-exact",
+                "issuer_id": "cf-access",
+                "name": "03-cf-svc-exact",
+                "match_claims": { "sub_exact": "svc-123.access" },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": svc_principal_id,
+                "token_ttl_secs": 900,
+                "enabled": true,
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        201
+    );
+
+    let ok_ex = exchange_token(
+        &client,
+        &format!("http://{}/v1/oauth/token", server.proxy_addr),
+        "urn:ietf:params:oauth:grant-type:jwt-bearer",
+        &service_token_jwt,
+    )
+    .await;
+    assert_eq!(ok_ex.status(), 200);
+    let fed_bearer = ok_ex.json::<Value>().await.unwrap()["access_token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let ok_bearer_msg = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .bearer_auth(&fed_bearer)
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_bearer_msg.status(), 200);
+
+    let ok_hdr_msg = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .bearer_auth("warp")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_hdr_msg.status(), 200);
+    assert_eq!(recorder.count("/v1/messages"), 2);
+    for req in recorder.snapshot() {
+        if req.path.starts_with("/v1/messages") {
+            assert!(
+                req.header("cf-access-jwt-assertion").is_none(),
+                "proxy_header must be stripped before upstream forwarding"
+            );
+        }
+    }
+
+    // 4. Normal human token on the same issuer keeps primary `sub` and works with `jit_human`
+    //    even if `common_name` is also present.
+    let human_jwt = idp.sign_assertion(json!({
+        "iss": idp.issuer,
+        "aud": ["cf-aud-tag"],
+        "sub": "human-alice",
+        "common_name": "svc-123.access",
+        "email": "alice@example.com",
+        "exp": now + 600,
+        "iat": now,
+    }));
+    let ok_human = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &human_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_human.status(), 200);
+
+    // 5. Clearing fallback_subject_claim via PATCH invalidates proxy_header_cache immediately.
+    let patch_clear = client
+        .patch(format!(
+            "http://{}/admin/v1/federation/issuers/cf-access",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", format!("W/\"{issuer_rev}\""))
+        .json(&json!({ "fallback_subject_claim": null }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_clear.status(), 200);
+
+    let after_clear = client
+        .post(format!("http://{}/v1/messages", server.proxy_addr))
+        .bearer_auth("warp")
+        .header("anthropic-version", "2023-06-01")
+        .header("content-type", "application/json")
+        .header("cf-access-jwt-assertion", &service_token_jwt)
+        .body(MESSAGE_BODY)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(after_clear.status(), 401);
 }

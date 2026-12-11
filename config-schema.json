@@ -666,6 +666,13 @@
           "type": "boolean",
           "default": true
         },
+        "fallback_subject_claim": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "id": {
           "type": [
             "string",

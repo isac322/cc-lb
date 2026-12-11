@@ -165,7 +165,9 @@ interface IssuerFormState {
   audiencesText: string;
   jwksUri: string;
   proxyHeader: string;
+  fallbackSubjectClaim: string;
   inlineJwks: string;
+  advancedOpen: boolean;
   enabled: boolean;
 }
 
@@ -387,7 +389,9 @@ export function FederationPage() {
       audiencesText: '',
       jwksUri: '',
       proxyHeader: '',
+      fallbackSubjectClaim: '',
       inlineJwks: '',
+      advancedOpen: false,
       enabled: true,
     });
   };
@@ -403,7 +407,11 @@ export function FederationPage() {
       audiencesText: issuer.audiences.join(', '),
       jwksUri: issuer.jwks_uri ?? '',
       proxyHeader: issuer.proxy_header ?? '',
+      fallbackSubjectClaim: issuer.fallback_subject_claim ?? '',
       inlineJwks: issuer.inline_jwks ?? '',
+      advancedOpen: Boolean(
+        issuer.inline_jwks?.trim() || issuer.fallback_subject_claim?.trim(),
+      ),
       enabled: issuer.enabled,
     });
   };
@@ -451,7 +459,13 @@ export function FederationPage() {
       audiencesText: latest.audiences.join(', '),
       jwksUri: latest.jwks_uri ?? '',
       proxyHeader: latest.proxy_header ?? '',
+      fallbackSubjectClaim: latest.fallback_subject_claim ?? '',
       inlineJwks: latest.inline_jwks ?? '',
+      advancedOpen: Boolean(
+        issuerModal?.advancedOpen ||
+          latest.inline_jwks?.trim() ||
+          latest.fallback_subject_claim?.trim(),
+      ),
       enabled: latest.enabled,
     });
     setIssuerReviewNote(
@@ -468,6 +482,7 @@ export function FederationPage() {
     const audiences = splitCsv(issuerModal.audiencesText);
     const jwksUri = issuerModal.jwksUri.trim();
     const proxyHeader = issuerModal.proxyHeader.trim();
+    const fallbackSubjectClaim = issuerModal.fallbackSubjectClaim.trim();
     const inlineJwks = issuerModal.inlineJwks.trim();
 
     if (!name || !issuerUrl || audiences.length === 0) {
@@ -486,6 +501,7 @@ export function FederationPage() {
           audiences,
           jwks_uri: jwksUri || null,
           proxy_header: proxyHeader || null,
+          fallback_subject_claim: fallbackSubjectClaim || null,
           inline_jwks: inlineJwks || null,
           enabled: issuerModal.enabled,
         });
@@ -500,6 +516,7 @@ export function FederationPage() {
             audiences,
             jwks_uri: jwksUri || null,
             proxy_header: proxyHeader || null,
+            fallback_subject_claim: fallbackSubjectClaim || null,
             inline_jwks: inlineJwks || null,
             enabled: issuerModal.enabled,
           },
@@ -1098,6 +1115,11 @@ export function FederationPage() {
                               {issuer.proxy_header ? (
                                 <Badge tone="mono">
                                   header: {issuer.proxy_header}
+                                </Badge>
+                              ) : null}
+                              {issuer.fallback_subject_claim ? (
+                                <Badge tone="mono">
+                                  fallback sub: {issuer.fallback_subject_claim}
                                 </Badge>
                               ) : null}
                             </div>
@@ -1859,11 +1881,39 @@ export function FederationPage() {
                 }
               />
             </Field>
-            <details className="rounded-sm border border-subtle p-3">
+            <details
+              open={issuerModal.advancedOpen}
+              onToggle={(e) => {
+                const isOpen = e.currentTarget.open;
+                setIssuerModal((prev) =>
+                  prev && prev.advancedOpen !== isOpen
+                    ? { ...prev, advancedOpen: isOpen }
+                    : prev,
+                );
+              }}
+              className="rounded-sm border border-subtle p-3"
+            >
               <summary className="cursor-pointer text-body-sm font-medium text-text">
-                Advanced: Inline JWKS (offline / air-gapped JSON)
+                Advanced: Inline JWKS &amp; fallback subject claim
               </summary>
-              <div className="mt-3">
+              <div className="mt-3 space-y-3">
+                <Field
+                  label="Fallback subject claim (optional)"
+                  hint="Optional claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Matches explicit_principal sub_exact rules only."
+                >
+                  <input
+                    id="fed-issuer-fallback-subject-claim"
+                    className={`${INPUT_CLASS} font-mono`}
+                    placeholder="common_name"
+                    value={issuerModal.fallbackSubjectClaim}
+                    onChange={(e) =>
+                      setIssuerModal({
+                        ...issuerModal,
+                        fallbackSubjectClaim: e.target.value,
+                      })
+                    }
+                  />
+                </Field>
                 <Field
                   label="Inline JWKS JSON"
                   hint='Optional {"keys": [...]} JSON set. Avoids outbound JWKS HTTP fetches.'

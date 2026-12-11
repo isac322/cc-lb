@@ -28,7 +28,7 @@ pub use credits::{
 pub use error::{InternalError, InternalErrorKind, InternalErrorStage};
 pub use identity::{
     Principal, PrincipalKind, PrincipalKindLite, ReplicaIdentity,
-    normalize_and_validate_proxy_header,
+    normalize_and_validate_fallback_subject_claim, normalize_and_validate_proxy_header,
 };
 pub use openai_oauth_compat::{
     CoerceOrReject, DropOrReject, EmulateDropOrReject, EmulateOrReject, EnabledOrDisabled,

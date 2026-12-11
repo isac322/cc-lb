@@ -18,6 +18,7 @@ import {
   buildAdminManualSnippets,
   buildAdminSetupPrompt,
   IDP_PRESETS,
+  normalizeAndValidateFallbackSubjectClaim,
   normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   validateEndpointInput,
@@ -134,6 +135,7 @@ export function FederationSetupPanel({
   const [customIssuerUrl, setCustomIssuerUrl] = useState('');
   const [customAudiences, setCustomAudiences] = useState('');
   const [proxyHeader, setProxyHeader] = useState('');
+  const [fallbackSubjectClaim, setFallbackSubjectClaim] = useState('');
   const [matchHint, setMatchHint] = useState('');
   const [allowUnrestricted, setAllowUnrestricted] = useState(false);
 
@@ -155,6 +157,10 @@ export function FederationSetupPanel({
     const headerErr = normalizeAndValidateProxyHeader(proxyHeader).error;
     if (headerErr) return headerErr;
 
+    const fallbackSubErr =
+      normalizeAndValidateFallbackSubjectClaim(fallbackSubjectClaim).error;
+    if (fallbackSubErr) return fallbackSubErr;
+
     return parseAndValidateMatchClaims(matchHint, idpPreset, allowUnrestricted)
       .error;
   }, [
@@ -162,6 +168,7 @@ export function FederationSetupPanel({
     adminUrl,
     customIssuerUrl,
     proxyHeader,
+    fallbackSubjectClaim,
     matchHint,
     idpPreset,
     allowUnrestricted,
@@ -176,6 +183,7 @@ export function FederationSetupPanel({
       customIssuerUrl,
       customAudiences,
       proxyHeader,
+      fallbackSubjectClaim,
       matchHint,
       allowUnrestricted,
     }),
@@ -187,6 +195,7 @@ export function FederationSetupPanel({
       customIssuerUrl,
       customAudiences,
       proxyHeader,
+      fallbackSubjectClaim,
       matchHint,
       allowUnrestricted,
     ],
@@ -263,6 +272,7 @@ export function FederationSetupPanel({
                 customIssuerUrl.trim() ||
                   customAudiences.trim() ||
                   proxyHeader.trim() ||
+                  fallbackSubjectClaim.trim() ||
                   matchHint.trim() ||
                   allowUnrestricted,
               ) || undefined
@@ -334,6 +344,23 @@ export function FederationSetupPanel({
                       idpPreset === 'cloudflare_access'
                         ? '{"sub_exact":"<cloudflare-access-sub>"}'
                         : '{"email_domain":"<your-company.com>"}'
+                    }
+                    className={cx(INPUT_CLASS, 'font-mono text-data')}
+                  />
+                </Field>
+
+                <Field
+                  label="Fallback subject claim (optional)"
+                  labelHelp="Claim used only when JWT sub is empty (e.g. common_name for Cloudflare Access service tokens). Matches explicit_principal sub_exact rules only."
+                >
+                  <input
+                    type="text"
+                    value={fallbackSubjectClaim}
+                    onChange={(e) => setFallbackSubjectClaim(e.target.value)}
+                    placeholder={
+                      idpPreset === 'cloudflare_access'
+                        ? 'common_name'
+                        : 'client_id'
                     }
                     className={cx(INPUT_CLASS, 'font-mono text-data')}
                   />

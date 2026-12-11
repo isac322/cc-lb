@@ -7,6 +7,7 @@ import {
   buildUserManualSnippets,
   buildUserOnboardingPrompt,
   inferAuthModeForIssuer,
+  normalizeAndValidateFallbackSubjectClaim,
   normalizeAndValidateProxyHeader,
   parseAndValidateMatchClaims,
   shellSingleQuote,
@@ -537,5 +538,57 @@ describe('federation setupGenerators', () => {
         `${invalid} should fail`,
       ).not.toBeNull();
     }
+  });
+
+  test('includes optional fallback_subject_claim in setup outputs and enforces validation rules', () => {
+    expect(normalizeAndValidateFallbackSubjectClaim('  common_name  ')).toEqual(
+      {
+        value: 'common_name',
+        error: null,
+      },
+    );
+    expect(normalizeAndValidateFallbackSubjectClaim('clientId')).toEqual({
+      value: 'clientId',
+      error: null,
+    });
+    for (const invalid of [
+      'sub',
+      'SUB',
+      'email',
+      '1bad',
+      'bad claim',
+      'a'.repeat(65),
+    ]) {
+      expect(
+        normalizeAndValidateFallbackSubjectClaim(invalid).error,
+        `${invalid} should fail`,
+      ).not.toBeNull();
+    }
+
+    const prompt = buildAdminSetupPrompt({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      mappingMode: 'explicit_principal',
+      proxyHeader: 'cf-access-jwt-assertion',
+      fallbackSubjectClaim: 'common_name',
+    });
+    expect(prompt).toContain('"fallback_subject_claim": "common_name"');
+    expect(prompt).toContain('`fallback_subject_claim` (`"common_name"`)');
+
+    const snippets = buildAdminManualSnippets({
+      adminUrl: 'https://admin.example.com',
+      proxyUrl: 'https://proxy.example.com',
+      idpPreset: 'cloudflare_access',
+      mappingMode: 'explicit_principal',
+      fallbackSubjectClaim: 'common_name',
+    });
+    expect(snippets[0]?.code).toContain(
+      '"fallback_subject_claim": "common_name"',
+    );
+    expect(snippets[0]?.code).toContain('REPLACE_FALLBACK_SUBJECT_CLAIM');
+    expect(snippets[1]?.code).toContain(
+      'fallback_subject_claim = "common_name"',
+    );
   });
 });

@@ -34,6 +34,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
                 "issuer_url": "https://accounts.google.com",
                 "jwks_uri": "https://www.googleapis.com/oauth2/v3/certs",
                 "proxy_header": "Cf-Access-Jwt-Assertion",
+                "fallback_subject_claim": "common_name",
                 "audiences": ["cc-lb"],
                 "enabled": true
             }),
@@ -42,6 +43,7 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
     assert_eq!(status, StatusCode::CREATED, "create issuer: {issuer}");
     assert!(headers.get("etag").is_some());
     assert_eq!(issuer["proxy_header"], "cf-access-jwt-assertion");
+    assert_eq!(issuer["fallback_subject_claim"], "common_name");
 
     // 1b. Invalid/reserved proxy_header -> 400
     let (bad_status, _, _) = server
@@ -60,6 +62,25 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
         .await;
     assert_eq!(bad_status, StatusCode::BAD_REQUEST);
 
+    // 1c. Invalid/reserved fallback_subject_claim -> 400
+    for bad_claim in ["", "sub", "email", "1bad"] {
+        let (bad_claim_status, _, _) = server
+            .client
+            .post_json(
+                "/admin/v1/federation/issuers",
+                json!({
+                    "id": "bad-claim",
+                    "name": "bad-claim",
+                    "issuer_url": "https://bad-claim.example.com",
+                    "fallback_subject_claim": bad_claim,
+                    "audiences": ["cc-lb"],
+                    "enabled": true
+                }),
+            )
+            .await;
+        assert_eq!(bad_claim_status, StatusCode::BAD_REQUEST);
+    }
+
     // 2. Patch issuer with stale revision -> 409, valid revision -> 200
     let (status, _, _) = server
         .client
@@ -77,13 +98,18 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
         .json(
             "PATCH",
             "/admin/v1/federation/issuers/google-corp",
-            Some(json!({ "audiences": ["cc-lb", "cc-lb-2"], "proxy_header": null })),
+            Some(json!({
+                "audiences": ["cc-lb", "cc-lb-2"],
+                "proxy_header": null,
+                "fallback_subject_claim": null
+            })),
             &[("if-match", "W/\"0\"")],
         )
         .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(updated_issuer["revision"], 1);
     assert!(updated_issuer.get("proxy_header").is_none());
+    assert!(updated_issuer.get("fallback_subject_claim").is_none());
 
     // 3. Create mapping rule
     let (status, _, rule) = server

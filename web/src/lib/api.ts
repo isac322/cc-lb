@@ -1971,6 +1971,7 @@ export interface FederationIssuer {
   jwks_uri?: string | null;
   inline_jwks?: string | null;
   proxy_header?: string | null;
+  fallback_subject_claim?: string | null;
   audiences: string[];
   enabled: boolean;
   seeded_by_config: boolean;
@@ -1986,6 +1987,7 @@ export interface CreateFederationIssuerInput {
   jwks_uri?: string | null;
   inline_jwks?: string | null;
   proxy_header?: string | null;
+  fallback_subject_claim?: string | null;
   audiences: string[];
   enabled: boolean;
 }
@@ -1996,6 +1998,7 @@ export interface UpdateFederationIssuerInput {
   jwks_uri?: string | null;
   inline_jwks?: string | null;
   proxy_header?: string | null;
+  fallback_subject_claim?: string | null;
   audiences?: string[];
   enabled?: boolean;
 }

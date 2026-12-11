@@ -167,6 +167,19 @@ test('includes optional proxy_header in admin setup output and rejects invalid h
   expect(
     screen.getByText(/"proxy_header": "cf-access-jwt-assertion"/),
   ).toBeDefined();
+
+  const fallbackSubInput = screen.getByLabelText(
+    'Fallback subject claim (optional)',
+  );
+  fireEvent.change(fallbackSubInput, { target: { value: 'sub' } });
+  expect(
+    screen.getByText(/reserved JWT or standard identity claim/),
+  ).toBeDefined();
+
+  fireEvent.change(fallbackSubInput, { target: { value: 'common_name' } });
+  expect(
+    screen.getByText(/"fallback_subject_claim": "common_name"/),
+  ).toBeDefined();
 });
 
 test('uses serverDefaultProxyOrigin for Proxy URL while keeping Admin URL on window origin', () => {

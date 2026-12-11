@@ -66,6 +66,37 @@ match_claims = {{ {key} = {audiences} }}
 }
 
 #[test]
+fn federation_issuer_rejects_reserved_or_malformed_fallback_subject_claim() {
+    for (claim, valid) in [
+        ("common_name", true),
+        ("clientId", true),
+        ("sub", false),
+        ("email", false),
+        ("1bad", false),
+        ("", false),
+    ] {
+        let (_dir, path) = crate::common::temp_config(&format!(
+            r#"
+[[federation.issuers]]
+id = "issuer-id"
+name = "issuer-name"
+issuer_url = "https://oidc.example.test"
+inline_jwks = '{{"keys":[]}}'
+fallback_subject_claim = "{claim}"
+audiences = ["ci"]
+"#,
+        ));
+        let result = Config::load(&path);
+        if valid {
+            assert!(result.is_ok(), "{result:?}");
+        } else {
+            let error = result.unwrap_err().to_string();
+            assert!(error.contains("fallback_subject_claim"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn missing_tls_files_fail_with_field_path() {
     let (_dir, path) = crate::common::temp_config(
         r#"[listener.tls]
