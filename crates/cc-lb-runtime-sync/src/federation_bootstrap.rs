@@ -137,7 +137,7 @@ pub async fn bootstrap_federation_config(
                     created.id,
                 );
             }
-            Err(StorageError::Conflict { .. }) => {
+            Err(StorageError::Conflict { message }) => {
                 let existing_by_id = match issuer.id.as_deref() {
                     Some(id) => storage
                         .get_federation_issuer(id)
@@ -172,7 +172,29 @@ pub async fn bootstrap_federation_config(
                             existing.id,
                         );
                     }
-                    (None, None) => {}
+                    (None, None) => {
+                        let existing_by_name = storage
+                            .list_federation_issuers()
+                            .await
+                            .map_err(|e| format!("reload conflicted federation issuer by name: {e}"))?
+                            .into_iter()
+                            .find(|candidate| candidate.name == issuer.name);
+                        if let Some(conflict_issuer) = existing_by_name {
+                            return Err(format!(
+                                "federation issuer '{}' (id={}, url={}) conflicts with persisted issuer '{}' (id={}, url={}) on name",
+                                issuer.name,
+                                issuer.id.as_deref().unwrap_or("<auto>"),
+                                issuer.issuer_url,
+                                conflict_issuer.name,
+                                conflict_issuer.id,
+                                conflict_issuer.issuer_url,
+                            ));
+                        }
+                        return Err(format!(
+                            "bootstrap federation issuer '{}': {message}",
+                            issuer.name
+                        ));
+                    }
                 }
             }
             Err(err) => {
@@ -189,13 +211,18 @@ pub async fn bootstrap_federation_config(
             .list_federation_issuers()
             .await
             .map_err(|e| format!("list federation issuers: {e}"))?;
-        let persisted_ids: HashSet<String> = persisted_issuers.into_iter().map(|i| i.id).collect();
-        for persisted_id in &persisted_ids {
+        for persisted in persisted_issuers {
             record_issuer_alias(
                 &mut issuer_aliases,
                 &mut ambiguous_aliases,
-                persisted_id.clone(),
-                persisted_id.clone(),
+                persisted.id.clone(),
+                persisted.id.clone(),
+            );
+            record_issuer_alias(
+                &mut issuer_aliases,
+                &mut ambiguous_aliases,
+                persisted.name,
+                persisted.id,
             );
         }
     }
@@ -221,12 +248,17 @@ pub async fn bootstrap_federation_config(
 
     for (rule, resolved_issuer_id) in cfg.rules.iter().zip(resolved_rule_issuers) {
         if let Some(id) = rule.id.as_deref()
-            && storage
+            && let Some(existing) = storage
                 .get_federation_rule(id)
                 .await
                 .map_err(|e| format!("lookup federation rule {id}: {e}"))?
-                .is_some()
         {
+            if existing.issuer_id != resolved_issuer_id {
+                return Err(format!(
+                    "bootstrap federation rule '{}' (id={}, issuer_id={}) conflicts with persisted rule '{}' (issuer_id={})",
+                    rule.name, id, resolved_issuer_id, existing.name, existing.issuer_id
+                ));
+            }
             continue;
         }
         let existing_for_issuer = storage
@@ -241,13 +273,30 @@ pub async fn bootstrap_federation_config(
             rule.target_principal_id.as_deref(),
             rule.target_principal_name.as_deref(),
         ) {
-            (Some(raw_id), _) => {
+            (Some(raw_id), opt_name) => {
                 let parsed = Uuid::parse_str(raw_id).map_err(|err| {
                     format!(
                         "bootstrap federation rule '{}': invalid target_principal_id: {err}",
                         rule.name
                     )
                 })?;
+                if let Some(name) = opt_name {
+                    let principal = PrincipalStore::get_by_name(storage, name)
+                        .await
+                        .map_err(|e| format!("lookup principal '{name}': {e}"))?
+                        .ok_or_else(|| {
+                            format!(
+                                "bootstrap federation rule '{}': target principal '{name}' not found",
+                                rule.name
+                            )
+                        })?;
+                    if principal.id != parsed {
+                        return Err(format!(
+                            "bootstrap federation rule '{}': target_principal_id '{parsed}' conflicts with target_principal_name '{name}' ('{}')",
+                            rule.name, principal.id
+                        ));
+                    }
+                }
                 Some(parsed)
             }
             (None, Some(name)) => {
@@ -593,5 +642,242 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn bootstrap_fails_closed_on_issuer_name_only_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_test_sqlite(&dir).await;
+
+        storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("issuer-a".to_owned()),
+                    name: "corp".to_owned(),
+                    issuer_url: "https://idp-a.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    proxy_header: None,
+                    fallback_subject_claim: None,
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        let cfg = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: vec![FederationIssuerBootstrapConfig {
+                id: Some("issuer-b".to_owned()),
+                name: "corp".to_owned(),
+                issuer_url: "https://idp-b.example.com".to_owned(),
+                jwks_uri: None,
+                inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                proxy_header: Some("x-corp-jwt".to_owned()),
+                fallback_subject_claim: None,
+                audiences: vec!["cc-lb".to_owned()],
+                enabled: true,
+            }],
+            rules: Vec::new(),
+        };
+
+        let err = bootstrap_federation_config(&storage, &cfg, 1_700_000_010)
+            .await
+            .unwrap_err();
+        assert!(err.contains("conflicts with persisted issuer"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bootstrap_indexes_persisted_issuer_names_when_config_issuers_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_test_sqlite(&dir).await;
+
+        storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("persisted-id".to_owned()),
+                    name: "corp-alias".to_owned(),
+                    issuer_url: "https://idp.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    proxy_header: None,
+                    fallback_subject_claim: None,
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        let cfg = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: Vec::new(),
+            rules: vec![FederationRuleBootstrapConfig {
+                id: Some("rule-by-name".to_owned()),
+                issuer_id: "corp-alias".to_owned(),
+                name: "rule-by-name".to_owned(),
+                match_claims: FederationMatchClaimsConfig::default(),
+                mapping_mode: FederationMappingModeConfig::JitHuman,
+                target_principal_id: None,
+                target_principal_name: None,
+                jit_template: Some(FederationJitTemplateConfig::default()),
+                token_ttl_secs: 900,
+                enabled: true,
+            }],
+        };
+
+        bootstrap_federation_config(&storage, &cfg, 1_700_000_010)
+            .await
+            .expect("rule referencing persisted issuer name must succeed");
+        let rules = storage.list_federation_rules(Some("persisted-id")).await.unwrap();
+        assert_eq!(rules.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn bootstrap_rejects_rule_id_bound_to_different_issuer_and_conflicting_principal_refs() {
+        use cc_lb_storage_api::{PrincipalCreate, PrincipalKind};
+        let dir = tempfile::tempdir().unwrap();
+        let storage = open_test_sqlite(&dir).await;
+
+        storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("iss-1".to_owned()),
+                    name: "iss-1".to_owned(),
+                    issuer_url: "https://iss-1.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    proxy_header: None,
+                    fallback_subject_claim: None,
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        storage
+            .create_federation_issuer(
+                FederationIssuerCreate {
+                    id: Some("iss-2".to_owned()),
+                    name: "iss-2".to_owned(),
+                    issuer_url: "https://iss-2.example.com".to_owned(),
+                    jwks_uri: None,
+                    inline_jwks: Some("{\"keys\":[]}".to_owned()),
+                    proxy_header: None,
+                    fallback_subject_claim: None,
+                    audiences: vec!["cc-lb".to_owned()],
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+        storage
+            .create_federation_rule(
+                FederationRuleCreate {
+                    id: Some("shared-rule".to_owned()),
+                    issuer_id: "iss-1".to_owned(),
+                    name: "shared-rule".to_owned(),
+                    match_claims: FederationMatchClaims::default(),
+                    mapping_mode: FederationMappingMode::JitHuman,
+                    target_principal_id: None,
+                    jit_template: Some(FederationJitTemplate::default()),
+                    token_ttl_secs: 900,
+                    enabled: true,
+                    seeded_by_config: false,
+                },
+                1_700_000_000,
+            )
+            .await
+            .unwrap();
+
+        let bad_rule_issuer = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: Vec::new(),
+            rules: vec![FederationRuleBootstrapConfig {
+                id: Some("shared-rule".to_owned()),
+                issuer_id: "iss-2".to_owned(),
+                name: "shared-rule".to_owned(),
+                match_claims: FederationMatchClaimsConfig::default(),
+                mapping_mode: FederationMappingModeConfig::JitHuman,
+                target_principal_id: None,
+                target_principal_name: None,
+                jit_template: Some(FederationJitTemplateConfig::default()),
+                token_ttl_secs: 900,
+                enabled: true,
+            }],
+        };
+        let err = bootstrap_federation_config(&storage, &bad_rule_issuer, 1_700_000_010)
+            .await
+            .unwrap_err();
+        assert!(err.contains("conflicts with persisted rule"), "{err}");
+
+        let p1 = PrincipalStore::create(
+            &storage,
+            PrincipalCreate {
+                name: "principal-one".to_owned(),
+                kind: PrincipalKind::Machine,
+                allowed_models: vec![],
+                allowed_upstreams: vec![],
+                default_limits: vec![],
+                cache_keepalive: None,
+                openai_oauth_compat: None,
+            },
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+        let p2 = PrincipalStore::create(
+            &storage,
+            PrincipalCreate {
+                name: "principal-two".to_owned(),
+                kind: PrincipalKind::Machine,
+                allowed_models: vec![],
+                allowed_upstreams: vec![],
+                default_limits: vec![],
+                cache_keepalive: None,
+                openai_oauth_compat: None,
+            },
+            1_700_000_000,
+        )
+        .await
+        .unwrap();
+
+        let bad_principal_ref = FederationConfig {
+            enabled: true,
+            token_issuer: "cc-lb".to_owned(),
+            allow_loopback_jwks_http: false,
+            issuers: Vec::new(),
+            rules: vec![FederationRuleBootstrapConfig {
+                id: Some("mismatch-principal-rule".to_owned()),
+                issuer_id: "iss-2".to_owned(),
+                name: "mismatch-principal-rule".to_owned(),
+                match_claims: FederationMatchClaimsConfig::default(),
+                mapping_mode: FederationMappingModeConfig::ExplicitPrincipal,
+                target_principal_id: Some(p1.id.to_string()),
+                target_principal_name: Some(p2.name),
+                jit_template: None,
+                token_ttl_secs: 900,
+                enabled: true,
+            }],
+        };
+        let err = bootstrap_federation_config(&storage, &bad_principal_ref, 1_700_000_010)
+            .await
+            .unwrap_err();
+        assert!(err.contains("conflicts with target_principal_name"), "{err}");
     }
 }
