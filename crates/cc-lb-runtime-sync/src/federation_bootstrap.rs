@@ -176,7 +176,9 @@ pub async fn bootstrap_federation_config(
                         let existing_by_name = storage
                             .list_federation_issuers()
                             .await
-                            .map_err(|e| format!("reload conflicted federation issuer by name: {e}"))?
+                            .map_err(|e| {
+                                format!("reload conflicted federation issuer by name: {e}")
+                            })?
                             .into_iter()
                             .find(|candidate| candidate.name == issuer.name);
                         if let Some(conflict_issuer) = existing_by_name {
@@ -738,7 +740,10 @@ mod tests {
         bootstrap_federation_config(&storage, &cfg, 1_700_000_010)
             .await
             .expect("rule referencing persisted issuer name must succeed");
-        let rules = storage.list_federation_rules(Some("persisted-id")).await.unwrap();
+        let rules = storage
+            .list_federation_rules(Some("persisted-id"))
+            .await
+            .unwrap();
         assert_eq!(rules.len(), 1);
     }
 
@@ -878,6 +883,9 @@ mod tests {
         let err = bootstrap_federation_config(&storage, &bad_principal_ref, 1_700_000_010)
             .await
             .unwrap_err();
-        assert!(err.contains("conflicts with target_principal_name"), "{err}");
+        assert!(
+            err.contains("conflicts with target_principal_name"),
+            "{err}"
+        );
     }
 }

@@ -367,7 +367,10 @@ impl FederationRuleUpdate {
         let mapping_mode = self.mapping_mode.unwrap_or(current.mapping_mode);
         let has_explicit_target_principal = self.target_principal_id.flatten().is_some();
         let has_explicit_jit_template = self.jit_template.as_ref().is_some_and(Option::is_some)
-            || self.jit_template_patch.as_ref().is_some_and(Option::is_some);
+            || self
+                .jit_template_patch
+                .as_ref()
+                .is_some_and(Option::is_some);
 
         let mut jit_template = match self.jit_template {
             Some(explicit) => explicit,

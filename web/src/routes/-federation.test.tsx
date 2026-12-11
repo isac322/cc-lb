@@ -1751,3 +1751,48 @@ test('rule modal allows editing exact_claims, allowed_upstreams, default_limits,
   );
   expect(screen.getByText('No principals available')).toBeDefined();
 });
+
+test('rule modal distinguishes upstream load failure from empty upstream configuration', async () => {
+  const refetch = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(queries.useUpstreams).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isError: true,
+    error: new Error('upstream list unavailable'),
+    refetch,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({ rules: [] }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  await user.click(
+    screen.getAllByRole('button', { name: 'Add rule' })[0] as HTMLElement,
+  );
+  await user.click(screen.getByText('Advanced claims & JIT defaults'));
+
+  expect(screen.getByText('Could not load upstreams.')).toBeDefined();
+  expect(
+    screen.queryByText('No upstreams configured (unrestricted by default).'),
+  ).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(refetch).toHaveBeenCalledTimes(1);
+});

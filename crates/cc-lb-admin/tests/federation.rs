@@ -477,7 +477,11 @@ async fn federation_admin_hardening_regression() {
             .client
             .post_json("/admin/v1/federation/issuers", bad_issuer.clone())
             .await;
-        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_issuer}: {body}");
+        assert_eq!(
+            st,
+            StatusCode::BAD_REQUEST,
+            "expected 400 for {bad_issuer}: {body}"
+        );
         assert_eq!(body["error"], "invalid_input");
     }
 
@@ -513,7 +517,11 @@ async fn federation_admin_hardening_regression() {
             }),
         )
         .await;
-    assert_eq!(st, StatusCode::CREATED, "loopback issuer: {loopback_issuer}");
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "loopback issuer: {loopback_issuer}"
+    );
 
     // A7 on PATCH: reject invalid jwks_uri / inline_jwks while preserving on valid input.
     let (st, _, body) = server
@@ -529,11 +537,23 @@ async fn federation_admin_hardening_regression() {
 
     // A3: missing If-Match -> 428 if_match_required; malformed If-Match -> 400 invalid_if_match (no expected_revision fallback).
     for (method, path, body) in [
-        ("PATCH", "/admin/v1/federation/issuers/hardening-issuer", Some(json!({ "enabled": false }))),
-        ("DELETE", "/admin/v1/federation/issuers/hardening-issuer", None),
+        (
+            "PATCH",
+            "/admin/v1/federation/issuers/hardening-issuer",
+            Some(json!({ "enabled": false })),
+        ),
+        (
+            "DELETE",
+            "/admin/v1/federation/issuers/hardening-issuer",
+            None,
+        ),
     ] {
         let (st, _, resp) = server.client.json(method, path, body, &[]).await;
-        assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{method} {path}: {resp}");
+        assert_eq!(
+            st,
+            StatusCode::PRECONDITION_REQUIRED,
+            "{method} {path}: {resp}"
+        );
         assert_eq!(resp["error"], "if_match_required");
     }
     let (st, _, resp) = server
@@ -606,7 +626,12 @@ async fn federation_admin_hardening_regression() {
     // Missing/malformed/stale If-Match on rule routes (A2/A3).
     let (st, _, resp) = server
         .client
-        .json("DELETE", "/admin/v1/federation/rules/hardening-rule", None, &[])
+        .json(
+            "DELETE",
+            "/admin/v1/federation/rules/hardening-rule",
+            None,
+            &[],
+        )
         .await;
     assert_eq!(st, StatusCode::PRECONDITION_REQUIRED);
     assert_eq!(resp["error"], "if_match_required");
@@ -794,6 +819,15 @@ async fn federation_admin_hardening_regression() {
             .unwrap();
         ext_ids.push(rec.id);
     }
+
+    let (st, _, unpaginated) = server
+        .client
+        .get(&format!(
+            "/admin/v1/federation/identities?principal_id={live_pid}"
+        ))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{unpaginated}");
+    assert_eq!(unpaginated["identities"].as_array().unwrap().len(), 3);
 
     let (st, _, paged) = server
         .client

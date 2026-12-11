@@ -2795,8 +2795,28 @@ export function FederationPage() {
                                 </button>
                               </span>
                             ))}
-                          {upstreams.length === 0 &&
-                          ruleModal.jitAllowedUpstreams.length === 0 ? (
+                          {upstreamsQuery.isError ? (
+                            <span className="inline-flex flex-wrap items-center gap-2 text-caption text-danger-text">
+                              <span>Could not load upstreams.</span>
+                              <button
+                                type="button"
+                                disabled={rulePending}
+                                onClick={() => void upstreamsQuery.refetch()}
+                                className={cx(
+                                  'font-medium underline hover:no-underline',
+                                  rulePending && 'control-disabled',
+                                )}
+                              >
+                                Retry
+                              </button>
+                            </span>
+                          ) : upstreamsQuery.isLoading &&
+                            upstreams.length === 0 ? (
+                            <span className="text-caption text-text-muted">
+                              Loading upstreams…
+                            </span>
+                          ) : upstreams.length === 0 &&
+                            ruleModal.jitAllowedUpstreams.length === 0 ? (
                             <span className="text-caption text-text-muted">
                               No upstreams configured (unrestricted by default).
                             </span>

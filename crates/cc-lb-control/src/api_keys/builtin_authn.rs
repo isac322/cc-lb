@@ -69,40 +69,11 @@ struct PrincipalMissFallback {
     load_view: PrincipalViewLoadCallback,
 }
 
-const UNKNOWN_KID_RECONCILE_COOLDOWN: Duration = Duration::from_secs(5);
-const UNKNOWN_KID_RECONCILE_TIMEOUT: Duration = Duration::from_secs(2);
-
-#[derive(Default)]
-struct UnknownKidRefreshState {
-    in_flight: Option<tokio::sync::watch::Receiver<bool>>,
-    last_finished: Option<tokio::time::Instant>,
-}
-
-struct UnknownKidRefreshGuard<'a> {
-    state: &'a std::sync::Mutex<UnknownKidRefreshState>,
-    tx: tokio::sync::watch::Sender<bool>,
-}
-
-impl Drop for UnknownKidRefreshGuard<'_> {
-    fn drop(&mut self) {
-        {
-            let mut guard = self
-                .state
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            guard.in_flight = None;
-            guard.last_finished = Some(tokio::time::Instant::now());
-        }
-        let _ = self.tx.send(true);
-    }
-}
-
 #[derive(Clone)]
 pub struct BuiltinAuthn {
     key_store: Arc<KeyStore>,
     clock: ClockHandle,
     principal_miss_fallback: Arc<OnceLock<PrincipalMissFallback>>,
-    unknown_kid_refresh: Arc<std::sync::Mutex<UnknownKidRefreshState>>,
     proxy_header_authenticator: Arc<OnceLock<ProxyHeaderAuthCallback>>,
 }
 
@@ -181,7 +152,6 @@ impl BuiltinAuthn {
             key_store,
             clock,
             principal_miss_fallback: Arc::new(OnceLock::new()),
-            unknown_kid_refresh: Arc::new(std::sync::Mutex::new(UnknownKidRefreshState::default())),
             proxy_header_authenticator: Arc::new(OnceLock::new()),
         }
     }
@@ -284,60 +254,6 @@ impl BuiltinAuthn {
         })
     }
 
-    async fn try_refresh_view_on_unknown_kid(
-        &self,
-        fallback: &PrincipalMissFallback,
-    ) -> Option<Arc<PrincipalView>> {
-        enum Role<'a> {
-            Leader(UnknownKidRefreshGuard<'a>),
-            Waiter(tokio::sync::watch::Receiver<bool>),
-            Cooldown,
-        }
-
-        let role = {
-            let mut guard = self
-                .unknown_kid_refresh
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some(rx) = guard.in_flight.clone() {
-                Role::Waiter(rx)
-            } else if guard
-                .last_finished
-                .is_some_and(|finished| {
-                    tokio::time::Instant::now().saturating_duration_since(finished)
-                        < UNKNOWN_KID_RECONCILE_COOLDOWN
-                })
-            {
-                Role::Cooldown
-            } else {
-                let (tx, rx) = tokio::sync::watch::channel(false);
-                guard.in_flight = Some(rx);
-                Role::Leader(UnknownKidRefreshGuard {
-                    state: &self.unknown_kid_refresh,
-                    tx,
-                })
-            }
-        };
-
-        match role {
-            Role::Cooldown => None,
-            Role::Waiter(mut rx) => {
-                let _ = tokio::time::timeout(
-                    UNKNOWN_KID_RECONCILE_TIMEOUT,
-                    rx.wait_for(|done| *done),
-                )
-                .await;
-                Some((fallback.load_view)())
-            }
-            Role::Leader(_guard) => {
-                let _ = tokio::time::timeout(UNKNOWN_KID_RECONCILE_TIMEOUT, (fallback.on_miss)())
-                    .await;
-                drop(_guard);
-                Some((fallback.load_view)())
-            }
-        }
-    }
-
     async fn authenticate_federated(
         &self,
         token: &str,
@@ -347,30 +263,11 @@ impl BuiltinAuthn {
             .federation_verifier()
             .ok_or(BuiltinAuthError::InvalidFormat)?;
         let now = unix_secs(self.clock.now());
-        let mut refreshed_view_slot: Option<Arc<PrincipalView>> = None;
-        let verified = match verifier.verify_at(token, now) {
-            Ok(verified) => verified,
-            Err(FederatedTokenError::UnknownKid) => {
-                if let Some(fallback) = self.principal_miss_fallback.get()
-                    && let Some(next_view) = self.try_refresh_view_on_unknown_kid(fallback).await
-                {
-                    let next_verifier = next_view
-                        .federation_verifier()
-                        .ok_or(BuiltinAuthError::InvalidFormat)?;
-                    let verified = next_verifier
-                        .verify_at(token, now)
-                        .map_err(map_federated_error)?;
-                    refreshed_view_slot = Some(next_view);
-                    verified
-                } else {
-                    return Err(BuiltinAuthError::SignatureMismatch);
-                }
-            }
-            Err(err) => return Err(map_federated_error(err)),
-        };
-        let active_view = refreshed_view_slot.as_deref().unwrap_or(view);
+        let verified = verifier
+            .verify_at(token, now)
+            .map_err(map_federated_error)?;
         let principal_id = verified.claims.sub;
-        let principal_kind = match verify_principal_active(active_view, &principal_id) {
+        let principal_kind = match verify_principal_active(view, &principal_id) {
             Ok(kind) => kind,
             Err(BuiltinAuthError::PrincipalMissing) => {
                 if let Some(fallback) = self.principal_miss_fallback.get() {
@@ -503,6 +400,10 @@ fn map_federated_error(error: FederatedTokenError) -> BuiltinAuthError {
         FederatedTokenError::Malformed | FederatedTokenError::UnsupportedHeader => {
             BuiltinAuthError::InvalidFormat
         }
+        // Fail closed on unverified unknown key IDs: do not trigger storage or view
+        // reconciliation from unauthenticated traffic. Signing-key updates propagate via
+        // synchronous admin rebind, Postgres NOTIFY (`cclb_federation_signing_key_changed`),
+        // and the periodic reconciler (`federation_revision_fingerprint`).
         FederatedTokenError::UnknownKid
         | FederatedTokenError::SignatureMismatch
         | FederatedTokenError::NotYetValid
@@ -1614,96 +1515,5 @@ mod tests {
             BuiltinAuthError::InvalidFormat
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
-    }
-
-    #[tokio::test]
-    async fn unknown_kid_triggers_cooldown_bounded_reconcile_fallback() {
-        use cc_lb_clock::Clock as _;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        tokio::time::pause();
-        let now = unix_secs(cc_lb_clock::SystemClock.now());
-        let target_id = uuid::Uuid::new_v4().to_string();
-        let old_pair = cc_lb_oidc::FederatedSigningKeyPair::generate("kid-old".to_owned()).unwrap();
-        let new_pair = cc_lb_oidc::FederatedSigningKeyPair::generate("kid-new".to_owned()).unwrap();
-        let new_token = new_pair.sign(&federated_claims(&target_id, now)).unwrap();
-        let random_kid_pair =
-            cc_lb_oidc::FederatedSigningKeyPair::generate("kid-bogus".to_owned()).unwrap();
-        let random_token = random_kid_pair
-            .sign(&federated_claims(&target_id, now))
-            .unwrap();
-
-        let old_view = Arc::new(
-            PrincipalView::for_tests(&target_id, true, Vec::new(), Vec::new(), HashMap::new())
-                .with_federation_verifier(Arc::new(
-                    cc_lb_oidc::FederatedTokenVerifier::with_keys(
-                        "cc-lb",
-                        HashMap::from([(
-                            "kid-old".to_owned(),
-                            Arc::new(old_pair.verifying_key()),
-                        )]),
-                    ),
-                )),
-        );
-        let refreshed_view = Arc::new(
-            PrincipalView::for_tests(&target_id, true, Vec::new(), Vec::new(), HashMap::new())
-                .with_federation_verifier(Arc::new(
-                    cc_lb_oidc::FederatedTokenVerifier::with_keys(
-                        "cc-lb",
-                        HashMap::from([
-                            ("kid-old".to_owned(), Arc::new(old_pair.verifying_key())),
-                            ("kid-new".to_owned(), Arc::new(new_pair.verifying_key())),
-                        ]),
-                    ),
-                )),
-        );
-
-        let (authn, _) = api_key_authn(LookupAction::Unavailable);
-        let reconcile_calls = Arc::new(AtomicUsize::new(0));
-        let view_slot = Arc::new(std::sync::Mutex::new(Arc::clone(&old_view)));
-        authn.set_principal_miss_fallback(
-            Arc::new(StubPrincipalStore { record: None }),
-            {
-                let reconcile_calls = Arc::clone(&reconcile_calls);
-                let view_slot = Arc::clone(&view_slot);
-                let refreshed_view = Arc::clone(&refreshed_view);
-                Arc::new(move || {
-                    let reconcile_calls = Arc::clone(&reconcile_calls);
-                    let view_slot = Arc::clone(&view_slot);
-                    let refreshed_view = Arc::clone(&refreshed_view);
-                    Box::pin(async move {
-                        reconcile_calls.fetch_add(1, Ordering::SeqCst);
-                        *view_slot.lock().unwrap() = refreshed_view;
-                    })
-                })
-            },
-            {
-                let view_slot = Arc::clone(&view_slot);
-                Arc::new(move || Arc::clone(&view_slot.lock().unwrap()))
-            },
-        );
-
-        // 1. Unknown kid recovers via 1 bounded reconcile and authenticates against refreshed view.
-        let ok = authn
-            .authenticate(&headers(&new_token), &old_view)
-            .await
-            .expect("refreshed verifier should accept newly minted kid");
-        assert_eq!(ok.principal_id, target_id);
-        assert_eq!(reconcile_calls.load(Ordering::SeqCst), 1);
-
-        // 2. Unknown kid flood within 5s cooldown rejects immediately without invoking reconcile.
-        assert_eq!(
-            authn_error(authn.authenticate(&headers(&random_token), &refreshed_view).await),
-            BuiltinAuthError::SignatureMismatch
-        );
-        assert_eq!(reconcile_calls.load(Ordering::SeqCst), 1);
-
-        // 3. Advancing past the 5s cooldown allows another bounded reconcile attempt.
-        tokio::time::advance(Duration::from_secs(6)).await;
-        assert_eq!(
-            authn_error(authn.authenticate(&headers(&random_token), &refreshed_view).await),
-            BuiltinAuthError::SignatureMismatch
-        );
-        assert_eq!(reconcile_calls.load(Ordering::SeqCst), 2);
     }
 }
