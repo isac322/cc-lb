@@ -356,6 +356,22 @@ pub fn profile_cache_key(
             .unwrap_or("")
             .as_bytes(),
     );
+    append_len_prefixed(
+        &mut material,
+        profile.organization_id.as_deref().unwrap_or("").as_bytes(),
+    );
+    append_len_prefixed(
+        &mut material,
+        profile
+            .service_account_id
+            .as_deref()
+            .unwrap_or("")
+            .as_bytes(),
+    );
+    append_len_prefixed(
+        &mut material,
+        profile.workspace_id.as_deref().unwrap_or("").as_bytes(),
+    );
     match &profile.assertion_source {
         AssertionSource::Command(cmd) => {
             material.extend_from_slice(b"cmd");
@@ -679,6 +695,25 @@ mod tests {
         assert_ne!(
             profile_cache_key(&cfg, "dev", &prof_id),
             profile_cache_key(&cfg, "dev", &prof_access),
+        );
+
+        let mut prof_org = prof_id.clone();
+        prof_org.organization_id = Some("org-1".to_owned());
+        assert_ne!(
+            profile_cache_key(&cfg, "dev", &prof_id),
+            profile_cache_key(&cfg, "dev", &prof_org),
+        );
+        let mut prof_sa = prof_id.clone();
+        prof_sa.service_account_id = Some("sa-1".to_owned());
+        assert_ne!(
+            profile_cache_key(&cfg, "dev", &prof_id),
+            profile_cache_key(&cfg, "dev", &prof_sa),
+        );
+        let mut prof_ws = prof_id.clone();
+        prof_ws.workspace_id = Some("ws-1".to_owned());
+        assert_ne!(
+            profile_cache_key(&cfg, "dev", &prof_id),
+            profile_cache_key(&cfg, "dev", &prof_ws),
         );
     }
 

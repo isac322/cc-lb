@@ -265,6 +265,7 @@ async fn create_issuer(
             let audit = FederationAudit {
                 action: "federation_issuer_create".to_owned(),
                 route: "/admin/v1/federation/issuers".to_owned(),
+                target_principal_id: None,
                 status: StatusCode::CREATED,
                 payload: Some(json!({
                     "issuer_id": record.id,
@@ -299,8 +300,9 @@ async fn update_issuer(
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
-    let Some(expected_revision) = if_match_revision(&headers).or(body.expected_revision) else {
-        return missing_if_match();
+    let expected_revision = match resolve_expected_revision(&headers, body.expected_revision) {
+        Ok(rev) => rev,
+        Err(err) => return err.into_response(),
     };
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let update = FederationIssuerUpdate {
@@ -323,6 +325,7 @@ async fn update_issuer(
             let audit = FederationAudit {
                 action: "federation_issuer_update".to_owned(),
                 route,
+                target_principal_id: None,
                 status: StatusCode::OK,
                 payload: Some(json!({
                     "issuer_id": record.id,
@@ -354,8 +357,9 @@ async fn delete_issuer(
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
-    let Some(expected_revision) = if_match_revision(&headers) else {
-        return missing_if_match();
+    let expected_revision = match resolve_expected_revision(&headers, None) {
+        Ok(rev) => rev,
+        Err(err) => return err.into_response(),
     };
     match storage
         .delete_federation_issuer(&id, expected_revision)
@@ -366,6 +370,7 @@ async fn delete_issuer(
             let audit = FederationAudit {
                 action: "federation_issuer_delete".to_owned(),
                 route,
+                target_principal_id: None,
                 status: StatusCode::NO_CONTENT,
                 payload: Some(json!({ "issuer_id": id })),
             };
@@ -446,11 +451,13 @@ async fn create_rule(
             let audit = FederationAudit {
                 action: "federation_rule_create".to_owned(),
                 route: "/admin/v1/federation/rules".to_owned(),
+                target_principal_id: record.target_principal_id.map(|u| u.to_string()),
                 status: StatusCode::CREATED,
                 payload: Some(json!({
                     "rule_id": record.id,
                     "issuer_id": record.issuer_id,
                     "mapping_mode": record.mapping_mode,
+                    "target_principal_id": record.target_principal_id,
                 })),
             };
             complete_federation_mutation(state.clone(), identity, audit, move || {
@@ -478,8 +485,9 @@ async fn update_rule(
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
-    let Some(expected_revision) = if_match_revision(&headers).or(body.expected_revision) else {
-        return missing_if_match();
+    let expected_revision = match resolve_expected_revision(&headers, body.expected_revision) {
+        Ok(rev) => rev,
+        Err(err) => return err.into_response(),
     };
     let now = cc_lb_clock::unix_secs(state.clock.now());
     let update = FederationRuleUpdate {
@@ -503,10 +511,13 @@ async fn update_rule(
             let audit = FederationAudit {
                 action: "federation_rule_update".to_owned(),
                 route,
+                target_principal_id: record.target_principal_id.map(|u| u.to_string()),
                 status: StatusCode::OK,
                 payload: Some(json!({
                     "rule_id": record.id,
                     "revision": record.revision,
+                    "mapping_mode": record.mapping_mode,
+                    "target_principal_id": record.target_principal_id,
                     "enabled": record.enabled,
                 })),
             };
@@ -532,8 +543,9 @@ async fn delete_rule(
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
-    let Some(expected_revision) = if_match_revision(&headers) else {
-        return missing_if_match();
+    let expected_revision = match resolve_expected_revision(&headers, None) {
+        Ok(rev) => rev,
+        Err(err) => return err.into_response(),
     };
     match storage.delete_federation_rule(&id, expected_revision).await {
         Ok(true) => {
@@ -541,6 +553,7 @@ async fn delete_rule(
             let audit = FederationAudit {
                 action: "federation_rule_delete".to_owned(),
                 route,
+                target_principal_id: None,
                 status: StatusCode::NO_CONTENT,
                 payload: Some(json!({ "rule_id": id })),
             };
@@ -565,18 +578,25 @@ async fn list_identities(
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_IDENTITIES_LIMIT)
-        .min(MAX_IDENTITIES_LIMIT);
     let offset = query.offset.unwrap_or(0);
     let result = match query.principal_id {
-        Some(principal_id) => {
-            storage
-                .list_external_identities_for_principal(principal_id)
-                .await
+        Some(principal_id) => storage
+            .list_external_identities_for_principal(principal_id)
+            .await
+            .map(|items| {
+                let iter = items.into_iter().skip(offset);
+                match query.limit {
+                    Some(limit) => iter.take(limit.min(MAX_IDENTITIES_LIMIT)).collect(),
+                    None => iter.collect(),
+                }
+            }),
+        None => {
+            let limit = query
+                .limit
+                .unwrap_or(DEFAULT_IDENTITIES_LIMIT)
+                .min(MAX_IDENTITIES_LIMIT);
+            storage.list_external_identities(limit, offset).await
         }
-        None => storage.list_external_identities(limit, offset).await,
     };
     match result {
         Ok(identities) => Json(json!({ "identities": identities })).into_response(),
@@ -596,20 +616,26 @@ async fn delete_identity(
         return storage_unavailable();
     };
     match storage.delete_external_identity(id).await {
-        Ok(true) => {
+        Ok(Some(deleted)) => {
             let route = format!("/admin/v1/federation/identities/{id}");
             let audit = FederationAudit {
                 action: "federation_identity_unlink".to_owned(),
                 route,
+                target_principal_id: Some(deleted.principal_id.to_string()),
                 status: StatusCode::NO_CONTENT,
-                payload: Some(json!({ "identity_id": id })),
+                payload: Some(json!({
+                    "identity_id": id,
+                    "principal_id": deleted.principal_id,
+                    "authority": deleted.authority,
+                    "subject": deleted.subject,
+                })),
             };
             complete_federation_mutation(state.clone(), identity, audit, || {
                 StatusCode::NO_CONTENT.into_response()
             })
             .await
         }
-        Ok(false) => not_found("federation_identity_not_found"),
+        Ok(None) => not_found("federation_identity_not_found"),
         Err(err) => storage_error(err),
     }
 }
@@ -663,6 +689,7 @@ async fn rotate_signing_key(
             let audit = FederationAudit {
                 action: "federation_signing_key_rotate".to_owned(),
                 route: "/admin/v1/federation/signing-keys/rotate".to_owned(),
+                target_principal_id: None,
                 status: StatusCode::OK,
                 payload: Some(json!({ "kid": summary.kid })),
             };
@@ -694,6 +721,7 @@ async fn retire_signing_key(
             let audit = FederationAudit {
                 action: "federation_signing_key_retire".to_owned(),
                 route,
+                target_principal_id: None,
                 status: StatusCode::OK,
                 payload: Some(json!({ "kid": summary.kid })),
             };
@@ -710,6 +738,7 @@ async fn retire_signing_key(
 struct FederationAudit {
     action: String,
     route: String,
+    target_principal_id: Option<String>,
     status: StatusCode,
     payload: Option<serde_json::Value>,
 }
@@ -732,7 +761,7 @@ where
                 system_component: None,
                 action: &audit.action,
                 route: &audit.route,
-                target_principal_id: None,
+                target_principal_id: audit.target_principal_id.as_deref(),
                 target_upstream: None,
                 api_key_id: None,
                 status: audit.status.as_u16(),
@@ -783,15 +812,62 @@ fn rule_response_with_etag(
     (status, headers, Json(record)).into_response()
 }
 
-fn if_match_revision(headers: &HeaderMap) -> Option<u64> {
-    let raw = headers.get(header::IF_MATCH)?.to_str().ok()?.trim();
-    if let Some(inner) = raw.strip_prefix("W/\"").and_then(|v| v.strip_suffix('"')) {
-        return inner.parse().ok();
+enum IfMatchParse {
+    Present(u64),
+    Missing,
+    Malformed,
+}
+
+fn parse_if_match_revision(headers: &HeaderMap) -> IfMatchParse {
+    let Some(header_val) = headers.get(header::IF_MATCH) else {
+        return IfMatchParse::Missing;
+    };
+    let Ok(raw) = header_val.to_str() else {
+        return IfMatchParse::Malformed;
+    };
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("W/\"")
+        .and_then(|v| v.strip_suffix('"'))
+    {
+        return inner
+            .parse()
+            .map_or(IfMatchParse::Malformed, IfMatchParse::Present);
     }
-    if let Some(inner) = raw.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
-        return inner.parse().ok();
+    if let Some(inner) = trimmed.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        return inner
+            .parse()
+            .map_or(IfMatchParse::Malformed, IfMatchParse::Present);
     }
-    raw.parse().ok()
+    trimmed
+        .parse()
+        .map_or(IfMatchParse::Malformed, IfMatchParse::Present)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExpectedRevisionError {
+    Missing,
+    Malformed,
+}
+
+impl ExpectedRevisionError {
+    fn into_response(self) -> axum::response::Response {
+        match self {
+            Self::Missing => error_response(StatusCode::PRECONDITION_REQUIRED, "if_match_required"),
+            Self::Malformed => error_response(StatusCode::BAD_REQUEST, "invalid_if_match"),
+        }
+    }
+}
+
+fn resolve_expected_revision(
+    headers: &HeaderMap,
+    body_expected_revision: Option<u64>,
+) -> Result<u64, ExpectedRevisionError> {
+    match parse_if_match_revision(headers) {
+        IfMatchParse::Present(rev) => Ok(rev),
+        IfMatchParse::Malformed => Err(ExpectedRevisionError::Malformed),
+        IfMatchParse::Missing => body_expected_revision.ok_or(ExpectedRevisionError::Missing),
+    }
 }
 
 fn insert_header(
@@ -812,10 +888,6 @@ fn not_found(code: &'static str) -> axum::response::Response {
     error_response(StatusCode::NOT_FOUND, code)
 }
 
-fn missing_if_match() -> axum::response::Response {
-    error_response(StatusCode::PRECONDITION_REQUIRED, "missing_if_match")
-}
-
 fn storage_unavailable() -> axum::response::Response {
     error_response(StatusCode::SERVICE_UNAVAILABLE, "storage_unavailable")
 }
@@ -824,8 +896,25 @@ fn error_response(status: StatusCode, code: &'static str) -> axum::response::Res
     (status, Json(json!({ "error": code }))).into_response()
 }
 
+fn current_revision_from_message(message: &str) -> Option<u64> {
+    message
+        .rsplit_once("current revision is ")
+        .and_then(|(_, rest)| rest.trim().parse::<u64>().ok())
+}
+
 fn storage_mutation_error(error: StorageError) -> axum::response::Response {
     if let StorageError::Conflict { message } = &error {
+        if let Some(current_revision) = current_revision_from_message(message) {
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "stale_revision",
+                    "current_revision": current_revision,
+                    "message": message,
+                })),
+            )
+                .into_response();
+        }
         return (
             StatusCode::CONFLICT,
             Json(json!({ "error": "conflict", "message": message })),

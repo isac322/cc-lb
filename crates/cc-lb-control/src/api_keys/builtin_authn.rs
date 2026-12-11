@@ -400,6 +400,10 @@ fn map_federated_error(error: FederatedTokenError) -> BuiltinAuthError {
         FederatedTokenError::Malformed | FederatedTokenError::UnsupportedHeader => {
             BuiltinAuthError::InvalidFormat
         }
+        // Fail closed on unverified unknown key IDs: do not trigger storage or view
+        // reconciliation from unauthenticated traffic. Signing-key updates propagate via
+        // synchronous admin rebind, Postgres NOTIFY (`cclb_federation_signing_key_changed`),
+        // and the periodic reconciler (`federation_revision_fingerprint`).
         FederatedTokenError::UnknownKid
         | FederatedTokenError::SignatureMismatch
         | FederatedTokenError::NotYetValid
@@ -417,7 +421,7 @@ fn single_distinct_header<'a>(
     for value in headers.get_all(name) {
         let s = value
             .to_str()
-            .map_err(|_| BuiltinAuthError::MissingHeader)?;
+            .map_err(|_| BuiltinAuthError::InvalidFormat)?;
         if let Some(prev) = selected {
             if prev != s {
                 return Err(BuiltinAuthError::InvalidFormat);
@@ -1492,6 +1496,22 @@ mod tests {
         );
         assert_eq!(
             authn_error(authn.authenticate(&both, &two_view).await),
+            BuiltinAuthError::InvalidFormat
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+
+        // 5. Non-UTF-8 explicit auth header + valid proxy header -> fails closed with InvalidFormat.
+        let mut bad_utf8 = HeaderMap::new();
+        bad_utf8.insert(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_bytes(b"Bearer \xff\xfe").unwrap(),
+        );
+        bad_utf8.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_static("edge.jwt.token"),
+        );
+        assert_eq!(
+            authn_error(authn.authenticate(&bad_utf8, &view).await),
             BuiltinAuthError::InvalidFormat
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);

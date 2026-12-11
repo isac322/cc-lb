@@ -30,10 +30,11 @@ export const AUDIT_TYPE_NOUN: Record<AuditTypeFilter, [string, string]> = {
 };
 
 // Audit action names come from the server (`crates/cc-lb-admin/src`,
-// `cc-lb-control/src/audit_payload.rs`). The API has no read/write flag, so
-// the category is derived from the naming convention: auth rejections and
-// denials start with `auth`, and reads end in a read-style verb.
-const AUTH_ACTION = /^authz?_/;
+// `cc-lb-control/src/audit_payload.rs`, `cc-lb-server/src/federation.rs`).
+// The API has no read/write flag, so the category is derived from naming:
+// auth rejections, denials, and federated token exchanges classify as `auth`,
+// and reads end in a read-style verb.
+const AUTH_ACTION = /^(?:authz?_|federation_token_exchange)/;
 const READ_ACTION = /_(read|list|query|export|download|validate|poll)$/;
 
 export interface ParsedAction {
@@ -97,10 +98,12 @@ const PAST_TENSE: Record<string, string> = {
   reorder: 'reordered',
   reset: 'reset',
   restore: 'restored',
+  retire: 'retired',
   revoke: 'revoked',
   rotate: 'rotated',
   save: 'saved',
   start: 'started',
+  unlink: 'unlinked',
   update: 'updated',
   upload: 'uploaded',
   validate: 'validated',
@@ -224,8 +227,12 @@ export function auditTarget(
   const principalParam = param.get('principal');
   if (principalParam) return lookup('principal', principalParam, maps);
   if (entry.principal_id) return lookup('principal', entry.principal_id, maps);
-  // Admin entries without an upstream target store the placeholder "admin".
-  if (entry.upstream && entry.upstream !== 'admin') {
+  // Admin and federation exchange entries without a concrete target store placeholders.
+  if (
+    entry.upstream &&
+    entry.upstream !== 'admin' &&
+    entry.upstream !== 'federation'
+  ) {
     return upstreamByRecordedValue(entry.upstream, maps);
   }
   return null;

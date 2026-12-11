@@ -69,6 +69,7 @@ vi.mock('../lib/queries', async () => {
     useFederationSigningKeys: vi.fn(),
     usePrincipals: vi.fn(),
     usePrincipalNameMap: vi.fn(),
+    useUpstreams: vi.fn(),
     useStatus: vi.fn(),
     useCreateFederationIssuer: vi.fn(),
     useUpdateFederationIssuer: vi.fn(),
@@ -122,6 +123,11 @@ beforeEach(() => {
   vi.mocked(queries.usePrincipalNameMap).mockReturnValue(
     new Map([['00000000-0000-4000-8000-000000000001', 'alice']]),
   );
+  vi.mocked(queries.useUpstreams).mockReturnValue({
+    data: { upstreams: [] },
+    isLoading: false,
+    refetch: vi.fn(),
+  } as never);
   vi.mocked(queries.useStatus).mockReturnValue({
     data: { uptime_secs: 120 },
     isLoading: false,
@@ -437,9 +443,10 @@ test('reloads latest revision inside open edit modal and distinguishes dependenc
     .mockRejectedValueOnce(
       new ApiError(
         409,
-        'conflict',
+        'stale_revision',
         {
-          message: 'federation issuer revision conflict; current revision is 2',
+          error: 'stale_revision',
+          current_revision: 2,
         },
         'Conflict',
       ),
@@ -1572,4 +1579,220 @@ test('gates Allow fallback subject claim behind explicit_principal + sub_exact a
       }),
     );
   });
+});
+
+test('keeps issuer filter accessible when filtered issuer has zero rules and lets operator reset filter', async () => {
+  const issuerA = {
+    id: 'fdis_a',
+    name: 'Issuer Alpha',
+    issuer_url: 'https://alpha.example.com',
+    audiences: ['cc-lb'],
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  };
+  const issuerB = {
+    ...issuerA,
+    id: 'fdis_b',
+    name: 'Issuer Empty',
+    issuer_url: 'https://empty.example.com',
+  };
+  const ruleA = {
+    id: 'rule_a',
+    issuer_id: 'fdis_a',
+    name: 'alpha-rule',
+    match_claims: { email_domain: 'example.com' },
+    mapping_mode: 'jit_human' as const,
+    jit_template: {
+      allowed_models: [],
+      allowed_upstreams: [],
+      default_limits: [],
+    },
+    token_ttl_secs: 900,
+    enabled: true,
+    seeded_by_config: false,
+    revision: 0,
+    created_at_unix_secs: 1700000000,
+    updated_at_unix_secs: 1700000000,
+  };
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({ issuers: [issuerA, issuerB] }),
+  );
+  vi.mocked(queries.useFederationRules).mockImplementation(((
+    issuerId?: string,
+  ) =>
+    successQuery({
+      rules: issuerId === 'fdis_b' ? [] : [ruleA],
+    })) as never);
+
+  renderPage();
+  const user = userEvent.setup();
+  const filterCombo = screen.getByRole('combobox', {
+    name: 'Filter rules by issuer',
+  });
+  await user.click(filterCombo);
+  await user.click(await screen.findByRole('option', { name: 'Issuer Empty' }));
+
+  expect(screen.getByText('No mapping rules for this issuer')).toBeDefined();
+  expect(
+    screen.getByRole('combobox', { name: 'Filter rules by issuer' }),
+  ).toBeDefined();
+
+  await user.click(screen.getByRole('button', { name: 'Show all issuers' }));
+  expect(screen.getByText('alpha-rule')).toBeDefined();
+});
+
+test('rule modal allows editing exact_claims, allowed_upstreams, default_limits, guides empty principals, and disables inputs while pending', async () => {
+  const updateRuleMutateAsync = vi.fn().mockResolvedValue({
+    id: 'rule_1',
+    revision: 3,
+  });
+  vi.mocked(queries.useUpdateFederationRule).mockReturnValue({
+    mutate: vi.fn(),
+    mutateAsync: updateRuleMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.usePrincipals).mockReturnValue(
+    successQuery({ principals: [] }) as never,
+  );
+  vi.mocked(queries.useUpstreams).mockReturnValue(
+    successQuery({
+      upstreams: [
+        {
+          id: '00000000-0000-4000-8000-000000000077',
+          name: 'anthropic-main',
+        },
+      ],
+    }) as never,
+  );
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({
+      rules: [
+        {
+          id: 'rule_1',
+          issuer_id: 'fdis_1',
+          name: 'Editable JIT',
+          match_claims: { email_domain: 'example.com' },
+          mapping_mode: 'jit_human',
+          jit_template: {
+            name_source: 'email',
+            allowed_models: [],
+            allowed_upstreams: [],
+            default_limits: [],
+          },
+          token_ttl_secs: 900,
+          enabled: true,
+          seeded_by_config: false,
+          revision: 2,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
+  await user.click(editButtons[1] as HTMLElement);
+
+  // Expand Advanced claims & JIT defaults and edit exact_claims, allowed_upstreams, default_limits.
+  await user.click(screen.getByText('Advanced claims & JIT defaults'));
+  fireEvent.change(screen.getByLabelText('Exact claim key'), {
+    target: { value: 'hd' },
+  });
+  fireEvent.change(screen.getByLabelText('Exact claim value'), {
+    target: { value: 'example.com' },
+  });
+  await user.click(screen.getByRole('button', { name: 'Add exact claim' }));
+  await user.click(screen.getByRole('button', { name: 'anthropic-main' }));
+  await user.click(screen.getByRole('button', { name: 'Add limit' }));
+  await user.click(screen.getByRole('button', { name: 'Save rule' }));
+
+  await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
+  const payload = updateRuleMutateAsync.mock.calls[0]?.[0];
+  expect(payload?.body?.match_claims?.exact_claims).toEqual({
+    hd: 'example.com',
+  });
+  expect(payload?.body?.jit_template?.allowed_upstreams).toEqual([
+    '00000000-0000-4000-8000-000000000077',
+  ]);
+  expect(payload?.body?.jit_template?.default_limits).toEqual([
+    { kind: 'requests', window_secs: 60, cap_micros: 0 },
+  ]);
+
+  // Verify 0-principal guidance renders when switching to explicit_principal.
+  await user.click(screen.getByRole('button', { name: 'Add rule' }));
+  await user.click(document.getElementById('fed-rule-mode') as HTMLElement);
+  await user.click(
+    await screen.findByRole('option', {
+      name: 'explicit_principal (fixed target)',
+    }),
+  );
+  expect(screen.getByText('No principals available')).toBeDefined();
+});
+
+test('rule modal distinguishes upstream load failure from empty upstream configuration', async () => {
+  const refetch = vi.fn().mockResolvedValue(undefined);
+  vi.mocked(queries.useUpstreams).mockReturnValue({
+    data: undefined,
+    isLoading: false,
+    isError: true,
+    error: new Error('upstream list unavailable'),
+    refetch,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({ rules: [] }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  await user.click(
+    screen.getAllByRole('button', { name: 'Add rule' })[0] as HTMLElement,
+  );
+  await user.click(screen.getByText('Advanced claims & JIT defaults'));
+
+  expect(screen.getByText('Could not load upstreams.')).toBeDefined();
+  expect(
+    screen.queryByText('No upstreams configured (unrestricted by default).'),
+  ).toBeNull();
+  await user.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(refetch).toHaveBeenCalledTimes(1);
 });

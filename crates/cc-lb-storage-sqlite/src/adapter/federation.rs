@@ -21,9 +21,6 @@ async fn validate_rule_audiences(
     issuer_id: &str,
     claims: &mut FederationMatchClaims,
 ) -> StorageResult<()> {
-    if claims.audiences_any.is_empty() {
-        return Ok(());
-    }
     let audiences: String =
         sqlx::query_scalar("SELECT audiences_json FROM federation_issuers_v1 WHERE id = ?")
             .bind(issuer_id)
@@ -34,6 +31,9 @@ async fn validate_rule_audiences(
                 field: "issuer_id".to_owned(),
                 reason: "federation issuer does not exist".to_owned(),
             })?;
+    if claims.audiences_any.is_empty() {
+        return Ok(());
+    }
     let audiences: Vec<String> = serde_json::from_str(&audiences)?;
     claims.normalize_audiences(&audiences)
 }
@@ -45,7 +45,13 @@ impl FederationStore for SqliteStorage {
         input: FederationIssuerCreate,
         now_unix_secs: u64,
     ) -> StorageResult<FederationIssuerRecord> {
-        validate_federation_issuer_fields(&input.name, &input.issuer_url, &input.audiences)?;
+        validate_federation_issuer_fields(
+            &input.name,
+            &input.issuer_url,
+            input.jwks_uri.as_deref(),
+            input.inline_jwks.as_deref(),
+            &input.audiences,
+        )?;
         let proxy_header = normalize_and_validate_proxy_header(input.proxy_header.as_deref())?;
         let fallback_subject_claim =
             normalize_and_validate_fallback_subject_claim(input.fallback_subject_claim.as_deref())?;
@@ -157,7 +163,13 @@ impl FederationStore for SqliteStorage {
         let audiences = update.audiences.unwrap_or(current.audiences);
         let enabled = update.enabled.unwrap_or(current.enabled);
         let seeded_by_config = update.seeded_by_config.unwrap_or(current.seeded_by_config);
-        validate_federation_issuer_fields(&name, &issuer_url, &audiences)?;
+        validate_federation_issuer_fields(
+            &name,
+            &issuer_url,
+            jwks_uri.as_deref(),
+            inline_jwks.as_deref(),
+            &audiences,
+        )?;
         let audiences_json = serde_json::to_string(&audiences)?;
         if audiences_changed && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM federation_rules_v1 AS r, json_each(r.match_claims_json, '$.audiences_any') AS used WHERE r.issuer_id = ? AND used.value NOT IN (SELECT value FROM json_each(?)))",
@@ -369,7 +381,13 @@ impl FederationStore for SqliteStorage {
             token_ttl_secs,
         )?;
         validate_rule_audiences(&mut tx, &current.issuer_id, &mut match_claims).await?;
-        if let Some(principal_id) = target_principal_id {
+        let target_changed_or_active = enabled
+            || current.target_principal_id != target_principal_id
+            || current.mapping_mode != FederationMappingMode::ExplicitPrincipal;
+        if mapping_mode == FederationMappingMode::ExplicitPrincipal
+            && target_changed_or_active
+            && let Some(principal_id) = target_principal_id
+        {
             ensure_live_principal_in_tx(&mut tx, principal_id).await?;
         }
         let match_claims_json = serde_json::to_string(&match_claims)?;
@@ -526,14 +544,20 @@ impl FederationStore for SqliteStorage {
         rows.into_iter().map(external_identity_from_row).collect()
     }
 
-    async fn delete_external_identity(&self, id: Uuid) -> StorageResult<bool> {
+    async fn delete_external_identity(
+        &self,
+        id: Uuid,
+    ) -> StorageResult<Option<PrincipalExternalIdentityRecord>> {
         let mut tx = self.begin_immediate().await?;
-        let result = sqlx::query("DELETE FROM principal_external_identities_v1 WHERE id = ?")
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
-        if result.rows_affected() > 0 {
+        let row = sqlx::query(
+            "DELETE FROM principal_external_identities_v1 WHERE id = ? RETURNING id, authority, subject, principal_id, issuer_id, rule_id, email_snapshot, created_at, last_seen_at",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        let deleted = row.map(external_identity_from_row).transpose()?;
+        if deleted.is_some() {
             sqlx::query(
                 "INSERT INTO meta_v1 (key, value) VALUES ('federation_unlink_seq', '1') \
                  ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(meta_v1.value AS INTEGER) + 1 AS TEXT)",
@@ -543,7 +567,7 @@ impl FederationStore for SqliteStorage {
             .map_err(map_sqlx_error)?;
         }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok(deleted)
     }
 
     async fn ensure_or_get_jit_principal_identity(

@@ -593,3 +593,50 @@ test('uses server public_proxy_url as default Proxy origin and cfAppUrl while le
     screen.getByTestId('connect-proxy-origin-inline').textContent,
   ).toContain('https://browser-override.example.com');
 });
+
+test('does not flash Federation unconfigured while loading and surfaces query failures with Retry', () => {
+  routeMocks.search = { auth: 'federation' };
+  const refetchIssuers = vi.fn();
+  const refetchRules = vi.fn();
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: undefined,
+    isPending: true,
+    isLoading: true,
+    isError: false,
+    refetch: refetchIssuers,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: undefined,
+    isPending: true,
+    isLoading: true,
+    isError: false,
+    refetch: refetchRules,
+  } as never);
+
+  const { unmount } = renderConnect();
+  expect(screen.queryByText('Federation is not configured yet')).toBeNull();
+  unmount();
+
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: undefined,
+    isPending: false,
+    isLoading: false,
+    isError: true,
+    refetch: refetchIssuers,
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: { rules: [] },
+    isPending: false,
+    isLoading: false,
+    isError: false,
+    refetch: refetchRules,
+  } as never);
+
+  renderConnect();
+  expect(screen.queryByText('Federation is not configured yet')).toBeNull();
+  expect(screen.getByText('Failed to load federation status')).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+  expect(refetchIssuers).toHaveBeenCalledTimes(1);
+  expect(refetchRules).toHaveBeenCalledTimes(1);
+});

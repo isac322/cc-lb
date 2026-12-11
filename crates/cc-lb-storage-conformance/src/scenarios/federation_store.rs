@@ -723,7 +723,9 @@ where
         ensure!(matches!(dup, Err(StorageError::Conflict { .. })));
 
         ensure!(storage.list_external_identities(10, 0).await?.len() == 2);
-        ensure!(storage.delete_external_identity(id_a.id).await?);
+        let deleted = storage.delete_external_identity(id_a.id).await?;
+        ensure!(deleted.as_ref().is_some_and(|rec| rec.id == id_a.id));
+        ensure!(storage.delete_external_identity(id_a.id).await?.is_none());
         ensure!(storage.list_external_identities(10, 0).await?.len() == 1);
         Ok(())
     })
