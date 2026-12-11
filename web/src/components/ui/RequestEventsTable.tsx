@@ -592,10 +592,14 @@ const RequestEventRow = memo(function RequestEventRow({
           'overflow-hidden',
           CARD_CELL,
           compactCellClass,
+          bothEntities && '@min-[43.25rem]/events:@max-[52rem]/events:px-0.5!',
           COLUMNS.session.card,
         )}
       >
-        <SessionChip sessionId={event.thread_id ?? null} />
+        <SessionChip
+          sessionId={event.thread_id ?? null}
+          compactVariant={bothEntities ? '10col' : '9col'}
+        />
       </TableCell>
       <TableCell
         className={cx(

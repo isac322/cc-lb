@@ -1571,7 +1571,7 @@ describe('RequestEventsTable', () => {
   });
 
   describe('Responsive table floor and Cost cell edge padding', () => {
-    it('keeps min-w at the 43.25rem card threshold for 9-col and 10-col layouts without *:pr-0! on Cost', () => {
+    it('keeps min-w at the 43.25rem card threshold for 9-col and 10-col layouts without *:pr-0! on Cost and adapts SessionChip compactly', () => {
       const event: RequestEventWithPhase = {
         event_id: 'evt_floor',
         request_id: 'req_floor',
@@ -1579,6 +1579,7 @@ describe('RequestEventsTable', () => {
         ts_ms: 1718553120000,
         status: 200,
         duration_ms: 100,
+        thread_id: 'sess-abcdef123456',
         cost_usd_micros: 4_000,
         _phase: 'final',
       };
@@ -1599,6 +1600,12 @@ describe('RequestEventsTable', () => {
       expect(tenColCostTd?.className.split(/\s+/)).toContain(
         '@min-[43.25rem]/events:p-0!',
       );
+      const tenColSessionChip = container.querySelector(
+        'tbody span[title="sess-abcdef123456"]',
+      );
+      expect(tenColSessionChip?.className.split(/\s+/)).toContain(
+        '@min-[43.25rem]/events:@max-[64.25rem]/events:px-1',
+      );
 
       rerender(
         <RequestEventsTable
@@ -1616,6 +1623,12 @@ describe('RequestEventsTable', () => {
       expect(nineColCostTd?.className.split(/\s+/)).not.toContain('*:pr-0!');
       expect(nineColCostTd?.className.split(/\s+/)).toContain(
         '@min-[57.5rem]/events:last:*:pr-4',
+      );
+      const nineColSessionChip = container.querySelector(
+        'tbody span[title="sess-abcdef123456"]',
+      );
+      expect(nineColSessionChip?.className.split(/\s+/)).toContain(
+        '@min-[43.25rem]/events:@max-[57.5rem]/events:px-1',
       );
     });
   });

@@ -615,6 +615,39 @@ for (const theme of ['dark', 'light'] as const) {
                 );
               }
 
+              // Session chip and suffix never clip against the cell boundary
+              const sessionIndex = thRects.findIndex(
+                (t) => t.text === 'Session',
+              );
+              const sessionTd = cells[sessionIndex];
+              const sessionChip = sessionTd?.querySelector('span[title]');
+              const sessionTail = sessionChip?.querySelector(
+                '[data-slot="session-tail"]',
+              );
+              if (sessionTd && sessionChip && sessionTail) {
+                const tdRect = sessionTd.getBoundingClientRect();
+                const tdStyle = getComputedStyle(sessionTd);
+                const innerRight =
+                  tdRect.right - parseFloat(tdStyle.paddingRight);
+                const chipRect = sessionChip.getBoundingClientRect();
+                const tailRect = sessionTail.getBoundingClientRect();
+                if (sessionChip.scrollWidth > sessionChip.clientWidth + 1) {
+                  failures.push(
+                    `Session chip clipped: ${sessionChip.scrollWidth} > ${sessionChip.clientWidth}`,
+                  );
+                }
+                if (tailRect.right > innerRight + 0.5) {
+                  failures.push(
+                    `Session tail clipped: ${tailRect.right.toFixed(1)} > ${innerRight.toFixed(1)}`,
+                  );
+                }
+                if (chipRect.right > innerRight + 0.5) {
+                  failures.push(
+                    `Session chip overflows cell: ${chipRect.right.toFixed(1)} > ${innerRight.toFixed(1)}`,
+                  );
+                }
+              }
+
               // Model badges never half-sliced
               const modelIndex = thRects.findIndex((t) => t.text === 'Model');
               const modelTd = cells[modelIndex];
@@ -679,4 +712,59 @@ for (const theme of ['dark', 'light'] as const) {
       }
     });
   }
+}
+
+for (const route of [
+  { name: 'logs-10col', url: '/logs?event_kind=all' },
+  { name: 'provider-9col', url: '/providers/anthropic' },
+] as const) {
+  test(`session chip tail stays unclipped right at the 43.25rem breakpoint on ${route.name}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1024, height: 900 });
+    await installMockAdmin(page, 'dark');
+    await page.goto(route.url);
+    const chip = page
+      .locator('.\\@container\\/events tbody span[title="sess-abcdef123456"]')
+      .first();
+    await expect(chip).toBeVisible({ timeout: 10_000 });
+    await page.evaluate(() => document.fonts.ready);
+
+    const container = page.locator('.\\@container\\/events').first();
+    await container.evaluate((el) => {
+      el.style.width = '692px';
+    });
+
+    const result = await container.evaluate((el) => {
+      const thead = el.querySelector('thead');
+      const isTableMode =
+        thead != null && getComputedStyle(thead).display !== 'none';
+      const scroller = el.parentElement;
+      const chipEl = el.querySelector('span[title="sess-abcdef123456"]');
+      const tailEl = chipEl?.querySelector('[data-slot="session-tail"]');
+      const td = chipEl?.closest('td');
+      if (!chipEl || !tailEl || !td || !scroller) {
+        return { error: 'Missing session chip elements' };
+      }
+      const tdRect = td.getBoundingClientRect();
+      const tdCs = getComputedStyle(td);
+      const innerRight = tdRect.right - parseFloat(tdCs.paddingRight);
+      return {
+        isTableMode,
+        scrollerOverflow: scroller.scrollWidth > scroller.clientWidth + 1,
+        chipScrollWidth: chipEl.scrollWidth,
+        chipClientWidth: chipEl.clientWidth,
+        tailRight: tailEl.getBoundingClientRect().right,
+        innerRight,
+      };
+    });
+
+    expect(result.error).toBeUndefined();
+    expect(result.isTableMode).toBe(true);
+    expect(result.scrollerOverflow).toBe(false);
+    expect(result.chipScrollWidth).toBeLessThanOrEqual(
+      result.chipClientWidth! + 1,
+    );
+    expect(result.tailRight).toBeLessThanOrEqual(result.innerRight! + 0.5);
+  });
 }
