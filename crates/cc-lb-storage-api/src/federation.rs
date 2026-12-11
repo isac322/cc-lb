@@ -57,9 +57,17 @@ pub struct FederationIssuerCreate {
 pub struct FederationIssuerUpdate {
     pub name: Option<String>,
     pub issuer_url: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub jwks_uri: Option<Option<String>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub inline_jwks: Option<Option<String>>,
     #[serde(
         default,
@@ -356,6 +364,11 @@ impl FederationRuleUpdate {
             match_claims = match_claims.apply_patch(patch);
         }
 
+        let mapping_mode = self.mapping_mode.unwrap_or(current.mapping_mode);
+        let has_explicit_target_principal = self.target_principal_id.flatten().is_some();
+        let has_explicit_jit_template = self.jit_template.as_ref().is_some_and(Option::is_some)
+            || self.jit_template_patch.as_ref().is_some_and(Option::is_some);
+
         let mut jit_template = match self.jit_template {
             Some(explicit) => explicit,
             None => current.jit_template.clone(),
@@ -364,14 +377,30 @@ impl FederationRuleUpdate {
             jit_template =
                 patch_opt.map(|patch| jit_template.unwrap_or_default().apply_patch(patch));
         }
+        let mut target_principal_id = self
+            .target_principal_id
+            .unwrap_or(current.target_principal_id);
+
+        // Clear stale opposite-mode fields automatically on mode switches unless the caller
+        // explicitly provided them (in which case validation rejects the cross-mode payload).
+        match mapping_mode {
+            FederationMappingMode::ExplicitPrincipal => {
+                if !has_explicit_jit_template {
+                    jit_template = None;
+                }
+            }
+            FederationMappingMode::JitHuman => {
+                if !has_explicit_target_principal {
+                    target_principal_id = None;
+                }
+            }
+        }
 
         ResolvedFederationRuleFields {
             name: self.name.unwrap_or_else(|| current.name.clone()),
             match_claims,
-            mapping_mode: self.mapping_mode.unwrap_or(current.mapping_mode),
-            target_principal_id: self
-                .target_principal_id
-                .unwrap_or(current.target_principal_id),
+            mapping_mode,
+            target_principal_id,
             jit_template,
             token_ttl_secs: self.token_ttl_secs.unwrap_or(current.token_ttl_secs),
             enabled: self.enabled.unwrap_or(current.enabled),
@@ -525,17 +554,75 @@ pub fn normalize_and_validate_fallback_subject_claim(
     })
 }
 
+const MAX_INLINE_JWKS_BYTES: usize = 256 * 1024;
+
+fn validate_federation_url_field(field: &str, raw: &str) -> StorageResult<()> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(StorageError::InvalidInput {
+            field: field.to_owned(),
+            reason: "URL cannot be empty or contain NUL bytes".to_owned(),
+        });
+    }
+    let parsed = url::Url::parse(raw).map_err(|_| StorageError::InvalidInput {
+        field: field.to_owned(),
+        reason: "invalid URL syntax".to_owned(),
+    })?;
+    let host = parsed.host_str().unwrap_or_default().to_ascii_lowercase();
+    match parsed.scheme() {
+        "https" if !host.is_empty() => Ok(()),
+        "http" if matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1") => Ok(()),
+        _ => Err(StorageError::InvalidInput {
+            field: field.to_owned(),
+            reason: "URL must use https:// (or http:// on loopback hosts)".to_owned(),
+        }),
+    }
+}
+
+fn validate_inline_jwks_field(raw: &str) -> StorageResult<()> {
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(StorageError::InvalidInput {
+            field: "federation_issuer.inline_jwks".to_owned(),
+            reason: "inline_jwks cannot be empty or contain NUL bytes".to_owned(),
+        });
+    }
+    if raw.len() > MAX_INLINE_JWKS_BYTES {
+        return Err(StorageError::InvalidInput {
+            field: "federation_issuer.inline_jwks".to_owned(),
+            reason: format!("inline_jwks exceeds {MAX_INLINE_JWKS_BYTES} bytes"),
+        });
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(raw).map_err(|_| StorageError::InvalidInput {
+            field: "federation_issuer.inline_jwks".to_owned(),
+            reason: "inline_jwks must be valid JSON".to_owned(),
+        })?;
+    let is_jwks_obj = parsed
+        .as_object()
+        .and_then(|obj| obj.get("keys"))
+        .is_some_and(serde_json::Value::is_array);
+    if !is_jwks_obj {
+        return Err(StorageError::InvalidInput {
+            field: "federation_issuer.inline_jwks".to_owned(),
+            reason: "inline_jwks must be a JSON object with a 'keys' array".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 pub fn validate_federation_issuer_fields(
     name: &str,
     issuer_url: &str,
+    jwks_uri: Option<&str>,
+    inline_jwks: Option<&str>,
     audiences: &[String],
 ) -> StorageResult<()> {
     validate_identifier("federation_issuer.name", name)?;
-    if issuer_url.trim().is_empty() || issuer_url.contains('\0') {
-        return Err(StorageError::InvalidInput {
-            field: "federation_issuer.issuer_url".to_owned(),
-            reason: "issuer_url cannot be empty".to_owned(),
-        });
+    validate_federation_url_field("federation_issuer.issuer_url", issuer_url)?;
+    if let Some(uri) = jwks_uri {
+        validate_federation_url_field("federation_issuer.jwks_uri", uri)?;
+    }
+    if let Some(jwks) = inline_jwks {
+        validate_inline_jwks_field(jwks)?;
     }
     validate_federation_audiences(audiences)
 }
@@ -577,8 +664,20 @@ pub fn validate_federation_rule_fields(
                     reason: "explicit_principal rule requires target_principal_id".to_owned(),
                 });
             }
+            if jit_template.is_some() {
+                return Err(StorageError::InvalidInput {
+                    field: "federation_rule.jit_template".to_owned(),
+                    reason: "explicit_principal rule cannot set jit_template".to_owned(),
+                });
+            }
         }
         FederationMappingMode::JitHuman => {
+            if target_principal_id.is_some() {
+                return Err(StorageError::InvalidInput {
+                    field: "federation_rule.target_principal_id".to_owned(),
+                    reason: "jit_human rule cannot set target_principal_id".to_owned(),
+                });
+            }
             let Some(template) = jit_template else {
                 return Err(StorageError::InvalidInput {
                     field: "federation_rule.jit_template".to_owned(),
@@ -681,7 +780,10 @@ pub trait FederationStore: Send + Sync {
         offset: usize,
     ) -> StorageResult<Vec<PrincipalExternalIdentityRecord>>;
 
-    async fn delete_external_identity(&self, id: Uuid) -> StorageResult<bool>;
+    async fn delete_external_identity(
+        &self,
+        id: Uuid,
+    ) -> StorageResult<Option<PrincipalExternalIdentityRecord>>;
 
     #[allow(clippy::too_many_arguments)]
     async fn ensure_or_get_jit_principal_identity(
@@ -716,4 +818,163 @@ pub trait FederationStore: Send + Sync {
     ) -> StorageResult<Option<FederationSigningKeyRecord>>;
 
     async fn federation_revision_fingerprint(&self) -> StorageResult<String>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_rule(mode: FederationMappingMode) -> FederationRuleRecord {
+        match mode {
+            FederationMappingMode::ExplicitPrincipal => FederationRuleRecord {
+                id: "rule-1".to_owned(),
+                issuer_id: "iss-1".to_owned(),
+                name: "explicit-rule".to_owned(),
+                match_claims: FederationMatchClaims::default(),
+                mapping_mode: FederationMappingMode::ExplicitPrincipal,
+                target_principal_id: Some(Uuid::new_v4()),
+                jit_template: None,
+                token_ttl_secs: 900,
+                enabled: true,
+                seeded_by_config: false,
+                revision: 0,
+                created_at_unix_secs: 1_700_000_000,
+                updated_at_unix_secs: 1_700_000_000,
+            },
+            FederationMappingMode::JitHuman => FederationRuleRecord {
+                id: "rule-2".to_owned(),
+                issuer_id: "iss-1".to_owned(),
+                name: "jit-rule".to_owned(),
+                match_claims: FederationMatchClaims::default(),
+                mapping_mode: FederationMappingMode::JitHuman,
+                target_principal_id: None,
+                jit_template: Some(FederationJitTemplate::default()),
+                token_ttl_secs: 900,
+                enabled: true,
+                seeded_by_config: false,
+                revision: 0,
+                created_at_unix_secs: 1_700_000_000,
+                updated_at_unix_secs: 1_700_000_000,
+            },
+        }
+    }
+
+    #[test]
+    fn issuer_update_deserializes_null_to_clear_jwks_and_inline_jwks() {
+        let cleared: FederationIssuerUpdate =
+            serde_json::from_str(r#"{"jwks_uri":null,"inline_jwks":null,"proxy_header":null}"#)
+                .expect("double-option fields must deserialize");
+        assert_eq!(cleared.jwks_uri, Some(None));
+        assert_eq!(cleared.inline_jwks, Some(None));
+        assert_eq!(cleared.proxy_header, Some(None));
+
+        let omitted: FederationIssuerUpdate =
+            serde_json::from_str(r#"{"name":"updated"}"#).expect("omitted fields deserialize");
+        assert_eq!(omitted.jwks_uri, None);
+        assert_eq!(omitted.inline_jwks, None);
+        assert_eq!(omitted.proxy_header, None);
+    }
+
+    #[test]
+    fn issuer_validation_rejects_bad_urls_non_loopback_http_and_bad_inline_jwks() {
+        let auds = vec!["cc-lb".to_owned()];
+        for bad_url in [
+            "",
+            "   ",
+            "not-a-url",
+            "http://169.254.169.254/latest",
+            "ftp://idp.example.com",
+        ] {
+            assert!(
+                validate_federation_issuer_fields("iss", bad_url, None, None, &auds).is_err(),
+                "issuer_url {bad_url:?} must fail"
+            );
+            assert!(
+                validate_federation_issuer_fields(
+                    "iss",
+                    "https://idp.example.com",
+                    Some(bad_url),
+                    None,
+                    &auds
+                )
+                .is_err(),
+                "jwks_uri {bad_url:?} must fail"
+            );
+        }
+        for bad_jwks in ["", "{not json", "[]", "{}", r#"{"keys":"bad"}"#] {
+            assert!(
+                validate_federation_issuer_fields(
+                    "iss",
+                    "https://idp.example.com",
+                    None,
+                    Some(bad_jwks),
+                    &auds
+                )
+                .is_err(),
+                "inline_jwks {bad_jwks:?} must fail"
+            );
+        }
+        assert!(
+            validate_federation_issuer_fields(
+                "iss",
+                "http://127.0.0.1:8080/oidc",
+                Some("http://localhost:8080/jwks.json"),
+                Some(r#"{"keys":[]}"#),
+                &auds
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn rule_resolve_and_validate_enforce_mode_mutual_exclusivity() {
+        let explicit_rec = sample_rule(FederationMappingMode::ExplicitPrincipal);
+        let switched_jit = FederationRuleUpdate {
+            mapping_mode: Some(FederationMappingMode::JitHuman),
+            jit_template: Some(Some(FederationJitTemplate::default())),
+            ..Default::default()
+        }
+        .resolve_fields(&explicit_rec);
+        assert_eq!(switched_jit.target_principal_id, None);
+        assert!(
+            validate_federation_rule_fields(
+                &switched_jit.name,
+                &switched_jit.match_claims,
+                switched_jit.mapping_mode,
+                switched_jit.target_principal_id,
+                switched_jit.jit_template.as_ref(),
+                switched_jit.token_ttl_secs,
+            )
+            .is_ok()
+        );
+
+        let jit_rec = sample_rule(FederationMappingMode::JitHuman);
+        let switched_explicit = FederationRuleUpdate {
+            mapping_mode: Some(FederationMappingMode::ExplicitPrincipal),
+            target_principal_id: Some(Some(Uuid::new_v4())),
+            ..Default::default()
+        }
+        .resolve_fields(&jit_rec);
+        assert_eq!(switched_explicit.jit_template, None);
+
+        // Explicit cross-mode target_principal_id with JitHuman is preserved so validation rejects it.
+        let bad_cross = FederationRuleUpdate {
+            mapping_mode: Some(FederationMappingMode::JitHuman),
+            target_principal_id: Some(Some(Uuid::new_v4())),
+            jit_template: Some(Some(FederationJitTemplate::default())),
+            ..Default::default()
+        }
+        .resolve_fields(&explicit_rec);
+        assert!(
+            validate_federation_rule_fields(
+                &bad_cross.name,
+                &bad_cross.match_claims,
+                bad_cross.mapping_mode,
+                bad_cross.target_principal_id,
+                bad_cross.jit_template.as_ref(),
+                bad_cross.token_ttl_secs,
+            )
+            .is_err()
+        );
+    }
 }

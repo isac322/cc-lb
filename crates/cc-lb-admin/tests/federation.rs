@@ -429,3 +429,415 @@ async fn federation_admin_crud_conflicts_signing_keys_and_audit() {
             .any(|e| e.admin_action.as_deref() == Some("federation_signing_key_rotate"))
     );
 }
+
+#[tokio::test]
+async fn federation_admin_hardening_regression() {
+    let server = admin_test_common::spawn_admin_server().await;
+
+    // Create two principals: one stays live, one will be soft-deleted.
+    let (_, _, live_principal) = server
+        .client
+        .post_json(
+            "/admin/v1/principals",
+            json!({
+                "name": "fed-live-principal",
+                "kind": "machine",
+                "allowed_models": [],
+                "default_limits": []
+            }),
+        )
+        .await;
+    let live_pid = live_principal["id"].as_str().unwrap().to_owned();
+
+    let (_, _, dead_principal) = server
+        .client
+        .post_json(
+            "/admin/v1/principals",
+            json!({
+                "name": "fed-soft-delete-principal",
+                "kind": "machine",
+                "allowed_models": [],
+                "default_limits": []
+            }),
+        )
+        .await;
+    let dead_pid = dead_principal["id"].as_str().unwrap().to_owned();
+
+    // A7: Reject malformed URLs, non-loopback HTTP URLs, and invalid inline_jwks on POST.
+    for bad_issuer in [
+        json!({ "name": "bad-empty-url", "issuer_url": "   ", "audiences": ["cc-lb"] }),
+        json!({ "name": "bad-syntax-url", "issuer_url": "not-a-url", "audiences": ["cc-lb"] }),
+        json!({ "name": "bad-http-url", "issuer_url": "http://169.254.169.254/latest", "audiences": ["cc-lb"] }),
+        json!({ "name": "bad-ftp-url", "issuer_url": "ftp://idp.example.com", "audiences": ["cc-lb"] }),
+        json!({ "name": "bad-jwks-uri", "issuer_url": "https://idp.example.com", "jwks_uri": "http://evil.example.com/jwks", "audiences": ["cc-lb"] }),
+        json!({ "name": "bad-jwks-json", "issuer_url": "https://idp.example.com", "inline_jwks": "{bad", "audiences": ["cc-lb"] }),
+        json!({ "name": "bad-jwks-shape", "issuer_url": "https://idp.example.com", "inline_jwks": "{\"keys\":123}", "audiences": ["cc-lb"] }),
+    ] {
+        let (st, _, body) = server
+            .client
+            .post_json("/admin/v1/federation/issuers", bad_issuer.clone())
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400 for {bad_issuer}: {body}");
+        assert_eq!(body["error"], "invalid_input");
+    }
+
+    // Create valid HTTPS issuer + loopback HTTP issuer.
+    let (st, _, issuer) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/issuers",
+            json!({
+                "id": "hardening-issuer",
+                "name": "hardening-issuer",
+                "issuer_url": "https://accounts.example.com",
+                "jwks_uri": "https://accounts.example.com/certs",
+                "audiences": ["cc-lb"],
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "create issuer: {issuer}");
+
+    let (st, _, loopback_issuer) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/issuers",
+            json!({
+                "id": "loopback-issuer",
+                "name": "loopback-issuer",
+                "issuer_url": "http://127.0.0.1:9999/oidc",
+                "jwks_uri": "http://localhost:9999/jwks.json",
+                "inline_jwks": "{\"keys\":[]}",
+                "audiences": ["cc-lb"],
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "loopback issuer: {loopback_issuer}");
+
+    // A7 on PATCH: reject invalid jwks_uri / inline_jwks while preserving on valid input.
+    let (st, _, body) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/issuers/hardening-issuer",
+            Some(json!({ "inline_jwks": "not-json" })),
+            &[("if-match", "W/\"0\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+
+    // A3: missing If-Match -> 428 if_match_required; malformed If-Match -> 400 invalid_if_match (no expected_revision fallback).
+    for (method, path, body) in [
+        ("PATCH", "/admin/v1/federation/issuers/hardening-issuer", Some(json!({ "enabled": false }))),
+        ("DELETE", "/admin/v1/federation/issuers/hardening-issuer", None),
+    ] {
+        let (st, _, resp) = server.client.json(method, path, body, &[]).await;
+        assert_eq!(st, StatusCode::PRECONDITION_REQUIRED, "{method} {path}: {resp}");
+        assert_eq!(resp["error"], "if_match_required");
+    }
+    let (st, _, resp) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/issuers/hardening-issuer",
+            Some(json!({ "expected_revision": 0, "enabled": false })),
+            &[("if-match", "not-a-rev")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"], "invalid_if_match");
+
+    // A2: stale revision -> 409 stale_revision with current_revision.
+    let (st, _, resp) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/issuers/hardening-issuer",
+            Some(json!({ "enabled": false })),
+            &[("if-match", "W/\"99\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{resp}");
+    assert_eq!(resp["error"], "stale_revision");
+    assert_eq!(resp["current_revision"], 0);
+
+    // A5: nonexistent issuer_id always yields 400 invalid_input regardless of audiences_any.
+    for claims in [json!({}), json!({ "audiences_any": ["cc-lb"] })] {
+        let (st, _, resp) = server
+            .client
+            .post_json(
+                "/admin/v1/federation/rules",
+                json!({
+                    "issuer_id": "nonexistent-issuer",
+                    "name": "missing-parent",
+                    "match_claims": claims,
+                    "mapping_mode": "jit_human",
+                    "jit_template": { "allowed_models": [] },
+                    "token_ttl_secs": 900,
+                    "enabled": true
+                }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+        assert_eq!(resp["error"], "invalid_input");
+        assert_eq!(resp["field"], "issuer_id");
+    }
+
+    // A1: create explicit_principal rule targeting dead_pid, switch to jit_human without null, switch back, verify cross-mode rejection.
+    let (st, _, created_rule) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/rules",
+            json!({
+                "id": "hardening-rule",
+                "issuer_id": "hardening-issuer",
+                "name": "hardening-rule",
+                "match_claims": { "sub_exact": "svc-1" },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": dead_pid,
+                "token_ttl_secs": 900,
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_rule}");
+
+    // Missing/malformed/stale If-Match on rule routes (A2/A3).
+    let (st, _, resp) = server
+        .client
+        .json("DELETE", "/admin/v1/federation/rules/hardening-rule", None, &[])
+        .await;
+    assert_eq!(st, StatusCode::PRECONDITION_REQUIRED);
+    assert_eq!(resp["error"], "if_match_required");
+
+    let (st, _, resp) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({ "expected_revision": 0, "enabled": false })),
+            &[("if-match", "W/\"bad\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(resp["error"], "invalid_if_match");
+
+    let (st, _, resp) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({ "enabled": false })),
+            &[("if-match", "W/\"42\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT);
+    assert_eq!(resp["error"], "stale_revision");
+    assert_eq!(resp["current_revision"], 0);
+
+    // Explicit cross-mode payload rejected (A1).
+    let (st, _, resp) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({
+                "mapping_mode": "jit_human",
+                "target_principal_id": live_pid,
+                "jit_template": { "allowed_models": [] }
+            })),
+            &[("if-match", "W/\"0\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"], "invalid_input");
+
+    // Mode switch explicit_principal -> jit_human clears stale target_principal_id automatically (rev 0 -> 1).
+    let (st, _, switched_jit) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({
+                "mapping_mode": "jit_human",
+                "jit_template": { "allowed_models": [] }
+            })),
+            &[("if-match", "W/\"0\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{switched_jit}");
+    assert!(switched_jit.get("target_principal_id").is_none());
+
+    // Switch back jit_human -> explicit_principal clears stale jit_template automatically (rev 1 -> 2).
+    let (st, _, switched_explicit) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": dead_pid
+            })),
+            &[("if-match", "W/\"1\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{switched_explicit}");
+    assert!(switched_explicit.get("jit_template").is_none());
+
+    // Soft-delete dead_pid, then verify disabling succeeds while keeping/activating fails.
+    let (st, _, resp) = server
+        .client
+        .delete(&format!("/admin/v1/principals/{dead_pid}"), "W/\"0\"")
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT, "{resp}");
+
+    let (st, _, resp) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({ "name": "still-enabled-rename" })),
+            &[("if-match", "W/\"2\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"], "principal_not_found");
+
+    // Disabling an explicit_principal rule whose target principal was soft-deleted succeeds (rev 2 -> 3).
+    let (st, _, disabled_rule) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({ "enabled": false })),
+            &[("if-match", "W/\"2\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{disabled_rule}");
+    assert_eq!(disabled_rule["enabled"], false);
+
+    // Editing disabled rule metadata succeeds, while re-enabling targeting soft-deleted principal fails (rev 3 -> 4).
+    let (st, _, renamed_disabled) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({ "name": "hardening-rule-disabled" })),
+            &[("if-match", "W/\"3\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{renamed_disabled}");
+
+    let (st, _, resp) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({ "enabled": true })),
+            &[("if-match", "W/\"4\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["error"], "principal_not_found");
+
+    // Re-point to live_pid and re-enable (rev 4 -> 5), generating principal-attributed update audit (A6).
+    let (st, _, retargeted) = server
+        .client
+        .json(
+            "PATCH",
+            "/admin/v1/federation/rules/hardening-rule",
+            Some(json!({
+                "target_principal_id": live_pid,
+                "enabled": true
+            })),
+            &[("if-match", "W/\"4\"")],
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{retargeted}");
+
+    // Also create a second explicit_principal rule targeting live_pid to test create audit attribution (A6).
+    let (st, _, live_rule) = server
+        .client
+        .post_json(
+            "/admin/v1/federation/rules",
+            json!({
+                "id": "live-rule",
+                "issuer_id": "hardening-issuer",
+                "name": "live-rule",
+                "match_claims": { "sub_exact": "svc-live" },
+                "mapping_mode": "explicit_principal",
+                "target_principal_id": live_pid,
+                "token_ttl_secs": 900,
+                "enabled": true
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{live_rule}");
+
+    // A8 + A6: Bind 3 identities to live_pid, verify limit/offset pagination, unlink 1 and verify principal audit.
+    let live_uuid = Uuid::parse_str(&live_pid).unwrap();
+    let mut ext_ids = Vec::new();
+    for idx in 0..3 {
+        let rec = server
+            .storage
+            .bind_external_identity(
+                "https://accounts.example.com",
+                &format!("sub-{idx}"),
+                live_uuid,
+                Some("hardening-issuer"),
+                None,
+                None,
+                1_950_000_000 + idx as u64,
+            )
+            .await
+            .unwrap();
+        ext_ids.push(rec.id);
+    }
+
+    let (st, _, paged) = server
+        .client
+        .get(&format!(
+            "/admin/v1/federation/identities?principal_id={live_pid}&limit=1&offset=1"
+        ))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{paged}");
+    let paged_arr = paged["identities"].as_array().unwrap();
+    assert_eq!(paged_arr.len(), 1);
+    assert_eq!(paged_arr[0]["id"], ext_ids[1].to_string());
+
+    let (st, _, _) = server
+        .client
+        .delete(
+            &format!("/admin/v1/federation/identities/{}", ext_ids[0]),
+            "W/\"0\"",
+        )
+        .await;
+    assert_eq!(st, StatusCode::NO_CONTENT);
+
+    // A6: Principal-scoped audit query must include create rule, update rule, and identity unlink.
+    let (st, _, audit) = server
+        .client
+        .get(&format!(
+            "/admin/v1/audit?principal_id={live_pid}&admin_only=true"
+        ))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{audit}");
+    let entries = audit["entries"].as_array().unwrap();
+    let actions: Vec<&str> = entries
+        .iter()
+        .filter_map(|e| e["admin_action"].as_str())
+        .collect();
+    assert!(
+        actions.contains(&"federation_rule_create"),
+        "expected federation_rule_create in {actions:?}"
+    );
+    assert!(
+        actions.contains(&"federation_rule_update"),
+        "expected federation_rule_update in {actions:?}"
+    );
+    assert!(
+        actions.contains(&"federation_identity_unlink"),
+        "expected federation_identity_unlink in {actions:?}"
+    );
+}

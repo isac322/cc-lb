@@ -29,9 +29,6 @@ async fn validate_rule_audiences(
     issuer_id: &str,
     claims: &mut FederationMatchClaims,
 ) -> StorageResult<()> {
-    if claims.audiences_any.is_empty() {
-        return Ok(());
-    }
     // Conflicts with the issuer's FOR UPDATE lock, including when the rule's
     // write would not otherwise need to check its issuer foreign key.
     let audiences: sqlx::types::Json<Vec<String>> =
@@ -44,6 +41,9 @@ async fn validate_rule_audiences(
                 field: "issuer_id".to_owned(),
                 reason: "federation issuer does not exist".to_owned(),
             })?;
+    if claims.audiences_any.is_empty() {
+        return Ok(());
+    }
     claims.normalize_audiences(&audiences.0)
 }
 
@@ -54,7 +54,13 @@ impl FederationStore for PostgresStorage {
         input: FederationIssuerCreate,
         now_unix_secs: u64,
     ) -> StorageResult<FederationIssuerRecord> {
-        validate_federation_issuer_fields(&input.name, &input.issuer_url, &input.audiences)?;
+        validate_federation_issuer_fields(
+            &input.name,
+            &input.issuer_url,
+            input.jwks_uri.as_deref(),
+            input.inline_jwks.as_deref(),
+            &input.audiences,
+        )?;
         let proxy_header = normalize_and_validate_proxy_header(input.proxy_header.as_deref())?;
         let fallback_subject_claim =
             normalize_and_validate_fallback_subject_claim(input.fallback_subject_claim.as_deref())?;
@@ -171,7 +177,13 @@ impl FederationStore for PostgresStorage {
         let audiences = update.audiences.unwrap_or(current.audiences);
         let enabled = update.enabled.unwrap_or(current.enabled);
         let seeded_by_config = update.seeded_by_config.unwrap_or(current.seeded_by_config);
-        validate_federation_issuer_fields(&name, &issuer_url, &audiences)?;
+        validate_federation_issuer_fields(
+            &name,
+            &issuer_url,
+            jwks_uri.as_deref(),
+            inline_jwks.as_deref(),
+            &audiences,
+        )?;
         let audiences_val = serde_json::to_value(&audiences)?;
         if audiences_changed && sqlx::query_scalar::<_, bool>(
             "SELECT EXISTS (SELECT 1 FROM federation_rules_v1 AS r, jsonb_array_elements_text(r.match_claims->'audiences_any') AS used(value) WHERE r.issuer_id = $1 AND NOT ($2::jsonb ? used.value))",
@@ -354,7 +366,7 @@ impl FederationStore for PostgresStorage {
         let now = unix_secs_to_datetime(now_unix_secs, "federation_rule.updated_at")?;
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
         let Some(existing_row) = sqlx::query(
-            "SELECT id, issuer_id, name, match_claims, mapping_mode, target_principal_id, jit_template, token_ttl_secs, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_rules_v1 WHERE id = $1",
+            "SELECT id, issuer_id, name, match_claims, mapping_mode, target_principal_id, jit_template, token_ttl_secs, enabled, seeded_by_config, revision, created_at, updated_at FROM federation_rules_v1 WHERE id = $1 FOR UPDATE",
         )
         .bind(id)
         .fetch_optional(&mut *tx)
@@ -393,7 +405,13 @@ impl FederationStore for PostgresStorage {
             token_ttl_secs,
         )?;
         validate_rule_audiences(&mut tx, &current.issuer_id, &mut match_claims).await?;
-        if let Some(principal_id) = target_principal_id {
+        let target_changed_or_active = enabled
+            || current.target_principal_id != target_principal_id
+            || current.mapping_mode != FederationMappingMode::ExplicitPrincipal;
+        if mapping_mode == FederationMappingMode::ExplicitPrincipal
+            && target_changed_or_active
+            && let Some(principal_id) = target_principal_id
+        {
             ensure_live_principal_in_tx(&mut tx, principal_id).await?;
         }
         let match_claims_val = serde_json::to_value(&match_claims)?;
@@ -555,14 +573,20 @@ impl FederationStore for PostgresStorage {
         rows.into_iter().map(external_identity_from_row).collect()
     }
 
-    async fn delete_external_identity(&self, id: Uuid) -> StorageResult<bool> {
+    async fn delete_external_identity(
+        &self,
+        id: Uuid,
+    ) -> StorageResult<Option<PrincipalExternalIdentityRecord>> {
         let mut tx = self.pool.begin().await.map_err(map_sqlx_error)?;
-        let result = sqlx::query("DELETE FROM principal_external_identities_v1 WHERE id = $1")
-            .bind(id)
-            .execute(&mut *tx)
-            .await
-            .map_err(map_sqlx_error)?;
-        if result.rows_affected() > 0 {
+        let row = sqlx::query(
+            "DELETE FROM principal_external_identities_v1 WHERE id = $1 RETURNING id, authority, subject, principal_id, issuer_id, rule_id, email_snapshot, created_at, last_seen_at",
+        )
+        .bind(id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(map_sqlx_error)?;
+        let deleted = row.map(external_identity_from_row).transpose()?;
+        if deleted.is_some() {
             crate::adapter::meta::lock_meta_value(&mut tx, "federation_unlink_seq").await?;
             sqlx::query(
                 "INSERT INTO meta (key, value) VALUES ('federation_unlink_seq', '1') \
@@ -574,7 +598,7 @@ impl FederationStore for PostgresStorage {
             notify_federation_changed(&mut tx, &id.to_string()).await?;
         }
         tx.commit().await.map_err(map_sqlx_error)?;
-        Ok(result.rows_affected() > 0)
+        Ok(deleted)
     }
 
     async fn ensure_or_get_jit_principal_identity(
