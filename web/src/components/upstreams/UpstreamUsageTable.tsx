@@ -988,10 +988,10 @@ function rowCouponNudge(
   nowMs: number,
 ): CouponNudge | null {
   if (!capabilitiesOf(row.upstream.kind).limitReset) return null;
+  const quotaUnavailable = data.quotaPending || data.quotaError;
   if (
     data.couponsLoading ||
-    data.quotaPending ||
-    data.quotaError ||
+    (quotaUnavailable && row.upstream.kind !== 'openai_oauth') ||
     data.claimingUpstreamIds?.has(row.upstream.id)
   ) {
     return null;
@@ -1007,7 +1007,9 @@ function rowCouponNudge(
     return null;
   }
   const ember = couponInventory(observation);
-  return ember ? deriveCouponNudge(ember, row.windows, nowMs) : null;
+  return ember
+    ? deriveCouponNudge(ember, quotaUnavailable ? [] : row.windows, nowMs)
+    : null;
 }
 
 /**

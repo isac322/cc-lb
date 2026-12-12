@@ -113,10 +113,14 @@ function fable({
   });
 }
 
-function monthly(used: number): CouponAdviceInput {
+function monthly(
+  used: number | null,
+  expiresIn = 60 * DAY,
+  providerFresh = true,
+): CouponAdviceInput {
   const selected = grant({
     clears: [],
-    ends_at: new Date(NOW + 60 * DAY * 1000).toISOString(),
+    ends_at: new Date(NOW + expiresIn * 1000).toISOString(),
     openai_credit: {
       id: 'selected-credit',
       reset_type: 'codex_rate_limits',
@@ -128,8 +132,6 @@ function monthly(used: number): CouponAdviceInput {
       description: null,
     },
     openai_manual_redemption: {
-      eligible: used > 20,
-      reason: used > 20 ? null : 'below_redemption_threshold',
       windows: [
         {
           window: 'monthly',
@@ -144,10 +146,9 @@ function monthly(used: number): CouponAdviceInput {
     grant: selected,
     effects: presentCouponEffects(selected, [], {
       provider: 'openai',
-      providerFresh: true,
+      providerFresh,
     }),
     nowMs: NOW,
-    blocked: used <= 20,
   };
 }
 
@@ -229,7 +230,7 @@ const matrix: [string, () => CouponAdviceInput, string][] = [
     () => fable({ weeklyUsed: 100, fableUsed: 41, fableState: 'stale' }),
     'unknown',
   ],
-  ['openai-blocked', () => monthly(20), 'provider_blocked'],
+  ['openai-at-20-percent', () => monthly(20), 'save'],
   ['openai-below-pace', () => monthly(25), 'save'],
   ['neutral', () => scenario({ used: 55 }), 'none'],
 ];
@@ -240,9 +241,7 @@ describe('coupon advice scenario matrix', () => {
     (_name, input, expected) => {
       const value = input();
       const advice = deriveCouponAdvice(value);
-      expect(
-        advice?.kind ?? (value.blocked ? 'provider_blocked' : 'none'),
-      ).toBe(expected);
+      expect(advice?.kind ?? 'none').toBe(expected);
     },
   );
 
@@ -398,6 +397,29 @@ describe('coupon advice scenario matrix', () => {
     expect(
       deriveCouponAdvice(scenario({ expiresIn: null }))?.message,
     ).toContain('expiry');
+  });
+
+  it('warns at 24h even without observed usage or reset coverage', () => {
+    const input = monthly(null, DAY);
+    delete input.grant.openai_manual_redemption;
+    input.effects.rows = [];
+    expect(deriveCouponAdvice(input)).toEqual({
+      kind: 'expiry',
+      message: 'This coupon expires within 24 hours.',
+    });
+    input.grant.ends_at = new Date(NOW + (DAY + 1) * 1000).toISOString();
+    expect(deriveCouponAdvice(input)?.kind).toBe('unknown');
+  });
+
+  it('warns on or before a covered reset even when usage is zero or stale', () => {
+    for (const input of [monthly(0, 10 * DAY), monthly(20, 9 * DAY, false)]) {
+      expect(deriveCouponAdvice(input)?.kind).toBe('expiry');
+    }
+    const input = {
+      ...monthly(20, 9 * DAY),
+      quotaWindows: [quota('monthly', 20, 8 * DAY)],
+    };
+    expect(deriveCouponAdvice(input)?.kind).not.toBe('expiry');
   });
 
   it('uses native monthly duration rather than assuming a 30-day or weekly period', () => {

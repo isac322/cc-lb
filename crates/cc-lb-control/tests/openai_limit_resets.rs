@@ -1,6 +1,7 @@
 //! QA: account headers/no Reserve opt-in; explicit credit selection/no retry;
 //! capped inventory and unknown metadata; malformed inventory/consume uncertainty;
-//! all provider outcomes; configured URL styles; snapshot invalidation fences.
+//! bounded rejection detail; all provider outcomes; native window observation;
+//! configured URL styles; snapshot invalidation fences.
 //!
 //! Contract and fixture evidence (provider-owned tests, not invented API fields):
 //! https://github.com/openai/codex/blob/main/codex-rs/backend-client/src/client/rate_limit_resets_tests.rs
@@ -9,7 +10,7 @@
 use std::sync::{Arc, Mutex};
 
 use axum::Router;
-use axum::body::{Body, to_bytes};
+use axum::body::{Body, Bytes, to_bytes};
 use axum::http::{HeaderMap, Request, StatusCode};
 use axum::routing::any;
 use cc_lb_control::anthropic_metadata::make_metadata_http_client;
@@ -19,9 +20,10 @@ use cc_lb_control::openai_limit_resets::{
     consume_openai_limit_reset_credit, list_openai_limit_reset_credits,
     openai_limit_reset_credits_url, openai_limit_reset_epoch_fence,
     openai_limit_reset_epoch_meta_key, openai_limit_reset_fence_started_at_millis,
-    openai_limit_reset_meta_key, settled_openai_limit_reset_epoch,
+    openai_limit_reset_meta_key, openai_reset_window_observation, settled_openai_limit_reset_epoch,
 };
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -43,9 +45,13 @@ struct Fixture {
 
 impl Fixture {
     async fn new(status: StatusCode, response: Value) -> Self {
+        Self::with_bytes(status, response.to_string()).await
+    }
+
+    async fn with_bytes(status: StatusCode, response: impl Into<Bytes>) -> Self {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let recorded = Arc::clone(&requests);
-        let response = response.to_string();
+        let response = response.into();
         let app = Router::new().fallback(any(move |request: Request<Body>| {
             let recorded = Arc::clone(&recorded);
             let response = response.clone();
@@ -248,6 +254,7 @@ async fn malformed_inventory_is_not_an_empty_inventory() {
 async fn unknown_or_malformed_consume_result_is_uncertain_and_never_retried() {
     for response in [
         json!({"code": "future_result", "windows_reset": 2}),
+        json!({"code": "fixture-token"}),
         json!({"code": "reset", "windows_reset": ["five_hour"]}),
         json!({"windows_reset": 2}),
     ] {
@@ -263,6 +270,7 @@ async fn unknown_or_malformed_consume_result_is_uncertain_and_never_retried() {
         .unwrap_err();
         assert!(matches!(error, OpenAiLimitResetError::Parse(_)));
         assert!(error.consume_outcome_is_uncertain());
+        assert!(!error.to_string().contains("fixture-token"));
         assert_eq!(fixture.requests.lock().unwrap().len(), 1);
     }
 }
@@ -379,26 +387,23 @@ async fn provider_plan_support_and_applicable_count_preserve_false_zero_and_unkn
 
 #[tokio::test]
 async fn rejection_and_uncertain_server_error_are_distinct_without_retry() {
-    for (status, uncertain) in [
-        (StatusCode::FORBIDDEN, false),
-        (StatusCode::INTERNAL_SERVER_ERROR, true),
-    ] {
-        let fixture = Fixture::new(status, json!({"error": "fixture"})).await;
-        let error = consume_openai_limit_reset_credit(
-            &make_metadata_http_client(),
-            &fixture.base,
-            auth(),
-            consume_request(),
-            &CancellationToken::new(),
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            matches!(error, OpenAiLimitResetError::ProviderStatus(value) if value == status.as_u16())
-        );
-        assert_eq!(error.consume_outcome_is_uncertain(), uncertain);
-        assert_eq!(fixture.requests.lock().unwrap().len(), 1);
-    }
+    let fixture = Fixture::new(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        json!({"error": {"message": "The provider could not finish the request."}}),
+    )
+    .await;
+    let error = consume_openai_limit_reset_credit(
+        &make_metadata_http_client(),
+        &fixture.base,
+        auth(),
+        consume_request(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, OpenAiLimitResetError::ProviderStatus(500)));
+    assert!(error.consume_outcome_is_uncertain());
+    assert_eq!(fixture.requests.lock().unwrap().len(), 1);
     for error in [
         OpenAiLimitResetError::Timeout,
         OpenAiLimitResetError::Cancelled,
@@ -410,6 +415,234 @@ async fn rejection_and_uncertain_server_error_are_distinct_without_retry() {
     assert!(
         !OpenAiLimitResetError::Request("invalid header".into()).consume_outcome_is_uncertain()
     );
+}
+
+#[tokio::test]
+async fn consume_rejection_carries_only_safe_recognized_reason_text() {
+    for (response, expected) in [
+        (
+            json!({"error":{"message":" Insufficient usage to reset. ","code":"denied"}}),
+            Some("Insufficient usage to reset."),
+        ),
+        (
+            json!({"error":{"detail":"No reset credits are available."}}),
+            Some("No reset credits are available."),
+        ),
+        (
+            json!({"detail":{"message":"Try after the next reset."}}),
+            Some("Try after the next reset."),
+        ),
+        (
+            json!({"detail":"A reset is already in progress."}),
+            Some("A reset is already in progress."),
+        ),
+        (
+            json!({"message":"Usage must reach 20%."}),
+            Some("Usage must reach 20%."),
+        ),
+        (
+            json!({"error":"This credit has expired."}),
+            Some("This credit has expired."),
+        ),
+        (
+            json!({"error":{"message":"Rejected fixture-token"},"message":"No reset credits left."}),
+            Some("No reset credits left."),
+        ),
+        (json!({"error":{"message":{"text":"Not a string"}}}), None),
+        (
+            json!({"description":"Not a recognized reason field."}),
+            None,
+        ),
+        (
+            json!({"message":"Authorization: Bearer another-token"}),
+            None,
+        ),
+        (json!({"message":"Rejected FIXTURE-TOKEN."}), None),
+        (json!({"message":"Rejected selected-account."}), None),
+        (json!({"message":"Rejected credit-selected."}), None),
+        (
+            json!({"message":"Rejected credit-selected-not-first."}),
+            None,
+        ),
+        (json!({"message":"Rejected redeem-456."}), None),
+        (json!({"message":"Rejected codex-cli/test."}), None),
+        (
+            json!({"message":"Rejected 0e9bffe3-5651-49f6-9767-2bf8efb95f76."}),
+            None,
+        ),
+        (json!({"message":"Rejected sk-shortvalue."}), None),
+        (json!({"message":"Rejected fixture%2Dtoken."}), None),
+        (json!({"message":"<script>Rejected.</script>"}), None),
+        (json!({"message":"Reason on \nmultiple lines."}), None),
+        (
+            json!({"message":"Reason with \u{202e}hidden direction."}),
+            None,
+        ),
+        (json!({"message":"word ".repeat(65)}), None),
+    ] {
+        let fixture = Fixture::new(StatusCode::FORBIDDEN, response).await;
+        let error = consume_openai_limit_reset_credit(
+            &make_metadata_http_client(),
+            &fixture.base,
+            auth(),
+            consume_request(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.consume_outcome_is_uncertain());
+        assert_eq!(
+            error.to_string(),
+            "provider rejected limit reset (HTTP 403)"
+        );
+        match error {
+            OpenAiLimitResetError::Rejected { status, reason } => {
+                assert_eq!(status, 403);
+                assert_eq!(reason.as_deref(), expected);
+            }
+            other => panic!("expected provider rejection, got {other}"),
+        }
+        assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn unreadable_rejection_bodies_do_not_change_definite_status() {
+    for response in [
+        Bytes::from_static(b"{\"message\":\"short"),
+        Bytes::from_static(b"{\"message\":\"\xff\"}"),
+        Bytes::from(json!({"message":"Safe text.", "data":"x".repeat(8_192)}).to_string()),
+    ] {
+        let fixture = Fixture::with_bytes(StatusCode::BAD_REQUEST, response).await;
+        let error = consume_openai_limit_reset_credit(
+            &make_metadata_http_client(),
+            &fixture.base,
+            auth(),
+            consume_request(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(!error.consume_outcome_is_uncertain());
+        assert!(matches!(
+            error,
+            OpenAiLimitResetError::Rejected {
+                status: 400,
+                reason: None
+            }
+        ));
+        assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn rejection_is_definite_when_the_provider_stalls_after_headers() {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("loopback fixture");
+    let base = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = [0; 1024];
+        assert!(socket.read(&mut request).await.unwrap() > 0);
+        socket
+            .write_all(
+                b"HTTP/1.1 422 Unprocessable Content\r\nContent-Type: application/json\r\n\
+                  Content-Length: 96\r\n\r\n{\"error\":",
+            )
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+    });
+    let outcome = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        consume_openai_limit_reset_credit(
+            &make_metadata_http_client(),
+            &base,
+            auth(),
+            consume_request(),
+            &CancellationToken::new(),
+        ),
+    )
+    .await;
+    server.abort();
+    let error = outcome.expect("bounded detail wait").unwrap_err();
+    assert!(!error.consume_outcome_is_uncertain());
+    assert!(matches!(
+        error,
+        OpenAiLimitResetError::Rejected {
+            status: 422,
+            reason: None
+        }
+    ));
+}
+
+#[tokio::test]
+async fn inventory_client_errors_do_not_use_consume_rejections() {
+    let fixture = Fixture::new(
+        StatusCode::UNAUTHORIZED,
+        json!({"message":"The session expired."}),
+    )
+    .await;
+    let error = list_openai_limit_reset_credits(
+        &make_metadata_http_client(),
+        &fixture.base,
+        auth(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(error, OpenAiLimitResetError::ProviderStatus(401)));
+}
+
+#[tokio::test]
+async fn known_non_success_codes_keep_safe_reason_without_reclassifying_the_outcome() {
+    for (response, code, reason) in [
+        (
+            json!({"code":"nothing_to_reset","reason":"The account has nothing to reset."}),
+            OpenAiLimitResetConsumeOutcome::NothingToReset,
+            Some("The account has nothing to reset."),
+        ),
+        (
+            json!({"code":"no_credit","detail":"No reset credits are available."}),
+            OpenAiLimitResetConsumeOutcome::NoCredit,
+            Some("No reset credits are available."),
+        ),
+        (
+            json!({"code":"no_credit","reason":"Rejected selected-account."}),
+            OpenAiLimitResetConsumeOutcome::NoCredit,
+            None,
+        ),
+        (
+            json!({"code":"nothing_to_reset","reason":["Not a string"]}),
+            OpenAiLimitResetConsumeOutcome::NothingToReset,
+            None,
+        ),
+        (
+            json!({"code":"reset","message":"This detail is not needed."}),
+            OpenAiLimitResetConsumeOutcome::Reset,
+            None,
+        ),
+        (
+            json!({"code":"already_redeemed","message":"This detail is not needed."}),
+            OpenAiLimitResetConsumeOutcome::AlreadyRedeemed,
+            None,
+        ),
+    ] {
+        let fixture = Fixture::new(StatusCode::OK, response).await;
+        let result = consume_openai_limit_reset_credit(
+            &make_metadata_http_client(),
+            &fixture.base,
+            auth(),
+            consume_request(),
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.code, code);
+        assert_eq!(result.reason.as_deref(), reason);
+        assert_eq!(fixture.requests.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
@@ -551,227 +784,122 @@ fn manual_usage(plan: &str, windows: &[(u64, Value)]) -> Value {
 }
 
 #[test]
-fn manual_reset_requires_strictly_more_than_twenty_percent_of_a_covered_window() {
-    use cc_lb_control::openai_limit_resets::classify_openai_manual_redemption;
-    for (five, weekly, eligible) in [
-        (0.0, 0.0, false),
-        (20.0, 20.0, false),
-        (20.1, 0.0, true),
-        (0.0, 20.1, true),
-        (100.0, 100.0, true),
+fn main_reset_windows_show_usage_without_an_eligibility_threshold() {
+    for (five, weekly) in [
+        (0.0, 0.0),
+        (20.0, 20.0),
+        (20.1, 0.0),
+        (0.0, 20.1),
+        (100.0, 100.0),
     ] {
-        let mut usage = manual_usage("plus", &[(18000, json!(five)), (604800, json!(weekly))]);
+        let mut usage = manual_usage("plus", &[(18_000, json!(five)), (604_800, json!(weekly))]);
         usage["ordinary_usage_allowed"] = json!(false);
-        usage["additional_rate_limits"] = json!([{"rate_limit":{"primary_window":{
-            "limit_window_seconds":604800,"used_percent":100,"reset_at":4_000_000_000u64
-        }}}]);
-        let classified = classify_openai_manual_redemption(&usage, 1_800_000_000);
-        assert_eq!(classified.eligible, eligible, "{usage}");
+        let observation = openai_reset_window_observation(&usage, 1_800_000_000);
         assert_eq!(
-            classified.reason.as_deref(),
-            (!eligible).then_some("below_redemption_threshold")
+            serde_json::to_value(observation).unwrap(),
+            json!({"windows":[{
+                "window":"5h", "used_percent":five,
+                "resets_at_unix_secs":4_000_000_000u64, "duration_seconds":18_000
+            },{
+                "window":"7d", "used_percent":weekly,
+                "resets_at_unix_secs":4_000_000_000u64, "duration_seconds":604_800
+            }]})
         );
-        assert_eq!(classified.windows.len(), 2);
-        assert_eq!(classified.windows[0].window, "5h");
-        assert_eq!(classified.windows[1].window, "7d");
     }
 }
 
 #[test]
-fn manual_reset_coverage_comes_from_actual_main_windows_not_plan_labels() {
-    use cc_lb_control::openai_limit_resets::classify_openai_manual_redemption;
-    for plan in [
-        "pro",
-        "prolite",
-        "promax",
-        "plus",
-        "business",
-        "team",
-        "self_serve_business_prolite",
-        "self_serve_business_usage_based",
-        "future_plan",
-    ] {
-        let pair = classify_openai_manual_redemption(
-            &manual_usage(plan, &[(18000, json!(21)), (604800, json!(20))]),
+fn window_coverage_comes_from_actual_main_windows_not_plan_labels() {
+    for plan in ["pro", "business", "go", "future_plan"] {
+        let weekly_only = openai_reset_window_observation(
+            &manual_usage(plan, &[(604_800, json!(5))]),
             1_800_000_000,
         );
-        assert!(
-            pair.eligible,
-            "reported main windows qualify independently of {plan}"
-        );
-        assert!(pair.reason.is_none());
-        assert_eq!(pair.windows.len(), 2);
-        assert_eq!(pair.windows[0].window, "5h");
-        assert_eq!(pair.windows[1].window, "7d");
-        let weekly_only = classify_openai_manual_redemption(
-            &manual_usage(plan, &[(604800, json!(20.1))]),
-            1_800_000_000,
-        );
-        assert!(weekly_only.eligible);
-        assert_eq!(
-            weekly_only.windows.len(),
-            1,
-            "no phantom five-hour allowance"
-        );
+        assert_eq!(weekly_only.windows.len(), 1);
         assert_eq!(weekly_only.windows[0].window, "7d");
     }
     for duration in [2_419_200, 2_505_600, 2_592_000, 2_678_400] {
-        let classified = classify_openai_manual_redemption(
-            &manual_usage("go", &[(duration, json!(21))]),
+        let observation = openai_reset_window_observation(
+            &manual_usage("go", &[(duration, json!(5))]),
             1_800_000_000,
         );
-        assert!(classified.eligible);
-        assert_eq!(classified.windows.len(), 1);
-        assert_eq!(classified.windows[0].window, "monthly");
-        assert_eq!(classified.windows[0].duration_seconds, Some(duration));
+        assert_eq!(observation.windows.len(), 1);
+        assert_eq!(observation.windows[0].window, "monthly");
+        assert_eq!(observation.windows[0].duration_seconds, Some(duration));
+    }
+    for usage in [
+        Value::Null,
+        json!({}),
+        json!({"rate_limit":null}),
+        manual_usage("business", &[]),
+        manual_usage("plus", &[(12_345, json!(100))]),
+        json!({"rate_limit":{},"additional_rate_limits":[{
+            "rate_limit":{"primary_window":{
+                "limit_window_seconds":2_592_000,"used_percent":100,"reset_at":4_000_000_000u64
+            }}
+        }]}),
+    ] {
+        assert!(
+            openai_reset_window_observation(&usage, 1_800_000_000)
+                .windows
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn stale_or_incomplete_usage_does_not_erase_known_window_coverage() {
+    for invalid in [Value::Null, json!("100"), json!(-1), json!(100.1)] {
+        let observation = openai_reset_window_observation(
+            &manual_usage("plus", &[(18_000, json!(20)), (604_800, invalid)]),
+            1_800_000_000,
+        );
         assert_eq!(
-            classified.windows[0].resets_at_unix_secs,
+            observation.windows[0]
+                .used_percent
+                .as_ref()
+                .and_then(serde_json::Number::as_u64),
+            Some(20)
+        );
+        assert_eq!(observation.windows[1].window, "7d");
+        assert!(observation.windows[1].used_percent.is_none());
+        assert_eq!(
+            observation.windows[1].resets_at_unix_secs,
             Some(4_000_000_000)
         );
     }
-    let mut no_plan = manual_usage("ignored", &[(604800, json!(21))]);
-    no_plan.as_object_mut().unwrap().remove("plan_type");
-    no_plan["title"] = json!("Go monthly full reset");
-    let classified = classify_openai_manual_redemption(&no_plan, 1_800_000_000);
-    assert!(classified.eligible);
-    assert_eq!(
-        classified.windows[0].window, "7d",
-        "labels cannot relabel native scope"
-    );
-    for usage in [
-        manual_usage("business", &[]),
-        manual_usage("plus", &[(12345, json!(100))]),
-        json!({"plan_type":"go","rate_limit":{},"additional_rate_limits":[{
-            "rate_limit":{"primary_window":{"limit_window_seconds":2592000,"used_percent":100,"reset_at":4_000_000_000u64}}
-        }]}),
-    ] {
-        let classified = classify_openai_manual_redemption(&usage, 1_800_000_000);
-        assert!(!classified.eligible);
-        assert_eq!(classified.reason.as_deref(), Some("coverage_unreported"));
-        assert!(classified.windows.is_empty());
-    }
-    for usage in [json!({}), json!({"rate_limit":null})] {
-        let classified = classify_openai_manual_redemption(&usage, 1_800_000_000);
-        assert!(!classified.eligible);
-        assert_eq!(classified.reason.as_deref(), Some("usage_unavailable"));
-    }
-}
-
-#[test]
-fn manual_reset_unknown_malformed_duplicate_and_stale_windows_fail_closed() {
-    use cc_lb_control::openai_limit_resets::classify_openai_manual_redemption;
-    for invalid in [Value::Null, json!("100"), json!(-1), json!(100.1)] {
-        let classified = classify_openai_manual_redemption(
-            &manual_usage("plus", &[(18000, json!(20)), (604800, invalid)]),
-            1_800_000_000,
-        );
-        assert!(!classified.eligible);
-        assert_eq!(classified.reason.as_deref(), Some("incomplete_usage"));
-        assert!(classified.windows[1].used_percent.is_none());
-    }
-    let mut stale = manual_usage("pro", &[(604800, json!(100))]);
-    stale["rate_limit"]["primary_window"]["reset_at"] = json!(1_800_000_000);
-    let duplicate = manual_usage("pro", &[(604800, json!(100)), (604800, json!(0))]);
-    for usage in [stale, duplicate] {
-        let classified = classify_openai_manual_redemption(&usage, 1_800_000_000);
-        assert!(!classified.eligible);
-        assert_eq!(classified.reason.as_deref(), Some("incomplete_usage"));
-    }
-    let missing_duration =
-        json!({"plan_type":"pro","rate_limit":{"primary_window":{"used_percent":100}}});
-    assert_eq!(
-        classify_openai_manual_redemption(&missing_duration, 1_800_000_000)
-            .reason
-            .as_deref(),
-        Some("coverage_unreported")
-    );
-    let mut unknown_reset = manual_usage("pro", &[(604800, json!(100))]);
-    unknown_reset["rate_limit"]["primary_window"]
-        .as_object_mut()
-        .unwrap()
-        .remove("reset_at");
-    let classified = classify_openai_manual_redemption(&unknown_reset, 1_800_000_000);
-    assert!(!classified.eligible);
-    assert!(classified.windows[0].resets_at_unix_secs.is_none());
-    let classified = classify_openai_manual_redemption(&Value::Null, 1_800_000_000);
-    assert_eq!(classified.reason.as_deref(), Some("usage_unavailable"));
-    let historical: OpenAiLimitResetInventory = serde_json::from_value(json!({
-        "available_count":1,"credits":[]
-    }))
-    .unwrap();
-    assert!(
-        historical.manual_redemption.is_none(),
-        "historical inventory is unknown, not eligible"
-    );
-}
-
-#[test]
-fn manual_reset_any_fresh_covered_allowance_can_qualify_with_unknown_siblings() {
-    use cc_lb_control::openai_limit_resets::classify_openai_manual_redemption;
-    for usage in [
-        manual_usage("plus", &[(18000, json!(21))]),
-        manual_usage("plus", &[(604800, json!(21))]),
-        manual_usage("plus", &[(18000, json!(21)), (604800, Value::Null)]),
-    ] {
-        let classified = classify_openai_manual_redemption(&usage, 1_800_000_000);
-        assert!(classified.eligible);
-        assert!(classified.reason.is_none());
-        assert_eq!(
-            classified.windows.len(),
-            usage["rate_limit"].as_object().unwrap().len(),
-            "missing slots do not create phantom allowances"
-        );
-    }
     for reset in [Value::Null, json!(1_800_000_000), json!(1_700_000_000)] {
-        let mut usage = manual_usage("plus", &[(18000, json!(21)), (604800, json!(100))]);
-        usage["rate_limit"]["secondary_window"]["reset_at"] = reset;
-        let classified = classify_openai_manual_redemption(&usage, 1_800_000_000);
-        assert!(classified.eligible);
-        assert!(classified.reason.is_none());
-        assert!(
-            classified.windows[1].used_percent.is_none(),
-            "stale usage is not current UI data"
-        );
+        let mut usage = manual_usage("pro", &[(604_800, json!(100))]);
+        usage["rate_limit"]["primary_window"]["reset_at"] = reset.clone();
+        let observation = openai_reset_window_observation(&usage, 1_800_000_000);
+        assert_eq!(observation.windows.len(), 1);
+        assert_eq!(observation.windows[0].window, "7d");
+        assert!(observation.windows[0].used_percent.is_none());
+        assert_eq!(observation.windows[0].resets_at_unix_secs, reset.as_u64());
     }
-    let usage = manual_usage("plus", &[(18000, json!(20))]);
-    let classified = classify_openai_manual_redemption(&usage, 1_800_000_000);
-    assert!(!classified.eligible);
-    assert_eq!(
-        classified.reason.as_deref(),
-        Some("below_redemption_threshold")
-    );
+
+    let mut duplicate = manual_usage("pro", &[(604_800, json!(100)), (604_800, json!(0))]);
+    duplicate["rate_limit"]["secondary_window"]["reset_at"] = json!(3_900_000_000u64);
+    let observation = openai_reset_window_observation(&duplicate, 1_800_000_000);
+    assert_eq!(observation.windows.len(), 1);
+    assert_eq!(observation.windows[0].window, "7d");
+    assert!(observation.windows[0].used_percent.is_none());
+    assert!(observation.windows[0].resets_at_unix_secs.is_none());
 }
 
-#[tokio::test]
-async fn manual_reset_usage_fetch_uses_native_account_headers_without_reserve_opt_in() {
-    use cc_lb_control::openai_limit_resets::fetch_openai_reset_usage;
-    let fixture = Fixture::new(
-        StatusCode::OK,
-        manual_usage("pro", &[(604800, json!(20.1))]),
-    )
-    .await;
-    let usage = fetch_openai_reset_usage(
-        &make_metadata_http_client(),
-        &fixture.base,
-        auth(),
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(usage["plan_type"], "pro");
-    let requests = fixture.requests.lock().unwrap();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[0].path, "/api/codex/usage");
+#[test]
+fn historical_inventory_loads_without_publishing_old_eligibility_fields() {
+    let mut raw = json!({"available_count": 1, "credits": []});
+    let historical: OpenAiLimitResetInventory = serde_json::from_value(raw.clone()).unwrap();
+    assert!(historical.manual_redemption.is_none());
+
+    raw["manual_redemption"] = json!({"eligible":false, "reason":"incomplete_usage", "windows":[{
+        "window":"7d", "used_percent":null, "resets_at_unix_secs":4_000_000_000u64,
+        "duration_seconds":604_800
+    }]});
+    let historical: OpenAiLimitResetInventory = serde_json::from_value(raw.clone()).unwrap();
     assert_eq!(
-        requests[0].headers["chatgpt-account-id"],
-        "selected-account"
-    );
-    assert_eq!(requests[0].headers["authorization"], "Bearer fixture-token");
-    assert_eq!(requests[0].headers["originator"], "codex_cli_rs");
-    assert!(
-        !requests[0]
-            .headers
-            .contains_key("x-openai-codex-luna-reserve")
+        serde_json::to_value(historical).unwrap()["manual_redemption"],
+        json!({"windows":raw["manual_redemption"]["windows"]})
     );
 }

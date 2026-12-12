@@ -29,8 +29,7 @@ use cc_lb_control::anthropic_metadata::{
 use cc_lb_control::openai_limit_resets::{
     OpenAiLimitResetAuth, OpenAiLimitResetConsumeOutcome, OpenAiLimitResetConsumeRequest,
     OpenAiLimitResetConsumeResult, OpenAiLimitResetError, OpenAiLimitResetInventory,
-    OpenAiLimitResetPollRecord, classify_openai_manual_redemption,
-    consume_openai_limit_reset_credit, fetch_openai_reset_usage, list_openai_limit_reset_credits,
+    OpenAiLimitResetPollRecord, consume_openai_limit_reset_credit, list_openai_limit_reset_credits,
     openai_limit_reset_epoch_fence, openai_limit_reset_epoch_meta_key, openai_limit_reset_meta_key,
     settled_openai_limit_reset_epoch,
 };
@@ -764,15 +763,6 @@ async fn dispatch_openai_limit_reset_claim(
         });
     };
     metadata.coupon_type = Some(credit.reset_type.clone());
-    let usage = fetch_openai_reset_usage(&client, &base_url, auth, &cancel)
-        .await
-        .map_err(openai_read_error)?;
-    if usage
-        .get("account_id")
-        .is_some_and(|id| id.as_str() != Some(account_id.as_str()))
-    {
-        return Err(UpstreamError::StaleIdentity);
-    }
     let now_secs = cc_lb_clock::unix_secs(state.clock.now());
     if credit.expires_at.as_deref().is_some_and(|expires_at| {
         chrono::DateTime::parse_from_rfc3339(expires_at)
@@ -785,15 +775,8 @@ async fn dispatch_openai_limit_reset_claim(
                 .to_owned(),
         });
     }
-    let manual = classify_openai_manual_redemption(&usage, now_secs);
-    if !manual.eligible {
-        return Err(UpstreamError::Conflict {
-            detail: format!(
-                "manual limit reset is not eligible: {}",
-                manual.reason.as_deref().unwrap_or("usage_unavailable")
-            ),
-        });
-    }
+    // OpenAI decides whether the account has enough usage to redeem.
+    // Inventory validates the selected credit, not the usage threshold.
     if UpstreamStore::read_oauth_token_generation(storage.as_ref(), upstream.id).await?
         != Some(current.oauth_token_generation)
     {
@@ -849,7 +832,7 @@ fn openai_claim_response(result: OpenAiLimitResetConsumeResult) -> LimitResetCla
             OpenAiLimitResetConsumeOutcome::NothingToReset => "not_limited",
             OpenAiLimitResetConsumeOutcome::NoCredit => "unavailable",
         },
-        reason: None,
+        reason: result.reason,
         cleared: Vec::new(),
         resets_left: None,
         weekly_resets_at: None,
@@ -864,7 +847,8 @@ fn openai_read_error(error: OpenAiLimitResetError) -> UpstreamError {
         OpenAiLimitResetError::Timeout | OpenAiLimitResetError::Cancelled => {
             UpstreamError::ProviderTimeout
         }
-        OpenAiLimitResetError::ProviderStatus(status) => UpstreamError::ProviderError { status },
+        OpenAiLimitResetError::ProviderStatus(status)
+        | OpenAiLimitResetError::Rejected { status, .. } => UpstreamError::ProviderError { status },
         OpenAiLimitResetError::Parse(_) => UpstreamError::ProviderMalformed {
             detail: "provider response failed schema validation".to_owned(),
         },
@@ -880,7 +864,9 @@ fn openai_claim_error(error: OpenAiLimitResetError) -> UpstreamError {
     }
     match error {
         OpenAiLimitResetError::Connect(detail) => UpstreamError::ProviderUnreachable { detail },
-        OpenAiLimitResetError::ProviderStatus(status) => UpstreamError::ProviderRejected { status },
+        OpenAiLimitResetError::Rejected { status, reason } => {
+            UpstreamError::OpenAiClaimRejected { status, reason }
+        }
         OpenAiLimitResetError::Request(detail) => UpstreamError::Internal { detail },
         _ => UpstreamError::ClaimOutcomeUnknown,
     }

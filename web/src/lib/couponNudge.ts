@@ -90,6 +90,40 @@ export function formatWait(ms: number): string {
   return `in ~${Math.round(hours / 24)}d`;
 }
 
+type ExpiryRisk = '24h' | 'before_reset';
+
+/** The same timing rule applies to the inventory nudge and selected credit. */
+export function openAICouponExpiryRisk(
+  grant: LimitResetGrant,
+  expiryMs: number,
+  nowMs: number,
+  quotaWindow: (name: string) => NudgeQuotaWindow | undefined,
+): ExpiryRisk | null {
+  if (
+    grant.openai_credit?.reset_type !== 'codex_rate_limits' ||
+    !Number.isFinite(expiryMs) ||
+    expiryMs <= nowMs
+  ) {
+    return null;
+  }
+  if (expiryMs - nowMs <= EXPIRY_NOTICE_MS) return '24h';
+
+  for (const observed of grant.openai_manual_redemption?.windows ?? []) {
+    const current = quotaWindow(observed.window);
+    const resetSecs =
+      (current?.state === 'fresh' ? current.resets_at_unix_secs : null) ??
+      observed.resets_at_unix_secs;
+    if (
+      resetSecs != null &&
+      Number.isFinite(resetSecs) &&
+      expiryMs <= resetSecs * 1000
+    ) {
+      return 'before_reset';
+    }
+  }
+  return null;
+}
+
 function grantCoveredWindowResetsMs(
   grant: LimitResetGrant,
   ember: CedarEmberLimitResets,
@@ -97,22 +131,6 @@ function grantCoveredWindowResetsMs(
   nowMs: number,
 ): number[] {
   const resets: number[] = [];
-  if (grant.openai_credit?.reset_type === 'codex_rate_limits') {
-    for (const mw of grant.openai_manual_redemption?.windows ?? []) {
-      const w = byWindow.get(mw.window);
-      if (w != null && w.state !== 'fresh') continue;
-      const resetSecs =
-        w?.state === 'fresh' && w.resets_at_unix_secs != null
-          ? w.resets_at_unix_secs
-          : mw.resets_at_unix_secs;
-      if (resetSecs != null && Number.isFinite(resetSecs)) {
-        const ms = resetSecs * 1000;
-        if (ms > nowMs) resets.push(ms);
-      }
-    }
-    return resets;
-  }
-
   const weeklyFallbackMs =
     ember.weekly_resets_at == null ? null : parseMs(ember.weekly_resets_at);
   const windowNames = isFableRebateGrant(grant)
@@ -157,7 +175,9 @@ export function deriveCouponNudge(
   let earliestExpiry: string | null = null;
   let earliestExpiryMs = Infinity;
   let soonestRiskMs = Infinity;
-  let soonestRiskReason: '24h' | 'before_reset' | null = null;
+  let soonestRiskReason: ExpiryRisk | null = null;
+  let soonestRiskIsOpenAI = false;
+  const quotaWindow = (name: string) => byWindow.get(name);
   for (const g of usableGrants) {
     if (g.ends_at == null) continue;
     const ms = parseMs(g.ends_at);
@@ -166,15 +186,24 @@ export function deriveCouponNudge(
       earliestExpiryMs = ms;
       earliestExpiry = g.ends_at;
     }
-    const within24h = ms - nowMs <= EXPIRY_NOTICE_MS;
-    const beforeReset =
+    if (ms >= soonestRiskMs) continue;
+    let risk: ExpiryRisk | null = null;
+    if (g.openai_credit) {
+      risk = openAICouponExpiryRisk(g, ms, nowMs, quotaWindow);
+    } else if (ms - nowMs <= EXPIRY_NOTICE_MS) {
+      risk = '24h';
+    } else if (
       ember != null &&
       grantCoveredWindowResetsMs(g, ember, byWindow, nowMs).some(
         (resetMs) => ms <= resetMs,
-      );
-    if ((within24h || beforeReset) && ms < soonestRiskMs) {
+      )
+    ) {
+      risk = 'before_reset';
+    }
+    if (risk != null) {
       soonestRiskMs = ms;
-      soonestRiskReason = within24h ? '24h' : 'before_reset';
+      soonestRiskReason = risk;
+      soonestRiskIsOpenAI = g.openai_credit != null;
     }
   }
 
@@ -191,17 +220,18 @@ export function deriveCouponNudge(
   }
 
   if (expiresSoonAt != null) {
+    const beforeReset = soonestRiskReason === 'before_reset';
+    const expiresIn = formatWait(expiresSoonAt - nowMs);
+    let subject = beforeReset ? 'Coupon' : 'Earliest reset';
+    if (soonestRiskIsOpenAI) {
+      subject = usableGrants.length > 1 ? 'Earliest at-risk coupon' : 'Coupon';
+    }
+    const suffix = beforeReset ? ' (before natural reset)' : '';
     return {
       ...base,
       kind: 'expiry',
-      label:
-        soonestRiskReason === 'before_reset'
-          ? 'Expires before reset'
-          : 'Reset expiring soon',
-      detail:
-        soonestRiskReason === 'before_reset'
-          ? `Coupon expires ${formatWait(expiresSoonAt - nowMs)} (before natural reset).`
-          : `Earliest reset expires ${formatWait(expiresSoonAt - nowMs)}.`,
+      label: beforeReset ? 'Expires before reset' : 'Reset expiring soon',
+      detail: `${subject} expires ${expiresIn}${suffix}.`,
     };
   }
 
