@@ -174,7 +174,9 @@ use crate::attempt_rail::{AttemptIntent, Reserved, ResponseAccountingGuard, Scop
 use crate::body_io_timing::{
     BodyIoPhase, BodyIoTiming, BodyIoTimingObserverGuard, TimedResponseStream, timed_body_frame,
 };
-use crate::builtin_filters::subscription_preference::subscription_hard_blocked;
+use crate::builtin_filters::subscription_preference::{
+    subscription_hard_blocked, xai_subscription_depleted,
+};
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::{
     DownstreamStreamDropGuard, StreamTerminationAttribution,
@@ -5006,9 +5008,24 @@ impl Lifecycle {
                 })
             });
         let grok_replay = grok_owner.is_some();
+        let blocked = |candidate: &UpstreamCandidate| {
+            subscription_hard_blocked(ctx.canonical_model_id.as_str(), candidate, now_unix_millis)
+        };
         if has_sub_pref
             && grok_owner.is_some_and(|owner| {
-                subscription_hard_blocked(ctx.canonical_model_id.as_str(), owner, now_unix_millis)
+                blocked(owner)
+                    || (xai_subscription_depleted(owner, now_unix_millis)
+                        && candidates.iter().any(|peer| {
+                            peer.upstream_id != owner.upstream_id
+                                && crate::xai::request::is_grok_subscription(peer)
+                                && !xai_subscription_depleted(peer, now_unix_millis)
+                                && !blocked(peer)
+                                && !self.is_upstream_degraded_or_rate_limited(
+                                    peer.upstream_id,
+                                    now_unix_secs,
+                                    now_unix_millis,
+                                )
+                        }))
             })
         {
             candidates.retain(crate::xai::request::is_grok_subscription);

@@ -76,6 +76,7 @@ use uuid::Uuid;
 // -- Reason strings surfaced on FilterOutput.reason (log/audit surface). -----
 
 pub(crate) const SUBSCRIPTION_ALIVE_REASON: &str = "keep:best_subscription_candidate";
+pub(crate) const XAI_SOFT_DEMOTED_REASON: &str = "xai_subscription_meter_exhausted_soft_demoted";
 pub(crate) const API_KEY_FALLBACK_REASON: &str = "keep:api_key_subscription_exhausted";
 pub(crate) const NO_API_KEY_REASON: &str = "drop:subscription_exhausted_no_api_key";
 pub(crate) const NO_SUBSCRIPTION_REASON: &str = "keep:no_subscription_candidates";
@@ -257,7 +258,8 @@ fn evaluate(
         };
     }
 
-    let mut buckets: [Vec<Assessment<'_>>; 4] = Default::default();
+    let mut buckets: [Vec<Assessment<'_>>; 5] =
+        [Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for (index, candidate) in candidates.iter().enumerate() {
         if !in_provider_scope(candidate.kind, anthropic_scope)
             || candidate.kind.credential_kind() != cc_lb_domain::CredentialKind::Oauth
@@ -351,6 +353,11 @@ fn evaluate(
         let chosen_tier = tier_to_plugin_api(formula_winner.tier);
         let kept_upstream_id = formula_winner.candidate.upstream_id;
 
+        let switch_gate_reason = if formula_winner.tier == Tier::SoftDemoted {
+            XAI_SOFT_DEMOTED_REASON
+        } else {
+            "formula_winner"
+        };
         let trace = cc_lb_routing_trace::SubscriptionPreferenceTrace {
             chosen_tier,
             candidates: all_assessments,
@@ -358,7 +365,7 @@ fn evaluate(
             cache_cost_basis_version: Some(CACHE_COST_BASIS_VERSION.to_owned()),
             formula_winner_upstream_id: Some(formula_winner.candidate.upstream_id),
             kept_upstream_id: Some(kept_upstream_id),
-            switch_gate_reason: Some("formula_winner".to_owned()),
+            switch_gate_reason: Some(switch_gate_reason.to_owned()),
             bucket_v3_cache_key: bucket_v3_cache_key.map(str::to_owned),
         };
         return FilterOutput {
@@ -379,8 +386,8 @@ fn evaluate(
     } else if let [only] = candidates
         && only.kind != UpstreamKind::XaiOauth
     {
-        // xAI can charge on-demand after exhaustion even for an owner-pinned turn.
-        // Other providers retain their existing single-owner retry policy.
+        // A set already reduced to one upstream (e.g. by hard upstream affinity) has no other
+        // account to prefer; dropping it would only turn a pinned request into a local failure.
         FilterOutput {
             kept_upstream_ids: vec![only.upstream_id],
             reason: SINGLE_CANDIDATE_PRESERVED_REASON.to_owned(),
@@ -462,6 +469,24 @@ pub fn subscription_hard_blocked(
         .is_none()
 }
 
+/// A full xAI meter lowers routing priority but the provider decides whether
+/// the account can still spend credits. Use the same signals as the filter.
+pub fn xai_subscription_depleted(candidate: &UpstreamCandidate, now_unix_millis: u64) -> bool {
+    let config = FilterConfig::default();
+    candidate.kind == UpstreamKind::XaiOauth
+        && XAI_BASE_WINDOWS.iter().any(|window| {
+            matches!(
+                classify_base_snapshot(
+                    candidate.kind,
+                    find_snapshot(candidate, window),
+                    now_unix_millis / 1_000,
+                    &config
+                ),
+                BaseSignal::SoftDemoted
+            )
+        })
+}
+
 fn in_provider_scope(kind: UpstreamKind, anthropic_scope: bool) -> bool {
     !anthropic_scope || kind.provider() == cc_lb_domain::Provider::Anthropic
 }
@@ -485,6 +510,7 @@ enum Tier {
     PartialBase = 1,
     Overage = 2,
     UnknownProbe = 3,
+    SoftDemoted = 4,
 }
 
 fn tier_to_plugin_api(tier: Tier) -> cc_lb_domain::SubscriptionTier {
@@ -492,7 +518,7 @@ fn tier_to_plugin_api(tier: Tier) -> cc_lb_domain::SubscriptionTier {
         Tier::KnownBase => cc_lb_domain::SubscriptionTier::KnownBase,
         Tier::PartialBase => cc_lb_domain::SubscriptionTier::PartialBase,
         Tier::Overage => cc_lb_domain::SubscriptionTier::Overage,
-        Tier::UnknownProbe => cc_lb_domain::SubscriptionTier::UnknownProbe,
+        Tier::UnknownProbe | Tier::SoftDemoted => cc_lb_domain::SubscriptionTier::UnknownProbe,
     }
 }
 
@@ -500,6 +526,7 @@ fn tier_to_plugin_api(tier: Tier) -> cc_lb_domain::SubscriptionTier {
 enum BaseSignal {
     CurrentPositive,
     WarningPositive,
+    SoftDemoted,
     HardNegative,
     Unknown,
 }
@@ -537,7 +564,7 @@ impl Assessment<'_> {
                 self.quota_urgency_combined
             }
             Tier::Overage => self.overage_urgency,
-            Tier::UnknownProbe => 0.0,
+            Tier::UnknownProbe | Tier::SoftDemoted => 0.0,
         }
     }
 }
@@ -562,6 +589,7 @@ fn assess_candidate<'a>(
 
     let mut positive_count = 0u32;
     let mut warning_positive_count = 0u32;
+    let mut soft_demoted_count = 0u32;
     let mut hard_negative_count = 0u32;
     let mut total = 0u32;
     let mut five_hour_pressure = 0.0f64;
@@ -576,7 +604,7 @@ fn assess_candidate<'a>(
             continue;
         }
         total += 1;
-        let signal = classify_base_snapshot(snapshot, now_secs, config);
+        let signal = classify_base_snapshot(candidate.kind, snapshot, now_secs, config);
         match signal {
             BaseSignal::CurrentPositive | BaseSignal::WarningPositive => {
                 positive_count += 1;
@@ -605,6 +633,7 @@ fn assess_candidate<'a>(
                     _ => {}
                 }
             }
+            BaseSignal::SoftDemoted => soft_demoted_count += 1,
             BaseSignal::HardNegative => hard_negative_count += 1,
             BaseSignal::Unknown => {}
         }
@@ -633,6 +662,8 @@ fn assess_candidate<'a>(
             } else {
                 return None;
             }
+        } else if soft_demoted_count > 0 {
+            (Tier::SoftDemoted, 0.0, 0.0, 0.0, 0.0)
         } else if positive_count == total && total > 0 {
             (
                 Tier::KnownBase,
@@ -821,6 +852,7 @@ fn overage_urgency(fresh_util: Option<f64>) -> f64 {
 }
 
 fn classify_base_snapshot(
+    kind: UpstreamKind,
     snapshot: Option<&SubscriptionQuotaCandidateSnapshot>,
     now_secs: u64,
     config: &FilterConfig,
@@ -828,17 +860,42 @@ fn classify_base_snapshot(
     let Some(snap) = snapshot else {
         return BaseSignal::Unknown;
     };
-    let exhausted = snap
-        .utilization
-        .is_some_and(|util| util.is_finite() && util >= 1.0);
-    let blocked =
-        exhausted || snap.disabled_reason.is_some() || snap.status.as_deref() == Some("rejected");
+    // A missed poll cannot restore the weekly or monthly allowance.
+    if kind == UpstreamKind::XaiOauth
+        && matches!(
+            snap.state,
+            SubscriptionQuotaDataState::Fresh | SubscriptionQuotaDataState::Stale
+        )
+        && snap.disabled_reason.is_none()
+        && snap.status.as_deref() != Some("rejected")
+        && snap
+            .utilization
+            .is_some_and(|util| util.is_finite() && util >= 1.0)
+    {
+        return if snap
+            .resets_at_unix_secs
+            .is_some_and(|reset| reset <= now_secs)
+        {
+            BaseSignal::Unknown
+        } else {
+            BaseSignal::SoftDemoted
+        };
+    }
     match snap.state {
         SubscriptionQuotaDataState::Absent | SubscriptionQuotaDataState::Unobserved => {
             BaseSignal::Unknown
         }
         SubscriptionQuotaDataState::Fresh => {
-            if blocked {
+            if snap.disabled_reason.is_some() {
+                return BaseSignal::HardNegative;
+            }
+            if snap.status.as_deref() == Some("rejected") {
+                return BaseSignal::HardNegative;
+            }
+            if let Some(util) = snap.utilization
+                && util.is_finite()
+                && util >= 1.0
+            {
                 return BaseSignal::HardNegative;
             }
             let allowed_surpassed_threshold = match (snap.utilization, snap.surpassed_threshold) {
@@ -848,20 +905,20 @@ fn classify_base_snapshot(
                 (Some(_), None) | (None, Some(_)) | (None, None) => false,
             };
             match snap.status.as_deref() {
+                Some("rejected") => BaseSignal::HardNegative,
                 Some("allowed_warning") => BaseSignal::WarningPositive,
                 Some("allowed") if allowed_surpassed_threshold => BaseSignal::WarningPositive,
                 Some("allowed") => BaseSignal::CurrentPositive,
-                _ if snap
-                    .utilization
-                    .is_some_and(|util| (0.0..1.0).contains(&util)) =>
-                {
-                    BaseSignal::CurrentPositive
-                }
-                _ => BaseSignal::Unknown,
+                Some(_) | None => utilization_signal(snap.utilization),
             }
         }
         SubscriptionQuotaDataState::Stale => {
-            if !blocked {
+            let hard_negative = snap.disabled_reason.is_some()
+                || snap
+                    .utilization
+                    .is_some_and(|util| util.is_finite() && util >= 1.0)
+                || snap.status.as_deref() == Some("rejected");
+            if !hard_negative {
                 return BaseSignal::Unknown;
             }
             match snap.resets_at_unix_secs {
@@ -876,6 +933,13 @@ fn classify_base_snapshot(
                 }
             }
         }
+    }
+}
+
+fn utilization_signal(util: Option<f64>) -> BaseSignal {
+    match util {
+        Some(u) if (0.0..1.0).contains(&u) => BaseSignal::CurrentPositive,
+        _ => BaseSignal::Unknown,
     }
 }
 

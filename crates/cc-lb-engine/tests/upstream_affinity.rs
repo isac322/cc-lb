@@ -6484,6 +6484,60 @@ async fn xai_replays_only_stateless_reasoning_on_live_quota_errors() {
 }
 
 #[tokio::test]
+async fn xai_all_meters_full_keeps_owner_and_relays_provider_decision() {
+    let a = Uuid::from_u128(10);
+    let b = Uuid::from_u128(20);
+    for denied in [false, true] {
+        let store = Arc::new(MemoryAffinityStore::default());
+        store.insert(grok_key("cipher-b"), b);
+        let quota = Arc::new(QaSubscriptionQuotaCache::default());
+        grok_usage(&quota, a, 1.0);
+        grok_usage(&quota, b, 1.0);
+        let dispatch = if denied {
+            RecordingDispatch::with_responses(vec![
+                ResponseSpec::Status(
+                    StatusCode::FORBIDDEN,
+                    json!({"code":"spending-limit","error":"first"}),
+                ),
+                ResponseSpec::Status(
+                    StatusCode::FORBIDDEN,
+                    json!({"code":"spending-limit","error":"last"}),
+                ),
+            ])
+        } else {
+            RecordingDispatch::with_response(ResponseSpec::Json(
+                json!({"id":"resp-b","status":"completed","output":[]}),
+            ))
+        };
+        let proxy = grok_proxy(
+            vec![grok_account(a, "peer"), grok_account(b, "owner")],
+            quota,
+            store.clone(),
+            dispatch.clone(),
+        );
+        let body = json!({"model":"grok-4.7-build-fast","store":false,"input":[
+            {"type":"reasoning","encrypted_content":"cipher-b"},{"role":"user","content":"continue"}
+        ]});
+        let request = provider_request(cc_lb_domain::Provider::Xai, "/v1/responses", body);
+        let response = handle_authenticated(&proxy, request).await.unwrap();
+        let status = response.status();
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        if denied {
+            assert_eq!(status, StatusCode::FORBIDDEN);
+            assert_eq!(dispatch.call_count(), 2);
+            assert_eq!(
+                serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+                "last"
+            );
+        } else {
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(dispatch.call_count(), 1);
+            assert_eq!(store.upstream_for(&grok_key("resp-b")), Some(b));
+        }
+    }
+}
+
+#[tokio::test]
 async fn xai_exhaustion_never_moves_owned_state_or_spills_to_api_keys() {
     let a = Uuid::from_u128(10);
     let b = Uuid::from_u128(20);
@@ -6493,7 +6547,17 @@ async fn xai_exhaustion_never_moves_owned_state_or_spills_to_api_keys() {
     let quota = Arc::new(QaSubscriptionQuotaCache::default());
     grok_usage(&quota, a, 1.0);
     grok_usage(&quota, b, 0.1);
-    let dispatch = Arc::new(RecordingDispatch::default());
+    let mut replies = vec![
+        ResponseSpec::Status(
+            StatusCode::FORBIDDEN,
+            json!({"code":"spending-limit","error":"limit"})
+        );
+        5
+    ];
+    replies.push(ResponseSpec::Json(
+        json!({"id":"resp-b","status":"completed","output":[]}),
+    ));
+    let dispatch = RecordingDispatch::with_responses(replies);
     let mut custom = grok_account(Uuid::from_u128(30), "custom");
     custom.base_url = Some(Url::parse("https://custom.example.org/").unwrap());
     let mut key = grok_account(Uuid::from_u128(40), "key");
@@ -6512,30 +6576,52 @@ async fn xai_exhaustion_never_moves_owned_state_or_spills_to_api_keys() {
     let base = json!({"model":"grok-4.7-build-fast","store":false,
         "input":[{"type":"reasoning","encrypted_content":"cipher-a"}]});
     let send = |body| provider_request(cc_lb_domain::Provider::Xai, "/v1/responses", body);
-    for extra in [
-        json!({"previous_response_id":"resp-a"}),
-        json!({"store":true}),
-        json!({"conversation":"conv-a"}),
-        json!({"tools":[{"type":"collections_search","collection_ids":["collection-a"]}]}),
-        json!({"input":[{"type":"compaction","encrypted_content":"cipher-a"}]}),
-        json!({"input":[{"type":"reasoning","encrypted_content":"cipher-a"},
+    for (extra, expected) in [
+        (
+            json!({"previous_response_id":"resp-a"}),
+            StatusCode::FORBIDDEN,
+        ),
+        (json!({"store":true}), StatusCode::FORBIDDEN),
+        (json!({"conversation":"conv-a"}), StatusCode::FORBIDDEN),
+        (
+            json!({"input":[{"type":"compaction","encrypted_content":"cipher-a"}]}),
+            StatusCode::FORBIDDEN,
+        ),
+        // External resources require an API host. The CLI owner is ineligible.
+        (
+            json!({"tools":[{"type":"collections_search","collection_ids":["collection-a"]}]}),
+            StatusCode::CONFLICT,
+        ),
+        (
+            json!({"input":[{"type":"reasoning","encrypted_content":"cipher-a"},
             {"role":"user","content":[{"type":"input_file","file_id":"file-a"}]}]}),
+            StatusCode::CONFLICT,
+        ),
     ] {
         let mut body = base.clone();
         body.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let response = handle_authenticated(&proxy, send(body)).await.unwrap();
-        assert_eq!(response.status(), StatusCode::CONFLICT, "{extra}");
+        assert_eq!(response.status(), expected, "{extra}");
     }
+    assert_eq!(dispatch.call_count(), 4);
     grok_usage(&quota, b, 1.0);
     let response = handle_authenticated(&proxy, send(base)).await.unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(dispatch.call_count(), 0);
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(dispatch.call_count(), 6);
+    assert!(
+        dispatch
+            .captured_requests()
+            .iter()
+            .rev()
+            .take(2)
+            .all(|(url, _)| url.starts_with("https://cli-chat-proxy.grok.com/"))
+    );
 }
 
 #[tokio::test]
-async fn xai_exhaustion_blocks_owned_continuations_and_moves_new_requests() {
+async fn xai_full_meter_preserves_owned_continuations_and_moves_new_requests() {
     let owner = Uuid::from_u128(20);
     let peer = Uuid::from_u128(30);
     let store = Arc::new(MemoryAffinityStore::default());
@@ -6569,7 +6655,7 @@ async fn xai_exhaustion_blocks_owned_continuations_and_moves_new_requests() {
     ws_turn["type"] = json!("response.create");
     for (utilization, body, expected) in [
         (0.99, continuation.clone(), StatusCode::OK),
-        (1.0, continuation.clone(), StatusCode::CONFLICT),
+        (1.0, continuation.clone(), StatusCode::OK),
         (1.0, new_turn.clone(), StatusCode::OK),
         (0.01, continuation.clone(), StatusCode::OK),
     ] {
@@ -6589,6 +6675,10 @@ async fn xai_exhaustion_blocks_owned_continuations_and_moves_new_requests() {
                 "http://xai-owner.local/v1/responses".to_owned(),
                 continuation.clone()
             ),
+            (
+                "http://xai-owner.local/v1/responses".to_owned(),
+                continuation.clone()
+            ),
             ("http://xai-peer.local/v1/responses".to_owned(), new_turn),
             (
                 "http://xai-owner.local/v1/responses".to_owned(),
@@ -6599,7 +6689,7 @@ async fn xai_exhaustion_blocks_owned_continuations_and_moves_new_requests() {
 
     observe(owner, 1.0);
     observe(peer, 1.0);
-    let unavailable = handle_authenticated(
+    let fallback = handle_authenticated(
         &proxy,
         request(json!({
             "model": "grok-4.7-build-fast", "input": "new conversation"
@@ -6607,18 +6697,19 @@ async fn xai_exhaustion_blocks_owned_continuations_and_moves_new_requests() {
     )
     .await
     .unwrap();
-    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(dispatch.call_count(), 3);
+    assert_eq!(fallback.status(), StatusCode::OK);
+    assert_eq!(dispatch.call_count(), 5);
 
     observe(peer, 0.01);
     let mut gateway = ws1296_gateway(proxy)
         .await
         .with_provider(Some(cc_lb_domain::Provider::Xai));
-    let error = ws1296_admit(&mut gateway, Bytes::from(ws_turn.to_string()))
+    let turn = ws1296_admit(&mut gateway, Bytes::from(ws_turn.to_string()))
         .await
-        .expect_err("an exhausted response owner cannot serve a WebSocket continuation");
-    assert_eq!(error.status, 409);
-    assert_eq!(error.code, "upstream_affinity_unavailable");
+        .unwrap()
+        .expect("the provider decides whether an owned turn can use credits");
+    assert_eq!(turn.candidates.len(), 1);
+    assert_eq!(turn.candidates[0].upstream_id, owner);
     gateway.close();
 }
 

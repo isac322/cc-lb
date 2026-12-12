@@ -2974,7 +2974,7 @@ fn xai_only_pool_prefers_oauth_over_api_key_when_unobserved() {
 }
 
 #[test]
-fn xai_exhaustion_blocks_single_owners_and_allows_configured_key_fallback() {
+fn xai_fresh_exhausted_meter_soft_demotes_without_hard_blocking() {
     for quotas in [
         vec![
             fresh(WINDOW_XAI_WEEKLY)
@@ -2993,19 +2993,36 @@ fn xai_exhaustion_blocks_single_owners_and_allows_configured_key_fallback() {
     ] {
         let exhausted = xai_oauth("xai-exhausted", 1, quotas);
         let key = other_provider("xai-key", 2, UpstreamKind::XaiApiKey);
-        assert!(subscription_hard_blocked("grok-4.7", &exhausted, T0_MILLIS));
-        let pinned = filter_for_model(std::slice::from_ref(&exhausted), "grok-4.7");
-        assert!(pinned.kept_upstream_ids.is_empty());
-        assert_eq!(pinned.reason, NO_API_KEY_REASON);
-        let key_id = key.upstream_id;
-        let output = filter_for_model(&[key, exhausted], "grok-4.7");
-        assert_eq!(output.kept_upstream_ids, vec![key_id]);
-        assert_eq!(output.reason, API_KEY_FALLBACK_REASON);
+        assert!(!subscription_hard_blocked(
+            "grok-4.7", &exhausted, T0_MILLIS
+        ));
+
+        let output = filter_for_model(&[key, exhausted.clone()], "grok-4.7");
+        assert_eq!(output.kept_upstream_ids, vec![exhausted.upstream_id]);
+        assert_eq!(output.reason, SUBSCRIPTION_ALIVE_REASON);
+        let trace = output.subscription_preference.expect("tier trace");
+        assert_eq!(
+            trace.chosen_tier,
+            cc_lb_domain::SubscriptionTier::UnknownProbe
+        );
+        assert_eq!(
+            trace.switch_gate_reason.as_deref(),
+            Some(XAI_SOFT_DEMOTED_REASON)
+        );
+        let cand_trace = candidate_urgency_for(&trace, exhausted.upstream_id);
+        assert_eq!(
+            cand_trace.tier,
+            cc_lb_domain::SubscriptionTier::UnknownProbe
+        );
+        assert_eq!(cand_trace.quota_urgency, 0.0);
+        assert_eq!(cand_trace.quota_urgency_5h, None);
+        assert_eq!(cand_trace.quota_urgency_7d, None);
+        assert_eq!(cand_trace.quota_urgency_combined, None);
     }
 }
 
 #[test]
-fn xai_exhausted_meter_excludes_even_the_best_cache_hit() {
+fn xai_soft_demoted_loses_to_higher_tiers_even_with_higher_cache_reads() {
     let known = xai_oauth(
         "xai-known",
         1,
@@ -3029,9 +3046,9 @@ fn xai_exhausted_meter_excludes_even_the_best_cache_hit() {
         ],
     );
     let unknown = xai_oauth("xai-unknown", 3, Vec::new());
-    let exhausted = with_live_cache(
+    let soft_demoted = with_live_cache(
         xai_oauth(
-            "xai-exhausted",
+            "xai-soft-demoted",
             4,
             vec![
                 fresh(WINDOW_XAI_WEEKLY)
@@ -3048,23 +3065,35 @@ fn xai_exhausted_meter_excludes_even_the_best_cache_hit() {
     let known_id = known.upstream_id;
     let partial_id = partial.upstream_id;
     let unknown_id = unknown.upstream_id;
-    let exhausted_id = exhausted.upstream_id;
-    let mut candidates = vec![exhausted, known, partial, unknown, key];
-    for (expected_winner, expected_tier) in [
-        (known_id, cc_lb_domain::SubscriptionTier::KnownBase),
-        (partial_id, cc_lb_domain::SubscriptionTier::PartialBase),
-        (unknown_id, cc_lb_domain::SubscriptionTier::UnknownProbe),
+    let soft_demoted_id = soft_demoted.upstream_id;
+    let mut candidates = vec![soft_demoted, known, partial, unknown, key];
+    for (expected_winner, expected_tier, expected_gate) in [
+        (
+            known_id,
+            cc_lb_domain::SubscriptionTier::KnownBase,
+            "formula_winner",
+        ),
+        (
+            partial_id,
+            cc_lb_domain::SubscriptionTier::PartialBase,
+            "formula_winner",
+        ),
+        (
+            unknown_id,
+            cc_lb_domain::SubscriptionTier::UnknownProbe,
+            "formula_winner",
+        ),
+        (
+            soft_demoted_id,
+            cc_lb_domain::SubscriptionTier::UnknownProbe,
+            XAI_SOFT_DEMOTED_REASON,
+        ),
     ] {
         let output = filter_for_model(&candidates, "grok-4.7");
         assert_eq!(output.kept_upstream_ids, vec![expected_winner]);
         let trace = output.subscription_preference.expect("tier trace");
         assert_eq!(trace.chosen_tier, expected_tier);
-        assert!(
-            trace
-                .candidates
-                .iter()
-                .all(|c| c.upstream_id != exhausted_id)
-        );
+        assert_eq!(trace.switch_gate_reason.as_deref(), Some(expected_gate));
         let winner_pos = candidates
             .iter()
             .position(|c| c.upstream_id == expected_winner)
@@ -3074,20 +3103,28 @@ fn xai_exhausted_meter_excludes_even_the_best_cache_hit() {
 }
 
 #[test]
-fn xai_stale_exhaustion_blocks_until_reset_even_when_polling_fails() {
+fn xai_meter_demotes_until_reset_without_blocking_credit_use() {
     for reset in [Some(T0_SECS + 1), Some(T0_SECS), Some(T0_SECS - 1), None] {
-        let mut builder = stale(WINDOW_XAI_WEEKLY).util(1.0);
-        if let Some(ts) = reset {
-            builder = builder.reset_at(ts);
+        for mut builder in [fresh(WINDOW_XAI_WEEKLY), stale(WINDOW_XAI_WEEKLY)] {
+            if let Some(ts) = reset {
+                builder = builder.reset_at(ts);
+            }
+            let owner = xai_oauth("owner", 1, vec![builder.util(1.0).build()]);
+            let demoted = reset.is_none_or(|ts| ts > T0_SECS);
+            assert_eq!(xai_subscription_depleted(&owner, T0_MILLIS), demoted);
+            assert!(!subscription_hard_blocked("grok-4.7", &owner, T0_MILLIS));
+            let output = filter_for_model(std::slice::from_ref(&owner), "grok-4.7");
+            assert_eq!(output.kept_upstream_ids, vec![owner.upstream_id]);
+            let trace = output.subscription_preference.unwrap();
+            assert_eq!(
+                trace.switch_gate_reason.as_deref(),
+                Some(if demoted {
+                    XAI_SOFT_DEMOTED_REASON
+                } else {
+                    "formula_winner"
+                })
+            );
         }
-        let candidate = xai_oauth("xai-stale", 1, vec![builder.build()]);
-        let blocked = reset.is_none_or(|ts| ts > T0_SECS);
-        assert_eq!(
-            subscription_hard_blocked("grok-4.7", &candidate, T0_MILLIS),
-            blocked
-        );
-        let output = filter_for_model(&[candidate], "grok-4.7");
-        assert_eq!(output.kept_upstream_ids.is_empty(), blocked);
     }
 }
 

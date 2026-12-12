@@ -32,7 +32,9 @@ The reported measurements did not include a Codex account with an exhausted base
 
 ## xAI (`xai_oauth`) weekly and monthly pacing
 
-xAI subscription accounts expose either a `7d` (`xai_weekly`, `604,800s`) or `1mo` (`xai_monthly`, approximated with a `30d` nominal window and `time_ratio` clamped to `[0, 1]`) billing window, with the inactive window marked `Absent`. At 100%, `subscription-preference` excludes the account, even when it owns the conversation. HTTP Responses clients that send the full history with `store: false` can continue automatically on another Grok CLI subscription when only encrypted reasoning binds the request. Stored conversations and account-owned resources still require the original account. A configured `xai_api_key` can incur charges when no eligible subscription remains. A stale 100% reading blocks until the reported reset or a newer reading shows capacity.
+When a Grok CLI subscription reaches 100%, stateless HTTP Responses requests with known encrypted reasoning can continue on another eligible subscription. If all subscriptions are at 100%, Grok decides whether additional usage is allowed on the current account. Set the team’s additional usage policy in Grok to control credit spending. Replay was verified within one team. Routing uses the principal’s allowed subscriptions and does not check team membership. Cross-team replay is unverified.
+
+xAI subscription accounts expose either a `7d` (`xai_weekly`, `604,800s`) or `1mo` (`xai_monthly`, approximated with a `30d` nominal window and `time_ratio` clamped to `[0, 1]`) billing window, with the inactive window marked `Absent`. Because the auxiliary billing meter does not prove whether inference is blocked or extra usage is available, a fresh `100%` meter soft-demotes `xai_oauth` below `UnknownProbe` (keeping `xai_oauth` ahead of `xai_api_key` fallback and reporting `unknown_probe` in the trace) rather than hard-blocking or claiming `Overage`. A stale 100% reading keeps its lower priority until the reported reset or a newer reading shows capacity. An explicit `disabled_reason` or `rejected` status remains a hard negative.
 
 ## Inspecting a decision
 
