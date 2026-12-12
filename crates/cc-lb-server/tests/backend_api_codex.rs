@@ -677,9 +677,8 @@ impl Drop for CodexMediaRealtimeFake {
 }
 
 impl CodexMediaRealtimeFake {
-    /// Recorded upstream requests excluding background scheduler OAuth usage
-    /// polls (`GET /backend-api/wham/usage` without `request-id`), which
-    /// `POST /admin/v1/upstreams` seeds automatically on OAuth import.
+    /// OAuth import schedules usage and reset inventory reads independently
+    /// of client traffic. Only proxied requests carry a `request-id`.
     pub(crate) fn proxy_requests(&self) -> Vec<RecordedCodexRequest> {
         self.state
             .0
@@ -694,8 +693,31 @@ impl CodexMediaRealtimeFake {
 
 fn is_background_usage_poll(req: &RecordedCodexRequest) -> bool {
     req.method == "GET"
-        && req.path == "/backend-api/wham/usage"
+        && matches!(
+            req.path.as_str(),
+            "/backend-api/wham/usage" | "/backend-api/wham/rate-limit-reset-credits"
+        )
         && req.headers.iter().all(|(name, _)| name != "request-id")
+}
+
+#[test]
+fn codex_proxy_recording_distinguishes_inventory_poll_from_client_requests() {
+    let mut request = RecordedCodexRequest {
+        method: "GET".into(),
+        path: "/backend-api/wham/rate-limit-reset-credits".into(),
+        query: String::new(),
+        headers: vec![("originator".into(), "codex_cli_rs".into())],
+        body: Vec::new(),
+    };
+    assert!(is_background_usage_poll(&request));
+    request.headers.push(("request-id".into(), "client".into()));
+    assert!(!is_background_usage_poll(&request));
+    request.headers.pop();
+    request.method = "POST".into();
+    assert!(!is_background_usage_poll(&request));
+    request.method = "GET".into();
+    request.path = "/backend-api/codex/realtime".into();
+    assert!(!is_background_usage_poll(&request));
 }
 
 async fn codex_media_realtime_ws(
