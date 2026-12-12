@@ -4,7 +4,7 @@
 - Written: 2026-09-07
 - Scope: `cc-lb-engine` proxy hot path and admin-web latency timeline
 - Related ADRs: ADR 0007, ADR 0008
-- Runtime update (2026-11-03): cache identity now uses schema 6; see the schema-6 amendment in [ADR 0008](adr/0008-lazy-prompt-cache-analysis-and-indexed-matching.md). The schema-5 invariants below describe the earlier performance-only change, not a promise to freeze later cache semantics.
+- Runtime update (2026-12-08): cache identity now uses schema 7; see the schema-6 and schema-7 amendments in [ADR 0008](adr/0008-lazy-prompt-cache-analysis-and-indexed-matching.md). The schema-5 invariants below describe the earlier performance-only change, not a promise to freeze later cache semantics.
 
 ## 1. Purpose
 
@@ -54,7 +54,7 @@ Therefore the existing `prefix_hash` cannot be used as the token-count cache key
 
 ### 5.1 Keep the proxy-local structural hash
 
-The performance-only remediation kept the then-current schema-5 BLAKE3 chain and hash version unchanged. That identity remained the key for cache affinity, lookback matching, and persisted warm observations during this optimization. The later schema-6 identity correction is documented in ADR 0008 and does not change the independent token-prefix cache described below.
+The performance-only remediation kept the then-current schema-5 BLAKE3 chain and hash version unchanged. That identity remained the key for cache affinity, lookback matching, and persisted warm observations during this optimization. The later schema-6 and schema-7 identity corrections are documented in ADR 0008 and does not change the independent token-prefix cache described below.
 
 ### 5.2 Separate exact token-prefix identity
 

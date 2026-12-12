@@ -61,8 +61,8 @@ enum SaltScope {
 impl SaltScope {
     fn domain_tag(self) -> &'static [u8] {
         match self {
-            Self::System => b"cc-lb-cache-v6:salt-system",
-            Self::Messages => b"cc-lb-cache-v6:salt-message",
+            Self::System => b"cc-lb-cache-v7:salt-system",
+            Self::Messages => b"cc-lb-cache-v7:salt-message",
         }
     }
 }
@@ -100,7 +100,7 @@ pub struct PromptCacheSimulatorKey([u8; 32]);
 impl PromptCacheSimulatorKey {
     pub fn seed(canonical_model: &str) -> Self {
         let mut hasher = blake3::Hasher::new();
-        hasher.update(b"cc-lb-cache-v6:seed");
+        hasher.update(b"cc-lb-cache-v7:seed");
         hasher.update(canonical_model.as_bytes());
         Self(*hasher.finalize().as_bytes())
     }
@@ -263,10 +263,25 @@ struct DigestBlockSerializer<'a, 'value>(&'a CacheBlockRef<'value>);
 impl Serialize for DigestBlockSerializer<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(3))?;
-        map.serialize_entry("path", &self.0.path)?;
+        map.serialize_entry("path", &DigestPathSerializer(self.0))?;
         map.serialize_entry("source", source_name(self.0.source))?;
         map.serialize_entry("value", &DigestValueSerializer(&self.0.value))?;
         map.end()
+    }
+}
+
+/// Digests string `system` and message `content` at the path of the equivalent singleton text
+/// block, so `"S"` and `[{"type":"text","text":"S"}]` share prefix identity as they do upstream.
+struct DigestPathSerializer<'a, 'value>(&'a CacheBlockRef<'value>);
+
+impl Serialize for DigestPathSerializer<'_, '_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0.value {
+            CacheBlockValueRef::SyntheticText(_) => {
+                serializer.collect_str(&format_args!("{}[0]", self.0.path))
+            }
+            CacheBlockValueRef::Json(_) => serializer.serialize_str(&self.0.path),
+        }
     }
 }
 
@@ -458,7 +473,7 @@ fn extend_prefix(
     block_digest: [u8; 32],
 ) -> PromptCacheSimulatorKey {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cc-lb-cache-v6:prefix");
+    hasher.update(b"cc-lb-cache-v7:prefix");
     hasher.update(&previous.0);
     hasher.update(&block_digest);
     PromptCacheSimulatorKey(*hasher.finalize().as_bytes())
@@ -956,7 +971,7 @@ fn block_digest(block: &CacheBlockRef<'_>, scratch: &mut SerializationScratch) -
     BLOCK_DIGEST_CALLS.with(|calls| calls.set(calls.get() + 1));
     let bytes = scratch.serialize(&DigestBlockSerializer(block));
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cc-lb-cache-v6:block");
+    hasher.update(b"cc-lb-cache-v7:block");
     hasher.update(bytes);
     let digest = *hasher.finalize().as_bytes();
     scratch.clear_for_reuse();
@@ -1865,6 +1880,70 @@ mod tests {
         assert_eq!(
             previous_breakpoint.prefix_key,
             current_prior_prefix.prefix_key
+        );
+    }
+
+    #[test]
+    fn string_message_content_after_wrapped_turn_keeps_lookback_prefix() {
+        let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
+        let first_turn = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [{"role":"user","content":[
+                {"type":"text","text":"first turn","cache_control":{"type":"ephemeral"}}
+            ]}]
+        });
+        let second_turn = json!({
+            "model": "claude-sonnet-4-5",
+            "messages": [
+                {"role":"user","content":"first turn"},
+                {"role":"assistant","content":"reply"},
+                {"role":"user","content":[
+                    {"type":"text","text":"follow-up","cache_control":{"type":"ephemeral"}}
+                ]}
+            ]
+        });
+
+        let first_turn = analyze_v3_prompt_cache(&first_turn, model);
+        let second_turn = analyze_v3_prompt_cache(&second_turn, model);
+        let written = &first_turn.breakpoints[0];
+        let lookback = second_turn.breakpoints[0]
+            .lookback_prefixes
+            .iter()
+            .find(|prefix| prefix.content_block_index == 0)
+            .expect("second turn looks back to the first message block");
+
+        assert_eq!(written.block_index, 0);
+        assert_eq!(written.prefix_key, lookback.prefix_key);
+    }
+
+    #[test]
+    fn string_system_shares_prefix_with_singleton_text_array() {
+        let request = |system: Value| {
+            json!({
+                "model": "claude-sonnet-4-5",
+                "system": system,
+                "messages": [{"role":"user","content":[
+                    {"type":"text","text":"tail","cache_control":{"type":"ephemeral"}}
+                ]}]
+            })
+        };
+        let model = canonical_model_id(Provider::Anthropic, "claude-sonnet-4-5");
+
+        let string = analyze_v3_prompt_cache(&request(json!("system prompt")), model);
+        let array = analyze_v3_prompt_cache(
+            &request(json!([{"type":"text","text":"system prompt"}])),
+            model,
+        );
+        assert_eq!(
+            string.breakpoints[0].prefix_key,
+            array.breakpoints[0].prefix_key
+        );
+
+        let billing = request(json!("x-anthropic-billing-header: cron"));
+        assert_eq!(
+            analyze_v3_prompt_cache(&billing, model).breakpoints,
+            super::analyze_v3_prompt_cache_literal(&billing, model).breakpoints,
+            "string billing header keeps literal identity"
         );
     }
 

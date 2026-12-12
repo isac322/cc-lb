@@ -3,8 +3,11 @@ use serde::{Deserialize, Serialize};
 ///
 /// Version 6 excludes the official Anthropic billing-header system block from
 /// effective cache identity while preserving literal custom-upstream identity.
+/// Version 7 hashes string `system` and message `content` at the location of
+/// the equivalent singleton text block (`[0]`), so a string and its one-block
+/// array form share prefix identity.
 /// The version filter cold-starts older persisted observations.
-pub const HASH_SCHEMA_VERSION: u8 = 6;
+pub const HASH_SCHEMA_VERSION: u8 = 7;
 
 /// Prompt cache TTL class: immutable after entry creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
