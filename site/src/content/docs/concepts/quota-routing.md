@@ -32,7 +32,7 @@ The reported measurements did not include a Codex account with an exhausted base
 
 ## xAI (`xai_oauth`) weekly and monthly pacing
 
-xAI subscription accounts expose either a `7d` (`xai_weekly`, `604,800s`) or `1mo` (`xai_monthly`, approximated with a `30d` nominal window and `time_ratio` clamped to `[0, 1]`) billing window, with the inactive window marked `Absent`. At 100%, `subscription-preference` excludes the account, even when it owns the conversation. Start a new conversation to use another eligible account. A configured `xai_api_key` can incur charges when no eligible subscription remains. A stale 100% reading blocks until the reported reset or a newer reading shows capacity.
+xAI subscription accounts expose either a `7d` (`xai_weekly`, `604,800s`) or `1mo` (`xai_monthly`, approximated with a `30d` nominal window and `time_ratio` clamped to `[0, 1]`) billing window, with the inactive window marked `Absent`. At 100%, `subscription-preference` excludes the account, even when it owns the conversation. HTTP Responses clients that send the full history with `store: false` can continue automatically on another Grok CLI subscription when only encrypted reasoning binds the request. Stored conversations and account-owned resources still require the original account. A configured `xai_api_key` can incur charges when no eligible subscription remains. A stale 100% reading blocks until the reported reset or a newer reading shows capacity.
 
 ## Inspecting a decision
 

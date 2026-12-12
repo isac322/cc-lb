@@ -4761,6 +4761,12 @@ impl Lifecycle {
         };
         let mut unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
         let mut multi_owner_reasoning: Option<MultiOwnerAffinityMatch> = None;
+        let grok_history = request_capability == ProviderCapability::XaiResponses
+            && !request_affinity_keys.is_empty()
+            && !xai_facts.has_external_resource_ref()
+            && body_view
+                .value()
+                .is_some_and(crate::upstream_affinity::xai_replayable_reasoning);
         let resolved_affinity_outcome = match self
             .resolve_request_affinities_detailed(
                 &request_affinity_keys,
@@ -4790,6 +4796,27 @@ impl Lifecycle {
                     }
                 }
                 Ok(Some(resolved))
+            }
+            Ok(RequestAffinityOutcome::MultipleOwners(multi))
+                if grok_history
+                    && multi.pending_keys.is_empty()
+                    && multi.matched.iter().all(|(id, _, _, _)| {
+                        view.upstreams_snapshot().iter().any(|record| {
+                            record.id == *id
+                                && crate::xai::request::is_grok_subscription_record(record)
+                        })
+                    }) =>
+            {
+                // The transcript retains earlier accounts' immutable bindings.
+                // Keep the owner of the last reasoning item until it runs out.
+                Ok(multi
+                    .matched
+                    .last()
+                    .map(|(id, _, epoch, _)| RequestAffinityResolution {
+                        target_upstream_id: *id,
+                        owner_epoch: *epoch,
+                        pending_keys: Vec::new(),
+                    }))
             }
             Ok(RequestAffinityOutcome::MultipleOwners(multi)) => {
                 if body_view.value().is_some_and(|value| {
@@ -4969,6 +4996,24 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        let grok_owner = request_affinity
+            .as_ref()
+            .filter(|affinity| grok_history && affinity.pending_keys.is_empty())
+            .and_then(|affinity| {
+                candidates.iter().find(|candidate| {
+                    candidate.upstream_id == affinity.target_upstream_id
+                        && crate::xai::request::is_grok_subscription(candidate)
+                })
+            });
+        let grok_replay = grok_owner.is_some();
+        if has_sub_pref
+            && grok_owner.is_some_and(|owner| {
+                subscription_hard_blocked(ctx.canonical_model_id.as_str(), owner, now_unix_millis)
+            })
+        {
+            candidates.retain(crate::xai::request::is_grok_subscription);
+            request_affinity = None;
+        }
         let explicit_store_true = !ctx.codex_backend
             && request_capability == ProviderCapability::OpenaiResponses
             && request_has_explicit_store_true(body_view.value());
@@ -5920,6 +5965,7 @@ impl Lifecycle {
                     && (resolved_record.kind == StorageUpstreamKind::OpenaiApiKey
                         || multi_owner_has_api_key)),
             xai_require_api_host: xai_target_host == crate::xai::request::XaiTargetHost::ApiHost,
+            grok_replay,
             transcription_oauth_disabled: request_kind == RequestKind::OpenaiAudioTranscriptions
                 && ctx.openai_oauth_compat.is_some_and(|policy| {
                     policy.transcription == cc_lb_domain::EnabledOrDisabled::Disabled
@@ -5929,7 +5975,8 @@ impl Lifecycle {
             counts_for_health_recovery,
             enabled: !single_owner
                 && ((request_affinity.is_none() && !single_unestablished_probe)
-                    || strip_openai_reasoning_on_owner_failover),
+                    || strip_openai_reasoning_on_owner_failover
+                    || grok_replay),
             excluded: Vec::new(),
             vertex_rate_limited_scopes: HashSet::new(),
             upstream_attempts: 1,

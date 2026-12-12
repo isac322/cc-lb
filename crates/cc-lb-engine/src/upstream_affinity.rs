@@ -575,9 +575,16 @@ pub(crate) fn is_openai_unknown_reasoning_only(
     capability: ProviderCapability,
     value: &Value,
 ) -> bool {
-    if !is_openai_responses_affinity_capability(capability) {
-        return false;
-    }
+    is_openai_responses_affinity_capability(capability) && reasoning_only(value)
+}
+
+pub(crate) fn xai_replayable_reasoning(value: &Value) -> bool {
+    value.get("store").and_then(Value::as_bool) == Some(false)
+        && reasoning_only(value)
+        && !openai_responses_has_account_owned_reference(value)
+}
+
+fn reasoning_only(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
