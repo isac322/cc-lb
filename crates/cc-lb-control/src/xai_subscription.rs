@@ -425,6 +425,15 @@ impl XaiBootstrap {
     }
 }
 
+/// Stable across token rotation. The affinity store uses signed BIGINT;
+/// reserve zero for legacy bindings that cannot authorize a replay.
+pub fn replay_epoch(team: Uuid) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(team.as_bytes()).into();
+    let (prefix, _) = digest.split_first_chunk::<8>().expect("SHA-256 prefix");
+    (u64::from_be_bytes(*prefix) & i64::MAX as u64).max(1)
+}
+
 pub fn xai_quota_fence(upstream: &UpstreamRecord) -> SubscriptionQuotaPollFence {
     // The common fenced store also checks a reset epoch. xAI has no reset
     // action, so its dedicated epoch key remains absent.

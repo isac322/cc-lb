@@ -904,6 +904,7 @@ impl Lifecycle {
         &self,
         keys: &[UpstreamAffinityKey],
         required_key: Option<&UpstreamAffinityKey>,
+        view: &DynamicView,
     ) -> Result<RequestAffinityOutcome, RequestAffinityFailure> {
         if keys.is_empty() {
             return Ok(RequestAffinityOutcome::None);
@@ -946,11 +947,29 @@ impl Lifecycle {
         let mut multiple_owners = false;
         let mut owner_epoch = None;
         let mut gemini_epoch_conflict = false;
+        let mut xai_pin_only = false;
+        let mut verified_xai_epoch = None;
         for key in keys {
             let Some(binding) = by_key.get(key) else {
                 pending_keys.push(key.clone());
                 continue;
             };
+            if binding.key.provider == "xai" {
+                if binding.owner_epoch != 0
+                    && let Some(&team) = view.xai_replay_teams.get(&binding.upstream_id)
+                {
+                    let (verified_team, epoch) = *verified_xai_epoch.get_or_insert_with(|| {
+                        (team, cc_lb_control::xai_subscription::replay_epoch(team))
+                    });
+                    if verified_team != team || epoch != binding.owner_epoch {
+                        return Err(not_established());
+                    }
+                } else {
+                    // Missing metadata or a legacy binding never authorizes
+                    // moving the transcript to a different subscription.
+                    xai_pin_only = true;
+                }
+            }
             matched.push((
                 binding.upstream_id,
                 key.clone(),
@@ -973,6 +992,9 @@ impl Lifecycle {
         }
         let target_upstream_id = first_upstream_id.ok_or_else(not_established)?;
         if multiple_owners {
+            if xai_pin_only {
+                return Err(not_established());
+            }
             return Ok(RequestAffinityOutcome::MultipleOwners(
                 MultiOwnerAffinityMatch {
                     matched,
@@ -989,7 +1011,11 @@ impl Lifecycle {
         }
         Ok(RequestAffinityOutcome::Single(RequestAffinityResolution {
             target_upstream_id,
-            owner_epoch: owner_epoch.expect("resolved affinity has a matching binding"),
+            owner_epoch: if xai_pin_only {
+                0
+            } else {
+                owner_epoch.expect("resolved affinity has a matching binding")
+            },
             pending_keys,
         }))
     }
@@ -998,7 +1024,11 @@ impl Lifecycle {
         &self,
         keys: &[UpstreamAffinityKey],
     ) -> Result<Option<RequestAffinityResolution>, RequestAffinityFailure> {
-        match self.resolve_request_affinities_detailed(keys, None).await? {
+        let view = self.dynamic_view.load();
+        match self
+            .resolve_request_affinities_detailed(keys, None, &view)
+            .await?
+        {
             RequestAffinityOutcome::None => Ok(None),
             RequestAffinityOutcome::Single(resolved) => Ok(Some(resolved)),
             RequestAffinityOutcome::MultipleOwners(_) => Err(RequestAffinityFailure {
@@ -2705,7 +2735,7 @@ impl Lifecycle {
         let mut reconciled_body: Option<(Arc<Value>, Bytes)> = None;
         let required_key = required_xai_previous_response_key(capability, Some(body), &keys);
         let mut affinity = match self
-            .resolve_request_affinities_detailed(&keys, required_key)
+            .resolve_request_affinities_detailed(&keys, required_key, view)
             .await
         {
             Ok(RequestAffinityOutcome::None) => None,
@@ -4812,6 +4842,7 @@ impl Lifecycle {
                     body_view.value(),
                     &request_affinity_keys,
                 ),
+                &view,
             )
             .await
         {
@@ -5018,7 +5049,11 @@ impl Lifecycle {
         let now_unix_secs = now_unix_millis / 1_000;
         let grok_owner = request_affinity
             .as_ref()
-            .filter(|affinity| grok_history.is_some() && affinity.pending_keys.is_empty())
+            .filter(|affinity| {
+                grok_history.is_some()
+                    && affinity.owner_epoch != 0
+                    && affinity.pending_keys.is_empty()
+            })
             .and_then(|affinity| {
                 candidates.iter().find(|candidate| {
                     candidate.upstream_id == affinity.target_upstream_id
@@ -6128,6 +6163,15 @@ impl Lifecycle {
                         ));
                     }
                 }
+            } else if request_capability == ProviderCapability::XaiResponses
+                && routed.record.kind == StorageUpstreamKind::XaiOauth
+            {
+                Some(
+                    view.xai_replay_teams
+                        .get(&routed.route.upstream_id)
+                        .copied()
+                        .map_or(0, cc_lb_control::xai_subscription::replay_epoch),
+                )
             } else {
                 Some(0)
             };
