@@ -575,38 +575,37 @@ pub(crate) fn is_openai_unknown_reasoning_only(
     capability: ProviderCapability,
     value: &Value,
 ) -> bool {
-    is_openai_responses_affinity_capability(capability) && reasoning_only(value)
+    is_openai_responses_affinity_capability(capability) && last_reasoning_only(value).is_some()
 }
 
-pub(crate) fn xai_replayable_reasoning(value: &Value) -> bool {
-    value.get("store").and_then(Value::as_bool) == Some(false)
-        && reasoning_only(value)
-        && !openai_responses_has_account_owned_reference(value)
+pub(crate) fn xai_replayable_reasoning(value: &Value) -> Option<&str> {
+    if value.get("store").and_then(Value::as_bool) != Some(false)
+        || openai_responses_has_account_owned_reference(value)
+    {
+        return None;
+    }
+    last_reasoning_only(value)
 }
 
-fn reasoning_only(value: &Value) -> bool {
-    let Some(object) = value.as_object() else {
-        return false;
-    };
+fn last_reasoning_only(value: &Value) -> Option<&str> {
+    let object = value.as_object()?;
     if reference_id(object.get("previous_response_id")).is_some()
         || reference_id(object.get("conversation")).is_some()
     {
-        return false;
+        return None;
     }
-    let Some(input @ Value::Array(_)) = object.get("input") else {
-        return false;
+    let input @ Value::Array(_) = object.get("input")? else {
+        return None;
     };
-    let mut found_reasoning = false;
-    let flow = walk_openai_reasoning_items(input, &mut |item_type, _| {
-        if matches!(item_type, "compaction" | "compaction_summary") {
+    let mut last = None;
+    let flow = walk_openai_reasoning_items(input, &mut |item_type, content| {
+        if item_type != "reasoning" {
             return ControlFlow::Break(());
         }
-        if item_type == "reasoning" {
-            found_reasoning = true;
-        }
+        last = Some(content);
         ControlFlow::Continue(())
     });
-    flow.is_continue() && found_reasoning
+    if flow.is_break() { None } else { last }
 }
 
 fn has_non_empty_array(object: &Map<String, Value>, key: &str) -> bool {

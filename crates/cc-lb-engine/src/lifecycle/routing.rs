@@ -664,7 +664,7 @@ pub(super) struct FailoverRouter<'v, 'a> {
     pub(super) request_kind: RequestKind,
     pub(super) feature_pinned_api_key: bool,
     pub(super) xai_require_api_host: bool,
-    pub(super) grok_replay: bool,
+    pub(super) grok_replay_team: Option<Uuid>,
     pub(super) transcription_oauth_disabled: bool,
     pub(super) observer: Option<&'a LifecycleContext>,
     pub(super) handle_span: &'a tracing::Span,
@@ -690,7 +690,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
     ) -> Option<RoutedUpstream<'v>> {
         if !self.enabled
             || self.upstream_attempts >= MAX_UPSTREAM_ATTEMPTS
-            || (self.grok_replay && !matches!(reason, FailoverReason::RateLimited))
+            || (self.grok_replay_team.is_some() && !matches!(reason, FailoverReason::RateLimited))
         {
             return None;
         }
@@ -735,8 +735,11 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                     })
             });
         }
-        if self.grok_replay {
-            candidates.retain(crate::xai::request::is_grok_subscription);
+        if let Some(team) = self.grok_replay_team {
+            candidates.retain(|candidate| {
+                self.view.xai_replay_teams.get(&candidate.upstream_id) == Some(&team)
+                    && crate::xai::request::is_grok_subscription(candidate)
+            });
         }
         if self.xai_require_api_host {
             candidates.retain(crate::xai::request::xai_candidate_api_host_eligible);

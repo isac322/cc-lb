@@ -636,7 +636,35 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     let readiness_summary =
         crate::app::proxy_router::compute_upstream_readiness_summary(&upstreams, &snapshot, &aead);
 
-    let plan_info_by_upstream = load_plan_info_by_upstream(stores).await?;
+    let metadata = stores
+        .upstream_subscription_metadata
+        .list_upstream_subscription_metadata()
+        .await?;
+    let xai_accounts: HashMap<_, _> = upstreams
+        .iter()
+        .filter(|record| record.kind == UpstreamKind::XaiOauth)
+        .map(|record| (record.id, record))
+        .collect();
+    let xai_replay_teams = metadata
+        .iter()
+        .filter_map(|record| {
+            let account = xai_accounts.get(&record.upstream_id)?;
+            let tokens = account
+                .oauth_credentials
+                .as_ref()?
+                .decrypt(&aead, account.id.as_bytes())
+                .ok()?;
+            // Routine token rotation preserves a known subject. A reconnect
+            // with a different subject cannot inherit the old team's bindings.
+            let bound = cc_lb_control::xai_subscription::XaiBootstrap::bound(
+                record,
+                tokens.account_id.as_deref(),
+                account.oauth_token_generation,
+            )?;
+            Some((record.upstream_id, bound.replay_team()?))
+        })
+        .collect();
+    let plan_info_by_upstream = load_plan_info_by_upstream(stores, metadata).await?;
     let now_unix_millis = i64::try_from(unix_millis(clock.now())).unwrap_or(i64::MAX);
     reconcile_upstream_plan_tiers(stores, now_unix_millis).await;
     let builder = DynamicViewBuilder::new(current_generation)
@@ -650,6 +678,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
             subscription_quota_routing_max_staleness_secs,
         )
         .plan_info_by_upstream(plan_info_by_upstream)
+        .xai_replay_teams(xai_replay_teams)
         .upstream_records(upstreams.clone())
         .prompt_cache_observation_store(stores.prompt_cache_observations.clone())
         .prompt_cache_grace_margin_secs(prompt_cache_grace_margin_secs)
@@ -658,15 +687,14 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     Ok(builder.build())
 }
 
-async fn load_plan_info_by_upstream(stores: &Stores) -> StorageResult<HashMap<Uuid, PlanInfo>> {
+async fn load_plan_info_by_upstream(
+    stores: &Stores,
+    subscription_metadata: Vec<cc_lb_storage_api::UpstreamSubscriptionMetadataRecord>,
+) -> StorageResult<HashMap<Uuid, PlanInfo>> {
     let ratio_by_tier = ratio_by_tier(stores.plan_tiers.list_current_plan_tier_ratios().await?);
     let overrides = stores
         .plan_tiers
         .list_current_metadata_tier_overrides()
-        .await?;
-    let subscription_metadata = stores
-        .upstream_subscription_metadata
-        .list_upstream_subscription_metadata()
         .await?;
     let organization_metadata = stores
         .organization_metadata

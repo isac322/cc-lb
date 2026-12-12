@@ -29,6 +29,7 @@ pub struct DynamicView {
     pub prompt_cache_observation_sink: Arc<dyn PromptCacheObservationSinkLike>,
     pub prompt_cache_grace_margin_secs: u64,
     pub plan_info_by_upstream: HashMap<Uuid, PlanInfo>,
+    pub xai_replay_teams: HashMap<Uuid, Uuid>,
     pub generation: u64,
     upstream_records: Vec<UpstreamRecord>,
     readiness_summary: OnceLock<UpstreamReadinessSummary>,
@@ -288,6 +289,7 @@ pub struct DynamicViewBuilder {
     prompt_cache_observation_sink: Option<Arc<dyn PromptCacheObservationSinkLike>>,
     prompt_cache_grace_margin_secs: Option<u64>,
     plan_info_by_upstream: HashMap<Uuid, PlanInfo>,
+    xai_replay_teams: HashMap<Uuid, Uuid>,
     upstream_records: Vec<UpstreamRecord>,
     readiness_summary: Option<UpstreamReadinessSummary>,
     has_retryable_plugin_failure: bool,
@@ -307,6 +309,7 @@ impl DynamicViewBuilder {
             prompt_cache_observation_sink: None,
             prompt_cache_grace_margin_secs: None,
             plan_info_by_upstream: HashMap::new(),
+            xai_replay_teams: HashMap::new(),
             upstream_records: Vec::new(),
             readiness_summary: None,
             has_retryable_plugin_failure: false,
@@ -328,6 +331,7 @@ impl DynamicViewBuilder {
             prompt_cache_observation_sink: Some(Arc::clone(&view.prompt_cache_observation_sink)),
             prompt_cache_grace_margin_secs: Some(view.prompt_cache_grace_margin_secs),
             plan_info_by_upstream: view.plan_info_by_upstream.clone(),
+            xai_replay_teams: view.xai_replay_teams.clone(),
             upstream_records: view.upstreams_snapshot().to_vec(),
             // Recompute on next read when a test/caller mutates snapshot/upstreams from a view.
             readiness_summary: None,
@@ -394,6 +398,11 @@ impl DynamicViewBuilder {
         self
     }
 
+    pub fn xai_replay_teams(mut self, teams: HashMap<Uuid, Uuid>) -> Self {
+        self.xai_replay_teams = teams;
+        self
+    }
+
     pub fn plan_info_by_upstream(mut self, plan_info: HashMap<Uuid, PlanInfo>) -> Self {
         self.plan_info_by_upstream = plan_info;
         self
@@ -437,6 +446,7 @@ impl DynamicViewBuilder {
                 .unwrap_or_else(|| Arc::new(NoopPromptCacheObservationSink)),
             prompt_cache_grace_margin_secs: self.prompt_cache_grace_margin_secs.unwrap_or(0),
             plan_info_by_upstream: self.plan_info_by_upstream,
+            xai_replay_teams: self.xai_replay_teams,
             generation: self.previous_generation.saturating_add(1),
             upstream_records: self.upstream_records,
             readiness_summary,

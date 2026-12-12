@@ -6361,12 +6361,27 @@ fn grok_proxy(
     store: Arc<MemoryAffinityStore>,
     dispatch: Arc<dyn UpstreamDispatch>,
 ) -> Lifecycle {
+    let teams = records
+        .iter()
+        .map(|record| (record.id, Uuid::from_u128(42)))
+        .collect();
+    grok_proxy_with_teams(records, quota, store, dispatch, teams)
+}
+
+fn grok_proxy_with_teams(
+    records: Vec<cc_lb_storage_api::UpstreamRecord>,
+    quota: Arc<QaSubscriptionQuotaCache>,
+    store: Arc<MemoryAffinityStore>,
+    dispatch: Arc<dyn UpstreamDispatch>,
+    teams: HashMap<Uuid, Uuid>,
+) -> Lifecycle {
     let authn = TestAuthn::with_principal_view(TestState::default(), sub_pref_principal_view());
     let view = DynamicViewBuilder::new(0)
         .signer_factory(Arc::new(authn.clone()))
         .principal_view(authn.principal_view.clone())
         .subscription_quota_cache(quota)
         .subscription_quota_routing_max_staleness_secs(60)
+        .xai_replay_teams(teams)
         .upstream_records(records)
         .build();
     Lifecycle::new_with_dynamic_view(
@@ -6439,6 +6454,83 @@ async fn xai_stateless_tool_history_survives_quota_switch_and_mixed_owners() {
         ]);
     }
     assert_eq!(dispatch.call_count(), 2);
+}
+
+#[tokio::test]
+async fn xai_unknown_or_different_team_cannot_receive_a_replay() {
+    let a = Uuid::from_u128(10);
+    let b = Uuid::from_u128(20);
+    let team = Uuid::from_u128(42);
+    for teams in [
+        HashMap::new(),
+        HashMap::from([(a, team)]),
+        HashMap::from([(b, team)]),
+        HashMap::from([(a, team), (b, Uuid::from_u128(43))]),
+    ] {
+        let store = Arc::new(MemoryAffinityStore::default());
+        store.insert(grok_key("cipher-a"), a);
+        store.insert(grok_key("cipher-b"), b);
+        let quota = Arc::new(QaSubscriptionQuotaCache::default());
+        grok_usage(&quota, a, 1.0);
+        grok_usage(&quota, b, 0.1);
+        let dispatch = RecordingDispatch::with_responses(vec![
+            ResponseSpec::Json(json!({"id":"owner-only","status":"completed","output":[]})),
+            ResponseSpec::Status(StatusCode::TOO_MANY_REQUESTS, json!({"error":"limit"})),
+        ]);
+        let proxy = grok_proxy_with_teams(
+            vec![grok_account(a, "owner"), grok_account(b, "peer")],
+            quota,
+            store.clone(),
+            dispatch.clone(),
+            teams,
+        );
+        let mut body = json!({"model":"grok-4.7-build-fast","store":false,
+            "input":[{"type":"reasoning","encrypted_content":"cipher-a"}]});
+        let request = |value| provider_request(cc_lb_domain::Provider::Xai, "/v1/responses", value);
+        for status in [StatusCode::OK, StatusCode::TOO_MANY_REQUESTS] {
+            let response = handle_authenticated(&proxy, request(body.clone()))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), status);
+            response.into_body().collect().await.unwrap();
+        }
+        assert_eq!(store.upstream_for(&grok_key("owner-only")), Some(a));
+        body["input"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type":"reasoning","encrypted_content":"cipher-b"}));
+        let response = handle_authenticated(&proxy, request(body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(dispatch.call_count(), 2);
+    }
+}
+
+#[tokio::test]
+async fn xai_repeated_reasoning_uses_the_actual_last_owner() {
+    let a = Uuid::from_u128(20);
+    let b = Uuid::from_u128(10);
+    let store = Arc::new(MemoryAffinityStore::default());
+    store.insert(grok_key("cipher-a"), a);
+    store.insert(grok_key("cipher-b"), b);
+    let proxy = grok_proxy(
+        vec![grok_account(a, "a"), grok_account(b, "b")],
+        Arc::new(QaSubscriptionQuotaCache::default()),
+        store.clone(),
+        RecordingDispatch::with_response(ResponseSpec::Json(
+            json!({"id":"resp-a","status":"completed","output":[]}),
+        )),
+    );
+    let input = ["cipher-a", "cipher-b", "cipher-a"]
+        .map(|cipher| json!({"type":"reasoning","encrypted_content":cipher}));
+    let request = provider_request(
+        cc_lb_domain::Provider::Xai,
+        "/v1/responses",
+        json!({"model":"grok-4.7-build-fast","store":false,"input":input}),
+    );
+    let response = handle_authenticated(&proxy, request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    assert_eq!(store.upstream_for(&grok_key("resp-a")), Some(a));
 }
 
 #[tokio::test]
