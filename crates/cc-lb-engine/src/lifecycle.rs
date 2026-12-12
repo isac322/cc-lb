@@ -5047,49 +5047,66 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
-        let grok_owner = request_affinity
+        let grok_owner_id = request_affinity
             .as_ref()
             .filter(|affinity| {
                 grok_history.is_some()
                     && affinity.owner_epoch != 0
                     && affinity.pending_keys.is_empty()
             })
-            .and_then(|affinity| {
-                candidates.iter().find(|candidate| {
-                    candidate.upstream_id == affinity.target_upstream_id
-                        && crate::xai::request::is_grok_subscription(candidate)
-                })
+            .map(|affinity| affinity.target_upstream_id);
+        let grok_owner = grok_owner_id.and_then(|id| {
+            candidates.iter().find(|candidate| {
+                candidate.upstream_id == id && crate::xai::request::is_grok_subscription(candidate)
+            })
+        });
+        // Disabled accounts retain ownership evidence but are never candidates.
+        // A missing candidate alone could also mean a revoked principal grant.
+        let disabled_owner = grok_owner.is_none()
+            && grok_owner_id.is_some_and(|id| {
+                let allowed = cached.allowed_upstreams();
+                (allowed.is_empty() || allowed.contains(&id))
+                    && view.upstreams_snapshot().iter().any(|record| {
+                        record.id == id
+                            && !record.enabled
+                            && record.deleted_at_unix_secs.is_none()
+                            && crate::xai::request::is_grok_subscription_record(record)
+                    })
             });
-        let grok_replay_team = grok_owner
-            .and_then(|owner| view.xai_replay_teams.get(&owner.upstream_id))
+        let grok_replay_team = grok_owner_id
+            .filter(|_| grok_owner.is_some() || disabled_owner)
+            .and_then(|id| view.xai_replay_teams.get(&id))
             .copied();
         let blocked = |candidate: &UpstreamCandidate| {
             subscription_hard_blocked(ctx.canonical_model_id.as_str(), candidate, now_unix_millis)
         };
-        if has_sub_pref
-            && let Some(team) = grok_replay_team
-            && grok_owner.is_some_and(|owner| {
-                blocked(owner)
-                    || (xai_subscription_depleted(owner, now_unix_millis)
-                        && candidates.iter().any(|peer| {
-                            peer.upstream_id != owner.upstream_id
-                                && view.xai_replay_teams.get(&peer.upstream_id) == Some(&team)
-                                && crate::xai::request::is_grok_subscription(peer)
-                                && !xai_subscription_depleted(peer, now_unix_millis)
-                                && !blocked(peer)
-                                && !self.is_upstream_degraded_or_rate_limited(
-                                    peer.upstream_id,
-                                    now_unix_secs,
-                                    now_unix_millis,
-                                )
-                        }))
-            })
-        {
-            candidates.retain(|candidate| {
-                view.xai_replay_teams.get(&candidate.upstream_id) == Some(&team)
-                    && crate::xai::request::is_grok_subscription(candidate)
-            });
-            request_affinity = None;
+        if let Some(team) = grok_replay_team {
+            let eligible_peer = |peer: &UpstreamCandidate| {
+                view.xai_replay_teams.get(&peer.upstream_id) == Some(&team)
+                    && crate::xai::request::is_grok_subscription(peer)
+            };
+            let switch_for_quota = has_sub_pref
+                && grok_owner.is_some_and(|owner| {
+                    blocked(owner)
+                        || (xai_subscription_depleted(owner, now_unix_millis)
+                            && candidates.iter().any(|peer| {
+                                peer.upstream_id != owner.upstream_id
+                                    && eligible_peer(peer)
+                                    && !xai_subscription_depleted(peer, now_unix_millis)
+                                    && !blocked(peer)
+                                    && !self.is_upstream_degraded_or_rate_limited(
+                                        peer.upstream_id,
+                                        now_unix_secs,
+                                        now_unix_millis,
+                                    )
+                            }))
+                });
+            if disabled_owner || switch_for_quota {
+                candidates.retain(eligible_peer);
+                if !candidates.is_empty() {
+                    request_affinity = None;
+                }
+            }
         }
         let explicit_store_true = !ctx.codex_backend
             && request_capability == ProviderCapability::OpenaiResponses
