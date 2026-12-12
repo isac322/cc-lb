@@ -77,6 +77,7 @@ struct User {
     email: Option<String>,
     first_name: Option<String>,
     last_name: Option<String>,
+    team_id: Option<String>,
     team_name: Option<String>,
     team_role: Option<String>,
     subscription_tier: Option<String>,
@@ -319,6 +320,13 @@ impl XaiSubscriptionObservation {
                 Some((bootstrap, Some(record)))
             })
             .unwrap_or_default();
+        // Display metadata can outlive a failed read. Replay permission cannot.
+        bootstrap.xai_team_id = self
+            .user
+            .as_ref()
+            .ok()
+            .and_then(|user| user.team_id.as_deref()?.parse::<Uuid>().ok())
+            .filter(|id| !id.is_nil());
         let identity = &mut bootstrap.oauth_account;
         identity.account_id = claims.account_id;
         let fallback_email = claims.account_email;
@@ -394,10 +402,16 @@ pub struct XaiBootstrap {
     #[serde(default)]
     oauth_account_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    xai_team_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub xai_credit_balances: Option<XaiCreditBalances>,
 }
 
 impl XaiBootstrap {
+    pub fn replay_team(&self) -> Option<Uuid> {
+        self.xai_team_id.filter(|team| !team.is_nil())
+    }
+
     pub fn bound(
         record: &UpstreamSubscriptionMetadataRecord,
         account_id: Option<&str>,
@@ -409,6 +423,15 @@ impl XaiBootstrap {
             && (account_id.is_some() || parsed.oauth_account_generation == Some(generation)))
         .then_some(parsed)
     }
+}
+
+/// Stable across token rotation. The affinity store uses signed BIGINT;
+/// reserve zero for legacy bindings that cannot authorize a replay.
+pub fn replay_epoch(team: Uuid) -> u64 {
+    use sha2::{Digest, Sha256};
+    let digest: [u8; 32] = Sha256::digest(team.as_bytes()).into();
+    let (prefix, _) = digest.split_first_chunk::<8>().expect("SHA-256 prefix");
+    (u64::from_be_bytes(*prefix) & i64::MAX as u64).max(1)
 }
 
 pub fn xai_quota_fence(upstream: &UpstreamRecord) -> SubscriptionQuotaPollFence {
@@ -510,6 +533,44 @@ mod tests {
                 SubscriptionQuotaSampleKind::Absent
             );
         }
+    }
+
+    #[test]
+    fn replay_requires_a_verified_team_for_the_current_credential() {
+        let team = Uuid::from_u128(42);
+        let mut observation = XaiSubscriptionObservation {
+            settings: Err(FetchError::Transport),
+            user: Ok(serde_json::from_value(json!({"teamId":team})).unwrap()),
+            billing: Err(FetchError::Transport),
+        };
+        let observe =
+            |obs: &XaiSubscriptionObservation,
+             previous: Option<&UpstreamSubscriptionMetadataRecord>| {
+                obs.metadata_record(
+                    Uuid::nil(),
+                    1,
+                    OAuthAccountIdentity::default(),
+                    previous,
+                    10,
+                )
+                .0
+            };
+        let stored = observe(&observation, None);
+        let team_for = |record: &UpstreamSubscriptionMetadataRecord, generation| {
+            XaiBootstrap::bound(record, None, generation).and_then(|bound| bound.replay_team())
+        };
+        assert_eq!(team_for(&stored, 1), Some(team));
+        assert_eq!(team_for(&stored, 2), None);
+        for user in [
+            json!({"teamName":"same"}),
+            json!({"teamId":Uuid::nil()}),
+            json!({"teamId":"invalid"}),
+        ] {
+            observation.user = Ok(serde_json::from_value(user).unwrap());
+            assert_eq!(team_for(&observe(&observation, Some(&stored)), 1), None);
+        }
+        observation.user = Err(FetchError::Transport);
+        assert_eq!(team_for(&observe(&observation, Some(&stored)), 1), None);
     }
 
     #[test]

@@ -3103,46 +3103,28 @@ fn xai_soft_demoted_loses_to_higher_tiers_even_with_higher_cache_reads() {
 }
 
 #[test]
-fn xai_stale_exhausted_meter_becomes_non_demoted_unknown_probe() {
-    let soft_demoted = with_live_cache(
-        xai_oauth(
-            "xai-soft-demoted",
-            1,
-            vec![
-                fresh(WINDOW_XAI_WEEKLY)
-                    .util(1.0)
-                    .reset_at(T0_SECS + 3_600)
-                    .build(),
-                absent(WINDOW_XAI_MONTHLY).build(),
-            ],
-        ),
-        100_000,
-    );
-
-    for reset in [Some(T0_SECS + 3_600), Some(T0_SECS - 3_600), None] {
-        let mut builder = stale(WINDOW_XAI_WEEKLY).util(1.0);
-        if let Some(ts) = reset {
-            builder = builder.reset_at(ts);
+fn xai_meter_demotes_until_reset_without_blocking_credit_use() {
+    for reset in [Some(T0_SECS + 1), Some(T0_SECS), Some(T0_SECS - 1), None] {
+        for mut builder in [fresh(WINDOW_XAI_WEEKLY), stale(WINDOW_XAI_WEEKLY)] {
+            if let Some(ts) = reset {
+                builder = builder.reset_at(ts);
+            }
+            let owner = xai_oauth("owner", 1, vec![builder.util(1.0).build()]);
+            let demoted = reset.is_none_or(|ts| ts > T0_SECS);
+            assert_eq!(xai_subscription_depleted(&owner, T0_MILLIS), demoted);
+            assert!(!subscription_hard_blocked("grok-4.7", &owner, T0_MILLIS));
+            let output = filter_for_model(std::slice::from_ref(&owner), "grok-4.7");
+            assert_eq!(output.kept_upstream_ids, vec![owner.upstream_id]);
+            let trace = output.subscription_preference.unwrap();
+            assert_eq!(
+                trace.switch_gate_reason.as_deref(),
+                Some(if demoted {
+                    XAI_SOFT_DEMOTED_REASON
+                } else {
+                    "formula_winner"
+                })
+            );
         }
-        let stale_exhausted = xai_oauth(
-            "xai-stale",
-            2,
-            vec![builder.build(), absent(WINDOW_XAI_MONTHLY).build()],
-        );
-        assert!(!subscription_hard_blocked(
-            "grok-4.7",
-            &stale_exhausted,
-            T0_MILLIS
-        ));
-
-        let output = filter_for_model(&[soft_demoted.clone(), stale_exhausted.clone()], "grok-4.7");
-        assert_eq!(output.kept_upstream_ids, vec![stale_exhausted.upstream_id]);
-        let trace = output.subscription_preference.expect("tier trace");
-        assert_eq!(
-            trace.chosen_tier,
-            cc_lb_domain::SubscriptionTier::UnknownProbe
-        );
-        assert_eq!(trace.switch_gate_reason.as_deref(), Some("formula_winner"));
     }
 }
 

@@ -601,6 +601,84 @@ async fn oauth_reconnect_error_survives_active_and_disabled_rebuilds_until_token
 }
 
 #[tokio::test]
+async fn xai_team_tracks_metadata_and_account_across_token_rotation() {
+    let (dir, storage) = storage_fixture().await;
+    let stores = stores(storage.clone());
+    let runtime = Arc::new(WasmtimeRuntime::with_defaults().expect("engine build"));
+    let aead = AeadService::from_master_key([1; 32]);
+    let id = Uuid::new_v4();
+    let team = Uuid::new_v4();
+    let mut upstream = UpstreamStore::create(
+        storage.as_ref(),
+        UpstreamCreate {
+            id,
+            name: "grok".into(),
+            kind: UpstreamKind::XaiOauth,
+            vertex: None,
+            vertex_credential_type: None,
+            vertex_quota_project_id: None,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: None,
+            warmup_enabled: false,
+            warmup_dialect_plugin: None,
+            workspace_id: None,
+            api_key_access: None,
+        },
+    )
+    .await
+    .unwrap();
+    for (generation, subject) in [(1, "a"), (2, "a"), (3, "b")] {
+        let bundle = OAuthTokenBundle {
+            account_id: Some(subject.into()),
+            access_token: format!("token-{generation}"),
+            refresh_token: "refresh".into(),
+            project_id: None,
+            oauth_profile: Default::default(),
+            expires_at_unix_secs: 4_100_000_000,
+            refresh_token_expires_at_unix_secs: None,
+            scopes: vec![],
+            never_refresh: false,
+        };
+        let encrypted = EncryptedOAuthTokens::encrypt(&aead, &bundle, id.as_bytes()).unwrap();
+        upstream = UpstreamStore::store_oauth_tokens(
+            storage.as_ref(),
+            id,
+            upstream.revision,
+            encrypted,
+            false,
+        )
+        .await
+        .unwrap();
+        if generation == 1 {
+            let before = build(&stores, 0, &runtime, dir.path()).await;
+            assert!(before.xai_replay_teams.is_empty());
+            let metadata = UpstreamSubscriptionMetadataRecord {
+                upstream_id: id, organization_uuid: None, organization_role: None, workspace_role: None,
+                observed_at_unix_millis: 1000, last_error: None, raw_roles: None,
+                raw_bootstrap: Some(serde_json::json!({
+                    "oauth_account":{"account_id":"a"}, "oauth_account_generation":1, "xai_team_id":team
+                }).to_string()),
+            };
+            storage
+                .put_upstream_subscription_metadata(&metadata)
+                .await
+                .unwrap();
+            let after = build(&stores, 1, &runtime, dir.path()).await;
+            assert_ne!(
+                before.upstream_status_snapshot.revision_hash,
+                after.upstream_status_snapshot.revision_hash
+            );
+        }
+        let view = build(&stores, generation, &runtime, dir.path()).await;
+        assert_eq!(
+            view.xai_replay_teams.get(&id),
+            (subject == "a").then_some(&team)
+        );
+    }
+}
+
+#[tokio::test]
 async fn plan_info_uses_catalog_ratio_and_reconciles_history() {
     let (dir, storage) = storage_fixture().await;
     let stores = stores(storage.clone());

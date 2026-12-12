@@ -174,7 +174,9 @@ use crate::attempt_rail::{AttemptIntent, Reserved, ResponseAccountingGuard, Scop
 use crate::body_io_timing::{
     BodyIoPhase, BodyIoTiming, BodyIoTimingObserverGuard, TimedResponseStream, timed_body_frame,
 };
-use crate::builtin_filters::subscription_preference::subscription_hard_blocked;
+use crate::builtin_filters::subscription_preference::{
+    subscription_hard_blocked, xai_subscription_depleted,
+};
 use crate::completion_observer::{CompletionObserver, StreamCompletionLog, StreamLatency};
 use crate::downstream_stream_drop_guard::{
     DownstreamStreamDropGuard, StreamTerminationAttribution,
@@ -902,6 +904,7 @@ impl Lifecycle {
         &self,
         keys: &[UpstreamAffinityKey],
         required_key: Option<&UpstreamAffinityKey>,
+        view: &DynamicView,
     ) -> Result<RequestAffinityOutcome, RequestAffinityFailure> {
         if keys.is_empty() {
             return Ok(RequestAffinityOutcome::None);
@@ -944,11 +947,29 @@ impl Lifecycle {
         let mut multiple_owners = false;
         let mut owner_epoch = None;
         let mut gemini_epoch_conflict = false;
+        let mut xai_pin_only = false;
+        let mut verified_xai_epoch = None;
         for key in keys {
             let Some(binding) = by_key.get(key) else {
                 pending_keys.push(key.clone());
                 continue;
             };
+            if binding.key.provider == "xai" {
+                if binding.owner_epoch != 0
+                    && let Some(&team) = view.xai_replay_teams.get(&binding.upstream_id)
+                {
+                    let (verified_team, epoch) = *verified_xai_epoch.get_or_insert_with(|| {
+                        (team, cc_lb_control::xai_subscription::replay_epoch(team))
+                    });
+                    if verified_team != team || epoch != binding.owner_epoch {
+                        return Err(not_established());
+                    }
+                } else {
+                    // Missing metadata or a legacy binding never authorizes
+                    // moving the transcript to a different subscription.
+                    xai_pin_only = true;
+                }
+            }
             matched.push((
                 binding.upstream_id,
                 key.clone(),
@@ -971,6 +992,9 @@ impl Lifecycle {
         }
         let target_upstream_id = first_upstream_id.ok_or_else(not_established)?;
         if multiple_owners {
+            if xai_pin_only {
+                return Err(not_established());
+            }
             return Ok(RequestAffinityOutcome::MultipleOwners(
                 MultiOwnerAffinityMatch {
                     matched,
@@ -987,7 +1011,11 @@ impl Lifecycle {
         }
         Ok(RequestAffinityOutcome::Single(RequestAffinityResolution {
             target_upstream_id,
-            owner_epoch: owner_epoch.expect("resolved affinity has a matching binding"),
+            owner_epoch: if xai_pin_only {
+                0
+            } else {
+                owner_epoch.expect("resolved affinity has a matching binding")
+            },
             pending_keys,
         }))
     }
@@ -996,7 +1024,11 @@ impl Lifecycle {
         &self,
         keys: &[UpstreamAffinityKey],
     ) -> Result<Option<RequestAffinityResolution>, RequestAffinityFailure> {
-        match self.resolve_request_affinities_detailed(keys, None).await? {
+        let view = self.dynamic_view.load();
+        match self
+            .resolve_request_affinities_detailed(keys, None, &view)
+            .await?
+        {
             RequestAffinityOutcome::None => Ok(None),
             RequestAffinityOutcome::Single(resolved) => Ok(Some(resolved)),
             RequestAffinityOutcome::MultipleOwners(_) => Err(RequestAffinityFailure {
@@ -1005,6 +1037,37 @@ impl Lifecycle {
                 message: MULTIPLE_UPSTREAMS_AFFINITY_MESSAGE,
             }),
         }
+    }
+
+    fn grok_history_owner(
+        view: &DynamicView,
+        multi: &MultiOwnerAffinityMatch,
+        last: &str,
+    ) -> Option<RequestAffinityResolution> {
+        if !multi.pending_keys.is_empty() {
+            return None;
+        }
+        // Storage deduplicates by first occurrence. A, B, A still ends on A.
+        let digest: [u8; 32] = Sha256::digest(last.as_bytes()).into();
+        let (id, _, epoch, _) = multi
+            .matched
+            .iter()
+            .find(|(_, key, _, _)| key.value_sha256 == digest)?;
+        let team = view.xai_replay_teams.get(id)?;
+        for (owner, _, _, _) in &multi.matched {
+            if view.xai_replay_teams.get(owner) != Some(team)
+                || !view.upstreams_snapshot().iter().any(|record| {
+                    record.id == *owner && crate::xai::request::is_grok_subscription_record(record)
+                })
+            {
+                return None;
+            }
+        }
+        Some(RequestAffinityResolution {
+            target_upstream_id: *id,
+            owner_epoch: *epoch,
+            pending_keys: Vec::new(),
+        })
     }
 
     fn is_multi_owner_openai_reasoning_keys_only(
@@ -2672,7 +2735,7 @@ impl Lifecycle {
         let mut reconciled_body: Option<(Arc<Value>, Bytes)> = None;
         let required_key = required_xai_previous_response_key(capability, Some(body), &keys);
         let mut affinity = match self
-            .resolve_request_affinities_detailed(&keys, required_key)
+            .resolve_request_affinities_detailed(&keys, required_key, view)
             .await
         {
             Ok(RequestAffinityOutcome::None) => None,
@@ -4761,6 +4824,16 @@ impl Lifecycle {
         };
         let mut unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
         let mut multi_owner_reasoning: Option<MultiOwnerAffinityMatch> = None;
+        let grok_history = if request_capability == ProviderCapability::XaiResponses
+            && !request_affinity_keys.is_empty()
+            && !xai_facts.has_external_resource_ref()
+        {
+            body_view
+                .value()
+                .and_then(crate::upstream_affinity::xai_replayable_reasoning)
+        } else {
+            None
+        };
         let resolved_affinity_outcome = match self
             .resolve_request_affinities_detailed(
                 &request_affinity_keys,
@@ -4769,6 +4842,7 @@ impl Lifecycle {
                     body_view.value(),
                     &request_affinity_keys,
                 ),
+                &view,
             )
             .await
         {
@@ -4792,7 +4866,11 @@ impl Lifecycle {
                 Ok(Some(resolved))
             }
             Ok(RequestAffinityOutcome::MultipleOwners(multi)) => {
-                if body_view.value().is_some_and(|value| {
+                if let Some(owner) =
+                    grok_history.and_then(|last| Self::grok_history_owner(&view, &multi, last))
+                {
+                    Ok(Some(owner))
+                } else if body_view.value().is_some_and(|value| {
                     self.is_multi_owner_openai_reasoning_reconcilable(
                         request_capability,
                         value,
@@ -4969,6 +5047,50 @@ impl Lifecycle {
         let now_unix_millis =
             u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
         let now_unix_secs = now_unix_millis / 1_000;
+        let grok_owner = request_affinity
+            .as_ref()
+            .filter(|affinity| {
+                grok_history.is_some()
+                    && affinity.owner_epoch != 0
+                    && affinity.pending_keys.is_empty()
+            })
+            .and_then(|affinity| {
+                candidates.iter().find(|candidate| {
+                    candidate.upstream_id == affinity.target_upstream_id
+                        && crate::xai::request::is_grok_subscription(candidate)
+                })
+            });
+        let grok_replay_team = grok_owner
+            .and_then(|owner| view.xai_replay_teams.get(&owner.upstream_id))
+            .copied();
+        let blocked = |candidate: &UpstreamCandidate| {
+            subscription_hard_blocked(ctx.canonical_model_id.as_str(), candidate, now_unix_millis)
+        };
+        if has_sub_pref
+            && let Some(team) = grok_replay_team
+            && grok_owner.is_some_and(|owner| {
+                blocked(owner)
+                    || (xai_subscription_depleted(owner, now_unix_millis)
+                        && candidates.iter().any(|peer| {
+                            peer.upstream_id != owner.upstream_id
+                                && view.xai_replay_teams.get(&peer.upstream_id) == Some(&team)
+                                && crate::xai::request::is_grok_subscription(peer)
+                                && !xai_subscription_depleted(peer, now_unix_millis)
+                                && !blocked(peer)
+                                && !self.is_upstream_degraded_or_rate_limited(
+                                    peer.upstream_id,
+                                    now_unix_secs,
+                                    now_unix_millis,
+                                )
+                        }))
+            })
+        {
+            candidates.retain(|candidate| {
+                view.xai_replay_teams.get(&candidate.upstream_id) == Some(&team)
+                    && crate::xai::request::is_grok_subscription(candidate)
+            });
+            request_affinity = None;
+        }
         let explicit_store_true = !ctx.codex_backend
             && request_capability == ProviderCapability::OpenaiResponses
             && request_has_explicit_store_true(body_view.value());
@@ -5920,6 +6042,7 @@ impl Lifecycle {
                     && (resolved_record.kind == StorageUpstreamKind::OpenaiApiKey
                         || multi_owner_has_api_key)),
             xai_require_api_host: xai_target_host == crate::xai::request::XaiTargetHost::ApiHost,
+            grok_replay_team,
             transcription_oauth_disabled: request_kind == RequestKind::OpenaiAudioTranscriptions
                 && ctx.openai_oauth_compat.is_some_and(|policy| {
                     policy.transcription == cc_lb_domain::EnabledOrDisabled::Disabled
@@ -5929,7 +6052,8 @@ impl Lifecycle {
             counts_for_health_recovery,
             enabled: !single_owner
                 && ((request_affinity.is_none() && !single_unestablished_probe)
-                    || strip_openai_reasoning_on_owner_failover),
+                    || strip_openai_reasoning_on_owner_failover
+                    || grok_replay_team.is_some()),
             excluded: Vec::new(),
             vertex_rate_limited_scopes: HashSet::new(),
             upstream_attempts: 1,
@@ -6039,6 +6163,15 @@ impl Lifecycle {
                         ));
                     }
                 }
+            } else if request_capability == ProviderCapability::XaiResponses
+                && routed.record.kind == StorageUpstreamKind::XaiOauth
+            {
+                Some(
+                    view.xai_replay_teams
+                        .get(&routed.route.upstream_id)
+                        .copied()
+                        .map_or(0, cc_lb_control::xai_subscription::replay_epoch),
+                )
             } else {
                 Some(0)
             };

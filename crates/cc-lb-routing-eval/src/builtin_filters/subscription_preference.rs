@@ -383,7 +383,9 @@ fn evaluate(
             per_candidate_reasons: Vec::new(),
             subscription_preference: None,
         }
-    } else if let [only] = candidates {
+    } else if let [only] = candidates
+        && only.kind != UpstreamKind::XaiOauth
+    {
         // A set already reduced to one upstream (e.g. by hard upstream affinity) has no other
         // account to prefer; dropping it would only turn a pinned request into a local failure.
         FilterOutput {
@@ -465,6 +467,24 @@ pub fn subscription_hard_blocked(
             now_unix_millis,
         )
         .is_none()
+}
+
+/// A full xAI meter lowers routing priority but the provider decides whether
+/// the account can still spend credits. Use the same signals as the filter.
+pub fn xai_subscription_depleted(candidate: &UpstreamCandidate, now_unix_millis: u64) -> bool {
+    let config = FilterConfig::default();
+    candidate.kind == UpstreamKind::XaiOauth
+        && XAI_BASE_WINDOWS.iter().any(|window| {
+            matches!(
+                classify_base_snapshot(
+                    candidate.kind,
+                    find_snapshot(candidate, window),
+                    now_unix_millis / 1_000,
+                    &config
+                ),
+                BaseSignal::SoftDemoted
+            )
+        })
 }
 
 fn in_provider_scope(kind: UpstreamKind, anthropic_scope: bool) -> bool {
@@ -831,17 +851,6 @@ fn overage_urgency(fresh_util: Option<f64>) -> f64 {
     }
 }
 
-fn exhausted_util_signal(kind: UpstreamKind) -> BaseSignal {
-    if kind == UpstreamKind::XaiOauth {
-        // xAI's subscription meter is auxiliary-only and does not prove
-        // inference is rejected; soft-demote below UnknownProbe instead of
-        // hard-blocking or claiming unproved Overage.
-        BaseSignal::SoftDemoted
-    } else {
-        BaseSignal::HardNegative
-    }
-}
-
 fn classify_base_snapshot(
     kind: UpstreamKind,
     snapshot: Option<&SubscriptionQuotaCandidateSnapshot>,
@@ -851,6 +860,27 @@ fn classify_base_snapshot(
     let Some(snap) = snapshot else {
         return BaseSignal::Unknown;
     };
+    // A missed poll cannot restore the weekly or monthly allowance.
+    if kind == UpstreamKind::XaiOauth
+        && matches!(
+            snap.state,
+            SubscriptionQuotaDataState::Fresh | SubscriptionQuotaDataState::Stale
+        )
+        && snap.disabled_reason.is_none()
+        && snap.status.as_deref() != Some("rejected")
+        && snap
+            .utilization
+            .is_some_and(|util| util.is_finite() && util >= 1.0)
+    {
+        return if snap
+            .resets_at_unix_secs
+            .is_some_and(|reset| reset <= now_secs)
+        {
+            BaseSignal::Unknown
+        } else {
+            BaseSignal::SoftDemoted
+        };
+    }
     match snap.state {
         SubscriptionQuotaDataState::Absent | SubscriptionQuotaDataState::Unobserved => {
             BaseSignal::Unknown
@@ -866,7 +896,7 @@ fn classify_base_snapshot(
                 && util.is_finite()
                 && util >= 1.0
             {
-                return exhausted_util_signal(kind);
+                return BaseSignal::HardNegative;
             }
             let allowed_surpassed_threshold = match (snap.utilization, snap.surpassed_threshold) {
                 (Some(util), Some(threshold)) => {
@@ -879,16 +909,14 @@ fn classify_base_snapshot(
                 Some("allowed_warning") => BaseSignal::WarningPositive,
                 Some("allowed") if allowed_surpassed_threshold => BaseSignal::WarningPositive,
                 Some("allowed") => BaseSignal::CurrentPositive,
-                Some(_) | None => utilization_signal(kind, snap.utilization),
+                Some(_) | None => utilization_signal(snap.utilization),
             }
         }
         SubscriptionQuotaDataState::Stale => {
-            let util_hard_negative = kind != UpstreamKind::XaiOauth
-                && snap
-                    .utilization
-                    .is_some_and(|util| util.is_finite() && util >= 1.0);
             let hard_negative = snap.disabled_reason.is_some()
-                || util_hard_negative
+                || snap
+                    .utilization
+                    .is_some_and(|util| util.is_finite() && util >= 1.0)
                 || snap.status.as_deref() == Some("rejected");
             if !hard_negative {
                 return BaseSignal::Unknown;
@@ -908,10 +936,8 @@ fn classify_base_snapshot(
     }
 }
 
-fn utilization_signal(kind: UpstreamKind, util: Option<f64>) -> BaseSignal {
+fn utilization_signal(util: Option<f64>) -> BaseSignal {
     match util {
-        Some(u) if !u.is_finite() => BaseSignal::Unknown,
-        Some(u) if u >= 1.0 => exhausted_util_signal(kind),
         Some(u) if (0.0..1.0).contains(&u) => BaseSignal::CurrentPositive,
         _ => BaseSignal::Unknown,
     }

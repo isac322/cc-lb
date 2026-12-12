@@ -103,8 +103,27 @@ fn is_cli_chat_proxy_host(url: &Url) -> bool {
     })
 }
 
+const CLI_ORIGIN: &str = "https://cli-chat-proxy.grok.com/";
+
+/// Only allow subscription replay through Grok's stateless CLI endpoint.
+pub(crate) fn is_grok_subscription(candidate: &UpstreamCandidate) -> bool {
+    candidate.kind == cc_lb_domain::UpstreamKind::XaiOauth
+        && candidate
+            .base_url
+            .as_deref()
+            .is_none_or(|url| url == CLI_ORIGIN)
+}
+
+pub(crate) fn is_grok_subscription_record(record: &UpstreamRecord) -> bool {
+    record.kind == cc_lb_storage_api::upstream::UpstreamKind::XaiOauth
+        && record
+            .base_url
+            .as_ref()
+            .is_none_or(|url| url.as_str() == CLI_ORIGIN)
+}
+
 fn default_cli_chat_proxy_url() -> Url {
-    Url::parse("https://cli-chat-proxy.grok.com/").expect("valid default xAI OAuth URL")
+    Url::parse(CLI_ORIGIN).expect("valid default xAI OAuth URL")
 }
 
 /// Resolves the upstream base URL for a concrete xAI request.
