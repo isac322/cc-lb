@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-wire-v0.10.0...cc-lb-plugin-wire-v0.11.0) - 2026-12-12
+
+### Added
+
+- *(xai)* [**breaking**] add Tier 2 tools routing, catalog overlay, Option B quota, sync images, and Filter Wire V4 ([#1476](https://github.com/isac322/cc-lb/pull/1476))
+
 ## [0.10.0](https://github.com/isac322/cc-lb/compare/cc-lb-plugin-wire-v0.9.0...cc-lb-plugin-wire-v0.10.0) - 2026-12-07
 
 ### Added
