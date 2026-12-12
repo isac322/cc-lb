@@ -669,6 +669,25 @@ async fn xai_team_tracks_metadata_and_account_across_token_rotation() {
                 before.upstream_status_snapshot.revision_hash,
                 after.upstream_status_snapshot.revision_hash
             );
+            upstream = UpstreamStore::update(
+                storage.as_ref(),
+                id,
+                upstream.revision,
+                UpstreamUpdate {
+                    enabled: Some(false),
+                    ..UpstreamUpdate::default()
+                },
+            )
+            .await
+            .unwrap();
+            let disabled = build(&stores, after.generation, &runtime, dir.path()).await;
+            assert_eq!(disabled.xai_replay_teams.get(&id), Some(&team));
+            assert!(
+                disabled
+                    .upstreams_snapshot()
+                    .iter()
+                    .any(|record| record.id == id && !record.enabled)
+            );
         }
         let view = build(&stores, generation, &runtime, dir.path()).await;
         assert_eq!(
