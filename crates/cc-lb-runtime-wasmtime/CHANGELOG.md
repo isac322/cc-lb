@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/isac322/cc-lb/compare/cc-lb-runtime-wasmtime-v0.4.0...cc-lb-runtime-wasmtime-v0.5.0) - 2026-12-12
+
+### Added
+
+- *(xai)* [**breaking**] add Tier 2 tools routing, catalog overlay, Option B quota, sync images, and Filter Wire V4 ([#1476](https://github.com/isac322/cc-lb/pull/1476))
+
 ## [0.4.0](https://github.com/isac322/cc-lb/compare/cc-lb-runtime-wasmtime-v0.3.0...cc-lb-runtime-wasmtime-v0.4.0) - 2026-12-07
 
 ### Added
