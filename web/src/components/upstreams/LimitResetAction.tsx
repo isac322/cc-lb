@@ -116,23 +116,6 @@ function grantBlock(grant: LimitResetGrant, nowMs: number): GrantBlock | null {
           label: 'Plan support not reported',
           surface: false,
         };
-      case 'coverage_unreported':
-        return {
-          label: 'Covered allowances could not be confirmed.',
-          surface: false,
-        };
-      case 'manual_usage_not_needed':
-        return {
-          label:
-            'At least one covered allowance must have less than 80% remaining (more than 20% used).',
-          surface: false,
-        };
-      case 'manual_usage_unknown':
-        return {
-          label:
-            'Manual reset eligibility is not confirmed. Refresh usage before using a coupon.',
-          surface: false,
-        };
       case 'unsupported_reset_type':
         return {
           label: 'This reset type is not supported here.',
@@ -281,8 +264,10 @@ export function LimitResetAction({
   });
   const [selectedGroupKey, setSelectedGroupKey] = useState<string | null>(null);
   const [selectedGrantId, setSelectedGrantId] = useState<string | null>(null);
-  // One request_id per confirmation, generated when the dialog opens.
-  const [requestId, setRequestId] = useState(() => newUuid());
+  const [claimFeedback, setClaimFeedback] = useState<{
+    title: string;
+    message: string;
+  } | null>(null);
   // Frozen confirmation view captured when a fresh claim is dispatched: the
   // modal keeps showing exactly what the user confirmed while the request is
   // in flight instead of swapping to the pending-op surface mid-request.
@@ -416,6 +401,7 @@ export function LimitResetAction({
       ? deriveCouponAdvice({
           grant: selected,
           effects: selectedEffects,
+          quotaWindows,
           nowMs,
           blocked: !selectedUsable || queryError || pendingOp != null,
         })
@@ -437,7 +423,7 @@ export function LimitResetAction({
     setSelectedGrantId(null);
     setSelectedGroupKey(null);
     setSurface(pendingOp != null || hasOwnedCoupons ? 'coupon' : 'history');
-    setRequestId(newUuid());
+    setClaimFeedback(null);
     setDismissArmed(false);
     setDialogOpen(true);
   };
@@ -459,6 +445,7 @@ export function LimitResetAction({
     // The shared flag covers remounts; the ref covers same-tick repeats.
     if (claimInFlight || dispatchLatch.current) return;
     dispatchLatch.current = true;
+    setClaimFeedback(null);
     setInFlightView(freeze);
     // Persist BEFORE dispatch: a reload while the request is in flight loses
     // the response, so the marker must already exist to keep the evidence.
@@ -497,8 +484,15 @@ export function LimitResetAction({
             case 'not_limited':
               clearPendingLimitResetOp(upstream.id);
               setPendingOp(null);
-              setDialogOpen(false);
-              toast(couponClaimMessage(res));
+              if (isOpenAI) {
+                setClaimFeedback({
+                  title: 'No reset was needed',
+                  message: couponClaimMessage(res, 'openai'),
+                });
+              } else {
+                setDialogOpen(false);
+                toast(couponClaimMessage(res));
+              }
               break;
             case 'unknown':
               toast.error(
@@ -508,10 +502,17 @@ export function LimitResetAction({
             default:
               clearPendingLimitResetOp(upstream.id);
               setPendingOp(null);
-              setDialogOpen(false);
-              toast.error(
-                `Reset not applied: ${res.reason ?? 'the server declined it'}`,
-              );
+              if (isOpenAI) {
+                setClaimFeedback({
+                  title: 'Reset not applied',
+                  message: couponClaimMessage(res, 'openai'),
+                });
+              } else {
+                setDialogOpen(false);
+                toast.error(
+                  `Reset not applied: ${res.reason ?? 'the server declined it'}`,
+                );
+              }
           }
         },
         onError: (error) => {
@@ -525,6 +526,30 @@ export function LimitResetAction({
           // consuming anything, so the marker is resolved.
           clearPendingLimitResetOp(upstream.id);
           setPendingOp(null);
+          if (
+            isOpenAI &&
+            error instanceof ApiError &&
+            error.status === 422 &&
+            error.body &&
+            typeof error.body === 'object' &&
+            'error' in error.body &&
+            error.body.error === 'provider_rejected'
+          ) {
+            const { reason, provider_status: providerStatus } = error.body as {
+              reason?: unknown;
+              provider_status?: unknown;
+            };
+            setClaimFeedback({
+              title: 'OpenAI rejected the reset',
+              message:
+                typeof reason === 'string' && reason.trim()
+                  ? reason
+                  : typeof providerStatus === 'number'
+                    ? `Provider status: HTTP ${providerStatus}.`
+                    : 'No coupon was used.',
+            });
+            return;
+          }
           setDialogOpen(false);
           if (error instanceof ApiError && error.status === 409) {
             toast.error(
@@ -608,7 +633,7 @@ export function LimitResetAction({
   // expiring unused (inside 24h or on/before the next natural reset).
   const expiryLabel =
     nudge?.expiresSoonAt != null
-      ? `Expires ${formatWait(nudge.expiresSoonAt - nowMs)}`
+      ? `${isOpenAI && ownedCount != null && ownedCount > 1 ? 'Coupon expires' : 'Expires'} ${formatWait(nudge.expiresSoonAt - nowMs)}`
       : undefined;
 
   return (
@@ -682,6 +707,7 @@ export function LimitResetAction({
           finalFocus={restoreFocus}
           onOpenChange={(open) => {
             if (!open && !claimInFlight) {
+              setClaimFeedback(null);
               setDialogOpen(false);
               setSurface('history');
             }
@@ -728,7 +754,7 @@ export function LimitResetAction({
                       The account identity or coupon availability is not
                       confirmed.
                     </Notice>
-                  ) : displayAdvice ? (
+                  ) : displayAdvice && !claimFeedback ? (
                     <div role="group" aria-label="Coupon guidance">
                       <Notice
                         tone="warning"
@@ -747,7 +773,10 @@ export function LimitResetAction({
                   size="sm"
                   className="mr-auto"
                   disabled={claimInFlight}
-                  onClick={() => setSurface('history')}
+                  onClick={() => {
+                    setClaimFeedback(null);
+                    setSurface('history');
+                  }}
                 >
                   <History aria-hidden="true" />
                   History
@@ -756,7 +785,10 @@ export function LimitResetAction({
                   autoFocus
                   size="sm"
                   disabled={claimInFlight}
-                  onClick={() => setDialogOpen(false)}
+                  onClick={() => {
+                    setClaimFeedback(null);
+                    setDialogOpen(false);
+                  }}
                 >
                   Cancel
                 </Button>
@@ -794,7 +826,7 @@ export function LimitResetAction({
                       if (!selected || !data || !selectedUsable || queryError)
                         return;
                       runClaim(
-                        { grant_id: selected.id, request_id: requestId },
+                        { grant_id: selected.id, request_id: newUuid() },
                         {
                           grant: structuredClone(selected),
                           presentation: presentCoupon(
@@ -861,6 +893,15 @@ export function LimitResetAction({
               </>
             ) : (
               <>
+                {claimFeedback ? (
+                  <Notice
+                    tone="warning"
+                    title={claimFeedback.title}
+                    role="status"
+                  >
+                    {claimFeedback.message}
+                  </Notice>
+                ) : null}
                 {queryError && !inFlightView ? (
                   <Notice
                     tone="danger"
@@ -905,8 +946,7 @@ export function LimitResetAction({
                     tone="warning"
                     title="Selected coupon is no longer available"
                   >
-                    Choose a coupon again to continue. No reset has been
-                    submitted.
+                    Choose a coupon again to continue.
                   </Notice>
                 ) : null}
                 <div className="space-y-2">
@@ -921,6 +961,7 @@ export function LimitResetAction({
                       onChange={(key) => {
                         const group = groups.find((item) => item.key === key);
                         if (!group) return;
+                        setClaimFeedback(null);
                         setSelectedGroupKey(key);
                         setSelectedGrantId(
                           chooseCouponGroupGrant(group, readyGrants)?.id ??
@@ -961,8 +1002,20 @@ export function LimitResetAction({
                   {displayGrant ? (
                     <dl className="text-caption text-text-faint">
                       <div className="flex items-baseline gap-2">
-                        <dt>Expires</dt>
-                        <dd className="text-text-muted">
+                        <dt>
+                          {isOpenAI &&
+                          displayGroup &&
+                          displayGroup.grants.length > 1
+                            ? 'Selected coupon expires'
+                            : 'Expires'}
+                        </dt>
+                        <dd
+                          className={
+                            isOpenAI && displayAdvice?.kind === 'expiry'
+                              ? 'text-warn-text'
+                              : 'text-text-muted'
+                          }
+                        >
                           {displayExpiry ? (
                             <RelativeTime ts={displayExpiry} />
                           ) : (
@@ -1016,14 +1069,6 @@ export function LimitResetAction({
                                     .is_supported_by_plan === false
                                 ? 'Not supported'
                                 : 'Not reported'}
-                          </p>
-                        ) : null}
-                        {displayGrant.openai_manual_redemption?.reason ? (
-                          <p>
-                            Manual eligibility reference:{' '}
-                            <code className="font-mono text-data">
-                              {displayGrant.openai_manual_redemption.reason}
-                            </code>
                           </p>
                         ) : null}
                         {displayPresentation ? (

@@ -202,6 +202,46 @@ describe('deriveCouponNudge', () => {
     ).toBe('quiet');
   });
 
+  it('does not count or highlight an OpenAI credit until its grant time', () => {
+    const grantedAt = NOW + HOUR;
+    const expiresAt = NOW + 2 * HOUR;
+    const inventory = couponInventory({
+      provider: 'openai',
+      account_id: 'acc-1',
+      organization_id: null,
+      cedar_ember: null,
+      openai: {
+        available_count: 1,
+        credits: [
+          {
+            id: 'credit-1',
+            reset_type: 'codex_rate_limits',
+            status: 'available',
+            is_supported_by_plan: true,
+            granted_at: new Date(grantedAt).toISOString(),
+            expires_at: new Date(expiresAt).toISOString(),
+            title: null,
+            description: null,
+          },
+        ],
+      },
+    });
+    expect(deriveCouponNudge(inventory ?? undefined, [], NOW)).toMatchObject({
+      activeCount: 0,
+      usableCount: 0,
+      kind: 'quiet',
+      expiresSoonAt: null,
+    });
+    expect(
+      deriveCouponNudge(inventory ?? undefined, [], grantedAt),
+    ).toMatchObject({
+      activeCount: 1,
+      usableCount: 1,
+      kind: 'expiry',
+      expiresSoonAt: expiresAt,
+    });
+  });
+
   it('derives 24h and before-reset expiry nudges for OpenAI codex_rate_limits coupons', () => {
     const nowSecs = NOW / 1000;
     const makeOpenAI = ({
@@ -214,8 +254,7 @@ describe('deriveCouponNudge', () => {
           duration_seconds: 604800,
         },
       ] as OpenAIManualResetWindow[],
-      eligible = true,
-      reason = null as string | null,
+      otherExpiries = [] as string[],
     } = {}): CedarEmberLimitResets => {
       const response: LimitResetsResponse = {
         provider: 'openai',
@@ -223,24 +262,18 @@ describe('deriveCouponNudge', () => {
         organization_id: null,
         cedar_ember: null,
         openai: {
-          available_count: 1,
-          manual_redemption: {
-            eligible,
-            reason,
-            windows,
-          },
-          credits: [
-            {
-              id: 'credit-1',
-              reset_type: 'codex_rate_limits',
-              status: 'available',
-              is_supported_by_plan: true,
-              granted_at: '2026-09-01T00:00:00Z',
-              expires_at: expiresAt,
-              title: 'Full reset',
-              description: null,
-            },
-          ],
+          available_count: 1 + otherExpiries.length,
+          manual_redemption: { windows },
+          credits: [expiresAt, ...otherExpiries].map((expiry, index) => ({
+            id: `credit-${index}`,
+            reset_type: 'codex_rate_limits',
+            status: 'available',
+            is_supported_by_plan: true,
+            granted_at: '2026-09-01T00:00:00Z',
+            expires_at: expiry,
+            title: 'Full reset',
+            description: null,
+          })),
         },
       };
       return couponInventory(response)!;
@@ -249,16 +282,18 @@ describe('deriveCouponNudge', () => {
     // Full 7d window with comfortable coupon expiry stays quiet (no waste risk).
     expect(deriveCouponNudge(makeOpenAI(), [], NOW).kind).toBe('quiet');
 
-    // Coupon expiring before 7d natural reset (>24h away) still nudges expiry.
+    // An at-risk credit expiring exactly at a covered reset (>24h away) is
+    // highlighted without implying that its longer-lived sibling also expires.
     const beforeResetIso = new Date(NOW + 48 * HOUR).toISOString();
     const beforeReset = deriveCouponNudge(
       makeOpenAI({
         expiresAt: beforeResetIso,
+        otherExpiries: [new Date(NOW + 7 * 24 * HOUR).toISOString()],
         windows: [
           {
             window: '7d',
-            used_percent: 45,
-            resets_at_unix_secs: nowSecs + 5 * 24 * 3600,
+            used_percent: 0,
+            resets_at_unix_secs: Date.parse(beforeResetIso) / 1000,
             duration_seconds: 604800,
           },
         ],
@@ -268,7 +303,9 @@ describe('deriveCouponNudge', () => {
     );
     expect(beforeReset.kind).toBe('expiry');
     expect(beforeReset.label).toBe('Expires before reset');
+    expect(beforeReset.usableCount).toBe(2);
     expect(beforeReset.expiresSoonAt).toBe(Date.parse(beforeResetIso));
+    expect(beforeReset.detail).toContain('Earliest at-risk coupon');
 
     // Fresh /latest reset time takes precedence over manual_redemption snapshots.
     const freshOverride = deriveCouponNudge(
@@ -347,25 +384,31 @@ describe('deriveCouponNudge', () => {
     expect(expiry24h.label).toBe('Reset expiring soon');
     expect(expiry24h.expiresSoonAt).toBe(Date.parse(soonIso));
 
-    // Below 20% usage is blocked by manual_usage_not_needed -> usableCount 0, quiet.
-    const lowUsage = deriveCouponNudge(
-      makeOpenAI({
-        expiresAt: soonIso,
-        eligible: false,
-        reason: 'below_redemption_threshold',
-        windows: [
-          {
-            window: '7d',
-            used_percent: 10,
-            resets_at_unix_secs: nowSecs + 4 * 3600,
-            duration_seconds: 604800,
-          },
-        ],
-      }),
-      [],
-      NOW,
-    );
-    expect(lowUsage.usableCount).toBe(0);
-    expect(lowUsage.kind).toBe('quiet');
+    for (const usage of [10, 20, null]) {
+      const lowOrUnknownUsage = deriveCouponNudge(
+        makeOpenAI({
+          expiresAt: soonIso,
+          windows: [
+            {
+              window: '7d',
+              used_percent: usage,
+              resets_at_unix_secs: null,
+              duration_seconds: 604800,
+            },
+          ],
+        }),
+        [window({ state: 'stale', utilization: 0 })],
+        NOW,
+      );
+      expect(lowOrUnknownUsage.usableCount).toBe(1);
+      expect(lowOrUnknownUsage.expiresSoonAt).toBe(Date.parse(soonIso));
+    }
+    expect(
+      deriveCouponNudge(
+        makeOpenAI({ expiresAt: soonIso, windows: [] }),
+        [],
+        NOW,
+      ).kind,
+    ).toBe('expiry');
   });
 });

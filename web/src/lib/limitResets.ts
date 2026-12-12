@@ -76,15 +76,16 @@ export interface OpenAIManualResetWindow {
 }
 
 export interface OpenAIManualRedemption {
-  eligible: boolean;
-  reason: string | null;
+  /** Legacy fields from older observations; never gate a claim. */
+  eligible?: boolean;
+  reason?: string | null;
   windows: OpenAIManualResetWindow[];
 }
 
 export interface OpenAILimitResets {
   available_count: number;
   applicable_available_count?: number | null;
-  /** Missing on older servers; an unknown manual gate must not enable a claim. */
+  /** Observed covered windows for usage and expiry presentation. */
   manual_redemption?: OpenAIManualRedemption | null;
   credits: OpenAILimitResetCredit[];
 }

@@ -1,9 +1,6 @@
-//! Route-level tests for the per-upstream limit-reset (cedar_ember) endpoints.
-//! The GET is backed by the durable MetaStore snapshot the scheduler's usage
-//! poll writes, so the wiremock provider only stands in for the claim path's
-//! live profile + reset POST. Malformed `cedar_ember` blocks are rejected at
-//! poll time (see the scheduler usage tests) and can never reach this
-//! endpoint.
+//! Route-level tests for Anthropic and OpenAI limit resets. GET reads the
+//! scheduler's durable snapshot. Claims check live Anthropic identity or
+//! OpenAI credit inventory, then submit one provider POST.
 
 use axum::http::StatusCode;
 use cc_lb_aead::{AeadEncryptedField, AeadService, OAuthTokenBundle};
@@ -15,8 +12,8 @@ use cc_lb_control::anthropic_metadata::{
     cedar_ember_epoch_meta_key, cedar_ember_identity_meta_key, cedar_ember_meta_key,
 };
 use cc_lb_control::openai_limit_resets::{
-    OpenAiLimitResetInventory, OpenAiLimitResetPollRecord, openai_limit_reset_epoch_meta_key,
-    openai_limit_reset_meta_key,
+    OpenAiLimitResetInventory, OpenAiLimitResetPollRecord, openai_limit_reset_epoch_fence,
+    openai_limit_reset_epoch_meta_key, openai_limit_reset_meta_key,
 };
 use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{
@@ -1286,9 +1283,9 @@ fn openai_inventory() -> Value {
             {"id":"Credit:Chosen/02","reset_type":"codex_rate_limits","status":"available",
              "is_supported_by_plan":true,"granted_at":"2026-11-01T00:00:00Z",
              "expires_at":null,"title":"Full reset","description":null},
-            {"id":"unsupported","reset_type":"future_type","status":"available",
+            {"id":"unsupported","reset_type":"codex_rate_limits","status":"available",
              "is_supported_by_plan":false,"granted_at":"2026-11-01T00:00:00Z"},
-            {"id":"unknown","reset_type":"future_type","status":"available",
+            {"id":"unknown","reset_type":"codex_rate_limits","status":"available",
              "granted_at":"2026-11-01T00:00:00Z"}
         ]
     })
@@ -1310,7 +1307,7 @@ async fn store_openai_inventory(
 }
 
 #[tokio::test]
-async fn openai_cached_inventory_preserves_gates_and_fails_closed() {
+async fn openai_cached_inventory_preserves_plan_support_and_fails_closed() {
     let provider = MockServer::start().await;
     let server = admin_test_common::spawn_admin_server().await;
     use_production_staleness_window(&server);
@@ -1327,7 +1324,26 @@ async fn openai_cached_inventory_preserves_gates_and_fails_closed() {
             serde_json::from_value::<OpenAiLimitResetInventory>(openai_inventory()).unwrap(),
         ),
     };
-    store_openai_inventory(&server, &upstream, &fresh).await;
+    let mut legacy_record = serde_json::to_value(&fresh).unwrap();
+    let windows = json!([{
+        "window": "7d",
+        "used_percent": 10.5,
+        "resets_at_unix_secs": now_unix_millis() / 1_000 + 3_600,
+        "duration_seconds": 604_800
+    }]);
+    legacy_record["inventory"]["manual_redemption"] = json!({
+        "eligible": false,
+        "reason": "insufficient_usage",
+        "windows": windows
+    });
+    server
+        .storage
+        .put_meta_value(
+            &openai_limit_reset_meta_key(upstream.id),
+            &legacy_record.to_string(),
+        )
+        .await
+        .unwrap();
     let response = get_ok(&server, upstream.id).await;
     assert_eq!(response["provider"], "openai");
     assert_eq!(response["account_id"], ACCOUNT_UUID);
@@ -1340,6 +1356,11 @@ async fn openai_cached_inventory_preserves_gates_and_fails_closed() {
         false
     );
     assert!(response["openai"]["credits"][2]["is_supported_by_plan"].is_null());
+    assert_eq!(
+        response["openai"]["manual_redemption"],
+        json!({ "windows": windows }),
+        "legacy eligibility fields must not be exposed"
+    );
     let (status, _, fleet) = server.client.get("/admin/v1/upstreams/limit-resets").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(fleet["upstreams"][0]["openai"], response["openai"]);
@@ -1383,29 +1404,14 @@ async fn mount_openai_inventory(provider: &MockServer) {
         .await;
     Mock::given(method("GET"))
         .and(path("/api/codex/usage"))
-        .and(wiremock::matchers::header(
-            "chatgpt-account-id",
-            ACCOUNT_UUID,
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(openai_usage("pro", 100.0)))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(0)
         .mount(provider)
         .await;
 }
 
 fn openai_claim_body(credit_id: &str) -> Value {
     json!({"account_id":ACCOUNT_UUID,"grant_id":credit_id,"request_id":REQUEST_ID})
-}
-
-fn openai_usage(plan: &str, weekly_used: f64) -> Value {
-    json!({
-        "account_id": ACCOUNT_UUID,
-        "plan_type": plan,
-        "rate_limit": {"primary_window": {
-            "limit_window_seconds":604800,
-            "used_percent":weekly_used,
-            "reset_at":4_000_000_000u64
-        }}
-    })
 }
 
 #[tokio::test]
@@ -1724,6 +1730,13 @@ async fn usage_refresh_completion_case(
         1,
         "refresh failure/disconnect never retries consumption"
     );
+    if kind == UpstreamKind::OpenaiOauth {
+        assert_eq!(
+            requests.len(),
+            2,
+            "only inventory and consume reach Wiremock"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1771,36 +1784,65 @@ async fn reset_usage_refresh_survives_client_disconnect() {
 
 #[tokio::test]
 async fn openai_claim_maps_non_reset_and_uncertain_outcomes_without_refresh() {
-    for (provider_status, provider_body, expected_status, expected_result) in [
+    const SAFE_NOTHING_TO_RESET: &str = "The account has nothing to reset.";
+    const SAFE_REJECTION: &str = "Insufficient usage to reset.";
+    const SAFE_NO_CREDIT: &str = "The selected credit is no longer available.";
+    for (provider_status, provider_body, expected_status, expected_result, expected_reason) in [
         (
             200,
-            json!({"code":"nothing_to_reset","windows_reset":0}),
+            json!({"code":"nothing_to_reset","windows_reset":0,"reason":SAFE_NOTHING_TO_RESET}),
             StatusCode::OK,
             "not_limited",
+            Some(SAFE_NOTHING_TO_RESET),
         ),
         (
             200,
-            json!({"code":"no_credit"}),
+            json!({"code":"no_credit","reason":SAFE_NO_CREDIT}),
             StatusCode::OK,
             "unavailable",
+            Some(SAFE_NO_CREDIT),
+        ),
+        (
+            200,
+            json!({"code":"no_credit","reason":format!("Bearer {ACCESS_TOKEN}")}),
+            StatusCode::OK,
+            "unavailable",
+            None,
         ),
         (
             200,
             json!({"code":"future_unknown_code"}),
             StatusCode::GATEWAY_TIMEOUT,
             "claim_outcome_unknown",
+            None,
         ),
         (
             503,
-            json!({}),
+            json!({"error":{"message":SAFE_REJECTION}}),
             StatusCode::GATEWAY_TIMEOUT,
             "claim_outcome_unknown",
+            None,
+        ),
+        (
+            409,
+            json!({"error":{"message":SAFE_REJECTION,"request_id":REQUEST_ID}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "provider_rejected",
+            Some(SAFE_REJECTION),
+        ),
+        (
+            401,
+            json!({"error":{"message":format!("Bearer {ACCESS_TOKEN}")}}),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "provider_rejected",
+            None,
         ),
         (
             429,
             json!({}),
-            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::UNPROCESSABLE_ENTITY,
             "provider_rejected",
+            None,
         ),
     ] {
         let provider = MockServer::start().await;
@@ -1832,6 +1874,15 @@ async fn openai_claim_maps_non_reset_and_uncertain_outcomes_without_refresh() {
             }],
             expected_result
         );
+        assert_eq!(response["reason"].as_str(), expected_reason);
+        if status == StatusCode::UNPROCESSABLE_ENTITY {
+            let mut expected =
+                json!({"error":"provider_rejected","provider_status":provider_status});
+            if let Some(reason) = expected_reason {
+                expected["reason"] = json!(reason);
+            }
+            assert_eq!(response, expected);
+        }
         assert!(response.get("usage_refresh").is_none());
         assert_eq!(refresh.calls.load(std::sync::atomic::Ordering::SeqCst), 0);
         if expected_result == "not_limited" {
@@ -1859,6 +1910,36 @@ async fn openai_claim_maps_non_reset_and_uncertain_outcomes_without_refresh() {
         assert!(item["usage_refresh"].is_null());
         if expected_result == "not_limited" {
             assert_eq!(item["windows_reset"], 0);
+        }
+        let entries = server
+            .storage
+            .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 100, false)
+            .await
+            .unwrap();
+        let entry = entries
+            .iter()
+            .find(|entry| entry.admin_action.as_deref() == Some("upstream_limit_reset_claim"))
+            .expect("claim audit entry");
+        assert_eq!(entry.status, expected_status.as_u16());
+        let payload = entry.payload.as_ref().expect("claim audit payload");
+        assert_eq!(
+            payload["outcome"],
+            if status == StatusCode::OK {
+                "ok"
+            } else {
+                expected_result
+            }
+        );
+        assert!(payload.get("reason").is_none());
+        assert!(item.get("reason").is_none());
+        let audit = payload.to_string();
+        for provider_text in [
+            SAFE_NOTHING_TO_RESET,
+            SAFE_NO_CREDIT,
+            SAFE_REJECTION,
+            ACCESS_TOKEN,
+        ] {
+            assert!(!audit.contains(provider_text));
         }
         let epoch = server
             .storage
@@ -2059,112 +2140,67 @@ async fn v1_limit_reset_history_suite() {
 }
 
 #[tokio::test]
-async fn openai_claim_uses_fresh_main_usage_instead_of_cached_or_scoped_eligibility() {
-    let mut additional_high = openai_usage("pro", 20.0);
-    additional_high["additional_rate_limits"] = json!([{"rate_limit":{"primary_window":{
-        "used_percent":100,"limit_window_seconds":604800,"reset_at":4_000_000_000u64
-    }}}]);
-    let mut stale = openai_usage("pro", 100.0);
-    stale["rate_limit"]["primary_window"]["reset_at"] = json!(1);
-    let mut missing = openai_usage("plus", 20.0);
-    missing["ordinary_usage_allowed"] = json!(false);
-    let mut unreported = openai_usage("future_plan", 100.0);
-    unreported["rate_limit"]["primary_window"]["limit_window_seconds"] = json!(12345);
-    for live_usage in [
-        openai_usage("pro", 20.0),
-        additional_high,
-        stale,
-        missing,
-        unreported,
-    ] {
-        let provider = MockServer::start().await;
-        mount_openai_inventory(&provider).await;
-        Mock::given(method("GET"))
-            .and(path("/api/codex/usage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(live_usage))
-            .with_priority(1)
-            .expect(1)
-            .mount(&provider)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(500))
-            .expect(0)
-            .mount(&provider)
-            .await;
-        let server = admin_test_common::spawn_admin_server().await;
-        let upstream =
-            seed_provider_oauth_upstream(&server, &provider.uri(), UpstreamKind::OpenaiOauth).await;
-        use_production_staleness_window(&server);
-        let mut cached: OpenAiLimitResetInventory =
-            serde_json::from_value(openai_inventory()).unwrap();
-        cached.manual_redemption = Some(
-            cc_lb_control::openai_limit_resets::classify_openai_manual_redemption(
-                &openai_usage("pro", 100.0),
-                now_unix_millis() / 1_000,
-            ),
-        );
-        store_openai_inventory(
-            &server,
-            &upstream,
-            &OpenAiLimitResetPollRecord {
-                credential_fingerprint: upstream.oauth_credential_fingerprint().unwrap(),
-                oauth_token_generation: upstream.oauth_token_generation,
-                account_id: ACCOUNT_UUID.to_owned(),
-                epoch: None,
-                observed_at_unix_millis: now_unix_millis(),
-                inventory: Some(cached),
-            },
+async fn openai_claim_reaches_provider_with_low_stale_or_missing_usage() {
+    let provider = MockServer::start().await;
+    mount_openai_inventory(&provider).await;
+    Mock::given(method("POST"))
+        .and(path("/api/codex/rate-limit-reset-credits/consume"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"code":"nothing_to_reset","windows_reset":0})),
         )
+        .expect(5)
+        .mount(&provider)
         .await;
-        assert_eq!(
-            get_ok(&server, upstream.id).await["openai"]["manual_redemption"]["eligible"],
-            true
-        );
-        let (status, _, response) = server
-            .client
-            .post_json(
-                &format!("/admin/v1/upstreams/{}/limit-resets/claim", upstream.id),
-                openai_claim_body("Credit:Chosen/02"),
-            )
-            .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(response["error"], "conflict");
-        assert!(response.get("usage_refresh").is_none());
-        assert!(
-            server
-                .storage
-                .get_meta_value(&openai_limit_reset_epoch_meta_key(upstream.id))
-                .await
-                .unwrap()
-                .is_none(),
-            "ineligible attempts do not acquire or advance the consume fence"
-        );
-    }
-}
 
-#[tokio::test]
-async fn openai_claim_accepts_fractional_twenty_point_one_used_without_changing_provider_result() {
-    for plan in ["pro", "business", "team", "future_plan"] {
-        let provider = MockServer::start().await;
-        mount_openai_inventory(&provider).await;
-        Mock::given(method("GET"))
-            .and(path("/api/codex/usage"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(openai_usage(plan, 20.1)))
-            .with_priority(1)
-            .expect(1)
-            .mount(&provider)
-            .await;
-        Mock::given(method("POST"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(json!({"code":"nothing_to_reset","windows_reset":0})),
-            )
-            .expect(1)
-            .mount(&provider)
-            .await;
-        let server = admin_test_common::spawn_admin_server().await;
+    let server = admin_test_common::spawn_admin_server().await;
+    use_production_staleness_window(&server);
+    let now = now_unix_millis();
+    for (cached_usage, inventory_observed_at) in [
+        (None, None),
+        (None, Some(now)),
+        (Some(10.5), Some(now)),
+        (Some(20.0), Some(now)),
+        (Some(100.0), Some(0)),
+    ] {
         let upstream =
             seed_provider_oauth_upstream(&server, &provider.uri(), UpstreamKind::OpenaiOauth).await;
+        if let Some(observed_at_unix_millis) = inventory_observed_at {
+            let mut inventory = openai_inventory();
+            if let Some(used_percent) = cached_usage {
+                inventory["manual_redemption"] = json!({
+                    "windows": [{
+                        "window": "7d",
+                        "used_percent": used_percent,
+                        "resets_at_unix_secs": if observed_at_unix_millis == 0 { 1 } else { now / 1_000 + 3_600 },
+                        "duration_seconds": 604_800
+                    }]
+                });
+            }
+            store_openai_inventory(
+                &server,
+                &upstream,
+                &OpenAiLimitResetPollRecord {
+                    credential_fingerprint: upstream.oauth_credential_fingerprint().unwrap(),
+                    oauth_token_generation: upstream.oauth_token_generation,
+                    account_id: ACCOUNT_UUID.to_owned(),
+                    epoch: None,
+                    observed_at_unix_millis,
+                    inventory: Some(serde_json::from_value(inventory).unwrap()),
+                },
+            )
+            .await;
+        }
+        let cached = get_ok(&server, upstream.id).await;
+        if inventory_observed_at == Some(now) {
+            assert_eq!(cached["openai"]["available_count"], 3);
+            assert_eq!(
+                cached["openai"]["manual_redemption"]["windows"][0]["used_percent"].as_f64(),
+                cached_usage
+            );
+        } else {
+            assert!(cached["openai"].is_null());
+        }
         let (status, _, response) = server
             .client
             .post_json(
@@ -2176,15 +2212,73 @@ async fn openai_claim_accepts_fractional_twenty_point_one_used_without_changing_
         assert_eq!(response["result"], "not_limited");
         assert_eq!(response["windows_reset"], 0);
         assert!(response.get("usage_refresh").is_none());
-        let requests = provider.received_requests().await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.method.as_str() == "POST")
-                .count(),
-            1
-        );
+        let epoch = server
+            .storage
+            .get_meta_value(&openai_limit_reset_epoch_meta_key(upstream.id))
+            .await
+            .unwrap()
+            .expect("provider response settles the claim fence");
+        assert!(Uuid::parse_str(&epoch).is_ok());
     }
+
+    let requests = provider.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 10, "each attempt only lists and consumes");
+}
+
+#[tokio::test]
+async fn openai_claim_respects_pending_fence_and_distinguishes_inventory_rejection() {
+    let provider = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/api/codex/rate-limit-reset-credits"))
+        .respond_with(ResponseTemplate::new(403).set_body_json(json!({
+            "error": {"message": "Credit inventory is unavailable."}
+        })))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let server = admin_test_common::spawn_admin_server().await;
+    let upstream =
+        seed_provider_oauth_upstream(&server, &provider.uri(), UpstreamKind::OpenaiOauth).await;
+    let route = format!("/admin/v1/upstreams/{}/limit-resets/claim", upstream.id);
+    let epoch_key = openai_limit_reset_epoch_meta_key(upstream.id);
+    let pending = openai_limit_reset_epoch_fence(Uuid::new_v4(), now_unix_millis());
+    server
+        .storage
+        .put_meta_value(&epoch_key, &pending)
+        .await
+        .unwrap();
+    let (status, _, response) = server
+        .client
+        .post_json(&route, openai_claim_body("Credit:Chosen/02"))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response["error"], "conflict");
+    assert!(provider.received_requests().await.unwrap().is_empty());
+    assert_eq!(
+        server.storage.get_meta_value(&epoch_key).await.unwrap(),
+        Some(pending)
+    );
+
+    let settled = Uuid::new_v4().to_string();
+    server
+        .storage
+        .put_meta_value(&epoch_key, &settled)
+        .await
+        .unwrap();
+    let (status, _, response) = server
+        .client
+        .post_json(&route, openai_claim_body("Credit:Chosen/02"))
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        response,
+        json!({"error":"provider_error","provider_status":403})
+    );
+    assert_eq!(provider.received_requests().await.unwrap().len(), 1);
+    assert_eq!(
+        server.storage.get_meta_value(&epoch_key).await.unwrap(),
+        Some(settled)
+    );
 }
 
 #[tokio::test]
@@ -2198,6 +2292,12 @@ async fn openai_claim_rejects_expired_malformed_or_unknown_type_credit_before_co
         let provider = MockServer::start().await;
         mount_openai_inventory(&provider).await;
         let mut inventory = openai_inventory();
+        let mut other_valid_credit = inventory["credits"][0].clone();
+        other_valid_credit["id"] = json!("other-available-credit");
+        inventory["credits"]
+            .as_array_mut()
+            .unwrap()
+            .push(other_valid_credit);
         inventory["credits"][0][field] = invalid;
         Mock::given(method("GET"))
             .and(path("/api/codex/rate-limit-reset-credits"))

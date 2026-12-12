@@ -1,4 +1,5 @@
 use super::*;
+use axum::response::IntoResponse;
 use cc_lb_control::anthropic_metadata::cedar_ember_epoch_meta_key;
 use cc_lb_control::openai_limit_resets::{
     OpenAiLimitResetPollRecord, openai_limit_reset_epoch_fence, openai_limit_reset_epoch_meta_key,
@@ -8,6 +9,7 @@ use cc_lb_control::{LimitResetUsageRefresh, LimitResetUsageRefreshPort};
 use cc_lb_domain::{Principal, PrincipalKind, UpstreamCandidate};
 use cc_lb_routing::{FilterPlugin, RoutingContext};
 use cc_lb_routing_eval::builtin_filters::subscription_preference::SubscriptionPreferenceFilter;
+use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollObservation;
 use cc_lb_storage_api::UpstreamSubscriptionQuotaStore;
 use serde_json::{Value, json};
 use std::sync::{
@@ -15,10 +17,18 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU16},
 };
 
+#[derive(Clone, Copy)]
+enum BrokenUsageBody {
+    InvalidJson,
+    TransportFailure,
+}
+
 struct ProviderState {
     usage: Mutex<Value>,
     usage_status: AtomicU16,
+    broken_usage_body: Mutex<Option<BrokenUsageBody>>,
     inventory_status: AtomicU16,
+    delay_next_inventory: AtomicBool,
     delay_next_usage: AtomicBool,
     delay_reset_usage: AtomicBool,
     entered: tokio::sync::Notify,
@@ -47,7 +57,9 @@ impl Provider {
         let state = Arc::new(ProviderState {
             usage: Mutex::new(usage(kind, percent)),
             usage_status: AtomicU16::new(200),
+            broken_usage_body: Mutex::new(None),
             inventory_status: AtomicU16::new(200),
+            delay_next_inventory: AtomicBool::new(false),
             delay_next_usage: AtomicBool::new(false),
             delay_reset_usage: AtomicBool::new(false),
             entered: tokio::sync::Notify::new(),
@@ -76,7 +88,11 @@ impl Provider {
                     }
                     *state.usage.lock().unwrap() = usage(kind, state.reset_percent.load(Ordering::SeqCst) as u64);
                     state.usage_status.store(state.reset_usage_status.load(Ordering::SeqCst), Ordering::SeqCst);
-                    return (http::StatusCode::OK, axum::Json(json!({"code": "reset", "windows_reset": 1})));
+                    return (
+                        http::StatusCode::OK,
+                        axum::Json(json!({"code": "reset", "windows_reset": 1})),
+                    )
+                        .into_response();
                 }
                 let body;
                 if inventory {
@@ -90,6 +106,10 @@ impl Provider {
                         "id": "opaque-credit", "reset_type": "codex_rate_limits", "status": "available",
                         "is_supported_by_plan": true, "granted_at": "2026-11-01T00:00:00Z"
                     }], "available_count": 2});
+                    if state.delay_next_inventory.swap(false, Ordering::SeqCst) {
+                        state.entered.notify_one();
+                        state.release.notified().await;
+                    }
                 } else {
                     state.usage_calls.fetch_add(1, Ordering::SeqCst);
                     status = state.usage_status.load(Ordering::SeqCst);
@@ -98,8 +118,24 @@ impl Provider {
                         state.entered.notify_one();
                         state.release.notified().await;
                     }
+                    match *state.broken_usage_body.lock().unwrap() {
+                        Some(BrokenUsageBody::InvalidJson) => return "{".into_response(),
+                        Some(BrokenUsageBody::TransportFailure) => {
+                            let broken = futures_util::stream::once(async {
+                                Err::<bytes::Bytes, _>(std::io::Error::other(
+                                    "synthetic usage body failure",
+                                ))
+                            });
+                            return axum::body::Body::from_stream(broken).into_response();
+                        }
+                        None => {}
+                    }
                 }
-                (http::StatusCode::from_u16(status).expect("HTTP status"), axum::Json(body))
+                (
+                    http::StatusCode::from_u16(status).expect("HTTP status"),
+                    axum::Json(body),
+                )
+                    .into_response()
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -269,7 +305,7 @@ async fn successful_refresh_with_real_exhaustion_does_not_invent_availability() 
 }
 
 #[tokio::test]
-async fn failed_refresh_keeps_previous_quota_and_routing_admission() {
+async fn failed_usage_poll_refreshes_inventory_without_changing_quota_or_routing() {
     let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
     let fixture = DispatchFixture::new().await;
     let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
@@ -278,20 +314,224 @@ async fn failed_refresh_keeps_previous_quota_and_routing_admission() {
         LimitResetUsageRefresh::Refreshed
     );
     *provider.state.usage.lock().unwrap() = usage(upstream.kind, 0);
-    for status in [429, 503] {
+    for (status, expected_inventory_calls) in [(429, 2), (503, 3)] {
         provider.state.usage_status.store(status, Ordering::SeqCst);
+        let usage = fixture
+            .dispatch
+            .poll_usage(upstream.id, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            (status, usage),
+            (429, OAuthUsagePollObservation::Throttled { .. })
+                | (
+                    503,
+                    OAuthUsagePollObservation::StatusFailure { status: 503, .. }
+                )
+        ));
+        assert_eq!(selected(&fixture, &upstream), Uuid::from_u128(1));
+        let current = inventory(&fixture, upstream.id).await.inventory.unwrap();
+        assert_eq!(current.available_count, 2);
+        assert!(current.manual_redemption.unwrap().windows.is_empty());
+        assert_eq!(
+            provider.state.inventory_calls.load(Ordering::SeqCst),
+            expected_inventory_calls
+        );
+    }
+}
+
+#[tokio::test]
+async fn failed_usage_and_inventory_keep_previous_inventory_without_extending_freshness() {
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
+    let fixture = DispatchFixture::new().await;
+    let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
+    assert_eq!(
+        refresh(&fixture, &upstream).await,
+        LimitResetUsageRefresh::Refreshed
+    );
+    let original = inventory(&fixture, upstream.id).await;
+    assert!(original.inventory.is_some());
+
+    provider.state.inventory_status.store(503, Ordering::SeqCst);
+    for (status, broken_body) in [(503, None), (200, Some(BrokenUsageBody::InvalidJson))] {
+        fixture.clock.advance_secs(60);
+        provider.state.usage_status.store(status, Ordering::SeqCst);
+        *provider.state.broken_usage_body.lock().unwrap() = broken_body;
         assert_eq!(
             refresh(&fixture, &upstream).await,
             LimitResetUsageRefresh::Failed
         );
-        assert_eq!(selected(&fixture, &upstream), Uuid::from_u128(1));
+        let current = inventory(&fixture, upstream.id).await;
+        assert_eq!(current.inventory, original.inventory);
+        assert_eq!(
+            current.observed_at_unix_millis,
+            original.observed_at_unix_millis
+        );
+    }
+    assert_eq!(provider.state.inventory_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn slow_inventory_fallback_cannot_overwrite_a_newer_successful_poll() {
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
+    let fixture = DispatchFixture::new().await;
+    let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
+    assert_eq!(
+        refresh(&fixture, &upstream).await,
+        LimitResetUsageRefresh::Refreshed
+    );
+    provider.state.usage_status.store(503, Ordering::SeqCst);
+    provider
+        .state
+        .delay_next_inventory
+        .store(true, Ordering::SeqCst);
+    let dispatch = fixture.dispatch.clone();
+    let pending = tokio::spawn(async move { dispatch.poll_usage(upstream.id, None).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        provider.state.entered.notified(),
+    )
+    .await
+    .expect("inventory fallback GET starts");
+
+    fixture.clock.advance_secs(1);
+    provider.state.usage_status.store(200, Ordering::SeqCst);
+    *provider.state.usage.lock().unwrap() = usage(upstream.kind, 17);
+    assert_eq!(
+        refresh(&fixture, &upstream).await,
+        LimitResetUsageRefresh::Refreshed
+    );
+    let newer = inventory(&fixture, upstream.id).await;
+    let observed = newer
+        .inventory
+        .as_ref()
+        .unwrap()
+        .manual_redemption
+        .as_ref()
+        .unwrap();
+    assert_eq!(
+        observed.windows.first().unwrap().used_percent,
+        Some(serde_json::Number::from(17))
+    );
+
+    fixture.clock.advance_secs(1);
+    provider.state.release.notify_one();
+    assert!(matches!(
+        pending.await.unwrap().unwrap(),
+        OAuthUsagePollObservation::StatusFailure { status: 503, .. }
+    ));
+    let current = inventory(&fixture, upstream.id).await;
+    assert_eq!(current.inventory, newer.inventory);
+    assert_eq!(
+        current.observed_at_unix_millis,
+        newer.observed_at_unix_millis
+    );
+}
+
+#[tokio::test]
+async fn cancellation_abandons_inventory_fallback_without_writing_it() {
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
+    let fixture = DispatchFixture::new().await;
+    let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
+    assert_eq!(
+        refresh(&fixture, &upstream).await,
+        LimitResetUsageRefresh::Refreshed
+    );
+    let original = inventory(&fixture, upstream.id).await;
+    provider.state.usage_status.store(503, Ordering::SeqCst);
+    provider
+        .state
+        .delay_next_inventory
+        .store(true, Ordering::SeqCst);
+    let cancel = CancellationToken::new();
+    let mut dispatch = fixture.dispatch.clone();
+    dispatch.cancel = cancel.clone();
+    let pending = tokio::spawn(async move { dispatch.poll_usage(upstream.id, None).await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        provider.state.entered.notified(),
+    )
+    .await
+    .expect("inventory fallback GET starts");
+
+    cancel.cancel();
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), pending)
+        .await
+        .expect("cancelled fallback must not wait for its provider response")
+        .unwrap()
+        .unwrap();
+    provider.state.release.notify_one();
+    assert!(matches!(
+        result,
+        OAuthUsagePollObservation::StatusFailure { status: 503, .. }
+    ));
+    let current = inventory(&fixture, upstream.id).await;
+    assert_eq!(current.inventory, original.inventory);
+    assert_eq!(
+        current.observed_at_unix_millis,
+        original.observed_at_unix_millis
+    );
+}
+
+#[tokio::test]
+async fn unreadable_usage_body_does_not_prevent_reset_inventory_publication() {
+    for broken_body in [
+        BrokenUsageBody::InvalidJson,
+        BrokenUsageBody::TransportFailure,
+    ] {
+        let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
+        let fixture = DispatchFixture::new().await;
+        let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
+        *provider.state.broken_usage_body.lock().unwrap() = Some(broken_body);
+
+        let usage = fixture.dispatch.poll_usage(upstream.id, None).await;
+        match broken_body {
+            BrokenUsageBody::InvalidJson => assert!(usage.is_err()),
+            BrokenUsageBody::TransportFailure => assert!(matches!(
+                usage,
+                Ok(OAuthUsagePollObservation::NetworkFailure { .. })
+            )),
+        }
+
+        let current = inventory(&fixture, upstream.id).await.inventory.unwrap();
+        assert_eq!(current.available_count, 2);
+        assert!(current.manual_redemption.unwrap().windows.is_empty());
+        assert_eq!(provider.state.inventory_calls.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn usage_auth_failure_does_not_send_an_inventory_request() {
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
+    let fixture = DispatchFixture::new().await;
+    let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
+    for status in [403, 401] {
+        provider.state.usage_status.store(status, Ordering::SeqCst);
+        let usage = fixture
+            .dispatch
+            .poll_usage(upstream.id, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            usage,
+            OAuthUsagePollObservation::StatusFailure { status: received, .. } if received == status
+        ));
+        assert_eq!(provider.state.inventory_calls.load(Ordering::SeqCst), 0);
     }
 }
 
 #[tokio::test]
 async fn delayed_pre_reset_usage_cannot_overwrite_post_reset_quota_or_inventory() {
-    for kind in [UpstreamKind::AnthropicOauth, UpstreamKind::OpenaiOauth] {
+    for (kind, old_status) in [
+        (UpstreamKind::AnthropicOauth, 200),
+        (UpstreamKind::OpenaiOauth, 200),
+        (UpstreamKind::OpenaiOauth, 503),
+    ] {
         let provider = Provider::new(kind, 100).await;
+        provider
+            .state
+            .usage_status
+            .store(old_status, Ordering::SeqCst);
         let fixture = DispatchFixture::new().await;
         let upstream = provider.upstream(&fixture, kind).await;
         provider
@@ -313,13 +553,23 @@ async fn delayed_pre_reset_usage_cannot_overwrite_post_reset_quota_or_inventory(
             .await
             .unwrap();
         *provider.state.usage.lock().unwrap() = usage(kind, 15);
+        provider.state.usage_status.store(200, Ordering::SeqCst);
         assert_eq!(
             refresh(&fixture, &upstream).await,
             LimitResetUsageRefresh::Refreshed
         );
         assert_eq!(selected(&fixture, &upstream), upstream.id);
         provider.state.release.notify_one();
-        assert!(pending.await.unwrap().is_err());
+        let old_poll = pending.await.unwrap();
+        if old_status == 200 {
+            assert!(old_poll.is_err());
+        } else {
+            assert!(matches!(
+                old_poll,
+                Ok(OAuthUsagePollObservation::StatusFailure { status: 503, .. })
+            ));
+            assert_eq!(provider.state.inventory_calls.load(Ordering::SeqCst), 1);
+        }
         assert_eq!(selected(&fixture, &upstream), upstream.id);
         if kind == UpstreamKind::OpenaiOauth {
             let record = inventory(&fixture, upstream.id).await;
@@ -412,7 +662,6 @@ async fn inventory_failure_is_unknown_not_zero_and_does_not_block_usage_publicat
     assert_eq!(value.credits.len(), 1);
     assert_eq!(value.applicable_available_count, Some(2));
     let manual = value.manual_redemption.unwrap();
-    assert!(manual.eligible);
     assert_eq!(manual.windows.len(), 1);
     assert_eq!(manual.windows[0].window, "7d");
     assert_eq!(manual.windows[0].duration_seconds, Some(604800));
@@ -551,6 +800,7 @@ async fn admin_claim_awaits_actual_usage_publication_before_next_routing_selecti
     for (after_reset_percent, after_reset_status, expected_refresh, routes_to_subscription) in [
         (12, 200, "refreshed", true),
         (100, 200, "refreshed", false),
+        (12, 429, "failed", false),
         (12, 503, "failed", false),
     ] {
         let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
@@ -591,7 +841,7 @@ async fn admin_claim_awaits_actual_usage_publication_before_next_routing_selecti
             }
         );
         assert_eq!(provider.state.consume_calls.load(Ordering::SeqCst), 1);
-        assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 2);
     }
 }
 
@@ -654,7 +904,7 @@ async fn dropped_admin_request_does_not_cancel_committed_claim_usage_refresh() {
         .expect("continuation finishes after request drop");
     assert_eq!(selected(&fixture, &upstream), upstream.id);
     assert_eq!(provider.state.consume_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
@@ -705,59 +955,97 @@ async fn refresh_missing_upstream_is_not_applicable() {
 }
 
 #[tokio::test]
-async fn reset_inventory_eligibility_uses_this_poll_main_usage_without_an_extra_usage_get() {
-    let provider = Provider::new(UpstreamKind::OpenaiOauth, 20).await;
+async fn reset_inventory_reports_main_usage_without_a_threshold_or_an_extra_get() {
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 19).await;
     let fixture = DispatchFixture::new().await;
     let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
-    let mut body = usage(upstream.kind, 20);
-    body["ordinary_usage_allowed"] = json!(false);
-    body["additional_rate_limits"] = json!([{"rate_limit":{"primary_window":{
-        "limit_window_seconds":604800,"used_percent":100,"reset_at":1_700_500_000
-    }}}]);
-    *provider.state.usage.lock().unwrap() = body;
+    for used_percent in [19, 20, 21] {
+        let mut body = usage(upstream.kind, used_percent);
+        body["plan_type"] = json!("unverified_business");
+        body["ordinary_usage_allowed"] = json!(false);
+        body["additional_rate_limits"] = json!([{"rate_limit":{"primary_window":{
+            "limit_window_seconds":604800,"used_percent":100,"reset_at":1_700_500_000
+        }}}]);
+        *provider.state.usage.lock().unwrap() = body;
+        assert_eq!(
+            refresh(&fixture, &upstream).await,
+            LimitResetUsageRefresh::Refreshed
+        );
+        let raw = fixture
+            .storage
+            .get_meta_value(&openai_limit_reset_meta_key(upstream.id))
+            .await
+            .unwrap()
+            .unwrap();
+        let record: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(record["inventory"]["available_count"], 2);
+        assert_eq!(
+            record["inventory"]["manual_redemption"],
+            json!({"windows": [{
+                "window": "7d",
+                "used_percent": used_percent,
+                "resets_at_unix_secs": 1_700_500_000,
+                "duration_seconds": 604800
+            }]})
+        );
+    }
+    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(provider.state.inventory_calls.load(Ordering::SeqCst), 3);
+}
+
+#[tokio::test]
+async fn reset_inventory_replaces_old_windows_when_usage_is_partial_stale_or_absent() {
+    let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
+    let fixture = DispatchFixture::new().await;
+    let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
     assert_eq!(
         refresh(&fixture, &upstream).await,
         LimitResetUsageRefresh::Refreshed
     );
-    let manual = inventory(&fixture, upstream.id)
-        .await
-        .inventory
-        .unwrap()
-        .manual_redemption
-        .unwrap();
-    assert!(!manual.eligible);
-    assert_eq!(manual.reason.as_deref(), Some("below_redemption_threshold"));
-    assert_eq!(manual.windows.len(), 1);
-    assert_eq!(
-        manual.windows[0].used_percent,
-        Some(serde_json::Number::from(20))
-    );
-    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(provider.state.inventory_calls.load(Ordering::SeqCst), 1);
-    let mut body = usage(upstream.kind, 21);
-    body["plan_type"] = json!("unverified_business");
-    *provider.state.usage.lock().unwrap() = body;
+
+    *provider.state.usage.lock().unwrap() = json!({
+        "account_id": "synthetic-workspace",
+        "rate_limit": {
+            "primary_window": {"limit_window_seconds": 604800, "reset_at": 1_700_500_000},
+            "secondary_window": {
+                "limit_window_seconds": 2_592_000, "used_percent": 100, "reset_at": 1_699_999_999
+            }
+        }
+    });
     assert_eq!(
         refresh(&fixture, &upstream).await,
-        LimitResetUsageRefresh::Refreshed
+        LimitResetUsageRefresh::Failed
     );
-    let manual = inventory(&fixture, upstream.id)
-        .await
-        .inventory
-        .unwrap()
-        .manual_redemption
-        .unwrap();
-    assert!(manual.eligible);
-    assert!(
-        manual.reason.is_none(),
-        "native main usage establishes coverage without a plan catalog"
+    let current = inventory(&fixture, upstream.id).await.inventory.unwrap();
+    assert_eq!(current.available_count, 2);
+    let manual = current.manual_redemption.unwrap();
+    assert_eq!(manual.windows.len(), 2);
+    for (name, reset_at) in [("7d", 1_700_500_000), ("monthly", 1_699_999_999)] {
+        let window = manual
+            .windows
+            .iter()
+            .find(|window| window.window == name)
+            .unwrap();
+        assert_eq!(window.used_percent, None);
+        assert_eq!(window.resets_at_unix_secs, Some(reset_at));
+    }
+
+    *provider.state.usage.lock().unwrap() = json!({"account_id": "synthetic-workspace"});
+    assert_eq!(
+        refresh(&fixture, &upstream).await,
+        LimitResetUsageRefresh::Failed,
+        "inventory publication alone does not refresh affected routing quota"
     );
-    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 2);
+    let current = inventory(&fixture, upstream.id).await.inventory.unwrap();
+    assert_eq!(current.available_count, 2);
+    assert!(current.manual_redemption.unwrap().windows.is_empty());
+    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(provider.state.inventory_calls.load(Ordering::SeqCst), 3);
 }
 
 #[cfg(feature = "admin")]
 #[tokio::test]
-async fn admin_claim_refuses_when_cached_reset_eligibility_no_longer_matches_live_usage() {
+async fn admin_claim_at_twenty_percent_leaves_the_decision_to_openai() {
     use tower::ServiceExt;
     let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
     let fixture = DispatchFixture::new().await;
@@ -766,42 +1054,26 @@ async fn admin_claim_refuses_when_cached_reset_eligibility_no_longer_matches_liv
         refresh(&fixture, &upstream).await,
         LimitResetUsageRefresh::Refreshed
     );
-    assert!(
-        inventory(&fixture, upstream.id)
-            .await
-            .inventory
-            .unwrap()
-            .manual_redemption
-            .unwrap()
-            .eligible
-    );
+    assert_eq!(selected(&fixture, &upstream), Uuid::from_u128(1));
+
     *provider.state.usage.lock().unwrap() = usage(upstream.kind, 20);
     let response = admin_router(&fixture, Arc::new(fixture.dispatch.clone()))
         .oneshot(claim_request(upstream.id))
         .await
         .unwrap();
-    assert_eq!(response.status(), http::StatusCode::CONFLICT);
-    assert_eq!(provider.state.consume_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(provider.state.usage_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(response.status(), http::StatusCode::OK);
+    assert_eq!(provider.state.consume_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
-        selected(&fixture, &upstream),
-        Uuid::from_u128(1),
-        "refused claim never optimistically clears the existing routing sample"
+        provider.state.usage_calls.load(Ordering::SeqCst),
+        2,
+        "only the initial poll and post-claim quota refresh read the usage endpoint"
     );
-    assert!(
-        fixture
-            .storage
-            .get_meta_value(&openai_limit_reset_epoch_meta_key(upstream.id))
-            .await
-            .unwrap()
-            .is_none()
-    );
+    assert_eq!(selected(&fixture, &upstream), upstream.id);
 }
 
-/// Stops the poll on its third clock read after inventory was fetched:
-/// classifier freshness, inventory observation, then quota publication time.
-/// The last read is immediately after the final durable epoch validation.
-struct AfterEpochReadClock {
+/// Stops the poll at the inventory observation timestamp, on the second
+/// clock read after the inventory request reaches the provider.
+struct InventoryTimestampClock {
     provider: Arc<ProviderState>,
     reads_after_inventory: AtomicUsize,
     entered: tokio::sync::Notify,
@@ -810,7 +1082,7 @@ struct AfterEpochReadClock {
     seconds: std::sync::atomic::AtomicU64,
 }
 
-impl cc_lb_clock::Clock for AfterEpochReadClock {
+impl cc_lb_clock::Clock for InventoryTimestampClock {
     fn now(&self) -> std::time::SystemTime {
         if self.provider.inventory_calls.load(Ordering::SeqCst) > 0
             && !self.paused_once.load(Ordering::SeqCst)
@@ -829,7 +1101,7 @@ impl cc_lb_clock::Clock for AfterEpochReadClock {
                     .unwrap();
                 assert!(
                     *released,
-                    "test must release the poll paused after its epoch read"
+                    "test must release the poll paused after its inventory fetch"
                 );
             });
         }
@@ -838,11 +1110,11 @@ impl cc_lb_clock::Clock for AfterEpochReadClock {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn poll_paused_after_final_epoch_read_cannot_restore_pre_reset_exhaustion() {
+async fn poll_paused_after_inventory_fetch_cannot_restore_pre_reset_exhaustion() {
     let provider = Provider::new(UpstreamKind::OpenaiOauth, 100).await;
     let mut fixture = DispatchFixture::new().await;
     let upstream = provider.upstream(&fixture, UpstreamKind::OpenaiOauth).await;
-    let clock = Arc::new(AfterEpochReadClock {
+    let clock = Arc::new(InventoryTimestampClock {
         provider: provider.state.clone(),
         reads_after_inventory: AtomicUsize::new(0),
         entered: tokio::sync::Notify::new(),
@@ -855,12 +1127,13 @@ async fn poll_paused_after_final_epoch_read_cannot_restore_pre_reset_exhaustion(
     let old_poll = tokio::spawn(async move { dispatch.poll_usage(upstream.id, None).await });
     tokio::time::timeout(std::time::Duration::from_secs(5), clock.entered.notified())
         .await
-        .expect("poll pauses after final epoch read and before quota publication");
+        .expect("poll pauses after inventory fetch and before quota publication");
+    let epoch = Uuid::new_v4();
     fixture
         .storage
         .put_meta_value(
             &openai_limit_reset_epoch_meta_key(upstream.id),
-            &Uuid::new_v4().to_string(),
+            &epoch.to_string(),
         )
         .await
         .unwrap();
@@ -871,8 +1144,9 @@ async fn poll_paused_after_final_epoch_read_cannot_restore_pre_reset_exhaustion(
     clock.seconds.store(1_700_000_001, Ordering::SeqCst);
     *clock.release.0.lock().unwrap() = true;
     clock.release.1.notify_one();
-    let _old_outcome = old_poll.await.unwrap();
+    assert!(old_poll.await.unwrap().is_err());
     assert_eq!(refreshed, LimitResetUsageRefresh::Refreshed);
+    assert_eq!(inventory(&fixture, upstream.id).await.epoch, Some(epoch));
     assert_eq!(selected_after_refresh, upstream.id);
     assert_eq!(
         selected(&fixture, &upstream),
@@ -918,7 +1192,6 @@ async fn monthly_main_without_ordinary_credits_keeps_coupon_inventory_without_cl
     );
     let record: OpenAiLimitResetPollRecord = serde_json::from_str(&raw.unwrap()).unwrap();
     let manual = record.inventory.unwrap().manual_redemption.unwrap();
-    assert!(manual.eligible);
     assert_eq!(manual.windows[0].window, "monthly");
     assert_eq!(manual.windows[0].duration_seconds, Some(2_592_000));
     assert_ne!(
@@ -954,14 +1227,8 @@ async fn monthly_main_with_ordinary_credits_does_not_report_affected_quota_refre
         "publishing ordinary credits does not refresh the reset's affected main quota"
     );
     let record = inventory(&fixture, upstream.id).await;
-    assert!(
-        record
-            .inventory
-            .unwrap()
-            .manual_redemption
-            .unwrap()
-            .eligible
-    );
+    let manual = record.inventory.unwrap().manual_redemption.unwrap();
+    assert_eq!(manual.windows[0].window, "monthly");
     let snapshots = fixture
         .dispatch
         .subscription_quota_cache
@@ -1011,15 +1278,9 @@ async fn valid_monthly_poll_records_successful_scheduler_attempt_without_claimin
     assert_eq!(cursor.last_status, Some(200));
     assert_eq!(cursor.last_observed_at_unix_secs, Some(1_700_000_000));
     assert_eq!(cursor.attempt_count, 1);
-    assert!(
-        inventory(&fixture, upstream.id)
-            .await
-            .inventory
-            .unwrap()
-            .manual_redemption
-            .unwrap()
-            .eligible
-    );
+    let record = inventory(&fixture, upstream.id).await;
+    let manual = record.inventory.unwrap().manual_redemption.unwrap();
+    assert_eq!(manual.windows[0].window, "monthly");
     assert!(
         fixture
             .dispatch
@@ -1437,8 +1698,6 @@ async fn anthropic_header_probe_mid_flight_reset_epoch_change_cannot_overwrite_n
 
 #[tokio::test]
 async fn anthropic_empty_or_coupon_only_usage_poll_does_not_claim_main_quota_published() {
-    use cc_lb_scheduler::jobs::oauth_usage_poll::OAuthUsagePollObservation;
-
     let server = AnthropicResetServer::new(100).await;
     let fixture = DispatchFixture::new().await;
     let upstream = server.upstream(&fixture).await;

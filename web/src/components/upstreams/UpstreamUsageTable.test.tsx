@@ -1036,8 +1036,6 @@ describe('UpstreamUsageTable coupon urgency nudges', () => {
       openai: {
         available_count: 1,
         manual_redemption: {
-          eligible: usedPercent > 20,
-          reason: usedPercent > 20 ? null : 'below_redemption_threshold',
           windows: [
             {
               window: '7d',
@@ -1095,12 +1093,12 @@ describe('UpstreamUsageTable coupon urgency nudges', () => {
         }),
         openaiEntry('openai-before-reset', {
           expiresAt: beforeResetIso,
-          usedPercent: 29,
+          usedPercent: 0,
           resetInSecs: 5 * 86_400,
         }),
         openaiEntry('openai-expiry-24h', {
           expiresAt: soonIso,
-          usedPercent: 42,
+          usedPercent: 20,
           resetInSecs: 5 * 86_400,
         }),
       ],
@@ -1146,6 +1144,35 @@ describe('UpstreamUsageTable coupon urgency nudges', () => {
     expect(trigger('openai-expiry-24h').dataset.nudge).toBe('expiry');
     expect(trigger('openai-expiry-24h').dataset.expiresSoon).toBe('true');
     expect(trigger('openai-expiry-24h').className).toContain('text-warn-text');
+  });
+
+  it('warns about a known OpenAI credit expiry while quota is unavailable', () => {
+    const usageData = data([
+      ['openai', 'openai_oauth', true, 'active', null, null],
+    ]);
+    const soon = new Date(NOW + 4 * 3_600_000).toISOString();
+    const entry = openaiEntry('openai', { expiresAt: soon });
+    const later = openaiEntry('later');
+    if (!entry.openai || !later.openai)
+      throw new Error('Missing native fixture');
+    entry.openai.manual_redemption = null;
+    entry.openai.available_count = 2;
+    entry.openai.credits.push(...later.openai.credits);
+    const coupons = makeCouponFleet(
+      [entry],
+      usageData.rows.map((row) => row.upstream),
+    );
+    render(
+      <UpstreamUsageTable
+        data={{ ...usageData, coupons, quotaPending: true }}
+      />,
+    );
+    const trigger = screen.getByRole('button', {
+      name: /^Coupons for openai: 2/,
+    });
+    expect(trigger.className).toContain('text-warn-text');
+    expect(trigger.dataset.expiresSoon).toBe('true');
+    expect(trigger.getAttribute('title')).toContain('Earliest');
   });
 
   it('suppresses nudges while quota is pending, errored, claiming, or awaiting pendingOp confirmation', () => {

@@ -654,6 +654,11 @@ pub(crate) enum UpstreamError {
     ProviderRejected {
         status: u16,
     },
+    /// OpenAI rejected the consume request; only a safe reason reaches the client.
+    OpenAiClaimRejected {
+        status: u16,
+        reason: Option<String>,
+    },
     /// Provider answered a non-success status on a read path.
     ProviderError {
         status: u16,
@@ -706,6 +711,7 @@ impl UpstreamError {
             Self::ProviderRejected { status } => {
                 StatusCode::from_u16(*status).unwrap_or(StatusCode::BAD_REQUEST)
             }
+            Self::OpenAiClaimRejected { .. } => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Internal { .. } | Self::AuditWriteFailed | Self::Storage(_) => {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
@@ -734,7 +740,7 @@ impl UpstreamError {
             Self::MetadataRefreshTimeout => "metadata_refresh_timeout",
             Self::WarmupUnavailable => "warmup_unavailable",
             Self::StaleIdentity => "stale_identity",
-            Self::ProviderRejected { .. } => "provider_rejected",
+            Self::ProviderRejected { .. } | Self::OpenAiClaimRejected { .. } => "provider_rejected",
             Self::ProviderError { .. } => "provider_error",
             Self::ProviderUnreachable { .. } => "provider_unreachable",
             Self::ProviderMalformed { .. } => "provider_malformed_response",
@@ -859,6 +865,25 @@ impl IntoResponse for UpstreamError {
                 Json(json!({ "error": "provider_rejected", "provider_status": status })),
             )
                 .into_response(),
+            Self::OpenAiClaimRejected { status, reason } => {
+                #[derive(Serialize)]
+                struct Rejection {
+                    error: &'static str,
+                    provider_status: u16,
+                    #[serde(skip_serializing_if = "Option::is_none")]
+                    reason: Option<String>,
+                }
+
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(Rejection {
+                        error: "provider_rejected",
+                        provider_status: status,
+                        reason,
+                    }),
+                )
+                    .into_response()
+            }
             Self::ProviderError { status } => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": "provider_error", "provider_status": status })),

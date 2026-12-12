@@ -4,7 +4,6 @@ import type {
   LimitResetClaimResponse,
   LimitResetGrant,
   LimitResetsResponse,
-  OpenAILimitResets,
 } from './limitResets';
 import { formatQuotaPercent } from './quotaSeverity';
 
@@ -65,24 +64,6 @@ export function couponProductLabel(grant: LimitResetGrant): string {
   return 'Reset coupon';
 }
 
-function openAIManualRedemptionBlock(
-  inventory: OpenAILimitResets | null | undefined,
-): string | null {
-  const manual = inventory?.manual_redemption;
-  if (manual?.reason === 'coverage_unreported') return 'coverage_unreported';
-  if (!manual || manual.windows.length === 0) return 'manual_usage_unknown';
-  const readings = manual.windows.map((window) => window.used_percent);
-  const allKnown = readings.every(
-    (used) => used != null && Number.isFinite(used) && used >= 0,
-  );
-  const anyQualifying = readings.some(
-    (used) => used != null && Number.isFinite(used) && used > 20,
-  );
-  if (manual.eligible && manual.reason == null && anyQualifying) return null;
-  if (allKnown && !anyQualifying) return 'manual_usage_not_needed';
-  return 'manual_usage_unknown';
-}
-
 /** Adapt presentation only. Native provider inventory and claim IDs stay intact. */
 export function couponInventory(
   data: LimitResetsResponse | undefined,
@@ -90,7 +71,7 @@ export function couponInventory(
   if (!data) return null;
   if (data.provider !== 'openai') return data.cedar_ember;
   if (!data.openai) return null;
-  const manualBlock = openAIManualRedemptionBlock(data.openai);
+  const { credits, manual_redemption } = data.openai;
   return {
     eligible: true,
     ineligible_reason: null,
@@ -98,25 +79,24 @@ export function couponInventory(
     next_grant_id: null,
     weekly_resets_at: null,
     cooldown_until: null,
-    grants: data.openai.credits.map((credit) => ({
+    grants: credits.map((credit) => ({
       id: credit.id,
       label: credit.title ?? openAIResetLabel(credit.reset_type),
       type: null,
       gives_back_weekly: null,
       unavailable_reason: null,
       openai_credit: credit,
-      openai_manual_redemption: data.openai?.manual_redemption,
+      openai_manual_redemption: manual_redemption,
       resets_total: null,
       resets_left: credit.status === 'available' ? 1 : 0,
-      starts_at: null,
+      starts_at: credit.granted_at,
       ends_at: credit.expires_at,
       clears: [],
       paused: false,
       usable_now:
         credit.status === 'available' &&
         credit.is_supported_by_plan === true &&
-        credit.reset_type === 'codex_rate_limits' &&
-        manualBlock == null,
+        credit.reset_type === 'codex_rate_limits',
       use_requires_limit: false,
       percent_used: {},
       blocking:
@@ -126,14 +106,28 @@ export function couponInventory(
             ? ['plan_support_unreported']
             : credit.reset_type !== 'codex_rate_limits'
               ? ['unsupported_reset_type']
-              : manualBlock != null
-                ? [manualBlock]
-                : [],
+              : [],
     })),
   };
 }
 
-export function couponClaimMessage(response: LimitResetClaimResponse): string {
+export function couponClaimMessage(
+  response: LimitResetClaimResponse,
+  provider?: LimitResetsResponse['provider'],
+): string {
+  if (
+    provider === 'openai' &&
+    response.result !== 'reset' &&
+    response.result !== 'already_used'
+  ) {
+    // The server only forwards display-safe provider reasons.
+    return (
+      response.reason?.trim() ||
+      (response.result === 'not_limited'
+        ? 'No coupon was used.'
+        : 'The selected coupon is unavailable.')
+    );
+  }
   if (response.result === 'not_limited') {
     return 'No reset was needed. No coupon was used.';
   }

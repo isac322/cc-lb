@@ -273,6 +273,13 @@ describe('reset activity entry availability', () => {
 describe('manual native coupon availability', () => {
   it.each([
     {
+      used: 10,
+      failedRefresh: false,
+      observed: true,
+      coverageUnreported: false,
+      sibling: 'none',
+    },
+    {
       used: 20,
       failedRefresh: false,
       observed: true,
@@ -329,7 +336,7 @@ describe('manual native coupon availability', () => {
       sibling: 'stale',
     },
   ])(
-    'gates manual redemption for $used used, failed refresh $failedRefresh, observed $observed, unknown coverage $coverageUnreported, sibling $sibling',
+    'uses inventory availability for $used used, failed refresh $failedRefresh, observed $observed, unknown coverage $coverageUnreported, sibling $sibling',
     ({ used, failedRefresh, observed, coverageUnreported, sibling }) => {
       const mutate = vi.fn();
       vi.mocked(useClaimLimitReset).mockReturnValue(idleMutation({ mutate }));
@@ -423,13 +430,10 @@ describe('manual native coupon availability', () => {
         return;
       }
       const useCoupon = screen.getByRole('button', { name: 'Use coupon' });
-      const enabled =
-        used > 20 && observed && !failedRefresh && !coverageUnreported;
+      const enabled = !failedRefresh;
       expect((useCoupon as HTMLButtonElement).disabled).toBe(!enabled);
       if (!enabled) fireEvent.click(useCoupon);
       expect(mutate).not.toHaveBeenCalled();
-      if (used === 20)
-        expect(screen.getByText(/less than 80% remaining/)).toBeDefined();
       if (failedRefresh) {
         expect(
           screen.getByRole('dialog', { name: 'Use a reset coupon?' }),
@@ -438,9 +442,7 @@ describe('manual native coupon availability', () => {
         expect(screen.queryByText(/21% used/)).toBeNull();
       }
       if (coverageUnreported) {
-        expect(
-          screen.getByText(/Covered allowances could not be confirmed/),
-        ).toBeDefined();
+        expect(screen.queryByText('Weekly')).toBeNull();
         expect(
           screen.queryByText(/not supported by the current plan/),
         ).toBeNull();

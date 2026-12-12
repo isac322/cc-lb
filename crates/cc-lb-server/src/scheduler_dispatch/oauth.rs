@@ -879,6 +879,8 @@ impl SchedulerDispatch {
         {
             FetchOutcome::Response(response) => response,
             FetchOutcome::Network => {
+                self.refresh_openai_reset_inventory_without_usage(&upstream, &fence)
+                    .await;
                 return Ok(OAuthUsagePollObservation::NetworkFailure {
                     observed_at_unix_secs,
                 });
@@ -898,6 +900,8 @@ impl SchedulerDispatch {
                         retry_response
                     }
                     FetchOutcome::Network => {
+                        self.refresh_openai_reset_inventory_without_usage(&upstream, &fence)
+                            .await;
                         return Ok(OAuthUsagePollObservation::NetworkFailure {
                             observed_at_unix_secs,
                         });
@@ -913,21 +917,31 @@ impl SchedulerDispatch {
             first_response
         };
         let response_received_at_unix_millis = now_unix_millis(&*self.clock);
-        if response.status == http::StatusCode::TOO_MANY_REQUESTS {
-            return Ok(OAuthUsagePollObservation::Throttled {
-                observed_at_unix_secs,
-            });
-        }
         if !response.status.is_success() {
-            return Ok(OAuthUsagePollObservation::StatusFailure {
-                observed_at_unix_secs,
-                status: response.status.as_u16(),
+            if !matches!(
+                response.status,
+                http::StatusCode::UNAUTHORIZED
+                    | http::StatusCode::FORBIDDEN
+                    | http::StatusCode::PROXY_AUTHENTICATION_REQUIRED
+            ) {
+                self.refresh_openai_reset_inventory_without_usage(&upstream, &fence)
+                    .await;
+            }
+            return Ok(if response.status == http::StatusCode::TOO_MANY_REQUESTS {
+                OAuthUsagePollObservation::Throttled {
+                    observed_at_unix_secs,
+                }
+            } else {
+                OAuthUsagePollObservation::StatusFailure {
+                    observed_at_unix_secs,
+                    status: response.status.as_u16(),
+                }
             });
         }
-        let openai_inventory = self
-            .fetch_openai_reset_inventory(&upstream, &fence, &response.body)
-            .await?;
-        self.validate_usage_poll_fence(&upstream, &fence).await?;
+        let is_openai = upstream.kind == UpstreamKind::OpenaiOauth;
+        if !is_openai {
+            self.validate_usage_poll_fence(&upstream, &fence).await?;
+        }
         let observed_at_unix_millis = response_received_at_unix_millis;
         let (mut records, cedar_ember, affected_main_published, raw_updates) = if is_anthropic {
             let (records, cedar_ember) =
@@ -946,7 +960,7 @@ impl SchedulerDispatch {
         } else {
             let bundle = decrypt_bundle(&upstream, self.aead.as_ref())?;
             let (records, affected_main_published, raw_updates) =
-                super::usage::parse_provider_usage_body(
+                match super::usage::parse_provider_usage_body(
                     super::usage::ProviderUsageContext {
                         upstream_id: upstream.id,
                         kind: upstream.kind,
@@ -955,10 +969,21 @@ impl SchedulerDispatch {
                     },
                     &response.body,
                     observed_at_unix_millis,
-                )?;
+                ) {
+                    Ok(parsed) => parsed,
+                    Err(error) => {
+                        self.refresh_openai_reset_inventory_without_usage(&upstream, &fence)
+                            .await;
+                        return Err(error);
+                    }
+                };
             (records, None, affected_main_published, raw_updates)
         };
-        if upstream.kind == UpstreamKind::OpenaiOauth {
+        let openai_inventory = if is_openai {
+            let inventory = self
+                .fetch_openai_reset_inventory(&upstream, &fence, Some(response.body.as_ref()))
+                .await?;
+            self.validate_usage_poll_fence(&upstream, &fence).await?;
             let order = self
                 .subscription_quota_cache
                 .credit_request_order(poll_sequence);
@@ -971,7 +996,10 @@ impl SchedulerDispatch {
                     credits.stamp_request_order(order);
                 }
             }
-        }
+            inventory
+        } else {
+            None
+        };
         self.publish_usage_poll(&upstream, &fence, poll_sequence, &records)
             .await?;
         if let Some(out) = records_out {

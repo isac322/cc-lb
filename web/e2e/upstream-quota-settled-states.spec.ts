@@ -127,6 +127,111 @@ test('settled missing, empty, absent and unobserved data have distinct quiet sta
   await expectNoOverflow(page);
 });
 
+for (const { width, hasUsage } of [
+  { width: 390, hasUsage: false },
+  { width: 1440, hasUsage: true },
+]) {
+  test(`OpenAI can submit the expiring coupon with ${hasUsage ? 'low or stale' : 'missing'} usage at ${width}px`, async ({ page }) => {
+    await page.setViewportSize({ width, height: 900 });
+    const resetAt = NOW + 10 * 3600;
+    const weekly = quotaSnapshot({ window: '7d', utilization: 0.2, resets_at_unix_secs: resetAt });
+    const fixtures = await installQuotaSettledFixtures(page, {
+      provider: 'openai',
+      latest: hasUsage ? latestRow([weekly]) : null,
+    });
+    const accountId = 'fixture-openai-account';
+    const sooner = 'coupon-expiring-first';
+    const statusPath = `/admin/v1/upstreams/${ID}/limit-resets`;
+    const reason = 'The selected coupon is not redeemable on this account.';
+    const claims: unknown[] = [];
+
+    await page.route(`**${statusPath}`, (route) => route.fulfill({
+      json: {
+        provider: 'openai',
+        account_id: accountId,
+        organization_id: null,
+        cedar_ember: null,
+        openai: {
+          available_count: 2,
+          manual_redemption: {
+            // Older servers may still send a usage-based gate. It is not authoritative.
+            ...(hasUsage ? { eligible: false, reason: 'below_redemption_threshold' } : {}),
+            windows: hasUsage ? [{
+              window: '7d',
+              used_percent: 20,
+              resets_at_unix_secs: resetAt,
+              duration_seconds: 7 * 86400,
+            }] : [],
+          },
+          credits: [
+            { id: 'coupon-expiring-later', expiresInSecs: 14 * 86400 },
+            { id: sooner, expiresInSecs: 13 * 3600 },
+          ].map(({ id, expiresInSecs }) => ({
+            id,
+            reset_type: 'codex_rate_limits',
+            status: 'available',
+            is_supported_by_plan: true,
+            granted_at: null,
+            expires_at: new Date((NOW + expiresInSecs) * 1000).toISOString(),
+            title: null,
+            description: null,
+          })),
+        },
+      },
+    }));
+    await page.route(`**${statusPath}/claim`, (route) => {
+      claims.push(route.request().postDataJSON());
+      return route.fulfill({
+        status: 422,
+        json: { error: 'provider_rejected', provider_status: 400, reason },
+      });
+    });
+
+    await openQuota(page);
+    const section = quota(page);
+    if (hasUsage) {
+      await expect(section.getByRole('meter')).toHaveAttribute('aria-valuetext', /^20% used/);
+    } else {
+      await expect(section.getByText(`No subscription quota data for ${NAME}`, { exact: true })).toBeVisible();
+    }
+    const trigger = section.getByRole('button', { name: /^Reset quota\s*2$/ });
+    await expect(section.getByText('Coupon expires in ~13h', { exact: true })).toBeVisible();
+    await expectNoOverflow(page);
+    await trigger.click();
+
+    const dialog = page.getByRole('dialog', { name: 'Use a reset coupon?' });
+    const submit = dialog.getByRole('button', { name: 'Use coupon' });
+    const guidance = dialog.getByRole('group', { name: 'Coupon guidance' });
+    await expect(dialog.getByText('Selected coupon expires', { exact: true })).toBeVisible();
+    await expect(guidance.getByRole('status')).toContainText('Check coupon expiry');
+    await expect(submit).toBeEnabled();
+    expect(claims).toHaveLength(0);
+
+    if (hasUsage) {
+      await fixtures.poll(latestRow([{
+        ...weekly, state: 'stale', observed_at_unix_millis: (NOW - 600) * 1000, age_secs: 600,
+      }]));
+      await expect(page.getByTestId('quota-freshness')).toContainText('Stale:');
+      await expect(submit).toBeEnabled();
+    }
+
+    await submit.click();
+    const rejection = dialog.getByRole('status').filter({ hasText: 'OpenAI rejected the reset' });
+    await expect(rejection.getByText(reason, { exact: true })).toBeVisible();
+    await expect(dialog).toBeInViewport({ ratio: 1 });
+    expect(await dialog.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
+
+    await fixtures.poll(null);
+    await expect(rejection.getByText(reason, { exact: true })).toBeVisible();
+    expect(claims).toEqual([{
+      account_id: accountId,
+      organization_id: null,
+      grant_id: sooner,
+      request_id: expect.any(String),
+    }]);
+  });
+}
+
 test('raw-only rows survive empty and all-absent windows with quiet missing or expired resets', async ({ page }) => {
   const fixtures = await installQuotaSettledFixtures(page, { latest: latestRow([], [rawMeter({ reset_time_unix_secs: null })]) });
   await openQuota(page);

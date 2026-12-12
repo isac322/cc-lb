@@ -432,8 +432,6 @@ function openAIStatus(
       available_count: 2,
       applicable_available_count: null,
       manual_redemption: {
-        eligible: true,
-        reason: null,
         windows: [
           {
             window: '5h',
@@ -614,6 +612,24 @@ describe('reset completion and quota refresh copy', () => {
     ).toContain('No coupon was used');
     expect(data.openai?.available_count).toBe(2);
   });
+
+  it.each([
+    ['not_limited', 'No coupon was used.'],
+    ['unavailable', 'The selected coupon is unavailable.'],
+  ] as const)(
+    'shows an OpenAI %s reason when available',
+    (result, fallback) => {
+      expect(couponClaimMessage({ ...response, result }, 'openai')).toBe(
+        fallback,
+      );
+      expect(
+        couponClaimMessage(
+          { ...response, result, reason: 'No reset credits remain.' },
+          'openai',
+        ),
+      ).toBe('No reset credits remain.');
+    },
+  );
 });
 
 describe('coupon type groups', () => {
@@ -928,15 +944,15 @@ describe('expected quota effects', () => {
   });
 });
 
-describe('manual OpenAI redemption', () => {
-  it.each([0, 19.999, 20, 20.001, 100])(
-    'uses strict >20%% used eligibility at %s',
+describe('OpenAI covered window observations', () => {
+  it.each([0, 19.999, 20, null])(
+    'offers an available supported credit with %s observed usage',
     (used) => {
       const status = openAIStatus();
       if (!status.openai) throw new Error('Missing native fixture');
       status.openai.manual_redemption = {
-        eligible: used > 20,
-        reason: used > 20 ? null : 'below_redemption_threshold',
+        eligible: false,
+        reason: 'below_redemption_threshold',
         windows: [
           {
             window: '7d',
@@ -947,32 +963,18 @@ describe('manual OpenAI redemption', () => {
         ],
       };
       const coupon = couponInventory(status)?.grants[0];
-      expect(coupon?.usable_now).toBe(used > 20);
-      expect(coupon?.blocking).toEqual(
-        used > 20 ? [] : ['manual_usage_not_needed'],
-      );
+      expect(coupon?.usable_now).toBe(true);
+      expect(coupon?.blocking).toEqual([]);
     },
   );
 
-  it('does not promote cached credit availability without a manual eligibility observation', () => {
+  it('offers an available supported credit without a covered window observation', () => {
     const status = openAIStatus();
     if (!status.openai) throw new Error('Missing native fixture');
     delete status.openai.manual_redemption;
     const coupon = couponInventory(status)?.grants[0];
-    expect(coupon?.resets_left).toBe(1);
-    expect(coupon?.usable_now).toBe(false);
-    expect(coupon?.blocking).toEqual(['manual_usage_unknown']);
-  });
-
-  it('allows a qualifying covered allowance despite an unknown sibling and preserves backend denials', () => {
-    const status = openAIStatus();
-    if (!status.openai?.manual_redemption)
-      throw new Error('Missing native fixture');
-    status.openai.manual_redemption.windows[1].used_percent = null;
-    expect(couponInventory(status)?.grants[0].usable_now).toBe(true);
-    status.openai.manual_redemption.windows[1].used_percent = 60;
-    status.openai.manual_redemption.eligible = false;
-    expect(couponInventory(status)?.grants[0].usable_now).toBe(false);
+    expect(coupon?.usable_now).toBe(true);
+    expect(coupon?.blocking).toEqual([]);
   });
 
   it('preserves a zero-usage covered allowance and its actual reset time', () => {
@@ -1003,8 +1005,6 @@ describe('manual OpenAI redemption', () => {
     const status = openAIStatus();
     if (!status.openai) throw new Error('Missing native fixture');
     status.openai.manual_redemption = {
-      eligible: false,
-      reason: 'below_redemption_threshold',
       windows: [
         {
           window: 'monthly',
@@ -1016,7 +1016,7 @@ describe('manual OpenAI redemption', () => {
     };
     const coupon = couponInventory(status)?.grants[0];
     if (!coupon) throw new Error('Missing native credit');
-    expect(coupon.usable_now).toBe(false);
+    expect(coupon.usable_now).toBe(true);
     expect(
       presentCouponEffects(coupon, [], {
         ...FRESH,
@@ -1036,7 +1036,7 @@ describe('manual OpenAI redemption', () => {
     ).toEqual([]);
   });
 
-  it('preserves provider plan support while failing closed on unknown local coverage', () => {
+  it('does not turn a historical missing-coverage reason into a provider denial or invent effects', () => {
     const status = openAIStatus();
     if (!status.openai) throw new Error('Missing native fixture');
     status.openai.manual_redemption = {
@@ -1045,8 +1045,10 @@ describe('manual OpenAI redemption', () => {
       windows: [],
     };
     const coupon = couponInventory(status)?.grants[0];
-    expect(coupon?.openai_credit?.is_supported_by_plan).toBe(true);
-    expect(coupon?.usable_now).toBe(false);
-    expect(coupon?.blocking).toEqual(['coverage_unreported']);
+    if (!coupon) throw new Error('Missing native credit');
+    expect(coupon.usable_now).toBe(true);
+    expect(
+      presentCouponEffects(coupon, [], { ...FRESH, provider: 'openai' }).rows,
+    ).toEqual([]);
   });
 });

@@ -67,10 +67,7 @@ export function UpstreamCouponTrigger({
   const breakdown = inventory?.groups
     .map((group) => `${group.label}: ${group.resets}`)
     .join(' · ');
-  const activeNudge =
-    nudge && (nudge.kind === 'expiry' || nudge.expiresSoonAt != null)
-      ? nudge
-      : null;
+  const activeNudge = nudge?.kind === 'expiry' ? nudge : null;
   const expiresSoon = activeNudge != null;
   const toneClass = expiresSoon
     ? 'border-warn/40 bg-warn/12 px-1.5 py-0.5 text-warn-text hover:bg-warn/20'

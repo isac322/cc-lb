@@ -80,7 +80,7 @@ const OPENAI_FLEET: MockUpstream[] = [
     name: 'bh322yoo',
     kind: 'openai_oauth',
     windows: [
-      { window: '7d', utilization: 0.29, resetsInSecs: 102 * 3600 },
+      { window: '7d', utilization: 0.2, resetsInSecs: 60 * 3600 },
       {
         window: 'overage',
         utilization: 0,
@@ -91,8 +91,8 @@ const OPENAI_FLEET: MockUpstream[] = [
     coupon: {
       provider: 'openai',
       expiresInSecs: 60 * 3600,
-      usedPercent: 29,
-      resetInSecs: 102 * 3600,
+      usedPercent: 20,
+      resetInSecs: 60 * 3600,
       count: 1,
     },
   },
@@ -101,7 +101,7 @@ const OPENAI_FLEET: MockUpstream[] = [
     name: 'urgent-soon',
     kind: 'openai_oauth',
     windows: [
-      { window: '7d', utilization: 0.42, resetsInSecs: 76 * 3600 },
+      { window: '7d', utilization: 0.11, resetsInSecs: 3 * 3600 },
       {
         window: 'overage',
         utilization: 0,
@@ -112,8 +112,8 @@ const OPENAI_FLEET: MockUpstream[] = [
     coupon: {
       provider: 'openai',
       expiresInSecs: 5 * 3600,
-      usedPercent: 42,
-      resetInSecs: 76 * 3600,
+      usedPercent: 11,
+      resetInSecs: 3 * 3600,
       count: 1,
     },
   },
@@ -286,11 +286,6 @@ async function installProviderFixture(
                 openai: {
                   available_count: entry.coupon.count,
                   manual_redemption: {
-                    eligible: entry.coupon.usedPercent > 20,
-                    reason:
-                      entry.coupon.usedPercent > 20
-                        ? null
-                        : 'below_redemption_threshold',
                     windows: [
                       {
                         window: '7d',
@@ -564,15 +559,15 @@ for (const theme of ['dark', 'light'] as const) {
       await expect(isacTrigger).toHaveAttribute('data-expires-soon', 'true');
 
       const bhTrigger = page.getByRole('button', {
-        name: /^Coupons for bh322yoo:/,
+        name: 'Coupons for bh322yoo: 1, Expires before reset',
       });
-      await expect(bhTrigger).toHaveAttribute('data-nudge', 'expiry');
+      // A coupon that expires exactly at the covered reset is at risk even at 20% usage.
       await expect(bhTrigger).toHaveAttribute('data-expires-soon', 'true');
 
       const urgentTrigger = page.getByRole('button', {
-        name: /^Coupons for urgent-soon:/,
+        name: 'Coupons for urgent-soon: 1, Reset expiring soon',
       });
-      await expect(urgentTrigger).toHaveAttribute('data-nudge', 'expiry');
+      // The 24-hour warning still applies when the natural reset comes first.
       await expect(urgentTrigger).toHaveAttribute('data-expires-soon', 'true');
 
       const shuwnTrigger = page.getByRole('button', {
