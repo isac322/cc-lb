@@ -2974,7 +2974,7 @@ fn xai_only_pool_prefers_oauth_over_api_key_when_unobserved() {
 }
 
 #[test]
-fn xai_fresh_exhausted_meter_soft_demotes_without_hard_blocking() {
+fn xai_exhaustion_blocks_single_owners_and_allows_configured_key_fallback() {
     for quotas in [
         vec![
             fresh(WINDOW_XAI_WEEKLY)
@@ -2993,36 +2993,19 @@ fn xai_fresh_exhausted_meter_soft_demotes_without_hard_blocking() {
     ] {
         let exhausted = xai_oauth("xai-exhausted", 1, quotas);
         let key = other_provider("xai-key", 2, UpstreamKind::XaiApiKey);
-        assert!(!subscription_hard_blocked(
-            "grok-4.7", &exhausted, T0_MILLIS
-        ));
-
-        let output = filter_for_model(&[key, exhausted.clone()], "grok-4.7");
-        assert_eq!(output.kept_upstream_ids, vec![exhausted.upstream_id]);
-        assert_eq!(output.reason, SUBSCRIPTION_ALIVE_REASON);
-        let trace = output.subscription_preference.expect("tier trace");
-        assert_eq!(
-            trace.chosen_tier,
-            cc_lb_domain::SubscriptionTier::UnknownProbe
-        );
-        assert_eq!(
-            trace.switch_gate_reason.as_deref(),
-            Some(XAI_SOFT_DEMOTED_REASON)
-        );
-        let cand_trace = candidate_urgency_for(&trace, exhausted.upstream_id);
-        assert_eq!(
-            cand_trace.tier,
-            cc_lb_domain::SubscriptionTier::UnknownProbe
-        );
-        assert_eq!(cand_trace.quota_urgency, 0.0);
-        assert_eq!(cand_trace.quota_urgency_5h, None);
-        assert_eq!(cand_trace.quota_urgency_7d, None);
-        assert_eq!(cand_trace.quota_urgency_combined, None);
+        assert!(subscription_hard_blocked("grok-4.7", &exhausted, T0_MILLIS));
+        let pinned = filter_for_model(std::slice::from_ref(&exhausted), "grok-4.7");
+        assert!(pinned.kept_upstream_ids.is_empty());
+        assert_eq!(pinned.reason, NO_API_KEY_REASON);
+        let key_id = key.upstream_id;
+        let output = filter_for_model(&[key, exhausted], "grok-4.7");
+        assert_eq!(output.kept_upstream_ids, vec![key_id]);
+        assert_eq!(output.reason, API_KEY_FALLBACK_REASON);
     }
 }
 
 #[test]
-fn xai_soft_demoted_loses_to_higher_tiers_even_with_higher_cache_reads() {
+fn xai_exhausted_meter_excludes_even_the_best_cache_hit() {
     let known = xai_oauth(
         "xai-known",
         1,
@@ -3046,9 +3029,9 @@ fn xai_soft_demoted_loses_to_higher_tiers_even_with_higher_cache_reads() {
         ],
     );
     let unknown = xai_oauth("xai-unknown", 3, Vec::new());
-    let soft_demoted = with_live_cache(
+    let exhausted = with_live_cache(
         xai_oauth(
-            "xai-soft-demoted",
+            "xai-exhausted",
             4,
             vec![
                 fresh(WINDOW_XAI_WEEKLY)
@@ -3065,35 +3048,23 @@ fn xai_soft_demoted_loses_to_higher_tiers_even_with_higher_cache_reads() {
     let known_id = known.upstream_id;
     let partial_id = partial.upstream_id;
     let unknown_id = unknown.upstream_id;
-    let soft_demoted_id = soft_demoted.upstream_id;
-    let mut candidates = vec![soft_demoted, known, partial, unknown, key];
-    for (expected_winner, expected_tier, expected_gate) in [
-        (
-            known_id,
-            cc_lb_domain::SubscriptionTier::KnownBase,
-            "formula_winner",
-        ),
-        (
-            partial_id,
-            cc_lb_domain::SubscriptionTier::PartialBase,
-            "formula_winner",
-        ),
-        (
-            unknown_id,
-            cc_lb_domain::SubscriptionTier::UnknownProbe,
-            "formula_winner",
-        ),
-        (
-            soft_demoted_id,
-            cc_lb_domain::SubscriptionTier::UnknownProbe,
-            XAI_SOFT_DEMOTED_REASON,
-        ),
+    let exhausted_id = exhausted.upstream_id;
+    let mut candidates = vec![exhausted, known, partial, unknown, key];
+    for (expected_winner, expected_tier) in [
+        (known_id, cc_lb_domain::SubscriptionTier::KnownBase),
+        (partial_id, cc_lb_domain::SubscriptionTier::PartialBase),
+        (unknown_id, cc_lb_domain::SubscriptionTier::UnknownProbe),
     ] {
         let output = filter_for_model(&candidates, "grok-4.7");
         assert_eq!(output.kept_upstream_ids, vec![expected_winner]);
         let trace = output.subscription_preference.expect("tier trace");
         assert_eq!(trace.chosen_tier, expected_tier);
-        assert_eq!(trace.switch_gate_reason.as_deref(), Some(expected_gate));
+        assert!(
+            trace
+                .candidates
+                .iter()
+                .all(|c| c.upstream_id != exhausted_id)
+        );
         let winner_pos = candidates
             .iter()
             .position(|c| c.upstream_id == expected_winner)
@@ -3103,46 +3074,20 @@ fn xai_soft_demoted_loses_to_higher_tiers_even_with_higher_cache_reads() {
 }
 
 #[test]
-fn xai_stale_exhausted_meter_becomes_non_demoted_unknown_probe() {
-    let soft_demoted = with_live_cache(
-        xai_oauth(
-            "xai-soft-demoted",
-            1,
-            vec![
-                fresh(WINDOW_XAI_WEEKLY)
-                    .util(1.0)
-                    .reset_at(T0_SECS + 3_600)
-                    .build(),
-                absent(WINDOW_XAI_MONTHLY).build(),
-            ],
-        ),
-        100_000,
-    );
-
-    for reset in [Some(T0_SECS + 3_600), Some(T0_SECS - 3_600), None] {
+fn xai_stale_exhaustion_blocks_until_reset_even_when_polling_fails() {
+    for reset in [Some(T0_SECS + 1), Some(T0_SECS), Some(T0_SECS - 1), None] {
         let mut builder = stale(WINDOW_XAI_WEEKLY).util(1.0);
         if let Some(ts) = reset {
             builder = builder.reset_at(ts);
         }
-        let stale_exhausted = xai_oauth(
-            "xai-stale",
-            2,
-            vec![builder.build(), absent(WINDOW_XAI_MONTHLY).build()],
-        );
-        assert!(!subscription_hard_blocked(
-            "grok-4.7",
-            &stale_exhausted,
-            T0_MILLIS
-        ));
-
-        let output = filter_for_model(&[soft_demoted.clone(), stale_exhausted.clone()], "grok-4.7");
-        assert_eq!(output.kept_upstream_ids, vec![stale_exhausted.upstream_id]);
-        let trace = output.subscription_preference.expect("tier trace");
+        let candidate = xai_oauth("xai-stale", 1, vec![builder.build()]);
+        let blocked = reset.is_none_or(|ts| ts > T0_SECS);
         assert_eq!(
-            trace.chosen_tier,
-            cc_lb_domain::SubscriptionTier::UnknownProbe
+            subscription_hard_blocked("grok-4.7", &candidate, T0_MILLIS),
+            blocked
         );
-        assert_eq!(trace.switch_gate_reason.as_deref(), Some("formula_winner"));
+        let output = filter_for_model(&[candidate], "grok-4.7");
+        assert_eq!(output.kept_upstream_ids.is_empty(), blocked);
     }
 }
 

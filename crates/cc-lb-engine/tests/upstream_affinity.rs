@@ -6342,6 +6342,116 @@ fn sub_pref_principal_view() -> Arc<cc_lb_control::api_keys::principal_view::Pri
 }
 
 #[tokio::test]
+async fn xai_exhaustion_blocks_owned_continuations_and_moves_new_requests() {
+    let owner = Uuid::from_u128(20);
+    let peer = Uuid::from_u128(30);
+    let store = Arc::new(MemoryAffinityStore::default());
+    store.insert(
+        UpstreamAffinityKey {
+            provider: "xai".to_owned(),
+            ..ws1296_openai_key("resp-owned")
+        },
+        owner,
+    );
+    let quota = Arc::new(QaSubscriptionQuotaCache::default());
+    let observe = |id, utilization| {
+        let mut sample = QaSubscriptionQuotaCache::snapshot_with_utilization(
+            "xai_weekly",
+            utilization,
+            "allowed",
+            86400,
+        );
+        sample.status = None;
+        quota.snapshots.lock().unwrap().insert(id, vec![sample]);
+    };
+    observe(peer, 0.01);
+    let oauth = |id, name| {
+        let mut record = upstream_record(id, name, true);
+        record.kind = UpstreamKind::XaiOauth;
+        record
+    };
+    let authn = TestAuthn::with_principal_view(TestState::default(), sub_pref_principal_view());
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(authn.clone()))
+        .principal_view(authn.principal_view.clone())
+        .subscription_quota_cache(quota.clone())
+        .subscription_quota_routing_max_staleness_secs(60)
+        .upstream_records(vec![oauth(owner, "xai-owner"), oauth(peer, "xai-peer")])
+        .build();
+    let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(json!({
+        "id": "resp-next", "status": "completed", "output": []
+    })));
+    let proxy = Lifecycle::new_with_dynamic_view(
+        authn.authn,
+        Arc::new(DynamicViewHolder::new(view)),
+        dispatch.clone(),
+        LifecycleConfig::default(),
+        Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS)),
+    )
+    .with_upstream_affinity_store(store);
+    let request = |body| provider_request(cc_lb_domain::Provider::Xai, "/v1/responses", body);
+    let continuation = json!({
+        "model": "grok-4.7-build-fast", "input": "next", "previous_response_id": "resp-owned"
+    });
+    let new_turn = json!({"model": "grok-4.7-build-fast", "input": "start"});
+    let mut ws_turn = continuation.clone();
+    ws_turn["type"] = json!("response.create");
+    for (utilization, body, expected) in [
+        (0.99, continuation.clone(), StatusCode::OK),
+        (1.0, continuation.clone(), StatusCode::CONFLICT),
+        (1.0, new_turn.clone(), StatusCode::OK),
+        (0.01, continuation.clone(), StatusCode::OK),
+    ] {
+        observe(owner, utilization);
+        let response = handle_authenticated(&proxy, request(body)).await.unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "owner utilization {utilization}"
+        );
+        response.into_body().collect().await.unwrap();
+    }
+    assert_eq!(
+        dispatch.captured_requests(),
+        vec![
+            (
+                "http://xai-owner.local/v1/responses".to_owned(),
+                continuation.clone()
+            ),
+            ("http://xai-peer.local/v1/responses".to_owned(), new_turn),
+            (
+                "http://xai-owner.local/v1/responses".to_owned(),
+                continuation
+            ),
+        ]
+    );
+
+    observe(owner, 1.0);
+    observe(peer, 1.0);
+    let unavailable = handle_authenticated(
+        &proxy,
+        request(json!({
+            "model": "grok-4.7-build-fast", "input": "new conversation"
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(dispatch.call_count(), 3);
+
+    observe(peer, 0.01);
+    let mut gateway = ws1296_gateway(proxy)
+        .await
+        .with_provider(Some(cc_lb_domain::Provider::Xai));
+    let error = ws1296_admit(&mut gateway, Bytes::from(ws_turn.to_string()))
+        .await
+        .expect_err("an exhausted response owner cannot serve a WebSocket continuation");
+    assert_eq!(error.status, 409);
+    assert_eq!(error.code, "upstream_affinity_unavailable");
+    gateway.close();
+}
+
+#[tokio::test]
 async fn strip_and_failover_http_quota_exhausted_owner_strips_and_routes_to_healthy_b() {
     let owner_a = Uuid::parse_str("10000000-0000-0000-0000-000000000401").unwrap();
     let fallback_b = Uuid::parse_str("10000000-0000-0000-0000-000000000402").unwrap();

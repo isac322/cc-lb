@@ -1925,19 +1925,16 @@ async fn xai_poll_publishes_to_cache_and_drives_subscription_preference_routing(
         cc_lb_domain::SubscriptionTier::KnownBase
     );
 
-    // Exhausted OAuth soft-demotes, stays ahead of xai_api_key fallback.
+    let pinned = filter
+        .filter(&ctx, &principal, std::slice::from_ref(&exhausted_candidate))
+        .unwrap();
+    assert!(pinned.kept_upstream_ids.is_empty());
+
+    let key_id = api_key_candidate.upstream_id;
     let fallback_out = filter
         .filter(&ctx, &principal, &[exhausted_candidate, api_key_candidate])
         .unwrap();
-    assert_eq!(fallback_out.kept_upstream_ids, vec![exhausted.id]);
-    let trace = fallback_out.subscription_preference.unwrap();
-    assert_eq!(
-        trace.chosen_tier,
-        cc_lb_domain::SubscriptionTier::UnknownProbe
-    );
-    assert_eq!(
-        trace.switch_gate_reason.as_deref(),
-        Some("xai_subscription_meter_exhausted_soft_demoted")
-    );
+    assert_eq!(fallback_out.kept_upstream_ids, vec![key_id]);
+    assert!(fallback_out.subscription_preference.is_none());
     server.abort();
 }
