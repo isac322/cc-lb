@@ -178,13 +178,16 @@ test('renders empty states cleanly when federation is unconfigured', () => {
   renderPage();
 
   expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
-  expect(screen.getByText('No mapping rules')).toBeDefined();
-  expect(
-    screen.getByText('No federated external identities yet'),
-  ).toBeDefined();
+  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
   expect(
     screen.getByText('No federated signing keys minted yet'),
   ).toBeDefined();
+  // Can still add an issuer or return to issuer setup from the rail when 0 issuers exist
+  expect(screen.getByRole('button', { name: 'Add issuer' })).toBeDefined();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Issuer setup (0 configured)' }),
+  );
+  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
 });
 
 test('renders populated federation tables and submits create issuer modal', async () => {
@@ -306,6 +309,9 @@ test('handles signing key rotate and retire confirmation dialogs and 409 conflic
 
   renderPage();
 
+  // Open Signing keys pane from left rail
+  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
+
   // Rotate signing key dialog
   fireEvent.click(screen.getByRole('button', { name: 'Rotate signing key' }));
   fireEvent.click(screen.getByRole('button', { name: 'Rotate key' }));
@@ -321,7 +327,8 @@ test('handles signing key rotate and retire confirmation dialogs and 409 conflic
     expect(retireMutateAsync).toHaveBeenCalledWith('fed-old'),
   );
 
-  // 409 conflict on editing issuer shows banner
+  // Switch back to Google issuer and trigger 409 conflict on editing issuer
+  fireEvent.click(screen.getByRole('button', { name: /Google/i }));
   fireEvent.click(screen.getByRole('button', { name: 'Edit' }));
   fireEvent.click(screen.getByRole('button', { name: 'Save issuer' }));
   await waitFor(() => {
@@ -397,8 +404,7 @@ test('editing an existing rule omits unexposed exact_claims, allowed_upstreams, 
 
   renderPage();
 
-  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
-  fireEvent.click(editButtons[1] as HTMLElement);
+  fireEvent.click(screen.getByRole('button', { name: 'Edit Engineering JIT' }));
   fireEvent.click(screen.getByRole('button', { name: 'Save rule' }));
 
   await waitFor(() => expect(updateRuleMutateAsync).toHaveBeenCalledTimes(1));
@@ -651,12 +657,13 @@ test('round-trips discrete group and audience matchers without patching untouche
   } as never);
 
   renderPage();
-  expect(screen.getByText(/aud:\[cc-lb\]/)).toBeDefined();
+  expect(screen.getByTitle('aud=cc-lb')).toBeDefined();
 
   // 1. Clicking the "groups any" label does NOT trigger a remove-group button,
   //    and renaming without touching groups_any omits groups_any from PATCH body.
-  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
-  fireEvent.click(editButtons[1] as HTMLElement);
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Edit Original DN Rule' }),
+  );
   fireEvent.click(screen.getByText('groups any'));
   expect(screen.getByLabelText(`Remove group ${dnGroup}`)).toBeDefined();
   expect(
@@ -675,7 +682,7 @@ test('round-trips discrete group and audience matchers without patching untouche
 
   // 2. Add a group containing commas via the discrete group input -> stored as a single intact element.
   fireEvent.click(
-    screen.getAllByRole('button', { name: 'Edit' })[1] as HTMLElement,
+    screen.getByRole('button', { name: 'Edit Original DN Rule' }),
   );
   fireEvent.change(
     screen.getByPlaceholderText('CN=Engineering,OU=Groups,DC=example,DC=com'),
@@ -714,6 +721,7 @@ test('distinguishes signing-key load failure from empty key list and hides rotat
   } as never);
 
   renderPage();
+  fireEvent.click(screen.getByRole('button', { name: /Signing keys/i }));
 
   expect(screen.getByText('Failed to load signing keys')).toBeDefined();
   expect(screen.queryByText('Mint signing key')).toBeNull();
@@ -974,14 +982,8 @@ test('suppresses Empty/zero claims on error or paused pending state, keeps unfil
   const user = userEvent.setup();
   renderPage();
 
-  // Filter rules to Google only (filtered response has 1 rule)
-  await user.click(
-    screen.getByRole('combobox', { name: 'Filter rules by issuer' }),
-  );
-  await user.click(await screen.findByRole('option', { name: 'Google' }));
-  await waitFor(() => {
-    expect(screen.queryByText('Okta Rule')).toBeNull();
-  });
+  // First issuer (Google) is selected by default, scoping out Okta Rule
+  expect(screen.queryByText('Okta Rule')).toBeNull();
 
   // Switch to Automated setup -> Live state still reports unfiltered 2 rules.
   await user.click(screen.getByRole('tab', { name: 'Automated setup' }));
@@ -1384,7 +1386,7 @@ test('explicit_principal mapping rule target links to the principal detail page 
   ).toBeDefined();
   expect(
     screen.getByText(
-      'Identities appear automatically after a user signs in via a jit_human rule. Fixed explicit_principal mappings are shown in Mapping rules above.',
+      'Identities appear automatically after a user signs in via a jit_human rule for this issuer. Fixed explicit_principal mappings are shown in Mapping rules above.',
     ),
   ).toBeDefined();
 });
@@ -1630,19 +1632,67 @@ test('keeps issuer filter accessible when filtered issuer has zero rules and let
 
   renderPage();
   const user = userEvent.setup();
-  const filterCombo = screen.getByRole('combobox', {
-    name: 'Filter rules by issuer',
-  });
-  await user.click(filterCombo);
-  await user.click(await screen.findByRole('option', { name: 'Issuer Empty' }));
 
+  // Selecting an issuer with zero rules shows its scoped empty state with a single Add rule CTA
+  await user.click(screen.getByRole('button', { name: /Issuer Empty/i }));
   expect(screen.getByText('No mapping rules for this issuer')).toBeDefined();
-  expect(
-    screen.getByRole('combobox', { name: 'Filter rules by issuer' }),
-  ).toBeDefined();
+  expect(screen.getAllByRole('button', { name: 'Add rule' })).toHaveLength(1);
 
-  await user.click(screen.getByRole('button', { name: 'Show all issuers' }));
+  // Switching back to Issuer Alpha shows its rule again
+  await user.click(screen.getByRole('button', { name: /Issuer Alpha/i }));
   expect(screen.getByText('alpha-rule')).toBeDefined();
+});
+
+test('surfaces unmatched external identities in the rail so orphan bindings remain unlinkable', async () => {
+  const unlinkMutateAsync = vi.fn().mockResolvedValue({});
+  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
+    mutateAsync: unlinkMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationIdentities).mockReturnValue(
+    successQuery({
+      identities: [
+        {
+          id: 'feid_orphan',
+          authority: 'https://deleted-idp.example.com',
+          subject: 'sub-orphan-1',
+          email_snapshot: 'alice@example.com',
+          principal_id: '00000000-0000-4000-8000-000000000001',
+          last_seen_unix_secs: 1700000000,
+          created_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  await user.click(
+    screen.getByRole('button', { name: /Unmatched identities/i }),
+  );
+  expect(screen.getByText('https://deleted-idp.example.com')).toBeDefined();
+  await user.click(screen.getByRole('button', { name: 'Unlink alice' }));
+  await user.click(screen.getByRole('button', { name: 'Unlink' }));
+  await waitFor(() =>
+    expect(unlinkMutateAsync).toHaveBeenCalledWith('feid_orphan'),
+  );
 });
 
 test('rule modal allows editing exact_claims, allowed_upstreams, default_limits, guides empty principals, and disables inputs while pending', async () => {
@@ -1713,8 +1763,7 @@ test('rule modal allows editing exact_claims, allowed_upstreams, default_limits,
 
   renderPage();
   const user = userEvent.setup();
-  const editButtons = screen.getAllByRole('button', { name: 'Edit' });
-  await user.click(editButtons[1] as HTMLElement);
+  await user.click(screen.getByRole('button', { name: 'Edit Editable JIT' }));
 
   // Expand Advanced claims & JIT defaults and edit exact_claims, allowed_upstreams, default_limits.
   await user.click(screen.getByText('Advanced claims & JIT defaults'));
