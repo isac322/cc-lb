@@ -7,6 +7,7 @@ import {
   createFileRoute,
   Link,
   stripSearchParams,
+  useLocation,
   useNavigate,
 } from '@tanstack/react-router';
 import {
@@ -1171,19 +1172,14 @@ function PolicyAndOverridesCard({
   const shapeChain = usePluginChain(principal.id, 'shape');
   const registry = usePluginRegistry();
   const terminalStrategy = useRouterTerminalStrategy(principal.id);
-  const currentPrincipalId = principal.id;
+  const locationHash = useLocation({ select: (loc) => loc.hash });
 
   useEffect(() => {
-    if (!currentPrincipalId || typeof window === 'undefined') return;
-    const syncHash = () => {
-      if (window.location.hash === `#${PRINCIPAL_ROUTER_ANCHOR}`) {
-        setPolicyDrawerOpen(true);
-      }
-    };
-    syncHash();
-    window.addEventListener('hashchange', syncHash);
-    return () => window.removeEventListener('hashchange', syncHash);
-  }, [currentPrincipalId]);
+    const normalized = locationHash.replace(/^#/, '');
+    if (normalized === PRINCIPAL_ROUTER_ANCHOR) {
+      setPolicyDrawerOpen(true);
+    }
+  }, [locationHash]);
 
   const routingLoading =
     (routerChain.isLoading && routerChain.data === undefined) ||
@@ -1459,29 +1455,45 @@ function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
 }
 
 function AccessCard({ principal }: { principal: Principal }) {
+  const locationHash = useLocation({ select: (loc) => loc.hash });
+  const hasModels = principal.allowed_models.length > 0;
+  const hasUpstreams = principal.allowed_upstreams.length > 0;
+  const hasLimits = principal.default_limits.length > 0;
   const [expandedRows, setExpandedRows] = useState<{
     models: boolean;
     upstreams: boolean;
     limits: boolean;
   }>(() => ({
-    models: principal.allowed_models.length > 0,
-    upstreams: principal.allowed_upstreams.length > 0,
+    models: hasModels,
+    upstreams: hasUpstreams,
     limits:
-      principal.default_limits.length > 0 ||
-      (typeof window !== 'undefined' &&
-        window.location.hash === `#${PRINCIPAL_LIMITS_ANCHOR}`),
+      hasLimits || locationHash.replace(/^#/, '') === PRINCIPAL_LIMITS_ANCHOR,
   }));
 
+  // Pin any row that becomes non-default after mount so a subsequent refresh
+  // clearing that restriction never unmounts an in-progress draft.
   useEffect(() => {
-    if (typeof window === 'undefined') return;
-    const onHashChange = () => {
-      if (window.location.hash === `#${PRINCIPAL_LIMITS_ANCHOR}`) {
-        setExpandedRows((prev) => ({ ...prev, limits: true }));
+    const hashLimits =
+      locationHash.replace(/^#/, '') === PRINCIPAL_LIMITS_ANCHOR;
+    if (!hasModels && !hasUpstreams && !hasLimits && !hashLimits) return;
+    setExpandedRows((prev) => {
+      const nextModels = prev.models || hasModels;
+      const nextUpstreams = prev.upstreams || hasUpstreams;
+      const nextLimits = prev.limits || hasLimits || hashLimits;
+      if (
+        nextModels === prev.models &&
+        nextUpstreams === prev.upstreams &&
+        nextLimits === prev.limits
+      ) {
+        return prev;
       }
-    };
-    window.addEventListener('hashchange', onHashChange);
-    return () => window.removeEventListener('hashchange', onHashChange);
-  }, []);
+      return {
+        models: nextModels,
+        upstreams: nextUpstreams,
+        limits: nextLimits,
+      };
+    });
+  }, [hasModels, hasUpstreams, hasLimits, locationHash]);
 
   const showModels = principal.allowed_models.length > 0 || expandedRows.models;
   const showUpstreams =

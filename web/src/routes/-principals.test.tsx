@@ -56,6 +56,12 @@ vi.mock('@tanstack/react-router', async () => {
         </a>
       );
     },
+    useLocation: (opts?: { select?: (loc: { hash: string }) => unknown }) => {
+      const loc = {
+        hash: typeof window !== 'undefined' ? window.location.hash : '',
+      };
+      return opts?.select ? opts.select(loc) : loc;
+    },
     useNavigate: () => navigateMock,
   };
 });
