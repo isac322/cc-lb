@@ -341,27 +341,243 @@ function PrincipalSidebarToolbar({
           : null,
   ].filter((x): x is string => x !== null);
 
-        <DetailSection
-          span="full"
-          title={<Skeleton as="span" className="block h-5 w-20" />}
-        >
-          <div className="space-y-5">
-            {Array.from({ length: 2 }).map((_, index) => (
-              <div
-                key={index}
-                className="flex items-center justify-between gap-4"
+  const sortLabel = sort === 'active' ? 'Most active' : 'Name';
+
+  return (
+    <div
+      className="flex flex-col gap-2"
+      data-testid="principal-sidebar-toolbar"
+    >
+      <label className="relative block">
+        <span className="sr-only">Search principals</span>
+        <Search
+          aria-hidden="true"
+          strokeWidth={1.75}
+          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
+        />
+        <input
+          type="search"
+          value={q}
+          placeholder="Search principals"
+          onChange={(e) => onChange({ q: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && q !== '') {
+              e.preventDefault();
+              onChange({ q: '' });
+            }
+          }}
+          className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
+          data-testid="entity-list-search"
+        />
+      </label>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <BasePopover.Root open={filterOpen} onOpenChange={setFilterOpen}>
+            <BasePopover.Trigger
+              type="button"
+              data-testid="principal-filter-trigger"
+              className={cx(
+                buttonClassName(
+                  activeLabels.length > 0 ? 'secondary' : 'ghost',
+                  'sm',
+                ),
+                'h-7 px-2 max-md:h-10',
+              )}
+            >
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              <span>Filter</span>
+            </BasePopover.Trigger>
+            <BasePopover.Portal>
+              <BasePopover.Positioner
+                align="start"
+                sideOffset={6}
+                className="z-50"
               >
-                <div className="flex items-center gap-4 min-w-0 flex-1">
-                  <Skeleton className="h-4 w-28" />
-                  <Skeleton className="h-4 w-2/5" />
-                </div>
-                <Skeleton className="h-7 w-14" />
-              </div>
-            ))}
-          </div>
-        </DetailSection>
-      </DetailSectionGrid>
-    </DetailPane>
+                <BasePopover.Popup
+                  data-testid="principal-filter-popover"
+                  className="glass-strong w-64 rounded-md p-2.5 shadow-overlay outline-none"
+                >
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Status
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'All statuses' },
+                          {
+                            id: 'disabled',
+                            label:
+                              disabledCount > 0
+                                ? `Disabled only (${disabledCount})`
+                                : 'Disabled only',
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', status: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            status === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {status === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="border-t border-row pt-2">
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Kind
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'Any kind' },
+                          { id: 'human', label: 'Human' },
+                          { id: 'machine', label: 'Machine' },
+                          { id: 'admin', label: 'Admin' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', kind: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            kind === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {kind === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="border-t border-row pt-2">
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Policy
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'Any policy' },
+                          { id: 'restricted', label: 'Restricted access' },
+                          { id: 'keepalive', label: 'Keepalive active' },
+                          { id: 'compat', label: 'OpenAI compat overrides' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', policy: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            policy === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {policy === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </BasePopover.Popup>
+              </BasePopover.Positioner>
+            </BasePopover.Portal>
+          </BasePopover.Root>
+
+          {activeLabels.length > 0 ? (
+            <span
+              data-testid="principal-active-filter-pill"
+              className="inline-flex h-6 max-w-[9.5rem] items-center gap-1 rounded-sm border border-accent/40 bg-selected pl-2 pr-1 text-caption text-text"
+              title={activeLabels.join(' · ')}
+            >
+              <span className="truncate">{activeLabels.join(' · ')}</span>
+              <button
+                type="button"
+                aria-label="Clear active filters"
+                onClick={onClearFacets}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            </span>
+          ) : null}
+        </div>
+
+        <BasePopover.Root open={sortOpen} onOpenChange={setSortOpen}>
+          <BasePopover.Trigger
+            type="button"
+            data-testid="principal-sort-trigger"
+            className={cx(
+              buttonClassName('ghost', 'sm'),
+              'h-7 shrink-0 px-2 max-md:h-10',
+            )}
+          >
+            <ArrowUpDown className="size-3.5" aria-hidden="true" />
+            <span className="text-text-muted">
+              Sort: <span className="font-medium text-text">{sortLabel}</span>
+            </span>
+          </BasePopover.Trigger>
+          <BasePopover.Portal>
+            <BasePopover.Positioner align="end" sideOffset={6} className="z-50">
+              <BasePopover.Popup
+                data-testid="principal-sort-popover"
+                className="glass-strong w-44 rounded-md p-1.5 shadow-overlay outline-none"
+              >
+                {(
+                  [
+                    { id: 'name', label: 'Name (A–Z)' },
+                    { id: 'active', label: 'Most active' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onChange({ sort: opt.id });
+                      setSortOpen(false);
+                    }}
+                    className={cx(
+                      'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                      sort === opt.id
+                        ? 'bg-selected font-medium text-text'
+                        : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                    )}
+                  >
+                    <span>{opt.label}</span>
+                    {sort === opt.id ? (
+                      <Check className="size-3.5" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </BasePopover.Popup>
+            </BasePopover.Positioner>
+          </BasePopover.Portal>
+        </BasePopover.Root>
+      </div>
+    </div>
   );
 }
 
@@ -1003,21 +1219,97 @@ function PolicyAndOverridesCard({
           id={PRINCIPAL_ROUTER_ANCHOR}
           className="divide-y divide-border-row border-y border-border-row"
         >
-          <span>Open in Logs</span>
-          <ArrowUpRight className="size-3.5" aria-hidden="true" />
-        </Link>
-      }
-    >
-      <RequestEventsFeed
-        feed={feed}
-        principalNameMap={principalNameMap}
-        providerByUpstream={providerByUpstream}
-        providerScope={providerScope}
-        columns={{ principal: false }}
-        tableContainerClassName={PRINCIPAL_RECENT_REQUESTS_TABLE_SLOT_CLASS}
-        emptyTitle="No recent requests for this principal"
-      />
-    </DetailSection>
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]">
+            <div className="text-label text-text-faint">
+              Routing &amp; shape
+            </div>
+            <div className="col-span-2 row-start-2 min-w-0 text-body-sm text-text sm:col-span-1 sm:col-start-2 sm:row-start-1">
+              {routingSummary}
+            </div>
+            <div className="col-start-2 row-start-1 flex justify-end sm:col-start-3">
+              <Button
+                size="sm"
+                variant="secondary"
+                onClick={() => setPolicyDrawerOpen(true)}
+                data-testid="open-policy-drawer"
+              >
+                Edit policy
+              </Button>
+            </div>
+          </div>
+
+          {supportsOpenaiOauthCompat ? (
+            <div
+              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]"
+              data-testid="openai-oauth-compat-summary-row"
+            >
+              <div className="text-label text-text-faint">
+                OpenAI OAuth compat
+              </div>
+              <div className="col-span-2 row-start-2 flex min-w-0 flex-wrap items-center gap-2 sm:col-span-1 sm:col-start-2 sm:row-start-1">
+                <Badge tone={compatOverrideCount > 0 ? 'accent' : 'neutral'}>
+                  {compatOverrideCount > 0
+                    ? `${compatOverrideCount} override${compatOverrideCount === 1 ? '' : 's'}`
+                    : 'Server defaults'}
+                </Badge>
+                {compatEntries.length > 0 ? (
+                  <span className="truncate font-mono text-data text-text-faint">
+                    {compatEntries
+                      .slice(0, 3)
+                      .map(([k, v]) => `${k}=${String(v)}`)
+                      .join(' · ')}
+                    {compatEntries.length > 3
+                      ? ` · +${compatEntries.length - 3}`
+                      : ''}
+                  </span>
+                ) : (
+                  <span className="text-caption text-text-faint">
+                    Inherited from server config
+                  </span>
+                )}
+              </div>
+              <div className="col-start-2 row-start-1 flex justify-end sm:col-start-3">
+                <Button
+                  size="sm"
+                  variant={compatOverrideCount > 0 ? 'secondary' : 'ghost'}
+                  onClick={() => setCompatDrawerOpen(true)}
+                  data-testid="open-openai-compat-drawer"
+                >
+                  {compatOverrideCount > 0 ? 'Edit overrides' : 'Override'}
+                </Button>
+              </div>
+            </div>
+          ) : null}
+        </div>
+      </DetailSection>
+
+      <Drawer
+        open={policyDrawerOpen}
+        onOpenChange={setPolicyDrawerOpen}
+        width="lg"
+        title="Routing & shaping policy"
+        description={principal.name}
+      >
+        <div
+          className="flex flex-col gap-6 p-4 md:p-5"
+          data-testid="principal-policy-drawer"
+        >
+          <RouterSlotEditor
+            principal={principal}
+            showSubscriptionPreference={showSubscriptionPreference}
+          />
+          <ShapeSlotEditor principalId={principal.id} />
+        </div>
+      </Drawer>
+
+      {supportsOpenaiOauthCompat ? (
+        <OpenaiOauthCompatDrawer
+          principal={principal}
+          open={compatDrawerOpen}
+          onOpenChange={setCompatDrawerOpen}
+        />
+      ) : null}
+    </>
   );
 }
 
@@ -3489,13 +3781,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
         </span>
       }
       action={
-        <Link
-          to="/federation"
-          className={cx(
-            buttonClassName('ghost', 'sm'),
-            'text-accent-text hover:text-accent-text',
-          )}
-        >
+        <Link to="/federation" className={SECTION_LINK_CLASS}>
           <span>Manage in Federation</span>
           <ArrowUpRight className="size-3.5" aria-hidden="true" />
         </Link>
@@ -3506,11 +3792,9 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
           <Skeleton className="h-9" />
           <Skeleton className="h-9" />
         </div>
-      ) : !hasError && targetRules.length === 0 && identities.length === 0 ? (
-        <p className="text-body-sm text-text-muted">
-          No federation rules or linked external identities.
-        </p>
-      ) : (
+      ) : !hasError &&
+        targetRules.length === 0 &&
+        identities.length === 0 ? null : (
         <div className="space-y-4">
           {hasError ? (
             <Notice
@@ -3537,10 +3821,18 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
           ) : null}
 
           {targetRules.length > 0 ? (
-            <div className="space-y-2">
-              <h4 className="text-caption font-medium text-text-muted">
-                Mapping rules
-              </h4>
+            <details
+              open={disabledRuleCount > 0}
+              className="group space-y-2"
+              data-testid="principal-federation-rules"
+            >
+              <summary className="inline-flex cursor-pointer list-none items-center gap-1.5 text-label text-text-muted hover:text-text">
+                <ChevronRight
+                  className="size-3.5 transition-transform group-open:rotate-90"
+                  aria-hidden="true"
+                />
+                <span>Targeting rules ({targetRules.length})</span>
+              </summary>
               <div className="@container glass rounded-md overflow-x-auto">
                 <Table className="@max-2xl:block">
                   <TableHead className="@max-2xl:hidden">

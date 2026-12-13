@@ -105,7 +105,9 @@ describe('PrincipalsActivity cost completeness', () => {
         'text-caption text-text-faint',
       );
       expect(
-        screen.getByText('No recorded activity in this range.'),
+        screen.getByText(
+          /1 other configured provider had no activity in 24h\./,
+        ),
       ).toBeDefined();
     },
   );

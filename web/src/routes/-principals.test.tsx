@@ -21,11 +21,7 @@ import {
   successQuery,
 } from '../lib/test-utils/hook-results';
 import * as requestEventsFeed from '../lib/useRequestEventsFeed';
-import {
-  ApiKeysCard,
-  Route,
-  RouterSlotEditor,
-} from './principals';
+import { ApiKeysCard, Route, RouterSlotEditor } from './principals';
 
 const navigateMock = vi.fn();
 vi.mock('../lib/previewControls', async () => {
@@ -743,7 +739,6 @@ test('principal detail hides keepalive when no allowed upstream can provide it',
     screen.queryByRole('heading', { name: /^Cache keepalive/ }),
   ).toBeNull();
 });
-
 
 test('API key loading keeps the table header and per-column skeleton rows', () => {
   vi.mocked(queries.usePrincipalKeys).mockReturnValue({
