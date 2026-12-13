@@ -36,6 +36,8 @@ export interface EntityListViewConfig<T, F extends string, S extends string> {
   filters: Record<F, (item: T) => boolean>;
   sorts: Record<S, (a: T, b: T) => number>;
   defaultFilter: F;
+  /** Keep the toolbar visible even when the list has fewer than 8 items. */
+  alwaysShowToolbar?: boolean;
 }
 
 export interface EntityListViewResult<T> {
@@ -56,7 +58,9 @@ export function applyEntityListView<T, F extends string, S extends string>(
   view: EntityListView<F, S>,
   config: EntityListViewConfig<T, F, S>,
 ): EntityListViewResult<T> {
-  const toolbar = items.length >= ENTITY_LIST_TOOLBAR_MIN_ITEMS;
+  const toolbar =
+    config.alwaysShowToolbar === true ||
+    items.length >= ENTITY_LIST_TOOLBAR_MIN_ITEMS;
   const needle = toolbar ? view.q.trim().toLowerCase() : '';
   const filter = toolbar ? view.filter : config.defaultFilter;
   const keep = config.filters[filter] ?? config.filters[config.defaultFilter];
@@ -132,6 +136,8 @@ export interface EntityListProps<T, F extends string, S extends string> {
   totalCount: number;
   result: EntityListViewResult<T>;
   toolbar: EntityListToolbarProps<F, S>;
+  /** Optional custom toolbar (e.g. faceted Filter + Sort popovers). */
+  toolbarSlot?: ReactNode;
   getId: (item: T) => string;
   renderRow: (item: T) => EntityListRowContent;
   selectedId: string | undefined;
@@ -250,6 +256,7 @@ export function EntityList<T, F extends string, S extends string>({
   totalCount,
   result,
   toolbar,
+  toolbarSlot,
   getId,
   renderRow,
   selectedId,
@@ -337,7 +344,13 @@ export function EntityList<T, F extends string, S extends string>({
           }
           actions={action}
         />
-        {showToolbar ? <Toolbar noun={noun} toolbar={toolbar} /> : null}
+        {showToolbar ? (
+          toolbarSlot !== undefined ? (
+            toolbarSlot
+          ) : (
+            <Toolbar noun={noun} toolbar={toolbar} />
+          )
+        ) : null}
       </div>
       {showToolbar && narrowed ? (
         <div

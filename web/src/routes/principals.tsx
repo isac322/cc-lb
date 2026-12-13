@@ -12,13 +12,17 @@ import {
 import {
   ArrowDown,
   ArrowUp,
+  ArrowUpDown,
   ArrowUpRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   Copy,
   KeyRound,
   Plus,
+  Search,
+  SlidersHorizontal,
   Trash2,
   Unlink,
   X,
@@ -37,7 +41,10 @@ import {
   LimitsEditor,
   PENDING_INPUT_CLASS,
 } from '../components/principals/LimitsEditor';
-import { OpenaiOauthCompatCard } from '../components/principals/openai-oauth-compat/OpenaiOauthCompatCard';
+import {
+  countOpenaiOauthCompatOverrides,
+  OpenaiOauthCompatDrawer,
+} from '../components/principals/openai-oauth-compat/OpenaiOauthCompatCard';
 import {
   DetailHeader,
   DetailHeaderSkeleton,
@@ -64,6 +71,7 @@ import {
   Hint,
   IconButton,
   INPUT_CLASS,
+  INPUT_SM_CLASS,
   Modal,
   Notice,
   SECTION_LINK_CLASS,
@@ -74,11 +82,6 @@ import {
   ToggleSwitch,
 } from '../components/ui/primitives';
 import { RelativeTime } from '../components/ui/RelativeTime';
-import {
-  FeedLiveStatus,
-  RequestEventsFeed,
-} from '../components/ui/RequestEventsFeed';
-import { RequestEventsTable } from '../components/ui/RequestEventsTable';
 import { Select } from '../components/ui/Select';
 import {
   EmptyValue,
@@ -92,14 +95,8 @@ import { useDesign } from '../designs/registry';
 import { patchJson } from '../lib/api';
 import { summarizeRuleClaims } from '../lib/federationRuleSummary';
 import { formatCount } from '../lib/format';
-import { isGenerationRequestKind } from '../lib/logRows';
 import { useProviderScope } from '../lib/previewControls';
-import {
-  capabilitiesOf,
-  PROVIDER_FAMILIES,
-  providerOf,
-  requestEventKindsForProvider,
-} from '../lib/providers';
+import { capabilitiesOf, providerOf } from '../lib/providers';
 import {
   type ChainSlot,
   type FederationExternalIdentity,
@@ -119,7 +116,6 @@ import {
   usePluginChain,
   usePluginRegistry,
   usePrincipalKeys,
-  usePrincipalNameMap,
   usePrincipals,
   usePrincipalWritePending,
   useReorderChain,
@@ -140,7 +136,6 @@ import {
 import { useSharedTimeRange } from '../lib/timePresets';
 import { undoToast } from '../lib/undoToast';
 import { useCopyButton } from '../lib/useCopyButton';
-import { useRequestEventsFeed } from '../lib/useRequestEventsFeed';
 
 const PRINCIPAL_FILTERS = [
   'all',
@@ -150,14 +145,18 @@ const PRINCIPAL_FILTERS = [
   'machine',
   'admin',
 ] as const;
-const PRINCIPAL_GENERATION_EVENT_KINDS = [
-  ...new Set(
-    PROVIDER_FAMILIES.flatMap((provider) =>
-      requestEventKindsForProvider(provider),
-    ).filter(isGenerationRequestKind),
-  ),
+const PRINCIPAL_STATUS_FILTERS = ['all', 'disabled'] as const;
+const PRINCIPAL_KIND_FILTERS = ['all', 'human', 'machine', 'admin'] as const;
+const PRINCIPAL_POLICY_FILTERS = [
+  'all',
+  'restricted',
+  'keepalive',
+  'compat',
 ] as const;
 type PrincipalFilter = (typeof PRINCIPAL_FILTERS)[number];
+type PrincipalStatusFilter = (typeof PRINCIPAL_STATUS_FILTERS)[number];
+type PrincipalKindFilter = (typeof PRINCIPAL_KIND_FILTERS)[number];
+type PrincipalPolicyFilter = (typeof PRINCIPAL_POLICY_FILTERS)[number];
 // Principal carries no update timestamp, so there is no "Recently updated".
 const PRINCIPAL_SORTS = ['name', 'active'] as const;
 type PrincipalSort = (typeof PRINCIPAL_SORTS)[number];
@@ -167,6 +166,9 @@ const principalSearchSchema = z.object({
   action: z.literal('new').optional(),
   q: z.string().default('').catch(''),
   filter: z.enum(PRINCIPAL_FILTERS).default('all').catch('all'),
+  status: z.enum(PRINCIPAL_STATUS_FILTERS).default('all').catch('all'),
+  kind: z.enum(PRINCIPAL_KIND_FILTERS).default('all').catch('all'),
+  policy: z.enum(PRINCIPAL_POLICY_FILTERS).default('all').catch('all'),
   sort: z.enum(PRINCIPAL_SORTS).default('name').catch('name'),
 });
 
@@ -204,18 +206,17 @@ function principalId(p: Principal): string {
 const PRINCIPAL_VIEW_DEFAULTS = {
   q: '',
   filter: 'all',
+  status: 'all',
+  kind: 'all',
+  policy: 'all',
   sort: 'name',
-} as const satisfies EntityListView<PrincipalFilter, PrincipalSort>;
+} as const;
 
-// The table keeps the one flat surface in an otherwise unboxed section.
-const PRINCIPAL_RECENT_REQUESTS_TABLE_SLOT_CLASS =
-  'glass rounded-md min-h-48 h-96 max-h-[60vh] overflow-auto';
 const PRINCIPAL_KIND_LABEL: Record<Principal['kind'], string> = {
   machine: 'Machine',
   human: 'Human',
   admin: 'Admin',
 };
-const EMPTY_PRINCIPAL_DETAIL_NAME_MAP = new Map<string, string>();
 
 function pluginSupportsSlot(plugin: PluginEntry, slot: ChainSlot): boolean {
   const slots = plugin.supported_slots;
@@ -253,82 +254,17 @@ function PrincipalDetailLoadingShell() {
       <DetailSectionGrid>
         <DetailSection
           span="full"
-          data-testid="cache-keepalive-card"
-          title={<Skeleton as="span" className="block h-5 w-32" />}
-          action={
-            <div className="flex items-center gap-2">
-              <Skeleton className="h-7 w-24" />
-              <Skeleton className="h-7 w-24" />
-              <Skeleton className="h-5 w-9" />
-            </div>
-          }
+          title={<Skeleton as="span" className="block h-5 w-20" />}
+          action={<Skeleton className="h-7 w-40" />}
         >
-          <div className="grid grid-cols-2 gap-y-5 md:grid-cols-4">
+          <div className="grid grid-cols-2 gap-y-5 border-y border-row py-4 @2xl:grid-cols-4">
             {Array.from({ length: 4 }).map((_, index) => (
-              <div key={index} className="flex flex-col gap-1 pr-5">
-                <Skeleton className="h-3 w-24" />
-                <div className="flex h-9 items-center">
-                  <Skeleton className="h-7 w-20" />
-                </div>
+              <div key={index} className="flex flex-col gap-2 pr-5">
+                <Skeleton className="h-3 w-20" />
+                <Skeleton className="h-8 w-24" />
+                <Skeleton className="h-3 w-28" />
               </div>
             ))}
-          </div>
-        </DetailSection>
-        <DetailSection
-          span="full"
-          collapsible
-          defaultOpen={false}
-          data-testid="openai-oauth-compat-card"
-          title={<Skeleton as="span" className="block h-5 w-52" />}
-        >
-          <div className="space-y-3">
-            {Array.from({ length: 4 }).map((_, index) => (
-              <div
-                key={index}
-                className="grid gap-2 md:grid-cols-[minmax(0,1fr)_22rem] md:items-center"
-              >
-                <div className="space-y-1">
-                  <Skeleton className="h-4 w-44" />
-                </div>
-                <Skeleton className="h-9 w-full" />
-              </div>
-            ))}
-          </div>
-        </DetailSection>
-
-        <DetailSection
-          span="full"
-          title={<Skeleton as="span" className="block h-5 w-32" />}
-        >
-          <div className={PRINCIPAL_RECENT_REQUESTS_TABLE_SLOT_CLASS}>
-            <RequestEventsTable
-              events={[]}
-              principalNameMap={EMPTY_PRINCIPAL_DETAIL_NAME_MAP}
-              loading
-              columns={{ principal: false }}
-            />
-          </div>
-        </DetailSection>
-
-        <DetailSection
-          span="full"
-          title={<Skeleton as="span" className="block h-5 w-24" />}
-          action={<Skeleton className="h-7 w-24" />}
-        >
-          <div className="space-y-3">
-            <Skeleton className="h-10" />
-            <Skeleton className="h-10" />
-            <Skeleton className="h-28" />
-          </div>
-        </DetailSection>
-
-        <DetailSection
-          span="full"
-          title={<Skeleton as="span" className="block h-5 w-24" />}
-        >
-          <div className="space-y-2">
-            <Skeleton className="h-14" />
-            <Skeleton className="h-14" />
           </div>
         </DetailSection>
 
@@ -342,6 +278,68 @@ function PrincipalDetailLoadingShell() {
             <Skeleton className="h-9" />
           </div>
         </DetailSection>
+
+        <DetailSection
+          span="full"
+          title={<Skeleton as="span" className="block h-5 w-20" />}
+        >
+          <Skeleton className="h-11 w-full" />
+        </DetailSection>
+
+        <DetailSection
+          span="full"
+          title={<Skeleton as="span" className="block h-5 w-32" />}
+        >
+          <div className="space-y-3">
+            <Skeleton className="h-10" />
+            <Skeleton className="h-10" />
+          </div>
+        </DetailSection>
+      </DetailSectionGrid>
+    </DetailPane>
+  );
+}
+
+function PrincipalSidebarToolbar({
+  q,
+  status,
+  kind,
+  policy,
+  sort,
+  disabledCount,
+  onChange,
+  onClearFacets,
+}: {
+  q: string;
+  status: PrincipalStatusFilter;
+  kind: PrincipalKindFilter;
+  policy: PrincipalPolicyFilter;
+  sort: PrincipalSort;
+  disabledCount: number;
+  onChange: (patch: {
+    q?: string;
+    filter?: PrincipalFilter;
+    status?: PrincipalStatusFilter;
+    kind?: PrincipalKindFilter;
+    policy?: PrincipalPolicyFilter;
+    sort?: PrincipalSort;
+  }) => void;
+  onClearFacets: () => void;
+}) {
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [sortOpen, setSortOpen] = useState(false);
+
+  const activeLabels = [
+    status === 'disabled' ? 'Disabled' : null,
+    kind !== 'all' ? PRINCIPAL_KIND_LABEL[kind] : null,
+    policy === 'restricted'
+      ? 'Restricted'
+      : policy === 'keepalive'
+        ? 'Keepalive'
+        : policy === 'compat'
+          ? 'Compat'
+          : null,
+  ].filter((x): x is string => x !== null);
 
         <DetailSection
           span="full"
@@ -370,9 +368,28 @@ function PrincipalDetailLoadingShell() {
 function PrincipalsPage() {
   const search = Route.useSearch();
   const { selectedId, action } = search;
+  const legacyFilter = search.filter ?? 'all';
+  const searchStatus = search.status ?? 'all';
+  const searchKind = search.kind ?? 'all';
+  const effectiveStatus: PrincipalStatusFilter =
+    searchStatus !== 'all'
+      ? searchStatus
+      : legacyFilter === 'disabled'
+        ? 'disabled'
+        : 'all';
+  const effectiveKind: PrincipalKindFilter =
+    searchKind !== 'all'
+      ? searchKind
+      : legacyFilter === 'human' ||
+          legacyFilter === 'machine' ||
+          legacyFilter === 'admin'
+        ? legacyFilter
+        : 'all';
+  const effectivePolicy: PrincipalPolicyFilter = search.policy ?? 'all';
+
   const view: EntityListView<PrincipalFilter, PrincipalSort> = {
     q: search.q ?? '',
-    filter: search.filter ?? 'all',
+    filter: legacyFilter,
     sort: search.sort ?? 'name',
   };
   const navigate = useNavigate({ from: Route.fullPath });
@@ -403,19 +420,47 @@ function PrincipalsPage() {
   }, [usage.data]);
   const usagePending = usage.data === undefined && usage.isPending;
 
+  const facetMatches = useMemo(
+    () => (p: Principal) => {
+      if (effectiveStatus === 'disabled' && p.enabled) return false;
+      if (legacyFilter === 'enabled' && !p.enabled) return false;
+      if (effectiveKind !== 'all' && p.kind !== effectiveKind) return false;
+      if (
+        effectivePolicy === 'restricted' &&
+        p.allowed_models.length === 0 &&
+        p.allowed_upstreams.length === 0 &&
+        p.default_limits.length === 0
+      ) {
+        return false;
+      }
+      if (effectivePolicy === 'keepalive' && !p.cache_keepalive?.enabled) {
+        return false;
+      }
+      if (
+        effectivePolicy === 'compat' &&
+        countOpenaiOauthCompatOverrides(p.openai_oauth_compat) === 0
+      ) {
+        return false;
+      }
+      return true;
+    },
+    [effectiveStatus, effectiveKind, effectivePolicy, legacyFilter],
+  );
+
   const viewConfig = useMemo<
     EntityListViewConfig<Principal, PrincipalFilter, PrincipalSort>
   >(
     () => ({
       searchText: (p) => [p.name, p.id, PRINCIPAL_KIND_LABEL[p.kind]],
       defaultFilter: 'all',
+      alwaysShowToolbar: true,
       filters: {
-        all: () => true,
-        enabled: (p) => p.enabled,
-        disabled: (p) => !p.enabled,
-        human: (p) => p.kind === 'human',
-        machine: (p) => p.kind === 'machine',
-        admin: (p) => p.kind === 'admin',
+        all: facetMatches,
+        enabled: facetMatches,
+        disabled: facetMatches,
+        human: facetMatches,
+        machine: facetMatches,
+        admin: facetMatches,
       },
       sorts: {
         name: compareNames,
@@ -424,23 +469,44 @@ function PrincipalsPage() {
           compareNames(a, b),
       },
     }),
-    [requestsInRange],
+    [facetMatches, requestsInRange],
   );
-  const listView = useEntityListView(all, view, viewConfig);
+  const rawListView = useEntityListView(all, view, viewConfig);
+  const hasFacetFilter =
+    effectiveStatus !== 'all' ||
+    effectiveKind !== 'all' ||
+    effectivePolicy !== 'all' ||
+    legacyFilter !== 'all';
+  const listView = useMemo(
+    () => ({
+      ...rawListView,
+      narrowed: rawListView.narrowed || hasFacetFilter,
+    }),
+    [rawListView, hasFacetFilter],
+  );
 
   const selected = all.find((p) => p.id === selectedId) ?? null;
+  const currentSearch = {
+    q: view.q,
+    filter: view.filter,
+    status: effectiveStatus,
+    kind: effectiveKind,
+    policy: effectivePolicy,
+    sort: view.sort,
+  };
   // `resetScroll: false`: the router's scroll restoration would otherwise
   // snap the list pane back to its top on every selection, so arrowing to
   // a row below the fold would leave it out of view.
   const select = (id: string | undefined) =>
-    navigate({ search: { selectedId: id, ...view }, resetScroll: false });
-  const changeView = (
-    patch: Partial<EntityListView<PrincipalFilter, PrincipalSort>>,
-  ) =>
+    navigate({
+      search: { selectedId: id, ...currentSearch },
+      resetScroll: false,
+    });
+  const changeView = (patch: Partial<typeof currentSearch>) =>
     navigate({
       replace: true,
       resetScroll: false,
-      search: { selectedId, ...view, ...patch },
+      search: { selectedId, ...currentSearch, ...patch },
     });
 
   useEffect(() => {
@@ -472,7 +538,7 @@ function PrincipalsPage() {
     <div className="h-shell min-h-0 flex w-full max-w-[90rem] mx-auto">
       <EntityList
         className={cx(
-          'w-full shrink-0 border-r border-subtle md:w-[360px] xl:w-[400px]',
+          'w-full shrink-0 border-r border-subtle md:w-[320px] xl:w-[320px]',
           selected ? 'hidden md:flex' : 'flex',
         )}
         title="Principals"
@@ -509,25 +575,60 @@ function PrincipalsPage() {
           filterOptions: PRINCIPAL_FILTER_OPTIONS,
           sortOptions: PRINCIPAL_SORT_OPTIONS,
           onViewChange: changeView,
-          onClear: () => changeView({ q: '', filter: 'all' }),
+          onClear: () =>
+            changeView({
+              q: '',
+              filter: 'all',
+              status: 'all',
+              kind: 'all',
+              policy: 'all',
+            }),
         }}
+        toolbarSlot={
+          <PrincipalSidebarToolbar
+            q={view.q}
+            status={effectiveStatus}
+            kind={effectiveKind}
+            policy={effectivePolicy}
+            sort={view.sort}
+            disabledCount={disabledCount}
+            onChange={changeView}
+            onClearFacets={() =>
+              changeView({
+                filter: 'all',
+                status: 'all',
+                kind: 'all',
+                policy: 'all',
+              })
+            }
+          />
+        }
         getId={principalId}
         renderRow={(p) => {
           const requests = requestsInRange.get(p.id) ?? 0;
+          const isRestricted =
+            p.allowed_models.length > 0 ||
+            p.allowed_upstreams.length > 0 ||
+            p.default_limits.length > 0;
+          const hasCompat =
+            countOpenaiOauthCompatOverrides(p.openai_oauth_compat) > 0;
           const facts = [
             PRINCIPAL_KIND_LABEL[p.kind],
-            p.allowed_models.length > 0
-              ? `${p.allowed_models.length} ${p.allowed_models.length === 1 ? 'model' : 'models'}`
-              : null,
-            p.default_limits.length > 0
-              ? `${p.default_limits.length} ${p.default_limits.length === 1 ? 'limit' : 'limits'}`
-              : null,
+            p.cache_keepalive?.enabled ? 'Keepalive' : null,
+            isRestricted ? 'Restricted' : null,
+            hasCompat ? 'Compat' : null,
           ]
             .filter(Boolean)
             .join(' · ');
           return {
             name: p.name,
             muted: !p.enabled,
+            leading: !p.enabled ? (
+              <span
+                aria-hidden="true"
+                className="size-1.5 shrink-0 rounded-full bg-danger"
+              />
+            ) : undefined,
             title: `${p.name}\n${p.enabled ? '' : 'Disabled · '}${facts}`,
             trailing: usagePending ? (
               <Skeleton as="span" className="inline-block h-3 w-6" />
@@ -542,7 +643,7 @@ function PrincipalsPage() {
             caption: (
               <span className="truncate">
                 {p.enabled ? null : (
-                  <span className="text-text-muted">Disabled · </span>
+                  <span className="text-danger-text">Disabled · </span>
                 )}
                 {facts}
               </span>
@@ -796,82 +897,111 @@ function PrincipalDetail({
         }
       />
 
-      {/* Reading order. Every section spans the full row: measured at half
-          width, Router runs ~150px taller than Shape and API keys is a wide
-          table, so pairing any of them leaves a hole. */}
+      {/* Thin Identity Record order: Usage (U1) → Proxy keys → Access → Policy
+          & overrides (focused drawers) → Cache keepalive → Federation. */}
       <DetailSectionGrid>
-        {/* `contents` keeps the keepalive section itself the grid item. */}
+        {PrincipalsActivity ? (
+          <PrincipalsActivity
+            principalId={principal.id}
+            logsAction={
+              <Link
+                to="/logs"
+                search={{ principal_id: principal.id }}
+                className={SECTION_LINK_CLASS}
+              >
+                <span>Open in Logs</span>
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            }
+          />
+        ) : null}
+        <ApiKeysCard principal={principal} />
+        <AccessCard principal={principal} />
+        <PolicyAndOverridesCard
+          principal={principal}
+          showSubscriptionPreference={supportsSubscriptionPreference}
+          supportsOpenaiOauthCompat={supportsOpenaiOauthCompat}
+        />
         {supportsKeepalive ? (
           <fieldset className="contents" disabled={principalWritePending}>
             <CacheKeepaliveCard principal={principal} />
           </fieldset>
         ) : null}
-        {supportsOpenaiOauthCompat ? (
-          <fieldset className="contents" disabled={principalWritePending}>
-            <OpenaiOauthCompatCard principal={principal} />
-          </fieldset>
-        ) : null}
-        {PrincipalsActivity ? (
-          <PrincipalsActivity principalId={principal.id} />
-        ) : null}
-        <RecentRequestsCard principal={principal} />
-        <RouterSlotEditor
-          principal={principal}
-          showSubscriptionPreference={supportsSubscriptionPreference}
-        />
-        <ShapeSlotEditor principalId={principal.id} />
-        <ApiKeysCard principal={principal} />
         <PrincipalFederationCard principal={principal} />
-        <AccessCard principal={principal} />
       </DetailSectionGrid>
     </DetailPane>
   );
 }
 
-export function RecentRequestsCard({ principal }: { principal: Principal }) {
-  const principalNameMap = usePrincipalNameMap();
-  const { providers: scopedProviders } = useProviderScope();
-  const inventory = useUpstreams();
-  const inventoryRows = inventory.data?.upstreams;
-  const providerByUpstream = useMemo(
-    () =>
-      new Map(
-        (inventoryRows ?? []).map((upstream) => [
-          upstream.id,
-          providerOf(upstream.kind),
-        ]),
-      ),
-    [inventoryRows],
+function PolicyAndOverridesCard({
+  principal,
+  showSubscriptionPreference,
+  supportsOpenaiOauthCompat,
+}: {
+  principal: Principal;
+  showSubscriptionPreference: boolean;
+  supportsOpenaiOauthCompat: boolean;
+}) {
+  const [policyDrawerOpen, setPolicyDrawerOpen] = useState(false);
+  const [compatDrawerOpen, setCompatDrawerOpen] = useState(false);
+  const routerChain = usePluginChain(principal.id, 'router');
+  const shapeChain = usePluginChain(principal.id, 'shape');
+  const registry = usePluginRegistry();
+  const terminalStrategy = useRouterTerminalStrategy(principal.id);
+  const currentPrincipalId = principal.id;
+
+  useEffect(() => {
+    if (
+      currentPrincipalId &&
+      typeof window !== 'undefined' &&
+      window.location.hash === `#${PRINCIPAL_ROUTER_ANCHOR}`
+    ) {
+      setPolicyDrawerOpen(true);
+    }
+  }, [currentPrincipalId]);
+
+  const routerEntries = routerChain.data?.entries ?? [];
+  const shapeEntry = shapeChain.data?.entries[0];
+  const shapePluginName = shapeEntry
+    ? (registry.data?.entries.find(
+        (plugin) => plugin.id === shapeEntry.wasm_registry_id,
+      )?.name ?? shapeEntry.wasm_registry_id)
+    : null;
+  const strategyLabel = terminalStrategy.data?.strategy ?? 'first-pick';
+  const routingSummary = [
+    strategyLabel,
+    routerEntries.length > 0
+      ? `${routerEntries.length} ${routerEntries.length === 1 ? 'filter' : 'filters'}`
+      : 'Default chain',
+    shapePluginName ? `Shape: ${shapePluginName}` : 'Shape: None',
+  ].join(' · ');
+
+  const compatOverrideCount = countOpenaiOauthCompatOverrides(
+    principal.openai_oauth_compat,
   );
-  const providerScope =
-    scopedProviders?.length === 1 ? scopedProviders[0] : undefined;
-  const feed = useRequestEventsFeed({
-    filters: {
-      principal_id: principal.id,
-      event_kind_set: PRINCIPAL_GENERATION_EVENT_KINDS,
-    },
-    mode: 'infinite',
-    initialHistoryLimit: 500,
-    pageSize: 50,
-    maxRetained: 500,
-  });
+  const compatEntries = Object.entries(
+    principal.openai_oauth_compat ?? {},
+  ).filter(([, value]) => value !== undefined);
+
   return (
-    <DetailSection
-      span="full"
-      title={
-        <span className="inline-flex flex-wrap items-center gap-2">
-          <span>Recent requests</span>
-          <FeedLiveStatus feed={feed} />
-        </span>
-      }
-      action={
-        <Link
-          to="/logs"
-          search={{ principal_id: principal.id }}
-          className={cx(
-            buttonClassName('ghost', 'sm'),
-            'text-accent-text hover:text-accent-text',
-          )}
+    <>
+      <DetailSection
+        span="full"
+        title="Policy & overrides"
+        action={
+          <Link
+            to="/plugins"
+            search={{ tab: 'defaults', plugin: undefined, action: undefined }}
+            className={SECTION_LINK_CLASS}
+          >
+            <span>Default chains</span>
+            <ArrowUpRight className="size-3.5" aria-hidden="true" />
+          </Link>
+        }
+      >
+        <div
+          id={PRINCIPAL_ROUTER_ANCHOR}
+          className="divide-y divide-border-row border-y border-border-row"
         >
           <span>Open in Logs</span>
           <ArrowUpRight className="size-3.5" aria-hidden="true" />
@@ -1018,13 +1148,117 @@ function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
 }
 
 function AccessCard({ principal }: { principal: Principal }) {
+  const [expandedRows, setExpandedRows] = useState<{
+    models: boolean;
+    upstreams: boolean;
+    limits: boolean;
+  }>({ models: false, upstreams: false, limits: false });
+
+  const accessPrincipalId = principal.id;
+  useEffect(() => {
+    if (!accessPrincipalId) return;
+    const hash = typeof window !== 'undefined' ? window.location.hash : '';
+    setExpandedRows({
+      models: false,
+      upstreams: false,
+      limits: hash === `#${PRINCIPAL_LIMITS_ANCHOR}`,
+    });
+  }, [accessPrincipalId]);
+
+  const showModels = principal.allowed_models.length > 0 || expandedRows.models;
+  const showUpstreams =
+    principal.allowed_upstreams.length > 0 || expandedRows.upstreams;
+  const showLimits = principal.default_limits.length > 0 || expandedRows.limits;
+  const allUnrestricted = !showModels && !showUpstreams && !showLimits;
+
   return (
     <DetailSection span="full" title="Access">
-      <div className="divide-y divide-border-row border-y border-border-row">
-        <AllowedModelsRow principal={principal} />
-        <AllowedUpstreamsRow principal={principal} />
-        <DefaultLimitsRow principal={principal} />
-      </div>
+      {allUnrestricted ? (
+        <div
+          data-testid="access-unrestricted-summary"
+          className="well flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5"
+        >
+          <span className="text-body-sm text-text-muted">
+            Unrestricted · Any model · All enabled upstreams · No limits
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                setExpandedRows((prev) => ({ ...prev, models: true }))
+              }
+            >
+              Models
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                setExpandedRows((prev) => ({ ...prev, upstreams: true }))
+              }
+            >
+              Upstreams
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() =>
+                setExpandedRows((prev) => ({ ...prev, limits: true }))
+              }
+            >
+              Limits
+            </Button>
+          </div>
+        </div>
+      ) : (
+        <div className="space-y-2">
+          <div className="divide-y divide-border-row border-y border-border-row">
+            {showModels ? <AllowedModelsRow principal={principal} /> : null}
+            {showUpstreams ? (
+              <AllowedUpstreamsRow principal={principal} />
+            ) : null}
+            {showLimits ? <DefaultLimitsRow principal={principal} /> : null}
+          </div>
+          {!showModels || !showUpstreams || !showLimits ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              {!showModels ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setExpandedRows((prev) => ({ ...prev, models: true }))
+                  }
+                >
+                  + Allowed models
+                </Button>
+              ) : null}
+              {!showUpstreams ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setExpandedRows((prev) => ({ ...prev, upstreams: true }))
+                  }
+                >
+                  + Allowed upstreams
+                </Button>
+              ) : null}
+              {!showLimits ? (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    setExpandedRows((prev) => ({ ...prev, limits: true }))
+                  }
+                >
+                  + Default limits
+                </Button>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      )}
     </DetailSection>
   );
 }
@@ -3224,15 +3458,35 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
     });
   };
 
+  const disabledRuleCount = targetRules.filter((rule) => {
+    const issuer = issuerById.get(rule.issuer_id);
+    return !rule.enabled || (issuer !== undefined && !issuer.enabled);
+  }).length;
+
   return (
     <DetailSection
       span="full"
       title="Federation"
       titleAddon={
-        <HelpIcon
-          label="Federation info"
-          text="OIDC mapping rules targeting this principal (explicit_principal) and linked external identities created via jit_human sign-ins."
-        />
+        <span className="inline-flex flex-wrap items-center gap-1.5">
+          <HelpIcon
+            label="Federation info"
+            text="OIDC mapping rules targeting this principal (explicit_principal) and linked external identities created via jit_human sign-ins."
+          />
+          {!isInitialLoading && !hasError ? (
+            <Badge tone="neutral">
+              {targetRules.length} {targetRules.length === 1 ? 'rule' : 'rules'}{' '}
+              · {identities.length}{' '}
+              {identities.length === 1 ? 'identity' : 'identities'}
+            </Badge>
+          ) : null}
+          {disabledRuleCount > 0 ? (
+            <Badge tone="warn">
+              {disabledRuleCount} disabled{' '}
+              {disabledRuleCount === 1 ? 'rule' : 'rules'}
+            </Badge>
+          ) : null}
+        </span>
       }
       action={
         <Link
@@ -3347,7 +3601,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
                   </tbody>
                 </Table>
               </div>
-            </div>
+            </details>
           ) : null}
 
           {identities.length > 0 ? (

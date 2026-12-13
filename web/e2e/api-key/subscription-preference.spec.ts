@@ -178,6 +178,7 @@ async function openPrincipal(
   url.searchParams.set('provider', provider);
   url.searchParams.set('selectedId', principalId);
   await page.goto(url.toString());
+  await page.getByTestId('open-policy-drawer').click();
   await expect(
     page.getByRole('tab', { name: 'Basic', exact: true }),
   ).toHaveAttribute('aria-selected', 'true');

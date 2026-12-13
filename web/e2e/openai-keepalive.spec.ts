@@ -242,7 +242,7 @@ for (const key of ['Enter', 'Space', 'hover']) {
         observed: true,
       }),
     }));
-    await page.goto(`/principals?selectedId=${PRINCIPAL_ID}`);
+    await page.goto(`/logs?principal_id=${PRINCIPAL_ID}`);
     const metric = page.getByRole('button', { name: /^Latency .* show breakdown$/ });
     const breakdown = page.getByText('Latency by responsibility', { exact: true });
     await expect(metric).toBeVisible();

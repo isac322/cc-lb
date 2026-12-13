@@ -98,10 +98,10 @@ describe('PrincipalsActivity cost completeness', () => {
           unpriced_request_count: pricing_completeness === 'unpriced' ? 1 : 0,
         },
       ]);
-      const value = screen.getByText('Est. catalog cost').parentElement;
-      expect(value?.textContent).toContain('—');
-      expect(value?.textContent).not.toContain('$0.0000');
-      expect(screen.getByText(caption).className).toBe(
+      const value = screen.getByTestId('principal-usage-total-cost');
+      expect(value.textContent).toContain('—');
+      expect(value.textContent).not.toContain('$0.0000');
+      expect(screen.getByText(caption).className).toContain(
         'text-caption text-text-faint',
       );
       expect(
@@ -114,16 +114,22 @@ describe('PrincipalsActivity cost completeness', () => {
       { ...bucket, priced_request_count: 1, virtual_cost_micros: 2_500_000 },
       { ...bucket, unpriced_request_count: 1 },
     ]);
-    expect(screen.getByText('$2.5000+')).toBeDefined();
+    expect(screen.getByTestId('principal-usage-total-cost').textContent).toBe(
+      '$2.5000+',
+    );
     expect(screen.getByText('1 unpriced')).toBeDefined();
   });
   it('preserves a known zero and legacy recorded costs', () => {
     const view = usage([{ ...bucket, priced_request_count: 1 }]);
-    expect(screen.getByText('$0.0000')).toBeDefined();
+    expect(screen.getByTestId('principal-usage-total-cost').textContent).toBe(
+      '$0.0000',
+    );
     expect(screen.queryByText('List price unavailable')).toBeNull();
     view.unmount();
     usage([{ ...bucket, virtual_cost_micros: 2_500_000 }]);
-    expect(screen.getByText('$2.5000+')).toBeDefined();
+    expect(screen.getByTestId('principal-usage-total-cost').textContent).toBe(
+      '$2.5000+',
+    );
     expect(screen.getByText('Partly priced')).toBeDefined();
   });
   it.each([
@@ -134,9 +140,31 @@ describe('PrincipalsActivity cost completeness', () => {
     'keeps fully classified zero and empty controls numeric: %j',
     (overrides) => {
       usage([{ ...bucket, input_tokens: 0, ...overrides }]);
-      expect(screen.getByText('$0.0000')).toBeDefined();
+      expect(screen.getByTestId('principal-usage-total-cost').textContent).toBe(
+        '$0.0000',
+      );
       expect(screen.queryByText('Price unknown')).toBeNull();
       expect(screen.queryByText('Partly priced')).toBeNull();
     },
   );
+
+  it('places logsAction immediately to the left of the rightmost time range control without a table', () => {
+    vi.mocked(useUsage).mockReturnValue(
+      usageResult([{ ...bucket, priced_request_count: 1 }]),
+    );
+    const { container } = render(
+      <PrincipalsActivity
+        principalId="principal"
+        logsAction={<a href="/logs?principal_id=principal">Open in Logs</a>}
+      />,
+    );
+    expect(container.querySelector('table')).toBeNull();
+    expect(screen.getByTestId('principal-usage-columns')).toBeDefined();
+    const logsLink = screen.getByRole('link', { name: 'Open in Logs' });
+    const rangeGroup = screen.getByLabelText('Usage time range');
+    expect(
+      logsLink.compareDocumentPosition(rangeGroup) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+  });
 });

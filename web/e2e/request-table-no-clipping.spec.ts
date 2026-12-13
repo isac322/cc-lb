@@ -416,7 +416,6 @@ const ROUTES = [
   { name: 'overview', url: '/' },
   { name: 'provider', url: '/providers/anthropic' },
   { name: 'upstreams', url: '/upstreams', selectFirstOnMobile: 'runbear0001-max' },
-  { name: 'principals', url: '/principals', selectFirstOnMobile: 'QA Principal' },
   { name: 'logs', url: '/logs?event_kind=all' },
 ] as const;
 

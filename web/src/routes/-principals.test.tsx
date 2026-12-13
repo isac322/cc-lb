@@ -23,7 +23,6 @@ import {
 import * as requestEventsFeed from '../lib/useRequestEventsFeed';
 import {
   ApiKeysCard,
-  RecentRequestsCard,
   Route,
   RouterSlotEditor,
 } from './principals';
@@ -408,13 +407,8 @@ test('pending principals keep the mobile list, desktop detail shell, and shared 
   expect(detailPane.contains(detailShell)).toBe(true);
   expect(detailPane?.className).toContain('hidden');
   expect(detailPane?.className).toContain('md:flex');
-  expect(detailShell.querySelectorAll('[data-detail-section]')).toHaveLength(7);
-  // Collapsible Public OpenAI compatibility skeleton starts collapsed.
-  expect(detailShell.querySelectorAll('details')).toHaveLength(1);
-  expect(detailShell.querySelector('details')?.hasAttribute('open')).toBe(
-    false,
-  );
-  expect(detailShell.querySelectorAll('.skeleton').length).toBeGreaterThan(40);
+  expect(detailShell.querySelectorAll('[data-detail-section]')).toHaveLength(4);
+  expect(detailShell.querySelectorAll('.skeleton').length).toBeGreaterThan(15);
 
   loadingView.unmount();
   vi.mocked(queries.usePrincipals).mockReturnValue({
@@ -431,7 +425,7 @@ test('pending principals keep the mobile list, desktop detail shell, and shared 
   }
 });
 
-test('principal detail reads keepalive to access with every section expanded', () => {
+test('principal detail follows thin identity record reading order and opens Policy drawer on demand', () => {
   renderPrincipalDetail();
 
   const pane = screen
@@ -445,18 +439,20 @@ test('principal detail reads keepalive to access with every section expanded', (
       ?.textContent?.trim(),
   );
   expect(sectionTitles).toEqual([
-    'Cache keepaliveOff',
-    'Provider consumption',
-    'Recent requestsLive',
-    'Router',
-    'Shape',
+    'Usage',
     'Proxy keys',
-    'Federation',
     'Access',
+    'Policy & overrides',
+    'Cache keepaliveOff',
+    'Federation',
   ]);
-  // Nothing is folded away: no disclosure, and Shape content renders without
-  // a click.
-  expect(pane.querySelector('details')).toBeNull();
+  // 500-row Recent requests feed is gone; Open in Logs sits in Usage.
+  expect(
+    screen.queryByRole('heading', { name: /^Recent requests/ }),
+  ).toBeNull();
+  expect(screen.getByRole('link', { name: /Open in Logs/ })).toBeDefined();
+  // Policy drawer mounts Router & Shape on demand.
+  fireEvent.click(screen.getByTestId('open-policy-drawer'));
   expect(cardNamed('Shape').getByText('None')).toBeDefined();
 });
 
@@ -522,6 +518,7 @@ for (const provider of ['anthropic', 'openai', 'gemini', 'xai'] as const) {
         }),
       );
       renderPrincipalDetail();
+      fireEvent.click(screen.getByTestId('open-policy-drawer'));
       const toggle = cardNamed('Router').getByRole('switch', {
         name: 'Prefer subscription upstreams',
       }) as HTMLInputElement;
@@ -545,6 +542,7 @@ for (const provider of ['anthropic', 'openai', 'gemini', 'xai'] as const) {
         }),
       );
       renderPrincipalDetail();
+      fireEvent.click(screen.getByTestId('open-policy-drawer'));
       expect(cardNamed('Router').queryByRole('switch')).toBeNull();
     },
   );
@@ -562,6 +560,7 @@ test('xAI OAuth exposes the Router subscription preference even with other provi
     }),
   );
   renderPrincipalDetail();
+  fireEvent.click(screen.getByTestId('open-policy-drawer'));
   const toggle = cardNamed('Router').getByRole('switch', {
     name: 'Prefer subscription upstreams',
   }) as HTMLInputElement;
@@ -593,6 +592,7 @@ test.each<{
       }),
     );
     renderPrincipalDetail(principalFixture({ allowed_upstreams: allowed }));
+    fireEvent.click(screen.getByTestId('open-policy-drawer'));
     expect(cardNamed('Router').queryByRole('switch') !== null).toBe(visible);
   },
 );
@@ -613,6 +613,7 @@ test.each<{ kinds: queries.Upstream['kind'][] | undefined }>([
         : pendingQuery(),
     );
     renderPrincipalDetail();
+    fireEvent.click(screen.getByTestId('open-policy-drawer'));
     expect(cardNamed('Router').queryByRole('switch')).toBeNull();
   },
 );
@@ -628,6 +629,7 @@ test('scope changes preserve the principal-wide saved chain in Advanced', () => 
     idleMutation({ mutate: del }),
   );
   const view = renderPrincipalDetail();
+  fireEvent.click(screen.getByTestId('open-policy-drawer'));
   expect(
     (cardNamed('Router').getByRole('switch') as HTMLInputElement).checked,
   ).toBe(true);
@@ -717,7 +719,7 @@ test.each(['gemini_api_key', 'gemini_oauth'] as const)(
       screen.queryByRole('heading', { name: /^Cache keepalive/ }),
     ).toBeNull();
     expect(
-      screen.getByRole('heading', { name: /^Recent requests/ }),
+      screen.getByRole('heading', { name: /^Policy & overrides/ }),
     ).toBeDefined();
   },
 );
@@ -742,39 +744,6 @@ test('principal detail hides keepalive when no allowed upstream can provide it',
   ).toBeNull();
 });
 
-test('recent requests scope the shared feed and preserve container-fit columns', () => {
-  vi.mocked(requestEventsFeed.useRequestEventsFeed).mockReturnValue(
-    feedState({ loading: true }),
-  );
-
-  renderWithProviders(<RecentRequestsCard principal={principal} />);
-  const requestTable = screen.getByText('Timestamp').closest('table');
-
-  expect(requestEventsFeed.useRequestEventsFeed).toHaveBeenCalledWith({
-    filters: {
-      principal_id: principal.id,
-      event_kind_set: expect.arrayContaining([
-        'messages',
-        'completions',
-        'openai_responses',
-        'chat_completions',
-        'audio',
-        'images',
-        'gemini_generate_content',
-        'gemini_predict',
-      ]),
-    },
-    mode: 'infinite',
-    initialHistoryLimit: 500,
-    pageSize: 50,
-    maxRetained: 500,
-  });
-  expect(requestTable).not.toBeNull();
-  expect(requestTable?.querySelectorAll('tbody tr')).toHaveLength(5);
-  expect(requestTable?.querySelector('thead')?.textContent).not.toContain(
-    'Principal',
-  );
-});
 
 test('API key loading keeps the table header and per-column skeleton rows', () => {
   vi.mocked(queries.usePrincipalKeys).mockReturnValue({
@@ -1410,6 +1379,10 @@ test('isolates allowed-model and default-limit drafts when principal identity ch
   fireEvent.change(cardNamed('Allowed models').getByRole('textbox'), {
     target: { value: 'a-draft' },
   });
+  const expandLimitsBtn = screen.queryByRole('button', {
+    name: '+ Default limits',
+  });
+  if (expandLimitsBtn) fireEvent.click(expandLimitsBtn);
   fireEvent.click(
     cardNamed('Default limits').getByRole('button', { name: 'Edit' }),
   );
@@ -1812,6 +1785,13 @@ test('principal-wide pending writes lock every principal record control without 
   expect(
     screen.getByRole('button', { name: 'Delete' }).hasAttribute('disabled'),
   ).toBe(true);
+  const unrestrictedSummary = screen.queryByTestId(
+    'access-unrestricted-summary',
+  );
+  if (unrestrictedSummary) {
+    fireEvent.click(screen.getByRole('button', { name: 'Models' }));
+    fireEvent.click(screen.getByRole('button', { name: '+ Default limits' }));
+  }
   expect(
     cardNamed('Allowed models')
       .getByRole('button', { name: 'Edit' })
@@ -1822,6 +1802,7 @@ test('principal-wide pending writes lock every principal record control without 
       .getByRole('button', { name: 'Edit' })
       .hasAttribute('disabled'),
   ).toBe(true);
+  fireEvent.click(screen.getByTestId('open-policy-drawer'));
   expect(
     cardNamed('Router')
       .getAllByRole('radio', { hidden: true })
@@ -1837,6 +1818,7 @@ test('principal-wide pending writes lock every principal record control without 
       .filter((radio) => radio.hasAttribute('disabled')),
   ).toHaveLength(1);
   expect(screen.queryByText('Updating strategy...')).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'Close' }));
 
   vi.mocked(queries.usePrincipalWritePending).mockReturnValue(0);
   view.rerender(withProviders(<Component />));
@@ -2488,7 +2470,7 @@ test('Federation section displays explicit_principal rules targeting this princi
   renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
   const card = cardNamed('Federation');
 
-  expect(card.getByText('Mapping rules')).toBeDefined();
+  expect(card.getByText('Targeting rules (1)')).toBeDefined();
   expect(card.getByText('app-worker-rule')).toBeDefined();
   expect(card.getByText('rule-app')).toBeDefined();
   expect(card.getByText('gke-demo')).toBeDefined();
@@ -2610,22 +2592,23 @@ test('Federation section renders both mapping rules and linked external identiti
   );
   const card = cardNamed('Federation');
 
-  expect(card.getByText('Mapping rules')).toBeDefined();
+  expect(card.getByText('Targeting rules (1)')).toBeDefined();
   expect(card.getByText('Linked external identities')).toBeDefined();
   expect(card.getByText('hybrid-explicit-rule')).toBeDefined();
   expect(card.getByText('user-1@example.test')).toBeDefined();
   expect(card.getAllByRole('button', { name: 'Unlink' })).toHaveLength(1);
 });
 
-test('Federation section renders empty state when neither rules nor linked identities exist', () => {
+test('Federation section renders compact zero-count badge when neither rules nor linked identities exist', () => {
   renderPrincipalDetail(
     principalFixture({ id: 'p-1', name: 'plain-principal' }),
   );
   const card = cardNamed('Federation');
 
+  expect(card.getByText('0 rules · 0 identities')).toBeDefined();
   expect(
-    card.getByText('No federation rules or linked external identities.'),
-  ).toBeDefined();
+    card.queryByText('No federation rules or linked external identities.'),
+  ).toBeNull();
 });
 
 test('Federation section surfaces query errors with retry instead of showing an empty state', () => {
