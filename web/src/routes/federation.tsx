@@ -427,10 +427,20 @@ export function FederationPage() {
   const issuersInitialized = issuersStatus === 'ready';
   const rulesInitialized = rulesStatus === 'ready';
 
+  const identitiesCapped = identitiesInitialized && identities.length >= 200;
+
   // Match identities by exact authority URL first; fall back to trailing-slash
   // normalization only when no distinct configured issuer shares the normalized URL.
+  // Wait for both issuers and identities to initialize before classifying unmatched
+  // bindings so loading or errored issuer fetches never misclassify valid identities.
   const { identitiesByIssuerId, unmatchedIdentities } = useMemo(() => {
     const byIssuer = new Map<string, FederationExternalIdentity[]>();
+    if (!issuersInitialized || !identitiesInitialized) {
+      return {
+        identitiesByIssuerId: byIssuer,
+        unmatchedIdentities: [] as FederationExternalIdentity[],
+      };
+    }
     const exactIssuerByUrl = new Map<string, string>();
     const normCounts = new Map<string, number>();
     const normIssuerByUrl = new Map<string, string>();
@@ -456,7 +466,7 @@ export function FederationPage() {
       }
     }
     return { identitiesByIssuerId: byIssuer, unmatchedIdentities: unmatched };
-  }, [identities, issuers]);
+  }, [identities, identitiesInitialized, issuers, issuersInitialized]);
 
   const isSigningKeysSelected = selectedPane === SIGNING_KEYS_PANE;
   const isUnmatchedSelected =
@@ -1312,8 +1322,11 @@ export function FederationPage() {
                               {identitiesInitialized && iCount > 0 ? (
                                 <span>
                                   {rulesInitialized ? '· ' : ''}
-                                  {iCount}{' '}
-                                  {iCount === 1 ? 'identity' : 'identities'}
+                                  {iCount}
+                                  {identitiesCapped ? '+' : ''}{' '}
+                                  {iCount === 1 && !identitiesCapped
+                                    ? 'identity'
+                                    : 'identities'}
                                 </span>
                               ) : null}
                               <span className="truncate font-mono text-data">
@@ -1341,7 +1354,9 @@ export function FederationPage() {
 
                 {/* Rail footer: Unmatched identities (if any) + Signing Keys */}
                 <div className="space-y-1 border-t border-border pt-3">
-                  {identitiesInitialized && unmatchedIdentities.length > 0 ? (
+                  {issuersInitialized &&
+                  identitiesInitialized &&
+                  unmatchedIdentities.length > 0 ? (
                     <button
                       type="button"
                       aria-current={isUnmatchedSelected ? 'true' : undefined}
@@ -1365,7 +1380,9 @@ export function FederationPage() {
                         <Badge tone="warn">{unmatchedIdentities.length}</Badge>
                       </div>
                       <div className="mt-1 text-caption text-text-faint">
-                        Authority not tied to a configured issuer
+                        {identitiesCapped
+                          ? 'In latest 200 loaded · no matching issuer'
+                          : 'Authority not tied to a configured issuer'}
                       </div>
                     </button>
                   ) : null}
@@ -1428,6 +1445,11 @@ export function FederationPage() {
                           label="Unmatched identities info"
                           text="External identities whose stored authority URL does not match a currently configured OIDC issuer (for example after an issuer URL changed or was deleted). You can unlink stale bindings here."
                         />
+                        {identitiesCapped ? (
+                          <span className="text-caption text-text-faint">
+                            Latest 200 loaded
+                          </span>
+                        ) : null}
                       </>
                     }
                   >
@@ -2206,7 +2228,7 @@ export function FederationPage() {
                             label="External identities info"
                             text="Per-user (authority, subject) bindings created by jit_human rules for this issuer. Fixed explicit_principal mappings are listed under Mapping rules above."
                           />
-                          {identities.length >= 200 ? (
+                          {identitiesCapped ? (
                             <span className="text-caption text-text-faint">
                               Latest 200 loaded
                             </span>
@@ -2244,8 +2266,16 @@ export function FederationPage() {
                       ) : scopedIdentities.length === 0 ? (
                         <EmptyState
                           icon={<Unlink />}
-                          title="No federated external identities yet"
-                          description="Identities appear automatically after a user signs in via a jit_human rule for this issuer. Fixed explicit_principal mappings are shown in Mapping rules above."
+                          title={
+                            identitiesCapped
+                              ? 'No identities for this issuer in latest 200'
+                              : 'No federated external identities yet'
+                          }
+                          description={
+                            identitiesCapped
+                              ? 'Only the 200 most recently seen external identities are loaded. Older bindings for this issuer may exist beyond this window.'
+                              : 'Identities appear automatically after a user signs in via a jit_human rule for this issuer. Fixed explicit_principal mappings are shown in Mapping rules above.'
+                          }
                         />
                       ) : (
                         <div className={FED_TABLE_WRAPPER_CLASS}>
