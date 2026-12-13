@@ -145,7 +145,7 @@ const PRINCIPAL_FILTERS = [
   'machine',
   'admin',
 ] as const;
-const PRINCIPAL_STATUS_FILTERS = ['all', 'disabled'] as const;
+const PRINCIPAL_STATUS_FILTERS = ['all', 'enabled', 'disabled'] as const;
 const PRINCIPAL_KIND_FILTERS = ['all', 'human', 'machine', 'admin'] as const;
 const PRINCIPAL_POLICY_FILTERS = [
   'all',
@@ -330,7 +330,11 @@ function PrincipalSidebarToolbar({
   const [sortOpen, setSortOpen] = useState(false);
 
   const activeLabels = [
-    status === 'disabled' ? 'Disabled' : null,
+    status === 'disabled'
+      ? 'Disabled'
+      : status === 'enabled'
+        ? 'Enabled'
+        : null,
     kind !== 'all' ? PRINCIPAL_KIND_LABEL[kind] : null,
     policy === 'restricted'
       ? 'Restricted'
@@ -406,6 +410,7 @@ function PrincipalSidebarToolbar({
                       {(
                         [
                           { id: 'all', label: 'All statuses' },
+                          { id: 'enabled', label: 'Enabled only' },
                           {
                             id: 'disabled',
                             label:
@@ -592,7 +597,9 @@ function PrincipalsPage() {
       ? searchStatus
       : legacyFilter === 'disabled'
         ? 'disabled'
-        : 'all';
+        : legacyFilter === 'enabled'
+          ? 'enabled'
+          : 'all';
   const effectiveKind: PrincipalKindFilter =
     searchKind !== 'all'
       ? searchKind
@@ -639,7 +646,7 @@ function PrincipalsPage() {
   const facetMatches = useMemo(
     () => (p: Principal) => {
       if (effectiveStatus === 'disabled' && p.enabled) return false;
-      if (legacyFilter === 'enabled' && !p.enabled) return false;
+      if (effectiveStatus === 'enabled' && !p.enabled) return false;
       if (effectiveKind !== 'all' && p.kind !== effectiveKind) return false;
       if (
         effectivePolicy === 'restricted' &&
@@ -660,7 +667,7 @@ function PrincipalsPage() {
       }
       return true;
     },
-    [effectiveStatus, effectiveKind, effectivePolicy, legacyFilter],
+    [effectiveStatus, effectiveKind, effectivePolicy],
   );
 
   const viewConfig = useMemo<
@@ -1132,7 +1139,7 @@ function PrincipalDetail({
           />
         ) : null}
         <ApiKeysCard principal={principal} />
-        <AccessCard principal={principal} />
+        <AccessCard key={principal.id} principal={principal} />
         <PolicyAndOverridesCard
           principal={principal}
           showSubscriptionPreference={supportsSubscriptionPreference}
@@ -1167,15 +1174,23 @@ function PolicyAndOverridesCard({
   const currentPrincipalId = principal.id;
 
   useEffect(() => {
-    if (
-      currentPrincipalId &&
-      typeof window !== 'undefined' &&
-      window.location.hash === `#${PRINCIPAL_ROUTER_ANCHOR}`
-    ) {
-      setPolicyDrawerOpen(true);
-    }
+    if (!currentPrincipalId || typeof window === 'undefined') return;
+    const syncHash = () => {
+      if (window.location.hash === `#${PRINCIPAL_ROUTER_ANCHOR}`) {
+        setPolicyDrawerOpen(true);
+      }
+    };
+    syncHash();
+    window.addEventListener('hashchange', syncHash);
+    return () => window.removeEventListener('hashchange', syncHash);
   }, [currentPrincipalId]);
 
+  const routingLoading =
+    (routerChain.isLoading && routerChain.data === undefined) ||
+    (shapeChain.isLoading && shapeChain.data === undefined) ||
+    (terminalStrategy.isLoading && terminalStrategy.data === undefined);
+  const routingUnavailable =
+    routerChain.isError || shapeChain.isError || terminalStrategy.isError;
   const routerEntries = routerChain.data?.entries ?? [];
   const shapeEntry = shapeChain.data?.entries[0];
   const shapePluginName = shapeEntry
@@ -1184,13 +1199,17 @@ function PolicyAndOverridesCard({
       )?.name ?? shapeEntry.wasm_registry_id)
     : null;
   const strategyLabel = terminalStrategy.data?.strategy ?? 'first-pick';
-  const routingSummary = [
-    strategyLabel,
-    routerEntries.length > 0
-      ? `${routerEntries.length} ${routerEntries.length === 1 ? 'filter' : 'filters'}`
-      : 'Default chain',
-    shapePluginName ? `Shape: ${shapePluginName}` : 'Shape: None',
-  ].join(' · ');
+  const routingSummary = routingLoading
+    ? 'Loading routing policy…'
+    : routingUnavailable
+      ? 'Routing policy unavailable'
+      : [
+          strategyLabel,
+          routerEntries.length > 0
+            ? `${routerEntries.length} ${routerEntries.length === 1 ? 'filter' : 'filters'}`
+            : 'Default chain',
+          shapePluginName ? `Shape: ${shapePluginName}` : 'Shape: None',
+        ].join(' · ');
 
   const compatOverrideCount = countOpenaiOauthCompatOverrides(
     principal.openai_oauth_compat,
@@ -1444,18 +1463,25 @@ function AccessCard({ principal }: { principal: Principal }) {
     models: boolean;
     upstreams: boolean;
     limits: boolean;
-  }>({ models: false, upstreams: false, limits: false });
+  }>(() => ({
+    models: principal.allowed_models.length > 0,
+    upstreams: principal.allowed_upstreams.length > 0,
+    limits:
+      principal.default_limits.length > 0 ||
+      (typeof window !== 'undefined' &&
+        window.location.hash === `#${PRINCIPAL_LIMITS_ANCHOR}`),
+  }));
 
-  const accessPrincipalId = principal.id;
   useEffect(() => {
-    if (!accessPrincipalId) return;
-    const hash = typeof window !== 'undefined' ? window.location.hash : '';
-    setExpandedRows({
-      models: false,
-      upstreams: false,
-      limits: hash === `#${PRINCIPAL_LIMITS_ANCHOR}`,
-    });
-  }, [accessPrincipalId]);
+    if (typeof window === 'undefined') return;
+    const onHashChange = () => {
+      if (window.location.hash === `#${PRINCIPAL_LIMITS_ANCHOR}`) {
+        setExpandedRows((prev) => ({ ...prev, limits: true }));
+      }
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
 
   const showModels = principal.allowed_models.length > 0 || expandedRows.models;
   const showUpstreams =

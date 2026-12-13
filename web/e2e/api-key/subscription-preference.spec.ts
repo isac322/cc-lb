@@ -277,6 +277,7 @@ for (const provider of PROVIDERS) {
         const persisted = await scenario.chain();
 
         await page.reload();
+        await page.getByTestId('open-policy-drawer').click();
         await expectPersisted(page, scenario, true);
         expect(await scenario.chain()).toEqual(persisted);
         await expectNoHorizontalOverflow(page);

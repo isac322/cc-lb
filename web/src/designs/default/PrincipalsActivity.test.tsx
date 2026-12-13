@@ -169,4 +169,19 @@ describe('PrincipalsActivity cost completeness', () => {
         Node.DOCUMENT_POSITION_FOLLOWING,
     ).toBeTruthy();
   });
+
+  it('includes cache creation and cache read tokens in input totals', () => {
+    usage([
+      {
+        ...bucket,
+        input_tokens: 1_000,
+        cache_creation_input_tokens: 2_000,
+        cache_read_input_tokens: 7_000,
+        output_tokens: 500,
+        priced_request_count: 1,
+      },
+    ]);
+    const cols = screen.getByTestId('principal-usage-columns');
+    expect(cols.textContent).toContain('10,000 / 500');
+  });
 });

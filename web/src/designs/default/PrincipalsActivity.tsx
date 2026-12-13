@@ -38,7 +38,11 @@ function aggregateBuckets(buckets: readonly UsageBucket[]): AggregatedUsage {
   const totals = buckets.reduce(
     (sum, bucket) => ({
       requests: sum.requests + (bucket.request_count ?? 0),
-      input: sum.input + (bucket.input_tokens ?? 0),
+      input:
+        sum.input +
+        (bucket.input_tokens ?? 0) +
+        (bucket.cache_creation_input_tokens ?? 0) +
+        (bucket.cache_read_input_tokens ?? 0),
       output: sum.output + (bucket.output_tokens ?? 0),
       errors: sum.errors + (bucket.error_count ?? 0),
       cost: sum.cost + (bucket.virtual_cost_micros ?? 0),
