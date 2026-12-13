@@ -5834,8 +5834,8 @@ async fn codex_unknown_reasoning_e2e_multi_and_single_upstream() {
     let http = reqwest::Client::new();
     let foreign_ciphertext = "gAAAAABcliproxy_foreign";
 
-    // Scenario A: Multi-upstream pool (2 OpenAI OAuth upstreams) on empty DB
-    // must strip foreign reasoning upfront and succeed without 1/N guessing.
+    // Scenario A: An OAuth-only pool tries unknown reasoning verbatim. When
+    // the selected provider rejects it, retry once on that same upstream.
     let fake_a = spawn_fake_codex_upstream(
         FakeEncryptedBehavior::RejectForeignInvalidEncrypted,
         vec![],
@@ -5919,19 +5919,30 @@ async fn codex_unknown_reasoning_e2e_multi_and_single_upstream() {
     let seen_b = fake_b.requests.lock().unwrap().clone();
     assert_eq!(
         seen_a.len(),
-        2,
-        "multi-upstream should strip upfront without retry (1 HTTP + 1 WS)"
+        4,
+        "one verbatim attempt and one retry per transport"
     );
-    assert_eq!(seen_a[0].transport, "http");
-    assert_eq!(seen_a[1].transport, "ws");
-    assert!(seen_b.is_empty());
-    for req in &seen_a {
-        let items = req.body["input"].as_array().expect("input array");
-        assert!(items.iter().all(|item| item["type"] != "reasoning"));
-        assert_eq!(items.len(), 1);
+    assert!(
+        seen_b.is_empty(),
+        "invalid encrypted content retries on the selected upstream"
+    );
+    for ([initial, retry], (transport, is_ws, user_text)) in seen_a.as_chunks::<2>().0.iter().zip([
+        ("http", false, "continue after cliproxyapi"),
+        ("ws", true, "continue ws after cliproxyapi"),
+    ]) {
+        assert_eq!(initial.transport, transport);
+        assert_eq!(retry.transport, transport);
         assert_eq!(
-            req.body["include"],
-            serde_json::json!(["reasoning.encrypted_content"])
+            initial.body,
+            codex_foreign_history_payload(
+                is_ws,
+                &[("rs_cliproxy_1", foreign_ciphertext)],
+                user_text
+            )
+        );
+        assert_eq!(
+            retry.body,
+            codex_foreign_history_payload(is_ws, &[], user_text)
         );
     }
     task_a.abort();
@@ -6172,7 +6183,7 @@ async fn codex_unknown_reasoning_e2e_mixed_turn2_history() {
         "Scenario D HTTP Turn 2 mixed history must succeed: {turn2_body}"
     );
 
-    // Now verify WS Turn 2 with mixed history where WS response binds `owned_ws` on Turn 1.
+    // Exercise the same mixed-history recovery on WebSocket.
     let mut ws_req1 = websocket_request(proxy);
     *ws_req1.uri_mut() = format!("ws://{proxy}/openai/backend-api/codex/responses")
         .parse()
@@ -6239,27 +6250,36 @@ async fn codex_unknown_reasoning_e2e_mixed_turn2_history() {
     assert_eq!(seen_a[5].body["input"][0]["encrypted_content"], owned_http);
     assert!(fake_b.requests.lock().unwrap().is_empty());
 
-    // Sending ONLY `foreign` again across `[oauth-a, oauth-b]` must NOT be pinned
-    // to `oauth-a` (multi-upstream still strips `foreign` instead of binding it).
+    // The stripped item must remain unbound. A later turn with just that
+    // item gets a fresh verbatim attempt and can recover when it is rejected.
+    let followup_message = "foreign should remain unbound";
     let post_check = http
         .post(format!("http://{proxy}/openai/backend-api/codex/responses"))
         .header("x-api-key", TEST_KEY.plaintext.as_str())
         .json(&codex_foreign_history_payload(
             false,
             &[("rs_foreign", foreign)],
-            "foreign should remain unbound",
+            followup_message,
         ))
         .send()
         .await
         .unwrap();
     assert_eq!(post_check.status(), StatusCode::OK);
     let seen_a_after = fake_a.requests.lock().unwrap().clone();
-    assert_eq!(seen_a_after.len(), 7);
     assert_eq!(
-        seen_a_after[6].body["input"].as_array().unwrap().len(),
-        1,
-        "foreign reasoning must never be bound during Turn 2 recovery"
+        seen_a_after.len(),
+        8,
+        "one follow-up attempt and one same-upstream retry"
     );
+    assert_eq!(
+        seen_a_after[6].body,
+        codex_foreign_history_payload(false, &[("rs_foreign", foreign)], followup_message)
+    );
+    assert_eq!(
+        seen_a_after[7].body,
+        codex_foreign_history_payload(false, &[], followup_message)
+    );
+    assert!(fake_b.requests.lock().unwrap().is_empty());
 
     proxy_task.abort();
     fake_a.task.abort();
@@ -9538,8 +9558,18 @@ async fn ws_relay_slot_cap_one_reclaims_idle_socket_on_live_429_and_eviction_rep
     {
         let codex_recorded = codex_b_seen.lock().unwrap();
         assert_eq!(codex_recorded.len(), 1);
-        assert_eq!(codex_recorded[0]["input"].as_array().unwrap().len(), 1);
-        assert_eq!(codex_recorded[0]["input"][0]["content"], "replay turn");
+        assert_eq!(
+            codex_recorded[0]["input"],
+            serde_json::json!([
+                {
+                    "type": "reasoning",
+                    "id": "rs_ca",
+                    "summary": [],
+                    "encrypted_content": cipher_codex_a,
+                },
+                {"role": "user", "content": "replay turn"}
+            ])
+        );
     }
     let _ = codex_client.close(None).await;
     codex_task.abort();

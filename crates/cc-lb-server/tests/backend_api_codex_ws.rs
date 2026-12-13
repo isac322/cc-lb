@@ -2392,8 +2392,7 @@ async fn codex_backend_root_non_upgrade_persists_auth_failure_and_local_404_rows
 }
 
 #[tokio::test]
-async fn backend_codex_ws_disabled_reasoning_owner_strips_and_fails_over_across_open_and_fresh_sockets()
- {
+async fn backend_codex_ws_disabled_oauth_owner_keeps_reasoning_on_open_and_fresh_sockets() {
     use axum::http::HeaderMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2799,23 +2798,30 @@ async fn backend_codex_ws_disabled_reasoning_owner_strips_and_fails_over_across_
 
     {
         let rec = state.recorded.lock().unwrap();
-        assert_eq!(rec.len(), 3);
+        assert_eq!(
+            rec.len(),
+            3,
+            "the accepting OAuth peer needs one attempt per replay"
+        );
         assert_eq!(rec[0].0, "acct-ws-a");
-        assert_eq!(rec[1].0, "acct-ws-b");
-        assert_eq!(rec[1].1["instructions"], "Be concise");
-        assert_eq!(rec[1].1["prompt_cache_key"], "codex-ws-tool-thread");
-        assert_eq!(rec[1].1["tools"], tools);
-        let in_1 = rec[1].1["input"].as_array().unwrap();
-        assert_eq!(in_1.len(), 3);
-        assert_eq!(in_1[0]["type"], "function_call");
-        assert_eq!(in_1[1]["type"], "function_call_output");
-        assert_eq!(in_1[2]["content"], "ws-turn-2-open");
-        assert_eq!(rec[2].0, "acct-ws-b");
-        let in_2 = rec[2].1["input"].as_array().unwrap();
-        assert_eq!(in_2.len(), 3);
-        assert_eq!(in_2[0]["type"], "function_call");
-        assert_eq!(in_2[1]["type"], "function_call_output");
-        assert_eq!(in_2[2]["content"], "ws-turn-3-fresh");
+        for ((account, body), expected_message) in
+            rec[1..].iter().zip(["ws-turn-2-open", "ws-turn-3-fresh"])
+        {
+            assert_eq!(account, "acct-ws-b");
+            assert_eq!(body["instructions"], "Be concise");
+            assert_eq!(body["prompt_cache_key"], "codex-ws-tool-thread");
+            assert_eq!(body["tools"], tools);
+            let input = body["input"].as_array().unwrap();
+            assert_eq!(input.len(), 4);
+            assert_eq!(input[0]["type"], "reasoning");
+            assert_eq!(
+                input[0]["encrypted_content"],
+                "gAAAAAB_ws_owned_acct-ws-a_0"
+            );
+            assert_eq!(input[1]["type"], "function_call");
+            assert_eq!(input[2]["type"], "function_call_output");
+            assert_eq!(input[3]["content"], expected_message);
+        }
     }
 
     // Disabling B leaves 0 eligible OAuth upstreams -> must fail closed with 409.
@@ -3153,7 +3159,7 @@ async fn backend_codex_ws_429_handshake_and_live_usage_limit_failover() {
     // 3. With two healthy replacements (`oauth-hs-c`, `oauth-hs-d`) registered (`oauth-hs-a` exhausted
     // from part 1 and `oauth-hs-b` in WS cooldown from part 2), chained `previous_response_id` hitting
     // live WS 429 `usage_limit_reached` returns 400 `previous_response_not_found`, and full-history
-    // replay on a FRESH WebSocket connection strips foreign reasoning and completes on the healthy replacement.
+    // replay on a fresh WebSocket connection keeps encrypted reasoning and completes on the healthy replacement.
     crate::backend_api_codex::add_oauth_upstream(
         &client,
         &server,
@@ -3278,8 +3284,10 @@ async fn backend_codex_ws_429_handshake_and_live_usage_limit_failover() {
         "replay must not pick exhausted handshake upstream"
     );
     let replay_input = rec[2].1["input"].as_array().unwrap();
-    assert_eq!(replay_input.len(), 1);
-    assert_eq!(replay_input[0]["type"], "function_call_output");
+    assert_eq!(replay_input.len(), 2);
+    assert_eq!(replay_input[0]["type"], "reasoning");
+    assert_eq!(replay_input[0]["encrypted_content"], t2_cipher);
+    assert_eq!(replay_input[1]["type"], "function_call_output");
 }
 
 #[tokio::test]

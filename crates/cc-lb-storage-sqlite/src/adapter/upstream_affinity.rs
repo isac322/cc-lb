@@ -266,7 +266,7 @@ impl UpstreamAffinityStore for SqliteStorage {
                     deleted += sqlx::query(
                         "DELETE FROM upstream_affinity_v1 \
                          WHERE rowid IN ( \
-                           SELECT rowid FROM upstream_affinity_v1 INDEXED BY upstream_affinity_v1_ttl_observed_at_idx \
+                           SELECT rowid FROM upstream_affinity_v1 INDEXED BY upstream_affinity_v1_observed_at_idx \
                            WHERE expires_at_unix_secs IS NULL AND observed_at_unix_secs <= ? \
                            ORDER BY observed_at_unix_secs LIMIT ? \
                          ) \
