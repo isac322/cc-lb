@@ -1,0 +1,729 @@
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { expect, type Page, test } from '@playwright/test';
+import { poolUpstreams, subscriptionPreference } from './issue1297Fixture';
+
+type FrameKind = 'document' | 'console' | 'split';
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DESIGN_MD_PATH = path.resolve(HERE, '../DESIGN.md');
+const ROUTES_DIR = path.resolve(HERE, '../src/routes');
+
+function discoverRouteFiles(): string[] {
+  if (!existsSync(ROUTES_DIR)) return [];
+  const routes: string[] = [];
+  const walk = (dirAbs: string, prefix: string[]) => {
+    for (const entry of readdirSync(dirAbs, { withFileTypes: true })) {
+      if (entry.name.startsWith('__') || entry.name.startsWith('-')) continue;
+      const abs = path.join(dirAbs, entry.name);
+      if (entry.isDirectory()) {
+        walk(abs, [...prefix, entry.name]);
+        continue;
+      }
+      if (!entry.isFile() || !/\.(?:ts|tsx)$/.test(entry.name)) continue;
+      if (/\.(?:test|spec)\.(?:ts|tsx)$/.test(entry.name)) continue;
+      const stem = entry.name.replace(/\.(?:ts|tsx)$/, '');
+      const parts = [...prefix, ...stem.split('.')].filter(Boolean);
+      const last = parts[parts.length - 1];
+      if (parts.length === 1 && (last === 'index' || last === 'route')) {
+        routes.push('/');
+      } else if (last === 'index' || last === 'route') {
+        routes.push(`/${parts.slice(0, -1).join('/')}`);
+      } else {
+        routes.push(`/${parts.join('/')}`);
+      }
+    }
+  };
+  walk(ROUTES_DIR, []);
+  return Array.from(new Set(routes)).sort();
+}
+
+/**
+ * Parse the `frames:` YAML map from `web/DESIGN.md` frontmatter without
+ * depending on Bun-only globals (Playwright runs under Node).
+ */
+function loadDeclaredFrames(): Record<string, FrameKind> {
+  const md = readFileSync(DESIGN_MD_PATH, 'utf8');
+  const fmMatch = md.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+  if (!fmMatch) {
+    throw new Error('web/DESIGN.md is missing YAML frontmatter');
+  }
+  const lines = fmMatch[1].split(/\r?\n/);
+  const frames: Record<string, FrameKind> = {};
+  let inFrames = false;
+  for (const line of lines) {
+    if (/^frames:\s*$/.test(line)) {
+      inFrames = true;
+      continue;
+    }
+    if (inFrames) {
+      if (/^\S/.test(line)) break;
+      const m = line.match(/^\s+([^:\s]+):\s*(document|console|split)\s*$/);
+      if (m) {
+        frames[m[1]] = m[2] as FrameKind;
+      }
+    }
+  }
+  return frames;
+}
+
+const VIEWPORTS = [
+  { width: 390, height: 844, docTop: 20, docGutter: 16, consoleTop: 16, tabHeight: 40 },
+  { width: 768, height: 900, docTop: 32, docGutter: 32, consoleTop: 24, tabHeight: 36 },
+  { width: 1024, height: 900, docTop: 40, docGutter: 40, consoleTop: 24, tabHeight: 36 },
+  { width: 1440, height: 900, docTop: 40, docGutter: 40, consoleTop: 24, tabHeight: 36 },
+] as const;
+
+interface RouteScenario {
+  routeKey: string;
+  url: string;
+  expectedPath: string;
+  readySelector: string;
+  expectedScrollPolicy: 'page' | 'panes-from-md' | 'panes-from-lg' | 'panes-always';
+}
+
+const ROUTE_SCENARIOS: readonly RouteScenario[] = [
+  {
+    routeKey: '/',
+    url: '/',
+    expectedPath: '/',
+    readySelector: '[data-testid="multi-provider-overview"]',
+    expectedScrollPolicy: 'page',
+  },
+  {
+    routeKey: '/providers/$provider',
+    url: '/providers/anthropic',
+    expectedPath: '/providers/anthropic',
+    readySelector: '[data-testid="overview-top-cluster"]',
+    expectedScrollPolicy: 'page',
+  },
+  {
+    routeKey: '/upstreams',
+    url: '/upstreams',
+    expectedPath: '/upstreams',
+    readySelector: '#btn-new-upstream, [data-frame="split"]',
+    expectedScrollPolicy: 'panes-always',
+  },
+  {
+    routeKey: '/principals',
+    url: '/principals',
+    expectedPath: '/principals',
+    readySelector: '#btn-new-principal',
+    expectedScrollPolicy: 'panes-always',
+  },
+  {
+    routeKey: '/connect',
+    url: '/connect',
+    expectedPath: '/connect',
+    readySelector: '[data-frame="document"] .glass',
+    expectedScrollPolicy: 'page',
+  },
+  {
+    routeKey: '/federation',
+    url: '/federation?range=7d',
+    expectedPath: '/federation',
+    readySelector: '[data-testid="federation-split"]',
+    expectedScrollPolicy: 'panes-from-lg',
+  },
+  {
+    routeKey: '/logs',
+    url: '/logs',
+    expectedPath: '/logs',
+    readySelector: '[data-frame="console"]',
+    expectedScrollPolicy: 'panes-from-md',
+  },
+  {
+    routeKey: '/audit',
+    url: '/audit',
+    expectedPath: '/audit',
+    readySelector: '[data-frame="console"]',
+    expectedScrollPolicy: 'panes-from-md',
+  },
+  {
+    routeKey: '/plugins',
+    url: '/plugins',
+    expectedPath: '/plugins',
+    readySelector: '[data-slot="page-tabs"]',
+    expectedScrollPolicy: 'page',
+  },
+  {
+    routeKey: '/settings',
+    url: '/settings',
+    expectedPath: '/settings',
+    readySelector: '[data-frame="document"] section',
+    expectedScrollPolicy: 'page',
+  },
+];
+
+async function installMockAdminApi(page: Page) {
+  const now = Math.floor(Date.now() / 1_000);
+
+  const upstreams = poolUpstreams([
+    'anthropic_oauth',
+    'openai_api_key',
+    'gemini_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+    'anthropic_oauth',
+  ]);
+
+  const principals = Array.from({ length: 14 }, (_, idx) => ({
+    id: `pri-${idx + 1}`,
+    name: idx === 0 ? 'isac@runbear.io' : `principal-${String(idx + 1).padStart(2, '0')}`,
+    kind: idx % 2 === 0 ? 'human' : 'service',
+    enabled: true,
+    allowed_models: [],
+    allowed_upstreams: [],
+    default_limits: [],
+    revision: 1,
+  }));
+
+  const issuers = Array.from({ length: 14 }, (_, idx) => ({
+    id: `iss-${idx + 1}`,
+    name: idx === 0 ? 'gke-runbear-local' : idx === 1 ? 'cloudflare-access' : `issuer-${String(idx + 1).padStart(2, '0')}`,
+    issuer_url: idx === 1 ? 'https://runbear.cloudflareaccess.com' : `https://idp-${idx + 1}.example.com`,
+    audiences: ['https://cc-lb.runbear.io'],
+    jwks_uri: null,
+    inline_jwks: null,
+    proxy_header: idx === 1 ? 'Cf-Access-Jwt-Assertion' : null,
+    fallback_subject_claim: null,
+    enabled: true,
+    revision: 1,
+    created_at: now - 86400,
+    updated_at: now - 3600,
+  }));
+
+  const rules = Array.from({ length: 10 }, (_, idx) => ({
+    id: `rule-${idx + 1}`,
+    issuer_id: idx < 8 ? issuers[0].id : issuers[1].id,
+    name: `mapping-rule-${String(idx + 1).padStart(2, '0')}`,
+    mapping_mode: 'explicit_principal',
+    target_principal_id: principals[0].id,
+    jit_template: null,
+    match_claims: {
+      sub_exact: `system:serviceaccount:ns-${idx + 1}:runner`,
+      groups_any: [],
+      audiences_any: [],
+      exact_claims: {},
+    },
+    token_ttl_secs: 900,
+    enabled: true,
+    revision: 1,
+  }));
+
+  const identities = Array.from({ length: 12 }, (_, idx) => ({
+    id: `ext-${idx + 1}`,
+    principal_id: principals[idx % principals.length].id,
+    authority: idx < 8 ? issuers[0].issuer_url : issuers[1].issuer_url,
+    subject: `sub-${String(idx + 1).padStart(2, '0')}-a8f2c19d4e7b6a50`,
+    last_seen_at: now - 120 * (idx + 1),
+  }));
+
+  const signingKeys = [
+    {
+      kid: 'fed-ed25519-2026-12-01-9f8e7d6c5b4a',
+      algorithm: 'EdDSA',
+      status: 'active',
+      created_at: now - 86400 * 10,
+      retired_at: null,
+    },
+  ];
+
+  const plugins = [subscriptionPreference];
+
+  await page.addInitScript(() => {
+    window.localStorage.setItem('cc-lb-admin-token', 'mock-token');
+  });
+
+  await page.route('**/admin/**', async (route) => {
+    const url = new URL(route.request().url());
+    const p = url.pathname;
+    const json = (body: unknown) =>
+      route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify(body),
+      });
+
+    if (p === '/admin/health') return json({ status: 'ok', version: '0.11.0-e2e' });
+    if (p === '/admin/v1/auth/session') {
+      return json({
+        authority: 'e2e',
+        subject: 'isac@runbear.io',
+        kind: 'human',
+        provider_id: 'static',
+        email: 'isac@runbear.io',
+        display_name: 'E2E Operator',
+        expires_at_unix_secs: null,
+        auth_mode: 'static_token',
+      });
+    }
+    if (p === '/admin/v1/status') {
+      return json({
+        status: 'ok',
+        version: '0.11.0-e2e',
+        git_sha: 'e2e',
+        uptime_secs: 1,
+        generation: 1,
+        build: { rust_version: 'e2e', profile: 'debug', target: 'e2e' },
+        upstreams: [],
+        public_proxy_url: 'https://cc-lb.runbear.io',
+      });
+    }
+    if (p === '/admin/v1/upstreams') return json({ upstreams });
+    if (p === '/admin/v1/upstreams/limit-resets') return json({ upstreams: [] });
+    if (p === '/admin/v1/principals') return json({ principals });
+    if (/^\/admin\/v1\/principals\/[^/]+\/keys$/.test(p)) {
+      return json({ keys: [] });
+    }
+    if (/^\/admin\/v1\/principals\/[^/]+\/router-terminal$/.test(p)) {
+      return json({ mode: 'default', plugin_id: null });
+    }
+    if (p === '/admin/v1/federation/issuers') return json({ issuers });
+    if (p === '/admin/v1/federation/rules') return json({ rules });
+    if (p === '/admin/v1/federation/identities') return json({ identities });
+    if (p === '/admin/v1/federation/signing-keys') return json({ signing_keys: signingKeys });
+    if (p === '/admin/v1/plugins/registry') return json({ entries: plugins });
+    if (/^\/admin\/v1\/plugins\/registry\/[^/]+\/references$/.test(p)) {
+      return json({ references: [] });
+    }
+    if (
+      p === '/admin/v1/plugins/default-chains' ||
+      p.startsWith('/admin/v1/plugins/defaults/') ||
+      /^\/admin\/v1\/principals\/[^/]+\/plugin-chain$/.test(p)
+    ) {
+      const slot = url.searchParams.get('slot') === 'shape' || p.endsWith('/shape') ? 'shape' : 'router';
+      return json({ slot, entries: [], revision: 1 });
+    }
+    if (p === '/admin/v1/events/histogram') return json({ buckets: [], bucket_secs: 60 });
+    if (p === '/admin/v1/events/recent') {
+      return json({ events: [], observed: true, count: 0, limit: 50 });
+    }
+    if (p === '/admin/v1/events/stream') {
+      return route.fulfill({
+        status: 200,
+        contentType: 'text/event-stream',
+        body: '',
+      });
+    }
+    if (p === '/admin/v1/events') return json({ events: [], next_cursor: null });
+    if (p === '/admin/v1/audit') return json({ entries: [], next_cursor: null });
+    if (p === '/admin/v1/config/editor') {
+      return json({
+        schema: { type: 'object', properties: {} },
+        default_config: {},
+        file_config: {},
+        effective_config: {},
+        draft: null,
+        revision: 1,
+        last_validated_revision: null,
+        last_validation: null,
+        saved_at_unix_secs: null,
+        file: {
+          mode: 'read_only',
+          path: '/etc/cc-lb/config.toml',
+          writable: false,
+          fingerprint: null,
+          reason: null,
+        },
+        overrides: [],
+      });
+    }
+    if (p === '/admin/v1/config/history') return json({ entries: [] });
+    if (p === '/admin/v1/dashboard/summary') {
+      return json({
+        range: url.searchParams.get('range') ?? '24h',
+        step: 'hour',
+        window_start_unix_secs: now - 86400,
+        window_end_unix_secs: now,
+        totals: {
+          request_count: 1,
+          input_tokens: 100,
+          output_tokens: 20,
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: 0,
+          error_count: 0,
+          error_rate: 0,
+          virtual_cost_micros: 0,
+          avg_latency_ms: 10,
+        },
+        sparkline: { buckets: [] },
+        observed: true,
+      });
+    }
+    if (p === '/admin/v1/subscription-quotas/latest') {
+      return json({ now_unix_secs: now, max_staleness_secs: 300, upstreams: [] });
+    }
+    if (p === '/admin/v1/subscription-quotas/aggregate') {
+      return json({
+        now_unix_secs: now,
+        window_anchor_unix_secs: now - 86400,
+        max_staleness_secs: 300,
+        upstream_count: 1,
+        windows: [],
+        caveats: [],
+      });
+    }
+    if (p === '/admin/v1/subscription-quotas/pool-history') {
+      return json({ now_unix_secs: now, windows: [], credits: null });
+    }
+    if (p.startsWith('/admin/v1/dashboard/usage')) {
+      return json({
+        range: url.searchParams.get('range') ?? '24h',
+        step: url.searchParams.get('step') ?? 'hour',
+        group_by: url.searchParams.get('group_by') ?? 'model',
+        window_start_unix_secs: now - 86400,
+        window_end_unix_secs: now,
+        observed: true,
+        series: [],
+      });
+    }
+    if (p.endsWith('/oauth/status')) {
+      return json({
+        upstream_id: 'fixture-upstream-0',
+        kind: 'anthropic_oauth',
+        has_credentials: true,
+        status: 'active',
+        expires_at_unix_secs: now + 3600,
+        refresh_token_present: true,
+        scopes: [],
+      });
+    }
+    if (p.endsWith('/subscription-metadata')) {
+      return json({
+        upstream_id: 'fixture-upstream-0',
+        subscription_metadata: null,
+        organization_metadata: null,
+      });
+    }
+    if (p.endsWith('/warmup')) {
+      return json({
+        upstream_id: 'fixture-upstream-0',
+        dialect_plugin: null,
+        lanes: [],
+      });
+    }
+    if (p === '/admin/v1/subscription-quotas/series') {
+      return json({
+        since_unix_secs: now - 86400,
+        until_unix_secs: now,
+        bucket_secs: 3600,
+        source: 'merged',
+        series: [],
+      });
+    }
+    if (p === '/admin/v1/subscription-quotas/credit-history') {
+      return json({
+        now_unix_secs: now,
+        since_unix_secs: now - 7200,
+        until_unix_secs: now,
+        max_staleness_secs: 300,
+        upstreams: [],
+        pool: { latest: null, series: [] },
+      });
+    }
+    if (p.includes('/cache-keepalive')) {
+      return json({ sessions: [], tasks: [], enabled: false });
+    }
+    return json({});
+  });
+}
+
+test('FR2: every route file under web/src/routes/ matches DESIGN.md frames frontmatter and has a geometry scenario', () => {
+  const discovered = discoverRouteFiles();
+  const declared = loadDeclaredFrames();
+  const declaredKeys = Object.keys(declared).sort();
+  const scenarioKeys = ROUTE_SCENARIOS.map((s) => s.routeKey).sort();
+  expect(declaredKeys, 'DESIGN.md frames must match discovered route files').toEqual(discovered);
+  expect(scenarioKeys, 'Playwright ROUTE_SCENARIOS must cover every discovered route').toEqual(discovered);
+});
+
+for (const vp of VIEWPORTS) {
+  test(`FR1/FR3/FR4/H1/H2/N1: all 10 routes satisfy frame geometry at ${vp.width}x${vp.height}`, async ({
+    page,
+  }) => {
+    const declared = loadDeclaredFrames();
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await installMockAdminApi(page);
+
+    for (const scenario of ROUTE_SCENARIOS) {
+      await page.goto(scenario.url, { waitUntil: 'domcontentloaded' });
+      await expect(page.locator(scenario.readySelector).first()).toBeVisible({
+        timeout: 15_000,
+      });
+
+      const expectedFrame = declared[scenario.routeKey];
+      const metrics = await page.evaluate(() => {
+        const main = document.querySelector('#main-content');
+        const frames = main ? Array.from(main.querySelectorAll('[data-frame]')) : [];
+        const frame = frames[0] as HTMLElement | undefined;
+        const cs = frame ? getComputedStyle(frame) : null;
+        const h1s = main ? Array.from(main.querySelectorAll('h1')) : [];
+        const header = frame?.querySelector(':scope > header');
+        const headerIsSrOnly = header?.classList.contains('sr-only') ?? false;
+        const firstVisible = frame
+          ? Array.from(frame.children).find((el) => {
+              const s = getComputedStyle(el);
+              return s.position !== 'absolute' && s.display !== 'none';
+            })
+          : null;
+        return {
+          pathname: window.location.pathname,
+          frameCount: frames.length,
+          frameKind: frame?.getAttribute('data-frame') ?? null,
+          scrollPolicy: frame?.getAttribute('data-scroll-policy') ?? null,
+          paddingTop: cs ? parseFloat(cs.paddingTop) : null,
+          paddingLeft: cs ? parseFloat(cs.paddingLeft) : null,
+          paddingRight: cs ? parseFloat(cs.paddingRight) : null,
+          maxWidth: cs ? parseFloat(cs.maxWidth) : null,
+          frameTop: frame ? frame.getBoundingClientRect().top : null,
+          firstVisibleTop: firstVisible ? firstVisible.getBoundingClientRect().top : null,
+          headerIsSrOnly,
+          h1Count: h1s.length,
+          scrollWidth: document.documentElement.scrollWidth,
+          innerWidth: window.innerWidth,
+          scrollHeight: document.documentElement.scrollHeight,
+          innerHeight: window.innerHeight,
+        };
+      });
+
+      expect(metrics.pathname, `${scenario.routeKey} should not redirect`).toBe(
+        scenario.expectedPath,
+      );
+      expect(metrics.frameCount, `FR1 ${scenario.routeKey} @ ${vp.width}`).toBe(1);
+      expect(metrics.frameKind, `FR2 ${scenario.routeKey} @ ${vp.width}`).toBe(
+        expectedFrame,
+      );
+      expect(metrics.scrollPolicy, `S1 ${scenario.routeKey} @ ${vp.width}`).toBe(
+        scenario.expectedScrollPolicy,
+      );
+      expect(metrics.h1Count, `H1 ${scenario.routeKey} @ ${vp.width}`).toBe(1);
+      expect(metrics.maxWidth, `FR3 max-w ${scenario.routeKey} @ ${vp.width}`).toBe(1440);
+      expect(
+        metrics.scrollWidth,
+        `N1 overflow ${scenario.routeKey} @ ${vp.width}`,
+      ).toBeLessThanOrEqual(metrics.innerWidth + 1);
+
+      if (expectedFrame === 'document') {
+        expect(metrics.paddingTop, `FR4 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docTop);
+        expect(metrics.paddingLeft, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
+        expect(metrics.paddingRight, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
+        // H2: shell-matching document routes must render `<header class="sr-only">` as direct child with 0px layout offset.
+        expect(metrics.headerIsSrOnly, `H2 direct sr-only header ${scenario.routeKey} @ ${vp.width}`).toBe(true);
+        expect(metrics.frameTop).not.toBeNull();
+        expect(metrics.firstVisibleTop).not.toBeNull();
+        expect(
+          Math.abs((metrics.firstVisibleTop ?? 0) - ((metrics.frameTop ?? 0) + vp.docTop)),
+          `H2 sr-only 0px ${scenario.routeKey} @ ${vp.width}`,
+        ).toBeLessThanOrEqual(1);
+        if (scenario.expectedScrollPolicy === 'panes-from-lg' && vp.width >= 1024) {
+          expect(
+            metrics.scrollHeight,
+            `S1 fitted document no outer scroll ${scenario.routeKey} @ ${vp.width}`,
+          ).toBeLessThanOrEqual(metrics.innerHeight + 1);
+        }
+      } else if (expectedFrame === 'console') {
+        expect(metrics.paddingTop, `FR4 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.consoleTop);
+        expect(metrics.paddingLeft, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
+        expect(metrics.paddingRight, `FR3 ${scenario.routeKey} @ ${vp.width}`).toBe(vp.docGutter);
+        expect(metrics.headerIsSrOnly, `H2 direct sr-only header ${scenario.routeKey} @ ${vp.width}`).toBe(true);
+        if (vp.width >= 768) {
+          expect(
+            metrics.scrollHeight,
+            `S1 console no outer scroll ${scenario.routeKey} @ ${vp.width}`,
+          ).toBeLessThanOrEqual(metrics.innerHeight + 1);
+        }
+      } else if (expectedFrame === 'split') {
+        expect(metrics.paddingTop, `FR4 ${scenario.routeKey} @ ${vp.width}`).toBe(0);
+        expect(
+          metrics.scrollHeight,
+          `S1 split no outer scroll ${scenario.routeKey} @ ${vp.width}`,
+        ).toBeLessThanOrEqual(metrics.innerHeight + 1);
+      }
+    }
+  });
+}
+
+for (const vp of VIEWPORTS) {
+  test(`T1-T5/L1-L2: /plugins and /federation page tab bars match identically at ${vp.width}x${vp.height}`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: vp.width, height: vp.height });
+    await installMockAdminApi(page);
+
+    const measureTabBar = async (url: string) => {
+      await page.goto(url, { waitUntil: 'domcontentloaded' });
+      const slot = page.locator('[data-slot="page-tabs"]');
+      await expect(slot).toBeVisible({ timeout: 15_000 });
+      return page.evaluate(() => {
+        const slotEl = document.querySelector('[data-slot="page-tabs"]') as HTMLElement;
+        const barEl = slotEl.firstElementChild as HTMLElement;
+        const tablist = slotEl.querySelector('[role="tablist"]') as HTMLElement;
+        const link = slotEl.querySelector('a') as HTMLElement;
+        const panel = document.querySelector('[role="tabpanel"]') as HTMLElement;
+        const barCs = getComputedStyle(barEl);
+        const linkCs = getComputedStyle(link);
+        return {
+          barTop: Math.round(barEl.getBoundingClientRect().top),
+          barHeight: Math.round(barEl.getBoundingClientRect().height),
+          barFlexWrap: barCs.flexWrap,
+          tablistTop: Math.round(tablist.getBoundingClientRect().top),
+          tablistHeight: Math.round(tablist.getBoundingClientRect().height),
+          linkHeight: Math.round(link.getBoundingClientRect().height),
+          linkFontSize: parseFloat(linkCs.fontSize),
+          linkFontWeight: linkCs.fontWeight,
+          linkWhiteSpace: linkCs.whiteSpace,
+          panelGap: Math.round(
+            panel.getBoundingClientRect().top - barEl.getBoundingClientRect().bottom,
+          ),
+        };
+      });
+    };
+
+    const pluginsBar = await measureTabBar('/plugins');
+    const fedBar = await measureTabBar('/federation?range=7d');
+
+    expect(Math.abs(pluginsBar.barTop - fedBar.barTop), `T4 barTop @ ${vp.width}`).toBeLessThanOrEqual(1);
+    expect(pluginsBar.barHeight, `T2/T4 plugins barHeight @ ${vp.width}`).toBe(vp.tabHeight + 1);
+    expect(fedBar.barHeight, `T2/T4 federation barHeight @ ${vp.width}`).toBe(vp.tabHeight + 1);
+    expect(pluginsBar.tablistHeight, `T2 plugins tablist @ ${vp.width}`).toBe(vp.tabHeight);
+    expect(fedBar.tablistHeight, `T2 federation tablist @ ${vp.width}`).toBe(vp.tabHeight);
+    expect(pluginsBar.barFlexWrap, `T2 plugins nowrap @ ${vp.width}`).toBe('nowrap');
+    expect(fedBar.barFlexWrap, `T2 federation nowrap @ ${vp.width}`).toBe('nowrap');
+    expect(pluginsBar.linkHeight, `L2 plugins linkHeight @ ${vp.width}`).toBe(vp.tabHeight);
+    expect(fedBar.linkHeight, `L2 federation linkHeight @ ${vp.width}`).toBe(vp.tabHeight);
+    expect(pluginsBar.linkFontSize, `L2 fontSize @ ${vp.width}`).toBe(13);
+    expect(fedBar.linkFontSize, `L2 fontSize @ ${vp.width}`).toBe(13);
+    expect(pluginsBar.linkWhiteSpace, `L2 nowrap @ ${vp.width}`).toBe('nowrap');
+    expect(fedBar.linkWhiteSpace, `L2 nowrap @ ${vp.width}`).toBe('nowrap');
+    expect(pluginsBar.panelGap, `T3 plugins gap @ ${vp.width}`).toBe(32);
+    expect(fedBar.panelGap, `T3 federation gap @ ${vp.width}`).toBe(32);
+
+    // T5: switching Federation tab to Automated setup must not shift the tab bar.
+    await page.getByRole('tab', { name: 'Automated setup' }).click();
+    const afterSwitchTop = await page
+      .locator('[data-slot="page-tabs"] > div')
+      .first()
+      .evaluate((el) => Math.round(el.getBoundingClientRect().top));
+    expect(Math.abs(afterSwitchTop - fedBar.barTop), `T5 tab switch @ ${vp.width}`).toBeLessThanOrEqual(1);
+  });
+}
+
+test('H3/L1/S1/S2/FR3: plugin detail gap (+32px), router trailing link, federation independent scroll & pinned footer, and 90rem centering', async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await installMockAdminApi(page);
+
+  // H3: Plugin detail sub-route header-to-body gap must be +32px (never negative overlap).
+  await page.goto('/plugins?plugin=builtin-subscription-preference-fixture', {
+    waitUntil: 'domcontentloaded',
+  });
+  await expect(
+    page.getByRole('heading', { name: /subscription-preference/i }),
+  ).toBeVisible();
+  const detailGap = await page.evaluate(() => {
+    const h1 = document.querySelector('#main-content h1') as HTMLElement;
+    const headerWrap = h1.closest('div.space-y-1') as HTMLElement;
+    const bodyWrap = headerWrap.nextElementSibling as HTMLElement;
+    return Math.round(
+      bodyWrap.getBoundingClientRect().top - headerWrap.getBoundingClientRect().bottom,
+    );
+  });
+  expect(detailGap, 'H3 plugin detail header-to-body gap').toBe(32);
+
+  // L1: /plugins trailing link navigates via client router (no full reload).
+  await page.goto('/plugins', { waitUntil: 'domcontentloaded' });
+  await page.evaluate(() => {
+    (window as unknown as Record<string, boolean>).__spaMarker = true;
+  });
+  await page.locator('[data-slot="page-tabs"] a').click();
+  await expect(page).toHaveURL(/\/principals/);
+  const stayedSpa = await page.evaluate(
+    () => (window as unknown as Record<string, boolean>).__spaMarker === true,
+  );
+  expect(stayedSpa, 'L1 router navigation without full page reload').toBe(true);
+
+  // S1 / S2: Federation Configuration locks viewport height, pins Signing keys footer,
+  // and scrolls issuer list and detail pane independently.
+  await page.goto('/federation?range=7d', { waitUntil: 'domcontentloaded' });
+  await expect(page.getByTestId('federation-split')).toBeVisible();
+  await expect(page.getByRole('button', { name: /issuer-14/i })).toBeAttached();
+  await expect(page.getByText('mapping-rule-08')).toBeAttached();
+
+  const scrollProof = await page.evaluate(() => {
+    const issuerScroll = document.querySelector(
+      '[data-testid="federation-issuer-list-scroll"]',
+    ) as HTMLElement;
+    const detailScroll = document.querySelector(
+      '[data-testid="federation-detail-scroll"]',
+    ) as HTMLElement;
+    const footer = document.querySelector(
+      '[data-testid="federation-rail-footer"]',
+    ) as HTMLElement;
+
+    const initialFooterBottom = Math.round(footer.getBoundingClientRect().bottom);
+    const docScrollHeight = document.documentElement.scrollHeight;
+
+    issuerScroll.scrollTop = 200;
+    const issuerTopAfter = issuerScroll.scrollTop;
+    const detailTopWhileIssuerScrolled = detailScroll.scrollTop;
+    const footerAfterIssuerScroll = Math.round(footer.getBoundingClientRect().bottom);
+
+    detailScroll.scrollTop = 220;
+    const detailTopAfter = detailScroll.scrollTop;
+    const issuerTopWhileDetailScrolled = issuerScroll.scrollTop;
+    const footerAfterDetailScroll = Math.round(footer.getBoundingClientRect().bottom);
+
+    return {
+      innerHeight: window.innerHeight,
+      docScrollHeight,
+      initialFooterBottom,
+      issuerTopAfter,
+      detailTopWhileIssuerScrolled,
+      footerAfterIssuerScroll,
+      detailTopAfter,
+      issuerTopWhileDetailScrolled,
+      footerAfterDetailScroll,
+    };
+  });
+
+  expect(scrollProof.docScrollHeight, 'S1 no outer document scroll').toBeLessThanOrEqual(
+    scrollProof.innerHeight + 1,
+  );
+  expect(scrollProof.issuerTopAfter, 'S1 issuer list scrolls').toBeGreaterThan(0);
+  expect(scrollProof.detailTopWhileIssuerScrolled, 'S1 detail stays independent').toBe(0);
+  expect(scrollProof.detailTopAfter, 'S1 detail pane scrolls').toBeGreaterThan(0);
+  expect(scrollProof.issuerTopWhileDetailScrolled, 'S1 issuer list stays independent').toBe(
+    scrollProof.issuerTopAfter,
+  );
+  expect(scrollProof.footerAfterIssuerScroll, 'S2 footer pinned on rail scroll').toBe(
+    scrollProof.initialFooterBottom,
+  );
+  expect(scrollProof.footerAfterDetailScroll, 'S2 footer pinned on detail scroll').toBe(
+    scrollProof.initialFooterBottom,
+  );
+
+  // FR3 wide probe: at 1920px, DocumentFrame caps width at 1440px (90rem) and centers cleanly.
+  await page.setViewportSize({ width: 1920, height: 900 });
+  const wideRect = await page.evaluate(() => {
+    const main = document.querySelector('#main-content') as HTMLElement;
+    const frame = main.querySelector('[data-frame="document"]') as HTMLElement;
+    const mRect = main.getBoundingClientRect();
+    const fRect = frame.getBoundingClientRect();
+    return {
+      frameWidth: Math.round(fRect.width),
+      leftMargin: Math.round(fRect.left - mRect.left),
+      rightMargin: Math.round(mRect.right - fRect.right),
+    };
+  });
+  expect(wideRect.frameWidth, 'FR3 90rem max-width cap').toBe(1440);
+  expect(Math.abs(wideRect.leftMargin - wideRect.rightMargin), 'FR3 centered').toBeLessThanOrEqual(2);
+});

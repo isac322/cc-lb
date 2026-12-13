@@ -52,6 +52,7 @@ import {
   useEntityListView,
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { SplitFrame } from '../components/ui/PageFrame';
 import {
   Badge,
   Button,
@@ -469,7 +470,7 @@ function PrincipalsPage() {
   const disabledCount = all.filter((p) => !p.enabled).length;
 
   return (
-    <div className="h-shell min-h-0 flex w-full max-w-[90rem] mx-auto">
+    <SplitFrame>
       <EntityList
         className={cx(
           'w-full shrink-0 border-r border-subtle md:w-[360px] xl:w-[400px]',
@@ -596,7 +597,7 @@ function PrincipalsPage() {
         onOpenChange={setCreateOpen}
         onCreated={select}
       />
-    </div>
+    </SplitFrame>
   );
 }
 

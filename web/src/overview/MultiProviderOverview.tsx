@@ -1,9 +1,8 @@
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMemo } from 'react';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { DocumentFrame } from '../components/ui/PageFrame';
 import {
-  PageContainer,
-  PageHeader,
   SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
@@ -245,8 +244,7 @@ export function MultiProviderOverview() {
       : 'grid min-w-0 gap-4 md:grid-cols-2';
 
   return (
-    <PageContainer data-testid="multi-provider-overview">
-      <PageHeader title="Overview" />
+    <DocumentFrame title="Overview" data-testid="multi-provider-overview">
       <section
         aria-labelledby="multi-usage-title"
         className="min-w-0 md:rounded-md md:border md:border-subtle"
@@ -301,6 +299,6 @@ export function MultiProviderOverview() {
         providers={providers}
         providerByUpstream={providerByUpstream}
       />
-    </PageContainer>
+    </DocumentFrame>
   );
 }

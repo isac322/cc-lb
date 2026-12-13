@@ -24,6 +24,7 @@ import {
   PENDING_INPUT_CLASS,
 } from '../components/principals/LimitsEditor';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { DocumentFrame } from '../components/ui/PageFrame';
 import {
   Badge,
   Button,
@@ -36,7 +37,6 @@ import {
   INPUT_CLASS,
   Modal,
   Notice,
-  PageHeader,
   SECTION_LINK_CLASS,
   Section,
   SkeletonRow,
@@ -53,7 +53,6 @@ import {
   TableHeadCell,
   TableRow,
 } from '../components/ui/Table';
-import { Tabs, tabPanelProps } from '../components/ui/Tabs';
 import {
   ApiError,
   apiErrorDetail,
@@ -1168,514 +1167,859 @@ export function FederationPage() {
   );
 
   return (
-    <div
-      className={cx(
-        'flex flex-col gap-6 w-full max-w-[90rem] mx-auto px-4 pt-5 md:px-8 md:pt-8 lg:px-10 lg:pt-8',
-        activeTab === 'config'
-          ? 'pb-10 lg:h-shell lg:min-h-[36rem] lg:overflow-hidden lg:pb-6'
-          : 'pb-10 lg:pb-16',
-      )}
+    <DocumentFrame<FederationTab>
+      title="Federation"
+      fit={activeTab === 'config'}
+      tabs={{
+        ariaLabel: 'Federation sections',
+        idPrefix: 'federation',
+        value: activeTab,
+        onChange: setTab,
+        items: [
+          {
+            value: 'config',
+            label: 'Configuration',
+            trailing:
+              !issuersInitialized ||
+              (issuersQuery.isFetching &&
+                issuers.length === 0) ? undefined : issuers.length > 0 ? (
+                <Badge tone="neutral">{issuers.length}</Badge>
+              ) : (
+                <span className="text-caption text-text-faint">Empty</span>
+              ),
+          },
+          {
+            value: 'setup',
+            label: 'Automated setup',
+          },
+        ],
+        trailingLink: {
+          to: '/connect',
+          search: { auth: 'federation' },
+          label: 'User onboarding in Connect',
+          mobileLabel: 'Connect',
+        },
+      }}
     >
-      <div className="shrink-0">
-        <PageHeader title="Federation" />
-      </div>
-
-      <div
-        className={cx(
-          'flex flex-col gap-6',
-          activeTab === 'config' && 'lg:flex-1 lg:min-h-0',
-        )}
-      >
-        <div className="shrink-0">
-          <Tabs
-            ariaLabel="Federation sections"
-            idPrefix="federation"
-            value={activeTab}
-            onChange={setTab}
-            items={[
-              {
-                value: 'config',
-                label: 'Configuration',
-                trailing:
-                  !issuersInitialized ||
-                  (issuersQuery.isFetching &&
-                    issuers.length === 0) ? undefined : issuers.length > 0 ? (
-                    <Badge tone="neutral">{issuers.length}</Badge>
-                  ) : (
-                    <span className="text-caption text-text-faint">Empty</span>
-                  ),
-              },
-              {
-                value: 'setup',
-                label: 'Automated setup',
-              },
-            ]}
-            trailing={
-              <Link
-                to="/connect"
-                search={{ auth: 'federation' }}
-                className={cx(SECTION_LINK_CLASS, 'max-md:min-h-10 md:h-9')}
+      {activeTab === 'setup' ? (
+        <FederationSetupPanel
+          issuerCount={issuers.length}
+          ruleCount={rules.length}
+          issuersStatus={issuersStatus}
+          rulesStatus={rulesStatus}
+          serverDefaultProxyOrigin={statusQuery.data?.public_proxy_url}
+          onOpenConfiguration={() => setTab('config')}
+        />
+      ) : (
+        <div className="flex flex-col gap-6 lg:flex-1 lg:min-h-0">
+          {conflictBanner && !dialogOpen ? (
+            <div className="shrink-0">
+              <Notice
+                variant="banner"
+                tone="danger"
+                title="Revision conflict"
+                action={
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => {
+                      setConflictBanner(null);
+                      void Promise.all([
+                        issuersQuery.refetch(),
+                        rulesQuery.refetch(),
+                        identitiesQuery.refetch(),
+                        signingKeysQuery.refetch(),
+                      ]);
+                    }}
+                  >
+                    Refresh data
+                  </Button>
+                }
               >
-                <span className="max-sm:hidden">
-                  User onboarding in Connect
-                </span>
-                <span className="sm:hidden">Connect</span>
-                <ArrowUpRight className="size-3.5" aria-hidden="true" />
-              </Link>
-            }
-          />
-        </div>
+                {conflictBanner}
+              </Notice>
+            </div>
+          ) : null}
 
-        {activeTab === 'setup' ? (
-          <div {...tabPanelProps('federation', 'setup')}>
-            <FederationSetupPanel
-              issuerCount={issuers.length}
-              ruleCount={rules.length}
-              issuersStatus={issuersStatus}
-              rulesStatus={rulesStatus}
-              serverDefaultProxyOrigin={statusQuery.data?.public_proxy_url}
-              onOpenConfiguration={() => setTab('config')}
-            />
-          </div>
-        ) : (
           <div
-            {...tabPanelProps('federation', 'config')}
-            className="flex flex-col gap-6 lg:flex-1 lg:min-h-0"
+            data-testid="federation-split"
+            className="grid grid-cols-1 gap-6 lg:grid-cols-[276px_minmax(0,1fr)] lg:gap-0 lg:flex-1 lg:min-h-0"
           >
-            {conflictBanner && !dialogOpen ? (
-              <div className="shrink-0">
-                <Notice
-                  variant="banner"
-                  tone="danger"
-                  title="Revision conflict"
-                  action={
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      onClick={() => {
-                        setConflictBanner(null);
-                        void Promise.all([
-                          issuersQuery.refetch(),
-                          rulesQuery.refetch(),
-                          identitiesQuery.refetch(),
-                          signingKeysQuery.refetch(),
-                        ]);
-                      }}
-                    >
-                      Refresh data
-                    </Button>
-                  }
-                >
-                  {conflictBanner}
-                </Notice>
-              </div>
-            ) : null}
-
-            <div
-              data-testid="federation-split"
-              className="grid grid-cols-1 gap-6 lg:grid-cols-[276px_minmax(0,1fr)] lg:gap-0 lg:flex-1 lg:min-h-0"
+            {/* Left Rail: pinned header, independently scrollable OIDC issuer list, bottom-pinned Signing Keys */}
+            <aside
+              aria-label="OIDC issuers list"
+              className="flex flex-col border-b border-border pb-4 lg:h-full lg:min-h-0 lg:border-r lg:border-b-0 lg:pr-4 lg:pb-0"
             >
-              {/* Left Rail: pinned header, independently scrollable OIDC issuer list, bottom-pinned Signing Keys */}
-              <aside
-                aria-label="OIDC issuers list"
-                className="flex flex-col border-b border-border pb-4 lg:h-full lg:min-h-0 lg:border-r lg:border-b-0 lg:pr-4 lg:pb-0"
+              <div className="shrink-0 flex items-center justify-between gap-2 pb-3">
+                <div className="flex items-center gap-1.5">
+                  <h2 className="text-label font-semibold text-text">
+                    OIDC issuers
+                  </h2>
+                  {issuersInitialized ? (
+                    <span className="text-caption text-text-faint">
+                      ({issuers.length})
+                    </span>
+                  ) : null}
+                  <HelpIcon
+                    label="OIDC issuers info"
+                    text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer) or via an optional reverse-proxy IAP header."
+                  />
+                </div>
+                {issuers.length > 0 ||
+                isSigningKeysSelected ||
+                isUnmatchedSelected ? (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    iconLeft={<Plus />}
+                    onClick={openCreateIssuer}
+                  >
+                    Add issuer
+                  </Button>
+                ) : null}
+              </div>
+
+              <div
+                data-testid="federation-issuer-list-scroll"
+                className="min-w-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pr-1"
               >
-                <div className="shrink-0 flex items-center justify-between gap-2 pb-3">
-                  <div className="flex items-center gap-1.5">
-                    <h2 className="text-label font-semibold text-text">
-                      OIDC issuers
-                    </h2>
-                    {issuersInitialized ? (
-                      <span className="text-caption text-text-faint">
-                        ({issuers.length})
-                      </span>
-                    ) : null}
-                    <HelpIcon
-                      label="OIDC issuers info"
-                      text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer) or via an optional reverse-proxy IAP header."
-                    />
+                {!issuersInitialized && !issuersQuery.isError ? (
+                  <div className="glass rounded-md overflow-hidden">
+                    <table className="w-full">
+                      <tbody>
+                        <SkeletonRow />
+                        <SkeletonRow />
+                      </tbody>
+                    </table>
                   </div>
-                  {issuers.length > 0 ||
-                  isSigningKeysSelected ||
-                  isUnmatchedSelected ? (
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      iconLeft={<Plus />}
-                      onClick={openCreateIssuer}
-                    >
-                      Add issuer
-                    </Button>
-                  ) : null}
-                </div>
-
-                <div
-                  data-testid="federation-issuer-list-scroll"
-                  className="min-w-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pr-1"
-                >
-                  {!issuersInitialized && !issuersQuery.isError ? (
-                    <div className="glass rounded-md overflow-hidden">
-                      <table className="w-full">
-                        <tbody>
-                          <SkeletonRow />
-                          <SkeletonRow />
-                        </tbody>
-                      </table>
-                    </div>
-                  ) : issuers.length > 0 ? (
-                    <div className="flex flex-col gap-1 pb-2">
-                      {issuers.map((issuer) => {
-                        const isSelected =
-                          !isSigningKeysSelected &&
-                          !isUnmatchedSelected &&
-                          selectedIssuer?.id === issuer.id;
-                        const rCount = ruleCountByIssuer.get(issuer.id) ?? 0;
-                        const iCount =
-                          identitiesByIssuerId.get(issuer.id)?.length ?? 0;
-                        return (
-                          <button
-                            key={issuer.id}
-                            type="button"
-                            aria-current={isSelected ? 'true' : undefined}
-                            onClick={() => setSelectedPane(issuer.id)}
-                            className={cx(
-                              'w-full rounded-sm border px-3 py-2.5 text-left transition-colors',
-                              'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-                              isSelected
-                                ? 'border-border bg-selected text-text'
-                                : 'border-transparent hover:bg-hover-bg text-text-muted',
-                            )}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="truncate text-body-sm font-semibold text-text">
-                                {issuer.name}
-                              </span>
-                              <div className="flex shrink-0 items-center gap-1">
-                                {!issuer.enabled ? (
-                                  <Badge tone="neutral">Disabled</Badge>
-                                ) : null}
-                                {issuer.proxy_header ? (
-                                  <Badge tone="mono">IAP</Badge>
-                                ) : null}
-                              </div>
-                            </div>
-                            <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-text-faint">
-                              {rulesInitialized ? (
-                                <span>
-                                  {rCount} {rCount === 1 ? 'rule' : 'rules'}
-                                </span>
+                ) : issuers.length > 0 ? (
+                  <div className="flex flex-col gap-1 pb-2">
+                    {issuers.map((issuer) => {
+                      const isSelected =
+                        !isSigningKeysSelected &&
+                        !isUnmatchedSelected &&
+                        selectedIssuer?.id === issuer.id;
+                      const rCount = ruleCountByIssuer.get(issuer.id) ?? 0;
+                      const iCount =
+                        identitiesByIssuerId.get(issuer.id)?.length ?? 0;
+                      return (
+                        <button
+                          key={issuer.id}
+                          type="button"
+                          aria-current={isSelected ? 'true' : undefined}
+                          onClick={() => setSelectedPane(issuer.id)}
+                          className={cx(
+                            'w-full rounded-sm border px-3 py-2.5 text-left transition-colors',
+                            'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+                            isSelected
+                              ? 'border-border bg-selected text-text'
+                              : 'border-transparent hover:bg-hover-bg text-text-muted',
+                          )}
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate text-body-sm font-semibold text-text">
+                              {issuer.name}
+                            </span>
+                            <div className="flex shrink-0 items-center gap-1">
+                              {!issuer.enabled ? (
+                                <Badge tone="neutral">Disabled</Badge>
                               ) : null}
-                              {identitiesInitialized && iCount > 0 ? (
-                                <span>
-                                  {rulesInitialized ? '· ' : ''}
-                                  {iCount}
-                                  {identitiesCapped ? '+' : ''}{' '}
-                                  {iCount === 1 && !identitiesCapped
-                                    ? 'identity'
-                                    : 'identities'}
-                                </span>
+                              {issuer.proxy_header ? (
+                                <Badge tone="mono">IAP</Badge>
                               ) : null}
-                              <span className="truncate font-mono text-data">
-                                {rulesInitialized ||
-                                (identitiesInitialized && iCount > 0)
-                                  ? '· '
-                                  : ''}
-                                {shortIssuerHost(issuer.issuer_url)}
-                              </span>
                             </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  ) : isSigningKeysSelected || isUnmatchedSelected ? (
-                    <button
-                      type="button"
-                      onClick={() => setSelectedPane(null)}
-                      className="w-full rounded-sm border border-transparent px-3 py-2 text-left text-caption text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-                    >
-                      Issuer setup (0 configured)
-                    </button>
-                  ) : null}
-                </div>
-
-                {/* Rail footer: pinned to bottom of viewport height */}
-                <div
-                  data-testid="federation-rail-footer"
-                  className="shrink-0 mt-4 space-y-1 border-t border-border pt-3 lg:mt-0 lg:pb-1"
-                >
-                  {issuersInitialized &&
-                  identitiesInitialized &&
-                  unmatchedIdentities.length > 0 ? (
-                    <button
-                      type="button"
-                      aria-current={isUnmatchedSelected ? 'true' : undefined}
-                      onClick={() => setSelectedPane(UNMATCHED_IDENTITIES_PANE)}
-                      className={cx(
-                        'w-full rounded-sm border px-3 py-2.5 text-left transition-colors',
-                        'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-                        isUnmatchedSelected
-                          ? 'border-border bg-selected text-text'
-                          : 'border-transparent hover:bg-hover-bg text-text-muted',
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <span className="inline-flex items-center gap-1.5 text-body-sm font-semibold text-text">
-                          <Unlink
-                            className="size-3.5 text-text-faint"
-                            aria-hidden="true"
-                          />
-                          Unmatched identities
-                        </span>
-                        <Badge tone="warn">{unmatchedIdentities.length}</Badge>
-                      </div>
-                      <div className="mt-1 text-caption text-text-faint">
-                        {identitiesCapped
-                          ? 'In latest 200 loaded · no matching issuer'
-                          : 'Authority not tied to a configured issuer'}
-                      </div>
-                    </button>
-                  ) : null}
+                          </div>
+                          <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-text-faint">
+                            {rulesInitialized ? (
+                              <span>
+                                {rCount} {rCount === 1 ? 'rule' : 'rules'}
+                              </span>
+                            ) : null}
+                            {identitiesInitialized && iCount > 0 ? (
+                              <span>
+                                {rulesInitialized ? '· ' : ''}
+                                {iCount}
+                                {identitiesCapped ? '+' : ''}{' '}
+                                {iCount === 1 && !identitiesCapped
+                                  ? 'identity'
+                                  : 'identities'}
+                              </span>
+                            ) : null}
+                            <span className="truncate font-mono text-data">
+                              {rulesInitialized ||
+                              (identitiesInitialized && iCount > 0)
+                                ? '· '
+                                : ''}
+                              {shortIssuerHost(issuer.issuer_url)}
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : isSigningKeysSelected || isUnmatchedSelected ? (
                   <button
                     type="button"
-                    aria-current={isSigningKeysSelected ? 'true' : undefined}
-                    onClick={() => setSelectedPane(SIGNING_KEYS_PANE)}
+                    onClick={() => setSelectedPane(null)}
+                    className="w-full rounded-sm border border-transparent px-3 py-2 text-left text-caption text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                  >
+                    Issuer setup (0 configured)
+                  </button>
+                ) : null}
+              </div>
+
+              {/* Rail footer: pinned to bottom of viewport height */}
+              <div
+                data-testid="federation-rail-footer"
+                className="shrink-0 mt-4 space-y-1 border-t border-border pt-3 lg:mt-0 lg:pb-1"
+              >
+                {issuersInitialized &&
+                identitiesInitialized &&
+                unmatchedIdentities.length > 0 ? (
+                  <button
+                    type="button"
+                    aria-current={isUnmatchedSelected ? 'true' : undefined}
+                    onClick={() => setSelectedPane(UNMATCHED_IDENTITIES_PANE)}
                     className={cx(
                       'w-full rounded-sm border px-3 py-2.5 text-left transition-colors',
                       'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
-                      isSigningKeysSelected
+                      isUnmatchedSelected
                         ? 'border-border bg-selected text-text'
                         : 'border-transparent hover:bg-hover-bg text-text-muted',
                     )}
                   >
                     <div className="flex items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-1.5 text-body-sm font-semibold text-text">
-                        <KeyRound
+                        <Unlink
                           className="size-3.5 text-text-faint"
                           aria-hidden="true"
                         />
-                        Signing keys
+                        Unmatched identities
                       </span>
-                      {signingKeysQuery.isError ? (
-                        <Badge tone="danger">Error</Badge>
-                      ) : !signingKeysInitialized ? null : signingKeys.length >
-                        0 ? (
-                        <Badge tone="ok">
-                          {
-                            signingKeys.filter((k) => k.status === 'active')
-                              .length
-                          }{' '}
-                          active
-                        </Badge>
-                      ) : (
-                        <span className="text-caption text-text-faint">
-                          Empty
-                        </span>
-                      )}
+                      <Badge tone="warn">{unmatchedIdentities.length}</Badge>
                     </div>
-                    {activeSigningKey ? (
-                      <div className="mt-1 truncate font-mono text-data text-text-faint">
-                        {middleTruncate(activeSigningKey.kid, 10, 6)} ·{' '}
-                        {activeSigningKey.algorithm}
-                      </div>
-                    ) : null}
+                    <div className="mt-1 text-caption text-text-faint">
+                      {identitiesCapped
+                        ? 'In latest 200 loaded · no matching issuer'
+                        : 'Authority not tied to a configured issuer'}
+                    </div>
                   </button>
-                </div>
-              </aside>
+                ) : null}
+                <button
+                  type="button"
+                  aria-current={isSigningKeysSelected ? 'true' : undefined}
+                  onClick={() => setSelectedPane(SIGNING_KEYS_PANE)}
+                  className={cx(
+                    'w-full rounded-sm border px-3 py-2.5 text-left transition-colors',
+                    'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+                    isSigningKeysSelected
+                      ? 'border-border bg-selected text-text'
+                      : 'border-transparent hover:bg-hover-bg text-text-muted',
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-body-sm font-semibold text-text">
+                      <KeyRound
+                        className="size-3.5 text-text-faint"
+                        aria-hidden="true"
+                      />
+                      Signing keys
+                    </span>
+                    {signingKeysQuery.isError ? (
+                      <Badge tone="danger">Error</Badge>
+                    ) : !signingKeysInitialized ? null : signingKeys.length >
+                      0 ? (
+                      <Badge tone="ok">
+                        {
+                          signingKeys.filter((k) => k.status === 'active')
+                            .length
+                        }{' '}
+                        active
+                      </Badge>
+                    ) : (
+                      <span className="text-caption text-text-faint">
+                        Empty
+                      </span>
+                    )}
+                  </div>
+                  {activeSigningKey ? (
+                    <div className="mt-1 truncate font-mono text-data text-text-faint">
+                      {middleTruncate(activeSigningKey.kid, 10, 6)} ·{' '}
+                      {activeSigningKey.algorithm}
+                    </div>
+                  ) : null}
+                </button>
+              </div>
+            </aside>
 
-              {/* Right Detail Pane: independently scrollable */}
-              <div
-                ref={detailPaneRef}
-                data-testid="federation-detail-scroll"
-                className="min-w-0 space-y-8 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pl-6 lg:pr-2 lg:pb-6"
-              >
-                {isUnmatchedSelected ? (
-                  <Section
-                    title="Unmatched external identities"
-                    titleAddon={
-                      <>
-                        <Badge tone="warn">{unmatchedIdentities.length}</Badge>
-                        <HelpIcon
-                          label="Unmatched identities info"
-                          text="External identities whose stored authority URL does not match a currently configured OIDC issuer (for example after an issuer URL changed or was deleted). You can unlink stale bindings here."
-                        />
-                        {identitiesCapped ? (
-                          <span className="text-caption text-text-faint">
-                            Latest 200 loaded
-                          </span>
-                        ) : null}
-                      </>
-                    }
-                  >
+            {/* Right Detail Pane: independently scrollable */}
+            <div
+              ref={detailPaneRef}
+              data-testid="federation-detail-scroll"
+              className="min-w-0 space-y-8 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pl-6 lg:pr-2 lg:pb-6"
+            >
+              {isUnmatchedSelected ? (
+                <Section
+                  title="Unmatched external identities"
+                  titleAddon={
+                    <>
+                      <Badge tone="warn">{unmatchedIdentities.length}</Badge>
+                      <HelpIcon
+                        label="Unmatched identities info"
+                        text="External identities whose stored authority URL does not match a currently configured OIDC issuer (for example after an issuer URL changed or was deleted). You can unlink stale bindings here."
+                      />
+                      {identitiesCapped ? (
+                        <span className="text-caption text-text-faint">
+                          Latest 200 loaded
+                        </span>
+                      ) : null}
+                    </>
+                  }
+                >
+                  <div className={FED_TABLE_WRAPPER_CLASS}>
+                    <Table className={FED_TABLE_CLASS}>
+                      <TableHead className={FED_THEAD_CLASS}>
+                        <TableRow>
+                          <TableHeadCell>Principal</TableHeadCell>
+                          <TableHeadCell>Subject</TableHeadCell>
+                          <TableHeadCell>Authority</TableHeadCell>
+                          <TableHeadCell>Last seen</TableHeadCell>
+                          <TableHeadCell className="text-right">
+                            Actions
+                          </TableHeadCell>
+                        </TableRow>
+                      </TableHead>
+                      <tbody className={FED_TBODY_CLASS}>
+                        {unmatchedIdentities.map((identity) => {
+                          const principalName =
+                            principalNameMap.get(identity.principal_id) ??
+                            identity.principal_id;
+                          return (
+                            <TableRow
+                              key={identity.id}
+                              className={FED_CARD_ROW_CLASS}
+                            >
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                                )}
+                              >
+                                <Link
+                                  to="/principals"
+                                  search={{
+                                    selectedId: identity.principal_id,
+                                  }}
+                                  className="font-medium text-accent-text hover:underline [overflow-wrap:anywhere]"
+                                >
+                                  {principalName}
+                                </Link>
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
+                                )}
+                              >
+                                <button
+                                  type="button"
+                                  aria-label={`Copy subject ID ${identity.subject}`}
+                                  title={identity.subject}
+                                  onClick={() =>
+                                    void copy(identity.subject, 'Subject ID')
+                                  }
+                                  className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                                >
+                                  <span className="truncate">
+                                    {middleTruncate(identity.subject, 12, 8)}
+                                  </span>
+                                  <Copy
+                                    className="size-3 shrink-0"
+                                    aria-hidden="true"
+                                  />
+                                </button>
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  'font-mono text-caption text-text-muted @max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:basis-full [overflow-wrap:anywhere]',
+                                )}
+                              >
+                                {identity.authority}
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  'text-text-muted @max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption',
+                                )}
+                              >
+                                <RelativeTime
+                                  ts={identity.last_seen_unix_secs * 1000}
+                                  compact
+                                />
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  'text-right @max-3xl:order-5 @max-3xl:shrink-0',
+                                )}
+                              >
+                                <IconButton
+                                  label={`Unlink ${principalName}`}
+                                  title="Unlink identity"
+                                  className="hover:bg-danger/12 hover:text-danger-text"
+                                  onClick={() => setPendingUnlink(identity)}
+                                >
+                                  <Unlink />
+                                </IconButton>
+                              </TableCell>
+                            </TableRow>
+                          );
+                        })}
+                      </tbody>
+                    </Table>
+                  </div>
+                </Section>
+              ) : isSigningKeysSelected ? (
+                <Section
+                  title="Signing keys"
+                  titleAddon={
+                    <HelpIcon
+                      label="Signing keys & rotation lifecycle"
+                      text="Server-managed Ed25519 keys for short-lived federated proxy bearer tokens (at+jwt). Rotating promotes a fresh active key while keeping the prior key as verify_only so active tokens drain cleanly; retiring a verify_only key rejects remaining tokens signed by it."
+                    />
+                  }
+                  action={
+                    signingKeys.length > 0 ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        iconLeft={<KeyRound />}
+                        disabled={
+                          signingKeysQuery.isLoading || signingKeysQuery.isError
+                        }
+                        onClick={() => setRotateConfirmOpen(true)}
+                      >
+                        Rotate signing key
+                      </Button>
+                    ) : undefined
+                  }
+                >
+                  {signingKeysQuery.isLoading ? (
+                    <div className="glass rounded-md overflow-hidden">
+                      <table className="w-full">
+                        <tbody>
+                          <SkeletonRow />
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : signingKeysQuery.isError ? (
+                    <Notice
+                      tone="danger"
+                      title="Failed to load signing keys"
+                      action={
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          onClick={() => void signingKeysQuery.refetch()}
+                        >
+                          Retry
+                        </Button>
+                      }
+                    >
+                      {formatMutationError(
+                        signingKeysQuery.error,
+                        'Could not load federated signing keys.',
+                      )}
+                    </Notice>
+                  ) : signingKeys.length === 0 ? (
+                    <div className="glass rounded-md">
+                      <EmptyState
+                        icon={<KeyRound />}
+                        title="No federated signing keys minted yet"
+                        description="A signing key is bootstrapped automatically on first token exchange, or you can rotate one now."
+                        action={
+                          <Button
+                            variant="secondary"
+                            iconLeft={<KeyRound />}
+                            onClick={() => setRotateConfirmOpen(true)}
+                          >
+                            Mint signing key
+                          </Button>
+                        }
+                      />
+                    </div>
+                  ) : (
                     <div className={FED_TABLE_WRAPPER_CLASS}>
                       <Table className={FED_TABLE_CLASS}>
                         <TableHead className={FED_THEAD_CLASS}>
                           <TableRow>
-                            <TableHeadCell>Principal</TableHeadCell>
-                            <TableHeadCell>Subject</TableHeadCell>
-                            <TableHeadCell>Authority</TableHeadCell>
-                            <TableHeadCell>Last seen</TableHeadCell>
+                            <TableHeadCell>KID</TableHeadCell>
+                            <TableHeadCell>Algorithm</TableHeadCell>
+                            <TableHeadCell>Status</TableHeadCell>
+                            <TableHeadCell>Created</TableHeadCell>
+                            <TableHeadCell>Rotated / Retired</TableHeadCell>
                             <TableHeadCell className="text-right">
                               Actions
                             </TableHeadCell>
                           </TableRow>
                         </TableHead>
                         <tbody className={FED_TBODY_CLASS}>
-                          {unmatchedIdentities.map((identity) => {
-                            const principalName =
-                              principalNameMap.get(identity.principal_id) ??
-                              identity.principal_id;
-                            return (
-                              <TableRow
-                                key={identity.id}
-                                className={FED_CARD_ROW_CLASS}
+                          {signingKeys.map((key) => (
+                            <TableRow
+                              key={key.kid}
+                              className={FED_CARD_ROW_CLASS}
+                            >
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                                )}
                               >
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
-                                  )}
+                                <button
+                                  type="button"
+                                  aria-label={`Copy signing key ID ${key.kid}`}
+                                  title={key.kid}
+                                  onClick={() => void copy(key.kid, 'KID')}
+                                  className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                                 >
-                                  <Link
-                                    to="/principals"
-                                    search={{
-                                      selectedId: identity.principal_id,
-                                    }}
-                                    className="font-medium text-accent-text hover:underline [overflow-wrap:anywhere]"
-                                  >
-                                    {principalName}
-                                  </Link>
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
-                                  )}
-                                >
-                                  <button
-                                    type="button"
-                                    aria-label={`Copy subject ID ${identity.subject}`}
-                                    title={identity.subject}
-                                    onClick={() =>
-                                      void copy(identity.subject, 'Subject ID')
-                                    }
-                                    className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-                                  >
-                                    <span className="truncate">
-                                      {middleTruncate(identity.subject, 12, 8)}
-                                    </span>
-                                    <Copy
-                                      className="size-3 shrink-0"
-                                      aria-hidden="true"
-                                    />
-                                  </button>
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    'font-mono text-caption text-text-muted @max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:basis-full [overflow-wrap:anywhere]',
-                                  )}
-                                >
-                                  {identity.authority}
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    'text-text-muted @max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption',
-                                  )}
-                                >
-                                  <RelativeTime
-                                    ts={identity.last_seen_unix_secs * 1000}
-                                    compact
+                                  <span className="truncate">{key.kid}</span>
+                                  <Copy
+                                    className="size-3 shrink-0"
+                                    aria-hidden="true"
                                   />
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    'text-right @max-3xl:order-5 @max-3xl:shrink-0',
-                                  )}
+                                </button>
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  'font-mono text-caption text-text-muted @max-3xl:order-3',
+                                )}
+                              >
+                                {key.algorithm}
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  '@max-3xl:order-2 @max-3xl:shrink-0',
+                                )}
+                              >
+                                <StatusBadge
+                                  tone={signingKeyTone(key.status)}
+                                  label={key.status}
+                                />
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  '@max-3xl:order-4 @max-3xl:text-caption @max-3xl:text-text-muted',
+                                )}
+                              >
+                                <span className="hidden @max-3xl:inline">
+                                  Created{' '}
+                                </span>
+                                <RelativeTime
+                                  ts={key.created_at_unix_secs * 1000}
+                                  compact
+                                />
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  '@max-3xl:order-5 @max-3xl:text-caption @max-3xl:text-text-muted',
+                                )}
+                              >
+                                {key.retired_at_unix_secs ? (
+                                  <>
+                                    <span className="hidden @max-3xl:inline">
+                                      Retired{' '}
+                                    </span>
+                                    <RelativeTime
+                                      ts={key.retired_at_unix_secs * 1000}
+                                      compact
+                                    />
+                                  </>
+                                ) : key.rotated_at_unix_secs ? (
+                                  <>
+                                    <span className="hidden @max-3xl:inline">
+                                      Rotated{' '}
+                                    </span>
+                                    <RelativeTime
+                                      ts={key.rotated_at_unix_secs * 1000}
+                                      compact
+                                    />
+                                  </>
+                                ) : (
+                                  <EmptyValue />
+                                )}
+                              </TableCell>
+                              <TableCell
+                                className={cx(
+                                  FED_CELL_RESET_CLASS,
+                                  'text-right @max-3xl:order-6 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                                )}
+                              >
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  disabled={key.status !== 'verify_only'}
+                                  onClick={() => setPendingRetireKid(key.kid)}
                                 >
-                                  <IconButton
-                                    label={`Unlink ${principalName}`}
-                                    title="Unlink identity"
-                                    className="hover:bg-danger/12 hover:text-danger-text"
-                                    onClick={() => setPendingUnlink(identity)}
-                                  >
-                                    <Unlink />
-                                  </IconButton>
-                                </TableCell>
-                              </TableRow>
-                            );
-                          })}
+                                  Retire
+                                </Button>
+                              </TableCell>
+                            </TableRow>
+                          ))}
                         </tbody>
                       </Table>
                     </div>
-                  </Section>
-                ) : isSigningKeysSelected ? (
+                  )}
+                </Section>
+              ) : issuersQuery.isError ? (
+                <Notice
+                  tone="danger"
+                  title="Failed to load OIDC issuers"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void issuersQuery.refetch()}
+                    >
+                      Retry
+                    </Button>
+                  }
+                >
+                  {formatMutationError(
+                    issuersQuery.error,
+                    'Could not load configured OIDC issuers.',
+                  )}
+                </Notice>
+              ) : !issuersInitialized ? (
+                <div className="glass rounded-md overflow-hidden">
+                  <table className="w-full">
+                    <tbody>
+                      <SkeletonRow />
+                      <SkeletonRow />
+                    </tbody>
+                  </table>
+                </div>
+              ) : !selectedIssuer ? (
+                <div className="glass rounded-md">
+                  <EmptyState
+                    icon={<ShieldCheck />}
+                    title="No OIDC issuers configured"
+                    description="Add an OIDC issuer (Google, Okta, Entra, Keycloak, GitHub Actions, or Cloudflare Access) to exchange external JWTs for short-lived proxy tokens."
+                    action={
+                      <div className="flex flex-wrap items-center justify-center gap-2">
+                        <Button
+                          variant="primary"
+                          iconLeft={<Terminal />}
+                          onClick={() => setTab('setup')}
+                        >
+                          Set up with AI agent
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          iconLeft={<Plus />}
+                          onClick={openCreateIssuer}
+                        >
+                          Add issuer manually
+                        </Button>
+                      </div>
+                    }
+                  />
+                </div>
+              ) : (
+                <>
+                  {/* Selected Issuer Header */}
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-5">
+                    <div className="min-w-0 max-w-full space-y-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h2 className="text-title-page text-text">
+                          {selectedIssuer.name}
+                        </h2>
+                        <button
+                          type="button"
+                          aria-label={`Copy issuer ID ${selectedIssuer.id}`}
+                          title={selectedIssuer.id}
+                          onClick={() =>
+                            void copy(selectedIssuer.id, 'Issuer ID')
+                          }
+                          className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                        >
+                          <span className="truncate">
+                            {middleTruncate(selectedIssuer.id, 8, 6)}
+                          </span>
+                          <Copy
+                            className="size-3 shrink-0"
+                            aria-hidden="true"
+                          />
+                        </button>
+                        {!selectedIssuer.enabled ? (
+                          <StatusBadge tone="neutral" label="Disabled" />
+                        ) : null}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          aria-label={`Copy issuer URL ${selectedIssuer.issuer_url}`}
+                          title={selectedIssuer.issuer_url}
+                          onClick={() =>
+                            void copy(selectedIssuer.issuer_url, 'Issuer URL')
+                          }
+                          className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                        >
+                          <span className="truncate">
+                            {selectedIssuer.issuer_url}
+                          </span>
+                          <Copy
+                            className="size-3 shrink-0"
+                            aria-hidden="true"
+                          />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        iconLeft={<Pencil />}
+                        onClick={() => openEditIssuer(selectedIssuer)}
+                      >
+                        Edit
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        iconLeft={<Trash2 />}
+                        onClick={() => {
+                          setDeleteIssuerError(null);
+                          setDeleteIssuerSession(selectedIssuer);
+                        }}
+                      >
+                        Delete
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Metadata well: Allowed audiences + Transport/subject options */}
+                  <div className="well grid grid-cols-1 gap-4 p-4 md:grid-cols-2">
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="text-caption font-medium text-text-faint">
+                        Allowed audiences ({selectedIssuer.audiences.length})
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedIssuer.audiences.map((aud) => (
+                          <button
+                            key={aud}
+                            type="button"
+                            aria-label={`Copy audience ${aud}`}
+                            title={aud}
+                            onClick={() => void copy(aud, 'Audience')}
+                            className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                          >
+                            <span className="truncate">
+                              {middleTruncate(aud, 24, 14)}
+                            </span>
+                            <Copy
+                              className="size-3 shrink-0"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div className="min-w-0 space-y-1.5">
+                      <div className="text-caption font-medium text-text-faint">
+                        Transport & subject options
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {selectedIssuer.seeded_by_config ? (
+                          <Badge tone="neutral">config</Badge>
+                        ) : null}
+                        {selectedIssuer.proxy_header ? (
+                          <Badge tone="mono">
+                            header: {selectedIssuer.proxy_header}
+                          </Badge>
+                        ) : (
+                          <span className="text-body-sm text-text-muted">
+                            Standard RFC 7523 jwt-bearer
+                          </span>
+                        )}
+                        {selectedIssuer.fallback_subject_claim ? (
+                          <Badge tone="mono">
+                            fallback sub:{' '}
+                            {selectedIssuer.fallback_subject_claim}
+                          </Badge>
+                        ) : null}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Scoped Mapping Rules */}
                   <Section
-                    title="Signing keys"
+                    title="Mapping rules"
                     titleAddon={
-                      <HelpIcon
-                        label="Signing keys & rotation lifecycle"
-                        text="Server-managed Ed25519 keys for short-lived federated proxy bearer tokens (at+jwt). Rotating promotes a fresh active key while keeping the prior key as verify_only so active tokens drain cleanly; retiring a verify_only key rejects remaining tokens signed by it."
-                      />
+                      rulesInitialized ? (
+                        <Badge tone="neutral">{scopedRules.length}</Badge>
+                      ) : undefined
                     }
                     action={
-                      signingKeys.length > 0 ? (
+                      !rulesInitialized ||
+                      rulesQuery.isError ||
+                      scopedRules.length > 0 ? (
                         <Button
                           size="sm"
                           variant="secondary"
-                          iconLeft={<KeyRound />}
-                          disabled={
-                            signingKeysQuery.isLoading ||
-                            signingKeysQuery.isError
-                          }
-                          onClick={() => setRotateConfirmOpen(true)}
+                          iconLeft={<Plus />}
+                          onClick={() => openCreateRule(selectedIssuer.id)}
                         >
-                          Rotate signing key
+                          Add rule
                         </Button>
                       ) : undefined
                     }
                   >
-                    {signingKeysQuery.isLoading ? (
-                      <div className="glass rounded-md overflow-hidden">
-                        <table className="w-full">
-                          <tbody>
-                            <SkeletonRow />
-                          </tbody>
-                        </table>
-                      </div>
-                    ) : signingKeysQuery.isError ? (
+                    {rulesQuery.isError ? (
                       <Notice
                         tone="danger"
-                        title="Failed to load signing keys"
+                        title="Failed to load mapping rules"
                         action={
                           <Button
                             size="sm"
                             variant="secondary"
-                            onClick={() => void signingKeysQuery.refetch()}
+                            onClick={() => void rulesQuery.refetch()}
                           >
                             Retry
                           </Button>
                         }
                       >
                         {formatMutationError(
-                          signingKeysQuery.error,
-                          'Could not load federated signing keys.',
+                          rulesQuery.error,
+                          'Could not load federation mapping rules.',
                         )}
                       </Notice>
-                    ) : signingKeys.length === 0 ? (
+                    ) : !rulesInitialized ? (
+                      <div className="glass rounded-md overflow-hidden">
+                        <table className="w-full">
+                          <tbody>
+                            <SkeletonRow />
+                            <SkeletonRow />
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : scopedRules.length === 0 ? (
                       <div className="glass rounded-md">
                         <EmptyState
-                          icon={<KeyRound />}
-                          title="No federated signing keys minted yet"
-                          description="A signing key is bootstrapped automatically on first token exchange, or you can rotate one now."
+                          icon={<ShieldCheck />}
+                          title="No mapping rules for this issuer"
+                          description="Add a rule to map incoming OIDC claims from this issuer to principals and token TTLs."
                           action={
                             <Button
                               variant="secondary"
-                              iconLeft={<KeyRound />}
-                              onClick={() => setRotateConfirmOpen(true)}
+                              iconLeft={<Plus />}
+                              onClick={() => openCreateRule(selectedIssuer.id)}
                             >
-                              Mint signing key
+                              Add rule
                             </Button>
                           }
                         />
@@ -1685,771 +2029,391 @@ export function FederationPage() {
                         <Table className={FED_TABLE_CLASS}>
                           <TableHead className={FED_THEAD_CLASS}>
                             <TableRow>
-                              <TableHeadCell>KID</TableHeadCell>
-                              <TableHeadCell>Algorithm</TableHeadCell>
-                              <TableHeadCell>Status</TableHeadCell>
-                              <TableHeadCell>Created</TableHeadCell>
-                              <TableHeadCell>Rotated / Retired</TableHeadCell>
+                              <TableHeadCell className="w-[24%]">
+                                Rule
+                              </TableHeadCell>
+                              <TableHeadCell className="w-[24%]">
+                                Target
+                              </TableHeadCell>
+                              <TableHeadCell className="w-[37%]">
+                                Match claims
+                              </TableHeadCell>
+                              <TableHeadCell className="w-[7%]">
+                                TTL
+                              </TableHeadCell>
+                              <TableHeadCell className="w-[8%] text-right">
+                                Actions
+                              </TableHeadCell>
+                            </TableRow>
+                          </TableHead>
+                          <tbody className={FED_TBODY_CLASS}>
+                            {scopedRules.map((rule) => {
+                              const resolvedTargetName =
+                                rule.target_principal_id
+                                  ? principalNameMap.get(
+                                      rule.target_principal_id,
+                                    )
+                                  : undefined;
+                              const claims = structuredRuleClaims(rule);
+                              return (
+                                <TableRow
+                                  key={rule.id}
+                                  className={FED_CARD_ROW_CLASS}
+                                >
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                                    )}
+                                  >
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <span
+                                        className="font-medium text-text [overflow-wrap:anywhere]"
+                                        title={rule.id}
+                                      >
+                                        {rule.name}
+                                      </span>
+                                      {!rule.enabled ? (
+                                        <Badge tone="neutral">Disabled</Badge>
+                                      ) : null}
+                                    </div>
+                                  </TableCell>
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
+                                    )}
+                                  >
+                                    {rule.target_principal_id ? (
+                                      resolvedTargetName ? (
+                                        <Link
+                                          to="/principals"
+                                          search={{
+                                            selectedId:
+                                              rule.target_principal_id,
+                                          }}
+                                          className="inline-block text-body-sm font-medium text-accent-text hover:underline [overflow-wrap:anywhere]"
+                                        >
+                                          → {resolvedTargetName}
+                                        </Link>
+                                      ) : (
+                                        <div className="text-body-sm text-text-muted [overflow-wrap:anywhere]">
+                                          → {rule.target_principal_id}
+                                          {!principalsQuery.isLoading &&
+                                          !principalsQuery.isError
+                                            ? ' (unavailable)'
+                                            : ''}
+                                        </div>
+                                      )
+                                    ) : (
+                                      <div>
+                                        <Badge tone="accent">
+                                          <Users
+                                            className="size-3"
+                                            aria-hidden="true"
+                                          />
+                                          JIT human
+                                        </Badge>
+                                        {rule.jit_template?.name_prefix ||
+                                        (rule.jit_template?.name_source &&
+                                          rule.jit_template.name_source !==
+                                            'email') ? (
+                                          <div className="mt-1 text-caption text-text-muted">
+                                            {[
+                                              rule.jit_template.name_prefix
+                                                ? `prefix: ${rule.jit_template.name_prefix}`
+                                                : null,
+                                              rule.jit_template.name_source &&
+                                              rule.jit_template.name_source !==
+                                                'email'
+                                                ? `name: ${rule.jit_template.name_source}`
+                                                : null,
+                                            ]
+                                              .filter(Boolean)
+                                              .join(' · ')}
+                                          </div>
+                                        ) : null}
+                                      </div>
+                                    )}
+                                  </TableCell>
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:basis-full',
+                                    )}
+                                  >
+                                    {claims.length === 0 ? (
+                                      <span className="text-caption text-text-faint">
+                                        any valid token
+                                      </span>
+                                    ) : (
+                                      <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+                                        {claims.map((claim) =>
+                                          claim.isFlag ? (
+                                            <Badge
+                                              key={`${claim.key}:${claim.value}`}
+                                              tone="mono"
+                                            >
+                                              {claim.key}
+                                            </Badge>
+                                          ) : (
+                                            <button
+                                              key={`${claim.key}:${claim.value}`}
+                                              type="button"
+                                              aria-label={`Copy ${claim.key} ${claim.value}`}
+                                              title={`${claim.key}=${claim.value}`}
+                                              onClick={() =>
+                                                void copy(
+                                                  claim.value,
+                                                  claim.key,
+                                                )
+                                              }
+                                              className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center overflow-hidden rounded-sm border border-border-row bg-overlay-3 font-mono text-data transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-accent"
+                                            >
+                                              <span className="shrink-0 border-r border-border-row bg-overlay-5 px-1.5 py-0.5 text-text-faint">
+                                                {claim.key}
+                                              </span>
+                                              <span className="max-w-[16rem] truncate px-1.5 py-0.5 text-text">
+                                                {middleTruncate(
+                                                  claim.value,
+                                                  20,
+                                                  10,
+                                                )}
+                                              </span>
+                                            </button>
+                                          ),
+                                        )}
+                                      </div>
+                                    )}
+                                  </TableCell>
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      'text-body-sm text-text-muted @max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption',
+                                    )}
+                                    title={`${rule.token_ttl_secs}s`}
+                                  >
+                                    <span className="hidden @max-3xl:inline">
+                                      TTL{' '}
+                                    </span>
+                                    {formatTokenTtl(rule.token_ttl_secs)}
+                                  </TableCell>
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      'text-right @max-3xl:order-5 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
+                                    )}
+                                  >
+                                    <div className="inline-flex items-center justify-end gap-0.5 @max-3xl:justify-start">
+                                      <IconButton
+                                        label={`Edit ${rule.name}`}
+                                        title="Edit rule"
+                                        onClick={() => openEditRule(rule)}
+                                      >
+                                        <Pencil />
+                                      </IconButton>
+                                      <IconButton
+                                        label={`Delete ${rule.name}`}
+                                        title="Delete rule"
+                                        className="hover:bg-danger/12 hover:text-danger-text"
+                                        onClick={() => {
+                                          setDeleteRuleError(null);
+                                          setDeleteRuleSession(rule);
+                                        }}
+                                      >
+                                        <Trash2 />
+                                      </IconButton>
+                                    </div>
+                                  </TableCell>
+                                </TableRow>
+                              );
+                            })}
+                          </tbody>
+                        </Table>
+                      </div>
+                    )}
+                  </Section>
+
+                  {/* Scoped External Identities */}
+                  <Section
+                    title="External identities"
+                    titleAddon={
+                      <>
+                        {scopedIdentities.length > 0 ? (
+                          <Badge tone="neutral">
+                            {scopedIdentities.length}
+                          </Badge>
+                        ) : null}
+                        <HelpIcon
+                          label="External identities info"
+                          text="Per-user (authority, subject) bindings created by jit_human rules for this issuer. Fixed explicit_principal mappings are listed under Mapping rules above."
+                        />
+                        {identitiesCapped ? (
+                          <span className="text-caption text-text-faint">
+                            Latest 200 loaded
+                          </span>
+                        ) : null}
+                      </>
+                    }
+                  >
+                    {identitiesQuery.isLoading ? (
+                      <div className="glass rounded-md overflow-hidden">
+                        <table className="w-full">
+                          <tbody>
+                            <SkeletonRow />
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : identitiesQuery.isError ? (
+                      <Notice
+                        tone="danger"
+                        title="Failed to load external identities"
+                        action={
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            onClick={() => void identitiesQuery.refetch()}
+                          >
+                            Retry
+                          </Button>
+                        }
+                      >
+                        {formatMutationError(
+                          identitiesQuery.error,
+                          'Could not load linked external identities.',
+                        )}
+                      </Notice>
+                    ) : scopedIdentities.length === 0 ? (
+                      <EmptyState
+                        icon={<Unlink />}
+                        title={
+                          identitiesCapped
+                            ? 'No identities for this issuer in latest 200'
+                            : 'No federated external identities yet'
+                        }
+                        description={
+                          identitiesCapped
+                            ? 'Only the 200 most recently seen external identities are loaded. Older bindings for this issuer may exist beyond this window.'
+                            : 'Identities appear automatically after a user signs in via a jit_human rule for this issuer. Fixed explicit_principal mappings are shown in Mapping rules above.'
+                        }
+                      />
+                    ) : (
+                      <div className={FED_TABLE_WRAPPER_CLASS}>
+                        <Table className={FED_TABLE_CLASS}>
+                          <TableHead className={FED_THEAD_CLASS}>
+                            <TableRow>
+                              <TableHeadCell>Principal</TableHeadCell>
+                              <TableHeadCell>Subject</TableHeadCell>
+                              <TableHeadCell>Last seen</TableHeadCell>
                               <TableHeadCell className="text-right">
                                 Actions
                               </TableHeadCell>
                             </TableRow>
                           </TableHead>
                           <tbody className={FED_TBODY_CLASS}>
-                            {signingKeys.map((key) => (
-                              <TableRow
-                                key={key.kid}
-                                className={FED_CARD_ROW_CLASS}
-                              >
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
-                                  )}
+                            {scopedIdentities.map((identity) => {
+                              const principalName =
+                                principalNameMap.get(identity.principal_id) ??
+                                identity.principal_id;
+                              return (
+                                <TableRow
+                                  key={identity.id}
+                                  className={FED_CARD_ROW_CLASS}
                                 >
-                                  <button
-                                    type="button"
-                                    aria-label={`Copy signing key ID ${key.kid}`}
-                                    title={key.kid}
-                                    onClick={() => void copy(key.kid, 'KID')}
-                                    className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                                    )}
                                   >
-                                    <span className="truncate">{key.kid}</span>
-                                    <Copy
-                                      className="size-3 shrink-0"
-                                      aria-hidden="true"
+                                    <Link
+                                      to="/principals"
+                                      search={{
+                                        selectedId: identity.principal_id,
+                                      }}
+                                      className="font-medium text-accent-text hover:underline [overflow-wrap:anywhere]"
+                                    >
+                                      {principalName}
+                                    </Link>
+                                    {identity.email_snapshot &&
+                                    identity.email_snapshot !==
+                                      principalName ? (
+                                      <div className="text-caption text-text-muted [overflow-wrap:anywhere]">
+                                        {identity.email_snapshot}
+                                      </div>
+                                    ) : null}
+                                  </TableCell>
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
+                                    )}
+                                  >
+                                    <button
+                                      type="button"
+                                      aria-label={`Copy subject ID ${identity.subject}`}
+                                      title={identity.subject}
+                                      onClick={() =>
+                                        void copy(
+                                          identity.subject,
+                                          'Subject ID',
+                                        )
+                                      }
+                                      className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                                    >
+                                      <span className="truncate">
+                                        {middleTruncate(
+                                          identity.subject,
+                                          12,
+                                          8,
+                                        )}
+                                      </span>
+                                      <Copy
+                                        className="size-3 shrink-0"
+                                        aria-hidden="true"
+                                      />
+                                    </button>
+                                  </TableCell>
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      'text-text-muted @max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption',
+                                    )}
+                                  >
+                                    <RelativeTime
+                                      ts={identity.last_seen_unix_secs * 1000}
+                                      compact
                                     />
-                                  </button>
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    'font-mono text-caption text-text-muted @max-3xl:order-3',
-                                  )}
-                                >
-                                  {key.algorithm}
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    '@max-3xl:order-2 @max-3xl:shrink-0',
-                                  )}
-                                >
-                                  <StatusBadge
-                                    tone={signingKeyTone(key.status)}
-                                    label={key.status}
-                                  />
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    '@max-3xl:order-4 @max-3xl:text-caption @max-3xl:text-text-muted',
-                                  )}
-                                >
-                                  <span className="hidden @max-3xl:inline">
-                                    Created{' '}
-                                  </span>
-                                  <RelativeTime
-                                    ts={key.created_at_unix_secs * 1000}
-                                    compact
-                                  />
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    '@max-3xl:order-5 @max-3xl:text-caption @max-3xl:text-text-muted',
-                                  )}
-                                >
-                                  {key.retired_at_unix_secs ? (
-                                    <>
-                                      <span className="hidden @max-3xl:inline">
-                                        Retired{' '}
-                                      </span>
-                                      <RelativeTime
-                                        ts={key.retired_at_unix_secs * 1000}
-                                        compact
-                                      />
-                                    </>
-                                  ) : key.rotated_at_unix_secs ? (
-                                    <>
-                                      <span className="hidden @max-3xl:inline">
-                                        Rotated{' '}
-                                      </span>
-                                      <RelativeTime
-                                        ts={key.rotated_at_unix_secs * 1000}
-                                        compact
-                                      />
-                                    </>
-                                  ) : (
-                                    <EmptyValue />
-                                  )}
-                                </TableCell>
-                                <TableCell
-                                  className={cx(
-                                    FED_CELL_RESET_CLASS,
-                                    'text-right @max-3xl:order-6 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
-                                  )}
-                                >
-                                  <Button
-                                    size="sm"
-                                    variant="danger"
-                                    disabled={key.status !== 'verify_only'}
-                                    onClick={() => setPendingRetireKid(key.kid)}
+                                  </TableCell>
+                                  <TableCell
+                                    className={cx(
+                                      FED_CELL_RESET_CLASS,
+                                      'text-right @max-3xl:order-4 @max-3xl:shrink-0',
+                                    )}
                                   >
-                                    Retire
-                                  </Button>
-                                </TableCell>
-                              </TableRow>
-                            ))}
+                                    <IconButton
+                                      label={`Unlink ${principalName}`}
+                                      title="Unlink identity"
+                                      className="hover:bg-danger/12 hover:text-danger-text"
+                                      onClick={() => setPendingUnlink(identity)}
+                                    >
+                                      <Unlink />
+                                    </IconButton>
+                                  </TableCell>
+                                </TableRow>
+                              );
+                            })}
                           </tbody>
                         </Table>
                       </div>
                     )}
                   </Section>
-                ) : issuersQuery.isError ? (
-                  <Notice
-                    tone="danger"
-                    title="Failed to load OIDC issuers"
-                    action={
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onClick={() => void issuersQuery.refetch()}
-                      >
-                        Retry
-                      </Button>
-                    }
-                  >
-                    {formatMutationError(
-                      issuersQuery.error,
-                      'Could not load configured OIDC issuers.',
-                    )}
-                  </Notice>
-                ) : !issuersInitialized ? (
-                  <div className="glass rounded-md overflow-hidden">
-                    <table className="w-full">
-                      <tbody>
-                        <SkeletonRow />
-                        <SkeletonRow />
-                      </tbody>
-                    </table>
-                  </div>
-                ) : !selectedIssuer ? (
-                  <div className="glass rounded-md">
-                    <EmptyState
-                      icon={<ShieldCheck />}
-                      title="No OIDC issuers configured"
-                      description="Add an OIDC issuer (Google, Okta, Entra, Keycloak, GitHub Actions, or Cloudflare Access) to exchange external JWTs for short-lived proxy tokens."
-                      action={
-                        <div className="flex flex-wrap items-center justify-center gap-2">
-                          <Button
-                            variant="primary"
-                            iconLeft={<Terminal />}
-                            onClick={() => setTab('setup')}
-                          >
-                            Set up with AI agent
-                          </Button>
-                          <Button
-                            variant="secondary"
-                            iconLeft={<Plus />}
-                            onClick={openCreateIssuer}
-                          >
-                            Add issuer manually
-                          </Button>
-                        </div>
-                      }
-                    />
-                  </div>
-                ) : (
-                  <>
-                    {/* Selected Issuer Header */}
-                    <div className="flex flex-wrap items-start justify-between gap-4 border-b border-border pb-5">
-                      <div className="min-w-0 max-w-full space-y-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <h2 className="text-title-page text-text">
-                            {selectedIssuer.name}
-                          </h2>
-                          <button
-                            type="button"
-                            aria-label={`Copy issuer ID ${selectedIssuer.id}`}
-                            title={selectedIssuer.id}
-                            onClick={() =>
-                              void copy(selectedIssuer.id, 'Issuer ID')
-                            }
-                            className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-                          >
-                            <span className="truncate">
-                              {middleTruncate(selectedIssuer.id, 8, 6)}
-                            </span>
-                            <Copy
-                              className="size-3 shrink-0"
-                              aria-hidden="true"
-                            />
-                          </button>
-                          {!selectedIssuer.enabled ? (
-                            <StatusBadge tone="neutral" label="Disabled" />
-                          ) : null}
-                        </div>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            aria-label={`Copy issuer URL ${selectedIssuer.issuer_url}`}
-                            title={selectedIssuer.issuer_url}
-                            onClick={() =>
-                              void copy(selectedIssuer.issuer_url, 'Issuer URL')
-                            }
-                            className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-                          >
-                            <span className="truncate">
-                              {selectedIssuer.issuer_url}
-                            </span>
-                            <Copy
-                              className="size-3 shrink-0"
-                              aria-hidden="true"
-                            />
-                          </button>
-                        </div>
-                      </div>
-                      <div className="flex shrink-0 flex-wrap items-center gap-2">
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          iconLeft={<Pencil />}
-                          onClick={() => openEditIssuer(selectedIssuer)}
-                        >
-                          Edit
-                        </Button>
-                        <Button
-                          size="sm"
-                          variant="danger"
-                          iconLeft={<Trash2 />}
-                          onClick={() => {
-                            setDeleteIssuerError(null);
-                            setDeleteIssuerSession(selectedIssuer);
-                          }}
-                        >
-                          Delete
-                        </Button>
-                      </div>
-                    </div>
-
-                    {/* Metadata well: Allowed audiences + Transport/subject options */}
-                    <div className="well grid grid-cols-1 gap-4 p-4 md:grid-cols-2">
-                      <div className="min-w-0 space-y-1.5">
-                        <div className="text-caption font-medium text-text-faint">
-                          Allowed audiences ({selectedIssuer.audiences.length})
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {selectedIssuer.audiences.map((aud) => (
-                            <button
-                              key={aud}
-                              type="button"
-                              aria-label={`Copy audience ${aud}`}
-                              title={aud}
-                              onClick={() => void copy(aud, 'Audience')}
-                              className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-                            >
-                              <span className="truncate">
-                                {middleTruncate(aud, 24, 14)}
-                              </span>
-                              <Copy
-                                className="size-3 shrink-0"
-                                aria-hidden="true"
-                              />
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="min-w-0 space-y-1.5">
-                        <div className="text-caption font-medium text-text-faint">
-                          Transport & subject options
-                        </div>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {selectedIssuer.seeded_by_config ? (
-                            <Badge tone="neutral">config</Badge>
-                          ) : null}
-                          {selectedIssuer.proxy_header ? (
-                            <Badge tone="mono">
-                              header: {selectedIssuer.proxy_header}
-                            </Badge>
-                          ) : (
-                            <span className="text-body-sm text-text-muted">
-                              Standard RFC 7523 jwt-bearer
-                            </span>
-                          )}
-                          {selectedIssuer.fallback_subject_claim ? (
-                            <Badge tone="mono">
-                              fallback sub:{' '}
-                              {selectedIssuer.fallback_subject_claim}
-                            </Badge>
-                          ) : null}
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Scoped Mapping Rules */}
-                    <Section
-                      title="Mapping rules"
-                      titleAddon={
-                        rulesInitialized ? (
-                          <Badge tone="neutral">{scopedRules.length}</Badge>
-                        ) : undefined
-                      }
-                      action={
-                        !rulesInitialized ||
-                        rulesQuery.isError ||
-                        scopedRules.length > 0 ? (
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            iconLeft={<Plus />}
-                            onClick={() => openCreateRule(selectedIssuer.id)}
-                          >
-                            Add rule
-                          </Button>
-                        ) : undefined
-                      }
-                    >
-                      {rulesQuery.isError ? (
-                        <Notice
-                          tone="danger"
-                          title="Failed to load mapping rules"
-                          action={
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() => void rulesQuery.refetch()}
-                            >
-                              Retry
-                            </Button>
-                          }
-                        >
-                          {formatMutationError(
-                            rulesQuery.error,
-                            'Could not load federation mapping rules.',
-                          )}
-                        </Notice>
-                      ) : !rulesInitialized ? (
-                        <div className="glass rounded-md overflow-hidden">
-                          <table className="w-full">
-                            <tbody>
-                              <SkeletonRow />
-                              <SkeletonRow />
-                            </tbody>
-                          </table>
-                        </div>
-                      ) : scopedRules.length === 0 ? (
-                        <div className="glass rounded-md">
-                          <EmptyState
-                            icon={<ShieldCheck />}
-                            title="No mapping rules for this issuer"
-                            description="Add a rule to map incoming OIDC claims from this issuer to principals and token TTLs."
-                            action={
-                              <Button
-                                variant="secondary"
-                                iconLeft={<Plus />}
-                                onClick={() =>
-                                  openCreateRule(selectedIssuer.id)
-                                }
-                              >
-                                Add rule
-                              </Button>
-                            }
-                          />
-                        </div>
-                      ) : (
-                        <div className={FED_TABLE_WRAPPER_CLASS}>
-                          <Table className={FED_TABLE_CLASS}>
-                            <TableHead className={FED_THEAD_CLASS}>
-                              <TableRow>
-                                <TableHeadCell className="w-[24%]">
-                                  Rule
-                                </TableHeadCell>
-                                <TableHeadCell className="w-[24%]">
-                                  Target
-                                </TableHeadCell>
-                                <TableHeadCell className="w-[37%]">
-                                  Match claims
-                                </TableHeadCell>
-                                <TableHeadCell className="w-[7%]">
-                                  TTL
-                                </TableHeadCell>
-                                <TableHeadCell className="w-[8%] text-right">
-                                  Actions
-                                </TableHeadCell>
-                              </TableRow>
-                            </TableHead>
-                            <tbody className={FED_TBODY_CLASS}>
-                              {scopedRules.map((rule) => {
-                                const resolvedTargetName =
-                                  rule.target_principal_id
-                                    ? principalNameMap.get(
-                                        rule.target_principal_id,
-                                      )
-                                    : undefined;
-                                const claims = structuredRuleClaims(rule);
-                                return (
-                                  <TableRow
-                                    key={rule.id}
-                                    className={FED_CARD_ROW_CLASS}
-                                  >
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
-                                      )}
-                                    >
-                                      <div className="flex flex-wrap items-center gap-1.5">
-                                        <span
-                                          className="font-medium text-text [overflow-wrap:anywhere]"
-                                          title={rule.id}
-                                        >
-                                          {rule.name}
-                                        </span>
-                                        {!rule.enabled ? (
-                                          <Badge tone="neutral">Disabled</Badge>
-                                        ) : null}
-                                      </div>
-                                    </TableCell>
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
-                                      )}
-                                    >
-                                      {rule.target_principal_id ? (
-                                        resolvedTargetName ? (
-                                          <Link
-                                            to="/principals"
-                                            search={{
-                                              selectedId:
-                                                rule.target_principal_id,
-                                            }}
-                                            className="inline-block text-body-sm font-medium text-accent-text hover:underline [overflow-wrap:anywhere]"
-                                          >
-                                            → {resolvedTargetName}
-                                          </Link>
-                                        ) : (
-                                          <div className="text-body-sm text-text-muted [overflow-wrap:anywhere]">
-                                            → {rule.target_principal_id}
-                                            {!principalsQuery.isLoading &&
-                                            !principalsQuery.isError
-                                              ? ' (unavailable)'
-                                              : ''}
-                                          </div>
-                                        )
-                                      ) : (
-                                        <div>
-                                          <Badge tone="accent">
-                                            <Users
-                                              className="size-3"
-                                              aria-hidden="true"
-                                            />
-                                            JIT human
-                                          </Badge>
-                                          {rule.jit_template?.name_prefix ||
-                                          (rule.jit_template?.name_source &&
-                                            rule.jit_template.name_source !==
-                                              'email') ? (
-                                            <div className="mt-1 text-caption text-text-muted">
-                                              {[
-                                                rule.jit_template.name_prefix
-                                                  ? `prefix: ${rule.jit_template.name_prefix}`
-                                                  : null,
-                                                rule.jit_template.name_source &&
-                                                rule.jit_template
-                                                  .name_source !== 'email'
-                                                  ? `name: ${rule.jit_template.name_source}`
-                                                  : null,
-                                              ]
-                                                .filter(Boolean)
-                                                .join(' · ')}
-                                            </div>
-                                          ) : null}
-                                        </div>
-                                      )}
-                                    </TableCell>
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        '@max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:basis-full',
-                                      )}
-                                    >
-                                      {claims.length === 0 ? (
-                                        <span className="text-caption text-text-faint">
-                                          any valid token
-                                        </span>
-                                      ) : (
-                                        <div className="flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
-                                          {claims.map((claim) =>
-                                            claim.isFlag ? (
-                                              <Badge
-                                                key={`${claim.key}:${claim.value}`}
-                                                tone="mono"
-                                              >
-                                                {claim.key}
-                                              </Badge>
-                                            ) : (
-                                              <button
-                                                key={`${claim.key}:${claim.value}`}
-                                                type="button"
-                                                aria-label={`Copy ${claim.key} ${claim.value}`}
-                                                title={`${claim.key}=${claim.value}`}
-                                                onClick={() =>
-                                                  void copy(
-                                                    claim.value,
-                                                    claim.key,
-                                                  )
-                                                }
-                                                className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center overflow-hidden rounded-sm border border-border-row bg-overlay-3 font-mono text-data transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-accent"
-                                              >
-                                                <span className="shrink-0 border-r border-border-row bg-overlay-5 px-1.5 py-0.5 text-text-faint">
-                                                  {claim.key}
-                                                </span>
-                                                <span className="max-w-[16rem] truncate px-1.5 py-0.5 text-text">
-                                                  {middleTruncate(
-                                                    claim.value,
-                                                    20,
-                                                    10,
-                                                  )}
-                                                </span>
-                                              </button>
-                                            ),
-                                          )}
-                                        </div>
-                                      )}
-                                    </TableCell>
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        'text-body-sm text-text-muted @max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption',
-                                      )}
-                                      title={`${rule.token_ttl_secs}s`}
-                                    >
-                                      <span className="hidden @max-3xl:inline">
-                                        TTL{' '}
-                                      </span>
-                                      {formatTokenTtl(rule.token_ttl_secs)}
-                                    </TableCell>
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        'text-right @max-3xl:order-5 @max-3xl:basis-full @max-3xl:pt-1 @max-3xl:text-left',
-                                      )}
-                                    >
-                                      <div className="inline-flex items-center justify-end gap-0.5 @max-3xl:justify-start">
-                                        <IconButton
-                                          label={`Edit ${rule.name}`}
-                                          title="Edit rule"
-                                          onClick={() => openEditRule(rule)}
-                                        >
-                                          <Pencil />
-                                        </IconButton>
-                                        <IconButton
-                                          label={`Delete ${rule.name}`}
-                                          title="Delete rule"
-                                          className="hover:bg-danger/12 hover:text-danger-text"
-                                          onClick={() => {
-                                            setDeleteRuleError(null);
-                                            setDeleteRuleSession(rule);
-                                          }}
-                                        >
-                                          <Trash2 />
-                                        </IconButton>
-                                      </div>
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </tbody>
-                          </Table>
-                        </div>
-                      )}
-                    </Section>
-
-                    {/* Scoped External Identities */}
-                    <Section
-                      title="External identities"
-                      titleAddon={
-                        <>
-                          {scopedIdentities.length > 0 ? (
-                            <Badge tone="neutral">
-                              {scopedIdentities.length}
-                            </Badge>
-                          ) : null}
-                          <HelpIcon
-                            label="External identities info"
-                            text="Per-user (authority, subject) bindings created by jit_human rules for this issuer. Fixed explicit_principal mappings are listed under Mapping rules above."
-                          />
-                          {identitiesCapped ? (
-                            <span className="text-caption text-text-faint">
-                              Latest 200 loaded
-                            </span>
-                          ) : null}
-                        </>
-                      }
-                    >
-                      {identitiesQuery.isLoading ? (
-                        <div className="glass rounded-md overflow-hidden">
-                          <table className="w-full">
-                            <tbody>
-                              <SkeletonRow />
-                            </tbody>
-                          </table>
-                        </div>
-                      ) : identitiesQuery.isError ? (
-                        <Notice
-                          tone="danger"
-                          title="Failed to load external identities"
-                          action={
-                            <Button
-                              size="sm"
-                              variant="secondary"
-                              onClick={() => void identitiesQuery.refetch()}
-                            >
-                              Retry
-                            </Button>
-                          }
-                        >
-                          {formatMutationError(
-                            identitiesQuery.error,
-                            'Could not load linked external identities.',
-                          )}
-                        </Notice>
-                      ) : scopedIdentities.length === 0 ? (
-                        <EmptyState
-                          icon={<Unlink />}
-                          title={
-                            identitiesCapped
-                              ? 'No identities for this issuer in latest 200'
-                              : 'No federated external identities yet'
-                          }
-                          description={
-                            identitiesCapped
-                              ? 'Only the 200 most recently seen external identities are loaded. Older bindings for this issuer may exist beyond this window.'
-                              : 'Identities appear automatically after a user signs in via a jit_human rule for this issuer. Fixed explicit_principal mappings are shown in Mapping rules above.'
-                          }
-                        />
-                      ) : (
-                        <div className={FED_TABLE_WRAPPER_CLASS}>
-                          <Table className={FED_TABLE_CLASS}>
-                            <TableHead className={FED_THEAD_CLASS}>
-                              <TableRow>
-                                <TableHeadCell>Principal</TableHeadCell>
-                                <TableHeadCell>Subject</TableHeadCell>
-                                <TableHeadCell>Last seen</TableHeadCell>
-                                <TableHeadCell className="text-right">
-                                  Actions
-                                </TableHeadCell>
-                              </TableRow>
-                            </TableHead>
-                            <tbody className={FED_TBODY_CLASS}>
-                              {scopedIdentities.map((identity) => {
-                                const principalName =
-                                  principalNameMap.get(identity.principal_id) ??
-                                  identity.principal_id;
-                                return (
-                                  <TableRow
-                                    key={identity.id}
-                                    className={FED_CARD_ROW_CLASS}
-                                  >
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
-                                      )}
-                                    >
-                                      <Link
-                                        to="/principals"
-                                        search={{
-                                          selectedId: identity.principal_id,
-                                        }}
-                                        className="font-medium text-accent-text hover:underline [overflow-wrap:anywhere]"
-                                      >
-                                        {principalName}
-                                      </Link>
-                                      {identity.email_snapshot &&
-                                      identity.email_snapshot !==
-                                        principalName ? (
-                                        <div className="text-caption text-text-muted [overflow-wrap:anywhere]">
-                                          {identity.email_snapshot}
-                                        </div>
-                                      ) : null}
-                                    </TableCell>
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
-                                      )}
-                                    >
-                                      <button
-                                        type="button"
-                                        aria-label={`Copy subject ID ${identity.subject}`}
-                                        title={identity.subject}
-                                        onClick={() =>
-                                          void copy(
-                                            identity.subject,
-                                            'Subject ID',
-                                          )
-                                        }
-                                        className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
-                                      >
-                                        <span className="truncate">
-                                          {middleTruncate(
-                                            identity.subject,
-                                            12,
-                                            8,
-                                          )}
-                                        </span>
-                                        <Copy
-                                          className="size-3 shrink-0"
-                                          aria-hidden="true"
-                                        />
-                                      </button>
-                                    </TableCell>
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        'text-text-muted @max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption',
-                                      )}
-                                    >
-                                      <RelativeTime
-                                        ts={identity.last_seen_unix_secs * 1000}
-                                        compact
-                                      />
-                                    </TableCell>
-                                    <TableCell
-                                      className={cx(
-                                        FED_CELL_RESET_CLASS,
-                                        'text-right @max-3xl:order-4 @max-3xl:shrink-0',
-                                      )}
-                                    >
-                                      <IconButton
-                                        label={`Unlink ${principalName}`}
-                                        title="Unlink identity"
-                                        className="hover:bg-danger/12 hover:text-danger-text"
-                                        onClick={() =>
-                                          setPendingUnlink(identity)
-                                        }
-                                      >
-                                        <Unlink />
-                                      </IconButton>
-                                    </TableCell>
-                                  </TableRow>
-                                );
-                              })}
-                            </tbody>
-                          </Table>
-                        </div>
-                      )}
-                    </Section>
-                  </>
-                )}
-              </div>
+                </>
+              )}
             </div>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
       <Modal
         open={Boolean(issuerModal)}
@@ -3527,6 +3491,6 @@ export function FederationPage() {
         closeOnConfirm={false}
         onConfirm={() => void confirmRetireSigningKey()}
       />
-    </div>
+    </DocumentFrame>
   );
 }
