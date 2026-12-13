@@ -304,6 +304,7 @@ export function FederationPage() {
   }, [search.tab]);
 
   const SIGNING_KEYS_PANE = '__signing_keys__';
+  const UNMATCHED_IDENTITIES_PANE = '__unmatched_identities__';
   const [selectedPane, setSelectedPane] = useState<string | null>(null);
   const { copy } = useCopyButton();
 
@@ -420,18 +421,55 @@ export function FederationPage() {
 
   const issuersStatus = resolveLiveStatus(issuersQuery);
   const rulesStatus = resolveLiveStatus(rulesQuery);
+  const identitiesInitialized = resolveLiveStatus(identitiesQuery) === 'ready';
+  const signingKeysInitialized =
+    resolveLiveStatus(signingKeysQuery) === 'ready';
   const issuersInitialized = issuersStatus === 'ready';
   const rulesInitialized = rulesStatus === 'ready';
 
+  // Match identities by exact authority URL first; fall back to trailing-slash
+  // normalization only when no distinct configured issuer shares the normalized URL.
+  const { identitiesByIssuerId, unmatchedIdentities } = useMemo(() => {
+    const byIssuer = new Map<string, FederationExternalIdentity[]>();
+    const exactIssuerByUrl = new Map<string, string>();
+    const normCounts = new Map<string, number>();
+    const normIssuerByUrl = new Map<string, string>();
+    for (const iss of issuers) {
+      exactIssuerByUrl.set(iss.issuer_url, iss.id);
+      const norm = normalizeAuthorityUrl(iss.issuer_url);
+      normCounts.set(norm, (normCounts.get(norm) ?? 0) + 1);
+      normIssuerByUrl.set(norm, iss.id);
+    }
+    const unmatched: FederationExternalIdentity[] = [];
+    for (const id of identities) {
+      const exactId = exactIssuerByUrl.get(id.authority);
+      const norm = normalizeAuthorityUrl(id.authority);
+      const matchedId =
+        exactId ??
+        (normCounts.get(norm) === 1 ? normIssuerByUrl.get(norm) : undefined);
+      if (matchedId) {
+        const list = byIssuer.get(matchedId) ?? [];
+        list.push(id);
+        byIssuer.set(matchedId, list);
+      } else {
+        unmatched.push(id);
+      }
+    }
+    return { identitiesByIssuerId: byIssuer, unmatchedIdentities: unmatched };
+  }, [identities, issuers]);
+
   const isSigningKeysSelected = selectedPane === SIGNING_KEYS_PANE;
+  const isUnmatchedSelected =
+    selectedPane === UNMATCHED_IDENTITIES_PANE &&
+    unmatchedIdentities.length > 0;
   const selectedIssuer = useMemo(() => {
-    if (isSigningKeysSelected) return null;
+    if (isSigningKeysSelected || isUnmatchedSelected) return null;
     if (selectedPane) {
       const found = issuers.find((i) => i.id === selectedPane);
       if (found) return found;
     }
     return issuers[0] ?? null;
-  }, [isSigningKeysSelected, issuers, selectedPane]);
+  }, [isSigningKeysSelected, isUnmatchedSelected, issuers, selectedPane]);
 
   const ruleCountByIssuer = useMemo(() => {
     const map = new Map<string, number>();
@@ -441,15 +479,6 @@ export function FederationPage() {
     return map;
   }, [rules]);
 
-  const identityCountByAuthority = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const id of identities) {
-      const norm = normalizeAuthorityUrl(id.authority);
-      map.set(norm, (map.get(norm) ?? 0) + 1);
-    }
-    return map;
-  }, [identities]);
-
   const scopedRules = useMemo(
     () =>
       selectedIssuer
@@ -458,13 +487,11 @@ export function FederationPage() {
     [rules, selectedIssuer],
   );
 
-  const scopedIdentities = useMemo(() => {
-    if (!selectedIssuer) return [];
-    const targetAuthority = normalizeAuthorityUrl(selectedIssuer.issuer_url);
-    return identities.filter(
-      (id) => normalizeAuthorityUrl(id.authority) === targetAuthority,
-    );
-  }, [identities, selectedIssuer]);
+  const scopedIdentities = useMemo(
+    () =>
+      selectedIssuer ? (identitiesByIssuerId.get(selectedIssuer.id) ?? []) : [],
+    [identitiesByIssuerId, selectedIssuer],
+  );
 
   const activeSigningKey = useMemo(
     () => signingKeys.find((k) => k.status === 'active') ?? signingKeys[0],
@@ -1216,7 +1243,9 @@ export function FederationPage() {
                         text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer) or via an optional reverse-proxy IAP header."
                       />
                     </div>
-                    {issuers.length > 0 ? (
+                    {issuers.length > 0 ||
+                    isSigningKeysSelected ||
+                    isUnmatchedSelected ? (
                       <Button
                         size="sm"
                         variant="primary"
@@ -1242,12 +1271,11 @@ export function FederationPage() {
                       {issuers.map((issuer) => {
                         const isSelected =
                           !isSigningKeysSelected &&
+                          !isUnmatchedSelected &&
                           selectedIssuer?.id === issuer.id;
                         const rCount = ruleCountByIssuer.get(issuer.id) ?? 0;
                         const iCount =
-                          identityCountByAuthority.get(
-                            normalizeAuthorityUrl(issuer.issuer_url),
-                          ) ?? 0;
+                          identitiesByIssuerId.get(issuer.id)?.length ?? 0;
                         return (
                           <button
                             key={issuer.id}
@@ -1263,12 +1291,7 @@ export function FederationPage() {
                             )}
                           >
                             <div className="flex items-center justify-between gap-2">
-                              <span
-                                className={cx(
-                                  'truncate text-body-sm font-semibold',
-                                  isSelected ? 'text-text' : 'text-text',
-                                )}
-                              >
+                              <span className="truncate text-body-sm font-semibold text-text">
                                 {issuer.name}
                               </span>
                               <div className="flex shrink-0 items-center gap-1">
@@ -1281,28 +1304,71 @@ export function FederationPage() {
                               </div>
                             </div>
                             <div className="mt-1 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-caption text-text-faint">
-                              <span>
-                                {rCount} {rCount === 1 ? 'rule' : 'rules'}
-                              </span>
-                              {iCount > 0 ? (
+                              {rulesInitialized ? (
                                 <span>
-                                  · {iCount}{' '}
+                                  {rCount} {rCount === 1 ? 'rule' : 'rules'}
+                                </span>
+                              ) : null}
+                              {identitiesInitialized && iCount > 0 ? (
+                                <span>
+                                  {rulesInitialized ? '· ' : ''}
+                                  {iCount}{' '}
                                   {iCount === 1 ? 'identity' : 'identities'}
                                 </span>
                               ) : null}
                               <span className="truncate font-mono text-data">
-                                · {shortIssuerHost(issuer.issuer_url)}
+                                {rulesInitialized ||
+                                (identitiesInitialized && iCount > 0)
+                                  ? '· '
+                                  : ''}
+                                {shortIssuerHost(issuer.issuer_url)}
                               </span>
                             </div>
                           </button>
                         );
                       })}
                     </div>
+                  ) : isSigningKeysSelected || isUnmatchedSelected ? (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPane(null)}
+                      className="w-full rounded-sm border border-transparent px-3 py-2 text-left text-caption text-text-muted transition-colors hover:bg-hover-bg hover:text-text focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                    >
+                      Issuer setup (0 configured)
+                    </button>
                   ) : null}
                 </div>
 
-                {/* Signing Keys rail footer */}
-                <div className="border-t border-border pt-3">
+                {/* Rail footer: Unmatched identities (if any) + Signing Keys */}
+                <div className="space-y-1 border-t border-border pt-3">
+                  {identitiesInitialized && unmatchedIdentities.length > 0 ? (
+                    <button
+                      type="button"
+                      aria-current={isUnmatchedSelected ? 'true' : undefined}
+                      onClick={() => setSelectedPane(UNMATCHED_IDENTITIES_PANE)}
+                      className={cx(
+                        'w-full rounded-sm border px-3 py-2.5 text-left transition-colors',
+                        'focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1',
+                        isUnmatchedSelected
+                          ? 'border-border bg-selected text-text'
+                          : 'border-transparent hover:bg-hover-bg text-text-muted',
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-1.5 text-body-sm font-semibold text-text">
+                          <Unlink
+                            className="size-3.5 text-text-faint"
+                            aria-hidden="true"
+                          />
+                          Unmatched identities
+                        </span>
+                        <Badge tone="warn">{unmatchedIdentities.length}</Badge>
+                      </div>
+                      <div className="mt-1 text-caption text-text-faint">
+                        Authority not tied to a configured issuer
+                      </div>
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     aria-current={isSigningKeysSelected ? 'true' : undefined}
@@ -1325,7 +1391,8 @@ export function FederationPage() {
                       </span>
                       {signingKeysQuery.isError ? (
                         <Badge tone="danger">Error</Badge>
-                      ) : signingKeys.length > 0 ? (
+                      ) : !signingKeysInitialized ? null : signingKeys.length >
+                        0 ? (
                         <Badge tone="ok">
                           {
                             signingKeys.filter((k) => k.status === 'active')
@@ -1351,7 +1418,124 @@ export function FederationPage() {
 
               {/* Right Detail Pane */}
               <div className="min-w-0 space-y-8 lg:pl-6">
-                {isSigningKeysSelected ? (
+                {isUnmatchedSelected ? (
+                  <Section
+                    title="Unmatched external identities"
+                    titleAddon={
+                      <>
+                        <Badge tone="warn">{unmatchedIdentities.length}</Badge>
+                        <HelpIcon
+                          label="Unmatched identities info"
+                          text="External identities whose stored authority URL does not match a currently configured OIDC issuer (for example after an issuer URL changed or was deleted). You can unlink stale bindings here."
+                        />
+                      </>
+                    }
+                  >
+                    <div className={FED_TABLE_WRAPPER_CLASS}>
+                      <Table className={FED_TABLE_CLASS}>
+                        <TableHead className={FED_THEAD_CLASS}>
+                          <TableRow>
+                            <TableHeadCell>Principal</TableHeadCell>
+                            <TableHeadCell>Subject</TableHeadCell>
+                            <TableHeadCell>Authority</TableHeadCell>
+                            <TableHeadCell>Last seen</TableHeadCell>
+                            <TableHeadCell className="text-right">
+                              Actions
+                            </TableHeadCell>
+                          </TableRow>
+                        </TableHead>
+                        <tbody className={FED_TBODY_CLASS}>
+                          {unmatchedIdentities.map((identity) => {
+                            const principalName =
+                              principalNameMap.get(identity.principal_id) ??
+                              identity.principal_id;
+                            return (
+                              <TableRow
+                                key={identity.id}
+                                className={FED_CARD_ROW_CLASS}
+                              >
+                                <TableCell
+                                  className={cx(
+                                    FED_CELL_RESET_CLASS,
+                                    '@max-3xl:order-1 @max-3xl:min-w-0 @max-3xl:flex-1',
+                                  )}
+                                >
+                                  <Link
+                                    to="/principals"
+                                    search={{
+                                      selectedId: identity.principal_id,
+                                    }}
+                                    className="font-medium text-accent-text hover:underline [overflow-wrap:anywhere]"
+                                  >
+                                    {principalName}
+                                  </Link>
+                                </TableCell>
+                                <TableCell
+                                  className={cx(
+                                    FED_CELL_RESET_CLASS,
+                                    '@max-3xl:order-3 @max-3xl:min-w-0 @max-3xl:basis-full',
+                                  )}
+                                >
+                                  <button
+                                    type="button"
+                                    aria-label={`Copy subject ID ${identity.subject}`}
+                                    title={identity.subject}
+                                    onClick={() =>
+                                      void copy(identity.subject, 'Subject ID')
+                                    }
+                                    className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                                  >
+                                    <span className="truncate">
+                                      {middleTruncate(identity.subject, 12, 8)}
+                                    </span>
+                                    <Copy
+                                      className="size-3 shrink-0"
+                                      aria-hidden="true"
+                                    />
+                                  </button>
+                                </TableCell>
+                                <TableCell
+                                  className={cx(
+                                    FED_CELL_RESET_CLASS,
+                                    'font-mono text-caption text-text-muted @max-3xl:order-4 @max-3xl:min-w-0 @max-3xl:basis-full [overflow-wrap:anywhere]',
+                                  )}
+                                >
+                                  {identity.authority}
+                                </TableCell>
+                                <TableCell
+                                  className={cx(
+                                    FED_CELL_RESET_CLASS,
+                                    'text-text-muted @max-3xl:order-2 @max-3xl:shrink-0 @max-3xl:text-caption',
+                                  )}
+                                >
+                                  <RelativeTime
+                                    ts={identity.last_seen_unix_secs * 1000}
+                                    compact
+                                  />
+                                </TableCell>
+                                <TableCell
+                                  className={cx(
+                                    FED_CELL_RESET_CLASS,
+                                    'text-right @max-3xl:order-5 @max-3xl:shrink-0',
+                                  )}
+                                >
+                                  <IconButton
+                                    label={`Unlink ${principalName}`}
+                                    title="Unlink identity"
+                                    className="hover:bg-danger/12 hover:text-danger-text"
+                                    onClick={() => setPendingUnlink(identity)}
+                                  >
+                                    <Unlink />
+                                  </IconButton>
+                                </TableCell>
+                              </TableRow>
+                            );
+                          })}
+                        </tbody>
+                      </Table>
+                    </div>
+                  </Section>
+                ) : isSigningKeysSelected ? (
                   <Section
                     title="Signing keys"
                     titleAddon={
@@ -1450,9 +1634,10 @@ export function FederationPage() {
                                 >
                                   <button
                                     type="button"
+                                    aria-label={`Copy signing key ID ${key.kid}`}
                                     title={key.kid}
                                     onClick={() => void copy(key.kid, 'KID')}
-                                    className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                                    className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                                   >
                                     <span className="truncate">{key.kid}</span>
                                     <Copy
@@ -1611,11 +1796,12 @@ export function FederationPage() {
                           </h2>
                           <button
                             type="button"
+                            aria-label={`Copy issuer ID ${selectedIssuer.id}`}
                             title={selectedIssuer.id}
                             onClick={() =>
                               void copy(selectedIssuer.id, 'Issuer ID')
                             }
-                            className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                            className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                           >
                             <span className="truncate">
                               {middleTruncate(selectedIssuer.id, 8, 6)}
@@ -1632,11 +1818,12 @@ export function FederationPage() {
                         <div className="flex flex-wrap items-center gap-2">
                           <button
                             type="button"
+                            aria-label={`Copy issuer URL ${selectedIssuer.issuer_url}`}
                             title={selectedIssuer.issuer_url}
                             onClick={() =>
                               void copy(selectedIssuer.issuer_url, 'Issuer URL')
                             }
-                            className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                            className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                           >
                             <span className="truncate">
                               {selectedIssuer.issuer_url}
@@ -1682,9 +1869,10 @@ export function FederationPage() {
                             <button
                               key={aud}
                               type="button"
+                              aria-label={`Copy audience ${aud}`}
                               title={aud}
                               onClick={() => void copy(aud, 'Audience')}
-                              className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                              className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                             >
                               <span className="truncate">
                                 {middleTruncate(aud, 24, 14)}
@@ -1733,14 +1921,18 @@ export function FederationPage() {
                         ) : undefined
                       }
                       action={
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          iconLeft={<Plus />}
-                          onClick={() => openCreateRule(selectedIssuer.id)}
-                        >
-                          Add rule
-                        </Button>
+                        !rulesInitialized ||
+                        rulesQuery.isError ||
+                        scopedRules.length > 0 ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            iconLeft={<Plus />}
+                            onClick={() => openCreateRule(selectedIssuer.id)}
+                          >
+                            Add rule
+                          </Button>
+                        ) : undefined
                       }
                     >
                       {rulesQuery.isError ? (
@@ -1926,6 +2118,7 @@ export function FederationPage() {
                                               <button
                                                 key={`${claim.key}:${claim.value}`}
                                                 type="button"
+                                                aria-label={`Copy ${claim.key} ${claim.value}`}
                                                 title={`${claim.key}=${claim.value}`}
                                                 onClick={() =>
                                                   void copy(
@@ -1933,7 +2126,7 @@ export function FederationPage() {
                                                     claim.key,
                                                   )
                                                 }
-                                                className="inline-flex max-w-full min-w-0 items-center overflow-hidden rounded-sm border border-border-row bg-overlay-3 font-mono text-data transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-accent"
+                                                className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center overflow-hidden rounded-sm border border-border-row bg-overlay-3 font-mono text-data transition-colors hover:border-border-strong focus-visible:outline-2 focus-visible:outline-accent"
                                               >
                                                 <span className="shrink-0 border-r border-border-row bg-overlay-5 px-1.5 py-0.5 text-text-faint">
                                                   {claim.key}
@@ -2013,6 +2206,11 @@ export function FederationPage() {
                             label="External identities info"
                             text="Per-user (authority, subject) bindings created by jit_human rules for this issuer. Fixed explicit_principal mappings are listed under Mapping rules above."
                           />
+                          {identities.length >= 200 ? (
+                            <span className="text-caption text-text-faint">
+                              Latest 200 loaded
+                            </span>
+                          ) : null}
                         </>
                       }
                     >
@@ -2103,6 +2301,7 @@ export function FederationPage() {
                                     >
                                       <button
                                         type="button"
+                                        aria-label={`Copy subject ID ${identity.subject}`}
                                         title={identity.subject}
                                         onClick={() =>
                                           void copy(
@@ -2110,7 +2309,7 @@ export function FederationPage() {
                                             'Subject ID',
                                           )
                                         }
-                                        className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
+                                        className="inline-flex max-w-full min-w-0 max-md:min-h-10 items-center gap-1.5 rounded-sm border border-border-row bg-overlay-4 px-2 py-0.5 font-mono text-data text-text-muted transition-colors hover:border-border-strong hover:text-text focus-visible:outline-2 focus-visible:outline-accent"
                                       >
                                         <span className="truncate">
                                           {middleTruncate(

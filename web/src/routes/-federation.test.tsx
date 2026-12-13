@@ -182,6 +182,12 @@ test('renders empty states cleanly when federation is unconfigured', () => {
   expect(
     screen.getByText('No federated signing keys minted yet'),
   ).toBeDefined();
+  // Can still add an issuer or return to issuer setup from the rail when 0 issuers exist
+  expect(screen.getByRole('button', { name: 'Add issuer' })).toBeDefined();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Issuer setup (0 configured)' }),
+  );
+  expect(screen.getByText('No OIDC issuers configured')).toBeDefined();
 });
 
 test('renders populated federation tables and submits create issuer modal', async () => {
@@ -1627,13 +1633,66 @@ test('keeps issuer filter accessible when filtered issuer has zero rules and let
   renderPage();
   const user = userEvent.setup();
 
-  // Selecting an issuer with zero rules shows its scoped empty state while keeping the rail accessible
+  // Selecting an issuer with zero rules shows its scoped empty state with a single Add rule CTA
   await user.click(screen.getByRole('button', { name: /Issuer Empty/i }));
   expect(screen.getByText('No mapping rules for this issuer')).toBeDefined();
+  expect(screen.getAllByRole('button', { name: 'Add rule' })).toHaveLength(1);
 
   // Switching back to Issuer Alpha shows its rule again
   await user.click(screen.getByRole('button', { name: /Issuer Alpha/i }));
   expect(screen.getByText('alpha-rule')).toBeDefined();
+});
+
+test('surfaces unmatched external identities in the rail so orphan bindings remain unlinkable', async () => {
+  const unlinkMutateAsync = vi.fn().mockResolvedValue({});
+  vi.mocked(queries.useUnlinkFederationIdentity).mockReturnValue({
+    mutateAsync: unlinkMutateAsync,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'Google',
+          issuer_url: 'https://accounts.google.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 1,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationIdentities).mockReturnValue(
+    successQuery({
+      identities: [
+        {
+          id: 'feid_orphan',
+          authority: 'https://deleted-idp.example.com',
+          subject: 'sub-orphan-1',
+          email_snapshot: 'alice@example.com',
+          principal_id: '00000000-0000-4000-8000-000000000001',
+          last_seen_unix_secs: 1700000000,
+          created_at_unix_secs: 1700000000,
+        },
+      ],
+    }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+  await user.click(
+    screen.getByRole('button', { name: /Unmatched identities/i }),
+  );
+  expect(screen.getByText('https://deleted-idp.example.com')).toBeDefined();
+  await user.click(screen.getByRole('button', { name: 'Unlink alice' }));
+  await user.click(screen.getByRole('button', { name: 'Unlink' }));
+  await waitFor(() =>
+    expect(unlinkMutateAsync).toHaveBeenCalledWith('feid_orphan'),
+  );
 });
 
 test('rule modal allows editing exact_claims, allowed_upstreams, default_limits, guides empty principals, and disables inputs while pending', async () => {
