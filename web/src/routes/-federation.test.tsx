@@ -1845,3 +1845,75 @@ test('rule modal distinguishes upstream load failure from empty upstream configu
   await user.click(screen.getByRole('button', { name: 'Retry' }));
   expect(refetch).toHaveBeenCalledTimes(1);
 });
+
+test('configuration tab pins viewport height with independent scroll panes and resets detail scroll on pane switch', async () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue(
+    successQuery({
+      issuers: [
+        {
+          id: 'fdis_1',
+          name: 'gke-local',
+          issuer_url: 'https://container.googleapis.com/local',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000000,
+          updated_at_unix_secs: 1700000000,
+        },
+        {
+          id: 'fdis_2',
+          name: 'cloudflare-access',
+          issuer_url: 'https://runbear.cloudflareaccess.com',
+          audiences: ['cc-lb'],
+          enabled: true,
+          seeded_by_config: false,
+          revision: 0,
+          created_at_unix_secs: 1700000001,
+          updated_at_unix_secs: 1700000001,
+        },
+      ],
+    }),
+  );
+  vi.mocked(queries.useFederationRules).mockReturnValue(
+    successQuery({ rules: [] }),
+  );
+  vi.mocked(queries.useFederationIdentities).mockReturnValue(
+    successQuery({ identities: [] }),
+  );
+  vi.mocked(queries.useFederationSigningKeys).mockReturnValue(
+    successQuery({ signing_keys: [] }),
+  );
+
+  renderPage();
+  const user = userEvent.setup();
+
+  const issuerScroll = screen.getByTestId('federation-issuer-list-scroll');
+  const detailScroll = screen.getByTestId('federation-detail-scroll');
+  const railFooter = screen.getByTestId('federation-rail-footer');
+
+  expect(issuerScroll.className).toContain('lg:overflow-y-auto');
+  expect(issuerScroll.className).toContain('lg:overscroll-contain');
+  expect(detailScroll.className).toContain('lg:overflow-y-auto');
+  expect(detailScroll.className).toContain('lg:overscroll-contain');
+  expect(railFooter.className).toContain('shrink-0');
+
+  const rootContainer = screen
+    .getByTestId('federation-split')
+    .closest('div.max-w-\\[90rem\\]');
+  expect(rootContainer?.className).toContain('lg:h-shell');
+  expect(rootContainer?.className).toContain('lg:min-h-[36rem]');
+
+  const scrollToSpy = vi.fn();
+  detailScroll.scrollTo = scrollToSpy;
+
+  await user.click(screen.getByRole('button', { name: /cloudflare-access/i }));
+  expect(scrollToSpy).toHaveBeenCalledWith({ top: 0 });
+
+  await user.click(screen.getByRole('button', { name: /Signing keys/i }));
+  expect(scrollToSpy).toHaveBeenCalledTimes(2);
+
+  // Returning to the first issuer also resets detail scroll.
+  await user.click(screen.getByRole('button', { name: /gke-local/i }));
+  expect(scrollToSpy).toHaveBeenCalledTimes(3);
+});
