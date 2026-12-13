@@ -420,8 +420,7 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
     let jwt_payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(jwt_payload_b64)
         .expect("decode jwt payload");
-    let jwt_claims: Value =
-        serde_json::from_slice(&jwt_payload_bytes).expect("parse jwt claims");
+    let jwt_claims: Value = serde_json::from_slice(&jwt_payload_bytes).expect("parse jwt claims");
     let jwt_iat = jwt_claims["iat"].as_u64().expect("jwt iat");
     let jwt_exp = jwt_claims["exp"].as_u64().expect("jwt exp");
     assert_eq!(jwt_exp - jwt_iat, 900);
