@@ -6,13 +6,18 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 import {
+  ArrowUpDown,
   ArrowUpRight,
+  Check,
   Coins,
   ExternalLink,
   KeyRound,
   Plus,
   PowerOff,
   RefreshCw,
+  Search,
+  SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -233,6 +238,9 @@ type UpstreamSort = (typeof UPSTREAM_SORTS)[number];
 const UPSTREAM_VIEW_DEFAULTS = {
   q: '',
   filter: 'all',
+  status: 'all',
+  auth: 'all',
+  provider: 'all',
   sort: 'attention',
 } as const;
 
@@ -241,6 +249,9 @@ const upstreamSearchSchema = z.object({
   action: z.enum(['new', 'reconnect']).optional(),
   q: z.string().default('').catch(''),
   filter: z.enum(UPSTREAM_FILTERS).default('all').catch('all'),
+  status: z.enum(UPSTREAM_STATUS_FILTERS).default('all').catch('all'),
+  auth: z.enum(UPSTREAM_AUTH_FILTERS).default('all').catch('all'),
+  provider: z.enum(UPSTREAM_PROVIDER_FILTERS).default('all').catch('all'),
   sort: z.enum(UPSTREAM_SORTS).default('attention').catch('attention'),
 });
 
@@ -484,9 +495,32 @@ function UpstreamsPage() {
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
   const { selectedId, action } = search;
+  const legacyFilter = search.filter ?? 'all';
+  const searchStatus = search.status ?? 'all';
+  const searchAuth = search.auth ?? 'all';
+  const searchProvider = search.provider ?? 'all';
+  const effectiveStatus: UpstreamStatusFilter =
+    searchStatus !== 'all'
+      ? searchStatus
+      : legacyFilter === 'attention' || legacyFilter === 'disabled'
+        ? legacyFilter
+        : 'all';
+  const effectiveAuth: UpstreamAuthFilter =
+    searchAuth !== 'all'
+      ? searchAuth
+      : legacyFilter === 'oauth' ||
+          legacyFilter === 'api_key' ||
+          legacyFilter === 'credential'
+        ? legacyFilter
+        : 'all';
+  const effectiveProvider: UpstreamProviderFilter = searchProvider;
+  const hasActiveFacets =
+    effectiveStatus !== 'all' ||
+    effectiveAuth !== 'all' ||
+    effectiveProvider !== 'all';
   const view: EntityListView<UpstreamFilter, UpstreamSort> = {
     q: search.q ?? '',
-    filter: search.filter ?? 'all',
+    filter: legacyFilter,
     sort: search.sort ?? 'attention',
   };
   const navigate = useNavigate({ from: Route.fullPath });
@@ -551,6 +585,7 @@ function UpstreamsPage() {
           plan,
         ];
       },
+      alwaysShowToolbar: true,
       defaultFilter: 'all',
       filters: {
         all: () => true,
@@ -578,7 +613,57 @@ function UpstreamsPage() {
       providerScope.includes(providerOf(row.upstream.kind)),
   );
   const reconnectCount = countReconnectNudges(scopedRows);
-  const flatListView = useEntityListView(scopedRows, view, viewConfig);
+  const attentionCount = useMemo(
+    () => scopedRows.filter((row) => needsAttention(row, nowUnixSecs)).length,
+    [scopedRows, nowUnixSecs],
+  );
+  const disabledCount = useMemo(
+    () => scopedRows.filter((row) => !row.upstream.enabled).length,
+    [scopedRows],
+  );
+  const availableProviders = useMemo(() => {
+    const present = new Set(
+      scopedRows.map((row) => providerOf(row.upstream.kind)),
+    );
+    return PROVIDER_FAMILIES.filter((p) => present.has(p));
+  }, [scopedRows]);
+  const facetFilteredRows = useMemo(() => {
+    if (!hasActiveFacets) return scopedRows;
+    return scopedRows.filter((row) => {
+      if (effectiveStatus === 'attention' && !needsAttention(row, nowUnixSecs))
+        return false;
+      if (effectiveStatus === 'disabled' && row.upstream.enabled) return false;
+      if (
+        effectiveAuth !== 'all' &&
+        !upstreamMatchesAuthFilter(row.upstream.kind, effectiveAuth)
+      ) {
+        return false;
+      }
+      if (
+        effectiveProvider !== 'all' &&
+        providerOf(row.upstream.kind) !== effectiveProvider
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    scopedRows,
+    hasActiveFacets,
+    effectiveStatus,
+    effectiveAuth,
+    effectiveProvider,
+    nowUnixSecs,
+  ]);
+  const flatListViewRaw = useEntityListView(
+    facetFilteredRows,
+    { ...view, filter: 'all' },
+    viewConfig,
+  );
+  const flatListView = {
+    ...flatListViewRaw,
+    narrowed: flatListViewRaw.narrowed || hasActiveFacets,
+  };
   const visibility = useVisibility();
   const isHidden = visibility.gracePeriodElapsed || !visibility.visible;
   const wasHiddenRef = useRef(isHidden);
@@ -640,16 +725,33 @@ function UpstreamsPage() {
   // a row below the fold would leave it out of view.
   const select = (id: string | undefined) =>
     navigate({
-      search: { selectedId: id, ...view },
+      search: {
+        selectedId: id,
+        ...view,
+        status: effectiveStatus,
+        auth: effectiveAuth,
+        provider: effectiveProvider,
+      },
       resetScroll: false,
     });
   const changeView = (
-    patch: Partial<EntityListView<UpstreamFilter, UpstreamSort>>,
+    patch: Partial<EntityListView<UpstreamFilter, UpstreamSort>> & {
+      status?: UpstreamStatusFilter;
+      auth?: UpstreamAuthFilter;
+      provider?: UpstreamProviderFilter;
+    },
   ) =>
     navigate({
       replace: true,
       resetScroll: false,
-      search: { selectedId, ...view, ...patch },
+      search: {
+        selectedId,
+        ...view,
+        status: effectiveStatus,
+        auth: effectiveAuth,
+        provider: effectiveProvider,
+        ...patch,
+      },
     });
 
   // From md the detail pane is never blank: pick the first row of the
@@ -718,8 +820,36 @@ function UpstreamsPage() {
           filterOptions: UPSTREAM_FILTER_OPTIONS,
           sortOptions: UPSTREAM_SORT_OPTIONS,
           onViewChange: changeView,
-          onClear: () => changeView({ q: '', filter: 'all' }),
+          onClear: () =>
+            changeView({
+              q: '',
+              filter: 'all',
+              status: 'all',
+              auth: 'all',
+              provider: 'all',
+            }),
         }}
+        toolbarSlot={
+          <UpstreamSidebarToolbar
+            q={view.q}
+            status={effectiveStatus}
+            auth={effectiveAuth}
+            provider={effectiveProvider}
+            availableProviders={availableProviders}
+            sort={view.sort}
+            attentionCount={attentionCount}
+            disabledCount={disabledCount}
+            onChange={changeView}
+            onClearFacets={() =>
+              changeView({
+                filter: 'all',
+                status: 'all',
+                auth: 'all',
+                provider: 'all',
+              })
+            }
+          />
+        }
         getId={upstreamRowId}
         renderRow={(row) => {
           const { upstream } = row;

@@ -1235,7 +1235,7 @@ function PolicyAndOverridesCard({
           id={PRINCIPAL_ROUTER_ANCHOR}
           className="divide-y divide-border-row border-y border-border-row"
         >
-          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]">
+          <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]">
             <div className="text-label text-text-faint">
               Routing &amp; shape
             </div>
@@ -1256,7 +1256,7 @@ function PolicyAndOverridesCard({
 
           {supportsOpenaiOauthCompat ? (
             <div
-              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-4 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]"
+              className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2 py-3 sm:grid-cols-[10rem_minmax(0,1fr)_auto] @lg:grid-cols-[12rem_minmax(0,1fr)_auto]"
               data-testid="openai-oauth-compat-summary-row"
             >
               <div className="text-label text-text-faint">
@@ -3257,10 +3257,14 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               <TableHeadCell className={API_KEY_PHONE_HIDE}>
                 Last 4
               </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
+              <TableHeadCell
+                className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
+              >
                 Issued
               </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
+              <TableHeadCell
+                className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
+              >
                 Last used
               </TableHeadCell>
               {showStatusColumn ? (
@@ -3334,6 +3338,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                     <TableCell
                       className={cx(
                         API_KEY_PHONE_CELL.fact,
+                        '@2xl:text-right tabular-nums text-text-faint',
                         "@max-2xl:before:content-['Issued_']",
                       )}
                     >
@@ -3345,6 +3350,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                     <TableCell
                       className={cx(
                         API_KEY_PHONE_CELL.fact,
+                        '@2xl:text-right tabular-nums text-text-muted',
                         "@max-2xl:before:content-['Used_']",
                       )}
                     >

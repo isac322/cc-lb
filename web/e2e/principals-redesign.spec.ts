@@ -243,6 +243,34 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     expect(rangeBox).not.toBeNull();
     expect((logsBox?.x ?? 0) + (logsBox?.width ?? 0)).toBeLessThanOrEqual((rangeBox?.x ?? 0) + 1);
 
+    // 2b. Whole-dollar cost display (no decimals), fixed '/' I/O alignment, right-aligned sides, and 4-col baseline parity
+    await expect(page.getByTestId('principal-usage-total-cost')).toHaveText('$143');
+    const alignment = await page.evaluate(() => {
+      const seps = Array.from(document.querySelectorAll('[data-testid="usage-io-sep"]')).map(
+        (el) => el.getBoundingClientRect().left,
+      );
+      const ins = Array.from(document.querySelectorAll('[data-testid="usage-io-in"]')).map(
+        (el) => getComputedStyle(el).textAlign,
+      );
+      const outs = Array.from(document.querySelectorAll('[data-testid="usage-io-out"]')).map(
+        (el) => getComputedStyle(el).textAlign,
+      );
+      const firstRowTops = [
+        'usage-row-req',
+        'usage-row-io',
+        'usage-row-err',
+        'usage-row-cost',
+      ].map((id) => document.querySelector(`[data-testid="${id}"]`)?.getBoundingClientRect().top ?? -1);
+      return { seps, ins, outs, firstRowTops };
+    });
+    expect(alignment.seps.length).toBe(2);
+    expect(Math.abs(alignment.seps[0] - alignment.seps[1])).toBeLessThanOrEqual(0.5);
+    expect(alignment.ins.every((t) => t === 'right')).toBe(true);
+    expect(alignment.outs.every((t) => t === 'right')).toBe(true);
+    const minTop = Math.min(...alignment.firstRowTops);
+    const maxTop = Math.max(...alignment.firstRowTops);
+    expect(maxTop - minTop).toBeLessThanOrEqual(1);
+
     // 3. No 500-row Recent requests section
     await expect(page.getByRole('heading', { name: /^Recent requests/ })).toHaveCount(0);
 
@@ -268,6 +296,42 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
       );
       expect(overflow, `overflow at ${width}px`).toBeLessThanOrEqual(1);
     }
+
+    expect(errors).toEqual([]);
+  });
+
+  test('Upstreams S1 sidebar matches Principals: always-on search, orthogonal Filter popover, explicit Sort popover', async ({
+    page,
+  }) => {
+    const errors: string[] = [];
+    page.on('pageerror', (err) => errors.push(err.message));
+
+    await installPrincipalsFixtures(page, 'dark');
+    await page.route('**/admin/v1/quota/latest**', (route) =>
+      route.fulfill(json({ upstreams: [] })),
+    );
+    await page.route('**/admin/v1/upstreams/runtime-status**', (route) =>
+      route.fulfill(json({ upstreams: [] })),
+    );
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto('/upstreams');
+
+    await expect(page.getByTestId('upstream-sidebar-toolbar')).toBeVisible();
+    await expect(page.getByTestId('entity-list-search')).toBeVisible();
+    await expect(page.getByTestId('upstream-filter-trigger')).toBeVisible();
+    await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Attention');
+
+    await page.getByTestId('upstream-filter-trigger').click();
+    await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
+    await page.getByRole('button', { name: 'Subscription' }).click();
+    await expect(page.getByTestId('upstream-active-filter-pill')).toContainText('Subscription');
+    await page.getByRole('button', { name: 'Clear active filters' }).click();
+    await expect(page.getByTestId('upstream-active-filter-pill')).toHaveCount(0);
+
+    await page.getByTestId('upstream-sort-trigger').click();
+    await expect(page.getByTestId('upstream-sort-popover')).toBeVisible();
+    await page.getByRole('button', { name: 'Name (A–Z)' }).click();
+    await expect(page.getByTestId('upstream-sort-trigger')).toContainText('Sort: Name');
 
     expect(errors).toEqual([]);
   });

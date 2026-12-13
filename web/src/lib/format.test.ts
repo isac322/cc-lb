@@ -7,6 +7,7 @@ import {
   fmtSetupMs,
   fmtUsdCents,
   formatCostMicros,
+  formatCostMicrosInteger,
   formatCount,
   formatRate,
   formatUsdAmount,
@@ -401,5 +402,23 @@ describe('fmtChartTooltipTs', () => {
     const ts = Math.floor(d.getTime() / 1000);
     const expected = `${d.getMonth() + 1}/${d.getDate()} 12:30`;
     expect(fmtChartTooltipTs(ts)).toBe(expected);
+  });
+});
+
+describe('formatCostMicrosInteger', () => {
+  it('returns dash for missing or invalid inputs', () => {
+    expect(formatCostMicrosInteger(null)).toBe('—');
+    expect(formatCostMicrosInteger(undefined)).toBe('—');
+    expect(formatCostMicrosInteger(-1)).toBe('—');
+    expect(formatCostMicrosInteger(Number.NaN)).toBe('—');
+  });
+  it('formats zero, sub-dollar, and rounded whole-dollar amounts', () => {
+    expect(formatCostMicrosInteger(0)).toBe('$0');
+    expect(formatCostMicrosInteger(500)).toBe('<$1');
+    expect(formatCostMicrosInteger(999_999)).toBe('<$1');
+    expect(formatCostMicrosInteger(1_000_000)).toBe('$1');
+    expect(formatCostMicrosInteger(2_500_000)).toBe('$3');
+    expect(formatCostMicrosInteger(184_200_000)).toBe('$184');
+    expect(formatCostMicrosInteger(1_240_600_000)).toBe('$1,241');
   });
 });

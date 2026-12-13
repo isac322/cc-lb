@@ -8,7 +8,11 @@ import {
   Skeleton,
 } from '../../components/ui/primitives';
 import type { UsageBucket } from '../../lib/api';
-import { formatCostMicros, formatCount } from '../../lib/format';
+import {
+  formatCostMicros,
+  formatCostMicrosInteger,
+  formatCount,
+} from '../../lib/format';
 import {
   usePreviewInstallation,
   useProviderScope,
@@ -167,20 +171,21 @@ export function PrincipalsActivity({
         </p>
       ) : (
         <div className="space-y-2.5">
-          {/* U1: Metric-primary 4 columns without bordered table chrome. */}
+          {/* U1: Metric-primary 4 columns with aligned provider row baselines,
+              fixed '/' input/output split, quiet zero-error rows, and whole-dollar cost. */}
           <div
             data-testid="principal-usage-columns"
-            className="grid grid-cols-2 gap-y-5 border-y border-row py-4 @2xl:grid-cols-4"
+            className="grid grid-cols-2 gap-y-6 border-y border-row py-5 @2xl:grid-cols-4"
           >
-            {/* 1. Requests (with zero-based share bar per provider) */}
-            <div className="flex min-w-0 flex-col gap-3 pr-4 @2xl:pr-5">
+            {/* 1. Requests (inline proportional bar keeps row height aligned with siblings) */}
+            <div className="flex min-w-0 flex-col gap-3.5 pr-4 @2xl:pr-5">
               <div>
                 <div className="text-caption text-text-faint">Requests</div>
                 <div className="mt-0.5 text-display tabular-nums text-text">
                   {formatCount(grandTotals.requests)}
                 </div>
               </div>
-              <div className="flex flex-col gap-2">
+              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2.5 gap-y-1.5 text-body-sm">
                 {activeProviders.map(({ provider, label, totals }) => {
                   const pct =
                     grandTotals.requests > 0
@@ -191,58 +196,80 @@ export function PrincipalsActivity({
                   return (
                     <div
                       key={`${principalId}-${provider}-req`}
-                      className="flex flex-col gap-1"
+                      data-testid="usage-row-req"
+                      className="col-span-3 grid min-h-7 grid-cols-subgrid items-center"
                     >
-                      <div className="flex items-baseline justify-between gap-2 text-body-sm">
-                        <span className="truncate text-text-muted">
-                          {label}
-                        </span>
-                        <span className="shrink-0 tabular-nums text-text">
-                          {formatCount(totals.requests)}
-                        </span>
-                      </div>
-                      <div
+                      <span className="truncate text-text-muted">{label}</span>
+                      <span
                         aria-hidden="true"
-                        className="h-[3px] w-full overflow-hidden rounded-xs bg-progress-track"
+                        className="h-[3px] w-12 overflow-hidden rounded-xs bg-progress-track"
                       >
-                        <div
-                          className="h-full rounded-xs bg-ok"
+                        <span
+                          className="block h-full rounded-xs bg-ok"
                           style={{ width: `${pct}%` }}
                         />
-                      </div>
+                      </span>
+                      <span className="text-right tabular-nums text-text">
+                        {formatCount(totals.requests)}
+                      </span>
                     </div>
                   );
                 })}
               </div>
             </div>
 
-            {/* 2. Input / output */}
-            <div className="flex min-w-0 flex-col gap-3 border-l border-row pl-4 @2xl:px-5">
+            {/* 2. Input / output: shared parent grid fixes '/' vertically; both sides right-aligned */}
+            <div className="flex min-w-0 flex-col gap-3.5 border-l border-row pl-4 @2xl:px-5">
               <div>
-                <div className="text-caption text-text-faint">
-                  Input / output
+                <div className="flex items-baseline justify-between gap-2 text-caption text-text-faint">
+                  <span>Input / output</span>
+                  <span className="font-mono text-caption text-text-faint/75">
+                    in / out
+                  </span>
                 </div>
                 <div className="mt-0.5 text-display tabular-nums text-text">
                   {formatCount(grandTotals.input + grandTotals.output)}
                 </div>
               </div>
-              <div className="flex flex-col gap-2">
+              <div
+                data-testid="principal-usage-io-grid"
+                className="grid grid-cols-[minmax(0,1fr)_auto_auto_auto] items-center gap-y-1.5 text-body-sm"
+              >
                 {activeProviders.map(({ provider, label, totals }) => (
                   <div
                     key={`${principalId}-${provider}-tok`}
-                    className="flex items-baseline justify-between gap-2 text-body-sm"
+                    data-testid="usage-row-io"
+                    className="col-span-4 grid min-h-7 grid-cols-subgrid items-center"
                   >
-                    <span className="truncate text-text-muted">{label}</span>
-                    <span className="shrink-0 tabular-nums text-text-muted">
-                      {formatCount(totals.input)} / {formatCount(totals.output)}
+                    <span className="truncate pr-2.5 text-text-muted">
+                      {label}
+                    </span>
+                    <span
+                      data-testid="usage-io-in"
+                      className="text-right tabular-nums text-text"
+                    >
+                      {formatCount(totals.input)}
+                    </span>
+                    <span
+                      data-testid="usage-io-sep"
+                      aria-hidden="true"
+                      className="px-1.5 text-center text-text-faint/70 select-none"
+                    >
+                      /
+                    </span>
+                    <span
+                      data-testid="usage-io-out"
+                      className="text-right tabular-nums text-text-muted"
+                    >
+                      {formatCount(totals.output)}
                     </span>
                   </div>
                 ))}
               </div>
             </div>
 
-            {/* 3. Errors */}
-            <div className="flex min-w-0 flex-col gap-3 pr-4 @2xl:border-l @2xl:border-row @2xl:px-5">
+            {/* 3. Errors: fixed 2-col count + rate; quiet 0 without redundant 0.0% */}
+            <div className="flex min-w-0 flex-col gap-3.5 pr-4 @2xl:border-l @2xl:border-row @2xl:px-5">
               <div>
                 <div className="text-caption text-text-faint">Errors</div>
                 <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
@@ -254,51 +281,63 @@ export function PrincipalsActivity({
                   >
                     {formatCount(grandTotals.errors)}
                   </span>
-                  {grandErrorRate ? (
+                  {grandTotals.errors > 0 && grandErrorRate ? (
                     <span className="text-caption text-text-faint">
                       {grandErrorRate}
                     </span>
                   ) : null}
                 </div>
               </div>
-              <div className="flex flex-col gap-2">
-                {activeProviders.map(({ provider, label, totals }) => (
-                  <div
-                    key={`${principalId}-${provider}-err`}
-                    className="flex items-baseline justify-between gap-2 text-body-sm"
-                  >
-                    <span className="truncate text-text-muted">{label}</span>
-                    <span
-                      className={cx(
-                        'shrink-0 tabular-nums',
-                        totals.errors > 0
-                          ? 'text-warn-text'
-                          : 'text-text-faint',
-                      )}
+              <div className="grid grid-cols-[minmax(0,1fr)_auto_auto] items-center gap-x-2 gap-y-1.5 text-body-sm">
+                {activeProviders.map(({ provider, label, totals }) => {
+                  const rateText =
+                    totals.errors > 0 && totals.requests > 0
+                      ? `${((totals.errors / totals.requests) * 100).toFixed(1)}%`
+                      : '';
+                  return (
+                    <div
+                      key={`${principalId}-${provider}-err`}
+                      data-testid="usage-row-err"
+                      className="col-span-3 grid min-h-7 grid-cols-subgrid items-center"
                     >
-                      {formatCount(totals.errors)}
-                      {totals.requests > 0
-                        ? ` · ${((totals.errors / totals.requests) * 100).toFixed(1)}%`
-                        : ''}
-                    </span>
-                  </div>
-                ))}
+                      <span className="truncate text-text-muted">{label}</span>
+                      <span
+                        className={cx(
+                          'text-right tabular-nums',
+                          totals.errors > 0
+                            ? 'text-warn-text'
+                            : 'text-text-faint',
+                        )}
+                      >
+                        {formatCount(totals.errors)}
+                      </span>
+                      <span className="text-right text-caption tabular-nums text-text-faint">
+                        {rateText}
+                      </span>
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
-            {/* 4. Est. catalog cost */}
-            <div className="flex min-w-0 flex-col gap-3 border-l border-row pl-4 @2xl:pl-5">
+            {/* 4. Est. catalog cost: whole dollars only (exact micros on hover) */}
+            <div className="flex min-w-0 flex-col gap-3.5 border-l border-row pl-4 @2xl:pl-5">
               <div>
                 <div className="text-caption text-text-faint">
                   Est. catalog cost
                 </div>
                 <div
                   data-testid="principal-usage-total-cost"
+                  title={
+                    isIndeterminatePricing(grandTotals.pricing_completeness)
+                      ? undefined
+                      : `Exact: ${formatCostMicros(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`
+                  }
                   className="mt-0.5 text-display tabular-nums text-text"
                 >
                   {isIndeterminatePricing(grandTotals.pricing_completeness)
                     ? '—'
-                    : `${formatCostMicros(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`}
+                    : `${formatCostMicrosInteger(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`}
                 </div>
                 {isIndeterminatePricing(grandTotals.pricing_completeness) ||
                 grandTotals.pricing_completeness === 'partial' ? (
@@ -307,20 +346,30 @@ export function PrincipalsActivity({
                   </p>
                 ) : null}
               </div>
-              <div className="flex flex-col gap-2">
+              <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1.5 text-body-sm">
                 {activeProviders.map(({ provider, label, totals }) => {
-                  const costText = isIndeterminatePricing(
+                  const indeterminate = isIndeterminatePricing(
                     totals.pricing_completeness,
-                  )
+                  );
+                  const suffix =
+                    totals.pricing_completeness === 'partial' ? '+' : '';
+                  const costText = indeterminate
                     ? '—'
-                    : `${formatCostMicros(totals.cost)}${totals.pricing_completeness === 'partial' ? '+' : ''}`;
+                    : `${formatCostMicrosInteger(totals.cost)}${suffix}`;
+                  const exactTitle = indeterminate
+                    ? undefined
+                    : `Exact: ${formatCostMicros(totals.cost)}${suffix}`;
                   return (
                     <div
                       key={`${principalId}-${provider}-cost`}
-                      className="flex items-baseline justify-between gap-2 text-body-sm"
+                      data-testid="usage-row-cost"
+                      className="col-span-2 grid min-h-7 grid-cols-subgrid items-center"
                     >
                       <span className="truncate text-text-muted">{label}</span>
-                      <span className="shrink-0 tabular-nums text-text">
+                      <span
+                        title={exactTitle}
+                        className="text-right tabular-nums text-text"
+                      >
                         {costText}
                       </span>
                     </div>

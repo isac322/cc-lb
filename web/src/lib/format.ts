@@ -131,6 +131,18 @@ export function formatCostMicros(micros?: number | null): string {
   return formatUsdValue(micros / 1_000_000, 4);
 }
 
+/**
+ * Micros rounded to whole dollars (`$184`, `$0`), for high-level summaries
+ * where sub-dollar precision adds noise. Non-zero amounts below $1 read `<$1`.
+ */
+export function formatCostMicrosInteger(micros?: number | null): string {
+  if (micros == null || !Number.isFinite(micros) || micros < 0) return DASH;
+  if (micros > Number.MAX_SAFE_INTEGER) return DASH;
+  if (micros === 0) return '$0';
+  if (micros < 1_000_000) return '<$1';
+  return formatUsdValue(Math.round(micros / 1_000_000), 0);
+}
+
 export type RequestProtocol = 'http' | 'http_sse' | 'http_stream' | 'websocket';
 
 export function resolveRequestProtocol(event: {
