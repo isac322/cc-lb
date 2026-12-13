@@ -906,6 +906,8 @@ pub(super) struct ResponseAffinityContext {
     pub(super) upstream_id: Uuid,
     pub(super) pending_request_keys: Vec<UpstreamAffinityKey>,
     pub(super) observe_response_keys: bool,
+    /// Whether the effective request can create a stored Responses object.
+    pub(super) response_storage_allowed: bool,
     pub(super) owner_epoch: Option<u64>,
     pub(super) ttl_secs: u64,
     pub(super) session_hint_keys: Vec<String>,
@@ -916,7 +918,8 @@ pub(super) async fn bind_upstream_affinity_keys(
     context: &ResponseAffinityContext,
     keys: &[UpstreamAffinityKey],
     now_unix_secs: u64,
-    expires_at_unix_secs: Option<u64>,
+    cached_content_expiry: Option<u64>,
+    stored_response_id: Option<[u8; 32]>,
 ) -> Result<(), ()> {
     if keys.is_empty() {
         return Ok(());
@@ -925,6 +928,11 @@ pub(super) async fn bind_upstream_affinity_keys(
         return Err(());
     };
     let owner_epoch = context.owner_epoch.ok_or(())?;
+    // Anthropic containers and stored Responses objects can outlive the
+    // fallback affinity TTL. Fallback-only keys (including reasoning) cannot.
+    const PROVIDER_STATE_RETENTION_SECS: u64 = 30 * 86_400;
+    let durable_expiry =
+        now_unix_secs.saturating_add(context.ttl_secs.max(PROVIDER_STATE_RETENTION_SECS));
     let mut seen = HashSet::with_capacity(keys.len());
     let mut bindings = Vec::with_capacity(keys.len());
     for key in keys {
@@ -934,7 +942,18 @@ pub(super) async fn bind_upstream_affinity_keys(
                 upstream_id: context.upstream_id,
                 owner_epoch,
                 observed_at_unix_secs: now_unix_secs,
-                expires_at_unix_secs,
+                expires_at_unix_secs: match key.kind {
+                    UpstreamAffinityKind::AnthropicContainerId
+                    | UpstreamAffinityKind::OpenaiConversationId => Some(durable_expiry),
+                    UpstreamAffinityKind::OpenaiResponseId
+                        if context.response_storage_allowed
+                            && stored_response_id == Some(key.value_sha256) =>
+                    {
+                        Some(durable_expiry)
+                    }
+                    UpstreamAffinityKind::GeminiCachedContent => cached_content_expiry,
+                    _ => None,
+                },
             });
         }
     }

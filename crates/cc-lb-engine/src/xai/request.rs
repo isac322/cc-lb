@@ -15,8 +15,7 @@ const DEFAULT_API_XAI_HOST: &str = "api.x.ai";
 const DEFAULT_CLI_CHAT_PROXY_HOST: &str = "cli-chat-proxy.grok.com";
 const MAX_INSPECT_NODES: usize = 131_072;
 
-/// Structured facts extracted once from a parsed xAI Responses or Chat Completions
-/// request body without mutating or stripping raw client bytes.
+/// Facts extracted from a parsed xAI request body without changing client bytes.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub(crate) struct XaiRequestFacts {
     pub(crate) collections_search: bool,
@@ -36,10 +35,8 @@ pub(crate) struct XaiRequestFacts {
 }
 
 impl XaiRequestFacts {
-    /// True when the request references account-owned xAI external resources
-    /// (`collections_search` / `collection_ids`, `attachment_search`, or typed
-    /// `input_file` / `file_id` attachments), or when payload inspection hits
-    /// the node cap before proving the payload resource-free.
+    /// True for xAI collections, attachment search, and Files API references,
+    /// or when inspection hits the node cap before ruling out a reference.
     pub(crate) const fn has_external_resource_ref(&self) -> bool {
         self.collections_search
             || self.collection_ids
@@ -181,7 +178,7 @@ impl Default for XaiImageRequestFacts {
     }
 }
 
-/// Inspects an already-parsed xAI Responses / Compact / Chat Completions body.
+/// Inspects an already-parsed xAI request body.
 #[cfg(test)]
 pub(crate) fn inspect_xai_request(
     capability: ProviderCapability,
@@ -190,22 +187,23 @@ pub(crate) fn inspect_xai_request(
     inspect_xai_request_with_raw_bytes(capability, value, None)
 }
 
-/// Inspects an already-parsed xAI Responses / Compact / Chat Completions body,
-/// falling back to a linear raw-byte `file_id` proof if the iterative AST node
-/// cap is exceeded so large benign tool conversations are never falsely rejected.
+/// Inspects an already-parsed xAI request body. For conversation bodies, uses
+/// raw bytes to rule out `file_id` references if the AST scan hits its node cap.
 pub(crate) fn inspect_xai_request_with_raw_bytes(
     capability: ProviderCapability,
     value: Option<&Value>,
     raw_bytes: Option<&[u8]>,
 ) -> XaiRequestFacts {
     let mut facts = XaiRequestFacts::default();
-    if !matches!(
-        capability,
+    match capability {
+        ProviderCapability::XaiImages | ProviderCapability::XaiVideos => {
+            facts.file_reference = value.is_some_and(|body| media_has_file_input(capability, body));
+            return facts;
+        }
         ProviderCapability::XaiResponses
-            | ProviderCapability::XaiResponsesCompact
-            | ProviderCapability::XaiChatCompletions
-    ) {
-        return facts;
+        | ProviderCapability::XaiResponsesCompact
+        | ProviderCapability::XaiChatCompletions => {}
+        _ => return facts,
     }
     let Some(object) = value.and_then(Value::as_object) else {
         return facts;
@@ -476,6 +474,27 @@ fn has_non_empty_file_id(object: &Map<String, Value>) -> bool {
         .is_some_and(|id| !id.is_empty())
 }
 
+fn media_file_input(value: &Value) -> bool {
+    value.as_object().is_some_and(has_non_empty_file_id)
+}
+
+fn media_inputs(value: Option<&Value>) -> impl Iterator<Item = &Value> {
+    value.and_then(Value::as_array).into_iter().flatten()
+}
+
+fn media_has_file_input(capability: ProviderCapability, body: &Value) -> bool {
+    body.get("image").is_some_and(media_file_input)
+        || if capability == ProviderCapability::XaiImages {
+            media_inputs(body.get("images")).any(media_file_input)
+        } else {
+            body.get("video").is_some_and(media_file_input)
+                || body.get("last_frame").is_some_and(media_file_input)
+                || media_inputs(body.get("reference_images")).any(media_file_input)
+                || media_inputs(body.get("keyframes"))
+                    .any(|frame| frame.get("image").is_some_and(media_file_input))
+        }
+}
+
 fn is_typed_file_object(object: &Map<String, Value>) -> bool {
     match object.get("type").and_then(Value::as_str) {
         Some("input_file" | "input_image") => has_non_empty_file_id(object),
@@ -561,6 +580,64 @@ mod tests {
     use super::*;
     use cc_lb_domain::UpstreamKind;
     use serde_json::json;
+
+    #[test]
+    fn media_file_references_require_external_resource_ownership() {
+        use ProviderCapability::{XaiImages, XaiVideos};
+
+        for (capability, body) in [
+            (XaiImages, json!({"image": {"file_id": "file_image"}})),
+            (XaiImages, json!({"images": [{"file_id": "file_image"}]})),
+            (XaiVideos, json!({"image": {"file_id": "file_first_frame"}})),
+            (
+                XaiVideos,
+                json!({"last_frame": {"file_id": "file_last_frame"}}),
+            ),
+            (
+                XaiVideos,
+                json!({"reference_images": [{"file_id": "file_reference"}]}),
+            ),
+            (
+                XaiVideos,
+                json!({"keyframes": [{"timestamp_s": 2, "image": {"file_id": "file_mid_frame"}}]}),
+            ),
+            (XaiVideos, json!({"video": {"file_id": "file_video"}})),
+        ] {
+            let facts = inspect_xai_request(capability, Some(&body));
+            assert!(facts.has_external_resource_ref(), "{capability:?}: {body}");
+        }
+
+        for (capability, body) in [
+            (
+                XaiImages,
+                json!({"image": {"url": "data:image/png;base64,AA=="}}),
+            ),
+            (
+                XaiImages,
+                json!({"reference_images": [{"file_id": "file_wrong_shape"}]}),
+            ),
+            (
+                XaiVideos,
+                json!({"video": {"url": "https://example.com/video.mp4"}}),
+            ),
+            (
+                XaiVideos,
+                json!({"reference_images": [{"file_id": ""}, {"file_id": null}, {"file_id": 123}]}),
+            ),
+            (
+                XaiVideos,
+                json!({"keyframes": [{"file_id": "file_wrong_shape"}]}),
+            ),
+            (
+                XaiVideos,
+                json!({"reference_audios": [{"file_id": "file_wrong_shape"}]}),
+            ),
+            (XaiVideos, json!({"file_id": "file_wrong_shape"})),
+        ] {
+            let facts = inspect_xai_request(capability, Some(&body));
+            assert!(!facts.has_external_resource_ref(), "{capability:?}: {body}");
+        }
+    }
 
     #[test]
     fn host_eligibility_applies_defaults_and_strict_api_xai_subdomains() {

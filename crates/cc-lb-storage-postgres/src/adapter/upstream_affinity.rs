@@ -31,23 +31,22 @@ const BIND_UPSTREAM_AFFINITIES_SQL: &str = "\
     ON CONFLICT(principal_id, provider, kind, value_sha256) DO UPDATE SET \
       upstream_id = CASE WHEN \
         (upstream_affinity_v1.expires_at_unix_secs IS NOT NULL AND upstream_affinity_v1.expires_at_unix_secs <= $9) \
-        OR ($10::bigint IS NOT NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10) \
+        OR (upstream_affinity_v1.expires_at_unix_secs IS NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10::bigint) \
         THEN EXCLUDED.upstream_id ELSE upstream_affinity_v1.upstream_id END, \
       owner_epoch = EXCLUDED.owner_epoch, \
       observed_at_unix_secs = CASE WHEN \
         (upstream_affinity_v1.expires_at_unix_secs IS NOT NULL AND upstream_affinity_v1.expires_at_unix_secs <= $9) \
-        OR ($10::bigint IS NOT NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10) \
+        OR (upstream_affinity_v1.expires_at_unix_secs IS NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10::bigint) \
         THEN EXCLUDED.observed_at_unix_secs \
         ELSE GREATEST(upstream_affinity_v1.observed_at_unix_secs, EXCLUDED.observed_at_unix_secs) END, \
       expires_at_unix_secs = CASE WHEN \
         (upstream_affinity_v1.expires_at_unix_secs IS NOT NULL AND upstream_affinity_v1.expires_at_unix_secs <= $9) \
-        OR ($10::bigint IS NOT NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10) \
+        OR (upstream_affinity_v1.expires_at_unix_secs IS NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10::bigint) \
         THEN EXCLUDED.expires_at_unix_secs \
-        WHEN upstream_affinity_v1.expires_at_unix_secs IS NULL OR EXCLUDED.expires_at_unix_secs IS NULL THEN NULL \
         ELSE GREATEST(upstream_affinity_v1.expires_at_unix_secs, EXCLUDED.expires_at_unix_secs) END \
     WHERE upstream_affinity_v1.upstream_id = EXCLUDED.upstream_id \
        OR (upstream_affinity_v1.expires_at_unix_secs IS NOT NULL AND upstream_affinity_v1.expires_at_unix_secs <= $9) \
-       OR ($10::bigint IS NOT NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10)";
+       OR (upstream_affinity_v1.expires_at_unix_secs IS NULL AND upstream_affinity_v1.observed_at_unix_secs <= $10::bigint)";
 
 #[async_trait]
 impl UpstreamAffinityStore for PostgresStorage {
@@ -99,15 +98,15 @@ impl UpstreamAffinityStore for PostgresStorage {
                      JOIN upstream_spec_v1 spec ON spec.id = affinity.upstream_id \
                      WHERE (affinity.kind <> 'gemini_cached_content' \
                         OR (spec.deleted_at IS NULL AND affinity.owner_epoch = spec.owner_epoch)) \
-                       AND (affinity.expires_at_unix_secs IS NULL OR affinity.expires_at_unix_secs > ",
+                       AND CASE WHEN affinity.expires_at_unix_secs IS NULL THEN (",
                 );
                 query
-                    .push_bind(now)
-                    .push(") AND (")
                     .push_bind(cutoff)
                     .push("::bigint IS NULL OR affinity.observed_at_unix_secs > ")
                     .push_bind(cutoff)
-                    .push(") AND (");
+                    .push(") ELSE affinity.expires_at_unix_secs > ")
+                    .push_bind(now)
+                    .push(" END AND (");
                 for (index, key) in chunk.iter().enumerate() {
                     if index > 0 {
                         query.push(" OR ");
@@ -287,13 +286,13 @@ impl UpstreamAffinityStore for PostgresStorage {
                         "WITH candidates AS ( \
                            SELECT ctid \
                            FROM upstream_affinity_v1 \
-                           WHERE observed_at_unix_secs <= $1 \
+                           WHERE expires_at_unix_secs IS NULL AND observed_at_unix_secs <= $1 \
                            ORDER BY observed_at_unix_secs \
                            LIMIT $2 FOR UPDATE SKIP LOCKED \
                          ) \
                          DELETE FROM upstream_affinity_v1 AS target \
                          WHERE target.ctid = ANY(ARRAY(SELECT ctid FROM candidates)) \
-                           AND target.observed_at_unix_secs <= $1",
+                           AND target.expires_at_unix_secs IS NULL AND target.observed_at_unix_secs <= $1",
                     )
                     .bind(cutoff)
                     .bind(i64::try_from(remaining).unwrap_or(i64::MAX))
@@ -393,10 +392,7 @@ fn prepare_bindings(
                 existing.observed_at_unix_secs =
                     existing.observed_at_unix_secs.max(observed_at_unix_secs);
                 existing.expires_at_unix_secs =
-                    match (existing.expires_at_unix_secs, expires_at_unix_secs) {
-                        (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
-                        _ => None,
-                    };
+                    existing.expires_at_unix_secs.max(expires_at_unix_secs);
             }
         }
     }

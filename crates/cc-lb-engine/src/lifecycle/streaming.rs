@@ -434,26 +434,26 @@ pub(super) fn unsolicited_anthropic_sse_affinity_keys(
     event: &usage_parser::ParsedSseEvent<'_>,
     principal_id: &str,
     bound_keys: &HashSet<UpstreamAffinityKey>,
-) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
+) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
     if !matches!(
         event.event_type(),
         Some("content_block_start" | "message_start" | "message_delta")
     ) {
-        return Ok(Vec::new());
+        return Ok(ResponseAffinityKeys::default());
     }
-    let keys = match extract_response_affinity_keys_from_sse_event(
+    let mut extracted = match extract_response_affinity_keys_from_sse_event(
         ProviderCapability::AnthropicMessages,
         event,
         principal_id,
     ) {
-        Ok(keys) => keys,
-        Err(UpstreamAffinityExtractionError::InvalidSseData) => return Ok(Vec::new()),
+        Ok(extracted) => extracted,
+        Err(UpstreamAffinityExtractionError::InvalidSseData) => {
+            return Ok(ResponseAffinityKeys::default());
+        }
         Err(error) => return Err(error),
     };
-    Ok(keys
-        .into_iter()
-        .filter(|key| !bound_keys.contains(key))
-        .collect())
+    extracted.keys.retain(|key| !bound_keys.contains(key));
+    Ok(extracted)
 }
 
 /// JSON key fragments every provider-state field the unsolicited Anthropic

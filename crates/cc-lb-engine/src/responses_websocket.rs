@@ -37,6 +37,7 @@ use crate::terminal_observer::{
     UpstreamErrorCode, error_codes, record_websocket_terminal_span,
 };
 use crate::upstream_affinity::{
+    OpenaiReasoningFailover, OpenaiReasoningPool, collect_openai_pending_reasoning_digests,
     input_has_compaction_item, is_openai_invalid_encrypted_content_error_value,
     openai_responses_has_account_owned_reference, strip_openai_reasoning_encrypted_items,
 };
@@ -324,6 +325,11 @@ pub(crate) enum WsUnknownReasoningPlan {
         pending_digests: HashSet<[u8; 32]>,
         pending_keys: Vec<UpstreamAffinityKey>,
     },
+    PortableOwner {
+        retry_digests: Option<HashSet<[u8; 32]>>,
+        pending_keys: Vec<UpstreamAffinityKey>,
+        replacement: bool,
+    },
 }
 
 struct DeferredUnestablishedReasoning {
@@ -338,12 +344,14 @@ struct DeferredUnestablishedReasoning {
 enum WsUnknownReasoningRetry {
     All,
     Pending(HashSet<[u8; 32]>),
+    PortablePeer,
 }
 
 pub(crate) struct WsOwnerFailoverFallback {
     pub(crate) owner_upstream_id: Uuid,
     pub(crate) candidates: Vec<WebSocketCandidate>,
     pub(crate) requires_api_key: bool,
+    pub(crate) mode: OpenaiReasoningFailover,
 }
 
 pub(crate) struct PreparedWebSocketTurn {
@@ -1536,7 +1544,7 @@ impl ResponsesWebSocketGateway {
                 WsUnknownReasoningPlan::StrippedUpfront {
                     owner_failover: true,
                     ..
-                }
+                } | WsUnknownReasoningPlan::PortableOwner { .. }
             ) || prepared.reconciled_body.is_some()
                 || !prepared.has_explicit_affinity)
         {
@@ -1609,6 +1617,22 @@ impl ResponsesWebSocketGateway {
                 pending_keys,
                 None,
                 false,
+                false,
+            ),
+            WsUnknownReasoningPlan::PortableOwner {
+                retry_digests,
+                pending_keys,
+                replacement,
+            } => (
+                body,
+                frame,
+                Some(retry_digests.map_or(
+                    WsUnknownReasoningRetry::PortablePeer,
+                    WsUnknownReasoningRetry::Pending,
+                )),
+                pending_keys,
+                None,
+                replacement,
                 false,
             ),
         };
@@ -4407,7 +4431,7 @@ impl ResponsesWebSocketGateway {
             && turn.upstream_id.is_some()
         {
             let only_digests = match turn.unknown_reasoning_retry.as_ref() {
-                Some(WsUnknownReasoningRetry::All) => None,
+                Some(WsUnknownReasoningRetry::All | WsUnknownReasoningRetry::PortablePeer) => None,
                 Some(WsUnknownReasoningRetry::Pending(digests)) => Some(digests),
                 None => None,
             };
@@ -4451,7 +4475,7 @@ impl ResponsesWebSocketGateway {
                         .charged_bytes
                         .saturating_sub(released)
                         .saturating_add(new_dynamic);
-                    turn.body = stripped_body;
+                    let original_body = std::mem::replace(&mut turn.body, stripped_body);
                     turn.frame = stripped_frame.clone();
                     turn.plugin_request = None;
                     turn.sent_service_tier = next_tier;
@@ -4463,6 +4487,15 @@ impl ResponsesWebSocketGateway {
                     match turn.unknown_reasoning_retry.take() {
                         Some(WsUnknownReasoningRetry::All) => {
                             turn.pending_affinity_keys.clear();
+                        }
+                        Some(WsUnknownReasoningRetry::PortablePeer) => {
+                            let removed = collect_openai_pending_reasoning_digests(
+                                ProviderCapability::OpenaiResponses,
+                                &original_body,
+                                &turn.pending_affinity_keys,
+                            );
+                            turn.pending_affinity_keys
+                                .retain(|key| !removed.contains(&key.value_sha256));
                         }
                         Some(WsUnknownReasoningRetry::Pending(digests)) => {
                             turn.pending_affinity_keys.retain(|key| {
@@ -5795,109 +5828,107 @@ impl ResponsesWebSocketGateway {
         if relay_pool.connect_budget_expired {
             return None;
         }
-        let (
-            auth,
-            fallback,
-            stripped_body,
-            stripped_frame,
-            next_tier,
-            old_dynamic,
-            released_deferred_original,
-            lane,
-        ) = {
-            let turn = self.turns.get(&turn_id)?;
-            let fallback = turn.owner_failover_fallback.as_ref()?;
-            let stripped = strip_openai_reasoning_encrypted_items(&turn.body, None)?;
-            let bytes = serde_json::to_vec(&stripped).ok()?;
-            let stripped_body = Arc::new(stripped);
-            let stripped_frame = Bytes::from(bytes);
-            let next_tier = stripped_body
-                .get("service_tier")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let old_dynamic = turn
-                .frame
-                .len()
-                .saturating_add(json_owned_bytes(&turn.body))
-                .saturating_add(
-                    turn.plugin_request
-                        .as_ref()
-                        .map_or(0, |(_, req)| req.frame.len()),
-                )
-                .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
-            let released_deferred_original = turn
-                .deferred_unestablished
-                .as_ref()
-                .filter(|deferred| deferred.currently_stripped)
-                .map_or(0, |deferred| deferred.original_bytes);
-            (
-                turn.auth.clone(),
-                WsOwnerFailoverFallback {
-                    owner_upstream_id: fallback.owner_upstream_id,
-                    candidates: fallback.candidates.clone(),
-                    requires_api_key: fallback.requires_api_key,
-                },
-                stripped_body,
-                stripped_frame,
-                next_tier,
-                old_dynamic,
-                released_deferred_original,
-                turn.lane.clone(),
-            )
-        };
-        let new_dynamic = stripped_frame
-            .len()
-            .saturating_add(json_owned_bytes(&stripped_body))
-            .saturating_add(sent_service_tier_bytes(next_tier.as_deref()));
-        let headroom = self
-            .byte_cap
-            .saturating_sub(self.used_bytes)
-            .saturating_add(old_dynamic)
-            .saturating_add(released_deferred_original);
-        if new_dynamic.saturating_add(extra_retained_bytes) > headroom {
-            return None;
-        }
+        let turn = self.turns.get(&turn_id)?;
+        let fallback = turn.owner_failover_fallback.as_ref()?;
+        let owner_id = fallback.owner_upstream_id;
+        let requires_api_key = fallback.requires_api_key;
         let mut excluded = self.session_excluded_upstreams().into_owned();
         excluded.insert(failed_upstream_id);
-        excluded.insert(fallback.owner_upstream_id);
+        excluded.insert(owner_id);
         excluded.extend(relay_pool.excluded_upstreams.iter().copied());
-        let mut available = self
-            .lifecycle
-            .filter_available_ws_owner_failover_candidates(
-                &auth,
-                WebSocketIngress {
-                    headers: &self.headers,
-                    frame: &stripped_frame,
-                    query: self.query.as_deref(),
-                },
-                &stripped_body,
-                &fallback.candidates,
-                self.codex_backend,
-                fallback.requires_api_key,
-                &excluded,
-            )
-            .await;
-        if !self.retain_viable_failover_candidates(
-            failed_connection_id,
-            failed_upstream_id,
-            Some(fallback.owner_upstream_id),
-            turn_id,
-            &lane,
-            &mut available,
-            relay_pool,
-        ) {
-            return None;
+
+        let mut selection = None;
+        let pools = fallback
+            .mode
+            .preserves_on_oauth()
+            .then_some((OpenaiReasoningPool::Oauth, true))
+            .into_iter()
+            .chain(fallback.mode.stripped_pool().map(|pool| (pool, false)));
+        for (pool, preserve) in pools {
+            if !fallback
+                .candidates
+                .iter()
+                .any(|c| pool.contains(c.socket_per_lane))
+            {
+                continue;
+            }
+            let rewrite = if preserve {
+                None
+            } else {
+                let stripped = strip_openai_reasoning_encrypted_items(&turn.body, None)?;
+                let frame = Bytes::from(serde_json::to_vec(&stripped).ok()?);
+                Some((stripped, frame))
+            };
+            let (body, frame) = rewrite
+                .as_ref()
+                .map_or((&*turn.body, &turn.frame), |(body, frame)| (body, frame));
+            let tier = body.get("service_tier").and_then(Value::as_str);
+            let mut released = turn
+                .plugin_request
+                .as_ref()
+                .map_or(0, |(_, req)| req.frame.len())
+                .saturating_add(sent_service_tier_bytes(turn.sent_service_tier.as_deref()));
+            let mut charge = sent_service_tier_bytes(tier);
+            if !preserve {
+                released = released
+                    .saturating_add(turn.frame.len())
+                    .saturating_add(json_owned_bytes(&turn.body));
+                charge = charge
+                    .saturating_add(frame.len())
+                    .saturating_add(json_owned_bytes(body));
+            }
+            if let Some(deferred) = turn.deferred_unestablished.as_ref()
+                && deferred.currently_stripped
+            {
+                released = released.saturating_add(deferred.original_bytes);
+            }
+            let released = released.min(turn.charged_bytes);
+            if charge.saturating_add(extra_retained_bytes)
+                > self
+                    .byte_cap
+                    .saturating_sub(self.used_bytes)
+                    .saturating_add(released)
+            {
+                continue;
+            }
+            let mut available = self
+                .lifecycle
+                .filter_available_ws_owner_failover_candidates(
+                    &turn.auth,
+                    WebSocketIngress {
+                        headers: &self.headers,
+                        frame,
+                        query: self.query.as_deref(),
+                    },
+                    body,
+                    &fallback.candidates,
+                    self.codex_backend,
+                    requires_api_key,
+                    pool,
+                    &excluded,
+                )
+                .await;
+            if self.retain_viable_failover_candidates(
+                failed_connection_id,
+                failed_upstream_id,
+                Some(owner_id),
+                turn_id,
+                &turn.lane,
+                &mut available,
+                relay_pool,
+            ) {
+                selection = Some((
+                    available,
+                    tier.map(str::to_owned),
+                    rewrite,
+                    released,
+                    charge,
+                ));
+                break;
+            }
         }
-        let released = old_dynamic
-            .saturating_add(released_deferred_original)
-            .min(self.turns.get(&turn_id)?.charged_bytes);
-        let post_wait_headroom = self
-            .byte_cap
-            .saturating_sub(self.used_bytes)
-            .saturating_add(released);
-        if new_dynamic.saturating_add(extra_retained_bytes) > post_wait_headroom {
-            return None;
-        }
+        let (available, next_tier, rewrite, released, new_dynamic) = selection?;
+        let preserved = rewrite.is_none();
         let is_xai = self.is_xai();
         let turn = self.turns.get_mut(&turn_id)?;
         turn.owner_failover_fallback = None;
@@ -5911,16 +5942,20 @@ impl ResponsesWebSocketGateway {
             .saturating_sub(released)
             .saturating_add(new_dynamic);
         turn.deferred_unestablished = None;
-        turn.body = stripped_body;
-        if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
-            deferred.body_resize_pending = true;
+        if let Some((stripped, frame)) = rewrite {
+            turn.body = Arc::new(stripped);
+            turn.frame = frame;
+            if let Some(deferred) = turn.prepared.deferred_limit_context.as_mut() {
+                deferred.body_resize_pending = true;
+            }
+            turn.unknown_reasoning_retry = None;
+            turn.pending_affinity_keys.clear();
+        } else {
+            turn.unknown_reasoning_retry = Some(WsUnknownReasoningRetry::PortablePeer);
         }
-        turn.frame = stripped_frame.clone();
         turn.plugin_request = None;
         turn.sent_service_tier = next_tier;
         turn.echo_metadata = None;
-        turn.unknown_reasoning_retry = None;
-        turn.pending_affinity_keys.clear();
         turn.pinned = None;
         turn.connection_id = None;
         turn.upstream_id = None;
@@ -5937,7 +5972,7 @@ impl ResponsesWebSocketGateway {
         turn.admitted_session_upstream = None;
         turn.prepared.has_explicit_affinity = false;
         turn.owner_failover_replacement = true;
-        turn.owner_failover_requires_api_key = fallback.requires_api_key;
+        turn.owner_failover_requires_api_key = requires_api_key;
         turn.initial_selected_upstream_id = Some(available[0].upstream_id);
         turn.candidate_oauth = available
             .iter()
@@ -5950,24 +5985,25 @@ impl ResponsesWebSocketGateway {
         turn.live_failover_candidates = available.clone();
         let is_prewarm = !is_xai && is_prewarm_body(&turn.body);
         if self.session_upstream == Some(failed_upstream_id)
-            || self.session_upstream == Some(fallback.owner_upstream_id)
+            || self.session_upstream == Some(owner_id)
         {
             self.session_upstream = None;
         }
         tracing::warn!(
-            owner_upstream_id = %fallback.owner_upstream_id,
+            owner_upstream_id = %owner_id,
             failed_upstream_id = %failed_upstream_id,
             model = %model,
-            "failing over WebSocket OpenAI encrypted reasoning turn after stripping owner items on upstream failure"
+            preserved,
+            "failing over WebSocket OpenAI encrypted reasoning turn on upstream failure"
         );
         Some(WebSocketDispatch {
             turn_id,
-            frame: stripped_frame,
+            frame: turn.frame.clone(),
             connection_id: None,
             candidates: available,
-            stream_id: lane,
+            stream_id: turn.lane.clone(),
             control: false,
-            prefer_api_key_on_final_attempt: !self.codex_backend && !fallback.requires_api_key,
+            prefer_api_key_on_final_attempt: !self.codex_backend && !requires_api_key && !preserved,
             has_explicit_affinity: false,
             is_failover_recovery: true,
             is_prewarm,
@@ -5991,24 +6027,30 @@ impl ResponsesWebSocketGateway {
             body,
             candidates,
             requires_api_key,
+            reasoning_pool,
             lane,
             released_plugin,
             next_tier_bytes,
         ) = {
             let turn = self.turns.get(&turn_id)?;
+            let portable = matches!(
+                turn.unknown_reasoning_retry,
+                Some(WsUnknownReasoningRetry::PortablePeer)
+            );
             if turn.pinned.is_some()
                 || turn.prepared.has_explicit_affinity
                 || turn.previous_response_id.is_some()
                 || turn.attempt_num >= 3
                 || turn.live_failover_candidates.is_empty()
-                || turn.unknown_reasoning_retry.is_some()
                 || turn.deferred_unestablished.is_some()
-                || !turn.pending_affinity_keys.is_empty()
                 || openai_responses_has_account_owned_reference(&turn.body)
-                || turn
-                    .body
-                    .get("input")
-                    .is_some_and(input_has_compaction_item)
+                || (!portable
+                    && (turn.unknown_reasoning_retry.is_some()
+                        || !turn.pending_affinity_keys.is_empty()
+                        || turn
+                            .body
+                            .get("input")
+                            .is_some_and(input_has_compaction_item)))
             {
                 return None;
             }
@@ -6044,6 +6086,11 @@ impl ResponsesWebSocketGateway {
                 Arc::clone(&turn.body),
                 turn.live_failover_candidates.clone(),
                 requires_api_key,
+                if portable {
+                    OpenaiReasoningPool::Oauth
+                } else {
+                    OpenaiReasoningPool::Any
+                },
                 turn.lane.clone(),
                 released_plugin,
                 next_tier_bytes,
@@ -6072,6 +6119,7 @@ impl ResponsesWebSocketGateway {
                 &candidates,
                 self.codex_backend,
                 requires_api_key,
+                reasoning_pool,
                 &excluded,
             )
             .await;
@@ -12367,7 +12415,7 @@ pub(crate) mod tests {
             .unwrap(),
         );
 
-        // Part 1: Unpinned multi-upstream turn without a session pin strips upfront.
+        // Part 1: The OAuth-only pool preserves the frame without a session pin.
         let mut unpinned_gw = fixture.gateway(fixture.headers.clone());
         let d_unpinned = unpinned_gw
             .client_message(fixture.auth.clone(), turn_with_reasoning.clone())
@@ -12375,11 +12423,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(d_unpinned.candidates.len(), 2);
-        let unpinned_text = std::str::from_utf8(&d_unpinned.frame).unwrap();
-        assert!(
-            !unpinned_text.contains(unknown_cipher),
-            "unpinned multi-candidate turn without session owner must strip upfront: {unpinned_text}"
-        );
+        assert_eq!(d_unpinned.frame, turn_with_reasoning);
 
         // Part 2: Turn 2 queued before Turn 1 establishes session_upstream must preserve the
         // original ciphertext verbatim and arm RetryStripAll once pinned to session_upstream A.
@@ -12484,8 +12528,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn unestablished_reasoning_upfront_strip_uses_stripped_body_for_limit_admission_while_single_owner_keeps_verbatim()
-     {
+    async fn unestablished_reasoning_admission_counts_the_body_sent_to_the_upstream() {
         use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
         use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
         use cc_lb_control::api_keys::principal_view::{
@@ -12600,22 +12643,16 @@ pub(crate) mod tests {
 
         let upstream_a = Uuid::from_u128(0xAA01);
         let upstream_b = Uuid::from_u128(0xBB02);
-        let upstreams = vec![
-            UpstreamRecord {
-                id: upstream_a,
-                name: "oauth-a".to_owned(),
-                kind: StorageRecordKind::OpenaiOauth,
+        let upstreams = [upstream_a, upstream_b]
+            .into_iter()
+            .map(|id| UpstreamRecord {
+                id,
+                name: format!("api-{id}"),
+                kind: StorageRecordKind::OpenaiApiKey,
                 enabled: true,
                 ..Default::default()
-            },
-            UpstreamRecord {
-                id: upstream_b,
-                name: "oauth-b".to_owned(),
-                kind: StorageRecordKind::OpenaiOauth,
-                enabled: true,
-                ..Default::default()
-            },
-        ];
+            })
+            .collect();
         let quota_cache = Arc::new(PrewarmQuotaCache::default());
         {
             let mut guard = quota_cache.snapshots.lock().expect("quota cache lock");
@@ -12682,15 +12719,14 @@ pub(crate) mod tests {
             .unwrap(),
         );
 
-        // Multi-upstream unpinned turn strips upfront before LimitRequest and passes the 200-token cap.
+        // Ambiguous API-key owners strip unknown reasoning before admission.
         let mut multi_gw = ResponsesWebSocketGateway::new(
             lifecycle.clone(),
             &auth,
             headers.clone(),
             1_024 * 1_024,
             16,
-        )
-        .with_codex_backend(true);
+        );
         let dispatch = multi_gw
             .client_message(auth.clone(), frame.clone())
             .await
@@ -12700,30 +12736,40 @@ pub(crate) mod tests {
         let sent_text = std::str::from_utf8(&dispatch.frame).unwrap();
         assert!(!sent_text.contains(&bloated_cipher));
 
-        // Single healthy upstream keeps bloated encrypted_content verbatim (RetryStripAll), so
-        // LimitRequest counts the retained encrypted bytes and rejects at 429 `limit_rejected`.
-        let single_upstreams = vec![UpstreamRecord {
-            id: upstream_a,
-            name: "oauth-a".to_owned(),
-            kind: StorageRecordKind::OpenaiOauth,
-            enabled: true,
-            ..Default::default()
-        }];
-        let current = dynamic_view.load();
-        dynamic_view.store(
-            DynamicViewBuilder::from_view(&current)
-                .upstream_records(single_upstreams)
-                .build(),
-        );
-        let mut single_gw =
-            ResponsesWebSocketGateway::new(lifecycle, &auth, headers, 1_024 * 1_024, 16)
-                .with_codex_backend(true);
-        let err = single_gw
-            .client_message(auth, frame)
-            .await
-            .expect_err("single-owner verbatim body exceeds 200-token limit");
-        assert_eq!(err.status, 429);
-        assert_eq!(err.code, "limit_rejected");
+        // An OAuth-only pool keeps the ciphertext, which exceeds the cap
+        // whether the pool contains one or two upstreams.
+        for ids in [vec![upstream_a], vec![upstream_a, upstream_b]] {
+            let oauth_upstreams = ids
+                .into_iter()
+                .map(|id| UpstreamRecord {
+                    id,
+                    name: format!("oauth-{id}"),
+                    kind: StorageRecordKind::OpenaiOauth,
+                    enabled: true,
+                    ..Default::default()
+                })
+                .collect();
+            let current = dynamic_view.load();
+            dynamic_view.store(
+                DynamicViewBuilder::from_view(&current)
+                    .upstream_records(oauth_upstreams)
+                    .build(),
+            );
+            let mut oauth_gw = ResponsesWebSocketGateway::new(
+                lifecycle.clone(),
+                &auth,
+                headers.clone(),
+                1_024 * 1_024,
+                16,
+            )
+            .with_codex_backend(true);
+            let err = oauth_gw
+                .client_message(auth.clone(), frame.clone())
+                .await
+                .expect_err("verbatim OAuth body exceeds the 200-token limit");
+            assert_eq!(err.status, 429);
+            assert_eq!(err.code, "limit_rejected");
+        }
     }
 
     async fn setup_deferred_ws_fixture(
@@ -13792,8 +13838,8 @@ pub(crate) mod tests {
         assert!(ws_gw.session_rate_limited_upstreams.contains(&chosen_first));
 
         // Simulate Codex closing and opening a fresh WS (`session_rate_limited_upstreams` empty):
-        // process-wide `WsRateLimitCooldownCache` still excludes `chosen_first`, strips its
-        // encrypted reasoning upfront, and routes directly to `replacement`.
+        // process-wide `WsRateLimitCooldownCache` still excludes `chosen_first`.
+        // Its OAuth peer receives the replay with the reasoning intact.
         let mut reconnect_gw = ResponsesWebSocketGateway::new(
             lifecycle.clone(),
             &auth,
@@ -13829,11 +13875,15 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(reconnect_replay.candidates[0].upstream_id, replacement);
         let parsed_reconnect: Value = serde_json::from_slice(&reconnect_replay.frame).unwrap();
-        assert_eq!(parsed_reconnect["input"].as_array().unwrap().len(), 1);
-        assert_eq!(parsed_reconnect["input"][0]["type"], "function_call_output");
+        assert_eq!(parsed_reconnect["input"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parsed_reconnect["input"][0]["encrypted_content"],
+            "gAAAAAB_turn1_cipher"
+        );
+        assert_eq!(parsed_reconnect["input"][1]["type"], "function_call_output");
         reconnect_gw.close();
 
-        // Same-socket replay also strips & routes to replacement.
+        // Replaying on the original client socket also keeps reasoning intact.
         let replay = ws_gw
             .client_message(
                 auth.clone(),
@@ -13861,8 +13911,12 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(replay.candidates[0].upstream_id, replacement);
         let parsed_replay: Value = serde_json::from_slice(&replay.frame).unwrap();
-        assert_eq!(parsed_replay["input"].as_array().unwrap().len(), 1);
-        assert_eq!(parsed_replay["input"][0]["type"], "function_call_output");
+        assert_eq!(parsed_replay["input"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            parsed_replay["input"][0]["encrypted_content"],
+            "gAAAAAB_turn1_cipher"
+        );
+        assert_eq!(parsed_replay["input"][1]["type"], "function_call_output");
 
         // 3. Post-`response.created` 429 NEVER retries or synthesizes `previous_response_not_found`.
         ws_gw.assign_connection(replay.turn_id, 2, replacement, "oauth-replacement");
@@ -14263,11 +14317,11 @@ pub(crate) mod tests {
         assert!(chain_gw.session_upstream.is_none());
         chain_gw.close();
 
-        // 2. Live pre-response.created `429 usage_limit_reached` on encrypted-reasoning-only WS turn:
-        // exercises `try_owner_reasoning_failover_dispatch`, strips A's reasoning, and retries onto B.
+        // 2. Live pre-response.created `429 usage_limit_reached` on an encrypted-state turn:
+        // reconnect to B with exactly the turn sent to A.
         quota_cache.set_state(upstream_a, 0.05, "allowed");
         quota_cache.set_state(upstream_b, 0.2, "allowed");
-        let owned_cipher = "gAAAAAB_ws_live_reasoning_429";
+        let owned_cipher = "gAAAAAB_ws_live_compaction_429";
         let key = UpstreamAffinityKey {
             principal_id: auth.principal_id().to_owned(),
             provider: "openai".to_owned(),
@@ -14304,9 +14358,8 @@ pub(crate) mod tests {
                         "include": ["reasoning.encrypted_content"],
                         "input": [
                             {
-                                "type": "reasoning",
-                                "id": "rs_live_429",
-                                "summary": [],
+                                "type": "compaction",
+                                "id": "cmp_live_429",
                                 "encrypted_content": owned_cipher
                             },
                             {"role": "user", "content": "follow up"}
@@ -14345,9 +14398,13 @@ pub(crate) mod tests {
         assert_eq!(retry_res.dispatches.len(), 1);
         let failover_dispatch = &retry_res.dispatches[0];
         assert_eq!(failover_dispatch.candidates[0].upstream_id, upstream_b);
-        let stripped_frame: Value = serde_json::from_slice(&failover_dispatch.frame).unwrap();
-        assert_eq!(stripped_frame["input"].as_array().unwrap().len(), 1);
-        assert_eq!(stripped_frame["input"][0]["content"], "follow up");
+        assert_eq!(failover_dispatch.frame, pinned_turn.frame);
+        live_gw.assign_connection(pinned_turn.turn_id, 2, upstream_b, "oauth-b");
+        live_gw.validate_send(pinned_turn.turn_id).await.unwrap();
+        assert_eq!(
+            live_gw.frame_for_send(failover_dispatch).unwrap(),
+            pinned_turn.frame
+        );
         live_gw.close();
     }
 
@@ -14551,7 +14608,7 @@ pub(crate) mod tests {
             )
         };
 
-        // 1. `[rs_A (exhausted), rs_B (healthy)]`: yields even stale SessionHint(A), routes to B, strips ONLY rs_A, keeps rs_B.
+        // 1. B serves the mixed history verbatim even with a stale session hint for A.
         quota_cache.set_state(upstream_a, 1.0, "rejected");
         quota_cache.set_state(upstream_b, 0.1, "allowed");
         quota_cache.set_state(upstream_c, 0.5, "allowed");
@@ -14572,12 +14629,13 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(d1.candidates[0].upstream_id, upstream_b);
         assert!(gw.session_upstream.is_none());
-        let f1: Value = serde_json::from_slice(&d1.frame).unwrap();
-        assert_eq!(f1["input"].as_array().unwrap().len(), 3);
-        assert_eq!(f1["input"][1]["encrypted_content"], cipher_b);
+        assert_eq!(d1.frame, multi_frame());
+        gw.assign_connection(d1.turn_id, 1, upstream_b, "oauth-b");
+        gw.validate_send(d1.turn_id).await.unwrap();
+        assert_eq!(gw.frame_for_send(&d1).unwrap(), multi_frame());
         gw.close();
 
-        // 2. `[rs_A (healthy), rs_B (healthy)]`: picks later owner B, strips ONLY rs_A.
+        // 2. If both owners are healthy, pick the latest owner B.
         quota_cache.set_state(upstream_a, 0.05, "allowed");
         let mut gw2 = ResponsesWebSocketGateway::new(
             lifecycle.clone(),
@@ -14593,12 +14651,10 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(d2.candidates[0].upstream_id, upstream_b);
-        let f2: Value = serde_json::from_slice(&d2.frame).unwrap();
-        assert_eq!(f2["input"].as_array().unwrap().len(), 3);
-        assert_eq!(f2["input"][1]["encrypted_content"], cipher_b);
+        assert_eq!(d2.frame, multi_frame());
         gw2.close();
 
-        // 3. `[rs_A (exhausted), rs_B (exhausted)]` with healthy C: strips ALL and routes to C.
+        // 3. Both owners are exhausted; healthy C receives the same frame.
         quota_cache.set_state(upstream_a, 1.0, "rejected");
         quota_cache.set_state(upstream_b, 1.0, "rejected");
         quota_cache.set_state(upstream_c, 0.1, "allowed");
@@ -14616,11 +14672,10 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(d3.candidates[0].upstream_id, upstream_c);
-        let f3: Value = serde_json::from_slice(&d3.frame).unwrap();
-        assert_eq!(f3["input"].as_array().unwrap().len(), 2);
+        assert_eq!(d3.frame, multi_frame());
         gw3.close();
 
-        // 4. `[rs_A (exhausted), rs_B (exhausted), rs_C (exhausted)]`: no healthy replacement -> keeps B (with rs_A stripped) without false 400/409.
+        // 4. Without a healthy replacement, keep the latest owner B and its history.
         quota_cache.set_state(upstream_c, 1.0, "rejected");
         let mut gw4 = ResponsesWebSocketGateway::new(
             lifecycle.clone(),
@@ -14636,9 +14691,7 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(d4.candidates[0].upstream_id, upstream_b);
-        let f4: Value = serde_json::from_slice(&d4.frame).unwrap();
-        assert_eq!(f4["input"].as_array().unwrap().len(), 3);
-        assert_eq!(f4["input"][1]["encrypted_content"], cipher_b);
+        assert_eq!(d4.frame, multi_frame());
         gw4.close();
 
         // 5. `PrewarmResponse(B)` (`generate: false` -> `resp_prewarm_b`) + multi-owner `[rs_A (exhausted), rs_B (healthy)]`:
@@ -14852,7 +14905,7 @@ pub(crate) mod tests {
         );
         gw_resp_owner.close();
 
-        // 8. Negative controls: `FailClosed` or `compaction` / unowned `previous_response_id` rejects 400 "opaque request content resolves to multiple upstreams".
+        // 8. FailClosed, conversation, and previous_response_id still reject multiple owners.
         quota_cache.set_state(upstream_a, 0.05, "allowed");
         quota_cache.set_state(upstream_b, 0.1, "allowed");
         for bad in [
@@ -14875,9 +14928,10 @@ pub(crate) mod tests {
                     "model": "gpt-5.4",
                     "store": false,
                     "input": [
-                        {"type": "compaction", "id": "cmp_1", "encrypted_content": cipher_a},
+                        {"type": "reasoning", "id": "rs_a", "summary": [], "encrypted_content": cipher_a},
                         {"type": "reasoning", "id": "rs_b", "summary": [], "encrypted_content": cipher_b}
-                    ]
+                    ],
+                    "conversation": "conv_pinned"
                 })
                 .to_string(),
             ),
@@ -15496,9 +15550,10 @@ pub(crate) mod tests {
                 0,
             )
             .await
-            .expect("within budget lazy failover strips & dispatches");
+            .expect("within budget failover preserves the existing frame");
         assert_eq!(recovered.candidates[0].upstream_id, upstream_b);
-        assert!(gw.used_bytes < used_before);
+        assert_eq!(recovered.frame, req);
+        assert_eq!(gw.used_bytes, used_before);
         gw.finish_turn(d.turn_id, None);
         gw.prune_empty_lanes();
         assert_eq!(gw.used_bytes, 0);
@@ -15575,8 +15630,7 @@ pub(crate) mod tests {
         assert!(emitted.is_none());
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].candidates[0].upstream_id, upstream_b);
-        let parsed: Value = serde_json::from_slice(&ready[0].frame).unwrap();
-        assert_eq!(parsed["input"].as_array().unwrap().len(), 1);
+        assert_eq!(ready[0].frame, turn.frame);
         gw.close();
     }
 
@@ -15666,6 +15720,7 @@ pub(crate) mod tests {
         assert!(!gw_idle.connections.contains_key(&1));
         assert_eq!(res1.dispatches.len(), 1);
         assert_eq!(res1.dispatches[0].candidates[0].upstream_id, upstream_b);
+        assert_eq!(res1.dispatches[0].frame, d1.frame);
         gw_idle.close();
 
         // 2. Busy conn_a (holds a live completed response owner `resp_prior_a`) with slot_cap = 1
@@ -16037,12 +16092,13 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(d8.candidates[0].upstream_id, upstream_a);
         let f8: Value = serde_json::from_slice(&d8.frame).unwrap();
-        assert_eq!(f8["input"].as_array().unwrap().len(), 5);
+        assert_eq!(f8["input"].as_array().unwrap().len(), 6);
         assert_eq!(f8["input"][0]["encrypted_content"], cipher_a1);
-        assert_eq!(f8["input"][3]["encrypted_content"], cipher_a1);
+        assert_eq!(f8["input"][2]["encrypted_content"], cipher_b);
+        assert_eq!(f8["input"][4]["encrypted_content"], cipher_a1);
         gw8.close();
 
-        // Finding 9 (WS): `[rs_A, rs_B]` where filter excludes B picks A keeping `rs_A`.
+        // Finding 9 (WS): `[rs_A, rs_B]` where the filter excludes B picks A and retains both items.
         exclude_filter
             .exclude_enabled
             .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -16077,8 +16133,9 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(d9.candidates[0].upstream_id, upstream_a);
         let f9: Value = serde_json::from_slice(&d9.frame).unwrap();
-        assert_eq!(f9["input"].as_array().unwrap().len(), 3);
+        assert_eq!(f9["input"].as_array().unwrap().len(), 4);
         assert_eq!(f9["input"][0]["encrypted_content"], cipher_a1);
+        assert_eq!(f9["input"][2]["encrypted_content"], cipher_b);
         gw9.close();
         exclude_filter
             .exclude_enabled
@@ -16550,9 +16607,10 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!(d_fc.candidates[0].upstream_id, upstream_b);
         let f_fc: Value = serde_json::from_slice(&d_fc.frame).unwrap();
-        assert_eq!(f_fc["input"].as_array().unwrap().len(), 3);
-        assert_eq!(f_fc["input"][0]["encrypted_content"], cipher_b);
-        assert_eq!(f_fc["input"][1]["encrypted_content"], cipher_unbound);
+        assert_eq!(f_fc["input"].as_array().unwrap().len(), 4);
+        assert_eq!(f_fc["input"][0]["encrypted_content"], cipher_a);
+        assert_eq!(f_fc["input"][1]["encrypted_content"], cipher_b);
+        assert_eq!(f_fc["input"][2]["encrypted_content"], cipher_unbound);
         gw_fc.close();
     }
 

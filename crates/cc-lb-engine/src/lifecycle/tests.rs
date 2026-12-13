@@ -2840,6 +2840,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         upstream_id,
         pending_request_keys: Vec::new(),
         observe_response_keys: false,
+        response_storage_allowed: false,
         session_hint_keys: Vec::new(),
         owner_epoch: None,
         ttl_secs: 3_600,
@@ -8787,8 +8788,8 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
         .await
         .expect("pinned continuation must still be allowed on exhausted candidate");
 
-    // 3. Hybrid reasoning uses the full dispatchable pool under subscription-preference:
-    //    multi-upstream unpinned -> StrippedUpfront; single-owner or lone healthy -> RetryStripAll.
+    // 3. Hybrid reasoning tries a verbatim turn in the OAuth-only pool, even
+    // when the subscription filter leaves additional dispatchable candidates.
     let reasoning_frame = Bytes::from_static(
         br#"{"model":"gpt-6.2-sol","store":false,"input":[{"type":"reasoning","id":"rs_foreign","encrypted_content":"gAAAAABforeign_reason","summary":[]},{"type":"message","role":"user","content":"hi"}]}"#,
     );
@@ -8815,9 +8816,9 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
     assert!(
         matches!(
             multi_turn.unknown_reasoning_plan,
-            WsUnknownReasoningPlan::StrippedUpfront { .. }
+            WsUnknownReasoningPlan::PortableOwner { .. }
         ),
-        "multi-upstream subscription-preference pool must strip unestablished reasoning upfront"
+        "OAuth-only pool must keep unestablished reasoning verbatim, including on failover"
     );
 
     let (observer, request_id) = lifecycle.websocket_observer("/v1/responses");
@@ -8840,9 +8841,9 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
     assert!(
         matches!(
             pinned_turn.unknown_reasoning_plan,
-            WsUnknownReasoningPlan::RetryStripAll { .. }
+            WsUnknownReasoningPlan::PortableOwner { .. }
         ),
-        "single-owner turn must preserve RetryStripAll behavior"
+        "a pinned OAuth owner can still try unestablished reasoning verbatim"
     );
 
     // Mark all OAuth accounts except oauth_ids[0] exhausted so only 1 upstream is dispatchable.
@@ -8885,9 +8886,9 @@ async fn responses_websocket_subscription_preference_keeps_api_key_fallback_rech
     assert!(
         matches!(
             single_healthy_turn.unknown_reasoning_plan,
-            WsUnknownReasoningPlan::RetryStripAll { .. }
+            WsUnknownReasoningPlan::PortableOwner { .. }
         ),
-        "single healthy OAuth upstream without non-blocked fallbacks must keep RetryStripAll"
+        "a lone healthy OAuth upstream can still try unestablished reasoning verbatim"
     );
 }
 
@@ -10924,4 +10925,109 @@ async fn xai_websocket_large_benign_turn_uses_raw_frame_fallback_and_escaped_fil
     };
     assert_eq!(err.status, 409);
     assert_eq!(err.code, error_codes::UPSTREAM_AFFINITY_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn xai_websocket_binds_record_the_grok_team() {
+    #[derive(Default)]
+    struct RecordingAffinityStore(Mutex<Vec<UpstreamAffinityBinding>>);
+    #[async_trait]
+    impl UpstreamAffinityStore for RecordingAffinityStore {
+        async fn resolve_upstream_affinities(
+            &self,
+            _keys: &[UpstreamAffinityKey],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<Vec<UpstreamAffinityBinding>> {
+            Ok(Vec::new())
+        }
+
+        async fn read_upstream_owner_epoch(
+            &self,
+            _upstream_id: cc_lb_storage_api::UpstreamRecordId,
+            _expected_spec_revision: u64,
+        ) -> cc_lb_storage_api::StorageResult<Option<u64>> {
+            Ok(Some(0))
+        }
+
+        async fn bind_upstream_affinities(
+            &self,
+            bindings: &[UpstreamAffinityBinding],
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+        ) -> cc_lb_storage_api::StorageResult<()> {
+            self.0
+                .lock()
+                .expect("binding lock")
+                .extend_from_slice(bindings);
+            Ok(())
+        }
+
+        async fn purge_expired_upstream_affinities(
+            &self,
+            _now_unix_secs: u64,
+            _ttl_secs: u64,
+            _batch_size: usize,
+        ) -> cc_lb_storage_api::StorageResult<u64> {
+            Ok(0)
+        }
+    }
+
+    let team = Uuid::from_u128(42);
+    let mut grok = upstream_record_with_kind(StorageRecordKind::XaiOauth);
+    grok.id = Uuid::from_u128(7);
+    let mut key = upstream_record_with_kind(StorageRecordKind::XaiApiKey);
+    key.id = Uuid::from_u128(8);
+    let view = DynamicViewBuilder::from_view(&provenance_view(
+        failure_principal_view(
+            "principal-test",
+            (
+                None,
+                cc_lb_control::api_keys::principal_view::DialectCache::Inherit,
+            ),
+        ),
+        Arc::new(TestSignerFactory),
+        vec![grok.clone(), key.clone()],
+    ))
+    .xai_replay_teams(HashMap::from([(grok.id, team)]))
+    .build();
+    let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+    let store = Arc::new(RecordingAffinityStore::default());
+    let lifecycle = provenance_lifecycle(view, Arc::new(QueueDispatch::new(Vec::new())), &bus)
+        .with_upstream_affinity_store(store.clone());
+    let req = Request::builder()
+        .uri("/v1/responses")
+        .header("x-api-key", failure_key_fixture().plaintext.as_str())
+        .body(Bytes::new())
+        .expect("request builds");
+    let auth = lifecycle
+        .authenticate(req.headers())
+        .await
+        .expect("request authenticates");
+    for (upstream, response_id) in [(grok.id, "resp_team"), (key.id, "resp_key")] {
+        lifecycle
+            .bind_websocket_response_with_pending(
+                &auth,
+                upstream,
+                &json!({"id": response_id}),
+                None,
+                false,
+                &[],
+                ProviderCapability::XaiResponses,
+            )
+            .await
+            .expect("xAI response binds");
+    }
+    let epochs: HashMap<Uuid, u64> = store
+        .0
+        .lock()
+        .expect("binding lock")
+        .iter()
+        .map(|binding| (binding.upstream_id, binding.owner_epoch))
+        .collect();
+    assert_eq!(
+        epochs.get(&grok.id),
+        Some(&cc_lb_control::xai_subscription::replay_epoch(team))
+    );
+    assert_eq!(epochs.get(&key.id), Some(&0));
 }

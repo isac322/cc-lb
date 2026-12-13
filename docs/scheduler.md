@@ -99,7 +99,7 @@ A claim submits one provider POST for the selected grant or credit and is never 
 
 ### Upstream-affinity retention
 
-`[upstream_affinity] ttl_days = 7` sets the retention policy (default `7` days), independently of request-log retention. Values must be positive; `CC_LB_UPSTREAM_AFFINITY__TTL_DAYS` is the environment override. Restart the server after changing the TTL so the proxy and cleanup worker use the same startup policy.
+`[upstream_affinity] ttl_days = 7` sets the retention policy (default `7` days), independently of request-log retention. Anthropic code-execution containers, stored OpenAI and xAI response IDs, and OpenAI conversations stay bound for at least 30 days, the providers' documented retention, even when `ttl_days` is shorter. Gemini `cachedContent` bindings follow the provider `expireTime`. Values must be positive; `CC_LB_UPSTREAM_AFFINITY__TTL_DAYS` is the environment override. Restart the server after changing the TTL so the proxy and cleanup worker use the same startup policy.
 
 Rows expire when their last successful binding observation is at least the configured number of days old, or their explicit expiry has passed. Existing NULL-expiry rows also age out. Ordinary replay reads do not refresh the timestamp, so lowering the TTL causes existing bindings older than the new TTL to fail closed with a local 503 immediately after upgrade even before the purge runs.
 
