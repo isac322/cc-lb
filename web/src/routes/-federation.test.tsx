@@ -1898,6 +1898,12 @@ test('configuration tab pins viewport height with independent scroll panes and r
   expect(detailScroll.className).toContain('lg:overscroll-contain');
   expect(railFooter.className).toContain('shrink-0');
 
+  const rootContainer = screen
+    .getByTestId('federation-split')
+    .closest('div.max-w-\\[90rem\\]');
+  expect(rootContainer?.className).toContain('lg:h-shell');
+  expect(rootContainer?.className).toContain('lg:min-h-[36rem]');
+
   const scrollToSpy = vi.fn();
   detailScroll.scrollTo = scrollToSpy;
 
@@ -1906,4 +1912,8 @@ test('configuration tab pins viewport height with independent scroll panes and r
 
   await user.click(screen.getByRole('button', { name: /Signing keys/i }));
   expect(scrollToSpy).toHaveBeenCalledTimes(2);
+
+  // Returning to the first issuer also resets detail scroll.
+  await user.click(screen.getByRole('button', { name: /gke-local/i }));
+  expect(scrollToSpy).toHaveBeenCalledTimes(3);
 });

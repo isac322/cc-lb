@@ -306,12 +306,8 @@ export function FederationPage() {
   const UNMATCHED_IDENTITIES_PANE = '__unmatched_identities__';
   const [selectedPane, setSelectedPane] = useState<string | null>(null);
   const detailPaneRef = useRef<HTMLDivElement | null>(null);
+  const prevPaneKeyRef = useRef<string | null>(null);
   const { copy } = useCopyButton();
-
-  useEffect(() => {
-    if (selectedPane === null) return;
-    detailPaneRef.current?.scrollTo?.({ top: 0 });
-  }, [selectedPane]);
 
   const issuersQuery = useFederationIssuers();
   const rulesQuery = useFederationRules();
@@ -485,6 +481,22 @@ export function FederationPage() {
     }
     return issuers[0] ?? null;
   }, [isSigningKeysSelected, isUnmatchedSelected, issuers, selectedPane]);
+
+  const activePaneKey = isUnmatchedSelected
+    ? UNMATCHED_IDENTITIES_PANE
+    : isSigningKeysSelected
+      ? SIGNING_KEYS_PANE
+      : (selectedIssuer?.id ?? '__empty__');
+
+  useEffect(() => {
+    if (
+      prevPaneKeyRef.current !== null &&
+      prevPaneKeyRef.current !== activePaneKey
+    ) {
+      detailPaneRef.current?.scrollTo?.({ top: 0 });
+    }
+    prevPaneKeyRef.current = activePaneKey;
+  }, [activePaneKey]);
 
   const ruleCountByIssuer = useMemo(() => {
     const map = new Map<string, number>();
@@ -1160,7 +1172,7 @@ export function FederationPage() {
       className={cx(
         'flex flex-col gap-6 w-full max-w-[90rem] mx-auto px-4 pt-5 md:px-8 md:pt-8 lg:px-10 lg:pt-8',
         activeTab === 'config'
-          ? 'pb-10 lg:h-shell lg:min-h-0 lg:overflow-hidden lg:pb-6'
+          ? 'pb-10 lg:h-shell lg:min-h-[36rem] lg:overflow-hidden lg:pb-6'
           : 'pb-10 lg:pb-16',
       )}
     >
