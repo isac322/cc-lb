@@ -1,3 +1,4 @@
+import { Popover as BasePopover } from '@base-ui/react/popover';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   createFileRoute,
@@ -71,6 +72,7 @@ import {
   cx,
   EmptyState,
   IconButton,
+  INPUT_SM_CLASS,
   Notice,
   SegmentedControl,
   Skeleton,
