@@ -36,9 +36,13 @@ function createValidRepoFixture() {
       'name: cc-lb Admin Web',
       'colors:',
       '  bg: "#161719"',
+      'frames:',
+      '  /: document',
+      '  /connect: document',
       '---',
       '',
       '# Design',
+      'Invariants: FR1 FR2 FR3 FR4 H1 H2 H3 T1 T2 T3 T4 T5 T6 L1 L2 S1 S2 N1.',
       'See `src/components/ui/Select.tsx` for `/` and `/connect`.',
       '',
     ].join('\n'),
@@ -115,6 +119,44 @@ describe('check-web-ui', () => {
     expect(res.errors.some((e) => e.includes('non-existent path'))).toBe(true);
     expect(res.errors.some((e) => e.includes('Anthropic-compatible'))).toBe(true);
     expect(res.errors.some((e) => e.includes('`/connect`'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('missing `frames`'))).toBe(true);
+  });
+
+  test('catches undeclared new routes, page-shell bypasses, closed-frame overrides, PageHeader wrappers, and Tabs trailing misuse', () => {
+    const { root, write } = createValidRepoFixture();
+    // Adding brand-new flat, .ts, and nested/route.tsx routes without declaring them in DESIGN.md `frames:` must fail FR2.
+    write('web/src/routes/billing.ts', 'export const Route = {};\n');
+    write('web/src/routes/admin/route.tsx', 'export const Route = {};\n');
+    // Standalone max-w-[90rem] without h-shell must be caught.
+    write(
+      'web/src/components/WidthBypass.tsx',
+      'export function WidthBypass() { return <div className="max-w-[90rem] mx-auto" />; }\n',
+    );
+    // Generic DocumentFrame<Tab> with spread + Tabs with nested self-closing item before trailing must be caught.
+    write(
+      'web/src/components/Drift.tsx',
+      [
+        'export function Drift(extra: Record<string, unknown>) {',
+        '  return (',
+        '    <DocumentFrame<string> title="X" {...extra}>',
+        '      <PageHeader title="Wrapped" />',
+        '      <Tabs value="a" items={[{ value: "a", label: "A", trailing: <Dot /> }]} trailing={<a href="/x">X</a>} />',
+        '      <a className={cx(\n        "md:h-9",\n        SECTION_LINK_CLASS,\n      )}>Link</a>',
+        '    </DocumentFrame>',
+        '  );',
+        '}',
+      ].join('\n'),
+    );
+
+    const res = runWebUiChecks(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes('`/billing`') && e.includes('FR2'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('`/admin`') && e.includes('FR2'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('WidthBypass.tsx') && e.includes('no-page-shell-bypass'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('Drift.tsx') && e.includes('frame-closed-props'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('Drift.tsx') && e.includes('pageheader-owner'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('Drift.tsx') && e.includes('page-tabs-trailing-owner'))).toBe(true);
+    expect(res.errors.some((e) => e.includes('Drift.tsx') && e.includes('section-link-no-height'))).toBe(true);
   });
 
   test('catches banned TSX/class anti-patterns, ignores apostrophes/comments, and honors JSX ui-check-ignore', () => {

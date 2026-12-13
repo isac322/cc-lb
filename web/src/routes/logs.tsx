@@ -20,14 +20,13 @@ import {
 } from 'react';
 import * as z from 'zod';
 import { LOGS_EMPTY_COPY } from '../components/onboarding/logsEmptyCopy';
+import { ConsoleFrame } from '../components/ui/PageFrame';
 import {
   Button,
   buttonClassName,
   cx,
   Field,
-  FullPage,
   INPUT_SM_CLASS,
-  PageHeader,
   SegmentedControl,
   type SegmentedOption,
 } from '../components/ui/primitives';
@@ -538,12 +537,7 @@ function LogsPage() {
   const panelFilterCount = filterChips.length + (hasCustomRange ? 1 : 0);
 
   return (
-    // Same content width and side padding as PageContainer pages (plugins,
-    // settings, audit); FullPage keeps the viewport-fit console with the rows
-    // scrolling inside the card. The overrides are `lg:` variants so they win
-    // over FullPage's base classes; below `lg` the viewport is narrower anyway.
-    <FullPage className="gap-3 lg:max-w-[90rem] lg:px-10">
-      <PageHeader title="Logs" />
+    <ConsoleFrame title="Logs">
       {/* Filters and the density strip sit on the ground; only the table
           keeps a flat surface. */}
       <div className="flex flex-col gap-3 shrink-0">
@@ -807,7 +801,7 @@ function LogsPage() {
         emptyAction={emptyCopy.action}
         emptyHeadingLevel={2}
       />
-    </FullPage>
+    </ConsoleFrame>
   );
 }
 

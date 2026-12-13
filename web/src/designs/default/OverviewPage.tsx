@@ -31,13 +31,12 @@ import {
 } from '../../components/ui/charts';
 import { HelpIcon } from '../../components/ui/HelpIcon';
 import { MetricCell } from '../../components/ui/MetricCell';
+import { DocumentFrame } from '../../components/ui/PageFrame';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import {
   Button,
   cx,
   INPUT_SM_CLASS,
-  PageContainer,
-  PageHeader,
   SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
@@ -2342,10 +2341,9 @@ export function ProviderOverviewPage({
   }, [principalUsage.data, principalNameMap]);
 
   return (
-    <PageContainer>
-      <PageHeader
-        title={scopedProvider ? PROVIDER_LABELS[scopedProvider] : 'Overview'}
-      />
+    <DocumentFrame
+      title={scopedProvider ? PROVIDER_LABELS[scopedProvider] : 'Overview'}
+    >
       <div
         className="min-w-0 space-y-4 lg:space-y-5"
         data-testid="overview-top-cluster"
@@ -2581,7 +2579,7 @@ export function ProviderOverviewPage({
           </Section>
         </>
       )}
-    </PageContainer>
+    </DocumentFrame>
   );
 }
 

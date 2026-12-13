@@ -290,6 +290,24 @@ jobs:
             ${{ steps.container-setup.outputs.visual-root }}/after-source.txt
           retention-days: 14
           if-no-files-found: error
+      - name: Verify layout invariants
+        env:
+          PW_USE_PREVIEW: "1"
+        run: |
+          set -euo pipefail
+          bun run e2e e2e/ui-invariants.spec.ts \
+            --retries=0 \
+            --workers=4 \
+            --output="$RUNNER_TEMP/layout-invariants"
+      - name: Publish layout invariant failure diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: layout-invariants-diagnostics-${{ github.sha }}
+          path: |
+            ${{ runner.temp }}/layout-invariants
+          retention-days: 14
+          if-no-files-found: ignore
 
   web-pricing-after:
     runs-on: ubuntu-26.04

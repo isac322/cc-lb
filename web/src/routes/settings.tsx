@@ -4,6 +4,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { DocumentFrame } from '../components/ui/PageFrame';
 import {
   Button,
   Card,
@@ -11,8 +12,6 @@ import {
   cx,
   Field,
   INPUT_SM_CLASS,
-  PageContainer,
-  PageHeader,
   SECTION_LINK_CLASS,
   Section,
   Skeleton,
@@ -340,11 +339,7 @@ function SettingsPage() {
   };
 
   return (
-    <PageContainer>
-      {/* The top bar already names the page: the h1 stays for assistive
-      tech only, with no visible header block above the first section. */}
-      <PageHeader title="Settings" />
-
+    <DocumentFrame title="Settings">
       <ProxyEndpointSection />
 
       <ConfigEditorSection
@@ -422,7 +417,7 @@ function SettingsPage() {
           </CardBody>
         </Card>
       </Section>
-    </PageContainer>
+    </DocumentFrame>
   );
 }
 

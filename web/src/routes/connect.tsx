@@ -23,6 +23,7 @@ import {
   validateProfileName,
 } from '../components/federation/setupGenerators';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { DocumentFrame } from '../components/ui/PageFrame';
 import {
   Badge,
   Button,
@@ -32,8 +33,6 @@ import {
   INPUT_CLASS,
   INPUT_SM_CLASS,
   Notice,
-  PageContainer,
-  PageHeader,
   SECTION_LINK_CLASS,
   Section,
   SegmentedControl,
@@ -441,9 +440,7 @@ function ConnectPage() {
   const idPrefix = 'connect-setup';
 
   return (
-    <PageContainer>
-      <PageHeader title="Connect" />
-
+    <DocumentFrame title="Connect">
       <div className="glass rounded-md p-4 md:p-6 space-y-5">
         <h2 className="sr-only">Client setup</h2>
         {/* Authentication method + Quiet Proxy Endpoint line */}
@@ -914,6 +911,6 @@ function ConnectPage() {
           </Table>
         </div>
       </Section>
-    </PageContainer>
+    </DocumentFrame>
   );
 }

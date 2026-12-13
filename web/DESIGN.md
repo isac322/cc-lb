@@ -47,6 +47,17 @@ colors:
   series-latency-cclb: "#5d98f4"
   series-latency-net: "#6f9436"
   series-latency-wait: "#6dd9d6"
+frames:
+  /: document
+  /providers/$provider: document
+  /upstreams: split
+  /principals: split
+  /connect: document
+  /federation: document
+  /logs: console
+  /audit: console
+  /plugins: document
+  /settings: document
 typography:
   display:
     fontFamily: "\"Hanken Grotesk Variable\", \"Hanken Grotesk\", ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"
@@ -156,9 +167,13 @@ All type utilities are defined in `@theme` (`src/index.css`) using `rem` units; 
 
 ## 4. Spacing, Surfaces & Responsive Rhythm
 
-4px spacing grid (`1..16` = `4..64px`). All primary content (`PageContainer`, console pages, split panes) aligns to one 90rem max width with `16px / 32px / 40px` horizontal gutters.
+4px spacing grid (`1..16` = `4..64px`). Every route composes through one of three closed page frames in `src/components/ui/PageFrame.tsx` (`DocumentFrame`, `ConsoleFrame`, `SplitFrame`) governed by the following mechanical invariants (verified by `bun run check:ui` and `e2e/ui-invariants.spec.ts`):
 
-- **Vertical rhythm**: `PageHeader` `mb-8` (32px); optional top incident banner stack `space-y-3 empty:hidden` (12px between banners) → top `Usage` group `space-y-4 lg:space-y-5` (16/20px); major `Section` cadence `space-y-12 lg:space-y-16` (48/64px); `Section` title → content `gap-4` (16px). Standalone single-column settings cards cap measure at `max-w-3xl`.
+- **Frames (`FR1`–`FR4`)**: **FR1** every route renders exactly one closed frame (`DocumentFrame` | `ConsoleFrame` | `SplitFrame`) with no `className`/`style` escape props and no external `h-shell` / `max-w-[90rem]` / `max-w-[120rem]` page shells; **FR2** every route file in `src/routes/` declares its frame kind in the `frames:` YAML frontmatter above; **FR3** all frames share `max-w-[90rem] mx-auto` and `16 / 32 / 40px` horizontal gutters (`SplitFrame` delegates outer gutters to `EntityList` / `DetailPane`); **FR4** canonical top inset is `20 / 32 / 40px` (`DocumentFrame`), `16 / 24px` (`ConsoleFrame`), and `0px` (`SplitFrame`).
+- **Headers (`H1`–`H3`)**: **H1** exactly one `<h1>` per route, owned by `PageFrame` or `EntityList`; **H2** shell-matching `sr-only` `PageHeader` is never wrapped in an in-flow `<div>` and contributes `0px` to layout; **H3** visible `DocumentFrame` headers (including sub-route `back` headers) have exactly `32px` to the body (never negative `-mb-*`).
+- **Tabs & trailing link (`T1`–`T6`, `L1`–`L2`)**: **T1** page-level tabs exist only in `DocumentFrame.tabs` (at most one bar, first in-flow block when header is hidden); **T2** single non-wrapping row (`40 / 36px` + `1px` rule, horizontal overflow scrolls inside tablist); **T3** outer tab bar bottom to panel top is `32px`; **T4** all tabbed `DocumentFrame` routes match bar `top` and `height` within `±1px` at `390 / 768 / 1024 / 1440px`; **T5** switching tabs never moves the bar or anything above it; **T6** in-content `Tabs` (`Connect` clients, `Settings` categories) live inside cards/sections without a bar-level trailing link; **L1** at most one cross-route `trailingLink` rendered by `PageFrame` via router `<Link>` (never raw `<a href>`); **L2** `TAB_TRAILING_LINK_CLASS` matches tab row height (`40 / 36px`, `13px / 500`, `nowrap`) without growing the bar.
+- **Scroll & narrow (`S1`–`S2`, `N1`)**: **S1** declared `data-scroll-policy` (`page` | `panes-from-md` | `panes-from-lg` | `panes-always`) matches actual breakpoint scrolling (except `min-h-[36rem]` short-window safety on fitted `DocumentFrame`); **S2** pinned headers/footers inside independent scrollers (`shrink-0`) stay fixed during scrolling and selection changes; **N1** zero document horizontal overflow (`scrollWidth <= clientWidth + 1`) at `390 / 768 / 1024 / 1440px`.
+- **Vertical rhythm**: optional top incident banner stack `space-y-3 empty:hidden` (12px between banners) → top `Usage` group `space-y-4 lg:space-y-5` (16/20px); major `Section` cadence `space-y-12 lg:space-y-16` (48/64px); `Section` title → content `gap-4` (16px). Standalone single-column settings cards cap measure at `max-w-3xl`.
 - **Flat surface ladder**: `ground` (`bg-bg`) → flat `Section` (space-separated, no box) → `Card` (`.glass`: `bg-panel` + 1px `border` + `rounded-md`) → `Well` (`.well`: `overlay-3` fill, `rounded-sm`, zero border) → `Divider` (1px `border-row`) → `Overlay` (`.glass-strong`: `bg-sub` + 1px `border-strong` + `shadow-overlay`).
 - **Surface bans**: never nest bordered boxes inside cards (use `.well` or dividers); never use backdrop blur, glows, or side-stripe left borders for selection/priority (use `bg-selected`, dot, icon, or badge); never keep empty `min-h-*` placeholder slots (`min-h-36`, `min-h-12`); `<pre>` inside `CodePanel` sits flush inside its parent border.
 - **Radii**: `xs` (2px stacked bars/tags/skeletons), `sm` (4px controls/badges/wells/notices), `md` (6px cards/dialogs/overlays), `full` (dots/switches/theme pill only; `UsageMeter` tracks/fills are square).
@@ -172,7 +187,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
   - Left: title + sibling `titleAddon` (`● Live`, `StatusBadge`, count, `<HelpIcon>`). **Never nest `<button>` / `<HelpIcon>` inside `<h2>`–`<h4>`**.
   - Right: `action` strictly for buttons/links (`SECTION_LINK_CLASS`). Align `items-center` on single-row headers, `items-start` only when a subtitle/description is present.
   - Collapsible `DetailSection` (`<details>`): plain-text `<summary>` with rotating 12px chevron; utility buttons sit outside `<summary>` in `headerAction`. Suppress empty body gaps.
-  - **Top-level headers & secondary links**: top-level `PageContainer` routes keep `PageHeader` visually hidden (`sr-only`, matching the top bar); only `EntityList` pane headers and sub-route detail headers render visible `PageHeader` content. Never spend a standalone full-width row (or `PageHeader actions`) on a single secondary or cross-route link; attach `SECTION_LINK_CLASS` links to the owning `Section` `action`, card well/footer, or `Tabs` `trailing` slot.
+  - **Top-level headers & secondary links**: top-level `DocumentFrame` and `ConsoleFrame` routes keep `PageHeader` visually hidden (`sr-only`, matching the top bar); only `EntityList` pane headers and sub-route `DocumentFrame.back` detail headers render visible `PageHeader` content. Never spend a standalone full-width row on a single secondary or cross-route link; attach `SECTION_LINK_CLASS` links to the owning `Section` `action` or card well/footer, and page-tab cross-route links via `DocumentFrame.tabs.trailingLink`.
 - **`HelpIcon` & progressive disclosure**: 24px minimum clickable hit target (`h-4 w-4 max-md:h-6 max-md:w-7 after:-inset-1.5`), hover + focusable (`openOnFocus`). Use `tone="warn"` strictly for real risks/caveats, `tone="help"` for info. Merge help + warning on the same label/field into **one single `HelpIcon`** (never `?` + `⚠` side by side).
 - **`Button` & `IconButton`**: one `primary` per view (`secondary` default; `ghost` tertiary; `danger` outline delete; `danger-solid` confirm dialog only). Disabled uses `control-disabled` (dashed border, `text-disabled`), never `disabled:opacity-*`; disabled `primary` adopts `secondary` styling; busy uses `aria-busy` + spinner. Pair same-size controls (`INPUT_SM_CLASS` 32px with `Button size="sm"` 32px). Every icon-only control uses `IconButton` with required `label` (44×44 `<md`, 32×32 `md`+).
 - **`ToggleSwitch`**: `card` (well) or `compact` (`min-h-[44px] md:min-h-7` so mobile touch hits 44px and desktop centers in 28px header rows). Never raw `<input type="checkbox">` toggles outside `ToggleSwitch.tsx`.

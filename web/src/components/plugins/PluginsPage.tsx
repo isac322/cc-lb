@@ -1,5 +1,4 @@
 import { useNavigate } from '@tanstack/react-router';
-import { ArrowUpRight } from 'lucide-react';
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   useDefaultPluginChain,
@@ -8,19 +7,15 @@ import {
 } from '../../lib/queries';
 import { Route } from '../../routes/plugins';
 import { HelpIcon } from '../ui/HelpIcon';
+import { DocumentFrame } from '../ui/PageFrame';
 import {
   Badge,
   Button,
-  cx,
   Modal,
   Notice,
-  PageContainer,
-  PageHeader,
-  SECTION_LINK_CLASS,
   Section,
   Skeleton,
 } from '../ui/primitives';
-import { Tabs, tabPanelProps } from '../ui/Tabs';
 import { BackToCatalogLink } from './BackToCatalogLink';
 import { DefaultPluginChainsEditor } from './DefaultPluginChainsEditor';
 import { PluginCatalog } from './PluginCatalog';
@@ -110,18 +105,20 @@ function PluginDetailSkeleton() {
   );
 }
 
-function PluginsTabbedBody({
+function PluginsCatalogFrame({
   activeTab,
   libraryCount,
   onSelectPlugin,
   onUpload,
   onChangeTab,
+  uploadModal,
 }: {
   activeTab: 'library' | 'defaults';
   libraryCount: number | undefined;
   onSelectPlugin: (id: string) => void;
   onUpload: () => void;
   onChangeTab: (next: 'library' | 'defaults') => void;
+  uploadModal: React.ReactNode;
 }) {
   const defaultRouterChain = useDefaultPluginChain('router');
   const defaultShapeChain = useDefaultPluginChain('shape');
@@ -130,22 +127,18 @@ function PluginsTabbedBody({
     (defaultShapeChain.data?.entries.length ?? 0);
 
   return (
-    <div className="space-y-8">
-      <Tabs
-        idPrefix="plugins"
-        ariaLabel="Plugins views"
-        value={activeTab}
-        onChange={onChangeTab}
-        trailing={
-          <a
-            href="/principals"
-            className={cx(SECTION_LINK_CLASS, 'max-md:min-h-10 md:h-9')}
-          >
-            <span>Principals</span>
-            <ArrowUpRight className="size-3.5" aria-hidden="true" />
-          </a>
-        }
-        items={[
+    <DocumentFrame<'library' | 'defaults'>
+      title="Plugins"
+      tabs={{
+        idPrefix: 'plugins',
+        ariaLabel: 'Plugins views',
+        value: activeTab,
+        onChange: onChangeTab,
+        trailingLink: {
+          to: '/principals',
+          label: 'Principals',
+        },
+        items: [
           {
             value: 'library',
             label: 'Library',
@@ -163,18 +156,16 @@ function PluginsTabbedBody({
                 <Badge tone="neutral">{defaultCount}</Badge>
               ) : undefined,
           },
-        ]}
-      />
+        ],
+      }}
+    >
       {activeTab === 'defaults' ? (
-        <div {...tabPanelProps('plugins', 'defaults')}>
-          <DefaultPluginChainsEditor onNavigateToPlugin={onSelectPlugin} />
-        </div>
+        <DefaultPluginChainsEditor onNavigateToPlugin={onSelectPlugin} />
       ) : (
-        <div {...tabPanelProps('plugins', 'library')}>
-          <PluginCatalog onSelectPlugin={onSelectPlugin} onUpload={onUpload} />
-        </div>
+        <PluginCatalog onSelectPlugin={onSelectPlugin} onUpload={onUpload} />
       )}
-    </div>
+      {uploadModal}
+    </DocumentFrame>
   );
 }
 
@@ -232,87 +223,89 @@ export function PluginsPage() {
     Boolean(selectedPluginId) && Boolean(reg.isError) && !hasRegistryData;
   const backToCatalog = () => setSelectedPluginId(null);
 
-  return (
-    <PageContainer>
-      {detailLoading || detailError || selectedPlugin ? (
-        <div className="-mb-4 space-y-1 [&_header]:mb-0">
-          <BackToCatalogLink onBack={backToCatalog} />
-          <PageHeader
-            title={
-              selectedPlugin ? (
-                <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                  <span className="break-all">{selectedPlugin.name}</span>
-                  {selectedPlugin.is_builtin ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <Badge tone="neutral">Built-in</Badge>
-                      <HelpIcon
-                        label="Built-in plugin"
-                        text="Built-in plugins cannot be edited or deleted."
-                      />
-                    </span>
-                  ) : null}
+  const uploadModal = (
+    <Modal
+      open={uploadOpen}
+      onOpenChange={setUploadOpen}
+      preventDismiss={upload.isPending}
+      size="md"
+      title="Upload plugin"
+    >
+      <PluginUploadCard
+        upload={upload}
+        bare
+        autoFocus
+        onAutoFocus={consumeUploadAction}
+        onUploaded={handleUploaded}
+      />
+    </Modal>
+  );
+
+  if (detailLoading || detailError || selectedPlugin) {
+    return (
+      <DocumentFrame
+        back={<BackToCatalogLink onBack={backToCatalog} />}
+        title={
+          selectedPlugin ? (
+            <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              <span className="break-all">{selectedPlugin.name}</span>
+              {selectedPlugin.is_builtin ? (
+                <span className="inline-flex items-center gap-1.5">
+                  <Badge tone="neutral">Built-in</Badge>
+                  <HelpIcon
+                    label="Built-in plugin"
+                    text="Built-in plugins cannot be edited or deleted."
+                  />
                 </span>
-              ) : detailError ? (
-                'Plugins'
-              ) : (
-                <>
-                  <span className="sr-only">Loading plugin</span>
-                  <Skeleton as="span" className="block h-7 w-52 max-w-full" />
-                </>
-              )
-            }
-          />
-        </div>
-      ) : (
-        <PageHeader title="Plugins" />
-      )}
-      {detailLoading ? (
-        <PluginDetailSkeleton />
-      ) : detailError ? (
-        <Notice
-          tone="danger"
-          title="Could not load plugin library"
-          action={
-            <Button size="sm" onClick={() => void reg.refetch()}>
-              Retry
-            </Button>
-          }
-        >
-          Check the admin connection and try again.
-        </Notice>
-      ) : selectedPlugin ? (
-        <PluginDetail plugin={selectedPlugin} onBack={backToCatalog} />
-      ) : (
-        <PluginsTabbedBody
-          activeTab={activeTab}
-          libraryCount={libraryCount}
-          onSelectPlugin={setSelectedPluginId}
-          onUpload={() => setUploadOpen(true)}
-          onChangeTab={(nextTab) => {
-            void navigate({
-              search: (previous) => ({
-                ...previous,
-                tab: nextTab === 'defaults' ? 'defaults' : undefined,
-              }),
-            });
-          }}
-        />
-      )}
-      <Modal
-        open={uploadOpen}
-        onOpenChange={setUploadOpen}
-        preventDismiss={upload.isPending}
-        size="md"
-        title="Upload plugin"
+              ) : null}
+            </span>
+          ) : detailError ? (
+            'Plugins'
+          ) : (
+            <>
+              <span className="sr-only">Loading plugin</span>
+              <Skeleton as="span" className="block h-7 w-52 max-w-full" />
+            </>
+          )
+        }
       >
-        <PluginUploadCard
-          upload={upload}
-          bare
-          autoFocus
-          onAutoFocus={consumeUploadAction}
-          onUploaded={handleUploaded}
-        />
-      </Modal>
-    </PageContainer>
+        {detailLoading ? (
+          <PluginDetailSkeleton />
+        ) : detailError ? (
+          <Notice
+            tone="danger"
+            title="Could not load plugin library"
+            action={
+              <Button size="sm" onClick={() => void reg.refetch()}>
+                Retry
+              </Button>
+            }
+          >
+            Check the admin connection and try again.
+          </Notice>
+        ) : selectedPlugin ? (
+          <PluginDetail plugin={selectedPlugin} onBack={backToCatalog} />
+        ) : null}
+        {uploadModal}
+      </DocumentFrame>
+    );
+  }
+
+  return (
+    <PluginsCatalogFrame
+      activeTab={activeTab}
+      libraryCount={libraryCount}
+      onSelectPlugin={setSelectedPluginId}
+      onUpload={() => setUploadOpen(true)}
+      onChangeTab={(nextTab) => {
+        void navigate({
+          search: (previous) => ({
+            ...previous,
+            tab: nextTab === 'defaults' ? 'defaults' : undefined,
+          }),
+        });
+      }}
+      uploadModal={uploadModal}
+    />
   );
 }

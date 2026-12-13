@@ -32,13 +32,12 @@ import {
   readableRoute,
 } from '../components/audit/auditEntry';
 import { HelpIcon } from '../components/ui/HelpIcon';
+import { ConsoleFrame } from '../components/ui/PageFrame';
 import {
   Button,
   cx,
   EmptyState,
-  FullPage,
   IconButton,
-  PageHeader,
   SegmentedControl,
   SkeletonRow,
 } from '../components/ui/primitives';
@@ -454,13 +453,7 @@ function AuditPage() {
   }));
 
   return (
-    // Same content width and side padding as PageContainer pages (plugins,
-    // settings); FullPage keeps the viewport-fit scroller. Both overrides are
-    // `lg:` variants so they reliably win over FullPage's base classes; below
-    // `lg` the viewport is already narrower than 90rem.
-    <FullPage className="gap-3 lg:max-w-[90rem] lg:px-10">
-      <PageHeader title="Audit" />
-
+    <ConsoleFrame title="Audit">
       {/* Filters sit on the ground; only the entries keep a flat surface.
           Phones lead with the action type across the full width, then one
           toolbar row (Filters disclosure, Refresh); the time range joins the
@@ -879,6 +872,6 @@ function AuditPage() {
         maps={maps}
         onClose={() => setSelected(null)}
       />
-    </FullPage>
+    </ConsoleFrame>
   );
 }

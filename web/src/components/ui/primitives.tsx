@@ -787,51 +787,6 @@ export function Section({
   );
 }
 
-// ─── PageContainer ───────────────────────────────────────────────────────────
-export function PageContainer({
-  children,
-  className,
-  'data-testid': testId,
-}: {
-  children: ReactNode;
-  className?: string;
-  'data-testid'?: string;
-}) {
-  return (
-    <div
-      data-testid={testId}
-      className={cx(
-        'px-4 pt-5 pb-10 md:px-8 md:pt-8 lg:px-10 lg:pt-10 lg:pb-16 w-full max-w-[90rem] mx-auto space-y-12 lg:space-y-16',
-        className,
-      )}
-    >
-      {children}
-    </div>
-  );
-}
-
-export function FullPage({
-  children,
-  className,
-}: {
-  children: ReactNode;
-  className?: string;
-}) {
-  return (
-    <div
-      className={cx(
-        // Viewport-fit console with an inner scroller from `md` (`h-shell`:
-        // viewport minus top bar and, below `lg`, the tab bar); below `md`
-        // the page scrolls normally so open filters never squeeze the rows away.
-        'flex flex-col md:h-shell min-h-0 px-4 md:px-8 pt-4 md:pt-6 pb-4 w-full max-w-[120rem] mx-auto',
-        className,
-      )}
-    >
-      {children}
-    </div>
-  );
-}
-
 // ─── Spinner ─────────────────────────────────────────────────────────────────
 export function Spinner({ className }: { className?: string }) {
   return (
