@@ -1,5 +1,5 @@
 import type { LucideIcon } from 'lucide-react';
-import type { FC } from 'react';
+import type { FC, ReactNode } from 'react';
 import type { Installation, ProviderFamily } from '../lib/providers';
 
 export type { Installation, ProviderFamily } from '../lib/providers';
@@ -43,5 +43,5 @@ export interface Design {
   label: string;
   navItems: (installation: Installation) => readonly NavGroup[];
   OverviewPage: FC;
-  PrincipalsActivity?: FC<{ principalId: string }>;
+  PrincipalsActivity?: FC<{ principalId: string; logsAction?: ReactNode }>;
 }

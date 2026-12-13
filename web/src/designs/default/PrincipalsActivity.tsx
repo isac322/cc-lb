@@ -1,5 +1,8 @@
+import type { ReactNode } from 'react';
 import { DetailSection } from '../../components/ui/DetailPane';
+import { HelpIcon } from '../../components/ui/HelpIcon';
 import {
+  cx,
   EmptyState,
   SegmentedControl,
   Skeleton,
@@ -23,29 +26,28 @@ import {
   useSharedTimeRange,
 } from '../../lib/timePresets';
 
-const stepFor = (range: TimePreset): 'hour' | 'minute' =>
-  range === '7d' || range === '24h' ? 'hour' : 'minute';
+type AggregatedUsage = {
+  requests: number;
+  input: number;
+  output: number;
+  errors: number;
+  cost: number;
+} & ReturnType<typeof sumBucketPricing>;
 
-function aggregateBuckets(buckets: readonly UsageBucket[]) {
+function aggregateBuckets(buckets: readonly UsageBucket[]): AggregatedUsage {
   const totals = buckets.reduce(
     (sum, bucket) => ({
-      requests: sum.requests + bucket.request_count,
-      errors: sum.errors + bucket.error_count,
+      requests: sum.requests + (bucket.request_count ?? 0),
       input:
         sum.input +
-        bucket.input_tokens +
-        bucket.cache_creation_input_tokens +
-        bucket.cache_read_input_tokens,
-      output: sum.output + bucket.output_tokens,
-      cost: sum.cost + bucket.virtual_cost_micros,
+        (bucket.input_tokens ?? 0) +
+        (bucket.cache_creation_input_tokens ?? 0) +
+        (bucket.cache_read_input_tokens ?? 0),
+      output: sum.output + (bucket.output_tokens ?? 0),
+      errors: sum.errors + (bucket.error_count ?? 0),
+      cost: sum.cost + (bucket.virtual_cost_micros ?? 0),
     }),
-    {
-      requests: 0,
-      errors: 0,
-      input: 0,
-      output: 0,
-      cost: 0,
-    },
+    { requests: 0, input: 0, output: 0, errors: 0, cost: 0 },
   );
   return { ...totals, ...sumBucketPricing(buckets) };
 }
@@ -58,8 +60,8 @@ function RangeControl({
   onChange: (next: TimePreset) => void;
 }) {
   return (
-    <SegmentedControl
-      ariaLabel="Usage range"
+    <SegmentedControl<TimePreset>
+      ariaLabel="Usage time range"
       value={range}
       options={TIME_PRESET_OPTIONS}
       onChange={onChange}
@@ -68,7 +70,16 @@ function RangeControl({
   );
 }
 
-export function PrincipalsActivity({ principalId }: { principalId: string }) {
+const USAGE_HELP_TEXT =
+  'Shared time range with Overview. Recorded input includes observed cache-read and cache-creation tokens; cache policies differ by provider, so no combined cache-miss rate is inferred.';
+
+export function PrincipalsActivity({
+  principalId,
+  logsAction,
+}: {
+  principalId: string;
+  logsAction?: ReactNode;
+}) {
   const installation = usePreviewInstallation();
   const { scope } = useProviderScope();
   const { range, setRange } = useSharedTimeRange();
@@ -80,7 +91,7 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
         : [];
   const query = useUsage(
     range,
-    stepFor(range),
+    range === '7d' || range === '24h' ? 'hour' : 'minute',
     'provider',
     undefined,
     'totals',
@@ -89,18 +100,52 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
       principalId,
     },
   );
+
+  const seriesBuckets = query.data?.series ?? [];
   const totalsByProvider = new Map(
-    (query.data?.series ?? []).map((series) => [
+    seriesBuckets.map((series) => [
       series.key,
       aggregateBuckets(series.buckets),
     ]),
   );
+
+  const activeProviders = providers
+    .map((provider) => ({
+      provider,
+      label: PROVIDER_LABELS[provider],
+      totals: totalsByProvider.get(provider),
+    }))
+    .filter(
+      (
+        entry,
+      ): entry is {
+        provider: (typeof providers)[number];
+        label: string;
+        totals: AggregatedUsage;
+      } => entry.totals !== undefined,
+    );
+
+  const allBuckets = seriesBuckets.flatMap((series) => series.buckets);
+  const grandTotals =
+    allBuckets.length > 0 ? aggregateBuckets(allBuckets) : null;
+  const idleProviderCount = providers.length - activeProviders.length;
+
+  const grandErrorRate =
+    grandTotals && grandTotals.requests > 0
+      ? `${((grandTotals.errors / grandTotals.requests) * 100).toFixed(1)}%`
+      : null;
+
   return (
     <DetailSection
       span="full"
-      title="Provider consumption"
-      description={`Activity in the ${scope === 'all' ? 'All providers' : PROVIDER_LABELS[scope]} lens. Identity, keys and limits are shared across providers.`}
-      action={<RangeControl range={range} onChange={setRange} />}
+      title="Usage"
+      titleAddon={<HelpIcon label="Usage details" text={USAGE_HELP_TEXT} />}
+      action={
+        <div className="flex flex-wrap items-center justify-end gap-3 max-md:w-full">
+          {logsAction}
+          <RangeControl range={range} onChange={setRange} />
+        </div>
+      }
     >
       {installation.mode === 'unknown' ? (
         <p role="status" className="text-body-sm text-text-muted">
@@ -115,67 +160,185 @@ export function PrincipalsActivity({ principalId }: { principalId: string }) {
           Provider consumption unavailable.
         </p>
       ) : query.isPending ? (
-        <Skeleton className="h-12 w-full" />
+        <Skeleton className="h-24 w-full" />
+      ) : !grandTotals || activeProviders.length === 0 ? (
+        <p className="text-body-sm text-text-muted">
+          No recorded activity in this range.
+        </p>
       ) : (
-        <div className="divide-y divide-row border-y border-row">
-          {providers.map((provider) => {
-            const totals = totalsByProvider.get(provider);
-            return (
-              <div key={`${principalId}-${provider}`} className="py-4">
-                <h4 className="mb-3 text-title-card text-text">
-                  {PROVIDER_LABELS[provider]}
-                </h4>
-                {totals ? (
-                  <dl className="grid grid-cols-2 gap-x-5 gap-y-3 @2xl:grid-cols-4">
-                    {[
-                      ['Requests', formatCount(totals.requests)],
-                      [
-                        'Input / output',
-                        `${formatCount(totals.input)} / ${formatCount(totals.output)}`,
-                      ],
-                      [
-                        'Errors',
-                        `${formatCount(totals.errors)}${totals.requests > 0 ? ` · ${((totals.errors / totals.requests) * 100).toFixed(1)}%` : ''}`,
-                      ],
-                      [
-                        'Est. catalog cost',
-                        isIndeterminatePricing(totals.pricing_completeness)
-                          ? '—'
-                          : `${formatCostMicros(totals.cost)}${totals.pricing_completeness === 'partial' ? '+' : ''}`,
-                      ],
-                    ].map(([label, value]) => (
-                      <div key={label}>
-                        <dt className="text-caption text-text-faint">
-                          {label}
-                        </dt>
-                        <dd className="mt-1 text-body tabular-nums text-text">
-                          {value}
-                        </dd>
-                        {label === 'Est. catalog cost' &&
-                        (isIndeterminatePricing(totals.pricing_completeness) ||
-                          totals.pricing_completeness === 'partial') ? (
-                          <p className="text-caption text-text-faint">
-                            {pricingQualifier(totals)}
-                          </p>
-                        ) : null}
-                      </div>
-                    ))}
-                  </dl>
-                ) : (
-                  <p className="text-body-sm text-text-muted">
-                    No recorded activity in this range.
-                  </p>
-                )}
+        <div className="space-y-2.5">
+          {/* U1: Metric-primary 4 columns without bordered table chrome. */}
+          <div
+            data-testid="principal-usage-columns"
+            className="grid grid-cols-2 gap-y-5 border-y border-row py-4 @2xl:grid-cols-4"
+          >
+            {/* 1. Requests (with zero-based share bar per provider) */}
+            <div className="flex min-w-0 flex-col gap-3 pr-4 @2xl:pr-5">
+              <div>
+                <div className="text-caption text-text-faint">Requests</div>
+                <div className="mt-0.5 text-display tabular-nums text-text">
+                  {formatCount(grandTotals.requests)}
+                </div>
               </div>
-            );
-          })}
+              <div className="flex flex-col gap-2">
+                {activeProviders.map(({ provider, label, totals }) => {
+                  const pct =
+                    grandTotals.requests > 0
+                      ? Math.round(
+                          (totals.requests / grandTotals.requests) * 100,
+                        )
+                      : 0;
+                  return (
+                    <div
+                      key={`${principalId}-${provider}-req`}
+                      className="flex flex-col gap-1"
+                    >
+                      <div className="flex items-baseline justify-between gap-2 text-body-sm">
+                        <span className="truncate text-text-muted">
+                          {label}
+                        </span>
+                        <span className="shrink-0 tabular-nums text-text">
+                          {formatCount(totals.requests)}
+                        </span>
+                      </div>
+                      <div
+                        aria-hidden="true"
+                        className="h-[3px] w-full overflow-hidden rounded-xs bg-progress-track"
+                      >
+                        <div
+                          className="h-full rounded-xs bg-ok"
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* 2. Input / output */}
+            <div className="flex min-w-0 flex-col gap-3 border-l border-row pl-4 @2xl:px-5">
+              <div>
+                <div className="text-caption text-text-faint">
+                  Input / output
+                </div>
+                <div className="mt-0.5 text-display tabular-nums text-text">
+                  {formatCount(grandTotals.input + grandTotals.output)}
+                </div>
+              </div>
+              <div className="flex flex-col gap-2">
+                {activeProviders.map(({ provider, label, totals }) => (
+                  <div
+                    key={`${principalId}-${provider}-tok`}
+                    className="flex items-baseline justify-between gap-2 text-body-sm"
+                  >
+                    <span className="truncate text-text-muted">{label}</span>
+                    <span className="shrink-0 tabular-nums text-text-muted">
+                      {formatCount(totals.input)} / {formatCount(totals.output)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 3. Errors */}
+            <div className="flex min-w-0 flex-col gap-3 pr-4 @2xl:border-l @2xl:border-row @2xl:px-5">
+              <div>
+                <div className="text-caption text-text-faint">Errors</div>
+                <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+                  <span
+                    className={cx(
+                      'text-display',
+                      grandTotals.errors > 0 ? 'text-warn-text' : 'text-text',
+                    )}
+                  >
+                    {formatCount(grandTotals.errors)}
+                  </span>
+                  {grandErrorRate ? (
+                    <span className="text-caption text-text-faint">
+                      {grandErrorRate}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+              <div className="flex flex-col gap-2">
+                {activeProviders.map(({ provider, label, totals }) => (
+                  <div
+                    key={`${principalId}-${provider}-err`}
+                    className="flex items-baseline justify-between gap-2 text-body-sm"
+                  >
+                    <span className="truncate text-text-muted">{label}</span>
+                    <span
+                      className={cx(
+                        'shrink-0 tabular-nums',
+                        totals.errors > 0
+                          ? 'text-warn-text'
+                          : 'text-text-faint',
+                      )}
+                    >
+                      {formatCount(totals.errors)}
+                      {totals.requests > 0
+                        ? ` · ${((totals.errors / totals.requests) * 100).toFixed(1)}%`
+                        : ''}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            {/* 4. Est. catalog cost */}
+            <div className="flex min-w-0 flex-col gap-3 border-l border-row pl-4 @2xl:pl-5">
+              <div>
+                <div className="text-caption text-text-faint">
+                  Est. catalog cost
+                </div>
+                <div
+                  data-testid="principal-usage-total-cost"
+                  className="mt-0.5 text-display tabular-nums text-text"
+                >
+                  {isIndeterminatePricing(grandTotals.pricing_completeness)
+                    ? '—'
+                    : `${formatCostMicros(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`}
+                </div>
+                {isIndeterminatePricing(grandTotals.pricing_completeness) ||
+                grandTotals.pricing_completeness === 'partial' ? (
+                  <p className="mt-0.5 text-caption text-text-faint">
+                    {pricingQualifier(grandTotals)}
+                  </p>
+                ) : null}
+              </div>
+              <div className="flex flex-col gap-2">
+                {activeProviders.map(({ provider, label, totals }) => {
+                  const costText = isIndeterminatePricing(
+                    totals.pricing_completeness,
+                  )
+                    ? '—'
+                    : `${formatCostMicros(totals.cost)}${totals.pricing_completeness === 'partial' ? '+' : ''}`;
+                  return (
+                    <div
+                      key={`${principalId}-${provider}-cost`}
+                      className="flex items-baseline justify-between gap-2 text-body-sm"
+                    >
+                      <span className="truncate text-text-muted">{label}</span>
+                      <span className="shrink-0 tabular-nums text-text">
+                        {costText}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {idleProviderCount > 0 ? (
+            <p className="text-caption text-text-faint">
+              {idleProviderCount} other configured{' '}
+              {idleProviderCount === 1 ? 'provider' : 'providers'} had no
+              activity in {range}.
+            </p>
+          ) : null}
         </div>
       )}
-      <p className="mt-3 text-caption text-text-faint">
-        Recorded input includes observed cache-read and cache-creation tokens.
-        Cache policies differ by provider; no combined cache-miss rate is
-        inferred.
-      </p>
     </DetailSection>
   );
 }

@@ -1,3 +1,4 @@
+import { Search } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { toast } from 'sonner';
 import { ApiError } from '../../../lib/api';
@@ -13,7 +14,14 @@ import {
 } from '../../../lib/queries';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
-import { Badge, Button, ConfirmDialog } from '../../ui/primitives';
+import {
+  Badge,
+  Button,
+  ConfirmDialog,
+  cx,
+  Drawer,
+  INPUT_SM_CLASS,
+} from '../../ui/primitives';
 import { Select, type SelectOption } from '../../ui/Select';
 
 const SERVER_DEFAULTS: OpenaiOauthCompatPolicy = {
@@ -173,7 +181,14 @@ function overridesEqual(
   return FIELDS.every((field) => left[field.key] === right[field.key]);
 }
 
-export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
+export function countOpenaiOauthCompatOverrides(
+  value: Principal['openai_oauth_compat'],
+): number {
+  if (!value) return 0;
+  return Object.values(value).filter((v) => v !== undefined).length;
+}
+
+function useOpenaiOauthCompatForm(principal: Principal) {
   const updateSettings = useUpdatePrincipalOpenaiOauthCompat();
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const configQuery = useConfigEditor();
@@ -293,38 +308,54 @@ export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
     });
   };
 
+  return {
+    draft,
+    setDraft,
+    serverPolicy,
+    policyUnavailable,
+    changed,
+    overrideCount,
+    hasOverrides,
+    controlsDisabled,
+    updatePending: updateSettings.isPending,
+    resetOpen,
+    setResetOpen,
+    transcriptionConfirmOpen,
+    setTranscriptionConfirmOpen,
+    handleSave,
+    handleReset,
+    applyDraftValue,
+  };
+}
+
+function OpenaiOauthCompatRows({
+  form,
+  fields,
+}: {
+  form: ReturnType<typeof useOpenaiOauthCompatForm>;
+  fields: readonly CompatField[];
+}) {
   return (
     <>
-      <DetailSection
-        span="full"
-        collapsible
-        defaultOpen={hasOverrides}
-        data-testid="openai-oauth-compat-card"
-        title={
-          <span className="inline-flex flex-wrap items-center gap-2">
-            <span>Public OpenAI API compatibility</span>
-            <Badge tone={hasOverrides ? 'accent' : 'neutral'}>
-              {hasOverrides
-                ? `${overrideCount} override${overrideCount === 1 ? '' : 's'}`
-                : 'Server defaults'}
-            </Badge>
-          </span>
-        }
-      >
-        {policyUnavailable ? (
-          <p
-            role="status"
-            data-testid="openai-oauth-compat-policy-unavailable"
-            className="text-caption text-warn-text"
-          >
-            The server compatibility policy could not be loaded, so inherited
-            values are unknown. Settings stay read-only until it loads.
+      {form.policyUnavailable ? (
+        <p
+          role="status"
+          data-testid="openai-oauth-compat-policy-unavailable"
+          className="text-caption text-warn-text"
+        >
+          The server compatibility policy could not be loaded, so inherited
+          values are unknown. Settings stay read-only until it loads.
+        </p>
+      ) : null}
+      <div className="divide-y divide-row border-y border-row">
+        {fields.length === 0 ? (
+          <p className="py-4 text-body-sm text-text-muted">
+            No matching compatibility fields.
           </p>
-        ) : null}
-        <div className="divide-y divide-row border-y border-row">
-          {FIELDS.map((field) => {
-            const serverValue = serverPolicy[field.key] as string;
-            const overrideValue = draft[field.key] as string | undefined;
+        ) : (
+          fields.map((field) => {
+            const serverValue = form.serverPolicy[field.key] as string;
+            const overrideValue = form.draft[field.key] as string | undefined;
             const effectiveValue = overrideValue ?? serverValue;
             const options: readonly SelectOption[] = field.values.map(
               (value) => ({
@@ -361,12 +392,12 @@ export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
                   value={overrideValue ?? ''}
                   options={options}
                   allLabel={
-                    policyUnavailable
+                    form.policyUnavailable
                       ? 'Inherit (server value unavailable)'
                       : `Inherit (server: ${valueLabel(serverValue)})`
                   }
                   aria-label={field.label}
-                  disabled={controlsDisabled}
+                  disabled={form.controlsDisabled}
                   data-testid={`openai-oauth-compat-select-${field.key}`}
                   onChange={(value) => {
                     if (
@@ -374,57 +405,207 @@ export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
                       value === 'enabled' &&
                       effectiveValue !== 'enabled'
                     ) {
-                      setTranscriptionConfirmOpen(true);
+                      form.setTranscriptionConfirmOpen(true);
                       return;
                     }
-                    applyDraftValue(field, value);
+                    form.applyDraftValue(field, value);
                   }}
                 />
               </div>
             );
-          })}
+          })
+        )}
+      </div>
+    </>
+  );
+}
+
+function OpenaiOauthCompatDialogs({
+  form,
+}: {
+  form: ReturnType<typeof useOpenaiOauthCompatForm>;
+}) {
+  return (
+    <>
+      <ConfirmDialog
+        open={form.resetOpen}
+        onOpenChange={form.setResetOpen}
+        title="Reset OpenAI compatibility settings?"
+        description="This removes every per-principal override and makes all rows inherit the current server policy."
+        confirmLabel="Reset all"
+        destructive
+        pending={form.updatePending}
+        closeOnConfirm={false}
+        onConfirm={form.handleReset}
+      />
+      <ConfirmDialog
+        open={form.transcriptionConfirmOpen}
+        onOpenChange={form.setTranscriptionConfirmOpen}
+        title="Enable audio transcription?"
+        description="The ChatGPT subscription upstream keeps submitted audio for 30 days. Enable transcription only if that retention is acceptable."
+        confirmLabel="Enable transcription"
+        onConfirm={() => {
+          form.setDraft((current) => ({
+            ...current,
+            transcription: 'enabled',
+          }));
+          form.setTranscriptionConfirmOpen(false);
+        }}
+      />
+    </>
+  );
+}
+
+export function OpenaiOauthCompatDrawer({
+  principal,
+  open,
+  onOpenChange,
+}: {
+  principal: Principal;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}) {
+  const form = useOpenaiOauthCompatForm(principal);
+  const [search, setSearch] = useState('');
+  const [overridesOnly, setOverridesOnly] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setSearch('');
+      setOverridesOnly(form.hasOverrides);
+    }
+  }, [open, form.hasOverrides]);
+
+  const filteredFields = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return FIELDS.filter((field) => {
+      if (overridesOnly && form.draft[field.key] === undefined) return false;
+      if (
+        q &&
+        !`${field.label} ${field.key} ${field.description}`
+          .toLowerCase()
+          .includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [search, overridesOnly, form.draft]);
+
+  return (
+    <>
+      <Drawer
+        open={open}
+        onOpenChange={onOpenChange}
+        width="lg"
+        title="Public OpenAI API compatibility"
+        description={
+          form.hasOverrides
+            ? `${form.overrideCount} override${form.overrideCount === 1 ? '' : 's'} active`
+            : 'Inheriting server defaults across 16 fields'
+        }
+        footer={
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={form.controlsDisabled || !form.hasOverrides}
+              onClick={() => form.setResetOpen(true)}
+            >
+              Reset to defaults
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={form.controlsDisabled || !form.changed}
+              onClick={form.handleSave}
+            >
+              Save changes
+            </Button>
+          </div>
+        }
+      >
+        <div
+          className="space-y-4 p-4 md:p-5"
+          data-testid="openai-oauth-compat-drawer"
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <label className="relative min-w-[12rem] flex-1">
+              <span className="sr-only">Search compatibility fields</span>
+              <Search
+                aria-hidden="true"
+                strokeWidth={1.75}
+                className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
+              />
+              <input
+                type="search"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search 16 compatibility fields"
+                className={cx(INPUT_SM_CLASS, 'w-full pl-8')}
+                data-testid="openai-oauth-compat-search"
+              />
+            </label>
+            <Button
+              size="sm"
+              variant={overridesOnly ? 'secondary' : 'ghost'}
+              aria-pressed={overridesOnly}
+              onClick={() => setOverridesOnly((v) => !v)}
+              data-testid="openai-oauth-compat-overrides-toggle"
+            >
+              Overrides only ({form.overrideCount})
+            </Button>
+          </div>
+          <OpenaiOauthCompatRows form={form} fields={filteredFields} />
         </div>
+      </Drawer>
+      <OpenaiOauthCompatDialogs form={form} />
+    </>
+  );
+}
+
+export function OpenaiOauthCompatCard({ principal }: { principal: Principal }) {
+  const form = useOpenaiOauthCompatForm(principal);
+
+  return (
+    <>
+      <DetailSection
+        span="full"
+        collapsible
+        defaultOpen={form.hasOverrides}
+        data-testid="openai-oauth-compat-card"
+        title={
+          <span className="inline-flex flex-wrap items-center gap-2">
+            <span>Public OpenAI API compatibility</span>
+            <Badge tone={form.hasOverrides ? 'accent' : 'neutral'}>
+              {form.hasOverrides
+                ? `${form.overrideCount} override${form.overrideCount === 1 ? '' : 's'}`
+                : 'Server defaults'}
+            </Badge>
+          </span>
+        }
+      >
+        <OpenaiOauthCompatRows form={form} fields={FIELDS} />
         <div className="flex flex-wrap items-center justify-end max-md:justify-start gap-2 pt-3">
           <Button
             variant="secondary"
             size="sm"
-            disabled={controlsDisabled || !hasOverrides}
-            onClick={() => setResetOpen(true)}
+            disabled={form.controlsDisabled || !form.hasOverrides}
+            onClick={() => form.setResetOpen(true)}
           >
             Reset to defaults
           </Button>
           <Button
             variant="primary"
             size="sm"
-            disabled={controlsDisabled || !changed}
-            onClick={handleSave}
+            disabled={form.controlsDisabled || !form.changed}
+            onClick={form.handleSave}
           >
             Save changes
           </Button>
         </div>
       </DetailSection>
-      <ConfirmDialog
-        open={resetOpen}
-        onOpenChange={setResetOpen}
-        title="Reset OpenAI compatibility settings?"
-        description="This removes every per-principal override and makes all rows inherit the current server policy."
-        confirmLabel="Reset all"
-        destructive
-        pending={updateSettings.isPending}
-        closeOnConfirm={false}
-        onConfirm={handleReset}
-      />
-      <ConfirmDialog
-        open={transcriptionConfirmOpen}
-        onOpenChange={setTranscriptionConfirmOpen}
-        title="Enable audio transcription?"
-        description="The ChatGPT subscription upstream keeps submitted audio for 30 days. Enable transcription only if that retention is acceptable."
-        confirmLabel="Enable transcription"
-        onConfirm={() => {
-          setDraft((current) => ({ ...current, transcription: 'enabled' }));
-          setTranscriptionConfirmOpen(false);
-        }}
-      />
+      <OpenaiOauthCompatDialogs form={form} />
     </>
   );
 }

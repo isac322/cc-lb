@@ -178,6 +178,7 @@ async function openPrincipal(
   url.searchParams.set('provider', provider);
   url.searchParams.set('selectedId', principalId);
   await page.goto(url.toString());
+  await page.getByTestId('open-policy-drawer').click();
   await expect(
     page.getByRole('tab', { name: 'Basic', exact: true }),
   ).toHaveAttribute('aria-selected', 'true');
@@ -276,6 +277,7 @@ for (const provider of PROVIDERS) {
         const persisted = await scenario.chain();
 
         await page.reload();
+        await page.getByTestId('open-policy-drawer').click();
         await expectPersisted(page, scenario, true);
         expect(await scenario.chain()).toEqual(persisted);
         await expectNoHorizontalOverflow(page);

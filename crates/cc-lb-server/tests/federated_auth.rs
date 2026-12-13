@@ -398,6 +398,10 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
         &ci_assertion,
     )
     .await;
+    let after_exchange_now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system time")
+        .as_secs();
     assert_eq!(resp.status(), 200);
     assert_eq!(
         resp.headers()
@@ -408,7 +412,24 @@ async fn federated_token_exchange_explicit_jit_security_and_rotation_e2e() {
     let token_body: Value = resp.json().await.expect("token json");
     let ci_jwt = token_body["access_token"].as_str().unwrap().to_owned();
     assert_eq!(token_body["token_type"], "Bearer");
-    assert_eq!(token_body["expires_in"], 900);
+    // `expires_in` is computed as `exp - response_now` after the prepared audit
+    // write, so crossing a wall-clock second boundary yields `exp - (iat + Δ)`.
+    // Assert the exact JWT TTL (`exp - iat == 900`) and that `expires_in` lies
+    // within `[exp - after_exchange_now, 900]`.
+    let jwt_payload_b64 = ci_jwt.split('.').nth(1).expect("jwt payload segment");
+    let jwt_payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(jwt_payload_b64)
+        .expect("decode jwt payload");
+    let jwt_claims: Value = serde_json::from_slice(&jwt_payload_bytes).expect("parse jwt claims");
+    let jwt_iat = jwt_claims["iat"].as_u64().expect("jwt iat");
+    let jwt_exp = jwt_claims["exp"].as_u64().expect("jwt exp");
+    assert_eq!(jwt_exp - jwt_iat, 900);
+    let expires_in = token_body["expires_in"].as_u64().expect("expires_in u64");
+    let min_expires_in = jwt_exp.saturating_sub(after_exchange_now);
+    assert!(
+        (min_expires_in..=900).contains(&expires_in),
+        "expires_in ({expires_in}) out of exact wall-clock bound [{min_expires_in}, 900] (iat={jwt_iat}, exp={jwt_exp}, after={after_exchange_now})"
+    );
 
     // Also test /anthropic/v1/oauth/token alias.
     let resp_alias = exchange_token(
