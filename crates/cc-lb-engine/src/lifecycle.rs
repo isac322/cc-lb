@@ -230,16 +230,18 @@ use crate::terminal_observer::{
     numeric_attribute,
 };
 use crate::upstream_affinity::{
-    OpenaiResponseReferenceScope, UpstreamAffinityExtractionError,
+    OpenaiReasoningFailover, OpenaiReasoningPool, OpenaiResponseReferenceScope,
+    ResponseAffinityKeys, UpstreamAffinityExtractionError,
     collect_openai_pending_reasoning_digests, extract_openai_reasoning_affinity_keys,
     extract_request_affinity_keys, extract_request_affinity_keys_with_scope,
     extract_response_affinity_keys, extract_response_affinity_keys_from_sse_event,
     extract_websocket_response_affinity_keys, gemini_cached_content_expiry,
     is_openai_codex_ws_previous_response_failover_eligible,
     is_openai_invalid_encrypted_content_http_error, is_openai_reasoning_owner_failover_eligible,
-    is_openai_unknown_reasoning_only, openai_reasoning_digests_by_last_occurrence,
-    path_affinity_key, realtime_call_affinity_key, request_observes_response_affinity,
-    required_xai_previous_response_key, strip_openai_reasoning_encrypted_items,
+    is_openai_unknown_reasoning_only, openai_encrypted_state_digests_by_last_occurrence,
+    openai_reasoning_owner_failover_mode, path_affinity_key, realtime_call_affinity_key,
+    request_observes_response_affinity, required_xai_previous_response_key,
+    strip_openai_reasoning_encrypted_items,
 };
 use crate::usage_decoder::{UsageDecoder, decode_full_body};
 #[cfg(test)]
@@ -269,6 +271,7 @@ pub(crate) enum WebSocketTurnOwner {
     SessionHint(Uuid),
     PrewarmResponse(Uuid),
     Response(Uuid),
+    SelectedForSend(Uuid),
 }
 
 pub struct Lifecycle {
@@ -325,14 +328,106 @@ enum HttpUnknownReasoningRecovery {
     None,
     Unestablished {
         unknown_keys: Vec<UpstreamAffinityKey>,
+        mode: OpenaiReasoningFailover,
     },
     PendingOnOwner {
         pending_reasoning_digests: HashSet<[u8; 32]>,
     },
+    PortablePeer,
 }
 
 const MULTIPLE_UPSTREAMS_AFFINITY_MESSAGE: &str =
     "opaque request content resolves to multiple upstreams";
+
+fn recorded_openai_oauth(view: &DynamicView, id: Uuid) -> bool {
+    view.upstreams_snapshot()
+        .iter()
+        .any(|record| record.id == id && record.kind == StorageUpstreamKind::OpenaiOauth)
+}
+
+fn stripped_reasoning_context(
+    ctx: &RequestContext,
+    original: &Value,
+    only_digests: Option<&HashSet<[u8; 32]>>,
+) -> Option<(RequestContext, Value)> {
+    let stripped = strip_openai_reasoning_encrypted_items(original, only_digests)?;
+    let mut rewritten = ctx.clone();
+    rewritten.body_bytes = Bytes::from(serde_json::to_vec(&stripped).ok()?);
+    if ctx.method != Method::GET {
+        rewrite_json_request_body_headers(
+            &mut rewritten.downstream_headers,
+            rewritten.body_bytes.len(),
+        );
+    }
+    Some((rewritten, stripped))
+}
+
+struct OpenaiReasoningReplacement {
+    result: FilterPipelineResult,
+    rewritten: Option<(RequestContext, Value)>,
+    pre_filter_pool: Option<Vec<UpstreamCandidate>>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn probe_openai_reasoning_replacement(
+    filters: &[Arc<dyn FilterPlugin>],
+    ctx: &RequestContext,
+    principal: &Principal,
+    body: &Value,
+    mut pool: Vec<UpstreamCandidate>,
+    mode: OpenaiReasoningFailover,
+    retain_pre_filter_pool: bool,
+) -> Option<OpenaiReasoningReplacement> {
+    let mut unsuccessful_verbatim = None;
+    if mode.preserves_on_oauth() && !pool.is_empty() {
+        let is_oauth =
+            |candidate: &UpstreamCandidate| candidate.kind == CandidateUpstreamKind::OpenaiOauth;
+        let oauth_pool = if pool.iter().all(is_oauth) {
+            std::mem::take(&mut pool)
+        } else {
+            pool.extract_if(.., |candidate| is_oauth(candidate))
+                .collect()
+        };
+        if !oauth_pool.is_empty() {
+            let pre_filter_pool =
+                (retain_pre_filter_pool && oauth_pool.len() > 1).then(|| oauth_pool.clone());
+            let result = execute_filter_pipeline(filters, ctx, principal, oauth_pool);
+            if result.failure.is_none() && !result.candidates.is_empty() {
+                return Some(OpenaiReasoningReplacement {
+                    result,
+                    rewritten: None,
+                    pre_filter_pool,
+                });
+            }
+            unsuccessful_verbatim = Some(OpenaiReasoningReplacement {
+                result,
+                rewritten: None,
+                pre_filter_pool: None,
+            });
+        }
+    }
+    if mode.stripped_pool().is_some()
+        && !pool.is_empty()
+        && let Some((rewritten, stripped)) = stripped_reasoning_context(ctx, body, None)
+    {
+        let pre_filter_pool = (retain_pre_filter_pool && pool.len() > 1).then(|| pool.clone());
+        let mut result = execute_filter_pipeline(filters, &rewritten, principal, pool);
+        if let Some(prior) = unsuccessful_verbatim {
+            let mut errors = prior.result.internal_errors;
+            errors.append(&mut result.internal_errors);
+            result.internal_errors = errors;
+            if result.candidates.is_empty() {
+                result.failure = result.failure.or(prior.result.failure);
+            }
+        }
+        return Some(OpenaiReasoningReplacement {
+            result,
+            rewritten: Some((rewritten, stripped)),
+            pre_filter_pool,
+        });
+    }
+    unsuccessful_verbatim
+}
 
 fn request_has_explicit_store_true(body: Option<&Value>) -> bool {
     body.and_then(|value| value.get("store"))
@@ -354,11 +449,12 @@ fn plan_reconciled_openai_reasoning_owners(
     candidates: &[UpstreamCandidate],
     is_blocked: impl Fn(&UpstreamCandidate) -> bool,
 ) -> ReconciledOwnerPlan {
-    let digest_rank: HashMap<[u8; 32], usize> = openai_reasoning_digests_by_last_occurrence(body)
-        .into_iter()
-        .enumerate()
-        .map(|(idx, digest)| (digest, idx))
-        .collect();
+    let digest_rank: HashMap<[u8; 32], usize> =
+        openai_encrypted_state_digests_by_last_occurrence(body)
+            .into_iter()
+            .enumerate()
+            .map(|(idx, digest)| (digest, idx))
+            .collect();
     let mut best_by_owner: HashMap<Uuid, (usize, usize, u64)> = HashMap::new();
     for (matched_idx, (upstream_id, key, owner_epoch, _)) in multi.matched.iter().enumerate() {
         let rank = digest_rank.get(&key.value_sha256).copied().unwrap_or(0);
@@ -435,24 +531,30 @@ fn try_http_failover<'v, 'a>(
     pending_request_keys: &mut Vec<UpstreamAffinityKey>,
     unknown_reasoning_recovery: &mut HttpUnknownReasoningRecovery,
     single_unestablished_probe: &mut bool,
-    strip_openai_reasoning_on_owner_failover: &mut bool,
+    reasoning_owner_failover: &mut Option<OpenaiReasoningFailover>,
     reason: FailoverReason,
 ) -> bool {
-    if *strip_openai_reasoning_on_owner_failover {
-        let Some((stripped, bytes)) = body_view
+    if let Some(mode) = *reasoning_owner_failover {
+        if mode.preserves_on_oauth()
+            && let Some(next) =
+                failover.next(lifecycle, routed, ctx, reason, OpenaiReasoningPool::Oauth)
+        {
+            *request_affinity = None;
+            *unknown_reasoning_recovery = HttpUnknownReasoningRecovery::PortablePeer;
+            *single_unestablished_probe = false;
+            *routed = next;
+            return true;
+        }
+        let Some(pool) = mode.stripped_pool() else {
+            return false;
+        };
+        let Some((candidate_ctx, stripped)) = body_view
             .value()
-            .and_then(|value| strip_openai_reasoning_encrypted_items(value, None))
-            .and_then(|stripped| serde_json::to_vec(&stripped).ok().map(|b| (stripped, b)))
+            .and_then(|body| stripped_reasoning_context(ctx, body, None))
         else {
             return false;
         };
-        let mut candidate_ctx = ctx.clone();
-        candidate_ctx.body_bytes = Bytes::from(bytes);
-        rewrite_json_request_body_headers(
-            &mut candidate_ctx.downstream_headers,
-            candidate_ctx.body_bytes.len(),
-        );
-        let Some(next) = failover.next(lifecycle, routed, &candidate_ctx, reason) else {
+        let Some(next) = failover.next(lifecycle, routed, &candidate_ctx, reason, pool) else {
             return false;
         };
         let owner_id = request_affinity
@@ -473,11 +575,11 @@ fn try_http_failover<'v, 'a>(
         pending_request_keys.clear();
         *unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
         *single_unestablished_probe = false;
-        *strip_openai_reasoning_on_owner_failover = false;
+        *reasoning_owner_failover = None;
         *routed = next;
         return true;
     }
-    let Some(next) = failover.next(lifecycle, routed, ctx, reason) else {
+    let Some(next) = failover.next(lifecycle, routed, ctx, reason, OpenaiReasoningPool::Any) else {
         return false;
     };
     *routed = next;
@@ -955,18 +1057,22 @@ impl Lifecycle {
                 continue;
             };
             if binding.key.provider == "xai" {
-                if binding.owner_epoch != 0
-                    && let Some(&team) = view.xai_replay_teams.get(&binding.upstream_id)
-                {
+                if let Some(&team) = view.xai_replay_teams.get(&binding.upstream_id) {
                     let (verified_team, epoch) = *verified_xai_epoch.get_or_insert_with(|| {
                         (team, cc_lb_control::xai_subscription::replay_epoch(team))
                     });
-                    if verified_team != team || epoch != binding.owner_epoch {
+                    // A legacy binding (epoch 0) predates team recording; it is
+                    // attributed to the owner's current verified team. xAI
+                    // ignores another team's reasoning instead of failing, so a
+                    // wrong attribution cannot break the request.
+                    if verified_team != team
+                        || (binding.owner_epoch != 0 && epoch != binding.owner_epoch)
+                    {
                         return Err(not_established());
                     }
                 } else {
-                    // Missing metadata or a legacy binding never authorizes
-                    // moving the transcript to a different subscription.
+                    // Without the owner's current team there is no evidence
+                    // that another subscription can read this transcript.
                     xai_pin_only = true;
                 }
             }
@@ -1013,6 +1119,8 @@ impl Lifecycle {
             target_upstream_id,
             owner_epoch: if xai_pin_only {
                 0
+            } else if let Some((_, epoch)) = verified_xai_epoch {
+                epoch
             } else {
                 owner_epoch.expect("resolved affinity has a matching binding")
             },
@@ -1049,7 +1157,7 @@ impl Lifecycle {
         }
         // Storage deduplicates by first occurrence. A, B, A still ends on A.
         let digest: [u8; 32] = Sha256::digest(last.as_bytes()).into();
-        let (id, _, epoch, _) = multi
+        let (id, _, _, _) = multi
             .matched
             .iter()
             .find(|(_, key, _, _)| key.value_sha256 == digest)?;
@@ -1065,7 +1173,7 @@ impl Lifecycle {
         }
         Some(RequestAffinityResolution {
             target_upstream_id: *id,
-            owner_epoch: *epoch,
+            owner_epoch: cc_lb_control::xai_subscription::replay_epoch(*team),
             pending_keys: Vec::new(),
         })
     }
@@ -1078,16 +1186,50 @@ impl Lifecycle {
         })
     }
 
-    fn is_multi_owner_openai_reasoning_reconcilable(
+    fn multi_owner_openai_reasoning_failover(
         &self,
+        view: &DynamicView,
         capability: ProviderCapability,
         body: &Value,
         matched: &[(Uuid, UpstreamAffinityKey, u64, u64)],
-    ) -> bool {
-        self.config.unavailable_openai_reasoning_owner
+    ) -> Option<OpenaiReasoningFailover> {
+        if self.config.unavailable_openai_reasoning_owner
+            != cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
+            || !Self::is_multi_owner_openai_reasoning_keys_only(matched)
+        {
+            return None;
+        }
+        openai_reasoning_owner_failover_mode(
+            capability,
+            body,
+            matched
+                .iter()
+                .all(|(id, _, _, _)| recorded_openai_oauth(view, *id)),
+        )
+    }
+
+    fn unestablished_openai_reasoning_mode(
+        &self,
+        capability: ProviderCapability,
+        body: &Value,
+    ) -> Option<OpenaiReasoningFailover> {
+        if self.config.unknown_openai_reasoning
+            != cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
+        {
+            return None;
+        }
+        // An unbound item has no recorded credential kind. Use the
+        // portable shape only after routing proves an OAuth-only pool.
+        if self.config.unavailable_openai_reasoning_owner
             == cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
-            && is_openai_reasoning_owner_failover_eligible(capability, body)
-            && Self::is_multi_owner_openai_reasoning_keys_only(matched)
+            && let Some(mode) = openai_reasoning_owner_failover_mode(capability, body, true)
+            && mode.preserves_on_oauth()
+        {
+            Some(mode)
+        } else {
+            is_openai_unknown_reasoning_only(capability, body)
+                .then_some(OpenaiReasoningFailover::Strip)
+        }
     }
 
     fn is_multi_owner_openai_prewarm_reasoning_reconcilable(
@@ -1967,7 +2109,7 @@ impl Lifecycle {
             auth,
             ingress,
             body,
-            WebSocketTurnOwner::Response(upstream_id),
+            WebSocketTurnOwner::SelectedForSend(upstream_id),
             next_request_id(),
             codex_backend,
             capability,
@@ -2330,6 +2472,7 @@ impl Lifecycle {
         candidates: &[WebSocketCandidate],
         codex_backend: bool,
         requires_api_key: bool,
+        reasoning_pool: OpenaiReasoningPool,
         excluded_upstreams: &HashSet<Uuid>,
     ) -> Vec<WebSocketCandidate> {
         use cc_lb_control::api_keys::principal_view::PrincipalStatus;
@@ -2386,7 +2529,10 @@ impl Lifecycle {
             &*self.clock,
         )
         .0;
-        pool.retain(|candidate| allowed_ids.contains(&candidate.upstream_id));
+        pool.retain(|candidate| {
+            allowed_ids.contains(&candidate.upstream_id)
+                && reasoning_pool.contains(candidate.kind == CandidateUpstreamKind::OpenaiOauth)
+        });
         let compat_requires_api_key = !codex_backend
             && !compat_request::api_key_only_features(
                 Some(body),
@@ -2665,11 +2811,18 @@ impl Lifecycle {
         use cc_lb_control::api_keys::principal_view::PrincipalStatus;
         enum WsUnknownReasoningRecovery {
             None,
-            Unestablished,
+            Unestablished {
+                mode: OpenaiReasoningFailover,
+            },
             StrippedOwnerFailover {
                 body: Arc<Value>,
                 frame: Bytes,
                 requires_api_key: bool,
+            },
+            PortableOwner {
+                retry_digests: Option<HashSet<[u8; 32]>>,
+                pending_keys: Vec<UpstreamAffinityKey>,
+                replacement: bool,
             },
             Pending {
                 pending_digests: HashSet<[u8; 32]>,
@@ -2707,7 +2860,9 @@ impl Lifecycle {
         let is_openai = capability == ProviderCapability::OpenaiResponses;
         let has_connection_owner = matches!(
             owner,
-            WebSocketTurnOwner::Response(_) | WebSocketTurnOwner::PrewarmResponse(_)
+            WebSocketTurnOwner::Response(_)
+                | WebSocketTurnOwner::PrewarmResponse(_)
+                | WebSocketTurnOwner::SelectedForSend(_)
         );
         let keys = extract_request_affinity_keys_with_scope(
             capability,
@@ -2731,7 +2886,21 @@ impl Lifecycle {
             .and_then(Value::as_str)
             .is_some_and(|id| !id.is_empty());
         let mut recovery = WsUnknownReasoningRecovery::None;
-        let mut multi_owner_reasoning: Option<MultiOwnerAffinityMatch> = None;
+        let mut multi_owner_reasoning = None;
+        // Revalidation must check the actual dispatched upstream against the
+        // current owner records without treating this stateless body as a
+        // connection-local previous_response_id.
+        let portable_send_target = if is_openai
+            && !has_previous
+            && self.config.unavailable_openai_reasoning_owner
+                == cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
+            && let WebSocketTurnOwner::SelectedForSend(selected) = owner
+            && recorded_openai_oauth(view, selected)
+        {
+            Some(selected)
+        } else {
+            None
+        };
         let mut reconciled_body: Option<(Arc<Value>, Bytes)> = None;
         let required_key = required_xai_previous_response_key(capability, Some(body), &keys);
         let mut affinity = match self
@@ -2739,6 +2908,20 @@ impl Lifecycle {
             .await
         {
             Ok(RequestAffinityOutcome::None) => None,
+            Ok(RequestAffinityOutcome::Single(resolved))
+                if portable_send_target.is_some_and(|id| id != resolved.target_upstream_id)
+                    && (self.config.unknown_openai_reasoning
+                        != cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed
+                        || resolved.pending_keys.is_empty())
+                    && openai_reasoning_owner_failover_mode(
+                        capability,
+                        body,
+                        recorded_openai_oauth(view, resolved.target_upstream_id),
+                    )
+                    .is_some_and(OpenaiReasoningFailover::preserves_on_oauth) =>
+            {
+                None
+            }
             Ok(RequestAffinityOutcome::Single(resolved)) => {
                 if is_openai
                     && self.config.unknown_openai_reasoning
@@ -2760,23 +2943,37 @@ impl Lifecycle {
                 Some(resolved)
             }
             Ok(RequestAffinityOutcome::MultipleOwners(multi)) => {
-                let reconcilable = is_openai
-                    && ((!has_connection_owner
-                        && !has_previous
-                        && self.is_multi_owner_openai_reasoning_reconcilable(
+                let mode = if is_openai && !has_previous {
+                    self.multi_owner_openai_reasoning_failover(
+                        view,
+                        capability,
+                        body,
+                        &multi.matched,
+                    )
+                } else {
+                    None
+                };
+                if mode.is_some_and(OpenaiReasoningFailover::preserves_on_oauth)
+                    && portable_send_target.is_some_and(|id| {
+                        self.config.unknown_openai_reasoning
+                            != cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed
+                            || multi.pending_keys.is_empty()
+                            || multi.matched.iter().any(|(owner, _, _, _)| *owner == id)
+                    })
+                {
+                    None
+                } else if let Some(mode) = mode.filter(|_| !has_connection_owner).or_else(|| {
+                    (is_openai
+                        && codex_backend
+                        && matches!(owner, WebSocketTurnOwner::PrewarmResponse(_))
+                        && self.is_multi_owner_openai_prewarm_reasoning_reconcilable(
                             capability,
                             body,
                             &multi.matched,
                         ))
-                        || (codex_backend
-                            && matches!(owner, WebSocketTurnOwner::PrewarmResponse(_))
-                            && self.is_multi_owner_openai_prewarm_reasoning_reconcilable(
-                                capability,
-                                body,
-                                &multi.matched,
-                            )));
-                if reconcilable {
-                    multi_owner_reasoning = Some(multi);
+                    .then_some(OpenaiReasoningFailover::Strip)
+                }) {
+                    multi_owner_reasoning = Some((multi, mode));
                     None
                 } else {
                     return Err(WebSocketError::new(
@@ -2819,11 +3016,9 @@ impl Lifecycle {
                     ));
                 }
                 if not_established
-                    && self.config.unknown_openai_reasoning
-                        == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
-                    && is_openai_unknown_reasoning_only(ProviderCapability::OpenaiResponses, body)
+                    && let Some(mode) = self.unestablished_openai_reasoning_mode(capability, body)
                 {
-                    recovery = WsUnknownReasoningRecovery::Unestablished;
+                    recovery = WsUnknownReasoningRecovery::Unestablished { mode };
                     None
                 } else {
                     return Err(WebSocketError::new(
@@ -2840,9 +3035,11 @@ impl Lifecycle {
                 .as_ref()
                 .map(|affinity| affinity.target_upstream_id),
         ) {
-            (WebSocketTurnOwner::Response(owner_id), Some(affinity_id))
-                if owner_id != affinity_id =>
-            {
+            (
+                WebSocketTurnOwner::Response(owner_id)
+                | WebSocketTurnOwner::SelectedForSend(owner_id),
+                Some(affinity_id),
+            ) if owner_id != affinity_id => {
                 return Err(WebSocketError::new(
                     400,
                     error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
@@ -2860,7 +3057,8 @@ impl Lifecycle {
             }
             (
                 WebSocketTurnOwner::Response(owner_id)
-                | WebSocketTurnOwner::PrewarmResponse(owner_id),
+                | WebSocketTurnOwner::PrewarmResponse(owner_id)
+                | WebSocketTurnOwner::SelectedForSend(owner_id),
                 _,
             ) => Some(owner_id),
             (WebSocketTurnOwner::SessionHint(_), Some(affinity_id)) => Some(affinity_id),
@@ -2901,7 +3099,8 @@ impl Lifecycle {
             // only an already-bound live connection owner rejects a conflicting resource.
             if let (
                 WebSocketTurnOwner::Response(existing_owner)
-                | WebSocketTurnOwner::PrewarmResponse(existing_owner),
+                | WebSocketTurnOwner::PrewarmResponse(existing_owner)
+                | WebSocketTurnOwner::SelectedForSend(existing_owner),
                 Some(existing_target),
             ) = (owner, target)
                 && (existing_owner != sole_owner || existing_target != sole_owner)
@@ -3022,6 +3221,29 @@ impl Lifecycle {
         let compat_requires_api_key = is_openai
             && !codex_backend
             && !compat_request::api_key_only_features(Some(body), capability).is_empty();
+        let oauth_only_unestablished_pool = matches!(
+            &recovery,
+            WsUnknownReasoningRecovery::Unestablished { mode }
+                if mode.preserves_on_oauth()
+        ) && !compat_requires_api_key
+            && !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|candidate| candidate.kind == CandidateUpstreamKind::OpenaiOauth);
+        if !oauth_only_unestablished_pool
+            && matches!(
+                &recovery,
+                WsUnknownReasoningRecovery::Unestablished {
+                    mode: OpenaiReasoningFailover::OauthOnly,
+                }
+            )
+        {
+            return Err(WebSocketError::new(
+                409,
+                error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
+            ));
+        }
         let explicit_store_true = !codex_backend && request_has_explicit_store_true(Some(body));
         let websocket_filter_error = |failure: &self::routing::FilterPipelineFailure| {
             WebSocketError::new(
@@ -3042,7 +3264,7 @@ impl Lifecycle {
         let mut upfront_owner_failover_applied = false;
         let mut pre_filter_candidates: Option<Vec<UpstreamCandidate>> = None;
         let mut reconcile_requires_api_key_pin = false;
-        if let Some(multi) = multi_owner_reasoning.take() {
+        if let Some((multi, mode)) = multi_owner_reasoning.take() {
             let multi_owner_has_api_key = explicit_store_true
                 && multi.matched.iter().any(|(uid, _, _, _)| {
                     view.upstreams_snapshot()
@@ -3080,19 +3302,18 @@ impl Lifecycle {
                     continue;
                 };
                 let stale = stale_digests_for_owner(&plan.matched, owner_id);
-                let Some(stripped) = strip_openai_reasoning_encrypted_items(body, Some(&stale))
-                else {
-                    continue;
+                let preserve = mode.preserves_on_oauth();
+                let rewrite = if preserve {
+                    None
+                } else {
+                    let Some(rewrite) = stripped_reasoning_context(&ctx, body, Some(&stale)) else {
+                        continue;
+                    };
+                    Some(rewrite)
                 };
-                let Ok(bytes) = serde_json::to_vec(&stripped) else {
-                    continue;
-                };
-                let stripped_frame = Bytes::from(bytes);
-                let mut probe_ctx = ctx.clone();
-                probe_ctx.body_bytes = stripped_frame.clone();
                 let mut probe_result = execute_filter_pipeline(
                     filters,
-                    &probe_ctx,
+                    rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                     &principal,
                     vec![owner_candidate.clone()],
                 );
@@ -3117,39 +3338,53 @@ impl Lifecycle {
                         "The previous response is not available on this connection",
                     ));
                 }
-                let stripped_count = stale.len();
                 let resolved = RequestAffinityResolution {
                     target_upstream_id: owner_id,
                     owner_epoch,
                     pending_keys: plan.pending_keys.clone(),
                 };
-                ctx = probe_ctx;
-                if self.config.unknown_openai_reasoning
+                let hybrid = self.config.unknown_openai_reasoning
                     == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
-                    && !has_previous
-                    && !resolved.pending_keys.is_empty()
-                {
-                    let pending_digests = collect_openai_pending_reasoning_digests(
-                        ProviderCapability::OpenaiResponses,
-                        &stripped,
+                    && !has_previous;
+                let pending_digests = if hybrid {
+                    collect_openai_pending_reasoning_digests(
+                        capability,
+                        body,
                         &resolved.pending_keys,
-                    );
+                    )
+                } else {
+                    HashSet::new()
+                };
+                if let Some((probe_ctx, stripped)) = rewrite {
+                    reconciled_body = Some((Arc::new(stripped), probe_ctx.body_bytes.clone()));
+                    ctx = probe_ctx;
                     if !pending_digests.is_empty() {
                         recovery = WsUnknownReasoningRecovery::Pending {
                             pending_digests,
                             pending_keys: resolved.pending_keys.clone(),
                         };
                     }
+                } else {
+                    let mut retry_digests = stale;
+                    retry_digests.extend(pending_digests);
+                    recovery = WsUnknownReasoningRecovery::PortableOwner {
+                        retry_digests: Some(retry_digests),
+                        pending_keys: if hybrid {
+                            resolved.pending_keys.clone()
+                        } else {
+                            Vec::new()
+                        },
+                        replacement: false,
+                    };
                 }
                 tracing::warn!(
                     chosen_upstream_id = %resolved.target_upstream_id,
-                    stripped_item_count = stripped_count,
+                    preserved = preserve,
                     model = %ctx.canonical_model_id,
-                    "reconciled multi-owner WebSocket OpenAI encrypted reasoning turn by keeping surviving owner items"
+                    "reconciled multi-owner WebSocket OpenAI encrypted reasoning turn"
                 );
                 target = Some(owner_id);
                 affinity = Some(resolved);
-                reconciled_body = Some((Arc::new(stripped), stripped_frame));
                 if !probe_errors.is_empty() {
                     let mut combined = std::mem::take(&mut probe_errors);
                     combined.append(&mut probe_result.internal_errors);
@@ -3178,21 +3413,19 @@ impl Lifecycle {
                     })
                     .cloned()
                     .collect();
-                if !replacement_pool.is_empty()
-                    && let Some(all_stripped) = strip_openai_reasoning_encrypted_items(body, None)
-                    && let Ok(all_bytes) = serde_json::to_vec(&all_stripped)
-                {
-                    let all_frame = Bytes::from(all_bytes);
-                    let mut fallback_ctx = ctx.clone();
-                    fallback_ctx.body_bytes = all_frame.clone();
-                    let pool_for_fallback = (replacement_pool.len() > 1 && has_sub_pref)
-                        .then(|| replacement_pool.clone());
-                    let mut fallback_result = execute_filter_pipeline(
-                        filters,
-                        &fallback_ctx,
-                        &principal,
-                        replacement_pool,
-                    );
+                if let Some(OpenaiReasoningReplacement {
+                    result: mut fallback_result,
+                    rewritten,
+                    pre_filter_pool,
+                }) = probe_openai_reasoning_replacement(
+                    filters,
+                    &ctx,
+                    &principal,
+                    body,
+                    replacement_pool,
+                    mode,
+                    has_sub_pref,
+                ) {
                     if let Some(failure) = fallback_result.failure.take() {
                         probe_errors.append(&mut fallback_result.internal_errors);
                         last_probe_failure.get_or_insert(failure);
@@ -3204,10 +3437,9 @@ impl Lifecycle {
                                 "The previous response is not available on this connection",
                             ));
                         }
-                        if let Some(pool) = pool_for_fallback {
+                        if let Some(pool) = pre_filter_pool {
                             pre_filter_candidates = Some(pool);
                         }
-                        ctx = fallback_ctx;
                         if !probe_errors.is_empty() {
                             let mut combined = std::mem::take(&mut probe_errors);
                             combined.append(&mut fallback_result.internal_errors);
@@ -3218,16 +3450,26 @@ impl Lifecycle {
                         target = None;
                         reconciled_body = None;
                         upfront_owner_failover_applied = true;
-                        recovery = WsUnknownReasoningRecovery::StrippedOwnerFailover {
-                            body: Arc::new(all_stripped),
-                            frame: all_frame,
-                            requires_api_key: reconcile_requires_api_key,
+                        recovery = if let Some((fallback_ctx, stripped)) = rewritten {
+                            let frame = fallback_ctx.body_bytes.clone();
+                            ctx = fallback_ctx;
+                            WsUnknownReasoningRecovery::StrippedOwnerFailover {
+                                body: Arc::new(stripped),
+                                frame,
+                                requires_api_key: reconcile_requires_api_key,
+                            }
+                        } else {
+                            WsUnknownReasoningRecovery::PortableOwner {
+                                retry_digests: None,
+                                pending_keys: plan.pending_keys.clone(),
+                                replacement: true,
+                            }
                         };
                         tracing::warn!(
                             owner_upstream_id = %plan.latest_owner.0,
                             owner_quota_or_rate_limited = true,
                             model = %ctx.canonical_model_id,
-                            "failing over WebSocket OpenAI encrypted reasoning turn after stripping unavailable owner items"
+                            "failing over WebSocket OpenAI encrypted reasoning turn from unavailable owners"
                         );
                     } else {
                         probe_errors.append(&mut fallback_result.internal_errors);
@@ -3326,20 +3568,20 @@ impl Lifecycle {
                             continue;
                         };
                         let stale = stale_digests_for_owner(&plan.matched, owner_id);
-                        let Some(stripped) =
-                            strip_openai_reasoning_encrypted_items(body, Some(&stale))
-                        else {
-                            continue;
+                        let preserve = mode.preserves_on_oauth();
+                        let rewrite = if preserve {
+                            None
+                        } else {
+                            let Some(rewrite) =
+                                stripped_reasoning_context(&ctx, body, Some(&stale))
+                            else {
+                                continue;
+                            };
+                            Some(rewrite)
                         };
-                        let Ok(bytes) = serde_json::to_vec(&stripped) else {
-                            continue;
-                        };
-                        let stripped_frame = Bytes::from(bytes);
-                        let mut probe_ctx = ctx.clone();
-                        probe_ctx.body_bytes = stripped_frame.clone();
                         let mut probe_result = execute_filter_pipeline(
                             filters,
-                            &probe_ctx,
+                            rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                             &principal,
                             vec![owner_candidate.clone()],
                         );
@@ -3355,39 +3597,54 @@ impl Lifecycle {
                             probe_errors.append(&mut probe_result.internal_errors);
                             continue;
                         }
-                        let stripped_count = stale.len();
                         let resolved = RequestAffinityResolution {
                             target_upstream_id: owner_id,
                             owner_epoch,
                             pending_keys: plan.pending_keys.clone(),
                         };
-                        ctx = probe_ctx;
-                        if self.config.unknown_openai_reasoning
+                        let hybrid = self.config.unknown_openai_reasoning
                             == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
-                            && !has_previous
-                            && !resolved.pending_keys.is_empty()
-                        {
-                            let pending_digests = collect_openai_pending_reasoning_digests(
-                                ProviderCapability::OpenaiResponses,
-                                &stripped,
+                            && !has_previous;
+                        let pending_digests = if hybrid {
+                            collect_openai_pending_reasoning_digests(
+                                capability,
+                                body,
                                 &resolved.pending_keys,
-                            );
+                            )
+                        } else {
+                            HashSet::new()
+                        };
+                        if let Some((probe_ctx, stripped)) = rewrite {
+                            reconciled_body =
+                                Some((Arc::new(stripped), probe_ctx.body_bytes.clone()));
+                            ctx = probe_ctx;
                             if !pending_digests.is_empty() {
                                 recovery = WsUnknownReasoningRecovery::Pending {
                                     pending_digests,
                                     pending_keys: resolved.pending_keys.clone(),
                                 };
                             }
+                        } else {
+                            let mut retry_digests = stale;
+                            retry_digests.extend(pending_digests);
+                            recovery = WsUnknownReasoningRecovery::PortableOwner {
+                                retry_digests: Some(retry_digests),
+                                pending_keys: if hybrid {
+                                    resolved.pending_keys.clone()
+                                } else {
+                                    Vec::new()
+                                },
+                                replacement: false,
+                            };
                         }
                         tracing::warn!(
                             chosen_upstream_id = %resolved.target_upstream_id,
-                            stripped_item_count = stripped_count,
+                            preserved = preserve,
                             model = %ctx.canonical_model_id,
-                            "reconciled multi-owner WebSocket OpenAI encrypted reasoning turn by keeping surviving owner items"
+                            "reconciled multi-owner WebSocket OpenAI encrypted reasoning turn"
                         );
                         target = Some(owner_id);
                         affinity = Some(resolved);
-                        reconciled_body = Some((Arc::new(stripped), stripped_frame));
                         if !probe_errors.is_empty() {
                             let mut combined = std::mem::take(&mut probe_errors);
                             combined.append(&mut probe_result.internal_errors);
@@ -3501,15 +3758,18 @@ impl Lifecycle {
             }
         }
         let unestablished_fallback_pool =
-            (matches!(recovery, WsUnknownReasoningRecovery::Unestablished)
+            (matches!(recovery, WsUnknownReasoningRecovery::Unestablished { .. })
                 && affinity.is_none()
-                && target.is_none()
-                && self.config.unavailable_openai_reasoning_owner
-                    == cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
-                && is_openai_reasoning_owner_failover_eligible(
-                    ProviderCapability::OpenaiResponses,
-                    active_body,
-                ))
+                && !has_connection_owner
+                && candidates.len() > 1
+                && (oauth_only_unestablished_pool
+                    || (target.is_none()
+                        && self.config.unavailable_openai_reasoning_owner
+                            == cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
+                        && is_openai_reasoning_owner_failover_eligible(
+                            ProviderCapability::OpenaiResponses,
+                            active_body,
+                        ))))
             .then(|| {
                 let mut pool = candidates.clone();
                 pool.retain(|candidate| {
@@ -3530,9 +3790,10 @@ impl Lifecycle {
             && (self.config.unknown_openai_reasoning
                 != cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed
                 || resolved_affinity.pending_keys.is_empty())
-            && is_openai_reasoning_owner_failover_eligible(
+            && let Some(mode) = openai_reasoning_owner_failover_mode(
                 ProviderCapability::OpenaiResponses,
                 active_body,
+                recorded_openai_oauth(view, resolved_affinity.target_upstream_id),
             ) {
             let owner_is_api_key = explicit_store_true
                 && view
@@ -3558,7 +3819,12 @@ impl Lifecycle {
             {
                 pool.retain(|candidate| candidate.upstream_id == hint_id);
             }
-            Some((resolved_affinity.target_upstream_id, pool, requires_api_key))
+            Some((
+                resolved_affinity.target_upstream_id,
+                pool,
+                requires_api_key,
+                mode,
+            ))
         } else {
             None
         };
@@ -3644,7 +3910,7 @@ impl Lifecycle {
         });
         let mut deferred_owner_failover_pool = owner_failover_pool;
         if (result.candidates.is_empty() || owner_quota_or_rate_limited)
-            && let Some((owner_id, mut fallback_pool, requires_api_key)) =
+            && let Some((owner_id, mut fallback_pool, requires_api_key, mode)) =
                 deferred_owner_failover_pool.take()
         {
             if has_sub_pref {
@@ -3656,50 +3922,61 @@ impl Lifecycle {
                     )
                 });
             }
-            if !fallback_pool.is_empty()
-                && let Some(stripped) = strip_openai_reasoning_encrypted_items(active_body, None)
-                && let Ok(bytes) = serde_json::to_vec(&stripped)
-            {
-                let frame = Bytes::from(bytes);
-                let mut fallback_ctx = ctx.clone();
-                fallback_ctx.body_bytes = frame.clone();
-                let pre_filter_fallback = ((requires_api_key
+            let retain_fallback_pool = has_sub_pref
+                && (requires_api_key
                     || matches!(owner, WebSocketTurnOwner::None)
-                    || matches!(owner, WebSocketTurnOwner::SessionHint(hint_id) if hint_id == owner_id))
-                    && fallback_pool.len() > 1
-                    && has_sub_pref)
-                    .then(|| fallback_pool.clone());
-                let mut fallback_result =
-                    execute_filter_pipeline(filters, &fallback_ctx, &principal, fallback_pool);
+                    || matches!(owner, WebSocketTurnOwner::SessionHint(hint_id) if hint_id == owner_id));
+            if let Some(OpenaiReasoningReplacement {
+                result: mut fallback_result,
+                rewritten,
+                pre_filter_pool,
+            }) = probe_openai_reasoning_replacement(
+                filters,
+                &ctx,
+                &principal,
+                active_body,
+                fallback_pool,
+                mode,
+                retain_fallback_pool,
+            ) {
                 if let Some(ref failure) = fallback_result.failure {
                     if result.candidates.is_empty() {
                         return Err(websocket_filter_error(failure));
                     }
                 } else if !fallback_result.candidates.is_empty() {
-                    if let Some(pool) = pre_filter_fallback {
+                    if let Some(pool) = pre_filter_pool {
                         pre_filter_candidates = Some(pool);
                     }
-                    ctx = fallback_ctx;
                     if !result.internal_errors.is_empty() {
                         let mut combined = std::mem::take(&mut result.internal_errors);
                         combined.append(&mut fallback_result.internal_errors);
                         fallback_result.internal_errors = combined;
                     }
                     result = fallback_result;
-                    affinity = None;
+                    let prior_affinity = affinity.take();
                     target = None;
                     reconciled_body = None;
                     upfront_owner_failover_applied = true;
-                    recovery = WsUnknownReasoningRecovery::StrippedOwnerFailover {
-                        body: Arc::new(stripped),
-                        frame,
-                        requires_api_key,
+                    recovery = if let Some((fallback_ctx, stripped)) = rewritten {
+                        let frame = fallback_ctx.body_bytes.clone();
+                        ctx = fallback_ctx;
+                        WsUnknownReasoningRecovery::StrippedOwnerFailover {
+                            body: Arc::new(stripped),
+                            frame,
+                            requires_api_key,
+                        }
+                    } else {
+                        WsUnknownReasoningRecovery::PortableOwner {
+                            retry_digests: None,
+                            pending_keys: prior_affinity.map_or_else(Vec::new, |a| a.pending_keys),
+                            replacement: true,
+                        }
                     };
                     tracing::warn!(
                         owner_upstream_id = %owner_id,
                         owner_quota_or_rate_limited,
                         model = %ctx.canonical_model_id,
-                        "failing over WebSocket OpenAI encrypted reasoning turn after stripping unavailable owner items"
+                        "failing over WebSocket OpenAI encrypted reasoning turn from unavailable owner"
                     );
                 }
             }
@@ -3760,27 +4037,35 @@ impl Lifecycle {
         }
         let mut owner_failover_fallback = None;
         if !upfront_owner_failover_applied && !result.candidates.is_empty() {
-            let candidate_fallback_source =
-                if let Some((owner_id, pool, requires_api_key)) = deferred_owner_failover_pool {
-                    Some((owner_id, pool, requires_api_key))
-                } else if let Some(mut pool) = unestablished_fallback_pool {
-                    let selected_id = result.candidates[0].upstream_id;
-                    let selected_is_api_key =
-                        result.candidates[0].kind == cc_lb_domain::UpstreamKind::OpenaiApiKey;
-                    let requires_api_key =
-                        compat_requires_api_key || (explicit_store_true && selected_is_api_key);
-                    pool.retain(|candidate| {
-                        candidate.upstream_id != selected_id
-                            && !session_rate_limited_upstreams.contains(&candidate.upstream_id)
-                            && !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
-                            && (!requires_api_key
-                                || candidate.kind == cc_lb_domain::UpstreamKind::OpenaiApiKey)
-                    });
-                    Some((selected_id, pool, requires_api_key))
-                } else {
-                    None
-                };
-            if let Some((owner_id, mut pool, requires_api_key)) = candidate_fallback_source {
+            let candidate_fallback_source = if let Some(fallback) = deferred_owner_failover_pool {
+                Some(fallback)
+            } else if let Some(mut pool) = unestablished_fallback_pool {
+                let selected_id = result.candidates[0].upstream_id;
+                let selected_is_api_key =
+                    result.candidates[0].kind == cc_lb_domain::UpstreamKind::OpenaiApiKey;
+                let requires_api_key =
+                    compat_requires_api_key || (explicit_store_true && selected_is_api_key);
+                pool.retain(|candidate| {
+                    candidate.upstream_id != selected_id
+                        && !session_rate_limited_upstreams.contains(&candidate.upstream_id)
+                        && !self.is_ws_rate_limited(candidate.upstream_id, now_unix_secs)
+                        && (!requires_api_key
+                            || candidate.kind == cc_lb_domain::UpstreamKind::OpenaiApiKey)
+                });
+                Some((
+                    selected_id,
+                    pool,
+                    requires_api_key,
+                    if oauth_only_unestablished_pool {
+                        OpenaiReasoningFailover::OauthOnly
+                    } else {
+                        OpenaiReasoningFailover::Strip
+                    },
+                ))
+            } else {
+                None
+            };
+            if let Some((owner_id, mut pool, requires_api_key, mode)) = candidate_fallback_source {
                 if has_sub_pref {
                     pool.retain(|candidate| {
                         !subscription_hard_blocked(
@@ -3805,6 +4090,7 @@ impl Lifecycle {
                         owner_upstream_id: owner_id,
                         candidates: mapped,
                         requires_api_key,
+                        mode,
                     });
                 }
             }
@@ -3822,8 +4108,23 @@ impl Lifecycle {
                 owner_failover: true,
                 requires_api_key,
             },
-            WsUnknownReasoningRecovery::Unestablished => {
-                if dispatchable_candidates <= 1 {
+            WsUnknownReasoningRecovery::PortableOwner {
+                retry_digests,
+                pending_keys,
+                replacement,
+            } => WsUnknownReasoningPlan::PortableOwner {
+                retry_digests,
+                pending_keys,
+                replacement,
+            },
+            WsUnknownReasoningRecovery::Unestablished { .. } => {
+                if oauth_only_unestablished_pool {
+                    WsUnknownReasoningPlan::PortableOwner {
+                        retry_digests: None,
+                        pending_keys: keys,
+                        replacement: false,
+                    }
+                } else if dispatchable_candidates <= 1 {
                     WsUnknownReasoningPlan::RetryStripAll { unknown_keys: keys }
                 } else {
                     let has_oauth = result
@@ -4236,7 +4537,7 @@ impl Lifecycle {
         pending_request_keys: &[UpstreamAffinityKey],
         capability: ProviderCapability,
     ) -> Result<(), WebSocketError> {
-        let mut keys = extract_websocket_response_affinity_keys(
+        let mut extracted = extract_websocket_response_affinity_keys(
             capability,
             response,
             output_item,
@@ -4254,7 +4555,7 @@ impl Lifecycle {
                 "upstream response carries invalid provider state",
             )
         })?;
-        keys.extend(pending_request_keys.iter().cloned());
+        extracted.keys.extend(pending_request_keys.iter().cloned());
         let context = ResponseAffinityContext {
             capability,
             usage_shape: None,
@@ -4265,20 +4566,38 @@ impl Lifecycle {
             upstream_id,
             pending_request_keys: Vec::new(),
             observe_response_keys: true,
-            owner_epoch: Some(0),
+            response_storage_allowed: store,
+            // Same rule as HTTP: record the Grok team so a later bind on this
+            // key does not erase the proof of which team produced it.
+            owner_epoch: Some(if capability == ProviderCapability::XaiResponses {
+                self.dynamic_view
+                    .load()
+                    .xai_replay_teams
+                    .get(&upstream_id)
+                    .copied()
+                    .map_or(0, cc_lb_control::xai_subscription::replay_epoch)
+            } else {
+                0
+            }),
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys: Vec::new(),
             counts_for_health_recovery: true,
         };
-        bind_upstream_affinity_keys(&context, &keys, unix_secs(self.clock.now()), None)
-            .await
-            .map_err(|_| {
-                WebSocketError::new(
-                    503,
-                    error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
-                    UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE,
-                )
-            })
+        bind_upstream_affinity_keys(
+            &context,
+            &extracted.keys,
+            unix_secs(self.clock.now()),
+            None,
+            extracted.stored_response_id,
+        )
+        .await
+        .map_err(|_| {
+            WebSocketError::new(
+                503,
+                error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE,
+            )
+        })
     }
 
     /// Record the authenticated principal identity on the lifecycle context,
@@ -4823,7 +5142,7 @@ impl Lifecycle {
             }
         };
         let mut unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
-        let mut multi_owner_reasoning: Option<MultiOwnerAffinityMatch> = None;
+        let mut multi_owner_reasoning = None;
         let grok_history = if request_capability == ProviderCapability::XaiResponses
             && !request_affinity_keys.is_empty()
             && !xai_facts.has_external_resource_ref()
@@ -4870,14 +5189,15 @@ impl Lifecycle {
                     grok_history.and_then(|last| Self::grok_history_owner(&view, &multi, last))
                 {
                     Ok(Some(owner))
-                } else if body_view.value().is_some_and(|value| {
-                    self.is_multi_owner_openai_reasoning_reconcilable(
+                } else if let Some(mode) = body_view.value().and_then(|value| {
+                    self.multi_owner_openai_reasoning_failover(
+                        &view,
                         request_capability,
                         value,
                         &multi.matched,
                     )
                 }) {
-                    multi_owner_reasoning = Some(multi);
+                    multi_owner_reasoning = Some((multi, mode));
                     Ok(None)
                 } else {
                     Err(RequestAffinityFailure {
@@ -4889,6 +5209,25 @@ impl Lifecycle {
             }
             Err(failure) => Err(failure),
         };
+        let unestablished_mode = if matches!(
+            &resolved_affinity_outcome,
+            Err(failure) if failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE
+        ) {
+            body_view.value().and_then(|value| {
+                self.unestablished_openai_reasoning_mode(request_capability, value)
+            })
+        } else {
+            None
+        };
+        let resolved_affinity_outcome = if let Some(mode) = unestablished_mode {
+            unknown_reasoning_recovery = HttpUnknownReasoningRecovery::Unestablished {
+                unknown_keys: request_affinity_keys,
+                mode,
+            };
+            Ok(None)
+        } else {
+            resolved_affinity_outcome
+        };
         let mut request_affinity = match resolved_affinity_outcome {
             Ok(resolution) => resolution,
             // A response cc-lb never saw (or one past the affinity TTL) has no
@@ -4897,19 +5236,6 @@ impl Lifecycle {
                 if request_capability == ProviderCapability::OpenaiStoredResponse
                     && failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE =>
             {
-                None
-            }
-            Err(failure)
-                if failure.message == UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE
-                    && self.config.unknown_openai_reasoning
-                        == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
-                    && body_view.value().is_some_and(|value| {
-                        is_openai_unknown_reasoning_only(request_capability, value)
-                    }) =>
-            {
-                unknown_reasoning_recovery = HttpUnknownReasoningRecovery::Unestablished {
-                    unknown_keys: request_affinity_keys,
-                };
                 None
             }
             Err(failure) => {
@@ -5113,7 +5439,9 @@ impl Lifecycle {
             && request_has_explicit_store_true(body_view.value());
         let mut multi_owner_has_api_key = false;
         let mut precomputed_pipeline_result: Option<FilterPipelineResult> = None;
-        if let Some(multi) = multi_owner_reasoning.take() {
+        let mut portable_replacement = None;
+        let mut portable_pending_keys = Vec::new();
+        if let Some((multi, mode)) = multi_owner_reasoning.take() {
             multi_owner_has_api_key = explicit_store_true
                 && multi.matched.iter().any(|(uid, _, _, _)| {
                     view.upstreams_snapshot()
@@ -5147,7 +5475,7 @@ impl Lifecycle {
                         now_unix_millis,
                     ))
             };
-            let Some(original_body) = body_view.value().cloned() else {
+            let Some(original_body) = body_view.parsed.as_ref().ok().cloned() else {
                 let failure = RequestAffinityFailure {
                     status: StatusCode::BAD_REQUEST,
                     error_type: "invalid_request_error",
@@ -5183,23 +5511,20 @@ impl Lifecycle {
                     continue;
                 };
                 let stale = stale_digests_for_owner(&plan.matched, owner_id);
-                let Some(stripped) =
-                    strip_openai_reasoning_encrypted_items(&original_body, Some(&stale))
-                else {
-                    continue;
+                let preserve = mode.preserves_on_oauth();
+                let rewrite = if preserve {
+                    None
+                } else {
+                    let Some(rewrite) =
+                        stripped_reasoning_context(&ctx, &original_body, Some(&stale))
+                    else {
+                        continue;
+                    };
+                    Some(rewrite)
                 };
-                let Ok(bytes) = serde_json::to_vec(&stripped) else {
-                    continue;
-                };
-                let mut probe_ctx = ctx.clone();
-                probe_ctx.body_bytes = Bytes::from(bytes);
-                rewrite_json_request_body_headers(
-                    &mut probe_ctx.downstream_headers,
-                    probe_ctx.body_bytes.len(),
-                );
                 let mut probe_result = execute_filter_pipeline(
                     filters,
-                    &probe_ctx,
+                    rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                     &principal,
                     vec![owner_candidate.clone()],
                 );
@@ -5215,35 +5540,35 @@ impl Lifecycle {
                     probe_errors.append(&mut probe_result.internal_errors);
                     continue;
                 }
-                let stripped_count = stale.len();
                 let resolved = RequestAffinityResolution {
                     target_upstream_id: owner_id,
                     owner_epoch,
                     pending_keys: plan.pending_keys.clone(),
                 };
-                ctx = probe_ctx;
-                body_view.parsed = Ok(Arc::new(stripped));
+                if let Some((new_ctx, stripped)) = rewrite {
+                    ctx = new_ctx;
+                    body_view.parsed = Ok(Arc::new(stripped));
+                }
+                let mut retry_digests = if preserve { stale } else { HashSet::new() };
                 if self.config.unknown_openai_reasoning
                     == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
-                    && !resolved.pending_keys.is_empty()
-                    && let Some(body_val) = body_view.value()
                 {
-                    let pending_reasoning_digests = collect_openai_pending_reasoning_digests(
+                    retry_digests.extend(collect_openai_pending_reasoning_digests(
                         request_capability,
-                        body_val,
+                        &original_body,
                         &resolved.pending_keys,
-                    );
-                    if !pending_reasoning_digests.is_empty() {
-                        unknown_reasoning_recovery = HttpUnknownReasoningRecovery::PendingOnOwner {
-                            pending_reasoning_digests,
-                        };
-                    }
+                    ));
+                }
+                if !retry_digests.is_empty() {
+                    unknown_reasoning_recovery = HttpUnknownReasoningRecovery::PendingOnOwner {
+                        pending_reasoning_digests: retry_digests,
+                    };
                 }
                 tracing::warn!(
                     chosen_upstream_id = %resolved.target_upstream_id,
-                    stripped_item_count = stripped_count,
+                    preserved = preserve,
                     model = %ctx.canonical_model_id,
-                    "reconciled multi-owner HTTP OpenAI encrypted reasoning request by keeping surviving owner items"
+                    "reconciled multi-owner HTTP OpenAI encrypted reasoning request"
                 );
                 request_affinity = Some(resolved);
                 if !probe_errors.is_empty() {
@@ -5269,31 +5594,33 @@ impl Lifecycle {
                     })
                     .cloned()
                     .collect();
-                if !replacement_pool.is_empty()
-                    && let Some(all_stripped) =
-                        strip_openai_reasoning_encrypted_items(&original_body, None)
-                    && let Ok(all_bytes) = serde_json::to_vec(&all_stripped)
-                {
-                    let mut fallback_ctx = ctx.clone();
-                    fallback_ctx.body_bytes = Bytes::from(all_bytes);
-                    rewrite_json_request_body_headers(
-                        &mut fallback_ctx.downstream_headers,
-                        fallback_ctx.body_bytes.len(),
-                    );
-                    let mut fallback_result = execute_filter_pipeline(
-                        filters,
-                        &fallback_ctx,
-                        &principal,
-                        replacement_pool,
-                    );
+                if let Some(OpenaiReasoningReplacement {
+                    result: mut fallback_result,
+                    rewritten,
+                    ..
+                }) = probe_openai_reasoning_replacement(
+                    filters,
+                    &ctx,
+                    &principal,
+                    &original_body,
+                    replacement_pool,
+                    mode,
+                    false,
+                ) {
                     if let Some(failure) = fallback_result.failure.take() {
                         probe_errors.append(&mut fallback_result.internal_errors);
                         last_probe_failure.get_or_insert(failure);
                     } else if !fallback_result.candidates.is_empty() {
-                        ctx = fallback_ctx;
-                        body_view.parsed = Ok(Arc::new(all_stripped));
+                        if let Some((fallback_ctx, stripped)) = rewritten {
+                            ctx = fallback_ctx;
+                            body_view.parsed = Ok(Arc::new(stripped));
+                            unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
+                        } else {
+                            portable_replacement = Some((plan.latest_owner.0, mode));
+                            portable_pending_keys.clone_from(&plan.pending_keys);
+                            unknown_reasoning_recovery = HttpUnknownReasoningRecovery::PortablePeer;
+                        }
                         request_affinity = None;
-                        unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
                         if !probe_errors.is_empty() {
                             let mut combined = std::mem::take(&mut probe_errors);
                             combined.append(&mut fallback_result.internal_errors);
@@ -5304,7 +5631,8 @@ impl Lifecycle {
                             owner_upstream_id = %plan.latest_owner.0,
                             owner_quota_exhausted = true,
                             model = %ctx.canonical_model_id,
-                            "failing over HTTP OpenAI encrypted reasoning request after stripping unavailable owner items"
+                            preserved = portable_replacement.is_some(),
+                            "failing over HTTP OpenAI encrypted reasoning request from unavailable owners"
                         );
                     } else {
                         probe_errors.append(&mut fallback_result.internal_errors);
@@ -5321,23 +5649,20 @@ impl Lifecycle {
                         continue;
                     };
                     let stale = stale_digests_for_owner(&plan.matched, owner_id);
-                    let Some(stripped) =
-                        strip_openai_reasoning_encrypted_items(&original_body, Some(&stale))
-                    else {
-                        continue;
+                    let preserve = mode.preserves_on_oauth();
+                    let rewrite = if preserve {
+                        None
+                    } else {
+                        let Some(rewrite) =
+                            stripped_reasoning_context(&ctx, &original_body, Some(&stale))
+                        else {
+                            continue;
+                        };
+                        Some(rewrite)
                     };
-                    let Ok(bytes) = serde_json::to_vec(&stripped) else {
-                        continue;
-                    };
-                    let mut probe_ctx = ctx.clone();
-                    probe_ctx.body_bytes = Bytes::from(bytes);
-                    rewrite_json_request_body_headers(
-                        &mut probe_ctx.downstream_headers,
-                        probe_ctx.body_bytes.len(),
-                    );
                     let mut probe_result = execute_filter_pipeline(
                         filters,
-                        &probe_ctx,
+                        rewrite.as_ref().map_or(&ctx, |(ctx, _)| ctx),
                         &principal,
                         vec![owner_candidate.clone()],
                     );
@@ -5353,36 +5678,35 @@ impl Lifecycle {
                         probe_errors.append(&mut probe_result.internal_errors);
                         continue;
                     }
-                    let stripped_count = stale.len();
                     let resolved = RequestAffinityResolution {
                         target_upstream_id: owner_id,
                         owner_epoch,
                         pending_keys: plan.pending_keys.clone(),
                     };
-                    ctx = probe_ctx;
-                    body_view.parsed = Ok(Arc::new(stripped));
+                    if let Some((new_ctx, stripped)) = rewrite {
+                        ctx = new_ctx;
+                        body_view.parsed = Ok(Arc::new(stripped));
+                    }
+                    let mut retry_digests = if preserve { stale } else { HashSet::new() };
                     if self.config.unknown_openai_reasoning
                         == cc_lb_domain::UnknownOpenaiReasoningPolicy::Hybrid
-                        && !resolved.pending_keys.is_empty()
-                        && let Some(body_val) = body_view.value()
                     {
-                        let pending_reasoning_digests = collect_openai_pending_reasoning_digests(
+                        retry_digests.extend(collect_openai_pending_reasoning_digests(
                             request_capability,
-                            body_val,
+                            &original_body,
                             &resolved.pending_keys,
-                        );
-                        if !pending_reasoning_digests.is_empty() {
-                            unknown_reasoning_recovery =
-                                HttpUnknownReasoningRecovery::PendingOnOwner {
-                                    pending_reasoning_digests,
-                                };
-                        }
+                        ));
+                    }
+                    if !retry_digests.is_empty() {
+                        unknown_reasoning_recovery = HttpUnknownReasoningRecovery::PendingOnOwner {
+                            pending_reasoning_digests: retry_digests,
+                        };
                     }
                     tracing::warn!(
                         chosen_upstream_id = %resolved.target_upstream_id,
-                        stripped_item_count = stripped_count,
+                        preserved = preserve,
                         model = %ctx.canonical_model_id,
-                        "reconciled multi-owner HTTP OpenAI encrypted reasoning request by keeping surviving owner items"
+                        "reconciled multi-owner HTTP OpenAI encrypted reasoning request"
                     );
                     request_affinity = Some(resolved);
                     if !probe_errors.is_empty() {
@@ -5437,18 +5761,61 @@ impl Lifecycle {
                     .retain(|candidate| candidate.kind != cc_lb_domain::UpstreamKind::OpenaiOauth);
             }
         }
-        let owner_reasoning_failover_eligible = request_affinity.as_ref().is_some_and(|affinity| {
-            self.config.unavailable_openai_reasoning_owner
-                == cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
-                && (self.config.unknown_openai_reasoning
-                    != cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed
-                    || affinity.pending_keys.is_empty())
-                && body_view.value().is_some_and(|value| {
-                    is_openai_reasoning_owner_failover_eligible(request_capability, value)
-                })
+        // A routing filter can select one OAuth winner while leaving an API
+        // key eligible for failover. Classify the pool before that narrowing.
+        let oauth_only_unestablished_pool = matches!(
+            &unknown_reasoning_recovery,
+            HttpUnknownReasoningRecovery::Unestablished { mode, .. }
+                if mode.preserves_on_oauth()
+        ) && !candidates.is_empty()
+            && candidates
+                .iter()
+                .all(|candidate| candidate.kind == CandidateUpstreamKind::OpenaiOauth);
+        if !oauth_only_unestablished_pool
+            && matches!(
+                &unknown_reasoning_recovery,
+                HttpUnknownReasoningRecovery::Unestablished {
+                    mode: OpenaiReasoningFailover::OauthOnly,
+                    ..
+                }
+            )
+        {
+            let failure = RequestAffinityFailure {
+                status: StatusCode::CONFLICT,
+                error_type: "api_error",
+                message: UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE,
+            };
+            if let Some(o) = observer.as_ref() {
+                o.terminate_failure(InternalFailure {
+                    status: failure.status,
+                    error_code: error_codes::UPSTREAM_AFFINITY_UNAVAILABLE,
+                    error: InternalError {
+                        stage: InternalErrorStage::Storage,
+                        kind: InternalErrorKind::Unavailable,
+                        message: Some(failure.message.to_owned()),
+                    },
+                });
+            }
+            return Ok(failure.response(request_capability));
+        }
+        let owner_reasoning_failover_mode = request_affinity.as_ref().and_then(|affinity| {
+            if request_capability.provider() != Provider::Openai
+                || self.config.unavailable_openai_reasoning_owner
+                    != cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
+                || (self.config.unknown_openai_reasoning
+                    == cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed
+                    && !affinity.pending_keys.is_empty())
+            {
+                return None;
+            }
+            openai_reasoning_owner_failover_mode(
+                request_capability,
+                body_view.value()?,
+                recorded_openai_oauth(&view, affinity.target_upstream_id),
+            )
         });
         let ineligible_reasoning_fallback_pool = if let Some(affinity) = request_affinity.as_ref()
-            && owner_reasoning_failover_eligible
+            && let Some(mode) = owner_reasoning_failover_mode
         {
             let owner_is_api_key = explicit_store_true
                 && view
@@ -5477,7 +5844,7 @@ impl Lifecycle {
                     });
                 }
             }
-            Some((affinity.target_upstream_id, pool))
+            Some((affinity.target_upstream_id, pool, mode))
         } else {
             None
         };
@@ -5718,7 +6085,7 @@ impl Lifecycle {
         });
         if request_affinity.is_some()
             && (pipeline_result.candidates.is_empty() || owner_quota_exhausted)
-            && let Some((owner_id, mut fallback_pool)) = ineligible_reasoning_fallback_pool
+            && let Some((owner_id, mut fallback_pool, mode)) = ineligible_reasoning_fallback_pool
         {
             fallback_pool.retain(|candidate| {
                 !self.is_upstream_degraded_or_rate_limited(
@@ -5732,20 +6099,21 @@ impl Lifecycle {
                         now_unix_millis,
                     ))
             });
-            if !fallback_pool.is_empty()
-                && let Some(stripped) = body_view
-                    .value()
-                    .and_then(|value| strip_openai_reasoning_encrypted_items(value, None))
-                && let Ok(bytes) = serde_json::to_vec(&stripped)
+            if let Some(body) = body_view.value()
+                && let Some(OpenaiReasoningReplacement {
+                    result: mut fallback_result,
+                    rewritten,
+                    ..
+                }) = probe_openai_reasoning_replacement(
+                    filters,
+                    &ctx,
+                    &principal,
+                    body,
+                    fallback_pool,
+                    mode,
+                    false,
+                )
             {
-                let mut fallback_ctx = ctx.clone();
-                fallback_ctx.body_bytes = Bytes::from(bytes);
-                rewrite_json_request_body_headers(
-                    &mut fallback_ctx.downstream_headers,
-                    fallback_ctx.body_bytes.len(),
-                );
-                let mut fallback_result =
-                    execute_filter_pipeline(filters, &fallback_ctx, &principal, fallback_pool);
                 if let Some(failure) = fallback_result.failure.take() {
                     if pipeline_result.candidates.is_empty() {
                         if !pipeline_result.internal_errors.is_empty() {
@@ -5763,10 +6131,18 @@ impl Lifecycle {
                         ));
                     }
                 } else if !fallback_result.candidates.is_empty() {
-                    ctx = fallback_ctx;
-                    body_view.parsed = Ok(Arc::new(stripped));
-                    request_affinity = None;
-                    unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
+                    let previous_affinity = request_affinity.take();
+                    if let Some((fallback_ctx, stripped)) = rewritten {
+                        ctx = fallback_ctx;
+                        body_view.parsed = Ok(Arc::new(stripped));
+                        unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
+                    } else {
+                        portable_replacement = Some((owner_id, mode));
+                        if let Some(affinity) = previous_affinity {
+                            portable_pending_keys = affinity.pending_keys;
+                        }
+                        unknown_reasoning_recovery = HttpUnknownReasoningRecovery::PortablePeer;
+                    }
                     if !pipeline_result.internal_errors.is_empty() {
                         let mut combined = std::mem::take(&mut pipeline_result.internal_errors);
                         combined.append(&mut fallback_result.internal_errors);
@@ -5777,7 +6153,8 @@ impl Lifecycle {
                         owner_upstream_id = %owner_id,
                         owner_quota_exhausted,
                         model = %ctx.canonical_model_id,
-                        "failing over HTTP OpenAI encrypted reasoning request after stripping unavailable owner items"
+                        preserved = portable_replacement.is_some(),
+                        "failing over HTTP OpenAI encrypted reasoning request from unavailable owner"
                     );
                 }
             }
@@ -5785,13 +6162,18 @@ impl Lifecycle {
         let mut pending_request_keys = request_affinity
             .as_ref()
             .map(|affinity| affinity.pending_keys.clone())
-            .unwrap_or_default();
+            .unwrap_or(portable_pending_keys);
         let mut single_unestablished_probe = false;
+        let mut portable_unestablished_probe = false;
         if !pipeline_result.candidates.is_empty()
-            && let HttpUnknownReasoningRecovery::Unestablished { unknown_keys } =
-                &unknown_reasoning_recovery
+            && let HttpUnknownReasoningRecovery::Unestablished { unknown_keys, .. } =
+                &mut unknown_reasoning_recovery
         {
-            if pipeline_result.candidates.len() > 1 {
+            if oauth_only_unestablished_pool {
+                pending_request_keys = std::mem::take(unknown_keys);
+                unknown_reasoning_recovery = HttpUnknownReasoningRecovery::PortablePeer;
+                portable_unestablished_probe = true;
+            } else if pipeline_result.candidates.len() > 1 {
                 if let Some(stripped) = body_view
                     .value()
                     .and_then(|value| strip_openai_reasoning_encrypted_items(value, None))
@@ -5807,7 +6189,7 @@ impl Lifecycle {
                 unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
                 pending_request_keys.clear();
             } else {
-                pending_request_keys = unknown_keys.clone();
+                pending_request_keys = std::mem::take(unknown_keys);
                 single_unestablished_probe = true;
             }
         }
@@ -6035,14 +6417,21 @@ impl Lifecycle {
         // 401, 429) move to another upstream; nothing has reached the client
         // yet. Keep an unchanged estimate's hold, or refund it before reserving
         // the next serving bundle's estimate.
-        let mut strip_openai_reasoning_on_owner_failover = (request_affinity.is_some()
-            && owner_reasoning_failover_eligible)
-            || (single_unestablished_probe
+        let mut reasoning_owner_failover = if request_affinity.is_some() {
+            owner_reasoning_failover_mode
+        } else if let Some((_, mode)) = portable_replacement {
+            Some(mode)
+        } else if portable_unestablished_probe {
+            Some(OpenaiReasoningFailover::OauthOnly)
+        } else {
+            (single_unestablished_probe
                 && self.config.unavailable_openai_reasoning_owner
                     == cc_lb_domain::UnavailableOpenaiReasoningOwnerPolicy::StripAndFailover
                 && body_view.value().is_some_and(|value| {
                     is_openai_reasoning_owner_failover_eligible(request_capability, value)
-                }));
+                }))
+            .then_some(OpenaiReasoningFailover::Strip)
+        };
         let single_owner = openai_single_owner || xai_single_owner;
         let mut failover = FailoverRouter {
             view: &view,
@@ -6054,7 +6443,7 @@ impl Lifecycle {
             request_kind,
             feature_pinned_api_key: (!ctx.compat_api_key_only_features.is_empty()
                 && (resolved_record.kind == StorageUpstreamKind::OpenaiApiKey
-                    || (!ctx.codex_backend && strip_openai_reasoning_on_owner_failover)))
+                    || (!ctx.codex_backend && reasoning_owner_failover.is_some())))
                 || (explicit_store_true
                     && (resolved_record.kind == StorageUpstreamKind::OpenaiApiKey
                         || multi_owner_has_api_key)),
@@ -6069,9 +6458,12 @@ impl Lifecycle {
             counts_for_health_recovery,
             enabled: !single_owner
                 && ((request_affinity.is_none() && !single_unestablished_probe)
-                    || strip_openai_reasoning_on_owner_failover
+                    || reasoning_owner_failover.is_some()
                     || grok_replay_team.is_some()),
-            excluded: Vec::new(),
+            excluded: portable_replacement
+                .into_iter()
+                .map(|(owner, _)| owner)
+                .collect(),
             vertex_rate_limited_scopes: HashSet::new(),
             upstream_attempts: 1,
         };
@@ -6353,7 +6745,7 @@ impl Lifecycle {
                             &mut pending_request_keys,
                             &mut unknown_reasoning_recovery,
                             &mut single_unestablished_probe,
-                            &mut strip_openai_reasoning_on_owner_failover,
+                            &mut reasoning_owner_failover,
                             FailoverReason::SignerBuild,
                         ) {
                             continue;
@@ -6440,7 +6832,7 @@ impl Lifecycle {
                                 &mut pending_request_keys,
                                 &mut unknown_reasoning_recovery,
                                 &mut single_unestablished_probe,
-                                &mut strip_openai_reasoning_on_owner_failover,
+                                &mut reasoning_owner_failover,
                                 reason,
                             )
                         {
@@ -6508,7 +6900,7 @@ impl Lifecycle {
                             &mut pending_request_keys,
                             &mut unknown_reasoning_recovery,
                             &mut single_unestablished_probe,
-                            &mut strip_openai_reasoning_on_owner_failover,
+                            &mut reasoning_owner_failover,
                             reason,
                         ) {
                             continue 'attempts;
@@ -6558,7 +6950,7 @@ impl Lifecycle {
                         &mut pending_request_keys,
                         &mut unknown_reasoning_recovery,
                         &mut single_unestablished_probe,
-                        &mut strip_openai_reasoning_on_owner_failover,
+                        &mut reasoning_owner_failover,
                         FailoverReason::Unauthorized,
                     ) {
                         continue;
@@ -6638,7 +7030,7 @@ impl Lifecycle {
                                     &mut pending_request_keys,
                                     &mut unknown_reasoning_recovery,
                                     &mut single_unestablished_probe,
-                                    &mut strip_openai_reasoning_on_owner_failover,
+                                    &mut reasoning_owner_failover,
                                     reason,
                                 )
                             {
@@ -6706,7 +7098,7 @@ impl Lifecycle {
                                 &mut pending_request_keys,
                                 &mut unknown_reasoning_recovery,
                                 &mut single_unestablished_probe,
-                                &mut strip_openai_reasoning_on_owner_failover,
+                                &mut reasoning_owner_failover,
                                 reason,
                             ) {
                                 continue 'attempts;
@@ -6759,7 +7151,7 @@ impl Lifecycle {
                         &mut pending_request_keys,
                         &mut unknown_reasoning_recovery,
                         &mut single_unestablished_probe,
-                        &mut strip_openai_reasoning_on_owner_failover,
+                        &mut reasoning_owner_failover,
                         FailoverReason::Unauthorized,
                     )
                 {
@@ -6808,7 +7200,7 @@ impl Lifecycle {
                     &mut pending_request_keys,
                     &mut unknown_reasoning_recovery,
                     &mut single_unestablished_probe,
-                    &mut strip_openai_reasoning_on_owner_failover,
+                    &mut reasoning_owner_failover,
                     FailoverReason::RateLimited,
                 )
             {
@@ -6840,7 +7232,7 @@ impl Lifecycle {
                         &mut pending_request_keys,
                         &mut unknown_reasoning_recovery,
                         &mut single_unestablished_probe,
-                        &mut strip_openai_reasoning_on_owner_failover,
+                        &mut reasoning_owner_failover,
                         FailoverReason::Overloaded,
                     )
                 {
@@ -6874,6 +7266,7 @@ impl Lifecycle {
                             pending_reasoning_digests,
                         } => Some(pending_reasoning_digests),
                         HttpUnknownReasoningRecovery::Unestablished { .. }
+                        | HttpUnknownReasoningRecovery::PortablePeer
                         | HttpUnknownReasoningRecovery::None => None,
                     };
                     body_view
@@ -6895,12 +7288,29 @@ impl Lifecycle {
                         &mut ctx.downstream_headers,
                         ctx.body_bytes.len(),
                     );
-                    body_view.parsed = Ok(Arc::new(stripped));
                     match &unknown_reasoning_recovery {
                         HttpUnknownReasoningRecovery::Unestablished { .. } => {
                             pending_request_keys.clear();
                             single_unestablished_probe = false;
-                            strip_openai_reasoning_on_owner_failover = false;
+                            reasoning_owner_failover = None;
+                        }
+                        HttpUnknownReasoningRecovery::PortablePeer => {
+                            if let Some(original) = body_view.value()
+                                && !pending_request_keys.is_empty()
+                            {
+                                let removed_digests = collect_openai_pending_reasoning_digests(
+                                    request_capability,
+                                    original,
+                                    &pending_request_keys,
+                                );
+                                pending_request_keys
+                                    .retain(|key| !removed_digests.contains(&key.value_sha256));
+                            }
+                            reasoning_owner_failover = openai_reasoning_owner_failover_mode(
+                                request_capability,
+                                &stripped,
+                                true,
+                            );
                         }
                         HttpUnknownReasoningRecovery::PendingOnOwner {
                             pending_reasoning_digests,
@@ -6913,6 +7323,7 @@ impl Lifecycle {
                         }
                         HttpUnknownReasoningRecovery::None => {}
                     }
+                    body_view.parsed = Ok(Arc::new(stripped));
                     unknown_reasoning_recovery = HttpUnknownReasoningRecovery::None;
                     keepalive_shaped_body = None;
                     reuse_signer = Some(signer);
@@ -7079,7 +7490,7 @@ impl Lifecycle {
                                                     &mut pending_request_keys,
                                                     &mut unknown_reasoning_recovery,
                                                     &mut single_unestablished_probe,
-                                                    &mut strip_openai_reasoning_on_owner_failover,
+                                                    &mut reasoning_owner_failover,
                                                     reason,
                                                 )
                                             {
@@ -7160,7 +7571,7 @@ impl Lifecycle {
                                     &mut pending_request_keys,
                                     &mut unknown_reasoning_recovery,
                                     &mut single_unestablished_probe,
-                                    &mut strip_openai_reasoning_on_owner_failover,
+                                    &mut reasoning_owner_failover,
                                     FailoverReason::Overloaded,
                                 )
                             {
@@ -7262,7 +7673,7 @@ impl Lifecycle {
                                         &mut pending_request_keys,
                                         &mut unknown_reasoning_recovery,
                                         &mut single_unestablished_probe,
-                                        &mut strip_openai_reasoning_on_owner_failover,
+                                        &mut reasoning_owner_failover,
                                         FailoverReason::Overloaded,
                                     )
                                 {
@@ -7386,7 +7797,7 @@ impl Lifecycle {
                                 &mut pending_request_keys,
                                 &mut unknown_reasoning_recovery,
                                 &mut single_unestablished_probe,
-                                &mut strip_openai_reasoning_on_owner_failover,
+                                &mut reasoning_owner_failover,
                                 FailoverReason::Overloaded,
                             )
                         {
@@ -7581,6 +7992,19 @@ impl Lifecycle {
             observe_response_keys: body_view
                 .value()
                 .is_some_and(|value| request_observes_response_affinity(request_capability, value)),
+            // The ChatGPT subscription HTTP adapter sends `store: false`.
+            response_storage_allowed: matches!(
+                request_capability,
+                ProviderCapability::OpenaiResponses
+                    | ProviderCapability::OpenaiResponsesCompact
+                    | ProviderCapability::XaiResponses
+                    | ProviderCapability::XaiResponsesCompact
+            ) && routed.record.kind != StorageUpstreamKind::OpenaiOauth
+                && body_view
+                    .value()
+                    .and_then(|body| body.get("store"))
+                    .and_then(Value::as_bool)
+                    != Some(false),
             owner_epoch: routed_owner_epoch,
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys,
@@ -8841,6 +9265,7 @@ impl Lifecycle {
             } else {
                 None
             };
+            let mut stored_response_id = None;
             let extraction_failed = if let Some(response_json) = response_body_json.as_ref() {
                 match extract_response_affinity_keys(
                     response_affinity_context.capability,
@@ -8848,7 +9273,8 @@ impl Lifecycle {
                     &response_affinity_context.principal_id,
                 ) {
                     Ok(response_keys) => {
-                        affinity_keys.extend(response_keys);
+                        stored_response_id = response_keys.stored_response_id;
+                        affinity_keys.extend(response_keys.keys);
                         response_affinity_context.capability
                             == ProviderCapability::GeminiCachedContentsCreate
                             && response_expiry.is_none()
@@ -8865,6 +9291,7 @@ impl Lifecycle {
                     &affinity_keys,
                     now_unix_secs,
                     response_expiry,
+                    stored_response_id,
                 )
                 .await
                 .is_err()
@@ -10944,7 +11371,7 @@ impl Lifecycle {
                                         &response_affinity_context.principal_id,
                                         &bound_response_affinity_keys,
                                     ) {
-                                        Ok(keys) if keys.is_empty() => None,
+                                        Ok(keys) if keys.keys.is_empty() => None,
                                         Ok(keys) => Some((keys, false)),
                                         Err(_) => {
                                             affinity_persist_failed = true;
@@ -10958,6 +11385,7 @@ impl Lifecycle {
                                     affinity_binding
                                 {
                                     let mut affinity_keys = response_keys
+                                        .keys
                                         .iter()
                                         .filter(|key| {
                                             !bound_response_affinity_keys.contains(*key)
@@ -10974,13 +11402,14 @@ impl Lifecycle {
                                         &affinity_keys,
                                         unix_secs(affinity_clock.now()),
                                         None,
+                                        response_keys.stored_response_id,
                                     )
                                     .await
                                     .is_err()
                                     {
                                         affinity_persist_failed = true;
                                     } else {
-                                        bound_response_affinity_keys.extend(response_keys);
+                                        bound_response_affinity_keys.extend(response_keys.keys);
                                         if bind_pending_request {
                                             pending_request_affinity_keys.clear();
                                         }
@@ -11925,7 +12354,7 @@ impl Lifecycle {
                                     &response_affinity_context.principal_id,
                                     &bound_response_affinity_keys,
                                 ) {
-                                    Ok(keys) if keys.is_empty() => None,
+                                    Ok(keys) if keys.keys.is_empty() => None,
                                     Ok(keys) => Some((keys, false)),
                                     Err(_) => {
                                         affinity_persist_failed = true;
@@ -11937,6 +12366,7 @@ impl Lifecycle {
                             };
                             if let Some((response_keys, bind_pending_request)) = affinity_binding {
                                 let mut affinity_keys = response_keys
+                                    .keys
                                     .iter()
                                     .filter(|key| {
                                         !bound_response_affinity_keys.contains(*key)
@@ -11953,13 +12383,14 @@ impl Lifecycle {
                                     &affinity_keys,
                                     unix_secs(affinity_clock.now()),
                                     None,
+                                    response_keys.stored_response_id,
                                 )
                                 .await
                                 .is_err()
                                 {
                                     affinity_persist_failed = true;
                                 } else {
-                                    bound_response_affinity_keys.extend(response_keys);
+                                    bound_response_affinity_keys.extend(response_keys.keys);
                                     if bind_pending_request {
                                         pending_request_affinity_keys.clear();
                                     }
@@ -12721,6 +13152,7 @@ impl Lifecycle {
                     &response_affinity_context,
                     &pending_request_affinity_keys,
                     unix_secs(affinity_clock.now()),
+                    None,
                     None,
                 )
                 .await

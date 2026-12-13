@@ -102,7 +102,7 @@ async fn upstream_affinity_bind_is_idempotent_conflict_atomic_and_expiry_aware()
     );
 
     let duplicate_key = affinity_key("principal-duplicate", [5; 32]);
-    let merged_duplicate = binding(duplicate_key.clone(), first_upstream, 60, None);
+    let merged_duplicate = binding(duplicate_key.clone(), first_upstream, 60, Some(700));
     storage
         .bind_upstream_affinities(
             &[
@@ -404,7 +404,7 @@ async fn upstream_affinity_purge_is_bounded_and_preserves_concurrent_rebind() ->
     let mut bindings = explicit_keys
         .iter()
         .cloned()
-        .map(|key| binding(key, first_upstream, 950, Some(1_000)))
+        .map(|key| binding(key, first_upstream, 950, Some(999)))
         .collect::<Vec<_>>();
     bindings.extend(
         retention_keys
@@ -413,10 +413,34 @@ async fn upstream_affinity_purge_is_bounded_and_preserves_concurrent_rebind() ->
             .map(|key| binding(key, first_upstream, 900, None)),
     );
     let active = binding(active_key.clone(), first_upstream, 901, None);
-    bindings.push(active.clone());
+    let provider_key = affinity_key("principal-provider-expiry", [51; 32]);
+    let provider_expiry = binding(provider_key.clone(), first_upstream, 800, Some(1_100));
+    bindings.extend([active.clone(), provider_expiry.clone()]);
     storage
         .bind_upstream_affinities(&bindings, 900, 100)
         .await?;
+
+    assert!(
+        storage
+            .resolve_upstream_affinities(&explicit_keys, 1_000, 100)
+            .await?
+            .is_empty()
+    );
+    assert_eq!(
+        storage
+            .resolve_upstream_affinities(std::slice::from_ref(&provider_key), 1_000, 100)
+            .await?,
+        vec![provider_expiry.clone()]
+    );
+    let conflict = storage
+        .bind_upstream_affinities(
+            &[binding(provider_key.clone(), second_upstream, 1_000, None)],
+            1_000,
+            100,
+        )
+        .await
+        .expect_err("explicitly live binding cannot switch owners");
+    assert!(matches!(conflict, StorageError::Conflict { .. }));
 
     assert_eq!(
         storage
@@ -441,6 +465,29 @@ async fn upstream_affinity_purge_is_bounded_and_preserves_concurrent_rebind() ->
             .resolve_upstream_affinities(std::slice::from_ref(&active_key), 1_000, 100)
             .await?,
         vec![active]
+    );
+    assert_eq!(
+        storage
+            .resolve_upstream_affinities(std::slice::from_ref(&provider_key), 1_000, 100)
+            .await?,
+        vec![provider_expiry]
+    );
+    let refreshed = binding(provider_key.clone(), first_upstream, 1_000, Some(1_200));
+    storage
+        .bind_upstream_affinities(std::slice::from_ref(&refreshed), 1_000, 100)
+        .await?;
+    storage
+        .bind_upstream_affinities(
+            &[binding(provider_key.clone(), first_upstream, 1_000, None)],
+            1_000,
+            100,
+        )
+        .await?;
+    assert_eq!(
+        storage
+            .resolve_upstream_affinities(std::slice::from_ref(&provider_key), 1_100, 100)
+            .await?,
+        vec![refreshed]
     );
 
     let race_key = affinity_key("principal-race", [60; 32]);

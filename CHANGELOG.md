@@ -76,6 +76,10 @@ All notable changes to this project will be documented in this file.
 - API-key usage cards now preserve bounded provider error codes and classify documented OpenAI and Gemini billing or spend-limit failures with provider-specific remediation, while Anthropic billing-stop behavior and proxy responses remain unchanged. ([#1213](https://github.com/isac322/cc-lb/issues/1213))
 
 ### Fixed
+- Grok conversations recorded before cc-lb tracked teams can now move to another subscription on the original account's current team when that account is disabled or at 100%. Previously they stayed on the original account and returned `409` or spent credits there.
+- OpenAI `reasoning`, `compaction`, and `compaction_summary` items now move unchanged between ChatGPT-subscription (`openai_oauth`) upstreams instead of being stripped or blocking failover.
+- Affinity for Anthropic containers, stored OpenAI and xAI response IDs, and OpenAI conversations now lasts at least 30 days, matching provider retention, even when `upstream_affinity.ttl_days` is shorter.
+- xAI image and video requests with Files API inputs, and Gemini OpenAI-compatible chat requests with `extra_body.google.cached_content`, now route only to the upstream that owns the referenced file or cache.
 - Federation audience filters now match array-valued OIDC `aud` claims as well as string claims.
 
 - A Gemini OAuth warm-up that gets a 2xx response is no longer recorded as a success by default. Gemini sends no quota headers, so cc-lb now polls the account's quota right after the request. A started window records `success` with the real reset; a window that is still unused records `permanent_failure` with reason `window_not_started` and leaves `last_warmup_at` unchanged. If the poll fails, the attempt is recorded as before.

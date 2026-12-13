@@ -70,6 +70,8 @@ pub struct UpstreamAffinityBinding {
     #[serde(default)]
     pub owner_epoch: u64,
     pub observed_at_unix_secs: u64,
+    /// Authoritative expiry when present. Otherwise the configured TTL is
+    /// measured from `observed_at_unix_secs`. The binding expires at equality.
     pub expires_at_unix_secs: Option<u64>,
 }
 
@@ -89,6 +91,8 @@ pub trait UpstreamAffinityStore: Send + Sync + 'static {
         ttl_secs: u64,
     ) -> StorageResult<Vec<UpstreamAffinityBinding>>;
 
+    /// A refresh of a live binding retains the latest explicit expiry, even
+    /// when the new observation does not carry an expiry.
     async fn bind_upstream_affinities(
         &self,
         bindings: &[UpstreamAffinityBinding],

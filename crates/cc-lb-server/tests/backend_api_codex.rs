@@ -1627,7 +1627,7 @@ async fn backend_codex_hangup_never_routes_to_api_key_owner() {
 }
 
 #[tokio::test]
-async fn backend_codex_disabled_reasoning_owner_strips_and_fails_over_within_oauth_pool() {
+async fn backend_codex_disabled_oauth_owner_fails_over_with_encrypted_state() {
     use axum::{
         Json, Router,
         body::{Body, to_bytes},
@@ -1905,8 +1905,8 @@ async fn backend_codex_disabled_reasoning_owner_strips_and_fails_over_within_oau
         assert_eq!(rec[0].0, "acct-a");
     }
 
-    // Enable B and disable A -> Turn 2 with A's encrypted reasoning + tool call/output
-    // strips only `reasoning` upfront, preserves Codex tool continuation fields, and fails over to B.
+    // Disable A and verify B receives both the encrypted reasoning and the
+    // tool continuation in a single attempt.
     set_enabled(id_b.clone(), true).await;
     set_enabled(id_a.clone(), false).await;
 
@@ -1960,48 +1960,61 @@ async fn backend_codex_disabled_reasoning_owner_strips_and_fails_over_within_oau
         assert_eq!(rec[1].1["prompt_cache_key"], "codex-tool-thread");
         assert_eq!(rec[1].1["tools"], tools);
         let forwarded_input = rec[1].1["input"].as_array().unwrap();
-        assert_eq!(forwarded_input.len(), 3);
-        assert_eq!(forwarded_input[0]["type"], "function_call");
-        assert_eq!(forwarded_input[1]["type"], "function_call_output");
-        assert_eq!(forwarded_input[2]["content"], "turn 2");
+        assert_eq!(forwarded_input.len(), 4);
+        assert_eq!(forwarded_input[0]["type"], "reasoning");
+        assert_eq!(
+            forwarded_input[0]["encrypted_content"],
+            "gAAAAAB_owned_acct-a_0"
+        );
+        assert_eq!(forwarded_input[1]["type"], "function_call");
+        assert_eq!(forwarded_input[2]["type"], "function_call_output");
+        assert_eq!(forwarded_input[3]["content"], "turn 2");
         assert_eq!(rec[1].1["include"], json!(["reasoning.encrypted_content"]));
     }
 
-    // Adding a non-strippable `compaction` item stays fail-closed with 409.
-    let compaction_conflict = client
+    // An OAuth peer can also accept a replay carrying compaction, which the
+    // proxy must never strip.
+    let compacted_history = json!({
+        "model": "gpt-5.4",
+        "stream": true,
+        "store": false,
+        "include": ["reasoning.encrypted_content"],
+        "input": [
+            {
+                "type": "reasoning",
+                "id": "rs_0",
+                "summary": [],
+                "encrypted_content": "gAAAAAB_owned_acct-a_0"
+            },
+            {
+                "type": "compaction",
+                "id": "cmp_1",
+                "encrypted_content": "gAAAAAB_cmp_unknown"
+            }
+        ]
+    });
+    let compaction_response = client
         .post(format!(
             "http://{}/openai/backend-api/codex/responses",
             server.proxy_addr
         ))
         .bearer_auth(key)
-        .json(&json!({
-            "model": "gpt-5.4",
-            "stream": true,
-            "store": false,
-            "include": ["reasoning.encrypted_content"],
-            "input": [
-                {
-                    "type": "reasoning",
-                    "id": "rs_0",
-                    "summary": [],
-                    "encrypted_content": "gAAAAAB_owned_acct-a_0"
-                },
-                {
-                    "type": "compaction",
-                    "id": "cmp_1",
-                    "encrypted_content": "gAAAAAB_cmp_unknown"
-                }
-            ]
-        }))
+        .json(&compacted_history)
         .send()
         .await
         .unwrap();
-    assert_eq!(compaction_conflict.status(), 409);
-    let compaction_body: serde_json::Value = compaction_conflict.json().await.unwrap();
-    assert_eq!(
-        compaction_body["error"]["code"],
-        "upstream_affinity_unavailable"
+    assert_eq!(compaction_response.status(), 200);
+    let compaction_sse = compaction_response.text().await.unwrap();
+    assert!(
+        compaction_sse.contains("gAAAAAB_owned_acct-b_2"),
+        "{compaction_sse}"
     );
+    {
+        let rec = capture.recorded.lock().unwrap();
+        assert_eq!(rec.len(), 3, "the accepting peer needs only one attempt");
+        assert_eq!(rec[2].0, "acct-b");
+        assert_eq!(rec[2].1, compacted_history);
+    }
 
     // Disabling B leaves only api-key-c enabled; codex_backend must fail closed with 409.
     set_enabled(id_b, false).await;
@@ -2035,10 +2048,10 @@ async fn backend_codex_disabled_reasoning_owner_strips_and_fails_over_within_oau
         no_oauth_body["error"]["code"],
         "upstream_affinity_unavailable"
     );
-    assert_eq!(capture.recorded.lock().unwrap().len(), 2);
+    assert_eq!(capture.recorded.lock().unwrap().len(), 3);
 
-    // Confirm durable request_events_v1 captures the upstream switch (A -> B),
-    // cache_read_input_tokens drop on failover (64 -> 0), and fail-closed 409 outcomes.
+    // Confirm the upstream switch, the change in reported cache reads, and
+    // the affinity error when no OAuth upstream remains.
     use sqlx::{Row, sqlite::SqlitePoolOptions};
     use std::time::Duration;
     let pool = SqlitePoolOptions::new()
@@ -2077,12 +2090,14 @@ async fn backend_codex_disabled_reasoning_owner_strips_and_fails_over_within_oau
                         == Some("oauth-fallback-b")
                 })
                 .collect();
-            assert_eq!(ok_b.len(), 1, "expected 1 row for oauth-fallback-b");
-            assert_eq!(ok_b[0].get::<Option<i64>, _>("list_status"), Some(200));
-            assert_eq!(
-                ok_b[0].get::<Option<i64>, _>("cache_read_input_tokens"),
-                Some(0)
-            );
+            assert_eq!(ok_b.len(), 2, "two turns completed on oauth-fallback-b");
+            for row in ok_b {
+                assert_eq!(row.get::<Option<i64>, _>("list_status"), Some(200));
+                assert_eq!(
+                    row.get::<Option<i64>, _>("cache_read_input_tokens"),
+                    Some(0)
+                );
+            }
 
             let conflicts = rows
                 .iter()
@@ -2092,7 +2107,10 @@ async fn backend_codex_disabled_reasoning_owner_strips_and_fails_over_within_oau
                             == Some("upstream_affinity_unavailable")
                 })
                 .count();
-            assert_eq!(conflicts, 2, "expected 2 affinity 409 conflict rows");
+            assert_eq!(
+                conflicts, 1,
+                "only the turn without an OAuth peer should fail"
+            );
             break;
         }
         assert!(

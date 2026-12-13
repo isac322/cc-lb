@@ -544,6 +544,97 @@ async fn xai_external_resources_pre_availability_single_owner_and_conflict() {
 }
 
 #[tokio::test]
+async fn xai_media_file_references_require_one_eligible_upstream() {
+    let cli = ScriptedUpstream::new(1, "xai-cli", UpstreamKind::XaiOauth, None);
+    let owner = ScriptedUpstream::new(2, "xai-owner", UpstreamKind::XaiApiKey, None);
+    let other = ScriptedUpstream::new(
+        3,
+        "xai-other",
+        UpstreamKind::XaiApiKey,
+        Some("https://us-east-1.api.x.ai/"),
+    );
+    let (ambiguous, ambiguous_dispatch) =
+        build_lifecycle(vec![cli.clone(), owner.clone(), other], None, None, None);
+    let (pinned, pinned_dispatch) = build_lifecycle(vec![cli.clone(), owner], None, None, None);
+    let (unavailable, unavailable_dispatch) = build_lifecycle(vec![cli], None, None, None);
+
+    let mut expected = Vec::new();
+    for (path, model, fields) in [
+        (
+            "/v1/images/edits",
+            "grok-imagine-image",
+            json!({"image": {"file_id": "file_image"}}),
+        ),
+        (
+            "/v1/images/edits",
+            "grok-imagine-image",
+            json!({"images": [{"url": "https://example.com/image.png"}, {"file_id": "file_image"}]}),
+        ),
+        (
+            "/v1/videos/generations",
+            "grok-imagine-video-1.5",
+            json!({"image": {"file_id": "file_first_frame"}}),
+        ),
+        (
+            "/v1/videos/generations",
+            "grok-imagine-video-1.5",
+            json!({"reference_images": [{"file_id": "file_reference"}]}),
+        ),
+        (
+            "/v1/videos/generations",
+            "grok-imagine-video-1.5",
+            json!({"last_frame": {"file_id": "file_last_frame"}}),
+        ),
+        (
+            "/v1/videos/generations",
+            "grok-imagine-video-1.5",
+            json!({"keyframes": [{"timestamp_s": 2, "image": {"file_id": "file_mid_frame"}}]}),
+        ),
+    ] {
+        let mut body = fields;
+        body["model"] = json!(model);
+        body["prompt"] = json!("A paper boat");
+        for (lifecycle, expected_status) in [
+            (&ambiguous, StatusCode::CONFLICT),
+            (&pinned, StatusCode::OK),
+            (&unavailable, StatusCode::SERVICE_UNAVAILABLE),
+        ] {
+            let (status, result) = send_xai(lifecycle, "POST", path, body.clone()).await;
+            assert_eq!(status, expected_status, "{path}: {body}: {result}");
+        }
+        expected.push((
+            "api.x.ai".to_owned(),
+            path.to_owned(),
+            Bytes::from(body.to_string()),
+        ));
+    }
+    assert!(ambiguous_dispatch.calls().is_empty());
+    assert!(unavailable_dispatch.calls().is_empty());
+    assert_eq!(pinned_dispatch.calls(), expected);
+
+    for (path, body) in [
+        (
+            "/v1/images/edits",
+            json!({"model": "grok-imagine-image", "prompt": "A paper boat", "image": {"url": "https://example.com/image.png"}}),
+        ),
+        (
+            "/v1/videos/generations",
+            json!({"model": "grok-imagine-video-1.5", "prompt": "A paper boat", "image": {"url": "https://example.com/image.png"}}),
+        ),
+    ] {
+        let (status, result) = send_xai(&unavailable, "POST", path, body).await;
+        assert_eq!(status, StatusCode::OK, "{path}: {result}");
+    }
+    let url_input_calls = unavailable_dispatch.calls();
+    assert_eq!(url_input_calls.len(), 2);
+    assert!(
+        url_input_calls
+            .iter()
+            .all(|(host, _, _)| host == "cli-chat-proxy.grok.com")
+    );
+}
+
+#[tokio::test]
 async fn xai_external_resources_honors_existing_previous_response_id_owner() {
     let store = Arc::new(InMemoryAffinityStore::default());
     let key = UpstreamAffinityKey {

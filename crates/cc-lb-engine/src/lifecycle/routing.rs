@@ -687,6 +687,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         failed: &RoutedUpstream<'_>,
         ctx: &RequestContext,
         reason: FailoverReason,
+        reasoning_pool: OpenaiReasoningPool,
     ) -> Option<RoutedUpstream<'v>> {
         if !self.enabled
             || self.upstream_attempts >= MAX_UPSTREAM_ATTEMPTS
@@ -709,7 +710,10 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                 Some(self.cache_bundles),
                 &*lifecycle.clock,
             );
-        candidates.retain(|candidate| !self.excluded.contains(&candidate.upstream_id));
+        candidates.retain(|candidate| {
+            !self.excluded.contains(&candidate.upstream_id)
+                && reasoning_pool.contains(candidate.kind == CandidateUpstreamKind::OpenaiOauth)
+        });
         if ctx.codex_backend {
             candidates
                 .retain(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth);

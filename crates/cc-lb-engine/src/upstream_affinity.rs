@@ -73,9 +73,8 @@ pub(crate) fn request_observes_response_affinity(
         }
         // Every Responses call yields a response id that a later request may
         // chain through `previous_response_id`. Codex-style stateless chains
-        // send `store: false` and still pin the follow-up to the owning
-        // account (encrypted reasoning items are account-scoped), so the id
-        // is observed regardless of `store`.
+        // send `store: false`; their response IDs and encrypted history can
+        // both establish affinity, so observe them regardless of `store`.
         ProviderCapability::OpenaiResponses
         | ProviderCapability::OpenaiResponsesCompact
         | ProviderCapability::XaiResponses
@@ -129,6 +128,15 @@ pub(crate) fn extract_request_affinity_keys_with_scope(
         }
         ProviderCapability::GeminiGenerateContent | ProviderCapability::GeminiCountTokens => {
             extract_gemini_cached_content(value, &mut collector)?;
+        }
+        ProviderCapability::GeminiOpenaiChatCompletions => {
+            collector.reference(
+                UpstreamAffinityKind::GeminiCachedContent,
+                value
+                    .get("extra_body")
+                    .and_then(|extra| extra.get("google"))
+                    .and_then(|google| google.get("cached_content")),
+            )?;
         }
         _ => {}
     }
@@ -208,12 +216,20 @@ pub(crate) fn path_affinity_key(
     })
 }
 
+#[derive(Debug, Default, Eq, PartialEq)]
+pub(crate) struct ResponseAffinityKeys {
+    pub(crate) keys: Vec<UpstreamAffinityKey>,
+    /// Digest of the root response ID, not encrypted reasoning or compaction.
+    /// The request's effective `store` policy must also allow storage.
+    pub(crate) stored_response_id: Option<[u8; 32]>,
+}
+
 /// Extracts the provider-owned state a buffered successful response creates.
 pub(crate) fn extract_response_affinity_keys(
     capability: ProviderCapability,
     value: &Value,
     principal_id: &str,
-) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
+) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
     let mut collector = KeyCollector::new(capability, principal_id);
     match capability {
         ProviderCapability::AnthropicMessages => collector.anthropic_message(value)?,
@@ -242,7 +258,7 @@ pub(crate) fn extract_response_affinity_keys(
         }
         _ => {}
     }
-    Ok(collector.keys)
+    Ok(collector.into_response_keys())
 }
 
 pub(crate) fn extract_websocket_response_affinity_keys(
@@ -251,12 +267,12 @@ pub(crate) fn extract_websocket_response_affinity_keys(
     output_item: Option<&Value>,
     principal_id: &str,
     response_scope: OpenaiResponseReferenceScope,
-) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
+) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
     let mut collector = KeyCollector::new(capability, principal_id);
     collector.response_scope = response_scope;
     collector.openai_response(response)?;
     collector.openai_reasoning_tree(output_item)?;
-    Ok(collector.keys)
+    Ok(collector.into_response_keys())
 }
 
 /// CachedContent output timestamps are RFC 3339, with optional fractional seconds.
@@ -276,7 +292,7 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
     capability: ProviderCapability,
     event: &ParsedSseEvent<'_>,
     principal_id: &str,
-) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
+) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
     if !matches!(
         capability,
         ProviderCapability::AnthropicMessages
@@ -285,13 +301,13 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
             | ProviderCapability::XaiResponses
             | ProviderCapability::XaiResponsesCompact
     ) {
-        return Ok(Vec::new());
+        return Ok(ResponseAffinityKeys::default());
     }
     let Some(value) = event
         .value()
         .map_err(|_| UpstreamAffinityExtractionError::InvalidSseData)?
     else {
-        return Ok(Vec::new());
+        return Ok(ResponseAffinityKeys::default());
     };
     let mut collector = KeyCollector::new(capability, principal_id);
     match (capability, event.event_type()) {
@@ -325,7 +341,7 @@ pub(crate) fn extract_response_affinity_keys_from_sse_event(
         }
         _ => {}
     }
-    Ok(collector.keys)
+    Ok(collector.into_response_keys())
 }
 
 /// Deduplicates SHA-256 digests per kind and enforces the per-request key cap.
@@ -335,6 +351,7 @@ struct KeyCollector<'a> {
     seen: HashSet<(UpstreamAffinityKind, [u8; 32])>,
     keys: Vec<UpstreamAffinityKey>,
     response_scope: OpenaiResponseReferenceScope,
+    stored_response_id: Option<[u8; 32]>,
 }
 
 fn extract_gemini_cached_content(
@@ -361,6 +378,14 @@ impl<'a> KeyCollector<'a> {
             seen: HashSet::new(),
             keys: Vec::new(),
             response_scope: OpenaiResponseReferenceScope::Durable,
+            stored_response_id: None,
+        }
+    }
+
+    fn into_response_keys(self) -> ResponseAffinityKeys {
+        ResponseAffinityKeys {
+            keys: self.keys,
+            stored_response_id: self.stored_response_id,
         }
     }
 
@@ -372,7 +397,14 @@ impl<'a> KeyCollector<'a> {
         if value.is_empty() {
             return Ok(());
         }
-        let digest: [u8; 32] = Sha256::digest(value.as_bytes()).into();
+        self.push_digest(kind, Sha256::digest(value.as_bytes()).into())
+    }
+
+    fn push_digest(
+        &mut self,
+        kind: UpstreamAffinityKind,
+        digest: [u8; 32],
+    ) -> Result<(), UpstreamAffinityExtractionError> {
         if self.seen.insert((kind, digest)) {
             if self.keys.len() == MAX_UPSTREAM_AFFINITY_KEYS_PER_REQUEST {
                 return Err(UpstreamAffinityExtractionError::TooManyKeys);
@@ -413,7 +445,15 @@ impl<'a> KeyCollector<'a> {
         let Some(object) = response.as_object() else {
             return Ok(());
         };
-        self.openai_response_reference(object.get("id"))?;
+        if self.response_scope == OpenaiResponseReferenceScope::Durable
+            && let Some(id) = reference_id(object.get("id")).filter(|id| !id.is_empty())
+        {
+            let digest = Sha256::digest(id.as_bytes()).into();
+            self.push_digest(UpstreamAffinityKind::OpenaiResponseId, digest)?;
+            if object.get("store").and_then(Value::as_bool) != Some(false) {
+                self.stored_response_id = Some(digest);
+            }
+        }
         self.reference(
             UpstreamAffinityKind::OpenaiConversationId,
             object.get("conversation"),
@@ -809,6 +849,82 @@ pub(crate) fn is_openai_reasoning_owner_failover_eligible(
     !openai_responses_has_account_owned_reference(value)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum OpenaiReasoningFailover {
+    Strip,
+    PreferOauth,
+    OauthOnly,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum OpenaiReasoningPool {
+    Any,
+    Oauth,
+    NonOauth,
+}
+
+impl OpenaiReasoningPool {
+    pub(crate) fn contains(self, is_oauth: bool) -> bool {
+        match self {
+            Self::Any => true,
+            Self::Oauth => is_oauth,
+            Self::NonOauth => !is_oauth,
+        }
+    }
+}
+
+impl OpenaiReasoningFailover {
+    pub(crate) fn preserves_on_oauth(self) -> bool {
+        self != Self::Strip
+    }
+
+    pub(crate) fn stripped_pool(self) -> Option<OpenaiReasoningPool> {
+        match self {
+            Self::Strip => Some(OpenaiReasoningPool::Any),
+            Self::PreferOauth => Some(OpenaiReasoningPool::NonOauth),
+            Self::OauthOnly => None,
+        }
+    }
+}
+
+/// OAuth subscriptions can replay encrypted state verbatim. Compaction has
+/// no safe stripped form. Stored turns and other owners keep the legacy
+/// reasoning-only policy.
+pub(crate) fn openai_reasoning_owner_failover_mode(
+    capability: ProviderCapability,
+    value: &Value,
+    owners_are_oauth: bool,
+) -> Option<OpenaiReasoningFailover> {
+    if !is_openai_responses_affinity_capability(capability) {
+        return None;
+    }
+    if !owners_are_oauth || value.get("store").and_then(Value::as_bool) == Some(true) {
+        return is_openai_reasoning_owner_failover_eligible(capability, value)
+            .then_some(OpenaiReasoningFailover::Strip);
+    }
+    let object = value.as_object()?;
+    if reference_id(object.get("previous_response_id")).is_some()
+        || reference_id(object.get("conversation")).is_some()
+        || openai_responses_has_account_owned_reference(value)
+    {
+        return None;
+    }
+    let input @ Value::Array(_) = object.get("input")? else {
+        return None;
+    };
+    let mut mode = None;
+    let _ = walk_openai_reasoning_items(input, &mut |item_type, _| {
+        if item_type == "reasoning" {
+            mode = Some(OpenaiReasoningFailover::PreferOauth);
+            ControlFlow::Continue(())
+        } else {
+            mode = Some(OpenaiReasoningFailover::OauthOnly);
+            ControlFlow::Break(())
+        }
+    });
+    mode
+}
+
 pub(crate) fn input_has_compaction_item(value: &Value) -> bool {
     match value {
         Value::Array(items) => items.iter().any(input_has_compaction_item),
@@ -903,20 +1019,17 @@ pub(crate) fn collect_openai_pending_reasoning_digests(
     matched
 }
 
-/// Returns SHA-256 digests of `reasoning.encrypted_content` items in `value`
-/// ordered by their last occurrence within `input`.
-pub(crate) fn openai_reasoning_digests_by_last_occurrence(value: &Value) -> Vec<[u8; 32]> {
+/// Returns digests of encrypted reasoning and compaction ordered by their last occurrence.
+pub(crate) fn openai_encrypted_state_digests_by_last_occurrence(value: &Value) -> Vec<[u8; 32]> {
     let Some(input) = value.get("input").filter(|v| v.is_array()) else {
         return Vec::new();
     };
     let mut last_pos_by_digest: HashMap<[u8; 32], usize> = HashMap::new();
     let mut ordinal = 0_usize;
-    let _ = walk_openai_reasoning_items(input, &mut |item_type, encrypted_content| {
-        if item_type == "reasoning" {
-            let digest: [u8; 32] = Sha256::digest(encrypted_content.as_bytes()).into();
-            last_pos_by_digest.insert(digest, ordinal);
-            ordinal += 1;
-        }
+    let _ = walk_openai_reasoning_items(input, &mut |_, encrypted_content| {
+        let digest: [u8; 32] = Sha256::digest(encrypted_content.as_bytes()).into();
+        last_pos_by_digest.insert(digest, ordinal);
+        ordinal += 1;
         ControlFlow::<()>::Continue(())
     });
     let mut ordered: Vec<([u8; 32], usize)> = last_pos_by_digest.into_iter().collect();
@@ -965,7 +1078,23 @@ pub(crate) fn strip_openai_reasoning_encrypted_items(
     only_digests: Option<&HashSet<[u8; 32]>>,
 ) -> Option<Value> {
     let input = value.get("input")?;
-    if !input.is_array() {
+    // A compaction-only replay can receive invalid_encrypted_content too.
+    // Don't copy its ciphertext when there is no reasoning item to remove.
+    if !input.is_array()
+        || !walk_openai_reasoning_items(input, &mut |kind, encrypted_content| {
+            if kind == "reasoning"
+                && only_digests.is_none_or(|digests| {
+                    let digest: [u8; 32] = Sha256::digest(encrypted_content.as_bytes()).into();
+                    digests.contains(&digest)
+                })
+            {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
+            }
+        })
+        .is_break()
+    {
         return None;
     }
     let mut cloned = value.clone();
@@ -1054,6 +1183,7 @@ mod tests {
             event,
             principal_id,
         )
+        .map(|response| response.keys)
     }
 
     #[test]
@@ -1113,7 +1243,7 @@ mod tests {
             principal,
         )
         .expect("extracts xAI video request_id");
-        assert_eq!(video_resp, vec![video_key]);
+        assert_eq!(video_resp.keys, vec![video_key]);
         assert!(request_observes_response_affinity(
             ProviderCapability::XaiVideos,
             &serde_json::json!({"model": "grok-imagine-video"}),
@@ -1206,7 +1336,8 @@ mod tests {
             &response,
             "principal",
         )
-        .expect("compact response affinity");
+        .expect("compact response affinity")
+        .keys;
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].kind, UpstreamAffinityKind::OpenaiResponseId);
         assert!(request_observes_response_affinity(
@@ -1379,7 +1510,7 @@ mod tests {
         )
         .expect("extracts");
         assert_eq!(
-            kinds_and_digests(&stored),
+            kinds_and_digests(&stored.keys),
             HashSet::from([
                 (UpstreamAffinityKind::OpenaiResponseId, digest("resp_2")),
                 (UpstreamAffinityKind::OpenaiConversationId, digest("conv_2")),
@@ -1389,6 +1520,7 @@ mod tests {
                 ),
             ])
         );
+        assert_eq!(stored.stored_response_id, Some(digest("resp_2")));
         let unstored = extract_response_affinity_keys(
             ProviderCapability::OpenaiResponses,
             &serde_json::json!({"id": "resp_3", "object": "response", "store": false}),
@@ -1396,9 +1528,10 @@ mod tests {
         )
         .expect("extracts");
         assert_eq!(
-            kinds_and_digests(&unstored),
+            kinds_and_digests(&unstored.keys),
             HashSet::from([(UpstreamAffinityKind::OpenaiResponseId, digest("resp_3"))])
         );
+        assert_eq!(unstored.stored_response_id, None);
         assert!(request_observes_response_affinity(
             ProviderCapability::OpenaiResponses,
             &serde_json::json!({"store": false, "previous_response_id": "resp_2"}),
@@ -1418,9 +1551,10 @@ mod tests {
         )
         .expect("extracts");
         assert_eq!(
-            kinds_and_digests(&keys),
+            kinds_and_digests(&keys.keys),
             HashSet::from([(UpstreamAffinityKind::OpenaiResponseId, digest("resp_sse"))])
         );
+        assert_eq!(keys.stored_response_id, Some(digest("resp_sse")));
         let reasoning = crate::usage_parser::parse_sse_event(
             b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"opaque-sse-reasoning\"}}\n\n",
         );
@@ -1431,12 +1565,13 @@ mod tests {
         )
         .expect("extracts");
         assert_eq!(
-            kinds_and_digests(&keys),
+            kinds_and_digests(&keys.keys),
             HashSet::from([(
                 UpstreamAffinityKind::OpenaiResponseId,
                 digest("opaque-sse-reasoning")
             )])
         );
+        assert_eq!(keys.stored_response_id, None);
         let delta = crate::usage_parser::parse_sse_event(
             b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hi\"}\n\n",
         );
@@ -1447,6 +1582,38 @@ mod tests {
                 "principal-openai",
             )
             .expect("extracts")
+            .keys
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn extracts_gemini_openai_chat_cache_as_native_affinity_key() {
+        let native = extract_request_affinity_keys(
+            ProviderCapability::GeminiGenerateContent,
+            &serde_json::json!({"cachedContent": "cachedContents/abc"}),
+            "principal-gemini",
+        )
+        .expect("extracts native cache key");
+        let compat = |body: Value| {
+            extract_request_affinity_keys(
+                ProviderCapability::GeminiOpenaiChatCompletions,
+                &body,
+                "principal-gemini",
+            )
+            .expect("extracts compatibility cache keys")
+        };
+        assert_eq!(
+            compat(serde_json::json!({
+                "extra_body": {"google": {"cached_content": "cachedContents/abc"}}
+            })),
+            native
+        );
+        assert!(
+            compat(serde_json::json!({
+                "cachedContent": "cachedContents/abc",
+                "extra_body": {"cached_content": "cachedContents/abc", "google": {"cached_content": ""}}
+            }))
             .is_empty()
         );
     }
@@ -1488,6 +1655,7 @@ mod tests {
                 "principal-gemini",
             )
             .expect("extracts")
+            .keys
             .is_empty()
         );
     }
@@ -1502,7 +1670,8 @@ mod tests {
             }),
             "principal-vertex",
         )
-        .expect("extracts client-visible cache name");
+        .expect("extracts client-visible cache name")
+        .keys;
         assert_eq!(
             kinds_and_digests(&keys),
             HashSet::from([(
@@ -1725,7 +1894,8 @@ mod tests {
             &response,
             "principal-gemini",
         )
-        .expect("canonical cached content response");
+        .expect("canonical cached content response")
+        .keys;
         assert_eq!(keys.len(), 1);
         assert_eq!(keys[0].kind, UpstreamAffinityKind::GeminiCachedContent);
         assert_eq!(keys[0].value_sha256, digest("cachedContents/abc"));

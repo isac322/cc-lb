@@ -67,7 +67,7 @@ enum ResponseSpec {
 struct RecordingDispatch {
     responses: Mutex<VecDeque<ResponseSpec>>,
     urls: Mutex<Vec<String>>,
-    captured: Mutex<Vec<(String, Value)>>,
+    captured: Mutex<Vec<(String, Bytes)>>,
 }
 
 impl RecordingDispatch {
@@ -91,6 +91,17 @@ impl RecordingDispatch {
         self.captured
             .lock()
             .expect("captured requests lock")
+            .iter()
+            .map(|(url, body)| {
+                let parsed = serde_json::from_slice(body).unwrap_or_else(|_| json!({"raw": true}));
+                (url.clone(), parsed)
+            })
+            .collect()
+    }
+
+    fn captured_body(&self, attempt: usize) -> Bytes {
+        self.captured.lock().expect("captured requests lock")[attempt]
+            .1
             .clone()
     }
 }
@@ -99,8 +110,6 @@ impl RecordingDispatch {
 impl UpstreamDispatch for RecordingDispatch {
     async fn dispatch(&self, request: SignedRequest) -> Result<Response<Body>, DispatchError> {
         let url = request.url().to_string();
-        let parsed: Value =
-            serde_json::from_slice(request.body()).unwrap_or_else(|_| json!({"raw": true}));
         self.urls
             .lock()
             .expect("dispatch URL lock")
@@ -108,7 +117,7 @@ impl UpstreamDispatch for RecordingDispatch {
         self.captured
             .lock()
             .expect("captured requests lock")
-            .push((url, parsed));
+            .push((url, request.body().clone()));
         let response = self
             .responses
             .lock()
@@ -312,13 +321,12 @@ impl MemoryAffinityStore {
 }
 
 fn binding_is_active(binding: &UpstreamAffinityBinding, now_unix_secs: u64, ttl_secs: u64) -> bool {
-    let retained = now_unix_secs
-        .checked_sub(ttl_secs)
-        .is_none_or(|cutoff| binding.observed_at_unix_secs > cutoff);
-    retained
-        && binding
-            .expires_at_unix_secs
-            .is_none_or(|expires_at| expires_at > now_unix_secs)
+    match binding.expires_at_unix_secs {
+        Some(expires_at) => expires_at > now_unix_secs,
+        None => now_unix_secs
+            .checked_sub(ttl_secs)
+            .is_none_or(|cutoff| binding.observed_at_unix_secs > cutoff),
+    }
 }
 
 #[async_trait]
@@ -411,11 +419,9 @@ impl UpstreamAffinityStore for MemoryAffinityStore {
                     existing.observed_at_unix_secs = existing
                         .observed_at_unix_secs
                         .max(binding.observed_at_unix_secs);
-                    existing.expires_at_unix_secs =
-                        match (existing.expires_at_unix_secs, binding.expires_at_unix_secs) {
-                            (Some(existing), Some(incoming)) => Some(existing.max(incoming)),
-                            _ => None,
-                        };
+                    existing.expires_at_unix_secs = existing
+                        .expires_at_unix_secs
+                        .max(binding.expires_at_unix_secs);
                 }
             }
         }
@@ -431,7 +437,19 @@ impl UpstreamAffinityStore for MemoryAffinityStore {
                 });
             }
         }
-        bindings.extend(prepared);
+        for (key, mut binding) in prepared {
+            if let Some(existing) = bindings.get(&key)
+                && binding_is_active(existing, now_unix_secs, ttl_secs)
+            {
+                binding.observed_at_unix_secs = binding
+                    .observed_at_unix_secs
+                    .max(existing.observed_at_unix_secs);
+                binding.expires_at_unix_secs = binding
+                    .expires_at_unix_secs
+                    .max(existing.expires_at_unix_secs);
+            }
+            bindings.insert(key, binding);
+        }
         Ok(())
     }
 
@@ -531,10 +549,17 @@ async fn xai_responses_stream_learns_separate_affinity_and_never_fails_over_on_p
             },
         })
     ));
-    let learn = lifecycle(
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let config = LifecycleConfig {
+        upstream_affinity_ttl: Duration::from_secs(45 * 86_400),
+        ..LifecycleConfig::default()
+    };
+    let learn = lifecycle_with_config_and_clock(
         vec![xai_record(xai_owner, "xai-owner")],
         RecordingDispatch::with_response(ResponseSpec::Sse(frame.clone())),
         Some(store.clone()),
+        config.clone(),
+        clock.clone(),
     );
     let xai_request = |body| provider_request(cc_lb_domain::Provider::Xai, "/v1/responses", body);
     let result = handle_authenticated(
@@ -553,12 +578,28 @@ async fn xai_responses_stream_learns_separate_affinity_and_never_fails_over_on_p
     xai_key.provider = "xai".to_owned();
     assert_eq!(store.upstream_for(&openai_key), Some(openai_owner));
     assert_eq!(store.upstream_for(&xai_key), Some(xai_owner));
+    let bindings = store
+        .resolve_upstream_affinities(
+            std::slice::from_ref(&xai_key),
+            TEST_NOW_UNIX_SECS,
+            config.upstream_affinity_ttl.as_secs(),
+        )
+        .await
+        .expect("resolve stored xAI response ID");
+    assert_eq!(
+        bindings
+            .first()
+            .and_then(|binding| binding.expires_at_unix_secs),
+        Some(TEST_NOW_UNIX_SECS + 45 * 86_400),
+        "the provider retention floor cannot shorten an operator TTL"
+    );
 
+    clock.advance_secs(35 * 86_400);
     let dispatch = RecordingDispatch::with_response(ResponseSpec::Status(
         StatusCode::TOO_MANY_REQUESTS,
         json!({"error":"Rate limit exceeded"}),
     ));
-    let pinned = lifecycle(
+    let pinned = lifecycle_with_config_and_clock(
         vec![
             xai_record(Uuid::from_u128(10), "xai-other"),
             xai_record(xai_owner, "xai-owner"),
@@ -566,6 +607,8 @@ async fn xai_responses_stream_learns_separate_affinity_and_never_fails_over_on_p
         ],
         dispatch.clone(),
         Some(store),
+        config,
+        clock,
     );
     let request = json!({"model":"grok-model","previous_response_id":shared_id,"input":"next"});
     let response = handle_authenticated(&pinned, xai_request(request.clone()))
@@ -804,6 +847,132 @@ fn lifecycle_default_affinity_ttl_matches_config_default() {
         LifecycleConfig::default().upstream_affinity_ttl,
         Duration::from_secs(cc_lb_config::UpstreamAffinityConfig::default().ttl_secs())
     );
+}
+
+#[tokio::test]
+async fn provider_state_retention_routes_old_container_but_expires_reasoning() {
+    let owner = Uuid::from_u128(2);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let clock = Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS));
+    let config = LifecycleConfig {
+        upstream_affinity_ttl: Duration::from_secs(7 * 86_400),
+        unknown_openai_reasoning: cc_lb_domain::UnknownOpenaiReasoningPolicy::FailClosed,
+        ..LifecycleConfig::default()
+    };
+    let anthropic_dispatch = RecordingDispatch::with_response(ResponseSpec::Json(json!({
+        "type": "message",
+        "container": {"id": "container-long-lived"},
+        "usage": {"input_tokens": 1, "output_tokens": 1}
+    })));
+    let anthropic = lifecycle_with_config_and_clock(
+        vec![upstream_record(owner, "container-owner", true)],
+        anthropic_dispatch.clone(),
+        Some(store.clone()),
+        config.clone(),
+        clock.clone(),
+    );
+    let messages = |body: Value| messages_request(Bytes::from(body.to_string()));
+    let create = handle_authenticated(
+        &anthropic,
+        messages(json!({"model": "claude-test", "messages": []})),
+    )
+    .await
+    .expect("create container");
+    assert_eq!(create.status(), StatusCode::OK);
+
+    let responses_dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Json(json!({
+            "id": "resp_long_lived",
+            "conversation": {"id": "conv_long_lived"},
+            "output": [{"type": "reasoning", "encrypted_content": "short-lived-reasoning"}]
+        })),
+        ResponseSpec::Json(json!({"id": "resp_stateless", "output": []})),
+    ]);
+    let openai = lifecycle_with_config_and_clock(
+        vec![openai_upstream_record(owner, "responses-owner", true)],
+        responses_dispatch.clone(),
+        Some(store.clone()),
+        config,
+        clock.clone(),
+    );
+    let response = handle_authenticated(
+        &openai,
+        responses_request(json!({"model": "gpt-5", "input": "start"})),
+    )
+    .await
+    .expect("create response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let stateless = handle_authenticated(
+        &openai,
+        responses_request(json!({"model": "gpt-5", "store": false, "input": "start"})),
+    )
+    .await
+    .expect("create a stateless response without an echoed store flag");
+    assert_eq!(stateless.status(), StatusCode::OK);
+    assert_eq!(
+        store.upstream_for(&ws1296_openai_key("resp_stateless")),
+        Some(owner)
+    );
+
+    clock.advance_secs(10 * 86_400);
+    let reused = handle_authenticated(
+        &anthropic,
+        messages(json!({
+            "model": "claude-test",
+            "messages": [],
+            "container": "container-long-lived"
+        })),
+    )
+    .await
+    .expect("reuse container");
+    assert_eq!(reused.status(), StatusCode::OK);
+    assert_eq!(
+        anthropic_dispatch
+            .urls
+            .lock()
+            .expect("dispatch URL lock")
+            .last()
+            .map(String::as_str),
+        Some("http://container-owner.local/v1/messages")
+    );
+
+    let stored_response = ws1296_openai_key("resp_long_lived");
+    let conversation = UpstreamAffinityKey {
+        kind: UpstreamAffinityKind::OpenaiConversationId,
+        ..ws1296_openai_key("conv_long_lived")
+    };
+    let keys = [
+        stored_response.clone(),
+        conversation.clone(),
+        ws1296_openai_key("short-lived-reasoning"),
+        ws1296_openai_key("resp_stateless"),
+    ];
+    let active = store
+        .resolve_upstream_affinities(&keys, TEST_NOW_UNIX_SECS + 10 * 86_400, 7 * 86_400)
+        .await
+        .expect("resolve aged Responses state");
+    assert_eq!(
+        active
+            .into_iter()
+            .map(|binding| (binding.key, binding.expires_at_unix_secs))
+            .collect::<Vec<_>>(),
+        vec![
+            (stored_response, Some(TEST_NOW_UNIX_SECS + 30 * 86_400)),
+            (conversation, Some(TEST_NOW_UNIX_SECS + 30 * 86_400)),
+        ]
+    );
+
+    let expired = handle_authenticated(
+        &openai,
+        responses_request(json!({
+            "model": "gpt-5",
+            "input": [{"type": "reasoning", "encrypted_content": "short-lived-reasoning"}]
+        })),
+    )
+    .await
+    .expect("handle expired reasoning");
+    assert_eq!(expired.status(), StatusCode::CONFLICT);
+    assert_eq!(responses_dispatch.call_count(), 2);
 }
 
 #[tokio::test]
@@ -2390,6 +2559,98 @@ fn gzip_without_trailer(body: &Bytes) -> Bytes {
 }
 
 #[tokio::test]
+async fn gemini_openai_chat_uses_native_cache_binding_and_owner_epoch() {
+    const CACHE: &str = "cachedContents/compat-owner";
+    const CHAT_PATH: &str = "/v1beta/openai/chat/completions";
+    let owner = Uuid::from_u128(21);
+    let other = Uuid::from_u128(22);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Json(json!({"name": CACHE, "expireTime": "2100-01-01T00:00:00Z"})),
+        ResponseSpec::Json(json!({"choices": []})),
+        ResponseSpec::Json(json!({"choices": []})),
+    ]);
+    let owner_record = gemini_upstream_record(owner, "gemini-owner", true);
+    let create = lifecycle(
+        vec![owner_record.clone()],
+        dispatch.clone(),
+        Some(store.clone()),
+    );
+    let proxy = lifecycle(
+        vec![
+            gemini_upstream_record(other, "gemini-other", true),
+            owner_record,
+        ],
+        dispatch.clone(),
+        Some(store.clone()),
+    );
+
+    let chat = json!({
+        "model": "gemini-2.5-flash",
+        "messages": [{"role": "user", "content": "Summarize the cached text"}],
+        "extra_body": {"google": {"cached_content": CACHE}}
+    });
+    let compat = |body| provider_request(cc_lb_domain::Provider::Gemini, CHAT_PATH, body);
+    let native = provider_request(
+        cc_lb_domain::Provider::Gemini,
+        "/v1beta/models/gemini-2.5-flash:generateContent",
+        json!({"cachedContent": CACHE, "contents": [{"parts": [{"text": "Summarize"}]}]}),
+    );
+    let native_unbound = handle_authenticated(&proxy, native).await.unwrap();
+    assert_eq!(native_unbound.status(), StatusCode::CONFLICT);
+    let compat_unbound = handle_authenticated(&proxy, compat(chat.clone()))
+        .await
+        .unwrap();
+    assert_eq!(compat_unbound.status(), native_unbound.status());
+    assert_eq!(dispatch.call_count(), 0);
+
+    let create_body = json!({
+        "model": "models/gemini-2.5-flash",
+        "contents": [{"role": "user", "parts": [{"text": "Cached text"}]}]
+    });
+    let created =
+        handle_authenticated(&create, gemini_cached_contents_request(create_body.clone()))
+            .await
+            .unwrap();
+    assert_eq!(created.status(), StatusCode::OK);
+
+    let bound = handle_authenticated(&proxy, compat(chat.clone()))
+        .await
+        .unwrap();
+    assert_eq!(bound.status(), StatusCode::OK);
+    assert_eq!(
+        dispatch.captured_requests(),
+        vec![
+            (
+                "http://gemini-owner.local/v1beta/cachedContents".to_owned(),
+                create_body
+            ),
+            (
+                format!("http://gemini-owner.local{CHAT_PATH}"),
+                chat.clone()
+            ),
+        ]
+    );
+
+    store.set_owner_epoch(owner, 1);
+    let stale = handle_authenticated(&proxy, compat(chat)).await.unwrap();
+    assert_eq!(stale.status(), native_unbound.status());
+    assert_eq!(dispatch.call_count(), 2);
+
+    let uncached = handle_authenticated(
+        &proxy,
+        compat(json!({
+            "model": "gemini-2.5-flash",
+            "messages": [{"role": "user", "content": "hello"}]
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(uncached.status(), StatusCode::OK);
+    assert_eq!(dispatch.call_count(), 3);
+}
+
+#[tokio::test]
 async fn gemini_cached_contents_bind_failure_and_missing_store_fail_closed() {
     let upstream = Uuid::parse_str("00000000-0000-0000-0000-000000000003").unwrap();
     for missing_store in [false, true] {
@@ -3628,6 +3889,88 @@ async fn hybrid_http_multi_upstream_strips_unknown_reasoning_upfront_preserves_i
 }
 
 #[tokio::test]
+async fn oauth_hybrid_unknown_reasoning_binds_verbatim_over_http_and_websocket() {
+    let owner = Uuid::from_u128(0x359501);
+    let peer = Uuid::from_u128(0x359502);
+    let http_cipher = "unknown-oauth-http";
+    let ws_cipher = "unknown-oauth-ws";
+    let store = Arc::new(MemoryAffinityStore::default());
+    let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(json!({
+        "id": "resp_oauth_hybrid_http",
+        "object": "response",
+        "status": "completed",
+        "output": []
+    })));
+    let lc = lifecycle(
+        vec![
+            openai_oauth_upstream_record(owner, "oauth-a", true),
+            openai_oauth_upstream_record(peer, "oauth-b", true),
+        ],
+        dispatch.clone(),
+        Some(store.clone()),
+    );
+    let body = json!({
+        "model": "gpt-5.4",
+        "store": false,
+        "input": [openai_reasoning_input(http_cipher), {"role": "user", "content": "continue"}]
+    });
+    let resp = handle_authenticated(&lc, responses_request(body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = collect_body(resp).await;
+    let captured = dispatch.captured_requests();
+    let [(url, sent)] = captured.as_slice() else {
+        panic!("expected a single upstream attempt")
+    };
+    assert_eq!(sent["input"], body["input"]);
+    let serving = if url.contains("oauth-a.local") {
+        owner
+    } else {
+        assert!(url.contains("oauth-b.local"));
+        peer
+    };
+    assert_eq!(
+        store.upstream_for(&ws1296_openai_key(http_cipher)),
+        Some(serving)
+    );
+
+    let mut gateway = ws1296_gateway(lc).await.with_codex_backend(true);
+    let frame = ws1296_create(None, Some(ws_cipher));
+    let turn = ws1296_admit(&mut gateway, frame.clone())
+        .await
+        .unwrap()
+        .unwrap();
+    let candidate = &turn.candidates[0];
+    let sent = ws_hybrid_send(
+        &mut gateway,
+        &turn,
+        1,
+        candidate.upstream_id,
+        &candidate.upstream_name,
+    )
+    .await;
+    assert_eq!(sent, frame);
+    ws1296_assert_raw_forward(
+        &gateway
+            .provider_message(1, &ws1296_created("resp_oauth_hybrid_ws"))
+            .await
+            .unwrap(),
+    );
+    ws1296_assert_raw_forward(
+        &gateway
+            .provider_message(1, &ws1296_completed("resp_oauth_hybrid_ws", vec![]))
+            .await
+            .unwrap(),
+    );
+    assert_eq!(
+        store.upstream_for(&ws1296_openai_key(ws_cipher)),
+        Some(candidate.upstream_id)
+    );
+    gateway.close();
+}
+
+#[tokio::test]
 async fn hybrid_http_single_upstream_verbatim_binds_and_retries_invalid_encrypted_content_once() {
     let only_upstream = Uuid::parse_str("10000000-0000-0000-0000-000000000011").unwrap();
     let accepted_cipher = "gAAAAABsingle_verbatim_ok";
@@ -3810,7 +4153,7 @@ async fn hybrid_ws_multi_single_and_turn2_mixed_reuse_connection_and_preserve_bo
     let oauth_a = Uuid::parse_str("10000000-0000-0000-0000-000000000031").unwrap();
     let oauth_b = Uuid::parse_str("10000000-0000-0000-0000-000000000032").unwrap();
 
-    // Part A: multi-upstream WS strips upfront, preserves include, and binds nothing.
+    // Part A: an OAuth-only pool sends unknown reasoning verbatim and learns its serving owner.
     let store_a = Arc::new(MemoryAffinityStore::default());
     let mut gw_multi = ws1296_gateway(lifecycle(
         vec![
@@ -3822,16 +4165,12 @@ async fn hybrid_ws_multi_single_and_turn2_mixed_reuse_connection_and_preserve_bo
     ))
     .await;
     let foreign_multi = "gAAAAABws_multi_foreign";
-    let d_multi = ws1296_admit(&mut gw_multi, ws1296_create(None, Some(foreign_multi)))
+    let frame = ws1296_create(None, Some(foreign_multi));
+    let d_multi = ws1296_admit(&mut gw_multi, frame.clone())
         .await
-        .expect("WS multi-upstream strips upfront")
+        .expect("OAuth-only pool accepts unknown reasoning")
         .expect("dispatch queued");
-    let parsed_multi: Value = serde_json::from_slice(&d_multi.frame).unwrap();
-    assert_eq!(parsed_multi["input"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        parsed_multi["include"],
-        json!(["reasoning.encrypted_content"])
-    );
+    assert_eq!(d_multi.frame, frame);
     let routed_multi = d_multi.candidates.first().unwrap().clone();
     ws_hybrid_send(
         &mut gw_multi,
@@ -3855,7 +4194,7 @@ async fn hybrid_ws_multi_single_and_turn2_mixed_reuse_connection_and_preserve_bo
     );
     assert_eq!(
         store_a.upstream_for(&ws1296_openai_key(foreign_multi)),
-        None
+        Some(routed_multi.upstream_id)
     );
     gw_multi.close();
 
@@ -4457,13 +4796,501 @@ async fn hybrid_ws_pending_affinity_binds_clean_incomplete_and_skips_error_incom
     gateway.close();
 }
 
+fn oauth_encrypted_state_fixture(item_type: &str, ciphertext: &str) -> Value {
+    if item_type == "reasoning" {
+        openai_reasoning_input(ciphertext)
+    } else {
+        json!({"type": item_type, "id": "cmp_oauth", "encrypted_content": ciphertext})
+    }
+}
+
+fn codex_wire_request(wire: Bytes) -> Request<Bytes> {
+    let mut request = responses_request(Value::Null);
+    *request.body_mut() = wire;
+    request
+        .extensions_mut()
+        .insert(cc_lb_engine::CodexBackendSurface);
+    request
+}
+
+async fn assert_oauth_hybrid_unknown_http_failover(items: &[(&str, &str)], reject_on_peer: bool) {
+    let upstream_a = Uuid::from_u128(0x359541);
+    let upstream_b = Uuid::from_u128(0x359542);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let mut replies = vec![ResponseSpec::Status(
+        StatusCode::TOO_MANY_REQUESTS,
+        json!({"error": {"code": "rate_limit_exceeded", "message": "quota exhausted"}}),
+    )];
+    if reject_on_peer {
+        replies.push(ResponseSpec::Status(
+            StatusCode::BAD_REQUEST,
+            openai_invalid_encrypted_error(
+                "invalid_encrypted_content",
+                "The encrypted content could not be verified",
+            ),
+        ));
+    }
+    replies.push(ResponseSpec::Sse(Bytes::from_static(
+        b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_peer_accepted\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n",
+    )));
+    let dispatch = RecordingDispatch::with_responses(replies);
+    let lc = lifecycle(
+        vec![
+            openai_oauth_upstream_record(upstream_a, "oauth-a", true),
+            openai_oauth_upstream_record(upstream_b, "oauth-b", true),
+        ],
+        dispatch.clone(),
+        Some(store.clone()),
+    );
+    let user = json!({"role": "user", "content": "continue"});
+    let mut input: Vec<_> = items
+        .iter()
+        .map(|(kind, cipher)| oauth_encrypted_state_fixture(kind, cipher))
+        .collect();
+    input.push(user.clone());
+    let input = Value::Array(input);
+    let wire = Bytes::from(format!(
+        r#"{{ "model": "gpt-5.4", "store": false, "stream": true, "input": {input} }}"#
+    ));
+
+    let res = handle_authenticated(&lc, codex_wire_request(wire.clone()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let _ = collect_body(res).await;
+    let attempts = dispatch.captured_requests();
+    assert_eq!(attempts.len(), if reject_on_peer { 3 } else { 2 });
+    assert_ne!(attempts[0].0, attempts[1].0);
+    assert_eq!(dispatch.captured_body(0), wire);
+    assert_eq!(dispatch.captured_body(1), wire);
+    if reject_on_peer {
+        assert_eq!(attempts[2].0, attempts[1].0);
+        let mut retained: Vec<_> = items
+            .iter()
+            .filter(|(kind, _)| *kind != "reasoning")
+            .map(|(kind, cipher)| oauth_encrypted_state_fixture(kind, cipher))
+            .collect();
+        retained.push(user);
+        assert_eq!(attempts[2].1["input"], Value::Array(retained));
+    }
+    let serving = if attempts[1].0.contains("oauth-a.local") {
+        upstream_a
+    } else {
+        assert!(attempts[1].0.contains("oauth-b.local"));
+        upstream_b
+    };
+    for (kind, cipher) in items {
+        assert_eq!(
+            store.upstream_for(&ws1296_openai_key(cipher)),
+            (!(reject_on_peer && *kind == "reasoning")).then_some(serving),
+            "{kind} binding follows the successful attempt",
+        );
+    }
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_http_reasoning_failover_preserves_bytes() {
+    assert_oauth_hybrid_unknown_http_failover(&[("reasoning", "unknown-reasoning")], false).await;
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_http_compaction_failover_preserves_bytes() {
+    assert_oauth_hybrid_unknown_http_failover(&[("compaction", "unknown-compaction")], false).await;
+    assert_oauth_hybrid_unknown_http_failover(
+        &[
+            ("reasoning", "unknown-reasoning"),
+            ("compaction_summary", "unknown-summary"),
+        ],
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_http_peer_400_retries_reasoning_without_removing_compaction() {
+    assert_oauth_hybrid_unknown_http_failover(
+        &[
+            ("reasoning", "unknown-reasoning"),
+            ("compaction", "unknown-compaction"),
+        ],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_http_mixed_pool_keeps_stripped_api_key_failover() {
+    let oauth = Uuid::from_u128(0x359561);
+    let api = Uuid::from_u128(0x359562);
+    let cipher = "unknown-with-api-key-fallback";
+    let quota = Arc::new(QaSubscriptionQuotaCache::default());
+    quota.set_healthy(oauth);
+    let dispatch = RecordingDispatch::with_responses(vec![
+        ResponseSpec::Status(
+            StatusCode::TOO_MANY_REQUESTS,
+            json!({"error": {"code": "rate_limit_exceeded", "message": "quota exhausted"}}),
+        ),
+        ResponseSpec::Json(json!({
+            "id": "resp_api_accepted",
+            "object": "response",
+            "status": "completed",
+            "output": []
+        })),
+    ]);
+    let store = Arc::new(MemoryAffinityStore::default());
+    let authn = TestAuthn::with_principal_view(TestState::default(), sub_pref_principal_view());
+    let view = DynamicViewBuilder::new(0)
+        .signer_factory(Arc::new(authn.clone()))
+        .principal_view(authn.principal_view.clone())
+        .subscription_quota_cache(quota)
+        .subscription_quota_routing_max_staleness_secs(60)
+        .upstream_records(vec![
+            openai_oauth_upstream_record(oauth, "oauth", true),
+            openai_upstream_record(api, "api", true),
+        ])
+        .build();
+    let lc = Lifecycle::new_with_dynamic_view(
+        authn.authn,
+        Arc::new(DynamicViewHolder::new(view)),
+        dispatch.clone(),
+        LifecycleConfig::default(),
+        Arc::new(TestClock::new_at_secs(TEST_NOW_UNIX_SECS)),
+    )
+    .with_upstream_affinity_store(store.clone());
+    let user = json!({"role": "user", "content": "continue"});
+    let body = json!({
+        "model": "gpt-5.4",
+        "store": false,
+        "input": [openai_reasoning_input(cipher), user]
+    });
+    let res = handle_authenticated(&lc, responses_request(body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let attempts = dispatch.captured_requests();
+    let [oauth_attempt, api_attempt] = attempts.as_slice() else {
+        panic!("expected OAuth attempt followed by API-key fallback")
+    };
+    assert!(oauth_attempt.0.contains("oauth.local"));
+    assert!(api_attempt.0.contains("api.local"));
+    assert_eq!(oauth_attempt.1["input"], body["input"]);
+    assert_eq!(api_attempt.1["input"], json!([user]));
+    assert_eq!(store.upstream_for(&ws1296_openai_key(cipher)), None);
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_compaction_still_rejects_mixed_pool() {
+    let dispatch = Arc::new(RecordingDispatch::default());
+    let lc = lifecycle(
+        vec![
+            openai_oauth_upstream_record(Uuid::from_u128(0x359551), "oauth", true),
+            openai_upstream_record(Uuid::from_u128(0x359552), "api", true),
+        ],
+        dispatch.clone(),
+        Some(Arc::new(MemoryAffinityStore::default())),
+    );
+    let mut body = json!({
+        "model": "gpt-5.4",
+        "store": false,
+        "input": [oauth_encrypted_state_fixture("compaction", "unknown-mixed-compaction")],
+    });
+    let res = handle_authenticated(&lc, responses_request(body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::CONFLICT);
+    assert_eq!(dispatch.call_count(), 0);
+
+    body["type"] = json!("response.create");
+    let mut gw = ws1296_gateway(lc).await;
+    let error = ws1296_admit(&mut gw, Bytes::from(body.to_string()))
+        .await
+        .expect_err("unknown compaction requires an OAuth-only pool");
+    assert_eq!(error.status, 409);
+    assert_eq!(error.code, "upstream_affinity_unavailable");
+    gw.close();
+}
+
+async fn assert_oauth_hybrid_unknown_ws_failover(items: &[(&str, &str)], reject_on_peer: bool) {
+    let store = Arc::new(MemoryAffinityStore::default());
+    let mut gw = ws1296_gateway(lifecycle(
+        vec![
+            openai_oauth_upstream_record(Uuid::from_u128(0x359571), "oauth-a", true),
+            openai_oauth_upstream_record(Uuid::from_u128(0x359572), "oauth-b", true),
+        ],
+        Arc::new(RecordingDispatch::default()),
+        Some(store.clone()),
+    ))
+    .await
+    .with_codex_backend(true);
+    let user = json!({"role": "user", "content": "continue"});
+    let mut input: Vec<_> = items
+        .iter()
+        .map(|(kind, cipher)| oauth_encrypted_state_fixture(kind, cipher))
+        .collect();
+    input.push(user.clone());
+    let input = Value::Array(input);
+    let frame = Bytes::from(format!(
+        r#"{{ "type": "response.create", "model": "gpt-5.4", "store": false, "input": {input} }}"#
+    ));
+
+    let d1 = ws1296_admit(&mut gw, frame.clone()).await.unwrap().unwrap();
+    let first = d1.candidates.first().expect("initial OAuth route");
+    assert_eq!(
+        ws_hybrid_send(&mut gw, &d1, 1, first.upstream_id, &first.upstream_name).await,
+        frame
+    );
+    let result = gw.provider_message(
+        1,
+        &Bytes::from_static(
+            br#"{"type":"error","status":429,"error":{"code":"usage_limit_reached","message":"quota exhausted"}}"#,
+        ),
+    ).await.unwrap();
+    assert!(!result.forward);
+    assert!(result.errors.is_empty());
+    let [d2] = result.dispatches.as_slice() else {
+        panic!("expected one OAuth failover dispatch")
+    };
+    let peer = d2.candidates.first().expect("replacement OAuth route");
+    assert_ne!(peer.upstream_id, first.upstream_id);
+    assert_eq!(
+        ws_hybrid_send(&mut gw, d2, 2, peer.upstream_id, &peer.upstream_name).await,
+        frame
+    );
+
+    if reject_on_peer {
+        let invalid = gw.provider_message(
+            2,
+            &Bytes::from_static(
+                br#"{"type":"error","status":400,"error":{"code":"invalid_encrypted_content","message":"The encrypted content could not be verified"}}"#,
+            ),
+        ).await.unwrap();
+        assert!(!invalid.forward);
+        let [retry] = invalid.dispatches.as_slice() else {
+            panic!("expected exactly one retry on the rejecting socket")
+        };
+        assert_eq!(retry.connection_id, Some(2));
+        let sent = ws_hybrid_send(&mut gw, retry, 2, peer.upstream_id, &peer.upstream_name).await;
+        let body: Value = serde_json::from_slice(&sent).unwrap();
+        let mut retained: Vec<_> = items
+            .iter()
+            .filter(|(kind, _)| *kind != "reasoning")
+            .map(|(kind, cipher)| oauth_encrypted_state_fixture(kind, cipher))
+            .collect();
+        retained.push(user);
+        assert_eq!(body["input"], Value::Array(retained));
+    }
+    ws1296_assert_raw_forward(
+        &gw.provider_message(2, &ws1296_created("resp_ws_peer_accepted"))
+            .await
+            .unwrap(),
+    );
+    ws1296_assert_raw_forward(
+        &gw.provider_message(2, &ws1296_completed("resp_ws_peer_accepted", vec![]))
+            .await
+            .unwrap(),
+    );
+    for (kind, cipher) in items {
+        assert_eq!(
+            store.upstream_for(&ws1296_openai_key(cipher)),
+            (!(reject_on_peer && *kind == "reasoning")).then_some(peer.upstream_id),
+            "{kind} binding follows the successful attempt",
+        );
+    }
+    gw.close();
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_ws_reasoning_failover_preserves_frame() {
+    assert_oauth_hybrid_unknown_ws_failover(&[("reasoning", "ws-unknown-reasoning")], false).await;
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_ws_compaction_failover_preserves_frame() {
+    assert_oauth_hybrid_unknown_ws_failover(
+        &[
+            ("reasoning", "ws-unknown-reasoning"),
+            ("compaction", "ws-unknown-compaction"),
+        ],
+        false,
+    )
+    .await;
+    assert_oauth_hybrid_unknown_ws_failover(&[("compaction_summary", "ws-unknown-summary")], false)
+        .await;
+}
+
+#[tokio::test]
+async fn oauth_hybrid_unknown_ws_peer_400_retries_reasoning_without_removing_compaction() {
+    assert_oauth_hybrid_unknown_ws_failover(
+        &[
+            ("reasoning", "ws-unknown-reasoning"),
+            ("compaction", "ws-unknown-compaction"),
+        ],
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn oauth_disabled_owner_keeps_encrypted_state_bytes_on_http_and_codex_websocket() {
+    let owner = Uuid::from_u128(0x359511);
+    let peer = Uuid::from_u128(0x359512);
+    for item_type in ["reasoning", "compaction", "compaction_summary"] {
+        let store = Arc::new(MemoryAffinityStore::default());
+        let ciphertext = "disabled-oauth-ciphertext";
+        let key = ws1296_openai_key(ciphertext);
+        store.insert(key.clone(), owner);
+        let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(json!({
+            "id": "resp_oauth_peer",
+            "object": "response",
+            "status": "completed",
+            "output": []
+        })));
+        let lc = lifecycle(
+            vec![
+                openai_oauth_upstream_record(owner, "oauth-a", false),
+                openai_oauth_upstream_record(peer, "oauth-b", true),
+            ],
+            dispatch.clone(),
+            Some(store.clone()),
+        );
+
+        let item = oauth_encrypted_state_fixture(item_type, ciphertext);
+        let input = json!([item, {"role": "user", "content": "continue"}]);
+        let wire = Bytes::from(format!(
+            r#"{{ "model": "gpt-5.4", "store": false, "stream": true, "input": {input} }}"#
+        ));
+        let resp = handle_authenticated(&lc, codex_wire_request(wire.clone()))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "{item_type}");
+        assert_eq!(dispatch.call_count(), 1, "{item_type}");
+        assert_eq!(dispatch.captured_body(0), wire, "{item_type}");
+        let sent = dispatch.captured_requests();
+        assert!(sent[0].0.contains("oauth-b.local"));
+
+        let mut gateway = ws1296_gateway(lc).await.with_codex_backend(true);
+        let wire = Bytes::from(format!(
+            r#"{{ "type": "response.create", "model": "gpt-5.4", "store": false, "input": {input} }}"#
+        ));
+        let turn = ws1296_admit(&mut gateway, wire.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.candidates[0].upstream_id, peer, "{item_type}");
+        assert_eq!(
+            ws_hybrid_send(&mut gateway, &turn, 1, peer, "oauth-b").await,
+            wire,
+            "{item_type}"
+        );
+        assert_eq!(store.upstream_for(&key), Some(owner));
+        gateway.close();
+    }
+}
+
+#[tokio::test]
+async fn oauth_peer_invalid_encrypted_content_retries_reasoning_once_and_relays_compaction() {
+    let owner = Uuid::from_u128(0x359521);
+    let peer = Uuid::from_u128(0x359522);
+    let error = openai_invalid_encrypted_error(
+        "invalid_encrypted_content",
+        "Encrypted content organization_id did not match the target organization",
+    );
+    let ws_error = Bytes::from(
+        json!({
+            "type": "error",
+            "status": 400,
+            "error": error["error"],
+        })
+        .to_string(),
+    );
+
+    for item_type in ["reasoning", "compaction", "compaction_summary"] {
+        let store = Arc::new(MemoryAffinityStore::default());
+        let ciphertext = "incompatible-oauth-ciphertext";
+        let key = ws1296_openai_key(ciphertext);
+        store.insert(key.clone(), owner);
+        let provider_error = ResponseSpec::Status(StatusCode::BAD_REQUEST, error.clone());
+        let dispatch =
+            RecordingDispatch::with_responses(vec![provider_error.clone(), provider_error]);
+        let lc = lifecycle(
+            vec![
+                openai_oauth_upstream_record(owner, "oauth-a", false),
+                openai_oauth_upstream_record(peer, "oauth-b", true),
+            ],
+            dispatch.clone(),
+            Some(store.clone()),
+        );
+        let body = json!({
+            "model": "gpt-5.4",
+            "store": false,
+            "input": [
+                oauth_encrypted_state_fixture(item_type, ciphertext),
+                {"role": "user", "content": "continue"}
+            ]
+        });
+        let response = handle_authenticated(&lc, responses_request(body.clone()))
+            .await
+            .unwrap();
+        let (status, _, returned_body) = collect_body(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{item_type}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&returned_body).unwrap(),
+            error
+        );
+        let sent = dispatch.captured_requests();
+        let reasoning = item_type == "reasoning";
+        assert_eq!(sent.len(), if reasoning { 2 } else { 1 }, "{item_type}");
+        assert_eq!(sent[0].1["input"], body["input"]);
+        assert!(sent.iter().all(|(url, _)| url.contains("oauth-b.local")));
+        if reasoning {
+            assert_eq!(
+                sent[1].1["input"],
+                json!([{"role": "user", "content": "continue"}])
+            );
+        }
+
+        let mut gateway = ws1296_gateway(lc).await.with_codex_backend(true);
+        let mut ws_body = body;
+        ws_body["type"] = json!("response.create");
+        let frame = Bytes::from(ws_body.to_string());
+        let turn = ws1296_admit(&mut gateway, frame.clone())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.candidates[0].upstream_id, peer, "{item_type}");
+        assert_eq!(
+            ws_hybrid_send(&mut gateway, &turn, 1, peer, "oauth-b").await,
+            frame
+        );
+        let result = gateway.provider_message(1, &ws_error).await.unwrap();
+        if reasoning {
+            assert!(!result.forward);
+            let [retry] = result.dispatches.as_slice() else {
+                panic!("expected exactly one reasoning retry")
+            };
+            assert_eq!(retry.connection_id, Some(1));
+            let sent = ws_hybrid_send(&mut gateway, retry, 1, peer, "oauth-b").await;
+            let body: Value = serde_json::from_slice(&sent).unwrap();
+            assert_eq!(
+                body["input"],
+                json!([{"role": "user", "content": "continue"}])
+            );
+            ws1296_assert_raw_forward(&gateway.provider_message(1, &ws_error).await.unwrap());
+        } else {
+            ws1296_assert_raw_forward(&result);
+        }
+        assert_eq!(store.upstream_for(&key), Some(owner));
+        gateway.close();
+    }
+}
+
 #[tokio::test]
 async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfront() {
     let owner_a = Uuid::parse_str("10000000-0000-0000-0000-000000000101").unwrap();
     let fallback_b = Uuid::parse_str("10000000-0000-0000-0000-000000000102").unwrap();
 
-    // 1. HTTP: disabled owner A strips encrypted reasoning upfront without a wasted round-trip,
-    // preserves `include`, dispatches to fallback B, and binds B's new reasoning item.
+    // 1. HTTP: disabled owner A routes directly to B with its reasoning intact
+    // and binds B's new reasoning item.
     let owned_http_a = "gAAAAABhttp_owned_by_a";
     let new_http_b = "gAAAAABhttp_owned_by_b";
     let http_store = Arc::new(MemoryAffinityStore::default());
@@ -4505,9 +5332,13 @@ async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfron
         captured[0].1["include"],
         json!(["reasoning.encrypted_content"])
     );
-    let forwarded_input = captured[0].1["input"].as_array().unwrap();
-    assert_eq!(forwarded_input.len(), 1);
-    assert_eq!(forwarded_input[0]["content"], "http-failover");
+    assert_eq!(
+        captured[0].1["input"],
+        json!([
+            openai_reasoning_input(owned_http_a),
+            {"role": "user", "content": "http-failover"}
+        ])
+    );
     assert_eq!(
         http_store.upstream_for(&ws1296_openai_key(owned_http_a)),
         Some(owner_a)
@@ -4517,7 +5348,7 @@ async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfron
         Some(fallback_b)
     );
 
-    // 2. Fresh WS (`WebSocketTurnOwner::None`): disabled owner A strips upfront and binds B.
+    // 2. A fresh WebSocket preserves A's reasoning and binds B's new item.
     let owned_ws_a = "gAAAAABws_owned_by_a";
     let new_ws_b = "gAAAAABws_owned_by_b";
     let ws_store = Arc::new(MemoryAffinityStore::default());
@@ -4541,7 +5372,7 @@ async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfron
         &ws_hybrid_send(&mut fresh_gw, &d_fresh, 1, fallback_b, "oauth-b").await,
     )
     .unwrap();
-    assert_eq!(sent_fresh["input"].as_array().unwrap().len(), 1);
+    assert_eq!(sent_fresh["input"][0]["encrypted_content"], owned_ws_a);
     assert_eq!(
         sent_fresh["include"],
         json!(["reasoning.encrypted_content"])
@@ -4571,8 +5402,8 @@ async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfron
     );
     fresh_gw.close();
 
-    // 3. Open WS `SessionHint(B)` (session pinned to healthy B carrying reasoning from disabled A):
-    // must strip A's reasoning and stay on B without session-pin 409.
+    // 3. A session already on B can reuse its connection while preserving
+    // reasoning from disabled A.
     let mut pinned_b_gw = ws1296_gateway(lifecycle(
         vec![
             openai_oauth_upstream_record(owner_a, "oauth-a", false),
@@ -4608,11 +5439,11 @@ async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfron
         &ws_hybrid_send(&mut pinned_b_gw, &turn_b2, 2, fallback_b, "oauth-b").await,
     )
     .unwrap();
-    assert_eq!(sent_b2["input"].as_array().unwrap().len(), 1);
+    assert_eq!(sent_b2["input"][0]["encrypted_content"], owned_ws_a);
     pinned_b_gw.close();
 
-    // 4. Open WS `SessionHint(A)` (session pinned on A, then A disabled + B enabled via dynamic view):
-    // must fail over to B with A's reasoning stripped and update `session_upstream` to B.
+    // 4. A session on A moves to B when A is disabled, preserving A's
+    // reasoning and updating the session hint to B.
     let authn = TestAuthn::new(TestState::default());
     let initial_view = DynamicViewBuilder::new(0)
         .signer_factory(Arc::new(authn.clone()))
@@ -4675,7 +5506,7 @@ async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfron
         &ws_hybrid_send(&mut open_a_gw, &turn_a2, 11, fallback_b, "oauth-b").await,
     )
     .unwrap();
-    assert_eq!(sent_a2["input"].as_array().unwrap().len(), 1);
+    assert_eq!(sent_a2["input"][0]["encrypted_content"], owned_ws_a);
     assert_eq!(open_a_gw.session_upstream(), Some(fallback_b));
     ws1296_assert_raw_forward(
         &open_a_gw
@@ -4697,6 +5528,55 @@ async fn strip_and_failover_disabled_reasoning_owner_http_and_ws_failover_upfron
         Some(fallback_b)
     );
     open_a_gw.close();
+}
+
+#[tokio::test]
+async fn oauth_explicit_store_true_keeps_legacy_strip_on_http_and_websocket() {
+    let owner = Uuid::from_u128(0x359531);
+    let peer = Uuid::from_u128(0x359532);
+    let cipher = "stored-oauth-reasoning";
+    let store = Arc::new(MemoryAffinityStore::default());
+    store.insert(ws1296_openai_key(cipher), owner);
+    let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(json!({
+        "id": "resp_oauth_store_true",
+        "object": "response",
+        "status": "completed",
+        "output": []
+    })));
+    let lifecycle = lifecycle(
+        vec![
+            openai_oauth_upstream_record(owner, "oauth-a", false),
+            openai_oauth_upstream_record(peer, "oauth-b", true),
+        ],
+        dispatch.clone(),
+        Some(store),
+    );
+    let mut body = json!({
+        "model": "gpt-5.4",
+        "store": true,
+        "input": [openai_reasoning_input(cipher), {"role": "user", "content": "continue"}]
+    });
+    let response = handle_authenticated(&lifecycle, responses_request(body.clone()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let sent = dispatch.captured_requests();
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].0.contains("oauth-b.local"));
+    let stripped_input = json!([{"role": "user", "content": "continue"}]);
+    assert_eq!(sent[0].1["input"], stripped_input);
+
+    body["type"] = json!("response.create");
+    let mut gateway = ws1296_gateway(lifecycle).await.with_codex_backend(true);
+    let turn = ws1296_admit(&mut gateway, Bytes::from(body.to_string()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.candidates[0].upstream_id, peer);
+    let sent = ws_hybrid_send(&mut gateway, &turn, 1, peer, "oauth-b").await;
+    let parsed: Value = serde_json::from_slice(&sent).unwrap();
+    assert_eq!(parsed["input"], stripped_input);
+    gateway.close();
 }
 
 #[tokio::test]
@@ -4722,22 +5602,8 @@ async fn strip_and_failover_fail_closed_boundaries_and_gemini_epoch_status_split
         Some(store.clone()),
     );
 
-    // Non-strippable state alongside owned reasoning keeps 409 fail-closed on HTTP.
+    // Account- and connection-owned state still pins the request.
     let non_strippable_http = [
-        json!({
-            "model": "gpt-5.4",
-            "input": [
-                openai_reasoning_input(owned_reasoning),
-                {"type": "compaction", "id": "cmp_1", "encrypted_content": "gAAAAABcmp_1"}
-            ]
-        }),
-        json!({
-            "model": "gpt-5.4",
-            "input": [
-                openai_reasoning_input(owned_reasoning),
-                {"type": "compaction_summary", "id": "cmp_2", "encrypted_content": "gAAAAABcmp_2"}
-            ]
-        }),
         json!({
             "model": "gpt-5.4",
             "previous_response_id": owned_resp,
@@ -4763,10 +5629,8 @@ async fn strip_and_failover_fail_closed_boundaries_and_gemini_epoch_status_split
             json!({
                 "type": "response.create",
                 "model": "gpt-5.4",
-                "input": [
-                    ws1296_reasoning_item(owned_reasoning),
-                    {"type": "compaction", "id": "cmp_ws", "encrypted_content": "gAAAAABcmp_ws"}
-                ]
+                "conversation": "conv_unknown_fail_closed",
+                "input": [ws1296_reasoning_item(owned_reasoning)]
             })
             .to_string(),
         ),
@@ -5220,8 +6084,8 @@ async fn strip_and_failover_rejects_account_owned_references_409() {
         captured[0].0
     );
     assert_eq!(captured[0].1["input"].as_array().unwrap().len(), 1);
-    assert_eq!(captured[1].1["input"].as_array().unwrap().len(), 3);
-    assert_eq!(captured[2].1["input"].as_array().unwrap().len(), 5);
+    assert_eq!(captured[1].1["input"], control_bodies[1]["input"]);
+    assert_eq!(captured[2].1["input"], control_bodies[2]["input"]);
 
     let mut gw = ws1296_gateway(lc).await;
     for (idx, body) in blocked_payloads.iter().enumerate() {
@@ -5693,7 +6557,7 @@ async fn strip_and_failover_filters_inspect_stripped_body_and_updated_headers_ht
             .principal_view(authn.principal_view.clone())
             .upstream_records(vec![
                 openai_oauth_upstream_record(owner_a, "oauth-a", false),
-                openai_oauth_upstream_record(fallback_b, "oauth-b", true),
+                openai_upstream_record(fallback_b, "api-b", true),
             ])
             .build();
         Lifecycle::new_with_dynamic_view(
@@ -6028,7 +6892,7 @@ async fn strip_and_failover_respects_unknown_openai_reasoning_fail_closed_on_mix
     strict_gw.close();
     assert_eq!(dispatch_fc.call_count(), 0);
 
-    // 2. Under `unknown_openai_reasoning = Hybrid`, the same mixed replay strips and fails over.
+    // 2. Hybrid lets the OAuth peer try both the recorded and unknown items.
     let dispatch_hybrid = RecordingDispatch::with_response(ResponseSpec::Json(json!({
         "id": "resp_ok",
         "object": "response",
@@ -6055,16 +6919,15 @@ async fn strip_and_failover_respects_unknown_openai_reasoning_fail_closed_on_mix
     assert_eq!(http_ok.status(), StatusCode::OK);
     let captured = dispatch_hybrid.captured_requests();
     assert_eq!(captured.len(), 1);
-    assert_eq!(captured[0].1["input"].as_array().unwrap().len(), 1);
+    assert_eq!(captured[0].1["input"], mixed_body()["input"]);
 
     let mut hybrid_gw = ws1296_gateway(hybrid_lc).await;
-    let d = ws1296_admit(&mut hybrid_gw, mixed_ws_frame)
+    let d = ws1296_admit(&mut hybrid_gw, mixed_ws_frame.clone())
         .await
         .expect("mixed replay under Hybrid admits failover")
         .expect("dispatches");
     assert_eq!(d.candidates[0].upstream_id, fallback_b);
-    let parsed: Value = serde_json::from_slice(&d.frame).unwrap();
-    assert_eq!(parsed["input"].as_array().unwrap().len(), 1);
+    assert_eq!(d.frame, mixed_ws_frame);
     hybrid_gw.close();
 }
 
@@ -6775,12 +7638,6 @@ async fn xai_disabled_owner_without_safe_replay_keeps_affinity_error() {
             grok_account(peer, "peer"),
             team,
             json!({"model":"grok-4.7-build-fast","store":false,
-            "input":[{"type":"reasoning","encrypted_content":"legacy"}]}),
-        ),
-        (
-            grok_account(peer, "peer"),
-            team,
-            json!({"model":"grok-4.7-build-fast","store":false,
             "previous_response_id":"resp-a","input":"next"}),
         ),
     ] {
@@ -6937,31 +7794,107 @@ async fn xai_reconnected_owner_cannot_replay_old_team_history() {
 }
 
 #[tokio::test]
-async fn xai_legacy_binding_cannot_authorize_replay() {
+async fn xai_legacy_binding_replays_within_the_owner_current_team() {
     let owner = Uuid::from_u128(20);
     let peer = Uuid::from_u128(10);
+    let team = Uuid::from_u128(42);
+    let body = json!({"model":"grok-4.7-build-fast","store":false,
+        "input":[{"type":"reasoning","encrypted_content":"legacy"}]});
+    let mut disabled = grok_account(owner, "owner");
+    disabled.enabled = false;
+    // (owner record, owner utilization, owner team known, expected status, expected owner of the new response)
+    for (owner_record, owner_util, owner_team_known, status, response_owner) in [
+        (
+            grok_account(owner, "owner"),
+            1.0,
+            true,
+            StatusCode::OK,
+            Some(peer),
+        ),
+        (disabled.clone(), 0.1, true, StatusCode::OK, Some(peer)),
+        (
+            grok_account(owner, "owner"),
+            1.0,
+            false,
+            StatusCode::OK,
+            Some(owner),
+        ),
+        (disabled, 0.1, false, StatusCode::CONFLICT, None),
+    ] {
+        let store = Arc::new(MemoryAffinityStore::default());
+        store.insert(grok_key("legacy"), owner);
+        let quota = Arc::new(QaSubscriptionQuotaCache::default());
+        grok_usage(&quota, owner, owner_util);
+        grok_usage(&quota, peer, 0.1);
+        let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(
+            json!({"id":"resp-next","status":"completed","output":[]}),
+        ));
+        let mut teams = HashMap::from([(peer, team)]);
+        if owner_team_known {
+            teams.insert(owner, team);
+        }
+        let proxy = grok_proxy_with_teams(
+            vec![owner_record, grok_account(peer, "peer")],
+            quota,
+            store.clone(),
+            dispatch.clone(),
+            teams,
+        );
+        let response = handle_authenticated(
+            &proxy,
+            provider_request(cc_lb_domain::Provider::Xai, "/v1/responses", body.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), status);
+        response.into_body().collect().await.unwrap();
+        assert_eq!(store.upstream_for(&grok_key("resp-next")), response_owner);
+        assert!(
+            dispatch
+                .captured_requests()
+                .iter()
+                .all(|(_, sent)| sent == &body)
+        );
+        // The legacy binding itself is never rewritten.
+        assert_eq!(store.upstream_for(&grok_key("legacy")), Some(owner));
+    }
+}
+
+#[tokio::test]
+async fn xai_legacy_binding_in_a_mixed_history_uses_the_last_owner_team() {
+    let a = Uuid::from_u128(20);
+    let b = Uuid::from_u128(10);
+    let team = Uuid::from_u128(42);
     let store = Arc::new(MemoryAffinityStore::default());
-    store.insert(grok_key("legacy"), owner);
-    let quota = Arc::new(QaSubscriptionQuotaCache::default());
-    grok_usage(&quota, owner, 1.0);
-    grok_usage(&quota, peer, 0.1);
-    let dispatch = RecordingDispatch::with_response(ResponseSpec::Status(
-        StatusCode::TOO_MANY_REQUESTS,
-        json!({"error":"limit"}),
+    store.insert(grok_key("legacy-a"), a);
+    store.insert_grok("cipher-b", b, Some(team));
+    let mut disabled = grok_account(b, "b");
+    disabled.enabled = false;
+    let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(
+        json!({"id":"resp-mixed","status":"completed","output":[]}),
     ));
-    let proxy = grok_proxy(
-        vec![grok_account(owner, "owner"), grok_account(peer, "peer")],
-        quota,
-        store,
+    let proxy = grok_proxy_with_teams(
+        vec![grok_account(a, "a"), disabled],
+        Arc::new(QaSubscriptionQuotaCache::default()),
+        store.clone(),
         dispatch.clone(),
+        HashMap::from([(a, team), (b, team)]),
     );
-    let request = provider_request(
-        cc_lb_domain::Provider::Xai,
-        "/v1/responses",
-        json!({"model":"grok-4.7-build-fast","store":false,"input":[{"type":"reasoning","encrypted_content":"legacy"}]}),
-    );
-    let response = handle_authenticated(&proxy, request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let input = ["legacy-a", "cipher-b"]
+        .map(|cipher| json!({"type":"reasoning","encrypted_content":cipher}));
+    let response = handle_authenticated(
+        &proxy,
+        provider_request(
+            cc_lb_domain::Provider::Xai,
+            "/v1/responses",
+            json!({"model":"grok-4.7-build-fast","store":false,"input":input}),
+        ),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    response.into_body().collect().await.unwrap();
+    assert_eq!(store.upstream_for(&grok_key("resp-mixed")), Some(a));
     assert_eq!(dispatch.call_count(), 1);
 }
 
@@ -7266,7 +8199,7 @@ async fn xai_full_meter_preserves_owned_continuations_and_moves_new_requests() {
 }
 
 #[tokio::test]
-async fn strip_and_failover_http_quota_exhausted_owner_strips_and_routes_to_healthy_b() {
+async fn strip_and_failover_http_quota_exhausted_oauth_owner_preserves_compaction_summary() {
     let owner_a = Uuid::parse_str("10000000-0000-0000-0000-000000000401").unwrap();
     let fallback_b = Uuid::parse_str("10000000-0000-0000-0000-000000000402").unwrap();
     let owned_a = "gAAAAAB_http_exhausted_a";
@@ -7278,13 +8211,19 @@ async fn strip_and_failover_http_quota_exhausted_owner_strips_and_routes_to_heal
 
     let store = Arc::new(MemoryAffinityStore::default());
     store.insert(ws1296_openai_key(owned_a), owner_a);
-    let dispatch = RecordingDispatch::with_response(ResponseSpec::Json(json!({
-        "id": "resp_b_ok",
-        "object": "response",
-        "status": "completed",
-        "output": [openai_reasoning_input(new_b)],
-        "usage": {"input_tokens": 5, "output_tokens": 3}
-    })));
+    let completed = json!({
+        "type": "response.completed",
+        "response": {
+            "id": "resp_b_ok",
+            "object": "response",
+            "status": "completed",
+            "output": [openai_reasoning_input(new_b)],
+            "usage": {"input_tokens": 5, "output_tokens": 3}
+        }
+    });
+    let dispatch = RecordingDispatch::with_response(ResponseSpec::Sse(Bytes::from(format!(
+        "event: response.completed\ndata: {completed}\n\n"
+    ))));
     let authn = TestAuthn::with_principal_view(TestState::default(), sub_pref_principal_view());
     let view = DynamicViewBuilder::new(0)
         .signer_factory(Arc::new(authn.clone()))
@@ -7305,22 +8244,22 @@ async fn strip_and_failover_http_quota_exhausted_owner_strips_and_routes_to_heal
     )
     .with_upstream_affinity_store(store.clone());
 
-    let resp = handle_authenticated(
-        &lc,
-        responses_request(json!({
-            "model": "gpt-5.4",
-            "store": false,
-            "include": ["reasoning.encrypted_content"],
-            "input": [openai_reasoning_input(owned_a), {"role": "user", "content": "hi"}]
-        })),
-    )
-    .await
-    .unwrap();
+    let input = json!([
+        oauth_encrypted_state_fixture("compaction_summary", owned_a),
+        {"role": "user", "content": "hi"}
+    ]);
+    let wire = Bytes::from(format!(
+        r#"{{ "model": "gpt-5.4", "store": false, "stream": true, "include": ["reasoning.encrypted_content"], "input": {input} }}"#
+    ));
+    let resp = handle_authenticated(&lc, codex_wire_request(wire.clone()))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let captured = dispatch.captured_requests();
     assert_eq!(captured.len(), 1);
     assert!(captured[0].0.contains("oauth-b.local"), "{}", captured[0].0);
-    assert_eq!(captured[0].1["input"].as_array().unwrap().len(), 1);
+    assert_eq!(dispatch.captured_body(0), wire);
+    let _ = collect_body(resp).await;
     assert_eq!(
         store.upstream_for(&ws1296_openai_key(new_b)),
         Some(fallback_b)
@@ -7328,7 +8267,7 @@ async fn strip_and_failover_http_quota_exhausted_owner_strips_and_routes_to_heal
 }
 
 #[tokio::test]
-async fn strip_and_failover_http_live_429_strips_ingests_quota_and_routes_to_healthy_b() {
+async fn strip_and_failover_http_live_429_preserves_reasoning_and_ingests_quota() {
     let owner_a = Uuid::parse_str("10000000-0000-0000-0000-000000000411").unwrap();
     let fallback_b = Uuid::parse_str("10000000-0000-0000-0000-000000000412").unwrap();
     let owned_a = "gAAAAAB_http_live_429_a";
@@ -7413,7 +8352,7 @@ async fn strip_and_failover_http_live_429_strips_ingests_quota_and_routes_to_hea
     assert_eq!(captured.len(), 2);
     assert!(captured[0].0.contains("oauth-a.local"));
     assert!(captured[1].0.contains("oauth-b.local"));
-    assert_eq!(captured[1].1["input"].as_array().unwrap().len(), 1);
+    assert_eq!(dispatch.captured_body(0), dispatch.captured_body(1));
     assert_eq!(
         store.upstream_for(&ws1296_openai_key(new_b)),
         Some(fallback_b)
@@ -7433,13 +8372,18 @@ async fn strip_and_failover_http_live_429_strips_ingests_quota_and_routes_to_hea
     .await
     .expect("429 quota headers ingested");
 
-    // Next request referencing `owned_a` must route directly to B without hitting A again.
+    // A second turn carrying both owners' state goes directly to the latest
+    // healthy owner and leaves both ciphertexts intact.
     let resp2 = handle_authenticated(
         &lc,
         responses_request(json!({
             "model": "gpt-5.4",
             "store": false,
-            "input": [openai_reasoning_input(owned_a), {"role": "user", "content": "turn3"}]
+            "input": [
+                openai_reasoning_input(owned_a),
+                openai_reasoning_input(new_b),
+                {"role": "user", "content": "turn3"}
+            ]
         })),
     )
     .await
@@ -7448,6 +8392,12 @@ async fn strip_and_failover_http_live_429_strips_ingests_quota_and_routes_to_hea
     let captured = dispatch.captured_requests();
     assert_eq!(captured.len(), 3);
     assert!(captured[2].0.contains("oauth-b.local"));
+    assert_eq!(captured[2].1["input"][0]["encrypted_content"], owned_a);
+    assert_eq!(captured[2].1["input"][1]["encrypted_content"], new_b);
+    assert_eq!(
+        store.upstream_for(&ws1296_openai_key(owned_a)),
+        Some(owner_a)
+    );
 }
 
 #[tokio::test]
@@ -7463,7 +8413,7 @@ async fn strip_and_failover_http_401_and_open_breaker_fail_over_to_b() {
     let store = Arc::new(MemoryAffinityStore::default());
     store.insert(ws1296_openai_key(owned_a), owner_a);
 
-    // 1. Live 401 initial + refreshed 401 on A -> strips & fails over to B.
+    // 1. Live 401 initial + refreshed 401 on A -> fails over to B verbatim.
     let dispatch_401 = RecordingDispatch::with_responses(vec![
         ResponseSpec::Status(
             StatusCode::UNAUTHORIZED,
@@ -7512,9 +8462,9 @@ async fn strip_and_failover_http_401_and_open_breaker_fail_over_to_b() {
     assert!(captured_401[0].0.contains("oauth-a.local"));
     assert!(captured_401[1].0.contains("oauth-a.local"));
     assert!(captured_401[2].0.contains("oauth-b.local"));
-    assert_eq!(captured_401[2].1["input"].as_array().unwrap().len(), 1);
+    assert_eq!(dispatch_401.captured_body(0), dispatch_401.captured_body(2));
 
-    // 2. Open circuit breaker (`BreakerError::Open`) on A -> strips & fails over to B.
+    // 2. Open circuit breaker (`BreakerError::Open`) on A -> fails over to B verbatim.
     let dispatch_breaker = RecordingDispatch::with_responses(vec![
         ResponseSpec::OpenBreaker,
         ResponseSpec::Json(
@@ -7555,7 +8505,10 @@ async fn strip_and_failover_http_401_and_open_breaker_fail_over_to_b() {
     assert_eq!(captured_brk.len(), 2);
     assert!(captured_brk[0].0.contains("oauth-a.local"));
     assert!(captured_brk[1].0.contains("oauth-b.local"));
-    assert_eq!(captured_brk[1].1["input"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        dispatch_breaker.captured_body(0),
+        dispatch_breaker.captured_body(1)
+    );
 }
 
 #[tokio::test]
@@ -7697,24 +8650,30 @@ async fn strip_and_failover_http_negative_controls_relay_429_never_409_or_downgr
     assert_eq!(cap_ci.len(), 1);
     assert!(cap_ci[0].0.contains("api-a.local"));
 
-    // 4. Account-owned state (`compaction`, `file_id`, `previous_response_id`) stays pinned to A on 429 / quota exhaustion.
-    for owned_payload in [
-        json!({
-            "model": "gpt-5.4",
-            "store": false,
-            "input": [
-                {"type": "compaction", "id": "cmp_1", "encrypted_content": owned_a},
-                {"role": "user", "content": "hi"}
-            ]
-        }),
-        json!({
-            "model": "gpt-5.4",
-            "store": false,
-            "input": [
-                openai_reasoning_input(owned_a),
-                {"role": "user", "content": [{"type": "input_file", "file_id": "file-123"}]}
-            ]
-        }),
+    // 4. Compaction cannot cross to an API key; file references cannot even move to OAuth.
+    for (owned_payload, replacement) in [
+        (
+            json!({
+                "model": "gpt-5.4",
+                "store": false,
+                "input": [
+                    {"type": "compaction", "id": "cmp_1", "encrypted_content": owned_a},
+                    {"role": "user", "content": "hi"}
+                ]
+            }),
+            openai_upstream_record(exhausted_b, "api-b", true),
+        ),
+        (
+            json!({
+                "model": "gpt-5.4",
+                "store": false,
+                "input": [
+                    openai_reasoning_input(owned_a),
+                    {"role": "user", "content": [{"type": "input_file", "file_id": "file-123"}]}
+                ]
+            }),
+            openai_oauth_upstream_record(exhausted_b, "oauth-b", true),
+        ),
     ] {
         let dispatch_owned = RecordingDispatch::with_response(ResponseSpec::Status(
             StatusCode::TOO_MANY_REQUESTS,
@@ -7729,7 +8688,7 @@ async fn strip_and_failover_http_negative_controls_relay_429_never_409_or_downgr
             .subscription_quota_routing_max_staleness_secs(60)
             .upstream_records(vec![
                 openai_oauth_upstream_record(owner_a, "oauth-a", true),
-                openai_oauth_upstream_record(exhausted_b, "oauth-b", true),
+                replacement,
             ])
             .build();
         let lc_4 = Lifecycle::new_with_dynamic_view(
@@ -7767,13 +8726,13 @@ async fn multi_owner_openai_reasoning_reconciliation_http() {
             "input": [
                 openai_reasoning_input(cipher_a),
                 {"role": "user", "content": "turn 1"},
-                openai_reasoning_input(cipher_b),
+                oauth_encrypted_state_fixture("compaction_summary", cipher_b),
                 {"role": "user", "content": "turn 2"}
             ]
         }))
     };
 
-    // 1. `[rs_A (exhausted), rs_B (healthy)]`: routes directly to B, strips ONLY rs_A, keeps rs_B verbatim.
+    // 1. `[rs_A (exhausted), rs_B (healthy)]` routes directly to B, retaining both items.
     let quota_1 = Arc::new(QaSubscriptionQuotaCache::default());
     quota_1.set_exhausted(owner_a);
     quota_1.set_healthy(owner_b);
@@ -7808,10 +8767,11 @@ async fn multi_owner_openai_reasoning_reconciliation_http() {
     assert_eq!(cap_1.len(), 1);
     assert!(cap_1[0].0.contains("oauth-b.local"));
     let in_1 = cap_1[0].1["input"].as_array().unwrap();
-    assert_eq!(in_1.len(), 3);
-    assert_eq!(in_1[1]["encrypted_content"], cipher_b);
+    assert_eq!(in_1.len(), 4);
+    assert_eq!(in_1[0]["encrypted_content"], cipher_a);
+    assert_eq!(in_1[2]["encrypted_content"], cipher_b);
 
-    // 2. `[rs_A (healthy), rs_B (healthy)]`: picks later owner B, strips ONLY rs_A, keeps rs_B verbatim.
+    // 2. If both owners are healthy, the latest owner B gets the same body.
     let quota_2 = Arc::new(QaSubscriptionQuotaCache::default());
     quota_2.set_healthy(owner_a);
     quota_2.set_healthy(owner_b);
@@ -7846,10 +8806,12 @@ async fn multi_owner_openai_reasoning_reconciliation_http() {
     assert_eq!(cap_2.len(), 1);
     assert!(cap_2[0].0.contains("oauth-b.local"));
     let in_2 = cap_2[0].1["input"].as_array().unwrap();
-    assert_eq!(in_2.len(), 3);
-    assert_eq!(in_2[1]["encrypted_content"], cipher_b);
+    assert_eq!(in_2.len(), 4);
+    assert_eq!(in_2[0]["encrypted_content"], cipher_a);
+    assert_eq!(in_2[2]["encrypted_content"], cipher_b);
+    assert_eq!(dispatch_1.captured_body(0), dispatch_2.captured_body(0));
 
-    // 3. `[rs_A (exhausted), rs_B (exhausted)]` with healthy C: strips ALL and fails over cleanly to C.
+    // 3. With both owners exhausted, healthy C gets the same body.
     let quota_3 = Arc::new(QaSubscriptionQuotaCache::default());
     quota_3.set_exhausted(owner_a);
     quota_3.set_exhausted(owner_b);
@@ -7885,12 +8847,9 @@ async fn multi_owner_openai_reasoning_reconciliation_http() {
     let cap_3 = dispatch_3.captured_requests();
     assert_eq!(cap_3.len(), 1);
     assert!(cap_3[0].0.contains("oauth-c.local"));
-    let in_3 = cap_3[0].1["input"].as_array().unwrap();
-    assert_eq!(in_3.len(), 2);
-    assert_eq!(in_3[0]["content"], "turn 1");
-    assert_eq!(in_3[1]["content"], "turn 2");
+    assert_eq!(dispatch_3.captured_body(0), dispatch_2.captured_body(0));
 
-    // 4. `[rs_A (exhausted), rs_B (exhausted)]` with NO healthy replacement: keeps B (rs_A stripped, rs_B kept) and relays B's real 429.
+    // 4. Without any healthy replacement, keep the latest B and relay its 429.
     let rate_limit_body = json!({"error": {"type": "rate_limit_error", "code": "rate_limit_exceeded", "message": "real 429"}});
     let quota_4 = Arc::new(QaSubscriptionQuotaCache::default());
     quota_4.set_exhausted(owner_a);
@@ -7923,11 +8882,9 @@ async fn multi_owner_openai_reasoning_reconciliation_http() {
     let cap_4 = dispatch_4.captured_requests();
     assert_eq!(cap_4.len(), 1);
     assert!(cap_4[0].0.contains("oauth-b.local"));
-    let in_4 = cap_4[0].1["input"].as_array().unwrap();
-    assert_eq!(in_4.len(), 3);
-    assert_eq!(in_4[1]["encrypted_content"], cipher_b);
+    assert_eq!(dispatch_4.captured_body(0), dispatch_2.captured_body(0));
 
-    // 5. Negative controls: `FailClosed` OR `compaction` / `previous_response_id` rejects 400 "opaque request content resolves to multiple upstreams".
+    // 5. FailClosed or previous_response_id still rejects multiple owners.
     let dispatch_neg_fc = RecordingDispatch::with_response(ResponseSpec::Json(json!({})));
     let authn_fc = TestAuthn::with_principal_view(TestState::default(), sub_pref_principal_view());
     let view_fc = DynamicViewBuilder::new(0)
@@ -7956,27 +8913,18 @@ async fn multi_owner_openai_reasoning_reconciliation_http() {
     assert_eq!(neg_fc_resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(dispatch_neg_fc.captured_requests().len(), 0);
 
-    for bad_payload in [
-        json!({
+    let neg_bad = handle_authenticated(
+        &lc_2,
+        responses_request(json!({
             "model": "gpt-5.4",
             "store": false,
             "previous_response_id": "resp_prev",
             "input": [openai_reasoning_input(cipher_a), openai_reasoning_input(cipher_b)]
-        }),
-        json!({
-            "model": "gpt-5.4",
-            "store": false,
-            "input": [
-                {"type": "compaction", "id": "cmp_1", "encrypted_content": cipher_a},
-                openai_reasoning_input(cipher_b)
-            ]
-        }),
-    ] {
-        let neg_bad = handle_authenticated(&lc_2, responses_request(bad_payload))
-            .await
-            .unwrap();
-        assert_eq!(neg_bad.status(), StatusCode::BAD_REQUEST);
-    }
+        })),
+    )
+    .await
+    .unwrap();
+    assert_eq!(neg_bad.status(), StatusCode::BAD_REQUEST);
     assert_eq!(dispatch_2.captured_requests().len(), 1);
 }
 
@@ -8154,9 +9102,10 @@ async fn multi_owner_openai_reasoning_picks_last_occurrence_http() {
     assert_eq!(captured.len(), 1);
     assert!(captured[0].0.contains("oauth-a.local"), "{}", captured[0].0);
     let input = captured[0].1["input"].as_array().unwrap();
-    assert_eq!(input.len(), 5, "{input:?}");
+    assert_eq!(input.len(), 6, "{input:?}");
     assert_eq!(input[0]["encrypted_content"], cipher_a);
-    assert_eq!(input[3]["encrypted_content"], cipher_a);
+    assert_eq!(input[2]["encrypted_content"], cipher_b);
+    assert_eq!(input[4]["encrypted_content"], cipher_a);
 }
 
 #[tokio::test]
@@ -8296,8 +9245,9 @@ async fn multi_owner_openai_reasoning_reconciles_to_filter_accepted_owner_http()
     assert_eq!(captured.len(), 1);
     assert!(captured[0].0.contains("oauth-a.local"), "{}", captured[0].0);
     let input = captured[0].1["input"].as_array().unwrap();
-    assert_eq!(input.len(), 3, "{input:?}");
+    assert_eq!(input.len(), 4, "{input:?}");
     assert_eq!(input[0]["encrypted_content"], cipher_a);
+    assert_eq!(input[2]["encrypted_content"], cipher_b);
 }
 
 #[tokio::test]
@@ -8479,7 +9429,7 @@ async fn hybrid_unknown_reasoning_400_retry_falls_through_to_429_failover_http()
     assert_eq!(retry_in.len(), 2, "{retry_in:?}");
     assert_eq!(retry_in[0]["encrypted_content"], cipher_a);
     assert!(captured[2].0.contains("oauth-b.local"));
-    assert_eq!(captured[2].1["input"].as_array().unwrap().len(), 1);
+    assert_eq!(dispatch.captured_body(2), dispatch.captured_body(1));
 }
 
 #[tokio::test]
@@ -8552,9 +9502,10 @@ async fn multi_owner_fail_closed_unknown_reasoning_preserves_unbound_item_http()
     assert_eq!(captured.len(), 1);
     assert!(captured[0].0.contains("oauth-b.local"), "{}", captured[0].0);
     let input = captured[0].1["input"].as_array().unwrap();
-    assert_eq!(input.len(), 4, "{input:?}");
-    assert_eq!(input[1]["encrypted_content"], cipher_b);
-    assert_eq!(input[2]["encrypted_content"], cipher_unbound);
+    assert_eq!(input.len(), 5, "{input:?}");
+    assert_eq!(input[0]["encrypted_content"], cipher_a);
+    assert_eq!(input[2]["encrypted_content"], cipher_b);
+    assert_eq!(input[3]["encrypted_content"], cipher_unbound);
 
     // When both bound owners A and B are disabled and C is healthy, FailClosed + unbound item
     // must return 409 rather than stripping everything onto C.

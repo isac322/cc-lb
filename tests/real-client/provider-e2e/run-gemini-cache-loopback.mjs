@@ -3,7 +3,8 @@
 // Node >= 20 or Bun; no packages, database CLI, build, real credentials, or network services required.
 //   CC_LB_BIN=/absolute/path/to/prebuilt/cc-lb node tests/real-client/provider-e2e/run-gemini-cache-loopback.mjs --baseline
 //   CC_LB_BIN=/absolute/path/to/prebuilt/cc-lb bun tests/real-client/provider-e2e/run-gemini-cache-loopback.mjs
-// --baseline expects the pre-fix create=404 and unbound generate/count=503 behavior.
+// --baseline expects the pre-fix create=404 and unbound generate/count=503 behavior;
+// the current server rejects unbound or unavailable cachedContent with 409 ABORTED.
 // Default (or --new) expects v1beta create, owner pinning, rejection gates, and restart persistence.
 // Optional CC_LB_BASELINE_BIN=/absolute/path/to/old/cc-lb seeds populated SQLite
 // through public APIs, then upgrades that same database with CC_LB_BIN before new cases.
@@ -432,8 +433,12 @@ async function unavailable(name, label, key = clientKey) {
   for (const [route, body] of [[GENERATE, generationBody(name)], [COUNT, countBody(name)]]) {
     const before = journal.length;
     const result = await proxy('POST', route, body, key);
-    status(result, 503, label);
-    assert.equal(result.json?.error?.status, 'UNAVAILABLE', `${label}: missing provider-shaped unavailable status`);
+    status(result, baseline ? 503 : 409, label);
+    assert.equal(
+      result.json?.error?.status,
+      baseline ? 'UNAVAILABLE' : 'ABORTED',
+      `${label}: missing provider-shaped rejection status`,
+    );
     noDispatch(before, label);
   }
 }
@@ -520,7 +525,7 @@ async function commonCases() {
   });
   await test('unbound generate and wrapped count fail closed', async () => {
     await unavailable('cachedContents/unbound-loopback', 'Unbound resource');
-    return 'both503 UNAVAILABLE; zero dispatches';
+    return baseline ? 'both503 UNAVAILABLE; zero dispatches' : 'both409 ABORTED; zero dispatches';
   });
 }
 async function baselineCases() {
@@ -575,7 +580,7 @@ async function newCases(ids) {
     noDispatch(beforeProvisioning, 'Isolated principal provisioning');
     await unavailable(name, 'Principal B must not inherit principal A cache ownership', isolationClientKey);
     await ownerReuse(name, 'Original principal A retains its known cache');
-    return 'principal B generate/count503 with zero dispatch; original principal A generate/count200 on owner A';
+    return 'principal B generate/count409 with zero dispatch; original principal A generate/count200 on owner A';
   });
   await setEnabled(ids.B, true);
   await test('generate and count reuse A with B enabled', async () => {
@@ -586,7 +591,7 @@ async function newCases(ids) {
   await awaitSoleOwner(ids.principal, ids.B);
   await test('disabled A never fails over its cache to B', async () => {
     await unavailable(name, 'Disabled owner');
-    return 'both503; zero B requests';
+    return 'both409; zero B requests';
   });
   await test('duplicate name from B conflicts without retargeting A', async () => {
     const before = journal.length;
@@ -595,7 +600,7 @@ async function newCases(ids) {
     status(result, 503, 'Cross-owner duplicate');
     exactly(before, 'B', 'POST', CREATE, 'Cross-owner duplicate');
     await unavailable(name, 'Duplicate must not retarget disabled A');
-    return 'B create503; resource still503 while A disabled; no reuse dispatched';
+    return 'B create503; resource still409 while A disabled; no reuse dispatched';
   });
   await setEnabled(ids.A, true);
   await test('original A binding survives conflicting B response', async () => {
@@ -632,7 +637,7 @@ async function newCases(ids) {
       exactly(before, 'B', 'POST', CREATE, label);
       await unavailable(reference, `${label} must not bind`);
       if (reference !== candidate) await unavailable(candidate, `${label} must not bind canonical candidate`);
-      return 'create503; generate/count503; journal has only rejected create';
+      return 'create503; generate/count409; journal has only rejected create';
     });
   }
   await test('provider403 does not establish a binding', async () => {
@@ -643,7 +648,7 @@ async function newCases(ids) {
     status(await proxy('POST', CREATE, createBody()), 403, 'Provider error');
     exactly(before, 'B', 'POST', CREATE, 'Provider error');
     await unavailable(rejectedName, 'Provider error must not bind');
-    return '403 pass-through; generate/count503 without dispatch';
+    return '403 pass-through; generate/count409 without dispatch';
   });
   await test('owner binding persists across server restart', async () => {
     await stopServer();
@@ -653,7 +658,7 @@ async function newCases(ids) {
     await unavailable(name, 'Restarted disabled owner');
     await setEnabled(ids.A, true);
     await ownerReuse(name, 'Restarted persisted owner');
-    return 'same SQLite/key; disabled A503, reenabled A200; no retarget to B';
+    return 'same SQLite/key; disabled A409, reenabled A200; no retarget to B';
   });
   await setEnabled(ids.B, false);
   await awaitSoleOwner(ids.principal, ids.A);
@@ -706,7 +711,7 @@ async function newCases(ids) {
       check(!plan, `${mutation.label}: fake create fixture was not consumed`);
       await ownerReuse(mutation.newName, `${mutation.label} new cache reuse`, 'C', mutation.listener);
       previousName = mutation.newName;
-      return 'old cache503 with zero dispatch; new cache created/reused on the new owner epoch';
+      return 'old cache409 with zero dispatch; new cache created/reused on the new owner epoch';
     });
   }
   await test('in-flight create cannot bind after its owner epoch changes', async () => {
@@ -749,7 +754,7 @@ async function newCases(ids) {
       assert.equal(freshEntry.listener, 'fake-provider-secondary', 'Fresh create used stale base URL');
       check(!plan, 'Fresh create after in-flight mutation did not consume its provider fixture');
       await ownerReuse(freshName, 'Fresh cache after in-flight mutation', 'C', 'fake-provider-secondary');
-      return 'admin commit precedes provider response release; stale create503, unbound reuse503/no dispatch; fresh cache200';
+      return 'admin commit precedes provider response release; stale create503, unbound reuse409/no dispatch; fresh cache200';
     } finally {
       hold.release();
       await pending;
