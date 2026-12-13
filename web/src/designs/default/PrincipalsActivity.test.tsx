@@ -118,7 +118,7 @@ describe('PrincipalsActivity cost completeness', () => {
     ]);
     const total = screen.getByTestId('principal-usage-total-cost');
     expect(total.textContent).toBe('$3+');
-    expect(total.getAttribute('title')).toBe('Exact: $2.5000+');
+    expect(total.getAttribute('title')).toBe('Exact: $2.500000+');
     expect(screen.getByText('1 unpriced')).toBeDefined();
   });
   it('preserves a known zero and legacy recorded costs', () => {

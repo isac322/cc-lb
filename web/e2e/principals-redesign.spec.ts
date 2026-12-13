@@ -4,18 +4,18 @@ const PRINCIPAL_PROD = 'prn-prod';
 const PRINCIPAL_HUMAN = 'prn-human';
 const PRINCIPAL_DISABLED = 'prn-disabled';
 
+const json = (body: unknown, status = 200) => ({
+  status,
+  contentType: 'application/json',
+  body: JSON.stringify(body),
+});
+
 async function installPrincipalsFixtures(page: Page, theme: 'dark' | 'light' = 'dark') {
   await page.addInitScript((selectedTheme) => {
     localStorage.setItem('cc-lb-admin-token', 'test-token');
     localStorage.setItem('cclb.theme', selectedTheme);
     localStorage.setItem('cclb.locale', 'en-US');
   }, theme);
-
-  const json = (body: unknown, status = 200) => ({
-    status,
-    contentType: 'application/json',
-    body: JSON.stringify(body),
-  });
 
   await page.route('**/admin/health', (route) =>
     route.fulfill(json({ status: 'ok', version: '0.6.4' })),
@@ -307,10 +307,7 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
     page.on('pageerror', (err) => errors.push(err.message));
 
     await installPrincipalsFixtures(page, 'dark');
-    await page.route('**/admin/v1/quota/latest**', (route) =>
-      route.fulfill(json({ upstreams: [] })),
-    );
-    await page.route('**/admin/v1/upstreams/runtime-status**', (route) =>
+    await page.route('**/admin/v1/subscription-quotas/latest**', (route) =>
       route.fulfill(json({ upstreams: [] })),
     );
     await page.setViewportSize({ width: 1440, height: 900 });
@@ -323,7 +320,10 @@ test.describe('Principals S1 sidebar + U1 usage + Thin Identity Record', () => {
 
     await page.getByTestId('upstream-filter-trigger').click();
     await expect(page.getByTestId('upstream-filter-popover')).toBeVisible();
-    await page.getByRole('button', { name: 'Subscription' }).click();
+    await page
+      .getByTestId('upstream-filter-popover')
+      .getByRole('button', { name: 'Subscription' })
+      .click();
     await expect(page.getByTestId('upstream-active-filter-pill')).toContainText('Subscription');
     await page.getByRole('button', { name: 'Clear active filters' }).click();
     await expect(page.getByTestId('upstream-active-filter-pill')).toHaveCount(0);

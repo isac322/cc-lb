@@ -253,7 +253,7 @@ const UPSTREAM_VIEW_DEFAULTS = {
   filter: 'all',
   status: 'all',
   auth: 'all',
-  provider: 'all',
+  providerFilter: 'all',
   sort: 'attention',
 } as const;
 
@@ -264,7 +264,7 @@ const upstreamSearchSchema = z.object({
   filter: z.enum(UPSTREAM_FILTERS).default('all').catch('all'),
   status: z.enum(UPSTREAM_STATUS_FILTERS).default('all').catch('all'),
   auth: z.enum(UPSTREAM_AUTH_FILTERS).default('all').catch('all'),
-  provider: z.enum(UPSTREAM_PROVIDER_FILTERS).default('all').catch('all'),
+  providerFilter: z.enum(UPSTREAM_PROVIDER_FILTERS).default('all').catch('all'),
   sort: z.enum(UPSTREAM_SORTS).default('attention').catch('attention'),
 });
 
@@ -529,7 +529,7 @@ function UpstreamSidebarToolbar({
     filter?: UpstreamFilter;
     status?: UpstreamStatusFilter;
     auth?: UpstreamAuthFilter;
-    provider?: UpstreamProviderFilter;
+    providerFilter?: UpstreamProviderFilter;
     sort?: UpstreamSort;
   }) => void;
   onClearFacets: () => void;
@@ -711,7 +711,10 @@ function UpstreamSidebarToolbar({
                             key={opt.id}
                             type="button"
                             onClick={() =>
-                              onChange({ filter: 'all', provider: opt.id })
+                              onChange({
+                                filter: 'all',
+                                providerFilter: opt.id,
+                              })
                             }
                             className={cx(
                               'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
@@ -816,7 +819,7 @@ function UpstreamsPage() {
   const legacyFilter = search.filter ?? 'all';
   const searchStatus = search.status ?? 'all';
   const searchAuth = search.auth ?? 'all';
-  const searchProvider = search.provider ?? 'all';
+  const searchProvider = search.providerFilter ?? 'all';
   const effectiveStatus: UpstreamStatusFilter =
     searchStatus !== 'all'
       ? searchStatus
@@ -1048,7 +1051,7 @@ function UpstreamsPage() {
         ...view,
         status: effectiveStatus,
         auth: effectiveAuth,
-        provider: effectiveProvider,
+        providerFilter: effectiveProvider,
       },
       resetScroll: false,
     });
@@ -1056,7 +1059,7 @@ function UpstreamsPage() {
     patch: Partial<EntityListView<UpstreamFilter, UpstreamSort>> & {
       status?: UpstreamStatusFilter;
       auth?: UpstreamAuthFilter;
-      provider?: UpstreamProviderFilter;
+      providerFilter?: UpstreamProviderFilter;
     },
   ) =>
     navigate({
@@ -1067,7 +1070,7 @@ function UpstreamsPage() {
         ...view,
         status: effectiveStatus,
         auth: effectiveAuth,
-        provider: effectiveProvider,
+        providerFilter: effectiveProvider,
         ...patch,
       },
     });
@@ -1144,7 +1147,7 @@ function UpstreamsPage() {
               filter: 'all',
               status: 'all',
               auth: 'all',
-              provider: 'all',
+              providerFilter: 'all',
             }),
         }}
         toolbarSlot={
@@ -1163,7 +1166,7 @@ function UpstreamsPage() {
                 filter: 'all',
                 status: 'all',
                 auth: 'all',
-                provider: 'all',
+                providerFilter: 'all',
               })
             }
           />

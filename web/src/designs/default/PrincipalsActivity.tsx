@@ -8,11 +8,7 @@ import {
   Skeleton,
 } from '../../components/ui/primitives';
 import type { UsageBucket } from '../../lib/api';
-import {
-  formatCostMicros,
-  formatCostMicrosInteger,
-  formatCount,
-} from '../../lib/format';
+import { formatCostMicrosInteger, formatCount } from '../../lib/format';
 import {
   usePreviewInstallation,
   useProviderScope,
@@ -320,31 +316,33 @@ export function PrincipalsActivity({
               </div>
             </div>
 
-            {/* 4. Est. catalog cost: whole dollars only (exact micros on hover) */}
+            {/* 4. Est. catalog cost: whole dollars only (exact 6-decimal micros on hover) */}
             <div className="flex min-w-0 flex-col gap-3.5 border-l border-row pl-4 @2xl:pl-5">
               <div>
                 <div className="text-caption text-text-faint">
                   Est. catalog cost
                 </div>
-                <div
-                  data-testid="principal-usage-total-cost"
-                  title={
-                    isIndeterminatePricing(grandTotals.pricing_completeness)
-                      ? undefined
-                      : `Exact: ${formatCostMicros(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`
-                  }
-                  className="mt-0.5 text-display tabular-nums text-text"
-                >
-                  {isIndeterminatePricing(grandTotals.pricing_completeness)
-                    ? '—'
-                    : `${formatCostMicrosInteger(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`}
+                <div className="mt-0.5 flex items-baseline gap-1.5 tabular-nums">
+                  <span
+                    data-testid="principal-usage-total-cost"
+                    title={
+                      isIndeterminatePricing(grandTotals.pricing_completeness)
+                        ? undefined
+                        : `Exact: $${(grandTotals.cost / 1_000_000).toFixed(6)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`
+                    }
+                    className="text-display text-text"
+                  >
+                    {isIndeterminatePricing(grandTotals.pricing_completeness)
+                      ? '—'
+                      : `${formatCostMicrosInteger(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`}
+                  </span>
+                  {isIndeterminatePricing(grandTotals.pricing_completeness) ||
+                  grandTotals.pricing_completeness === 'partial' ? (
+                    <span className="truncate text-caption text-text-faint">
+                      {pricingQualifier(grandTotals)}
+                    </span>
+                  ) : null}
                 </div>
-                {isIndeterminatePricing(grandTotals.pricing_completeness) ||
-                grandTotals.pricing_completeness === 'partial' ? (
-                  <p className="mt-0.5 text-caption text-text-faint">
-                    {pricingQualifier(grandTotals)}
-                  </p>
-                ) : null}
               </div>
               <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-x-2.5 gap-y-1.5 text-body-sm">
                 {activeProviders.map(({ provider, label, totals }) => {
@@ -358,7 +356,7 @@ export function PrincipalsActivity({
                     : `${formatCostMicrosInteger(totals.cost)}${suffix}`;
                   const exactTitle = indeterminate
                     ? undefined
-                    : `Exact: ${formatCostMicros(totals.cost)}${suffix}`;
+                    : `Exact: $${(totals.cost / 1_000_000).toFixed(6)}${suffix}`;
                   return (
                     <div
                       key={`${principalId}-${provider}-cost`}
