@@ -36,7 +36,6 @@ import {
   INPUT_CLASS,
   Modal,
   Notice,
-  PageContainer,
   PageHeader,
   SECTION_LINK_CLASS,
   Section,
@@ -306,7 +305,13 @@ export function FederationPage() {
   const SIGNING_KEYS_PANE = '__signing_keys__';
   const UNMATCHED_IDENTITIES_PANE = '__unmatched_identities__';
   const [selectedPane, setSelectedPane] = useState<string | null>(null);
+  const detailPaneRef = useRef<HTMLDivElement | null>(null);
   const { copy } = useCopyButton();
+
+  useEffect(() => {
+    if (selectedPane === null) return;
+    detailPaneRef.current?.scrollTo?.({ top: 0 });
+  }, [selectedPane]);
 
   const issuersQuery = useFederationIssuers();
   const rulesQuery = useFederationRules();
@@ -1151,45 +1156,63 @@ export function FederationPage() {
   );
 
   return (
-    <PageContainer>
-      <PageHeader title="Federation" />
+    <div
+      className={cx(
+        'flex flex-col gap-6 w-full max-w-[90rem] mx-auto px-4 pt-5 md:px-8 md:pt-8 lg:px-10 lg:pt-8',
+        activeTab === 'config'
+          ? 'pb-10 lg:h-shell lg:min-h-0 lg:overflow-hidden lg:pb-6'
+          : 'pb-10 lg:pb-16',
+      )}
+    >
+      <div className="shrink-0">
+        <PageHeader title="Federation" />
+      </div>
 
-      <div className="space-y-8">
-        <Tabs
-          ariaLabel="Federation sections"
-          idPrefix="federation"
-          value={activeTab}
-          onChange={setTab}
-          items={[
-            {
-              value: 'config',
-              label: 'Configuration',
-              trailing:
-                !issuersInitialized ||
-                (issuersQuery.isFetching &&
-                  issuers.length === 0) ? undefined : issuers.length > 0 ? (
-                  <Badge tone="neutral">{issuers.length}</Badge>
-                ) : (
-                  <span className="text-caption text-text-faint">Empty</span>
-                ),
-            },
-            {
-              value: 'setup',
-              label: 'Automated setup',
-            },
-          ]}
-          trailing={
-            <Link
-              to="/connect"
-              search={{ auth: 'federation' }}
-              className={cx(SECTION_LINK_CLASS, 'max-md:min-h-10 md:h-9')}
-            >
-              <span className="max-sm:hidden">User onboarding in Connect</span>
-              <span className="sm:hidden">Connect</span>
-              <ArrowUpRight className="size-3.5" aria-hidden="true" />
-            </Link>
-          }
-        />
+      <div
+        className={cx(
+          'flex flex-col gap-6',
+          activeTab === 'config' && 'lg:flex-1 lg:min-h-0',
+        )}
+      >
+        <div className="shrink-0">
+          <Tabs
+            ariaLabel="Federation sections"
+            idPrefix="federation"
+            value={activeTab}
+            onChange={setTab}
+            items={[
+              {
+                value: 'config',
+                label: 'Configuration',
+                trailing:
+                  !issuersInitialized ||
+                  (issuersQuery.isFetching &&
+                    issuers.length === 0) ? undefined : issuers.length > 0 ? (
+                    <Badge tone="neutral">{issuers.length}</Badge>
+                  ) : (
+                    <span className="text-caption text-text-faint">Empty</span>
+                  ),
+              },
+              {
+                value: 'setup',
+                label: 'Automated setup',
+              },
+            ]}
+            trailing={
+              <Link
+                to="/connect"
+                search={{ auth: 'federation' }}
+                className={cx(SECTION_LINK_CLASS, 'max-md:min-h-10 md:h-9')}
+              >
+                <span className="max-sm:hidden">
+                  User onboarding in Connect
+                </span>
+                <span className="sm:hidden">Connect</span>
+                <ArrowUpRight className="size-3.5" aria-hidden="true" />
+              </Link>
+            }
+          />
+        </div>
 
         {activeTab === 'setup' ? (
           <div {...tabPanelProps('federation', 'setup')}>
@@ -1203,70 +1226,81 @@ export function FederationPage() {
             />
           </div>
         ) : (
-          <div {...tabPanelProps('federation', 'config')} className="space-y-6">
+          <div
+            {...tabPanelProps('federation', 'config')}
+            className="flex flex-col gap-6 lg:flex-1 lg:min-h-0"
+          >
             {conflictBanner && !dialogOpen ? (
-              <Notice
-                variant="banner"
-                tone="danger"
-                title="Revision conflict"
-                action={
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => {
-                      setConflictBanner(null);
-                      void Promise.all([
-                        issuersQuery.refetch(),
-                        rulesQuery.refetch(),
-                        identitiesQuery.refetch(),
-                        signingKeysQuery.refetch(),
-                      ]);
-                    }}
-                  >
-                    Refresh data
-                  </Button>
-                }
-              >
-                {conflictBanner}
-              </Notice>
+              <div className="shrink-0">
+                <Notice
+                  variant="banner"
+                  tone="danger"
+                  title="Revision conflict"
+                  action={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => {
+                        setConflictBanner(null);
+                        void Promise.all([
+                          issuersQuery.refetch(),
+                          rulesQuery.refetch(),
+                          identitiesQuery.refetch(),
+                          signingKeysQuery.refetch(),
+                        ]);
+                      }}
+                    >
+                      Refresh data
+                    </Button>
+                  }
+                >
+                  {conflictBanner}
+                </Notice>
+              </div>
             ) : null}
 
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-[268px_minmax(0,1fr)] lg:gap-0">
-              {/* Left Rail: OIDC Issuers + Signing Keys footer */}
+            <div
+              data-testid="federation-split"
+              className="grid grid-cols-1 gap-6 lg:grid-cols-[276px_minmax(0,1fr)] lg:gap-0 lg:flex-1 lg:min-h-0"
+            >
+              {/* Left Rail: pinned header, independently scrollable OIDC issuer list, bottom-pinned Signing Keys */}
               <aside
                 aria-label="OIDC issuers list"
-                className="flex flex-col justify-between gap-4 border-b border-border pb-4 lg:border-r lg:border-b-0 lg:pr-4 lg:pb-0"
+                className="flex flex-col border-b border-border pb-4 lg:h-full lg:min-h-0 lg:border-r lg:border-b-0 lg:pr-4 lg:pb-0"
               >
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
-                      <h2 className="text-label font-semibold text-text">
-                        OIDC issuers
-                      </h2>
-                      {issuersInitialized ? (
-                        <span className="text-caption text-text-faint">
-                          ({issuers.length})
-                        </span>
-                      ) : null}
-                      <HelpIcon
-                        label="OIDC issuers info"
-                        text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer) or via an optional reverse-proxy IAP header."
-                      />
-                    </div>
-                    {issuers.length > 0 ||
-                    isSigningKeysSelected ||
-                    isUnmatchedSelected ? (
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        iconLeft={<Plus />}
-                        onClick={openCreateIssuer}
-                      >
-                        Add issuer
-                      </Button>
+                <div className="shrink-0 flex items-center justify-between gap-2 pb-3">
+                  <div className="flex items-center gap-1.5">
+                    <h2 className="text-label font-semibold text-text">
+                      OIDC issuers
+                    </h2>
+                    {issuersInitialized ? (
+                      <span className="text-caption text-text-faint">
+                        ({issuers.length})
+                      </span>
                     ) : null}
+                    <HelpIcon
+                      label="OIDC issuers info"
+                      text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer) or via an optional reverse-proxy IAP header."
+                    />
                   </div>
+                  {issuers.length > 0 ||
+                  isSigningKeysSelected ||
+                  isUnmatchedSelected ? (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      iconLeft={<Plus />}
+                      onClick={openCreateIssuer}
+                    >
+                      Add issuer
+                    </Button>
+                  ) : null}
+                </div>
 
+                <div
+                  data-testid="federation-issuer-list-scroll"
+                  className="min-w-0 lg:flex-1 lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pr-1"
+                >
                   {!issuersInitialized && !issuersQuery.isError ? (
                     <div className="glass rounded-md overflow-hidden">
                       <table className="w-full">
@@ -1277,7 +1311,7 @@ export function FederationPage() {
                       </table>
                     </div>
                   ) : issuers.length > 0 ? (
-                    <div className="flex flex-col gap-1">
+                    <div className="flex flex-col gap-1 pb-2">
                       {issuers.map((issuer) => {
                         const isSelected =
                           !isSigningKeysSelected &&
@@ -1352,8 +1386,11 @@ export function FederationPage() {
                   ) : null}
                 </div>
 
-                {/* Rail footer: Unmatched identities (if any) + Signing Keys */}
-                <div className="space-y-1 border-t border-border pt-3">
+                {/* Rail footer: pinned to bottom of viewport height */}
+                <div
+                  data-testid="federation-rail-footer"
+                  className="shrink-0 mt-4 space-y-1 border-t border-border pt-3 lg:mt-0 lg:pb-1"
+                >
                   {issuersInitialized &&
                   identitiesInitialized &&
                   unmatchedIdentities.length > 0 ? (
@@ -1433,8 +1470,12 @@ export function FederationPage() {
                 </div>
               </aside>
 
-              {/* Right Detail Pane */}
-              <div className="min-w-0 space-y-8 lg:pl-6">
+              {/* Right Detail Pane: independently scrollable */}
+              <div
+                ref={detailPaneRef}
+                data-testid="federation-detail-scroll"
+                className="min-w-0 space-y-8 lg:h-full lg:min-h-0 lg:overflow-y-auto lg:overscroll-contain lg:pl-6 lg:pr-2 lg:pb-6"
+              >
                 {isUnmatchedSelected ? (
                   <Section
                     title="Unmatched external identities"
@@ -3474,6 +3515,6 @@ export function FederationPage() {
         closeOnConfirm={false}
         onConfirm={() => void confirmRetireSigningKey()}
       />
-    </PageContainer>
+    </div>
   );
 }
