@@ -1,3 +1,4 @@
+import { Popover as BasePopover } from '@base-ui/react/popover';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   createFileRoute,
@@ -6,13 +7,18 @@ import {
   useNavigate,
 } from '@tanstack/react-router';
 import {
+  ArrowUpDown,
   ArrowUpRight,
+  Check,
   Coins,
   ExternalLink,
   KeyRound,
   Plus,
   PowerOff,
   RefreshCw,
+  Search,
+  SlidersHorizontal,
+  X,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -66,6 +72,7 @@ import {
   cx,
   EmptyState,
   IconButton,
+  INPUT_SM_CLASS,
   Notice,
   SegmentedControl,
   Skeleton,
@@ -227,12 +234,26 @@ const UPSTREAM_FILTERS = [
   'credential',
 ] as const;
 type UpstreamFilter = (typeof UPSTREAM_FILTERS)[number];
+const UPSTREAM_STATUS_FILTERS = ['all', 'attention', 'disabled'] as const;
+type UpstreamStatusFilter = (typeof UPSTREAM_STATUS_FILTERS)[number];
+const UPSTREAM_AUTH_FILTERS = [
+  'all',
+  'oauth',
+  'api_key',
+  'credential',
+] as const;
+type UpstreamAuthFilter = (typeof UPSTREAM_AUTH_FILTERS)[number];
+const UPSTREAM_PROVIDER_FILTERS = ['all', ...PROVIDER_FAMILIES] as const;
+type UpstreamProviderFilter = (typeof UPSTREAM_PROVIDER_FILTERS)[number];
 const UPSTREAM_SORTS = ['attention', 'usage', 'name'] as const;
 type UpstreamSort = (typeof UPSTREAM_SORTS)[number];
 
 const UPSTREAM_VIEW_DEFAULTS = {
   q: '',
   filter: 'all',
+  status: 'all',
+  auth: 'all',
+  providerFilter: 'all',
   sort: 'attention',
 } as const;
 
@@ -241,6 +262,9 @@ const upstreamSearchSchema = z.object({
   action: z.enum(['new', 'reconnect']).optional(),
   q: z.string().default('').catch(''),
   filter: z.enum(UPSTREAM_FILTERS).default('all').catch('all'),
+  status: z.enum(UPSTREAM_STATUS_FILTERS).default('all').catch('all'),
+  auth: z.enum(UPSTREAM_AUTH_FILTERS).default('all').catch('all'),
+  providerFilter: z.enum(UPSTREAM_PROVIDER_FILTERS).default('all').catch('all'),
   sort: z.enum(UPSTREAM_SORTS).default('attention').catch('attention'),
 });
 
@@ -480,13 +504,344 @@ function upstreamRowId(row: UpstreamUsageRow): string {
   return row.upstream.id;
 }
 
+function UpstreamSidebarToolbar({
+  q,
+  status,
+  auth,
+  provider,
+  availableProviders,
+  sort,
+  attentionCount,
+  disabledCount,
+  onChange,
+  onClearFacets,
+}: {
+  q: string;
+  status: UpstreamStatusFilter;
+  auth: UpstreamAuthFilter;
+  provider: UpstreamProviderFilter;
+  availableProviders: readonly ProviderFamily[];
+  sort: UpstreamSort;
+  attentionCount: number;
+  disabledCount: number;
+  onChange: (patch: {
+    q?: string;
+    filter?: UpstreamFilter;
+    status?: UpstreamStatusFilter;
+    auth?: UpstreamAuthFilter;
+    providerFilter?: UpstreamProviderFilter;
+    sort?: UpstreamSort;
+  }) => void;
+  onClearFacets: () => void;
+}) {
+  const [filterOpen, setFilterOpen] = useState(false);
+  const [sortOpen, setSortOpen] = useState(false);
+
+  const activeLabels = [
+    status === 'attention'
+      ? 'Needs attention'
+      : status === 'disabled'
+        ? 'Disabled'
+        : null,
+    auth === 'oauth'
+      ? 'Subscription'
+      : auth === 'api_key'
+        ? 'API key'
+        : auth === 'credential'
+          ? 'Credential'
+          : null,
+    provider !== 'all' ? PROVIDER_LABELS[provider] : null,
+  ].filter((x): x is string => x !== null);
+
+  const sortLabel =
+    sort === 'attention'
+      ? 'Attention'
+      : sort === 'usage'
+        ? 'Highest usage'
+        : 'Name';
+
+  return (
+    <div className="flex flex-col gap-2" data-testid="upstream-sidebar-toolbar">
+      <label className="relative block">
+        <span className="sr-only">Search upstreams</span>
+        <Search
+          aria-hidden="true"
+          strokeWidth={1.75}
+          className="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-text-faint"
+        />
+        <input
+          type="search"
+          value={q}
+          placeholder="Search upstreams"
+          onChange={(e) => onChange({ q: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape' && q !== '') {
+              e.preventDefault();
+              onChange({ q: '' });
+            }
+          }}
+          className={cx(INPUT_SM_CLASS, 'w-full pl-8 max-md:h-10')}
+          data-testid="entity-list-search"
+        />
+      </label>
+
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <BasePopover.Root open={filterOpen} onOpenChange={setFilterOpen}>
+            <BasePopover.Trigger
+              type="button"
+              data-testid="upstream-filter-trigger"
+              className={cx(
+                buttonClassName(
+                  activeLabels.length > 0 ? 'secondary' : 'ghost',
+                  'sm',
+                ),
+                'h-7 px-2 max-md:h-10',
+              )}
+            >
+              <SlidersHorizontal className="size-3.5" aria-hidden="true" />
+              <span>Filter</span>
+            </BasePopover.Trigger>
+            <BasePopover.Portal>
+              <BasePopover.Positioner
+                align="start"
+                sideOffset={6}
+                className="z-50"
+              >
+                <BasePopover.Popup
+                  data-testid="upstream-filter-popover"
+                  className="glass-strong w-64 rounded-md p-2.5 shadow-overlay outline-none"
+                >
+                  <div className="space-y-2.5">
+                    <div>
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Status
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'All statuses' },
+                          {
+                            id: 'attention',
+                            label:
+                              attentionCount > 0
+                                ? `Needs attention (${attentionCount})`
+                                : 'Needs attention',
+                          },
+                          {
+                            id: 'disabled',
+                            label:
+                              disabledCount > 0
+                                ? `Disabled (${disabledCount})`
+                                : 'Disabled',
+                          },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', status: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            status === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {status === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    <div className="border-t border-row pt-2">
+                      <div className="px-2 pb-1 text-overline text-text-faint">
+                        Auth
+                      </div>
+                      {(
+                        [
+                          { id: 'all', label: 'Any auth' },
+                          { id: 'oauth', label: 'Subscription' },
+                          { id: 'api_key', label: 'API key' },
+                          { id: 'credential', label: 'Credential' },
+                        ] as const
+                      ).map((opt) => (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() =>
+                            onChange({ filter: 'all', auth: opt.id })
+                          }
+                          className={cx(
+                            'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                            auth === opt.id
+                              ? 'bg-selected font-medium text-text'
+                              : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                          )}
+                        >
+                          <span>{opt.label}</span>
+                          {auth === opt.id ? (
+                            <Check className="size-3.5" aria-hidden="true" />
+                          ) : null}
+                        </button>
+                      ))}
+                    </div>
+
+                    {availableProviders.length > 1 ? (
+                      <div className="border-t border-row pt-2">
+                        <div className="px-2 pb-1 text-overline text-text-faint">
+                          Provider
+                        </div>
+                        {(
+                          [
+                            { id: 'all', label: 'Any provider' },
+                            ...availableProviders.map((p) => ({
+                              id: p,
+                              label: PROVIDER_LABELS[p],
+                            })),
+                          ] as readonly {
+                            id: UpstreamProviderFilter;
+                            label: string;
+                          }[]
+                        ).map((opt) => (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            onClick={() =>
+                              onChange({
+                                filter: 'all',
+                                providerFilter: opt.id,
+                              })
+                            }
+                            className={cx(
+                              'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                              provider === opt.id
+                                ? 'bg-selected font-medium text-text'
+                                : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                            )}
+                          >
+                            <span>{opt.label}</span>
+                            {provider === opt.id ? (
+                              <Check className="size-3.5" aria-hidden="true" />
+                            ) : null}
+                          </button>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                </BasePopover.Popup>
+              </BasePopover.Positioner>
+            </BasePopover.Portal>
+          </BasePopover.Root>
+
+          {activeLabels.length > 0 ? (
+            <span
+              data-testid="upstream-active-filter-pill"
+              className="inline-flex h-6 max-w-[11rem] items-center gap-1 rounded-sm border border-accent/40 bg-selected pl-2 pr-1 text-caption text-text"
+              title={activeLabels.join(' · ')}
+            >
+              <span className="truncate">{activeLabels.join(' · ')}</span>
+              <button
+                type="button"
+                aria-label="Clear active filters"
+                onClick={onClearFacets}
+                className="inline-flex size-4 shrink-0 items-center justify-center rounded-xs text-text-faint hover:text-text"
+              >
+                <X className="size-3" aria-hidden="true" />
+              </button>
+            </span>
+          ) : null}
+        </div>
+
+        <BasePopover.Root open={sortOpen} onOpenChange={setSortOpen}>
+          <BasePopover.Trigger
+            type="button"
+            data-testid="upstream-sort-trigger"
+            className={cx(
+              buttonClassName('ghost', 'sm'),
+              'h-7 shrink-0 px-2 max-md:h-10',
+            )}
+          >
+            <ArrowUpDown className="size-3.5" aria-hidden="true" />
+            <span className="text-text-muted">
+              Sort: <span className="font-medium text-text">{sortLabel}</span>
+            </span>
+          </BasePopover.Trigger>
+          <BasePopover.Portal>
+            <BasePopover.Positioner align="end" sideOffset={6} className="z-50">
+              <BasePopover.Popup
+                data-testid="upstream-sort-popover"
+                className="glass-strong w-48 rounded-md p-1.5 shadow-overlay outline-none"
+              >
+                {(
+                  [
+                    { id: 'attention', label: 'Needs attention first' },
+                    { id: 'usage', label: 'Highest usage' },
+                    { id: 'name', label: 'Name (A–Z)' },
+                  ] as const
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => {
+                      onChange({ sort: opt.id });
+                      setSortOpen(false);
+                    }}
+                    className={cx(
+                      'flex w-full items-center justify-between rounded-sm px-2 py-1.5 text-left text-body-sm transition-colors',
+                      sort === opt.id
+                        ? 'bg-selected font-medium text-text'
+                        : 'text-text-muted hover:bg-hover-bg hover:text-text',
+                    )}
+                  >
+                    <span>{opt.label}</span>
+                    {sort === opt.id ? (
+                      <Check className="size-3.5" aria-hidden="true" />
+                    ) : null}
+                  </button>
+                ))}
+              </BasePopover.Popup>
+            </BasePopover.Positioner>
+          </BasePopover.Portal>
+        </BasePopover.Root>
+      </div>
+    </div>
+  );
+}
+
 function UpstreamsPage() {
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
   const { selectedId, action } = search;
+  const legacyFilter = search.filter ?? 'all';
+  const searchStatus = search.status ?? 'all';
+  const searchAuth = search.auth ?? 'all';
+  const searchProvider = search.providerFilter ?? 'all';
+  const effectiveStatus: UpstreamStatusFilter =
+    searchStatus !== 'all'
+      ? searchStatus
+      : legacyFilter === 'attention' || legacyFilter === 'disabled'
+        ? legacyFilter
+        : 'all';
+  const effectiveAuth: UpstreamAuthFilter =
+    searchAuth !== 'all'
+      ? searchAuth
+      : legacyFilter === 'oauth' ||
+          legacyFilter === 'api_key' ||
+          legacyFilter === 'credential'
+        ? legacyFilter
+        : 'all';
+  const effectiveProvider: UpstreamProviderFilter = searchProvider;
+  const hasActiveFacets =
+    effectiveStatus !== 'all' ||
+    effectiveAuth !== 'all' ||
+    effectiveProvider !== 'all';
   const view: EntityListView<UpstreamFilter, UpstreamSort> = {
     q: search.q ?? '',
-    filter: search.filter ?? 'all',
+    filter: legacyFilter,
     sort: search.sort ?? 'attention',
   };
   const navigate = useNavigate({ from: Route.fullPath });
@@ -551,6 +906,7 @@ function UpstreamsPage() {
           plan,
         ];
       },
+      alwaysShowToolbar: true,
       defaultFilter: 'all',
       filters: {
         all: () => true,
@@ -578,7 +934,57 @@ function UpstreamsPage() {
       providerScope.includes(providerOf(row.upstream.kind)),
   );
   const reconnectCount = countReconnectNudges(scopedRows);
-  const flatListView = useEntityListView(scopedRows, view, viewConfig);
+  const attentionCount = useMemo(
+    () => scopedRows.filter((row) => needsAttention(row, nowUnixSecs)).length,
+    [scopedRows, nowUnixSecs],
+  );
+  const disabledCount = useMemo(
+    () => scopedRows.filter((row) => !row.upstream.enabled).length,
+    [scopedRows],
+  );
+  const availableProviders = useMemo(() => {
+    const present = new Set(
+      scopedRows.map((row) => providerOf(row.upstream.kind)),
+    );
+    return PROVIDER_FAMILIES.filter((p) => present.has(p));
+  }, [scopedRows]);
+  const facetFilteredRows = useMemo(() => {
+    if (!hasActiveFacets) return scopedRows;
+    return scopedRows.filter((row) => {
+      if (effectiveStatus === 'attention' && !needsAttention(row, nowUnixSecs))
+        return false;
+      if (effectiveStatus === 'disabled' && row.upstream.enabled) return false;
+      if (
+        effectiveAuth !== 'all' &&
+        !upstreamMatchesAuthFilter(row.upstream.kind, effectiveAuth)
+      ) {
+        return false;
+      }
+      if (
+        effectiveProvider !== 'all' &&
+        providerOf(row.upstream.kind) !== effectiveProvider
+      ) {
+        return false;
+      }
+      return true;
+    });
+  }, [
+    scopedRows,
+    hasActiveFacets,
+    effectiveStatus,
+    effectiveAuth,
+    effectiveProvider,
+    nowUnixSecs,
+  ]);
+  const flatListViewRaw = useEntityListView(
+    facetFilteredRows,
+    { ...view, filter: 'all' },
+    viewConfig,
+  );
+  const flatListView = {
+    ...flatListViewRaw,
+    narrowed: flatListViewRaw.narrowed || hasActiveFacets,
+  };
   const visibility = useVisibility();
   const isHidden = visibility.gracePeriodElapsed || !visibility.visible;
   const wasHiddenRef = useRef(isHidden);
@@ -640,16 +1046,33 @@ function UpstreamsPage() {
   // a row below the fold would leave it out of view.
   const select = (id: string | undefined) =>
     navigate({
-      search: { selectedId: id, ...view },
+      search: {
+        selectedId: id,
+        ...view,
+        status: effectiveStatus,
+        auth: effectiveAuth,
+        providerFilter: effectiveProvider,
+      },
       resetScroll: false,
     });
   const changeView = (
-    patch: Partial<EntityListView<UpstreamFilter, UpstreamSort>>,
+    patch: Partial<EntityListView<UpstreamFilter, UpstreamSort>> & {
+      status?: UpstreamStatusFilter;
+      auth?: UpstreamAuthFilter;
+      providerFilter?: UpstreamProviderFilter;
+    },
   ) =>
     navigate({
       replace: true,
       resetScroll: false,
-      search: { selectedId, ...view, ...patch },
+      search: {
+        selectedId,
+        ...view,
+        status: effectiveStatus,
+        auth: effectiveAuth,
+        providerFilter: effectiveProvider,
+        ...patch,
+      },
     });
 
   // From md the detail pane is never blank: pick the first row of the
@@ -718,8 +1141,36 @@ function UpstreamsPage() {
           filterOptions: UPSTREAM_FILTER_OPTIONS,
           sortOptions: UPSTREAM_SORT_OPTIONS,
           onViewChange: changeView,
-          onClear: () => changeView({ q: '', filter: 'all' }),
+          onClear: () =>
+            changeView({
+              q: '',
+              filter: 'all',
+              status: 'all',
+              auth: 'all',
+              providerFilter: 'all',
+            }),
         }}
+        toolbarSlot={
+          <UpstreamSidebarToolbar
+            q={view.q}
+            status={effectiveStatus}
+            auth={effectiveAuth}
+            provider={effectiveProvider}
+            availableProviders={availableProviders}
+            sort={view.sort}
+            attentionCount={attentionCount}
+            disabledCount={disabledCount}
+            onChange={changeView}
+            onClearFacets={() =>
+              changeView({
+                filter: 'all',
+                status: 'all',
+                auth: 'all',
+                providerFilter: 'all',
+              })
+            }
+          />
+        }
         getId={upstreamRowId}
         renderRow={(row) => {
           const { upstream } = row;
