@@ -717,6 +717,9 @@ async fn live_reset_fence_blocks_usage_and_abandoned_openai_fence_recovers_befor
 }
 
 #[cfg(feature = "admin")]
+const TEST_ADMIN_AUTHORIZATION: &str = "Bearer test";
+
+#[cfg(feature = "admin")]
 struct TestAdminAuth;
 
 #[cfg(feature = "admin")]
@@ -728,10 +731,17 @@ impl cc_lb_admin::auth::AdminAuthProvider for TestAdminAuth {
     fn is_static_token(&self) -> bool {
         true
     }
-    async fn authenticate(&self, _: &http::HeaderMap) -> cc_lb_admin::auth::ProviderOutcome {
+    async fn authenticate(&self, headers: &http::HeaderMap) -> cc_lb_admin::auth::ProviderOutcome {
+        if headers
+            .get(http::header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            != Some(TEST_ADMIN_AUTHORIZATION)
+        {
+            return cc_lb_admin::auth::ProviderOutcome::NotPresent;
+        }
         cc_lb_admin::auth::ProviderOutcome::Verified(cc_lb_admin::auth::AdminIdentity {
-            authority: "test".to_owned(),
-            subject: "reset-integration".to_owned(),
+            authority: cc_lb_storage_api::RBAC_BREAK_GLASS_AUTHORITY.to_owned(),
+            subject: self.id().to_owned(),
             kind: cc_lb_admin::auth::AdminActorKind::BreakGlass,
             provider_id: self.id().to_owned(),
             email: None,
@@ -743,10 +753,27 @@ impl cc_lb_admin::auth::AdminAuthProvider for TestAdminAuth {
 }
 
 #[cfg(feature = "admin")]
-fn admin_router(
+async fn admin_router(
     fixture: &DispatchFixture,
     port: Arc<dyn LimitResetUsageRefreshPort>,
 ) -> axum::Router {
+    use cc_lb_admin::auth::{AdminAuthProvider as _, AdminAuthenticator};
+    use cc_lb_clock::Clock as _;
+
+    let provider = TestAdminAuth;
+    let mut config = (*fixture.dispatch.config).clone();
+    config.admin.auth.providers = vec![cc_lb_config::AdminAuthProviderConfig::StaticToken {
+        id: provider.id().to_owned(),
+        token_env: cc_lb_config::DEFAULT_ADMIN_TOKEN_ENV.to_owned(),
+    }];
+    cc_lb_admin::rbac::reconcile_startup(
+        fixture.storage.as_ref(),
+        &config.admin.auth,
+        cc_lb_clock::unix_secs(fixture.clock.now()),
+    )
+    .await
+    .expect("initialize test admin policy");
+
     cc_lb_admin::router(cc_lb_admin::AdminState {
         build: crate::build_meta::BuildMeta::current().admin_build_info(),
         config_path: None,
@@ -762,12 +789,10 @@ fn admin_router(
         warmup_window_verifier: None,
         limit_reset_usage_refresh: Some(port),
         dynamic_view: fixture.dispatch.dynamic_view.clone(),
-        config: fixture.dispatch.config.clone(),
+        config: Arc::new(config),
         dynamic_view_rebinder: None,
         scheduler: None,
-        admin_auth: Arc::new(cc_lb_admin::auth::AdminAuthenticator::new(vec![Arc::new(
-            TestAdminAuth,
-        )])),
+        admin_auth: Arc::new(AdminAuthenticator::new(vec![Arc::new(provider)])),
         start_time: std::time::Instant::now(),
         event_bus: None,
         storage_tail: cc_lb_admin::events::storage_tail_channel(),
@@ -780,7 +805,7 @@ fn admin_router(
 #[cfg(feature = "admin")]
 fn claim_request(id: Uuid) -> http::Request<axum::body::Body> {
     http::Request::post(format!("/admin/v1/upstreams/{id}/limit-resets/claim"))
-        .header("authorization", "Bearer test")
+        .header(http::header::AUTHORIZATION, TEST_ADMIN_AUTHORIZATION)
         .header("content-type", "application/json")
         .body(axum::body::Body::from(
             json!({
@@ -821,6 +846,7 @@ async fn admin_claim_awaits_actual_usage_publication_before_next_routing_selecti
         assert_eq!(selected(&fixture, &upstream), Uuid::from_u128(1));
 
         let response = admin_router(&fixture, Arc::new(fixture.dispatch.clone()))
+            .await
             .oneshot(claim_request(upstream.id))
             .await
             .unwrap();
@@ -889,15 +915,26 @@ async fn dropped_admin_request_does_not_cancel_committed_claim_usage_refresh() {
             dispatch: fixture.dispatch.clone(),
             finished: finished.clone(),
         }),
-    );
-    let request = tokio::spawn(async move { app.oneshot(claim_request(upstream.id)).await });
-    tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        provider.state.entered.notified(),
     )
-    .await
-    .expect("claim continuation starts its actual usage request");
+    .await;
+    let mut request = tokio::spawn(async move { app.oneshot(claim_request(upstream.id)).await });
+    tokio::select! {
+        started = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            provider.state.entered.notified(),
+        ) => started.expect("claim continuation starts its actual usage request"),
+        result = &mut request => {
+            let response = result.expect("claim request joins").expect("admin responds");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 64 * 1024).await.unwrap();
+            panic!("claim returned {status} before the usage request: {}", String::from_utf8_lossy(&body));
+        }
+    }
     request.abort();
+    assert!(
+        matches!(request.await, Err(error) if error.is_cancelled()),
+        "the admin request must be dropped while usage refresh is parked"
+    );
     provider.state.release.notify_one();
     tokio::time::timeout(std::time::Duration::from_secs(5), finished.notified())
         .await
@@ -1058,6 +1095,7 @@ async fn admin_claim_at_twenty_percent_leaves_the_decision_to_openai() {
 
     *provider.state.usage.lock().unwrap() = usage(upstream.kind, 20);
     let response = admin_router(&fixture, Arc::new(fixture.dispatch.clone()))
+        .await
         .oneshot(claim_request(upstream.id))
         .await
         .unwrap();
