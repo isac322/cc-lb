@@ -152,9 +152,25 @@ pub async fn spawn_admin_server_with_clock_and_auth(
     clock: ClockHandle,
     admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
 ) -> SpawnedAdminServer {
+    spawn_admin_server_with_config_clock_and_auth(Config::default(), clock, admin_auth).await
+}
+
+pub async fn spawn_admin_server_with_config(config: Config) -> SpawnedAdminServer {
+    spawn_admin_server_with_config_clock_and_auth(
+        config,
+        system_clock(),
+        static_token_auth("test-token"),
+    )
+    .await
+}
+
+pub async fn spawn_admin_server_with_config_clock_and_auth(
+    config: Config,
+    clock: ClockHandle,
+    admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
+) -> SpawnedAdminServer {
     let dir = tempfile::tempdir().expect("temp admin server dir");
     let storage = sqlite_storage_with_clock(dir.path(), "admin.sqlite", clock.clone()).await;
-    let config = Config::default();
     let dynamic_view = dynamic_view_holder(&config);
     let state = cc_lb_admin::AdminState {
         config_path: None,

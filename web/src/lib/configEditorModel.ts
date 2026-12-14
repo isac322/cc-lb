@@ -63,8 +63,15 @@ export const CONFIG_EDITOR_CATEGORIES = [
   {
     id: 'identity',
     label: 'Identity & access',
-    description: 'Admin authentication, proxy federation, and OAuth.',
-    roots: ['admin', 'federation', 'oauth', 'openai_oauth_compat'],
+    description:
+      'Admin authentication, proxy keys, proxy federation, and OAuth.',
+    roots: [
+      'admin',
+      'proxy_keys',
+      'federation',
+      'oauth',
+      'openai_oauth_compat',
+    ],
   },
   {
     id: 'quota',
@@ -483,6 +490,22 @@ export const CONFIG_EDITOR_SECTIONS = [
         path: 'federation.allow_loopback_jwks_http',
         impact:
           'Allowing loopback HTTP OIDC/JWKS URLs is intended for local testing only.',
+      },
+    ],
+  },
+  {
+    id: 'proxy-keys',
+    categoryId: 'identity',
+    label: 'Proxy keys',
+    description:
+      'Control whether static proxy keys can authenticate or be issued.',
+    paths: ['proxy_keys.*'],
+    advancedPaths: [],
+    danger: [
+      {
+        path: 'proxy_keys.disabled',
+        impact:
+          'Enabling this blocks all static proxy key authentication and prevents issuing new proxy keys until disabled again. Existing keys are preserved and not revoked.',
       },
     ],
   },
@@ -1390,6 +1413,16 @@ const CONFIG_FIELD_GUIDANCE: readonly {
       higher:
         'Expires entries earlier than the dispatch-anchored TTL, resulting in fewer warm hits.',
       impactDimensions: ['latency'],
+    },
+  },
+  {
+    pattern: 'proxy_keys.disabled',
+    guidance: {
+      description:
+        'Blocks all static proxy-key authentication on the proxy path and prevents issuing new proxy keys in the admin console without revoking existing keys.',
+      recommendation:
+        'Leave false to allow static proxy keys. Set to true when enforcing Federation-only authentication; re-enabling later restores existing unrevoked keys immediately.',
+      impactDimensions: ['security', 'availability'],
     },
   },
   {

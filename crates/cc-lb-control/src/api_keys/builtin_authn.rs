@@ -73,6 +73,7 @@ struct PrincipalMissFallback {
 pub struct BuiltinAuthn {
     key_store: Arc<KeyStore>,
     clock: ClockHandle,
+    proxy_keys_disabled: bool,
     principal_miss_fallback: Arc<OnceLock<PrincipalMissFallback>>,
     proxy_header_authenticator: Arc<OnceLock<ProxyHeaderAuthCallback>>,
 }
@@ -126,6 +127,8 @@ pub enum BuiltinAuthError {
     PrincipalDisabled,
     #[error("access denied")]
     AccessDenied,
+    #[error("proxy keys are disabled")]
+    ProxyKeysDisabled,
     #[error("api key storage unavailable")]
     Unavailable,
 }
@@ -134,7 +137,7 @@ impl BuiltinAuthError {
     pub fn http_status(&self) -> u16 {
         match self {
             Self::Unavailable => 503,
-            Self::PrincipalDisabled | Self::AccessDenied => 403,
+            Self::PrincipalDisabled | Self::AccessDenied | Self::ProxyKeysDisabled => 403,
             Self::MissingHeader
             | Self::InvalidFormat
             | Self::NotFound
@@ -151,9 +154,15 @@ impl BuiltinAuthn {
         Self {
             key_store,
             clock,
+            proxy_keys_disabled: false,
             principal_miss_fallback: Arc::new(OnceLock::new()),
             proxy_header_authenticator: Arc::new(OnceLock::new()),
         }
+    }
+
+    pub fn with_proxy_keys_disabled(mut self, disabled: bool) -> Self {
+        self.proxy_keys_disabled = disabled;
+        self
     }
 
     pub fn set_proxy_header_authenticator(&self, callback: ProxyHeaderAuthCallback) {
@@ -215,6 +224,9 @@ impl BuiltinAuthn {
 
         let (parsed_key_id, secret_bytes) =
             secret::parse(input).map_err(|_| BuiltinAuthError::InvalidFormat)?;
+        if self.proxy_keys_disabled {
+            return Err(BuiltinAuthError::ProxyKeysDisabled);
+        }
         let index_hash = secret::compute_index_hash(&secret_bytes);
         let (principal_id, key_id_storage, record) = self
             .key_store
@@ -1515,5 +1527,92 @@ mod tests {
             BuiltinAuthError::InvalidFormat
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn proxy_keys_disabled_blocks_static_keys_without_lookup_while_allowing_federation() {
+        use cc_lb_clock::Clock as _;
+        let generated = secret::generate_new();
+        let record = active_record(&generated);
+        let (authn, store) = api_key_authn(LookupAction::Return(Box::new(Some((
+            "principal-1".to_owned(),
+            generated.key_id.clone(),
+            record,
+        )))));
+        let authn = authn.with_proxy_keys_disabled(true);
+
+        // Valid static proxy key is rejected with 403 ProxyKeysDisabled without touching KeyStore.
+        let err = authn_error(
+            authn
+                .authenticate(
+                    &headers(generated.plaintext.expose()),
+                    &principal_view(true),
+                )
+                .await,
+        );
+        assert_eq!(err, BuiltinAuthError::ProxyKeysDisabled);
+        assert_eq!(err.http_status(), 403);
+        assert!(store.seen_index_hash.lock().unwrap().is_none());
+
+        // Malformed non-key credentials still fail with 401 InvalidFormat.
+        let malformed = authn_error(
+            authn
+                .authenticate(&headers("not-a-valid-key"), &principal_view(true))
+                .await,
+        );
+        assert_eq!(malformed, BuiltinAuthError::InvalidFormat);
+        assert_eq!(malformed.http_status(), 401);
+
+        // Federated JWTs continue to authenticate when static proxy keys are disabled.
+        let now = unix_secs(cc_lb_clock::SystemClock.now());
+        let key_pair = cc_lb_oidc::FederatedSigningKeyPair::generate("kid-1".to_owned()).unwrap();
+        let token = key_pair
+            .sign(&federated_claims("principal-1", now))
+            .unwrap();
+        let mut keys = HashMap::new();
+        keys.insert("kid-1".to_owned(), Arc::new(key_pair.verifying_key()));
+        let verifier = Arc::new(cc_lb_oidc::FederatedTokenVerifier::with_keys("cc-lb", keys));
+        let fed_view = principal_view_with_federation(true, verifier);
+        let fed_success = authn
+            .authenticate(&headers(&token), &fed_view)
+            .await
+            .expect("federated JWT remains allowed when proxy keys are disabled");
+        assert_eq!(fed_success.principal_id, "principal-1");
+
+        // Proxy-header federation also continues to authenticate when proxy keys are disabled.
+        let callback: ProxyHeaderAuthCallback = Arc::new(|_header, _token, _fp| {
+            Box::pin(async {
+                Ok(AuthnSuccess {
+                    principal_id: "jit-user".to_owned(),
+                    key_id: "fed:jit-user".to_owned(),
+                    record: synthetic_federated_key_record(
+                        "fed:jit-user",
+                        "fed".to_owned(),
+                        1,
+                        None,
+                    ),
+                    last_4: "jwt".to_owned(),
+                    api_key: None,
+                    federation: None,
+                    strip_proxy_headers: Arc::from([]),
+                })
+            })
+        });
+        authn.set_proxy_header_authenticator(callback);
+        let header_view = principal_view(true).with_proxy_auth_headers(
+            vec![http::HeaderName::from_static("cf-access-jwt-assertion")],
+            1,
+        );
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "cf-access-jwt-assertion",
+            HeaderValue::from_static("edge.jwt.token"),
+        );
+        hdrs.insert("x-api-key", HeaderValue::from_static("warp"));
+        let header_success = authn
+            .authenticate(&hdrs, &header_view)
+            .await
+            .expect("proxy-header auth remains allowed when proxy keys are disabled");
+        assert_eq!(header_success.principal_id, "jit-user");
     }
 }

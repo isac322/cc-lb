@@ -813,7 +813,10 @@ pub(super) async fn build_runtime_with_storage_core(
             Option<cc_lb_control::api_keys::limit_engine::ReservationTtlSweeperHandle>,
         >,
     > = Arc::new(tokio::sync::Mutex::new(limit_reservation_ttl_handle));
-    let builtin_authn = Arc::new(BuiltinAuthn::new(key_store.clone(), clock.clone()));
+    let builtin_authn = Arc::new(
+        BuiltinAuthn::new(key_store.clone(), clock.clone())
+            .with_proxy_keys_disabled(config.proxy_keys.disabled),
+    );
     let DispatcherParts {
         dispatcher,
         dns_resolver,

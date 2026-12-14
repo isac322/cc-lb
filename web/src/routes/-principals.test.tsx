@@ -86,6 +86,7 @@ vi.mock('../lib/queries', async () => {
     useDeletePrincipal: vi.fn(),
     useTogglePrincipal: vi.fn(),
     useSetAllowedModels: vi.fn(),
+    useStatus: vi.fn(),
     useUpdatePrincipalDefaultLimits: vi.fn(),
     useUpdatePrincipalCacheKeepalive: vi.fn(),
     useCacheKeepaliveSummary: vi.fn(),
@@ -232,6 +233,19 @@ beforeEach(() => {
   queryClient.clear();
   vi.mocked(queries.useUpstreams).mockReturnValue({
     data: { upstreams: [keepaliveUpstream] },
+    isLoading: false,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      version: '0.11.0',
+      git_sha: 'test',
+      uptime_secs: 120,
+      build: { rust_version: '1.99.1', profile: 'debug', target: 'test' },
+      generation: 1,
+      proxy_keys_disabled: false,
+      upstreams: [],
+    },
     isLoading: false,
     isPending: false,
   } as never);
@@ -2721,4 +2735,152 @@ test('Delete principal confirmation shows loading skeleton and error warning whe
       'Could not verify whether explicit federation rules target this principal.',
     ),
   ).toBeDefined();
+});
+
+test('ApiKeysCard shows disabled mode, blocks Issue key, styles keys as Blocked with hover state, and preserves revoke when proxy_keys_disabled is true', async () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      version: '0.11.0',
+      git_sha: 'test',
+      uptime_secs: 120,
+      build: { rust_version: '1.99.1', profile: 'debug', target: 'test' },
+      generation: 1,
+      proxy_keys_disabled: true,
+      upstreams: [],
+    },
+    isLoading: false,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.usePrincipalKeys).mockReturnValue({
+    data: {
+      keys: [
+        {
+          key_id: 'key-active',
+          label: 'dev-laptop',
+          last_4: '1a2b',
+          issued_at_unix_secs: 1_700_000_000,
+          revoked_at_unix_secs: null,
+          last_used_at_unix_secs: 1_700_000_500,
+        },
+        {
+          key_id: 'key-revoked',
+          label: 'old-ci',
+          last_4: '9f00',
+          issued_at_unix_secs: 1_699_000_000,
+          revoked_at_unix_secs: 1_699_500_000,
+          last_used_at_unix_secs: null,
+        },
+      ],
+    },
+    isLoading: false,
+    isPending: false,
+  } as never);
+  const issueMutate = vi.fn();
+  const revokeMutate = vi.fn();
+  vi.mocked(queries.useIssueKey).mockReturnValue({
+    mutate: issueMutate,
+    isPending: false,
+  } as never);
+  vi.mocked(queries.useRevokeKey).mockReturnValue({
+    mutate: revokeMutate,
+    isPending: false,
+  } as never);
+
+  renderWithProviders(<ApiKeysCard principal={principal} />);
+
+  // Header shows Disabled by config badge and Issue key button is disabled.
+  expect(screen.getByText('Disabled by config')).toBeDefined();
+  expect(screen.getByText('Proxy keys are disabled')).toBeDefined();
+  const issueButton = screen.getByRole('button', {
+    name: 'Issue key',
+  }) as HTMLButtonElement;
+  expect(issueButton.disabled).toBe(true);
+  fireEvent.click(issueButton);
+  expect(screen.queryByRole('dialog', { name: 'Issue proxy key' })).toBeNull();
+  expect(issueMutate).not.toHaveBeenCalled();
+
+  // Active key displays Blocked status (distinguished from Revoked) and shows status popover on row hover.
+  const activeRow = screen.getByText('dev-laptop').closest('tr');
+  expect(activeRow).not.toBeNull();
+  expect(within(activeRow as HTMLElement).getByText('Blocked')).toBeDefined();
+
+  const revokedRow = screen.getByText('old-ci').closest('tr');
+  expect(revokedRow).not.toBeNull();
+  expect(within(revokedRow as HTMLElement).getByText('Revoked')).toBeDefined();
+
+  fireEvent.mouseEnter(activeRow as HTMLElement);
+  await waitFor(() =>
+    expect(
+      screen.getByText(/Authentication with this key is blocked/),
+    ).toBeDefined(),
+  );
+
+  // Manual revoke remains functional even while proxy keys are disabled.
+  fireEvent.click(
+    screen.getByRole('button', { name: 'Revoke key dev-laptop (key-active)' }),
+  );
+  const confirm = screen.getByRole('alertdialog', {
+    name: 'Revoke proxy key?',
+  });
+  fireEvent.click(within(confirm).getByRole('button', { name: 'Revoke' }));
+  expect(revokeMutate).toHaveBeenCalledWith(
+    { id: 'p-1', key_id: 'key-active' },
+    expect.any(Object),
+  );
+});
+
+test('PrincipalFederationCard keeps Targeting rules collapsed by default when enabled, and expands by default when proxy_keys_disabled is true', () => {
+  vi.mocked(queries.useFederationIssuers).mockReturnValue({
+    data: { issuers: federationIssuersFixture },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+  vi.mocked(queries.useFederationRules).mockReturnValue({
+    data: {
+      rules: [
+        ruleFixture({
+          id: 'rule-app',
+          name: 'app-worker-rule',
+          issuer_id: 'iss-active',
+          target_principal_id: 'p-1',
+          enabled: true,
+        }),
+      ],
+    },
+    isLoading: false,
+    isPending: false,
+    isError: false,
+    refetch: vi.fn(),
+  } as never);
+
+  const defaultView = renderPrincipalDetail(
+    principalFixture({ id: 'p-1', name: 'app-worker' }),
+  );
+  const collapsedDetails = screen.getByTestId(
+    'principal-federation-rules',
+  ) as HTMLDetailsElement;
+  expect(collapsedDetails.open).toBe(false);
+  defaultView.unmount();
+
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      version: '0.11.0',
+      git_sha: 'test',
+      uptime_secs: 120,
+      build: { rust_version: '1.99.1', profile: 'debug', target: 'test' },
+      generation: 1,
+      proxy_keys_disabled: true,
+      upstreams: [],
+    },
+    isLoading: false,
+    isPending: false,
+  } as never);
+
+  renderPrincipalDetail(principalFixture({ id: 'p-1', name: 'app-worker' }));
+  const expandedDetails = screen.getByTestId(
+    'principal-federation-rules',
+  ) as HTMLDetailsElement;
+  expect(expandedDetails.open).toBe(true);
 });

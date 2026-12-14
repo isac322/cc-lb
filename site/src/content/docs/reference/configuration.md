@@ -22,6 +22,17 @@ id = "local"
 token_env = "CC_LB_ADMIN_TOKEN"
 ```
 
+## Proxy keys
+
+Static proxy keys (`sk-cclb-...`) are enabled by default (`disabled = false`). To require federated authentication and block both existing static proxy-key traffic and new proxy-key issuance without revoking existing keys:
+
+```toml
+[proxy_keys]
+disabled = true
+```
+
+Or via environment variable: `CC_LB_PROXY_KEYS__DISABLED=true`. When set back to `false`, previously issued unrevoked keys resume working immediately.
+
 
 ## Subscription OAuth providers
 
