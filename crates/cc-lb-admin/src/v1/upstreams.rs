@@ -6,7 +6,7 @@ use super::api_key::poll_enqueue::enqueue_usage_poll;
 use axum::Router;
 use axum::{
     Extension, Json,
-    extract::{Path, Query, State},
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{
         HeaderMap, HeaderValue, StatusCode,
         header::{ETAG, IF_MATCH},
@@ -45,7 +45,7 @@ use cc_lb_storage_api::{
     UpstreamSubscriptionMetadataRecord, UpstreamUpdate, WarmupAttemptOutcome, WarmupDispatchKind,
     WarmupLane, WarmupPermanentFailureReason, WarmupSkipReason, WarmupTransientFailureReason,
 };
-use cc_lb_vertex_auth::vertex_credential_aad;
+use cc_lb_vertex_auth::{parse_credential, vertex_credential_aad};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -57,7 +57,8 @@ use super::api_key::access::{ApiKeyAccessResponse, api_key_access_response};
 use super::api_key::preflight::{
     ApiKeyUpdateRequest, KeyCheck, PREFLIGHT_ROUTE, PreflightRequest, PreparedApiKeyUpdate,
     configured_project_id, gate_key, no_store, normalize_key_input, prepare_api_key_update,
-    validate_base_url_input, validate_workspace_input, vertex_config, vertex_preflight,
+    validate_base_url_input, validate_workspace_input, vertex_config, vertex_credential_preflight,
+    vertex_preflight,
 };
 use super::post_commit::{PostCommitAborted, complete_after_commit, rebuild_after_audit_failure};
 use super::upstream_warmup::WarmupDialectPluginResponse;
@@ -137,6 +138,10 @@ pub(crate) fn router() -> ProtectedRouter {
         .route(
             "/admin/v1/upstreams/{id}/api-key",
             put(put_upstream_api_key),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/google-credential",
+            put(put_upstream_google_credential),
         )
         .route(
             "/admin/v1/upstreams/{id}/subscription-metadata",
@@ -238,6 +243,7 @@ struct UpstreamCreateBody {
     location: Option<String>,
     express: Option<bool>,
     api_version: Option<VertexApiVersion>,
+    vertex_credential_type: Option<VertexCredentialType>,
     project_id: Option<String>,
     warmup_enabled: Option<bool>,
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
@@ -291,6 +297,15 @@ impl std::fmt::Debug for PutApiKeyBody {
             .field("skip_preflight", &self.skip_preflight)
             .finish()
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutGoogleCredentialBody {
+    google_credential: String,
+    vertex_credential_type: VertexCredentialType,
+    #[serde(default)]
+    skip_preflight: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -808,6 +823,21 @@ async fn create_upstream(
         validate_base_url_input(base_url)?;
     }
     let kind = body.kind;
+    match (kind, body.vertex_credential_type) {
+        (UpstreamKind::VertexCredential, None) => {
+            return Err(UpstreamError::InvalidInput {
+                field: "vertex_credential_type".to_owned(),
+                reason: "Select a Vertex credential type".to_owned(),
+            });
+        }
+        (UpstreamKind::VertexCredential, Some(_)) | (_, None) => {}
+        (_, Some(_)) => {
+            return Err(UpstreamError::InvalidInput {
+                field: "vertex_credential_type".to_owned(),
+                reason: "Only Vertex credential upstreams have a credential type".to_owned(),
+            });
+        }
+    }
     let vertex = validate_vertex_fields(
         kind,
         body.project_id.as_deref(),
@@ -860,7 +890,7 @@ async fn create_upstream(
             warmup_dialect_plugin: body.warmup_dialect_plugin,
             workspace_id: body.workspace_id,
             vertex,
-            vertex_credential_type: None,
+            vertex_credential_type: body.vertex_credential_type,
             vertex_quota_project_id: None,
             api_key_access,
         },
@@ -2545,6 +2575,120 @@ async fn install_upstream_api_key(
     .await
 }
 
+async fn put_upstream_google_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(identity): Extension<AdminIdentity>,
+    body: Result<Json<PutGoogleCredentialBody>, JsonRejection>,
+) -> Response {
+    let result = match body {
+        Ok(Json(body)) => {
+            install_upstream_google_credential(state, &id, &headers, identity, body).await
+        }
+        Err(rejection) => {
+            let status = match rejection.status() {
+                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+                other => other,
+            };
+            return no_store(
+                (
+                    status,
+                    Json(json!({"error": "invalid_google_credential_request"})),
+                )
+                    .into_response(),
+            );
+        }
+    };
+    no_store(result.into_response())
+}
+
+async fn install_upstream_google_credential(
+    state: AdminState,
+    id: &str,
+    headers: &HeaderMap,
+    identity: AdminIdentity,
+    body: PutGoogleCredentialBody,
+) -> Result<Response, UpstreamError> {
+    let current = upstream_for_write(&state, id, headers).await?;
+    if current.kind != UpstreamKind::VertexCredential {
+        return Err(UpstreamError::BadRequest {
+            error: "not_vertex_credential_upstream",
+            detail: "Only Vertex credential upstreams accept Google credentials".to_owned(),
+        });
+    }
+    if current.vertex_credential_type != Some(body.vertex_credential_type) {
+        return Err(vertex_credential_type_mismatch());
+    }
+    let credential = parse_credential(body.google_credential.as_bytes()).map_err(|error| {
+        UpstreamError::InvalidInput {
+            field: "google_credential".to_owned(),
+            reason: error.code().to_owned(),
+        }
+    })?;
+    if credential.credential_type() != body.vertex_credential_type {
+        return Err(vertex_credential_type_mismatch());
+    }
+    let config = current
+        .vertex
+        .as_ref()
+        .ok_or_else(|| UpstreamError::BadRequest {
+            error: "invalid_vertex_config",
+            detail: "Vertex upstream is missing its configuration".to_owned(),
+        })?;
+    let check = if body.skip_preflight {
+        let project_id = match &config.target {
+            VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
+            VertexTarget::Express => None,
+        };
+        KeyCheck::unverified(
+            None,
+            None,
+            current.kind,
+            project_id,
+            cc_lb_clock::unix_secs(state.clock.now()),
+        )
+    } else {
+        require_vertex_probe_ok(
+            vertex_credential_preflight(&state, config, current.base_url.as_ref(), &credential)
+                .await?,
+        )?
+    };
+    let bytes = serde_json::to_vec(&credential).map_err(|_| UpstreamError::BadRequest {
+        error: "credential_parse_failed",
+        detail: "invalid Google credential".to_owned(),
+    })?;
+    let ciphertext = state
+        .aead
+        .encrypt(&bytes, &vertex_credential_aad(&current.id.to_string()))
+        .map_err(|error| UpstreamError::BadRequest {
+            error: "credential_encryption_failed",
+            detail: error.to_string(),
+        })?;
+    write_upstream(
+        state,
+        identity,
+        current,
+        UpstreamUpdate {
+            api_key_ciphertext: Some(ciphertext),
+            vertex_quota_project_id: Some(credential.quota_project_id().map(str::to_owned)),
+            reset_api_key_poll_state: true,
+            ..UpstreamUpdate::default()
+        },
+        vec!["google_credential"],
+        Some(check),
+        "/google-credential",
+    )
+    .await
+}
+
+fn vertex_credential_type_mismatch() -> UpstreamError {
+    UpstreamError::InvalidInput {
+        field: "vertex_credential_type".to_owned(),
+        reason: "The Google credential type must match the upstream's credential type".to_owned(),
+    }
+}
+
 fn validate_workspace_fields(
     kind: UpstreamKind,
     workspace_id: Option<&str>,
@@ -2609,6 +2753,12 @@ async fn check_vertex_connection(
         kind,
     )
     .await?;
+    require_vertex_probe_ok(outcome)
+}
+
+fn require_vertex_probe_ok(
+    outcome: cc_lb_control::anthropic_api_key::PreflightOutcome,
+) -> Result<KeyCheck, UpstreamError> {
     if outcome.wire.verdict != cc_lb_control::anthropic_api_key::PreflightVerdict::Ok {
         let code = vertex_preflight_failure_code(&outcome);
         return Err(UpstreamError::Remediation {

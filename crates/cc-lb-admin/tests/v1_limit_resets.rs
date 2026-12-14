@@ -2038,8 +2038,19 @@ async fn history_filters_before_limit_and_keeps_legacy_outcomes_unknown() {
     assert_eq!(item["recorded_at_unix_millis"], 1_700_000_002_000u64);
     assert_eq!(item["upstream_id"], upstream.id.to_string());
     assert_eq!(item["result"], "unknown");
-    assert_eq!(item["actor"], "original-admin");
+    assert!(item.get("actor").is_none());
     assert_eq!(item["request_id"], REQUEST_ID);
+    let (audit_status, _, audit) = server
+        .client
+        .get("/admin/v1/audit?since=1699999999&until=1700000003")
+        .await;
+    assert_eq!(audit_status, StatusCode::OK);
+    let entries = audit["entries"].as_array().expect("audit entries");
+    let entry = entries
+        .iter()
+        .find(|entry| entry["request_id"] == "legacy-2")
+        .expect("same claim remains in the audit");
+    assert_eq!(entry["actor"], "original-admin");
     for field in [
         "provider",
         "coupon_type",

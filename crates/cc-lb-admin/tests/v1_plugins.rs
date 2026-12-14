@@ -246,7 +246,7 @@ async fn registry_delete_cascade_blocks_when_chain_references_it() {
     let app = app(test_state(Config::default(), Some(storage.clone())));
 
     let (status, _, body) = request_json(
-        app,
+        app.clone(),
         "DELETE",
         &format!("/admin/v1/plugins/registry/{}", entry.id),
         None,
@@ -257,6 +257,9 @@ async fn registry_delete_cascade_blocks_when_chain_references_it() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(body["error"], "plugin_registry_referenced");
     assert_eq!(body["id"], chain_entry.id.to_string());
+    let (status, _, gc) = request_json(app, "POST", "/admin/v1/plugins/wasm/gc", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(gc["removed"], json!([]));
     assert!(
         storage
             .get_blob_bytes(entry.sha256)
@@ -292,16 +295,50 @@ async fn registry_references_endpoint_lists_chain_and_cascade_delete_removes_it(
     let fingerprint = preview["reference_fingerprint"]
         .as_str()
         .expect("fingerprint string");
-    let (status, _, deleted) = request_json_with_reference_fingerprint(
-        app,
+    let legacy_uri = format!("/admin/v1/plugins/registry/{}?cascade=references", entry.id);
+    let (status, _, rejected) = request_json_with_reference_fingerprint(
+        app.clone(),
         "DELETE",
-        &format!("/admin/v1/plugins/registry/{}?cascade=references", entry.id),
+        &legacy_uri,
         Some("W/\"0\""),
         fingerprint,
     )
     .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "body={rejected}");
+    assert!(
+        storage
+            .get_registry_entry_by_id(entry.id)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        storage
+            .list_chain_for_principal(principal_id, PluginSlotKind::Router)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.id == chain_entry.id)
+    );
+    let uri = format!(
+        "/admin/v1/plugins/registry/{}/delete-with-references",
+        entry.id
+    );
+    let (status, _, missing) = request_json(app.clone(), "POST", &uri, None, Some("W/\"0\"")).await;
+    assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "body={missing}");
+    assert_eq!(missing["error"], "reference_fingerprint_required");
+    let (status, _, deleted) =
+        request_json_with_reference_fingerprint(app, "POST", &uri, Some("W/\"0\""), fingerprint)
+            .await;
 
     assert_eq!(status, StatusCode::OK, "body={deleted}");
+    assert!(
+        storage
+            .get_registry_entry_by_id(entry.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert_eq!(deleted["deleted"]["id"], entry.id.to_string());
     assert_eq!(deleted["removed_references"].as_array().unwrap().len(), 1);
     assert!(
@@ -330,8 +367,11 @@ async fn registry_cascade_delete_rejects_stale_reference_fingerprint() {
 
     let (status, _, body) = request_json_with_reference_fingerprint(
         app,
-        "DELETE",
-        &format!("/admin/v1/plugins/registry/{}?cascade=references", entry.id),
+        "POST",
+        &format!(
+            "/admin/v1/plugins/registry/{}/delete-with-references",
+            entry.id
+        ),
         Some("W/\"0\""),
         "0000000000000000000000000000000000000000000000000000000000000000",
     )

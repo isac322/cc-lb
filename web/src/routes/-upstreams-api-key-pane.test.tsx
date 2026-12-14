@@ -720,10 +720,11 @@ describe('Vertex admin web QA', () => {
     ).toBeNull();
   });
 
-  test('QA-WEB-6 keeps Vertex health without exposing principals or offering credential replacement', () => {
+  test('QA-WEB-6 keeps Vertex health and credential replacement without exposing principals', () => {
     renderPane(
       vertex({
         kind: 'vertex_credential',
+        api_key_access: REJECTED,
         status: {
           last_apply_error: 'vertex_credential_invalid_grant',
           last_apply_at_unix_secs: null,
@@ -743,10 +744,10 @@ describe('Vertex admin web QA', () => {
       0,
     );
     expect(
-      screen.queryByRole('button', { name: 'Replace credential' }),
-    ).toBeNull();
+      screen.getByRole('button', { name: 'Replace credential' }),
+    ).toBeDefined();
     expect(
-      screen.getByText(/The admin console cannot replace Google credentials/),
+      screen.getByText('Replace the credential to restore routing.'),
     ).toBeDefined();
     expect(screen.getByText('Quota project')).toBeDefined();
     expect(screen.queryByText('Principal hint')).toBeNull();
@@ -760,6 +761,7 @@ describe('Vertex admin web QA', () => {
     renderPane(
       vertex({
         kind: 'vertex_credential',
+        api_key_access: CHECK_FAILED,
         status: {
           last_apply_error: 'vertex_credential_transient',
           last_apply_at_unix_secs: null,
@@ -778,8 +780,30 @@ describe('Vertex admin web QA', () => {
     expect(screen.getByText('Credential check warning')).toBeDefined();
     expect(screen.getByRole('button', { name: 'Re-check' })).toBeDefined();
     expect(
-      screen.queryByText(/The admin console cannot replace Google credentials/),
+      screen.queryByText('Replace the credential to restore routing.'),
     ).toBeNull();
+    expect(
+      screen.getByRole('button', { name: 'Replace credential' }),
+    ).toBeDefined();
+  });
+
+  test('an empty Vertex shell offers to install a credential', () => {
+    renderPane(
+      vertex({
+        kind: 'vertex_credential',
+        vertex: {
+          project_id: 'fixture-project',
+          location: 'global',
+          express: false,
+          credential_type: 'service_account',
+          quota_project_id: null,
+        },
+      }),
+    );
+    expect(screen.getByText('No credentials installed')).toBeDefined();
+    expect(
+      screen.getByRole('button', { name: 'Install credential' }),
+    ).toBeDefined();
     expect(
       screen.queryByRole('button', { name: 'Replace credential' }),
     ).toBeNull();

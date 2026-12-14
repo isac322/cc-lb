@@ -1803,16 +1803,139 @@ test('Vertex permission copy for a forbidden preflight', async () => {
   ).toBeDefined();
 });
 
-test('QA-WEB-8 does not offer Google credential import or accept JSON as a key', () => {
+const GOOGLE_CREDENTIAL_JSON = JSON.stringify({
+  type: 'authorized_user',
+  client_id: 'fixture-client-id',
+  client_secret: 'fixture-private-secret',
+  refresh_token: 'fixture-private-refresh',
+});
+
+test('Vertex connects by creating the typed spec then installing credentials', async () => {
+  const shell = upstream({
+    id: 'vertex-credential-shell',
+    kind: 'vertex_credential',
+    vertex: {
+      credential_type: 'authorized_user',
+      express: false,
+      location: 'global',
+      project_id: 'fixture-project',
+      quota_project_id: null,
+    },
+  });
+  const installed = { ...shell, spec_revision: 8 };
+  const credentialPath = `${UPSTREAMS}/${shell.id}/google-credential`;
+  route = (call) => {
+    if (call.path === UPSTREAMS) return { status: 201, body: shell };
+    if (call.path === credentialPath && call.method === 'PUT')
+      return { status: 200, body: installed };
+    return { status: 404, body: {} };
+  };
+  const { dialog, onCreated } = renderDialog({ mode: 'create' });
+  fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(
+    within(dialog).getByRole('radio', { name: /Credential file/ }),
+  );
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  const pasteField = within(dialog).getByLabelText('Paste credential JSON');
+  fireEvent.paste(pasteField, {
+    clipboardData: { getData: () => GOOGLE_CREDENTIAL_JSON },
+  });
+  expect((pasteField as HTMLTextAreaElement).value).toBe('');
+  expect(dialog.textContent).not.toContain('fixture-client-id');
+  fireEvent.change(within(dialog).getByLabelText('Project ID'), {
+    target: { value: 'fixture-project' },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  expect(
+    within(dialog).getByText(
+      'cc-lb checks the credential before installing it.',
+    ),
+  ).toBeDefined();
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Add upstream' }));
+  await vi.waitFor(() => expect(onCreated).toHaveBeenCalledWith(installed));
+  expect(calls.find((call) => call.path === UPSTREAMS)?.body).toEqual({
+    name: 'Vertex credential',
+    kind: 'vertex_credential',
+    project_id: 'fixture-project',
+    location: 'global',
+    vertex_credential_type: 'authorized_user',
+  });
+  const install = calls.find((call) => call.path === credentialPath);
+  expect(install?.body).toEqual({
+    google_credential: GOOGLE_CREDENTIAL_JSON,
+    vertex_credential_type: 'authorized_user',
+  });
+  expect(install?.headers.get('if-match')).toBe('W/"7"');
+  expect(keyWriteCalls()).toHaveLength(0);
+  expect(preflightCalls()).toHaveLength(0);
+  expect(localStorage.length).toBe(0);
+});
+
+test('Vertex replaces a credential only on its dedicated route and checks its type', async () => {
+  const existing = upstream({
+    kind: 'vertex_credential',
+    api_key_access: ORG_ACCESS,
+    vertex: {
+      credential_type: 'authorized_user',
+      express: false,
+      location: 'global',
+      project_id: 'fixture-project',
+      quota_project_id: null,
+    },
+  });
+  const credentialPath = `${UPSTREAMS}/${existing.id}/google-credential`;
+  route = (call) =>
+    call.path === credentialPath && call.method === 'PUT'
+      ? { status: 200, body: { ...existing, spec_revision: 8 } }
+      : { status: 404, body: {} };
+  const { dialog, onClose } = renderDialog({
+    mode: 'replace',
+    upstream: existing,
+  });
+  const pasteField = within(dialog).getByLabelText('Paste credential JSON');
+  fireEvent.paste(pasteField, {
+    clipboardData: { getData: () => '{"type":"service_account"}' },
+  });
+  expect(
+    within(dialog).getByText(
+      'Select a credential of this type: Authorized user.',
+    ),
+  ).toBeDefined();
+  expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(0);
+  await userEvent.setup().upload(
+    within(dialog).getByLabelText('Credential JSON file'),
+    new File([GOOGLE_CREDENTIAL_JSON], 'credential.json', {
+      type: 'application/json',
+    }),
+  );
+  await within(dialog).findByText('Credential loaded: Authorized user');
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: 'Save credential' }),
+  );
+  await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+  const writes = calls.filter(
+    (call) => call.method === 'PUT' || call.path === UPSTREAMS,
+  );
+  expect(writes).toHaveLength(1);
+  expect(writes[0]?.path).toBe(credentialPath);
+  expect(writes[0]?.headers.get('if-match')).toBe('W/"7"');
+  expect(writes[0]?.body).toEqual({
+    google_credential: GOOGLE_CREDENTIAL_JSON,
+    vertex_credential_type: 'authorized_user',
+  });
+});
+
+test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', () => {
   const before = calls.length;
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
   fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  expect(
-    within(dialog).queryByRole('radio', { name: /Credential file/ }),
-  ).toBeNull();
   fireEvent.click(within(dialog).getByRole('radio', { name: /Cloud API key/ }));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
   fireEvent.change(within(dialog).getByLabelText('API key'), {

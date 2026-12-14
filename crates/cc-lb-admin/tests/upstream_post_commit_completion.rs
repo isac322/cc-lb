@@ -296,9 +296,7 @@ async fn create_upstream(harness: &mut Harness, name: &str) -> Uuid {
             Some(json!({
                 "name": name,
                 "kind": "anthropic_api_key",
-                "base_url": "https://example.com",
-                "api_key_value": "sk-ant-post-commit",
-                "skip_preflight": true
+                "base_url": "https://example.com"
             })),
             None,
         ))

@@ -7,7 +7,10 @@ use serde_json::{Value, json};
 
 use crate::config_admin_common::{app, authed_bytes, authed_json, temp_storage};
 
-use super::{NOW_UNIX_SECS, fixtures::principal_create_body};
+use super::{
+    NOW_UNIX_SECS,
+    fixtures::{create_configured_principal, principal_create_body},
+};
 
 #[tokio::test]
 async fn cache_keepalive_disabled_principal_and_empty_status_return_empty_rows_without_mutation() {
@@ -18,18 +21,7 @@ async fn cache_keepalive_disabled_principal_and_empty_status_return_empty_rows_w
         crate::config_admin_common::test_state_with_clock(Config::default(), Some(storage), clock);
     let mut body = principal_create_body();
     body["cache_keepalive"]["enabled"] = json!(false);
-    let (status, _headers, created, _raw) = authed_json(
-        app(state.clone()),
-        "POST",
-        "/admin/v1/principals",
-        Some(body),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "disabled principal create: {created:?}"
-    );
+    let created = create_configured_principal(&state, body).await;
     let principal_id = created["id"].as_str().expect("disabled principal id");
 
     // When: the card summary and an unmatched state filter are fetched.

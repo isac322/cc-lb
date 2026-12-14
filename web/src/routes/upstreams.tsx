@@ -2972,9 +2972,20 @@ export function DetailView({
                 </Notice>
               ) : null}
               {isVertexCredential && vertexCredentialHealth === 'rejected' ? (
-                <Notice tone="danger" title="Credential rejected">
-                  The admin console cannot replace Google credentials. A Vertex
-                  API-key upstream is available instead.
+                <Notice
+                  tone="danger"
+                  title="Credential rejected"
+                  action={
+                    <Button
+                      size="sm"
+                      iconLeft={<KeyRound />}
+                      onClick={() => setReplaceOpen(true)}
+                    >
+                      Replace credential
+                    </Button>
+                  }
+                >
+                  Replace the credential to restore routing.
                 </Notice>
               ) : null}
               {isVertexCredential && vertexCredentialHealth === 'warning' ? (
@@ -3442,11 +3453,30 @@ export function DetailView({
                     ) : (
                       <StatusBadge
                         tone={keyAccess?.verified ? 'ok' : 'neutral'}
-                        label={keyAccess?.verified ? 'Verified' : 'Unverified'}
+                        label={
+                          !upstream.api_key_access
+                            ? 'No credentials installed'
+                            : keyAccess?.verified
+                              ? 'Verified'
+                              : 'Unverified'
+                        }
                       />
                     )}
                   </span>
                 </span>
+              }
+              action={
+                vertexCredentialHealth === 'rejected' ? undefined : (
+                  <Button
+                    size="sm"
+                    iconLeft={<KeyRound />}
+                    onClick={() => setReplaceOpen(true)}
+                  >
+                    {upstream.api_key_access
+                      ? 'Replace credential'
+                      : 'Install credential'}
+                  </Button>
+                )
               }
             >
               <DetailFacts>

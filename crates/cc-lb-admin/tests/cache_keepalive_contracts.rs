@@ -26,7 +26,9 @@ use cc_lb_storage_api::{
     CacheTtl, UpstreamCreate, UpstreamStore,
 };
 use config_admin_common::{app, authed_bytes, authed_json, temp_storage};
-use fixtures::{principal_create_body, seed_cache_keepalive_contract_rows};
+use fixtures::{
+    create_configured_principal, principal_create_body, seed_cache_keepalive_contract_rows,
+};
 use serde_json::{Value, json};
 use uuid::Uuid;
 fn keepalive_detail_uri(principal_id: &str, id: &str) -> String {
@@ -50,18 +52,7 @@ async fn create_principal_id() -> (
     let clock: ClockHandle = Arc::new(TestClock::new_at_secs(NOW_UNIX_SECS));
     let state =
         config_admin_common::test_state_with_clock(Config::default(), Some(storage.clone()), clock);
-    let (status, _headers, body, _raw) = authed_json(
-        app(state.clone()),
-        "POST",
-        "/admin/v1/principals",
-        Some(principal_create_body()),
-    )
-    .await;
-    assert_eq!(
-        status,
-        StatusCode::CREATED,
-        "principal create failed: {body:?}"
-    );
+    let body = create_configured_principal(&state, principal_create_body()).await;
     let principal_id = body["id"]
         .as_str()
         .expect("created principal id")

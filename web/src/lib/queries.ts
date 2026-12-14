@@ -81,6 +81,7 @@ import {
   type UpstreamWorkspacesResponse,
   updateFederationIssuer,
   updateFederationRule,
+  type VertexCredentialType,
 } from './api';
 
 import {
@@ -1178,6 +1179,7 @@ export interface CreateUpstreamRequest {
   location?: string | null;
   express?: boolean;
   api_version?: 'v1' | 'v1beta1';
+  vertex_credential_type?: VertexCredentialType;
   /** Org-scoped API keys: the `anthropic-workspace-id` every request carries. */
   workspace_id?: string | null;
 }
@@ -1309,6 +1311,38 @@ export function useInstallUpstreamApiKey() {
         qc.invalidateQueries({ queryKey: qk.upstreams }),
         qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(id) }),
         qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
+    },
+  });
+}
+
+interface InstallUpstreamGoogleCredentialRequest {
+  google_credential: string;
+  vertex_credential_type: VertexCredentialType;
+}
+
+export function useInstallUpstreamGoogleCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamGoogleCredentialRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamGoogleCredentialRequest>(
+        `/admin/v1/upstreams/${id}/google-credential`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.status }),
       ]);
     },
   });

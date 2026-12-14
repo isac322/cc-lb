@@ -15,7 +15,10 @@ use serde_json::Value;
 
 use super::{
     NOW_UNIX_SECS,
-    fixtures::{cache_keepalive_decision, cache_keepalive_replace_request, principal_create_body},
+    fixtures::{
+        cache_keepalive_decision, cache_keepalive_replace_request, create_configured_principal,
+        principal_create_body,
+    },
     keepalive_detail_uri,
 };
 use crate::config_admin_common::{
@@ -31,14 +34,7 @@ async fn create_clocked_sqlite_principal_id() -> (
     let clock: cc_lb_clock::ClockHandle = Arc::new(TestClock::new_at_secs(NOW_UNIX_SECS));
     let (directory, storage) = temp_storage_with_clock(clock.clone()).await;
     let state = test_state_with_clock(Config::default(), Some(storage.clone()), clock);
-    let (status, _, principal, _) = authed_json(
-        app(state.clone()),
-        "POST",
-        "/admin/v1/principals",
-        Some(principal_create_body()),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "principal: {principal}");
+    let principal = create_configured_principal(&state, principal_create_body()).await;
     (
         directory,
         storage,
@@ -83,14 +79,7 @@ async fn selected_horizon_state_matrix_postgres() {
         crate::admin_test_common::seed_default_admin_policy(storage.as_ref(), NOW_UNIX_SECS).await;
         let mut state = test_state_with_clock(Config::default(), None, clock);
         state.storage = Some(storage.clone());
-        let (status, _, principal, _) = authed_json(
-            app(state.clone()),
-            "POST",
-            "/admin/v1/principals",
-            Some(principal_create_body()),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "principal: {principal}");
+        let principal = create_configured_principal(&state, principal_create_body()).await;
         selected_horizon_state_matrix(storage.as_ref(), &state, principal["id"].as_str().unwrap())
             .await;
     })
@@ -614,14 +603,7 @@ async fn current_follow_up_evidence_matrix(
         }
         let mut principal_body = principal_create_body();
         principal_body["name"] = serde_json::json!(format!("evidence-{id}"));
-        let (status, _, principal, _) = authed_json(
-            app(state.clone()),
-            "POST",
-            "/admin/v1/principals",
-            Some(principal_body),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{principal}");
+        let principal = create_configured_principal(state, principal_body).await;
         let principal = principal["id"].as_str().unwrap();
         let cycle = uuid::Uuid::new_v4();
         let mut request = cache_keepalive_replace_request(principal, id, now - 600, now + 300);

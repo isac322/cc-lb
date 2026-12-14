@@ -1,6 +1,7 @@
-//! Regression coverage for isac322/cc-lb#852: admin upstream creation must
-//! persist the spec row and its credential atomically, so no reader, listener,
-//! or failed request can ever observe a credential-less upstream.
+//! OAuth draft creation commits the spec and credential together. API-key
+//! installation starts from an existing shell and atomically commits its new
+//! revision and credential. Readers and Postgres notifications see neither
+//! partial write.
 //!
 //! Faults are injected with database triggers and table locks on the real
 //! adapters, so the production handlers and storage code run unmodified. The
@@ -204,10 +205,23 @@ async fn call(
     uri: &str,
     body: Option<Value>,
 ) -> (StatusCode, Value) {
+    call_with_if_match(app, method, uri, body, None).await
+}
+
+async fn call_with_if_match(
+    app: &axum::Router,
+    method: &str,
+    uri: &str,
+    body: Option<Value>,
+    revision: Option<u64>,
+) -> (StatusCode, Value) {
     let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header("Authorization", "Bearer test-token");
+    if let Some(revision) = revision {
+        builder = builder.header("If-Match", format!("W/\"{revision}\""));
+    }
     let body = match body {
         Some(body) => {
             builder = builder.header("Content-Type", "application/json");
@@ -259,6 +273,20 @@ enum Kind {
     OAuth,
 }
 
+struct CredentialWrite {
+    method: &'static str,
+    uri: String,
+    body: Value,
+    revision: Option<u64>,
+    success: StatusCode,
+}
+
+impl CredentialWrite {
+    async fn send(self, app: &axum::Router) -> (StatusCode, Value) {
+        call_with_if_match(app, self.method, &self.uri, Some(self.body), self.revision).await
+    }
+}
+
 impl Kind {
     fn has_credential(self, record: &UpstreamRecord) -> bool {
         match self {
@@ -290,56 +318,64 @@ impl Kind {
         }
     }
 
-    async fn create_request(self, app: &axum::Router, name: &str) -> (&'static str, Value) {
+    async fn credential_write(self, app: &axum::Router, name: &str) -> CredentialWrite {
         match self {
-            Self::ApiKey => (
-                "/admin/v1/upstreams",
-                json!({
-                    "name": name,
-                    "kind": "anthropic_api_key",
-                    "api_key_value": API_KEY_PLAINTEXT,
-                    // The create contract now probes the key unless asked not
-                    // to; these tests exercise storage atomicity, not probing.
-                    "skip_preflight": true,
-                }),
-            ),
-            Self::OAuth => (
-                "/admin/v1/upstreams/from-oauth-draft",
-                json!({ "state_token": completed_draft(app).await, "name": name }),
-            ),
+            Self::ApiKey => {
+                let (status, shell) = call(
+                    app,
+                    "POST",
+                    "/admin/v1/upstreams",
+                    Some(json!({"name": name, "kind": "anthropic_api_key"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CREATED, "{shell}");
+                let id = shell["id"].as_str().unwrap();
+                CredentialWrite {
+                    method: "PUT",
+                    uri: format!("/admin/v1/upstreams/{id}/api-key"),
+                    body: json!({"api_key_value": API_KEY_PLAINTEXT, "skip_preflight": true}),
+                    revision: Some(shell["spec_revision"].as_u64().unwrap()),
+                    success: StatusCode::OK,
+                }
+            }
+            Self::OAuth => CredentialWrite {
+                method: "POST",
+                uri: "/admin/v1/upstreams/from-oauth-draft".to_owned(),
+                body: json!({ "state_token": completed_draft(app).await, "name": name }),
+                revision: None,
+                success: StatusCode::CREATED,
+            },
         }
     }
 }
 
-/// A failing credential insert must abort the whole create: the request fails
-/// and no upstream with the requested name is stored or listed, even when the
-/// handler's cleanup path is unavailable.
-async fn credential_insert_failure_leaves_no_row(backend: &Backend, kind: Kind) {
+/// A failed credential insert leaves the pre-request spec and credential intact.
+async fn credential_insert_failure_rolls_back(backend: &Backend, kind: Kind) {
     let storage = backend.storage();
     let app = admin_app(storage.clone()).await;
     let name = format!("atomic-{}", Uuid::new_v4().simple());
-    let (uri, body) = kind.create_request(&app, &name).await;
+    let request = kind.credential_write(&app, &name).await;
+    let before = UpstreamStore::get_by_name(storage.as_ref(), &name)
+        .await
+        .unwrap();
     backend
         .inject(&[kind.credential_fault(), kind.rollback_fault()])
         .await;
 
-    let (status, response) = call(&app, "POST", uri, Some(body)).await;
+    let (status, response) = request.send(&app).await;
     assert!(
         status.is_server_error(),
-        "create with failing credential insert must be a server error: {status} {response}"
+        "failing credential insert must be a server error: {status} {response}"
     );
 
     let stored = UpstreamStore::get_by_name(storage.as_ref(), &name)
         .await
         .expect("get_by_name");
-    assert!(
-        stored.is_none(),
-        "failed create left an upstream row behind: {stored:?}"
+    assert_eq!(
+        stored, before,
+        "failed credential write changed the upstream"
     );
-    assert!(
-        !listed_names(&app).await.contains(&name),
-        "failed create is visible through the admin list"
-    );
+    assert_eq!(listed_names(&app).await.contains(&name), before.is_some());
 }
 
 /// Waits until some backend is queued on a lock for `relation`. Every
@@ -406,10 +442,9 @@ async fn drain_until_sentinel(listener: &mut PgListener, pool: &PgPool) -> Vec<S
     }
 }
 
-/// Holds the credential table lock while the create is in flight. Nothing may
-/// become visible or be announced until the single transaction commits; after
-/// it does, exactly one `cclb_upstream_changed` notification names the new
-/// upstream, and the upstream it names already carries its credential.
+/// While the credential write is blocked, readers still see the pre-request
+/// state. Exactly one post-commit notification names the updated upstream,
+/// and the upstream it names already carries its credential.
 async fn postgres_single_notify_with_credential_present(kind: Kind) {
     let Some(backend) = Backend::postgres().await else {
         return;
@@ -420,7 +455,11 @@ async fn postgres_single_notify_with_credential_present(kind: Kind) {
     let pool = storage.pool().clone();
     let app = admin_app(backend.storage()).await;
     let name = format!("atomic-{}", Uuid::new_v4().simple());
-    let (uri, body) = kind.create_request(&app, &name).await;
+    let write = kind.credential_write(&app, &name).await;
+    let expected_status = write.success;
+    let before = UpstreamStore::get_by_name(storage.as_ref(), &name)
+        .await
+        .unwrap();
 
     let listener_pool = isolated.pool(1).await.expect("listener pool");
     let mut listener = PgListener::connect_with(&listener_pool)
@@ -441,8 +480,7 @@ async fn postgres_single_notify_with_credential_present(kind: Kind) {
     .expect("lock credential table");
 
     let request_app = app.clone();
-    let mut request =
-        tokio::spawn(async move { call(&request_app, "POST", uri, Some(body)).await });
+    let mut request = tokio::spawn(async move { write.send(&request_app).await });
     let relation = format!("{}.{}", isolated.schema_name(), kind.credential_table());
     tokio::select! {
         () = wait_until_lock_waiter(&pool, &relation) => {}
@@ -451,36 +489,25 @@ async fn postgres_single_notify_with_credential_present(kind: Kind) {
         }
     }
 
-    assert!(
+    assert_eq!(
         UpstreamStore::get_by_name(storage.as_ref(), &name)
             .await
-            .expect("get_by_name")
-            .is_none(),
-        "upstream is readable while its credential write is blocked"
+            .unwrap(),
+        before,
+        "a blocked credential write changed visible state"
     );
+    assert_eq!(listed_names(&app).await.contains(&name), before.is_some());
     assert!(
-        !listed_names(&app).await.contains(&name),
-        "upstream is listed while its credential write is blocked"
+        drain_until_sentinel(&mut listener, &pool).await.is_empty(),
+        "a blocked credential write sent a notification"
     );
-    for payload in drain_until_sentinel(&mut listener, &pool).await {
-        let Ok(id) = payload.parse::<Uuid>() else {
-            continue;
-        };
-        let observed = UpstreamStore::get_by_id(storage.as_ref(), id)
-            .await
-            .expect("get_by_id");
-        assert!(
-            observed.is_none(),
-            "{UPSTREAM_CHANNEL} announced upstream {id} while its credential write is blocked: {observed:?}"
-        );
-    }
 
     lock_tx
         .commit()
         .await
         .expect("release credential table lock");
     let (status, response) = request.await.expect("request task");
-    assert_eq!(status, StatusCode::CREATED, "create response: {response}");
+    assert_eq!(status, expected_status, "credential response: {response}");
     let upstream_id: Uuid = response["id"]
         .as_str()
         .expect("created upstream id")
@@ -504,7 +531,7 @@ async fn postgres_single_notify_with_credential_present(kind: Kind) {
     }
     assert_eq!(
         announcements, 1,
-        "atomic create must announce the upstream exactly once"
+        "credential commit must announce the upstream exactly once"
     );
 
     drop(listener);
@@ -514,23 +541,23 @@ async fn postgres_single_notify_with_credential_present(kind: Kind) {
 }
 
 #[tokio::test]
-async fn test_sqlite_api_key_credential_insert_failure_leaves_no_row() {
+async fn test_sqlite_api_key_credential_insert_failure_preserves_shell() {
     let backend = Backend::sqlite().await;
-    credential_insert_failure_leaves_no_row(&backend, Kind::ApiKey).await;
+    credential_insert_failure_rolls_back(&backend, Kind::ApiKey).await;
 }
 
 #[tokio::test]
 async fn test_sqlite_oauth_credential_insert_failure_leaves_no_row() {
     let backend = Backend::sqlite().await;
-    credential_insert_failure_leaves_no_row(&backend, Kind::OAuth).await;
+    credential_insert_failure_rolls_back(&backend, Kind::OAuth).await;
 }
 
 #[tokio::test]
-async fn test_postgres_api_key_credential_insert_failure_leaves_no_row() {
+async fn test_postgres_api_key_credential_insert_failure_preserves_shell() {
     let Some(backend) = Backend::postgres().await else {
         return;
     };
-    credential_insert_failure_leaves_no_row(&backend, Kind::ApiKey).await;
+    credential_insert_failure_rolls_back(&backend, Kind::ApiKey).await;
     backend.drop_schema().await;
 }
 
@@ -539,7 +566,7 @@ async fn test_postgres_oauth_credential_insert_failure_leaves_no_row() {
     let Some(backend) = Backend::postgres().await else {
         return;
     };
-    credential_insert_failure_leaves_no_row(&backend, Kind::OAuth).await;
+    credential_insert_failure_rolls_back(&backend, Kind::OAuth).await;
     backend.drop_schema().await;
 }
 
@@ -559,10 +586,9 @@ async fn api_key_ciphertext_bound_to_preallocated_id() {
     let storage = backend.storage();
     let app = admin_app(storage.clone()).await;
     let name = format!("atomic-{}", Uuid::new_v4().simple());
-    let (uri, body) = Kind::ApiKey.create_request(&app, &name).await;
-
-    let (status, response) = call(&app, "POST", uri, Some(body)).await;
-    assert_eq!(status, StatusCode::CREATED, "create response: {response}");
+    let write = Kind::ApiKey.credential_write(&app, &name).await;
+    let (status, response) = write.send(&app).await;
+    assert_eq!(status, StatusCode::OK, "key installation: {response}");
     let record = UpstreamStore::get_by_name(storage.as_ref(), &name)
         .await
         .expect("get_by_name")

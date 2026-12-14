@@ -111,7 +111,7 @@ export function UpstreamConnectDialog({
   );
 }
 
-/** Replace an API key on an existing upstream. */
+/** Install or replace a stored key or Google credential. */
 function ReplaceKeyDialogBody({
   upstream,
   onClose,
@@ -119,7 +119,10 @@ function ReplaceKeyDialogBody({
   upstream: Upstream;
   onClose: () => void;
 }) {
-  if (upstream.kind === 'vertex_api_key') {
+  if (
+    upstream.kind === 'vertex_api_key' ||
+    upstream.kind === 'vertex_credential'
+  ) {
     return <VertexReplaceDialogBody upstream={upstream} onClose={onClose} />;
   }
   return <LegacyReplaceKeyDialogBody upstream={upstream} onClose={onClose} />;
@@ -192,8 +195,16 @@ function VertexReplaceDialogBody({
       onOpenChange={(next) => {
         if (!next && !vertex.busy) onClose();
       }}
-      title={`Replace key for ${upstream.name}`}
-      description="The current connection keeps working until you save."
+      title={
+        upstream.kind === 'vertex_credential'
+          ? `${upstream.api_key_access ? 'Replace' : 'Install'} credential for ${upstream.name}`
+          : `Replace key for ${upstream.name}`
+      }
+      description={
+        upstream.kind === 'vertex_credential' && !upstream.api_key_access
+          ? 'Requests use this credential once it is installed.'
+          : 'The current connection keeps working until you save.'
+      }
       size="lg"
       preventDismiss={vertex.busy}
       footer={vertex.footer}

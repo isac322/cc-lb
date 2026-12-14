@@ -11,7 +11,10 @@ use axum::{
     routing::any,
 };
 use cc_lb_domain::VERTEX_CREDENTIAL_INVALID_GRANT;
-use cc_lb_storage_api::{UpstreamStatusUpdate, UpstreamStore};
+use cc_lb_storage_api::{
+    ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, UpstreamApiKeyStore, UpstreamStatusUpdate,
+    UpstreamStore,
+};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -56,6 +59,39 @@ async fn request(
         headers,
     )
 }
+async fn create_key_shell(app: &Router, name: &str, base_url: Option<&str>) -> Value {
+    let (status, shell, _) = request(
+        app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(
+            json!({"name": name, "kind": "vertex_api_key", "express": true, "base_url": base_url}),
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{shell}");
+    shell
+}
+
+async fn install_key(
+    app: &Router,
+    upstream: &Value,
+    key: &str,
+    skip_preflight: bool,
+) -> (StatusCode, Value, axum::http::HeaderMap) {
+    let id = upstream["id"].as_str().unwrap();
+    let revision = upstream["spec_revision"].as_u64().unwrap();
+    request(
+        app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/api-key"),
+        Some(json!({"api_key_value": key, "skip_preflight": skip_preflight})),
+        Some(&format!("W/\"{revision}\"")),
+    )
+    .await
+}
+
 async fn success_probe_server() -> String {
     async fn handler() -> (StatusCode, &'static str) {
         (
@@ -76,34 +112,23 @@ async fn qa_adm_1_vertex_valid_create_types_return_metadata_only() {
     let harness = spawn_api_key_harness().await;
     let app = harness.app;
     for (name, kind, fields) in [
-        (
-            "express",
-            "vertex_api_key",
-            json!({"express": true, "api_key_value": "AIza-qa-adm-1"}),
-        ),
+        ("express", "vertex_api_key", json!({"express": true})),
         (
             "regional-key",
             "vertex_api_key",
-            json!({"project_id": "project-12345", "location": "us-central1", "api_key_value": "AIza-qa-adm-1"}),
+            json!({"project_id": "project-12345", "location": "us-central1"}),
         ),
         (
-            "service",
+            "credential-shell",
             "vertex_credential",
-            json!({"project_id": "project-12345", "location": "us-central1", "google_credential": format!(r#"{{"type":"service_account","client_email":"vertex-test@project.iam.gserviceaccount.com","private_key":{:?},"private_key_id":"kid-1","project_id":"my-project"}}"#, include_str!("../../cc-lb-server/tests/fixtures/tls/key-a.pem"))}),
-        ),
-        (
-            "authorized",
-            "vertex_credential",
-            json!({"project_id": "project-12345", "location": "us-central1", "google_credential": "{\"type\":\"authorized_user\",\"client_id\":\"client-id\",\"client_secret\":\"CLIENT-SECRET-VALUE\",\"refresh_token\":\"REFRESH-TOKEN-VALUE\",\"quota_project_id\":\"my-project\"}"}),
-        ),
-        (
-            "impersonated",
-            "vertex_credential",
-            json!({"project_id": "project-12345", "location": "us-central1", "google_credential": r#"{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@project.iam.gserviceaccount.com:generateAccessToken","source_credentials":{"type":"authorized_user","client_id":"client-id","client_secret":"CLIENT-SECRET-VALUE","refresh_token":"REFRESH-TOKEN-VALUE"},"delegates":["source@project.iam.gserviceaccount.com"],"quota_project_id":"target-project"}"#}),
+            json!({
+                "project_id": "project-12345",
+                "location": "us-central1",
+                "vertex_credential_type": "service_account",
+            }),
         ),
     ] {
-        let mut payload =
-            json!({"name": format!("qa-adm-1-{name}"), "kind": kind, "skip_preflight": true});
+        let mut payload = json!({"name": format!("qa-adm-1-{name}"), "kind": kind});
         payload
             .as_object_mut()
             .unwrap()
@@ -113,14 +138,82 @@ async fn qa_adm_1_vertex_valid_create_types_return_metadata_only() {
         assert_eq!(status, StatusCode::CREATED, "{name}: {value}");
         assert!(value.get("api_key_value").is_none());
         assert!(value.get("google_credential").is_none());
+        assert!(value["vertex"].get("principal_hint").is_none());
+        if kind == "vertex_credential" {
+            assert_eq!(value["vertex"]["credential_type"], "service_account");
+        }
+        let id = value["id"].as_str().unwrap().parse().unwrap();
+        let stored = harness.storage.get_by_id(id).await.unwrap().unwrap();
+        assert!(stored.api_key_ciphertext.is_none());
+        assert!(
+            harness
+                .storage
+                .get_api_key_details(id)
+                .await
+                .unwrap()
+                .is_none()
+        );
     }
+
+    let credential = json!({
+        "type": "service_account",
+        "client_email": "vertex-test@project.iam.gserviceaccount.com",
+        "private_key": include_str!("../../cc-lb-server/tests/fixtures/tls/key-a.pem"),
+        "private_key_id": "fixture",
+        "project_id": "project-12345",
+    });
+    let (status, rejected, _) = request(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "vertex-service-account",
+            "kind": "vertex_credential",
+            "project_id": "project-12345",
+            "location": "us-central1",
+            "vertex_credential_type": "service_account",
+            "google_credential": credential.to_string(),
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+    assert_eq!(rejected["field"], "google_credential");
+    assert!(!rejected.to_string().contains("vertex-test@project"));
+    assert!(
+        harness
+            .storage
+            .get_by_name("vertex-service-account")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
 async fn qa_adm_2_vertex_invalid_combinations_do_not_persist() {
     let harness = spawn_api_key_harness().await;
-    let (status, _, _) = request(&harness.app, "POST", "/admin/v1/upstreams", Some(json!({"name":"qa-adm-2","kind":"vertex_credential","express":true,"google_credential":"{}"})), None).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    for (kind, credential_type) in [
+        ("vertex_credential", Value::Null),
+        ("vertex_api_key", json!("authorized_user")),
+    ] {
+        let (status, body, _) = request(
+            &harness.app,
+            "POST",
+            "/admin/v1/upstreams",
+            Some(json!({
+                "name": "qa-adm-2",
+                "kind": kind,
+                "project_id": "fixture-project",
+                "location": "global",
+                "vertex_credential_type": credential_type,
+            })),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["field"], "vertex_credential_type");
+    }
     let (_, list, _) = request(&harness.app, "GET", "/admin/v1/upstreams", None, None).await;
     assert!(!list.to_string().contains("qa-adm-2"));
 }
@@ -128,8 +221,9 @@ async fn qa_adm_2_vertex_invalid_combinations_do_not_persist() {
 #[tokio::test]
 async fn qa_adm_3_list_and_get_never_decrypt_credentials() {
     let harness = spawn_api_key_harness().await;
-    let (status, created, _) = request(&harness.app, "POST", "/admin/v1/upstreams", Some(json!({"name":"qa-adm-3","kind":"vertex_api_key","express":true,"api_key_value":"AIza-qa-adm-3","skip_preflight":true})), None).await;
-    assert_eq!(status, StatusCode::CREATED);
+    let shell = create_key_shell(&harness.app, "qa-adm-3", None).await;
+    let (status, created, _) = install_key(&harness.app, &shell, "AIza-qa-adm-3", true).await;
+    assert_eq!(status, StatusCode::OK);
     let id = created["id"].as_str().unwrap();
     let (_, list, _) = request(&harness.app, "GET", "/admin/v1/upstreams", None, None).await;
     let (_, detail, _) = request(
@@ -149,8 +243,10 @@ async fn qa_adm_3_list_and_get_never_decrypt_credentials() {
 #[tokio::test]
 async fn qa_adm_4_update_without_replacement_rechecks_and_skip_is_honored() {
     let harness = spawn_api_key_harness().await;
-    let (status, created, _) = request(&harness.app, "POST", "/admin/v1/upstreams", Some(json!({"name":"qa-adm-4","kind":"vertex_api_key","express":true,"api_key_value":"AIza-qa-adm-4","skip_preflight":true})), None).await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let shell = create_key_shell(&harness.app, "qa-adm-4", None).await;
+    let (status, created, _) = install_key(&harness.app, &shell, "AIza-qa-adm-4", true).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let expected_revision = created["spec_revision"].as_u64().unwrap() + 1;
     let id = created["id"].as_str().unwrap();
     let (status, _, headers) = request(
         &harness.app,
@@ -173,7 +269,7 @@ async fn qa_adm_4_update_without_replacement_rechecks_and_skip_is_honored() {
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["base_url"], probe_url);
-    assert_eq!(updated["spec_revision"], 2);
+    assert_eq!(updated["spec_revision"], expected_revision);
     let (status, persisted, _) = request(
         &harness.app,
         "GET",
@@ -184,58 +280,78 @@ async fn qa_adm_4_update_without_replacement_rechecks_and_skip_is_honored() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(persisted["base_url"], probe_url);
-    assert_eq!(persisted["spec_revision"], 2);
+    assert_eq!(persisted["spec_revision"], expected_revision);
 }
 
 #[tokio::test]
 async fn qa_adm_7_vertex_api_key_update_rejects_credential_json() {
     let harness = spawn_api_key_harness().await;
-    let (status, created, _) = request(
+    let shell = create_key_shell(&harness.app, "qa-adm-7", None).await;
+    let (status, value, _) = install_key(
+        &harness.app,
+        &shell,
+        " {\"type\":\"service_account\"}",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
+    assert_eq!(value["error"], "invalid_input");
+    assert_eq!(
+        value["reason"],
+        "Vertex API-key value must not be credential JSON"
+    );
+}
+
+#[tokio::test]
+async fn qa_adm_5_legacy_vertex_principal_hint_is_hidden_and_credential_cannot_be_replaced() {
+    let harness = spawn_api_key_harness().await;
+    let (status, created, headers) = request(
         &harness.app,
         "POST",
         "/admin/v1/upstreams",
         Some(json!({
-            "name": "qa-adm-7",
-            "kind": "vertex_api_key",
-            "express": true,
-            "api_key_value": "AIza-qa-adm-7",
-            "skip_preflight": true
+            "name": "qa-adm-5",
+            "kind": "vertex_credential",
+            "project_id": "project-qa-adm-5",
+            "location": "us-central1",
+            "vertex_credential_type": "service_account",
         })),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{created}");
-    let id = created["id"].as_str().unwrap();
-    let (_, _, headers) = request(
-        &harness.app,
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
-        None,
-    )
-    .await;
-    let etag = headers.get("etag").unwrap().to_str().unwrap();
-    let (status, value, _) = request(
-        &harness.app,
-        "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({"api_key_value": " {\"type\":\"service_account\"}"})),
-        Some(etag),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{value}");
-    assert_eq!(value["error"], "invalid_input");
-}
-
-#[tokio::test]
-async fn qa_adm_5_replacement_clears_terminal_and_stale_if_match_conflicts() {
-    let harness = spawn_api_key_harness().await;
-    let (status, created, _) = request(&harness.app, "POST", "/admin/v1/upstreams", Some(json!({"name":"qa-adm-5","kind":"vertex_credential","project_id":"project-qa-adm-5","location":"us-central1","google_credential":"{\"type\":\"authorized_user\",\"client_id\":\"client-id\",\"client_secret\":\"CLIENT-SECRET-VALUE\",\"refresh_token\":\"REFRESH-TOKEN-VALUE\"}","skip_preflight":true})), None).await;
-    assert_eq!(status, StatusCode::CREATED);
-    let id = created["id"].as_str().unwrap();
+    let id = created["id"].as_str().unwrap().parse().unwrap();
+    let revision = created["spec_revision"].as_u64().unwrap();
+    let principal = "old-service-account@example.test";
+    harness
+        .storage
+        .write_api_key_access(
+            id,
+            revision,
+            &ApiKeyAccessWrite {
+                verified: false,
+                key_class: ApiKeyClass::Unknown,
+                key_hint: principal.to_owned(),
+                api_key_id: None,
+                needs_workspace: false,
+                capabilities: ApiKeyCapabilities::not_checked(),
+                remediation: Vec::new(),
+                usage_report_state: None,
+                provider: None,
+                project_id: None,
+                project_source: None,
+                provider_report_state: None,
+                provider_report_status_metadata: None,
+                last_error: None,
+                checked_at_unix_secs: None,
+                last_attempt_at_unix_secs: 1_700_000_000,
+            },
+        )
+        .await
+        .unwrap();
     UpstreamStore::set_status(
         &*harness.storage,
-        id.parse().unwrap(),
+        id,
         UpstreamStatusUpdate {
             last_apply_error: Some(Some(VERTEX_CREDENTIAL_INVALID_GRANT.to_owned())),
             ..Default::default()
@@ -243,22 +359,13 @@ async fn qa_adm_5_replacement_clears_terminal_and_stale_if_match_conflicts() {
     )
     .await
     .unwrap();
-    let (status, _, headers) = request(
-        &harness.app,
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let etag = headers.get("etag").unwrap().to_str().unwrap().to_owned();
-    let probe_url = success_probe_server().await;
+
+    let uri = format!("/admin/v1/upstreams/{id}");
     let (status, stale, _) = request(
         &harness.app,
         "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({"api_key_value":"AIza-qa-adm-5-new"})),
+        &uri,
+        Some(json!({"name":"not-current"})),
         Some("W/\"0\""),
     )
     .await;
@@ -267,67 +374,196 @@ async fn qa_adm_5_replacement_clears_terminal_and_stale_if_match_conflicts() {
     let (status, replacement, _) = request(
         &harness.app,
         "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({"google_credential":"{\"type\":\"authorized_user\",\"client_id\":\"client-id-new\",\"client_secret\":\"CLIENT-SECRET-VALUE\",\"refresh_token\":\"REFRESH-TOKEN-VALUE\"}","base_url":probe_url,"skip_preflight":true})),
-        Some(&etag),
+        &uri,
+        Some(json!({"name": "also-not-current", "google_credential": "{}"})),
+        Some(headers["etag"].to_str().unwrap()),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{replacement}");
-    assert_eq!(replacement["base_url"], probe_url);
-    assert_eq!(replacement["spec_revision"], 2);
-    let (status, persisted, _) = request(
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{replacement}");
+    let before = harness.storage.get_by_id(id).await.unwrap().unwrap();
+    assert_eq!(before.name, "qa-adm-5");
+    assert_eq!(before.revision, revision);
+    assert_eq!(
+        before.last_apply_error.as_deref(),
+        Some(VERTEX_CREDENTIAL_INVALID_GRANT)
+    );
+    for path in [&uri, "/admin/v1/upstreams"] {
+        let (status, value, _) = request(&harness.app, "GET", path, None, None).await;
+        assert_eq!(status, StatusCode::OK);
+        let row = value["upstreams"]
+            .as_array()
+            .map_or(&value, |rows| &rows[0]);
+        assert!(row.get("key_hint").is_none());
+        assert!(row["vertex"].get("principal_hint").is_none());
+        assert!(!row.to_string().contains(principal));
+    }
+}
+
+#[tokio::test]
+async fn google_credential_put_only_installs_matching_encrypted_credentials() {
+    let harness = spawn_api_key_harness().await;
+    let (status, shell, headers) = request(
         &harness.app,
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "test-google-credential-shell",
+            "kind": "vertex_credential",
+            "project_id": "fixture-project",
+            "location": "global",
+            "vertex_credential_type": "authorized_user",
+        })),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(persisted["base_url"], probe_url);
-    assert_eq!(persisted["spec_revision"], 2);
-    assert_eq!(persisted["last_apply_error"], Value::Null);
+    assert_eq!(status, StatusCode::CREATED, "{shell}");
+    let id = shell["id"].as_str().unwrap().parse().unwrap();
+    let uri = format!("/admin/v1/upstreams/{id}/google-credential");
+    let before = harness.storage.get_by_id(id).await.unwrap().unwrap();
+    assert!(before.api_key_ciphertext.is_none());
+    let etag = headers["etag"].to_str().unwrap();
+
+    let credential = |quota: &str, refresh: &str| {
+        json!({
+            "type": "authorized_user",
+            "client_id": "fixture-client",
+            "client_secret": "fixture-client-secret",
+            "refresh_token": refresh,
+            "quota_project_id": quota,
+        })
+        .to_string()
+    };
+    let input = |kind: &str, value: String| {
+        json!({
+            "google_credential": value,
+            "vertex_credential_type": kind,
+            "skip_preflight": true,
+        })
+    };
+    let first = input(
+        "authorized_user",
+        credential("quota-first", "fixture-refresh-first"),
+    );
+    let (status, unsupported, _) = request(
+        &harness.app,
+        "PUT",
+        &uri,
+        Some(input(
+            "unknown-type",
+            credential("quota-first", "fixture-refresh-first"),
+        )),
+        Some(etag),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unsupported}");
+    assert_eq!(unsupported["error"], "invalid_google_credential_request");
+    assert_eq!(
+        harness.storage.get_by_id(id).await.unwrap().unwrap(),
+        before
+    );
+    for rejected in [
+        input(
+            "service_account",
+            credential("quota-first", "fixture-refresh-first"),
+        ),
+        input(
+            "authorized_user",
+            json!({
+                "type": "service_account",
+                "client_email": "fixture@fixture-project.iam.gserviceaccount.com",
+                "private_key": include_str!("../../cc-lb-server/tests/fixtures/tls/key-a.pem"),
+            })
+            .to_string(),
+        ),
+    ] {
+        let (status, body, _) =
+            request(&harness.app, "PUT", &uri, Some(rejected), Some(etag)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["field"], "vertex_credential_type");
+        assert_eq!(
+            harness.storage.get_by_id(id).await.unwrap().unwrap(),
+            before
+        );
+    }
+    let (status, installed, headers) =
+        request(&harness.app, "PUT", &uri, Some(first.clone()), Some(etag)).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["spec_revision"], before.revision + 1);
+    assert_eq!(installed["vertex"]["quota_project_id"], "quota-first");
+    assert_eq!(installed["vertex"]["credential_type"], "authorized_user");
+    assert_eq!(headers["cache-control"], "no-store");
+    let stored = harness.storage.get_by_id(id).await.unwrap().unwrap();
+    assert!(
+        stored
+            .api_key_ciphertext
+            .as_ref()
+            .is_some_and(|bytes| !bytes.is_empty())
+    );
+    assert!(
+        harness
+            .storage
+            .get_api_key_details(id)
+            .await
+            .unwrap()
+            .unwrap()
+            .key_hint
+            .is_empty()
+    );
+    UpstreamStore::set_status(
+        &*harness.storage,
+        id,
+        UpstreamStatusUpdate {
+            last_apply_error: Some(Some(VERTEX_CREDENTIAL_INVALID_GRANT.to_owned())),
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    let (status, stale, _) = request(&harness.app, "PUT", &uri, Some(first), Some(etag)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+    let (status, replaced, _) = request(
+        &harness.app,
+        "PUT",
+        &uri,
+        Some(input(
+            "authorized_user",
+            credential("quota-second", "fixture-refresh-second"),
+        )),
+        Some(headers["etag"].to_str().unwrap()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["spec_revision"], stored.revision + 1);
+    assert_eq!(replaced["vertex"]["quota_project_id"], "quota-second");
+    assert!(replaced["status"]["last_apply_error"].is_null());
+    let after = harness.storage.get_by_id(id).await.unwrap().unwrap();
+    assert_ne!(after.api_key_ciphertext, stored.api_key_ciphertext);
+    assert!(after.api_key_ciphertext.is_some());
+
+    for body in [installed, replaced] {
+        assert!(body.get("google_credential").is_none());
+        assert!(body.get("key_hint").is_none());
+        assert!(body["vertex"].get("principal_hint").is_none());
+        let text = body.to_string();
+        for private in [
+            "fixture-client",
+            "fixture-refresh-first",
+            "fixture-refresh-second",
+        ] {
+            assert!(!text.contains(private));
+        }
+    }
 }
 
 #[tokio::test]
 async fn qa_adm_vertex_api_key_replacement_skip_preflight_updates_access_and_hint() {
     let harness = spawn_api_key_harness().await;
-    let (status, created, _) = request(
-        &harness.app,
-        "POST",
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name": "qa-adm-api-key-replacement",
-            "kind": "vertex_api_key",
-            "express": true,
-            "api_key_value": "AIza-old-vertex-key-1234",
-            "skip_preflight": true
-        })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
-    let id = created["id"].as_str().unwrap();
-    let (_, _, headers) = request(
-        &harness.app,
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
-        None,
-    )
-    .await;
-    let etag = headers.get("etag").unwrap().to_str().unwrap().to_owned();
-    let (status, replacement, _) = request(
-        &harness.app,
-        "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({
-            "api_key_value": "AIza-new-vertex-key-5678",
-            "skip_preflight": true
-        })),
-        Some(&etag),
-    )
-    .await;
+    let shell = create_key_shell(&harness.app, "qa-adm-api-key-replacement", None).await;
+    let (status, created, _) =
+        install_key(&harness.app, &shell, "AIza-old-vertex-key-1234", true).await;
+    assert_eq!(status, StatusCode::OK, "{created}");
+    let (status, replacement, _) =
+        install_key(&harness.app, &created, "AIza-new-vertex-key-5678", true).await;
     assert_eq!(status, StatusCode::OK, "{replacement}");
     assert_eq!(replacement["api_key_access"]["verified"], false);
     assert_eq!(replacement["key_hint"], "...5678");
@@ -336,8 +572,7 @@ async fn qa_adm_vertex_api_key_replacement_skip_preflight_updates_access_and_hin
 #[tokio::test]
 async fn qa_adm_6_workspace_and_access_routes_are_allowlisted() {
     let harness = spawn_api_key_harness().await;
-    let (status, created, _) = request(&harness.app, "POST", "/admin/v1/upstreams", Some(json!({"name":"qa-adm-6","kind":"vertex_api_key","express":true,"api_key_value":"AIza-qa-adm-6","skip_preflight":true})), None).await;
-    assert_eq!(status, StatusCode::CREATED);
+    let created = create_key_shell(&harness.app, "qa-adm-6", None).await;
     let id = created["id"].as_str().unwrap();
     let (workspaces, _, _) = request(
         &harness.app,
@@ -417,21 +652,11 @@ async fn qa_err_4_vertex_preflight_maps_provider_statuses() {
         }
     }
     status.store(400, Ordering::Relaxed);
-    let (status, created, _) = request(
-        &harness.app,
-        "POST",
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name": "qa-err-4-unverified-create",
-            "kind": "vertex_api_key",
-            "express": true,
-            "api_key_value": "AIza-qa-err-4-create",
-            "base_url": base,
-        })),
-        None,
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let shell = create_key_shell(&harness.app, "qa-err-4-unverified-create", Some(&base)).await;
+    let (status, installed, _) =
+        install_key(&harness.app, &shell, "AIza-qa-err-4-create", false).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    assert_eq!(installed["api_key_access"]["verified"], false);
 }
 
 /// #1366: a slow generation must not fail a valid credential. Preflight sends
@@ -466,7 +691,7 @@ async fn qa_err_4_vertex_preflight_sends_count_tokens_only() {
         )
         .into_future(),
     );
-    let (status, created, _) = request(
+    let (status, shell, _) = request(
         &harness.app,
         "POST",
         "/admin/v1/upstreams",
@@ -475,13 +700,15 @@ async fn qa_err_4_vertex_preflight_sends_count_tokens_only() {
             "kind": "vertex_api_key",
             "project_id": "project-qa-err-4",
             "location": "us-central1",
-            "api_key_value": "AIza-qa-err-4-count-only",
             "base_url": format!("http://{address}/"),
         })),
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(status, StatusCode::CREATED, "{shell}");
+    let (status, installed, _) =
+        install_key(&harness.app, &shell, "AIza-qa-err-4-count-only", false).await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
     assert_eq!(
         *seen.0.lock().unwrap(),
         [
@@ -491,23 +718,18 @@ async fn qa_err_4_vertex_preflight_sends_count_tokens_only() {
 }
 
 #[tokio::test]
-async fn qa_adm_vertex_unreachable_create_uses_probe_remediation() {
+async fn qa_adm_vertex_unreachable_key_install_uses_probe_remediation() {
     let harness = spawn_api_key_harness().await;
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     drop(listener);
-    let (status, value, _) = request(
+    let base = format!("http://{address}/");
+    let shell = create_key_shell(&harness.app, "qa-adm-vertex-unreachable", Some(&base)).await;
+    let (status, value, _) = install_key(
         &harness.app,
-        "POST",
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name": "qa-adm-vertex-unreachable",
-            "kind": "vertex_api_key",
-            "express": true,
-            "api_key_value": "AIza-qa-adm-vertex-unreachable",
-            "base_url": format!("http://{address}/"),
-        })),
-        None,
+        &shell,
+        "AIza-qa-adm-vertex-unreachable",
+        false,
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{value}");
