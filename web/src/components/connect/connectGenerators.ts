@@ -265,6 +265,14 @@ interface ClientSetup {
   verifyCommand: string;
 }
 
+/**
+ * Serializes a URL the way `Request.url` does (lowercase host, default port
+ * dropped) so prefix checks against request URLs match.
+ */
+function serializedUrl(url: string): string {
+  return URL.canParse(url) ? new URL(url).href : url;
+}
+
 function tokenLifetimeHint(cred: ClientCredential): string {
   return cred.tokenTtlSecs
     ? `the rule's token TTL (${cred.tokenTtlSecs}s)`
@@ -612,10 +620,10 @@ function buildClientSetup(
                     `const HELPER = ${JSON.stringify(cred.helperCmd)}`,
                     '// Only requests to these cc-lb routes get the token, whatever the provider ID.',
                     'const ROUTES: [prefix: string, header: string][] = [',
-                    `  [${JSON.stringify(`${anthropicUrl}/`)}, "x-api-key"],`,
-                    `  [${JSON.stringify(`${origin}/openai/`)}, "authorization"],`,
-                    `  [${JSON.stringify(`${geminiUrl}/`)}, "x-goog-api-key"],`,
-                    `  [${JSON.stringify(`${origin}/xai/`)}, "authorization"],`,
+                    `  [${JSON.stringify(serializedUrl(`${anthropicUrl}/`))}, "x-api-key"],`,
+                    `  [${JSON.stringify(serializedUrl(`${origin}/openai/`))}, "authorization"],`,
+                    `  [${JSON.stringify(serializedUrl(`${geminiUrl}/`))}, "x-goog-api-key"],`,
+                    `  [${JSON.stringify(serializedUrl(`${origin}/xai/`))}, "authorization"],`,
                     ']',
                     'type HttpRequestEvent = { request: { url: string; headers: Headers } }',
                     'type PluginContext = {',

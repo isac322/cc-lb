@@ -254,6 +254,16 @@ describe('connectGenerators', () => {
       '["https://proxy.example.com/anthropic/", "x-api-key"]',
     );
     expect(plugin).toContain('event.request.url.startsWith(prefix)');
+    const defaultPortPlugin = snippetCode(
+      buildConnectManualSnippets({
+        ...fedInput('opencode'),
+        proxyOrigin: 'https://Proxy.Example.com:443',
+      }),
+      'opencode-plugin',
+    );
+    expect(defaultPortPlugin).toContain(
+      '["https://proxy.example.com/xai/", "authorization"]',
+    );
     expect(plugin).toContain(`const HELPER = ${JSON.stringify(helper)}`);
 
     const staticSnippets = buildConnectManualSnippets({
