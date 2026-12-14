@@ -1322,32 +1322,25 @@ async fn federated_websocket_handshake_and_revocation() {
     let client = reqwest::Client::new();
     let now = now_unix_secs();
 
-    // Create OpenAI OAuth upstream targeting mock WS backend.
-    let create_upstream = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    let upstream_id = common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "ws-oauth",
             "kind": "openai_oauth",
             "base_url": fake_ws.base,
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-test",
-                "scopes": [],
-                "never_refresh": true
-            },
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create_upstream.status(), 201);
-    let upstream_id = create_upstream.json::<Value>().await.unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test",
+            "scopes": [],
+            "never_refresh": true
+        })),
+    )
+    .await;
     let upstream_uuid = uuid::Uuid::parse_str(&upstream_id).unwrap();
 
     let idp = MockOidcIdp::new("idp-ws", "https://ws-idp.example.test");
@@ -2993,25 +2986,20 @@ async fn federated_xai_http_and_websocket_work_with_jwt_and_proxy_header() {
     let client = reqwest::Client::new();
     let now = now_unix_secs();
 
-    let create_upstream = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    let upstream_id: uuid::Uuid = common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "xai-fed-test",
             "kind": "xai_api_key",
             "base_url": format!("http://{fake_addr}"),
-            "api_key_value": "xai-upstream-secret-key",
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(create_upstream.status(), 201);
-    let upstream_id: uuid::Uuid = create_upstream.json::<Value>().await.unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .parse()
-        .unwrap();
+        }),
+        common::FixtureCredential::ApiKey("xai-upstream-secret-key"),
+    )
+    .await
+    .parse()
+    .unwrap();
 
     let idp = MockOidcIdp::new("idp-xai", "https://xai-idp.example.test");
     let issuer = server

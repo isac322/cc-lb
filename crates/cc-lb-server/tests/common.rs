@@ -496,6 +496,62 @@ pub async fn lock_custom_catalog() -> CustomCatalogGuard {
     CustomCatalogGuard { prev, _guard }
 }
 
+pub enum FixtureCredential<'a> {
+    ApiKey(&'a str),
+    OAuth(serde_json::Value),
+}
+
+pub async fn create_upstream_with_credential(
+    client: &reqwest::Client,
+    admin_addr: SocketAddr,
+    admin_token: &str,
+    spec: serde_json::Value,
+    credential: FixtureCredential<'_>,
+) -> String {
+    use reqwest::{StatusCode, header};
+    use serde_json::{Value, json};
+
+    let url = format!("http://{admin_addr}/admin/v1/upstreams");
+    let created = client
+        .post(&url)
+        .bearer_auth(admin_token)
+        .json(&spec)
+        .send()
+        .await
+        .expect("create test upstream");
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "create test upstream: {}",
+        created.text().await.expect("read error response")
+    );
+    let etag = created.headers().get(header::ETAG).expect("create ETag").clone();
+    let created: Value = created.json().await.expect("created upstream JSON");
+    let id = created["id"].as_str().expect("created upstream ID");
+    let (route, body) = match credential {
+        FixtureCredential::ApiKey(key) => (
+            "api-key",
+            json!({"api_key_value": key, "skip_preflight": true}),
+        ),
+        FixtureCredential::OAuth(tokens) => ("oauth-credential", json!({"oauth_tokens": tokens})),
+    };
+    let installed = client
+        .put(format!("{url}/{id}/{route}"))
+        .bearer_auth(admin_token)
+        .header(header::IF_MATCH, etag)
+        .json(&body)
+        .send()
+        .await
+        .expect("install test upstream credential");
+    assert_eq!(
+        installed.status(),
+        StatusCode::OK,
+        "install test upstream credential: {}",
+        installed.text().await.expect("read error response")
+    );
+    id.to_owned()
+}
+
 pub struct InProcessServer {
     pub proxy_addr: SocketAddr,
     pub admin_addr: SocketAddr,

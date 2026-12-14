@@ -439,6 +439,7 @@ pub struct TlsResponse {
 pub struct PlainResponse {
     pub status: u16,
     pub body: String,
+    etag: Option<String>,
 }
 
 pub fn fingerprint_for_cert(path: &Path) -> String {
@@ -589,39 +590,55 @@ async fn plain_get(addr: SocketAddr, path: &str) -> std::io::Result<PlainRespons
     stream.write_all(request.as_bytes()).await?;
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes).await?;
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    Ok(PlainResponse {
-        status: status_code(&text),
-        body: body(&text),
-    })
+    Ok(parse_plain_response(&String::from_utf8_lossy(&bytes)))
 }
 
-async fn plain_post_json(
+async fn plain_json(
     addr: SocketAddr,
+    method: &str,
     path: &str,
     request_body: &str,
+    if_match: Option<&str>,
 ) -> std::io::Result<PlainResponse> {
     let mut stream = TcpStream::connect(addr).await?;
-    let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer admin-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n\r\n{}",
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer admin-token\r\ncontent-type: application/json\r\ncontent-length: {}\r\nConnection: close\r\n",
         request_body.len(),
-        request_body
     );
+    if let Some(etag) = if_match {
+        request.push_str("If-Match: ");
+        request.push_str(etag);
+        request.push_str("\r\n");
+    }
+    request.push_str("\r\n");
+    request.push_str(request_body);
     stream.write_all(request.as_bytes()).await?;
     let mut bytes = Vec::new();
     stream.read_to_end(&mut bytes).await?;
-    let text = String::from_utf8_lossy(&bytes).to_string();
-    Ok(PlainResponse {
-        status: status_code(&text),
-        body: body(&text),
-    })
+    Ok(parse_plain_response(&String::from_utf8_lossy(&bytes)))
+}
+
+fn parse_plain_response(text: &str) -> PlainResponse {
+    let etag = text.split_once("\r\n\r\n").and_then(|(head, _)| {
+        head.lines()
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, value)| value.trim().to_owned())
+    });
+    PlainResponse {
+        status: status_code(text),
+        body: body(text),
+        etag,
+    }
 }
 
 async fn seed_runtime(admin_addr: SocketAddr, upstream_addr: SocketAddr) -> String {
-    let principal = plain_post_json(
+    let principal = plain_json(
         admin_addr,
+        "POST",
         "/admin/v1/principals",
         r#"{"name":"api-key","kind":"machine","allowed_models":["*"]}"#,
+        None,
     )
     .await
     .expect("seed principal");
@@ -633,22 +650,30 @@ async fn seed_runtime(admin_addr: SocketAddr, upstream_addr: SocketAddr) -> Stri
     );
 
     let upstream_body = format!(
-        r#"{{"name":"fake_anthropic","kind":"anthropic_api_key","base_url":"http://{upstream_addr}","api_key_value":"sk-ant-test"}}"#
+        r#"{{"name":"fake_anthropic","kind":"anthropic_api_key","base_url":"http://{upstream_addr}"}}"#
     );
-    let upstream = plain_post_json(admin_addr, "/admin/v1/upstreams", &upstream_body)
+    let upstream = plain_json(admin_addr, "POST", "/admin/v1/upstreams", &upstream_body, None)
         .await
         .expect("seed upstream");
-    assert!(
-        matches!(upstream.status, 201 | 409),
-        "seed upstream status={} body={}",
-        upstream.status,
-        upstream.body
-    );
-
-    let key = plain_post_json(
+    assert_eq!(upstream.status, 201, "seed upstream body={}", upstream.body);
+    let id = json_string_field(&upstream.body, "id").expect("created upstream id");
+    let installed = plain_json(
         admin_addr,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/api-key"),
+        r#"{"api_key_value":"sk-ant-test"}"#,
+        Some(upstream.etag.as_deref().expect("created upstream ETag")),
+    )
+    .await
+    .expect("install upstream API key");
+    assert_eq!(installed.status, 200, "install upstream API key body={}", installed.body);
+
+    let key = plain_json(
+        admin_addr,
+        "POST",
         "/admin/v1/principals/api-key/keys",
         r#"{"label":"tls-tests"}"#,
+        None,
     )
     .await
     .expect("seed managed key");

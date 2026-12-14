@@ -200,12 +200,14 @@ token_env = "CC_LB_ADMIN_TOKEN"
               {"api_key_value": PROVIDER_KEY, "skip_preflight": True},
               if_match=f'W/"{upstream["spec_revision"]}"')
         principal = admin(admin_port, "POST", "/admin/v1/principals", {
-            "name": "sdk-cache", "kind": "machine", "allowed_upstreams": [upstream["id"]],
-            "cache_keepalive": {"enabled": True, "max_refreshes_per_session": 20,
-                "max_total_duration_secs": 7200, "min_cache_tokens": 1024,
-                "refresh_lead_time_5m_secs": 30,
-                "classifier": {"openai_responses_enabled": True}}})
+            "name": "sdk-cache", "kind": "machine", "allowed_upstreams": [upstream["id"]]})
         principal_id = principal["id"]
+        admin(admin_port, "PUT", f"/admin/v1/principals/{principal_id}/cache-keepalive",
+              {"cache_keepalive": {"enabled": True, "max_refreshes_per_session": 20,
+                  "max_total_duration_secs": 7200, "min_cache_tokens": 1024,
+                  "refresh_lead_time_5m_secs": 30,
+                  "classifier": {"openai_responses_enabled": True}}},
+              if_match=f'W/"{principal["revision"]}"')
         key = admin(admin_port, "POST", f"/admin/v1/principals/{principal_id}/keys", {"label": "sdk"})
         client = OpenAI(api_key=key["plaintext_key"], base_url=f"http://127.0.0.1:{proxy}/v1",
                         max_retries=0, timeout=15)

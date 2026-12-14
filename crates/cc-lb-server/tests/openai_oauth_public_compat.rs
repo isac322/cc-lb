@@ -415,10 +415,26 @@ pub(crate) async fn setup(s: &common::TestServer, base: &str, c: &reqwest::Clien
         .await;
         assert!(d.is_object());
     }
-    let body = json!({"name":"oauth-test","kind":"openai_oauth","base_url":base,"oauth_tokens":{"access_token":"test-access","refresh_token":"","expires_at_unix_secs":4102444800u64,"account_id":"acct-test","scopes":[],"never_refresh":true},"warmup_enabled":false,"skip_preflight":true});
-    let (st, v, _) = admin(c, s, Method::POST, "/admin/v1/upstreams", Some(body), None).await;
-    assert_eq!(st, 201, "{v}");
-    v["id"].as_str().unwrap().to_owned()
+    common::create_upstream_with_credential(
+        c,
+        s.admin_addr,
+        "admin-token",
+        json!({
+            "name": "oauth-test",
+            "kind": "openai_oauth",
+            "base_url": base,
+            "warmup_enabled": false,
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test",
+            "scopes": [],
+            "never_refresh": true,
+        })),
+    )
+    .await
 }
 
 #[tokio::test]
@@ -556,23 +572,26 @@ async fn openai_oauth_chat_fanout_retries_all_choices_after_rate_limit() {
     let f = spawn_mixed_failover().await;
     let c = reqwest::Client::new();
     setup(&s, &f.base, &c).await;
-    let (status, value, _) = admin(
+    common::create_upstream_with_credential(
         &c,
-        &s,
-        Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name":"oauth-second",
-            "kind":"openai_oauth",
-            "base_url":f.base,
-            "oauth_tokens":{"access_token":"test-access-2","refresh_token":"","expires_at_unix_secs":4102444800u64,"account_id":"acct-test-2","scopes":[],"never_refresh":true},
-            "warmup_enabled":false,
-            "skip_preflight":true
+        s.admin_addr,
+        "admin-token",
+        json!({
+            "name": "oauth-second",
+            "kind": "openai_oauth",
+            "base_url": f.base,
+            "warmup_enabled": false,
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access-2",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test-2",
+            "scopes": [],
+            "never_refresh": true,
         })),
-        None,
     )
     .await;
-    assert_eq!(status, 201, "{value}");
     let key = &s.managed_key.plaintext;
     let response = c
         .post(format!(
@@ -855,32 +874,26 @@ event: response.completed\ndata: {completed_ev}\n\n"
         assert_eq!(res.status(), 200);
     }
 
-    // Create OAuth upstream pointing at /codex.
-    let oauth_res = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    let oauth_id = common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "oauth-tier-test",
             "kind": "openai_oauth",
             "base_url": format!("http://{fake_addr}/codex"),
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-tier-test",
-                "scopes": [],
-                "never_refresh": true
-            },
             "warmup_enabled": false,
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    let oauth_status = oauth_res.status();
-    let oauth_body: Value = oauth_res.json().await.unwrap();
-    assert_eq!(oauth_status, 201, "{oauth_body}");
-    let oauth_id = oauth_body["id"].as_str().unwrap().to_owned();
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-tier-test",
+            "scopes": [],
+            "never_refresh": true,
+        })),
+    )
+    .await;
 
     let key = &server.managed_key.plaintext;
     let pool = SqlitePoolOptions::new()
@@ -1050,20 +1063,18 @@ event: response.completed\ndata: {completed_ev}\n\n"
         .unwrap();
     assert_eq!(disable_res.status(), 200);
 
-    let apikey_res = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "apikey-tier-control",
             "kind": "openai_api_key",
             "base_url": format!("http://{fake_addr}"),
-            "api_key_value": "sk-test-control",
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(apikey_res.status(), 201);
+        }),
+        common::FixtureCredential::ApiKey("sk-test-control"),
+    )
+    .await;
 
     let (api_stream_id, api_key_stream_tier, api_key_stream_cost) = send_and_wait(
         cases.len(),
@@ -1235,28 +1246,26 @@ event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_nu
         assert_eq!(res.status(), 200);
     }
 
-    let oauth_res = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "oauth-mixed-fanout",
             "kind": "openai_oauth",
             "base_url": format!("http://{fake_addr}/codex"),
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-fanout",
-                "scopes": [],
-                "never_refresh": true
-            },
             "warmup_enabled": false,
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(oauth_res.status(), 201);
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-fanout",
+            "scopes": [],
+            "never_refresh": true,
+        })),
+    )
+    .await;
 
     let pool = SqlitePoolOptions::new()
         .max_connections(2)
