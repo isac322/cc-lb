@@ -2,6 +2,12 @@ use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
+#[cfg(feature = "admin")]
+#[path = "admin_profile.rs"]
+mod admin_profile;
+#[cfg(feature = "admin")]
+pub use admin_profile::run_admin_profile;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "cc-lb",
@@ -39,6 +45,44 @@ pub enum Command {
         base_url: String,
         #[command(subcommand)]
         command: AdminCommand,
+    },
+    /// Inspect or replace the deployment-owned admin admission profile.
+    AdminProfile {
+        #[command(subcommand)]
+        command: AdminProfileCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminProfileCommand {
+    /// Compare the loaded admission profile with the policy database.
+    Show {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+    },
+    /// Adopt the intended admission profile while admin ingress is drained.
+    Replace {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// Stored fingerprint reported by admin-profile show.
+        #[arg(long, value_name = "HEX")]
+        expected_fingerprint: String,
+        /// Settings etag reported by admin-profile show.
+        #[arg(long, value_name = "N")]
+        expected_settings_etag: u64,
+        /// File containing the raw break-glass bearer token.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "preflight_access_jwt_file"
+        )]
+        preflight_bearer_file: Option<PathBuf>,
+        /// File containing the Access JWT for the intended human manager.
+        #[arg(long, value_name = "PATH")]
+        preflight_access_jwt_file: Option<PathBuf>,
+        /// Select the credential header by provider ID if Access providers use different headers.
+        #[arg(long, value_name = "ID", requires = "preflight_access_jwt_file")]
+        preflight_access_provider: Option<String>,
     },
 }
 

@@ -5,7 +5,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cc_lb_server::app::{BuildError, ServeError};
-use cc_lb_server::cli::{AdminCommand, AdminUpstreamsCommand, Cli, Command, ConfigCommand};
+use cc_lb_server::cli::{
+    AdminCommand, AdminUpstreamsCommand, Cli, Command, ConfigCommand, run_admin_profile,
+};
 use cc_lb_server::{run_serve, serve_error_exit_code, validate};
 use clap::FromArgMatches;
 use reqwest::{Method, StatusCode};
@@ -47,6 +49,7 @@ enum RunError {
     Serve(cc_lb_server::app::ServeError),
     Cli(clap::Error),
     Admin(AdminCliError),
+    AdminProfile(anyhow::Error),
     Runtime(std::io::Error),
     Help(std::io::Error),
 }
@@ -171,6 +174,10 @@ fn main() -> ExitCode {
             eprintln!("admin: failed: {error}");
             ExitCode::FAILURE
         }
+        Err(RunError::AdminProfile(error)) => {
+            eprintln!("admin-profile: failed: {error}");
+            ExitCode::FAILURE
+        }
         Err(RunError::Runtime(error)) => {
             eprintln!("failed to build tokio runtime: {error}");
             ExitCode::FAILURE
@@ -223,6 +230,15 @@ fn run() -> Result<(), RunError> {
             runtime
                 .block_on(run_admin(&base_url, command))
                 .map_err(RunError::Admin)
+        }
+        Some(Command::AdminProfile { command }) => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(RunError::Runtime)?;
+            runtime
+                .block_on(run_admin_profile(command, clock))
+                .map_err(RunError::AdminProfile)
         }
         None => {
             let mut command = Cli::command();

@@ -77,6 +77,27 @@ pub async fn open_sqlite_existing(
     open_sqlite_with(database_url, clock, false).await
 }
 
+/// Open an existing database for an operator command without changing its
+/// journal mode or running migrations. Diagnostics can open it read-only.
+pub async fn open_sqlite_for_operator(
+    database_url: &str,
+    clock: ClockHandle,
+    read_only: bool,
+) -> StorageResult<SqliteStorage> {
+    let options = SqliteConnectOptions::from_str(database_url)
+        .map_err(map_sqlx_error)?
+        .create_if_missing(false)
+        .read_only(read_only)
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(options)
+        .await
+        .map_err(map_sqlx_error)?;
+    Ok(SqliteStorage::new(pool, clock))
+}
+
 async fn open_sqlite_with(
     database_url: &str,
     clock: ClockHandle,
