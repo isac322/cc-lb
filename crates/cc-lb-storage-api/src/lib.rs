@@ -15,8 +15,8 @@ mod plugin_registry_models;
 pub mod plugin_slot_kind;
 pub mod pool_quota_history;
 pub mod principal;
-pub mod rbac;
 pub mod prompt_cache_observation;
+pub mod rbac;
 pub mod request_event_list;
 pub mod request_event_projections;
 pub mod runtime_change_notifier;
@@ -54,10 +54,10 @@ pub use plugin_registry::*;
 pub use plugin_slot_kind::*;
 pub use pool_quota_history::*;
 pub use principal::*;
-pub use rbac::*;
 pub use prompt_cache_observation::{
     PromptCacheObservationRecord, PromptCacheObservationStore, ProviderPromptCacheObservationRecord,
 };
+pub use rbac::*;
 pub use request_event_list::*;
 pub use request_event_projections::*;
 pub use runtime_change_notifier::*;

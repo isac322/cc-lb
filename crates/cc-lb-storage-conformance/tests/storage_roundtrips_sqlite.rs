@@ -878,7 +878,9 @@ fn thread_sticky_subagent_store_sqlite() {
 fn rbac_store_sqlite() {
     run_sqlite_scenario_with_backend(
         "rbac_store",
-        SqliteConformanceBackend { use_template: false },
+        SqliteConformanceBackend {
+            use_template: false,
+        },
         rbac_store::run_all,
     );
 }
@@ -886,7 +888,10 @@ fn rbac_store_sqlite() {
 #[tokio::test]
 async fn rbac_store_upgrades_from_prior_schema_sqlite() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
-    let url = format!("sqlite://{}", dir.path().join("rbac-upgrade.sqlite").display());
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("rbac-upgrade.sqlite").display()
+    );
     let storage = open_sqlite(&url, system_clock()).await?;
     {
         let mut conn = storage.pool().acquire().await?;
