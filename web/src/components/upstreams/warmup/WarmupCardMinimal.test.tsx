@@ -247,6 +247,7 @@ test.each(['anthropic_oauth', 'openai_oauth', 'gemini_oauth'] as const)(
         body: {
           warmup_dialect_plugin: {
             wasm_registry_id: `plugin-${provider}`,
+            config: {},
           },
         },
       }),

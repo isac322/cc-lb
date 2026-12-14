@@ -452,6 +452,7 @@ function WarmupCardMinimalInner({
         body: {
           warmup_dialect_plugin: {
             wasm_registry_id: val,
+            config: {},
           },
         },
       },
