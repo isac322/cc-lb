@@ -686,8 +686,16 @@ fn gemini_cached_contents_model_supported(model: &str) -> bool {
         })
 }
 
-fn gemini_action(path: &str, action: &str) -> bool {
+/// Strips the Gemini API model collection prefix. The public API serves model
+/// actions under both the stable `v1` and the `v1beta` version; current Google
+/// Gen AI SDKs default to `v1`.
+fn gemini_model_path(path: &str) -> Option<&str> {
     path.strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))
+}
+
+fn gemini_action(path: &str, action: &str) -> bool {
+    gemini_model_path(path)
         .and_then(|model_path| model_path.rsplit_once(':'))
         .is_some_and(|(model, suffix)| {
             !model.is_empty() && !model.contains(['/', ':']) && suffix == action
@@ -695,7 +703,7 @@ fn gemini_action(path: &str, action: &str) -> bool {
 }
 
 fn legacy_gemini_action(path: &str, action: &str) -> bool {
-    path.strip_prefix("/v1beta/models/")
+    gemini_model_path(path)
         .and_then(|model_path| model_path.rsplit_once(':'))
         .is_some_and(|(model, suffix)| !model.is_empty() && suffix == action)
 }
@@ -725,6 +733,26 @@ mod tests {
                 Method::POST,
                 "/v1beta/models/gemini-2.5-flash:countTokens",
                 true,
+            ),
+            (
+                Method::POST,
+                "/v1/models/gemini-2.5-flash:generateContent",
+                true,
+            ),
+            (
+                Method::POST,
+                "/v1/models/gemini-2.5-flash:streamGenerateContent",
+                true,
+            ),
+            (
+                Method::POST,
+                "/v1/models/gemini-2.5-flash:countTokens",
+                true,
+            ),
+            (
+                Method::GET,
+                "/v1/models/gemini-2.5-flash:generateContent",
+                false,
             ),
             (Method::GET, "/v1beta/models", false),
             (Method::POST, "/v1beta/cachedContents", false),
@@ -776,6 +804,18 @@ mod tests {
             ),
             (
                 "/v1beta/models/gemini-2.5-pro:countTokens",
+                ProviderCapability::GeminiCountTokens,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:generateContent",
+                ProviderCapability::GeminiGenerateContent,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:streamGenerateContent",
+                ProviderCapability::GeminiGenerateContent,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:countTokens",
                 ProviderCapability::GeminiCountTokens,
             ),
         ] {

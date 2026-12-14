@@ -117,26 +117,18 @@ impl RequestEventKind {
             {
                 Self::Models
             }
-            p if p.starts_with("/v1beta/models/") => {
-                let Some((model, action)) = p
-                    .strip_prefix("/v1beta/models/")
-                    .and_then(|suffix| suffix.rsplit_once(':'))
-                else {
-                    return Self::Other;
-                };
-                if model.is_empty() || model.contains('/') {
-                    return Self::Other;
-                }
-                match action {
-                    "generateContent" | "streamGenerateContent" => Self::GeminiGenerateContent,
-                    "countTokens" => Self::GeminiCountTokens,
-                    "embedContent" | "batchEmbedContents" => Self::Embeddings,
-                    "predict" => Self::GeminiPredict,
-                    _ => Self::Other,
-                }
-            }
+            p if p.starts_with("/v1beta/models/") => p
+                .strip_prefix("/v1beta/models/")
+                .and_then(Self::gemini_model_action)
+                .unwrap_or(Self::Other),
+            // Gemini also serves model actions under the stable `v1` collection.
+            // Other `/v1/models/{id}` paths (OpenAI fine-tune ids contain `:`)
+            // stay model-catalog reads.
+            p if p.starts_with("/v1/models/") => p
+                .strip_prefix("/v1/models/")
+                .and_then(Self::gemini_model_action)
+                .unwrap_or(Self::Models),
             p if p == "/v1/models"
-                || p.starts_with("/v1/models/")
                 || p == "/v1/image-generation-models"
                 || p.starts_with("/v1/image-generation-models/") =>
             {
@@ -144,6 +136,22 @@ impl RequestEventKind {
             }
             p if p == "/v1/files" || p.starts_with("/v1/files/") => Self::Files,
             _ => Self::Other,
+        }
+    }
+
+    /// Classifies `{model}:{action}` under a Gemini model collection; `None`
+    /// when the model segment is malformed or the action is not a Gemini one.
+    fn gemini_model_action(model_path: &str) -> Option<Self> {
+        let (model, action) = model_path.rsplit_once(':')?;
+        if model.is_empty() || model.contains('/') {
+            return None;
+        }
+        match action {
+            "generateContent" | "streamGenerateContent" => Some(Self::GeminiGenerateContent),
+            "countTokens" => Some(Self::GeminiCountTokens),
+            "embedContent" | "batchEmbedContents" => Some(Self::Embeddings),
+            "predict" => Some(Self::GeminiPredict),
+            _ => None,
         }
     }
 
@@ -255,6 +263,23 @@ mod tests {
                 "/v1beta/models/gemini-2.5-pro:countTokens",
                 RequestEventKind::GeminiCountTokens,
             ),
+            (
+                "/gemini/v1/models/gemini-2.5-pro:generateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
+                "/v1/models/gemini-2.5-pro:streamGenerateContent",
+                RequestEventKind::GeminiGenerateContent,
+            ),
+            (
+                "/gemini/v1/models/gemini-2.5-pro:countTokens",
+                RequestEventKind::GeminiCountTokens,
+            ),
+            (
+                "/openai/v1/models/ft:gpt-4o-mini:org::abc",
+                RequestEventKind::Models,
+            ),
+            ("/gemini/v1/models/gemini-2.5-pro", RequestEventKind::Models),
         ] {
             assert_eq!(RequestEventKind::from_path(path), expected, "path {path:?}");
         }

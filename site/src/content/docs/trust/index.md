@@ -7,7 +7,7 @@ slug: docs/trust
 cc-lb is an independent open-source project. Its public scope is intentionally narrow:
 
 - Supported upstream kinds: `anthropic_api_key`, `anthropic_oauth`, `openai_api_key`, `openai_oauth`, `gemini_api_key`, `gemini_oauth`, `vertex_api_key`, `vertex_credential`, `xai_api_key`, and `xai_oauth`.
-- Bounded native generation and token-count routes: Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`; OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket; Gemini and Vertex `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens`.
+- Bounded native generation and token-count routes: Anthropic `POST /v1/messages` and `POST /v1/messages/count_tokens`; OpenAI `POST /v1/responses` and `GET /v1/responses` WebSocket; Gemini and Vertex `POST /v1beta/models/{model}:generateContent`, `:streamGenerateContent`, and `:countTokens` (also under `/v1/models/{model}`).
 - Scoped xAI HTTP routes and Responses WebSocket mode under `/xai/v1/`, subject to [upstream host limits](/docs/reference/source/runtime-management/#xai-endpoint-reference).
 - Self-hosted operation with explicit operator-managed secrets and runtime state.
 - Wasmtime filter and shape hooks through the published crate contract.

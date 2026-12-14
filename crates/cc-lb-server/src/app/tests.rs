@@ -114,6 +114,22 @@ fn proxy_route_template_supports_all_gemini_model_operations() {
         proxy_route_template("/v1beta/models/gemini-2.5-pro:countTokens"),
         Some("/v1beta/models/{model}:countTokens")
     );
+    assert_eq!(
+        proxy_route_template("/v1/models/gemini-2.5-pro:generateContent"),
+        Some("/v1/models/{model}:generateContent")
+    );
+    assert_eq!(
+        proxy_route_template("/v1/models/gemini-2.5-pro:streamGenerateContent"),
+        Some("/v1/models/{model}:streamGenerateContent")
+    );
+    assert_eq!(
+        proxy_route_template("/v1/models/gemini-2.5-pro:countTokens"),
+        Some("/v1/models/{model}:countTokens")
+    );
+    assert_eq!(
+        proxy_route_template("/v1/models/gpt-5"),
+        Some("/v1/models/{id}")
+    );
 }
 
 struct CaptureHandshakeTarget {
@@ -10077,6 +10093,9 @@ async fn proxy_unauthenticated_surface_matches_documented_allowlist() {
         "/openai/v1/responses",
         "/xai/v1/responses",
         "/gemini/v1beta/models/gemini-2.5-pro:generateContent",
+        "/gemini/v1/models/gemini-2.5-pro:generateContent",
+        "/gemini/v1/models/gemini-2.5-pro:streamGenerateContent",
+        "/v1/models/gemini-2.5-pro:generateContent",
     ] {
         let response = router
             .clone()

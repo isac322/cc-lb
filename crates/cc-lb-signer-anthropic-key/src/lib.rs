@@ -792,6 +792,7 @@ fn wrap_gemini_code_assist_request(
         })?;
     let model = path
         .strip_prefix("/v1beta/models/")
+        .or_else(|| path.strip_prefix("/v1/models/"))
         .and_then(|model_path| {
             model_path
                 .strip_suffix(":generateContent")
@@ -1938,10 +1939,17 @@ mod tests {
         )
         .expect("antigravity signer");
         let mut request_ids = Vec::new();
-        for operation in ["generateContent", "streamGenerateContent"] {
+        // Gemini API clients use either the stable `v1` or the `v1beta`
+        // collection; both map to the same Code Assist operation.
+        for (version, operation) in [
+            ("v1beta", "generateContent"),
+            ("v1beta", "streamGenerateContent"),
+            ("v1", "generateContent"),
+            ("v1", "streamGenerateContent"),
+        ] {
             let mut shaped = shaped_request();
             shaped.set_url(
-                format!("https://cloudcode-pa.googleapis.com/v1beta/models/gemini-3-pro:{operation}?key=downstream&keep=1")
+                format!("https://cloudcode-pa.googleapis.com/{version}/models/gemini-3-pro:{operation}?key=downstream&keep=1")
                     .parse()
                     .expect("request URL"),
             );
