@@ -190,11 +190,25 @@ export function renderSourceNotes(source: string, sourcePath: string): string {
 }
 
 if (import.meta.main) {
+  // `--check` is read-only: it fails when a committed copy differs from what
+  // its canonical source renders, so a source edit cannot land without its copy.
+  const check = process.argv.includes('--check');
+  const stale: string[] = [];
   for (const entry of sources) {
     const sourcePath = resolve(root, entry.source);
     const targetPath = resolve(siteRoot, entry.target);
     const output = renderSourceNotes(await readFile(sourcePath, 'utf8'), entry.source);
+    if (check) {
+      const current = existsSync(targetPath) ? await readFile(targetPath, 'utf8') : undefined;
+      if (current !== output) stale.push(`site/${entry.target} (source: ${entry.source})`);
+      continue;
+    }
     await mkdir(dirname(targetPath), { recursive: true });
     await writeFile(targetPath, output, 'utf8');
+  }
+  if (stale.length > 0) {
+    for (const target of stale) console.error(`stale synced doc: ${target}`);
+    console.error('Run `cd site && bun scripts/sync-docs.ts` and commit the result.');
+    process.exit(1);
   }
 }

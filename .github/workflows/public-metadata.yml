@@ -45,3 +45,5 @@ jobs:
         run: node --test scripts/test-client-capabilities.mjs
       - name: Test documentation source boundaries
         run: bun test site/scripts/sync-docs.test.ts
+      - name: Check synced site docs match their sources
+        run: bun site/scripts/sync-docs.ts --check
