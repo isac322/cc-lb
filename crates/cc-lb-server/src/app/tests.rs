@@ -10114,6 +10114,29 @@ async fn proxy_unauthenticated_surface_matches_documented_allowlist() {
             "proxy route {path} must reject unauthenticated callers"
         );
     }
+
+    // Only the root and `/gemini` scopes accept POST on `/v1/models/{id}`.
+    for path in [
+        "/anthropic/v1/models/gemini-2.5-pro:generateContent",
+        "/openai/v1/models/gemini-2.5-pro:generateContent",
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(path)
+                    .body(Body::empty())
+                    .expect("non-Gemini model action request"),
+            )
+            .await
+            .expect("non-Gemini model action response");
+        assert_eq!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{path} must stay outside the Gemini model-action surface"
+        );
+    }
 }
 
 #[tokio::test]
