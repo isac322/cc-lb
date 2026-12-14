@@ -636,7 +636,8 @@ async fn park_admin_rebuild(
 ) -> (oneshot::Sender<()>, JoinHandle<Response>) {
     let app = fx.app.clone();
     let patch = patch_enable(fx.other.id, fx.other.revision, true);
-    let mut request = tokio::spawn(async move { app.oneshot(patch).await.expect("admin responds") });
+    let mut request =
+        tokio::spawn(async move { app.oneshot(patch).await.expect("admin responds") });
     tokio::select! {
         reached = gate.reached => reached.expect("admin rebuild reaches its gate"),
         response = &mut request => {

@@ -652,9 +652,15 @@ async fn seed_runtime(admin_addr: SocketAddr, upstream_addr: SocketAddr) -> Stri
     let upstream_body = format!(
         r#"{{"name":"fake_anthropic","kind":"anthropic_api_key","base_url":"http://{upstream_addr}"}}"#
     );
-    let upstream = plain_json(admin_addr, "POST", "/admin/v1/upstreams", &upstream_body, None)
-        .await
-        .expect("seed upstream");
+    let upstream = plain_json(
+        admin_addr,
+        "POST",
+        "/admin/v1/upstreams",
+        &upstream_body,
+        None,
+    )
+    .await
+    .expect("seed upstream");
     assert_eq!(upstream.status, 201, "seed upstream body={}", upstream.body);
     let id = json_string_field(&upstream.body, "id").expect("created upstream id");
     let installed = plain_json(
@@ -666,7 +672,11 @@ async fn seed_runtime(admin_addr: SocketAddr, upstream_addr: SocketAddr) -> Stri
     )
     .await
     .expect("install upstream API key");
-    assert_eq!(installed.status, 200, "install upstream API key body={}", installed.body);
+    assert_eq!(
+        installed.status, 200,
+        "install upstream API key body={}",
+        installed.body
+    );
 
     let key = plain_json(
         admin_addr,

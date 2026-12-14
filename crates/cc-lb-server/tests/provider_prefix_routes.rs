@@ -305,9 +305,21 @@ async fn provider_prefixed_routes_dispatch_and_filter_by_provider() {
 
     disable_seeded_anthropic(&admin, &server).await;
     for (name, kind, key) in [
-        ("provider-anthropic", "anthropic_api_key", "sk-ant-api03-provider-prefix-test"),
-        ("provider-openai", "openai_api_key", "sk-openai-provider-prefix-test"),
-        ("provider-gemini", "gemini_api_key", "AIza-provider-prefix-test"),
+        (
+            "provider-anthropic",
+            "anthropic_api_key",
+            "sk-ant-api03-provider-prefix-test",
+        ),
+        (
+            "provider-openai",
+            "openai_api_key",
+            "sk-openai-provider-prefix-test",
+        ),
+        (
+            "provider-gemini",
+            "gemini_api_key",
+            "AIza-provider-prefix-test",
+        ),
     ] {
         common::create_upstream_with_credential(
             &admin,
@@ -549,8 +561,16 @@ async fn output_token_cap_rejects_uncapped_responses_and_gemini_generation() {
 
     disable_seeded_anthropic(&admin, &server).await;
     for (name, kind, key) in [
-        ("provider-openai-output-cap", "openai_api_key", "sk-openai-output-cap-test"),
-        ("provider-gemini-output-cap", "gemini_api_key", "AIza-output-cap-test"),
+        (
+            "provider-openai-output-cap",
+            "openai_api_key",
+            "sk-openai-output-cap-test",
+        ),
+        (
+            "provider-gemini-output-cap",
+            "gemini_api_key",
+            "AIza-output-cap-test",
+        ),
     ] {
         common::create_upstream_with_credential(
             &admin,

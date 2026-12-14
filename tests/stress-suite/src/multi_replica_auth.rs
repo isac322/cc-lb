@@ -43,7 +43,10 @@ pub fn install_upstream_key(
         &serde_json::json!({"api_key_value": key}).to_string(),
     )?;
     if installed.status != 200 {
-        return Err(format!("install upstream API key returned {}", installed.status));
+        return Err(format!(
+            "install upstream API key returned {}",
+            installed.status
+        ));
     }
     Ok(id)
 }

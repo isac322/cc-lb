@@ -5628,7 +5628,8 @@ mod tests {
     async fn install_api_key_binds_ciphertext_to_upstream_id() {
         let context = test_context().await;
         let (status, shell) =
-            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None)).await;
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None))
+                .await;
         assert_eq!(status, StatusCode::CREATED, "{shell}");
         let (status, body) = install_test_key(&context, &shell).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -5666,7 +5667,8 @@ mod tests {
     async fn install_api_key_reports_null_last_apply_error() {
         let context = test_context().await;
         let (status, shell) =
-            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None)).await;
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None))
+                .await;
         assert_eq!(status, StatusCode::CREATED, "{shell}");
         let (status, body) = install_test_key(&context, &shell).await;
         assert_eq!(status, StatusCode::OK, "{body}");
@@ -5709,7 +5711,8 @@ mod tests {
     async fn install_api_key_missing_secret_leaves_upstream_unchanged() {
         let context = test_context().await;
         let (status, shell) =
-            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None)).await;
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None))
+                .await;
         assert_eq!(status, StatusCode::CREATED, "{shell}");
         let id: Uuid = shell["id"].as_str().unwrap().parse().unwrap();
         let before = context.storage.get_by_id(id).await.unwrap().unwrap();
@@ -5723,7 +5726,10 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
         assert_eq!(error["error"], "missing_api_key");
-        assert_eq!(context.storage.get_by_id(id).await.unwrap().unwrap(), before);
+        assert_eq!(
+            context.storage.get_by_id(id).await.unwrap().unwrap(),
+            before
+        );
     }
 
     #[tokio::test]

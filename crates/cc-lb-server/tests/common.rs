@@ -525,7 +525,11 @@ pub async fn create_upstream_with_credential(
         "create test upstream: {}",
         created.text().await.expect("read error response")
     );
-    let etag = created.headers().get(header::ETAG).expect("create ETag").clone();
+    let etag = created
+        .headers()
+        .get(header::ETAG)
+        .expect("create ETag")
+        .clone();
     let created: Value = created.json().await.expect("created upstream JSON");
     let id = created["id"].as_str().expect("created upstream ID");
     let (route, body) = match credential {

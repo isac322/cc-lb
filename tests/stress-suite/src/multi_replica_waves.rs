@@ -124,8 +124,12 @@ pub fn seed_runtime(ports: &[ReplicaPorts], fake_port: u16) -> Result<(), String
     if upstream.status != 201 {
         return Err(format!("create upstream returned {}", upstream.status));
     }
-    let upstream_id =
-        install_upstream_key(address(ports[0].admin), ADMIN_TOKEN, &upstream, "sk-ant-stress")?;
+    let upstream_id = install_upstream_key(
+        address(ports[0].admin),
+        ADMIN_TOKEN,
+        &upstream,
+        "sk-ant-stress",
+    )?;
     let principal = request(
         address(ports[0].admin),
         "POST",

@@ -628,7 +628,14 @@ async fn configure_principal(
         .get("etag")
         .and_then(|value| value.to_str().ok())
         .expect("updated principal ETag");
-    put_cache_keepalive(client, server, &id, etag, keepalive_body(true, true, 30, 7200)).await;
+    put_cache_keepalive(
+        client,
+        server,
+        &id,
+        etag,
+        keepalive_body(true, true, 30, 7200),
+    )
+    .await;
     id
 }
 
