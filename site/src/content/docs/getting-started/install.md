@@ -79,12 +79,15 @@ credential through the API-key writer. For a regional `vertex_credential`,
 set `vertex_credential_type` at creation and use
 `PUT /admin/v1/upstreams/{id}/google-credential` with `If-Match` and a JSON
 body containing `google_credential` (the credential JSON encoded as a
-string) and the matching `vertex_credential_type`.
+string) and its `vertex_credential_type`.
 
 ## Connect an OAuth upstream
 
 For interactive setup, use the [provider OAuth flow](/docs/reference/admin-api/#oauth-flow).
-For OpenAI, Gemini, or xAI token bundles, see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import).
+To import an OpenAI, Gemini, or xAI token bundle, create the upstream, then
+call `PUT /admin/v1/upstreams/{id}/oauth-credential`. The
+[CLI/API OAuth bundle guide](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import)
+covers the request body and CLI command.
 Gemini subscription sign-in requires operator-configured [Antigravity client
 credentials](/docs/reference/configuration/#subscription-oauth-providers) and
 carries the [Antigravity terms warning](/docs/reference/admin-api/#oauth-flow).

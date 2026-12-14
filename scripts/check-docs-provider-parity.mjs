@@ -404,6 +404,12 @@ requirePattern(
   keyInstall,
   /curl[^\r\n]*\bPUT\b[^\r\n]*\/admin\/v1\/upstreams\/[^\r\n]+\/api-key"[\s\S]*If-Match:[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*--data-binary @provider-key\.json/,
 );
+const oauthImport = extractMarkdownSection(endpointReference, /^### CLI\/API OAuth bundle import$/m);
+requirePattern(
+  'endpoint reference: OAuth credential writer',
+  oauthImport,
+  /PUT \/admin\/v1\/upstreams\/\{id\}\/oauth-credential`[\s\S]*?If-Match[\s\S]*?oauth_tokens[\s\S]*?oauth_token_bundle/,
+);
 const vertexInstall = extractMarkdownSection(installPage, /^## Create a Vertex upstream$/m);
 requirePattern(
   'install docs: Vertex credential writer and fields',

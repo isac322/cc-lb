@@ -643,6 +643,7 @@ If an operator keeps a local proxy client key file such as a local file, treat i
 | PATCH | `/admin/v1/upstreams/{id}` | Bearer | UpstreamPatchBody (`enabled`, `warmup_enabled`, `name`, ...) | UpstreamResponse | `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
 | PUT | `/admin/v1/upstreams/{id}/api-key` | Bearer + `If-Match` | PutApiKeyBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_api_key_upstream`, `invalid_input`, remediation codes |
 | PUT | `/admin/v1/upstreams/{id}/google-credential` | Bearer + `If-Match` | PutGoogleCredentialBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_vertex_credential_upstream`, `invalid_input` |
+| PUT | `/admin/v1/upstreams/{id}/oauth-credential` | Bearer + `If-Match` | PutOAuthCredentialBody | UpstreamResponse | `if_match_required`, `stale_revision`, `unexpected_oauth_tokens`, `invalid_oauth_tokens` |
 | POST | `/admin/v1/upstreams/{id}/subscription-metadata/refresh` | Bearer | None | SubscriptionMetadataResponse | `not_oauth_upstream`, `stale_oauth_credential`, `metadata_refresh_timeout`, `oauth_refresh_failed` |
 | DELETE | `/admin/v1/upstreams/{id}` | Bearer | None | None | `referenced_by`, `stale_revision` |
 | POST | `/admin/v1/upstreams/preflight` | Bearer | PreflightRequest | PreflightResponse | `missing_api_key`, `invalid_input` |
@@ -721,12 +722,13 @@ For regional Vertex, specify `project_id` and `location`. `api_version` is `v1` 
 
 #### Install or replace upstream credentials
 
-Both credential writers require `upstream_credentials:update` and a current `If-Match`. The ordinary create, PUT, and PATCH endpoints reject credential fields even when their values are `null`.
+Credential writers require a current `If-Match` and map to `upstream_credentials:update` in RBAC. The ordinary create, PUT, and PATCH endpoints reject credential fields even when their values are `null`.
 
 - `PUT /admin/v1/upstreams/{id}/api-key`: send `{"api_key_value":"<PROVIDER_API_KEY>"}` for Anthropic, OpenAI, Gemini, xAI, or Vertex API-key upstreams. On Anthropic, also send `workspace_id` to use an org-scoped key in a `wrkspc_…` workspace. Use `clear_workspace_id: true` to remove the previous selection; do not send both fields. cc-lb sends the selection as `anthropic-workspace-id` on proxied requests. A key bound to one workspace rejects an explicit selection.
-- `PUT /admin/v1/upstreams/{id}/google-credential`: send `google_credential` as a JSON string and `vertex_credential_type` matching both the upstream and the credential. Use this route only for `vertex_credential`.
+- `PUT /admin/v1/upstreams/{id}/google-credential`: send `google_credential` as a JSON string and `vertex_credential_type` matching the supplied credential. This route only accepts `vertex_credential` upstreams. It can change the stored type and credential in one write.
+- `PUT /admin/v1/upstreams/{id}/oauth-credential`: send the [OAuth bundle import body](#cliapi-oauth-bundle-import) for an OpenAI, Gemini, or xAI OAuth upstream.
 
-The writers validate the credential before storing it. Set `skip_preflight: true` to skip the provider check and store a locally valid credential as unverified. A failed write leaves an existing credential unchanged unless storage already committed and a later step failed; see the [consistency contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md#admin-mutations-and-audit-records). A successful write returns `200` with the updated upstream and a new `ETag`. cc-lb encrypts credentials at rest and never returns them. Keep credential values out of shell history, logs, and source control.
+The API-key and Google writers accept `skip_preflight: true` to store a locally valid credential as unverified without a provider check. A failed write leaves an existing credential unchanged unless storage already committed and a later step failed; see the [consistency contract](https://github.com/isac322/cc-lb/blob/master/docs/consistency-contract.md#admin-mutations-and-audit-records). A successful write returns `200` with the updated upstream and a new `ETag`. cc-lb encrypts credentials at rest and never returns them. Keep credential values out of shell history, logs, and source control.
 
 #### UpstreamUpdateBody
 
@@ -1050,29 +1052,40 @@ The proxy listener's `/readyz` returns `200` once the server has started, at lea
 
 ### CLI/API OAuth bundle import
 
-The authenticated Admin v1 upstream create and update endpoints also accept a
-non-interactive OAuth token bundle for `openai_oauth`, `gemini_oauth`, and `xai_oauth`.
-`oauth_tokens` is the canonical request field; `oauth_token_bundle` is accepted
-as an alias. This path is additive: it does not change the Admin Web flow or
-the Anthropic PKCE flow documented below.
+Import tokens for `openai_oauth`, `gemini_oauth`, and `xai_oauth` with
+`PUT /admin/v1/upstreams/{id}/oauth-credential`. Use the upstream's `ETag`
+in `If-Match`. The body accepts `oauth_tokens` (or its alias
+`oauth_token_bundle`) and an optional top-level `project_id` for Gemini only.
+For a new upstream, first create it without a credential using
+`POST /admin/v1/upstreams`. Do not send `name`, `kind`, or other upstream
+settings in the credential PUT.
 
-The CLI sends the same request body through the Admin v1 API. It reads the
-Bearer token from `CC_LB_ADMIN_TOKEN`, never from the JSON input:
+The `credential` command (alias `import`) reads the admin Bearer token from
+`CC_LB_ADMIN_TOKEN`. To create an upstream, include `name`, `kind`, and the
+credential fields in the input file, as in the examples below. Replace the
+example token values and expiry timestamps with those from your provider.
 
 ```bash
 # Supply CC_LB_ADMIN_TOKEN through a secret manager or process environment.
-cc-lb admin --base-url http://[::1]:9090 \
+cc-lb admin --base-url "http://[::1]:9090" \
   upstreams credential --input ./openai-oauth.json
 ```
 
-Omit `--id` to create an upstream (`POST /admin/v1/upstreams`). To replace
-credentials on an existing upstream, pass `--id <UPSTREAM_ID>` and
-`--revision <SPEC_REVISION>`; the CLI sends `PUT
-/admin/v1/upstreams/<UPSTREAM_ID>` with `If-Match`.
+Without `--id`, the CLI creates the upstream before installing the bundle
+with the returned revision. To replace credentials, pass
+`--id <UPSTREAM_ID>` and `--revision <SPEC_REVISION>`. Include only
+credential fields to leave settings unchanged; the CLI sends any supplied
+settings in a separate upstream write. It enables OAuth warmup after
+credential installation when requested on an existing upstream.
+
+The create and install requests commit separately. If a later request fails
+after an earlier write succeeded, the CLI reports the upstream ID. Read the
+current state and revision before retrying with `--id` and `--revision`.
 
 #### OpenAI OAuth
 
-Use `kind: "openai_oauth"`:
+Create as `openai_oauth`. This example is a CLI create file; the direct
+credential PUT takes only `oauth_tokens`:
 
 ```json
 {
@@ -1126,7 +1139,7 @@ The existing Gemini CLI profile behavior is unchanged: enterprise grants retain 
 }
 ```
 
-The same refreshing-mode token and expiry rules apply. A project-id mismatch is rejected, and a blank project id cannot be imported. Set `oauth_profile` to `gemini_cli` for an existing enterprise grant; omitting it preserves that legacy default.
+The same refreshing-mode token and expiry rules apply. Supply a non-empty `project_id` at the top level or inside `oauth_tokens`; if both are present, they must match. Set `oauth_profile` to `gemini_cli` for an existing enterprise grant; omitting it uses that default.
 
 For an interactive Gemini subscription sign-in, open the returned Google authorization URL in a browser. After approval, the browser lands on `http://localhost:51121/oauth-callback`; the page does not need to load. Copy the full URL from the address bar and paste it into the completion form. A bare authorization code also works. cc-lb validates the state token before exchanging the code.
 
@@ -1192,9 +1205,9 @@ proxy request path.
 
 #### Access-only OAuth
 
-For `openai_oauth`, `gemini_oauth`, or `xai_oauth`, set `never_refresh: true` to import
-an access token without granting cc-lb refresh access. Use the same `oauth_tokens`
-body on create and update:
+For `openai_oauth`, `gemini_oauth`, or `xai_oauth`, set `never_refresh: true` to
+import an access token without granting cc-lb refresh access. Use this
+`oauth_tokens` object to install or replace the credential:
 
 ```json
 {
@@ -1215,7 +1228,8 @@ Gemini still requires the project id described above. OpenAI and xAI reject
 `project_id`; OpenAI accepts an optional `account_id`.
 
 For xAI, cc-lb infers `never_refresh: true` if `refresh_token` is omitted or
-empty. To create an upstream with an access-only xAI bundle, send:
+empty. For example, create an upstream with an access-only xAI bundle using
+this CLI input file:
 
 ```json
 {
@@ -1244,11 +1258,11 @@ using a token supplied by its external owner. Do not copy or refresh a shared
 OAuth grant. Existing refreshing credentials and Anthropic's long-lived
 credentials, including their retained but unused refresh token, are unchanged.
 
-On successful create or update, cc-lb encrypts the bundle with AEAD storage
-and seeds an `OAuthRefreshJob`. The response never contains the access token,
-refresh token, or full bundle; inspect only the returned upstream metadata.
-Anthropic OAuth upstreams use the Admin Web/PKCE connect and reconnect flow
-below. API-key upstreams use API-key fields and preflight.
+On import, cc-lb encrypts the complete bundle. With a scheduler configured,
+it seeds usage polling and any eligible warmup jobs; it skips the refresh job
+for access-only credentials. The writer returns `200` with the updated
+upstream, a new `ETag`, and `Cache-Control: no-store`. It returns no token
+values. For Anthropic OAuth, use the interactive connect and reconnect flow below.
 
 Treat the JSON input as a secret-bearing file. Prefer stdin or a temporary
 file with mode `0600`, keep it out of shell history and source control, do not

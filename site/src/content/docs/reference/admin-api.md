@@ -13,7 +13,7 @@ The [consistency contract](/docs/reference/source/consistency-contract/) lists w
 | Resource | Common endpoints |
 | --- | --- |
 | Upstreams | `POST /admin/v1/upstreams`, `GET /admin/v1/upstreams`, `PUT /admin/v1/upstreams/{id}`, `DELETE /admin/v1/upstreams/{id}` |
-| Upstream credentials | `PUT /admin/v1/upstreams/{id}/api-key`, `PUT /admin/v1/upstreams/{id}/google-credential` |
+| Upstream credentials | `PUT /admin/v1/upstreams/{id}/api-key`, `PUT /admin/v1/upstreams/{id}/google-credential`, `PUT /admin/v1/upstreams/{id}/oauth-credential` |
 | Principals | `POST /admin/v1/principals`, `GET /admin/v1/principals`, `PATCH /admin/v1/principals/{id}`, `PUT /admin/v1/principals/{id}/cache-keepalive` |
 | Keys | `POST /admin/v1/principals/{id}/keys`, revoke through the key lifecycle endpoint |
 | Plugins | `GET /admin/v1/plugins/registry`, `POST /admin/v1/plugins/wasm` |
@@ -56,8 +56,9 @@ target between Express and regional or install credentials.
 Install a `vertex_api_key` credential via `PUT /admin/v1/upstreams/{id}/api-key`.
 For `vertex_credential`, use `PUT /admin/v1/upstreams/{id}/google-credential`
 with the current `ETag` in `If-Match`. Send `google_credential` as a JSON
-string and `vertex_credential_type` matching the upstream and the credential.
-Use `skip_preflight: true` to skip the provider check.
+string and `vertex_credential_type` matching the supplied credential. This
+write can change the stored type with the credential. Use
+`skip_preflight: true` to skip the provider check.
 
 `UpstreamResponse` includes a `vertex` object for Vertex upstreams:
 
@@ -79,6 +80,12 @@ The response omits credentials and credential principal identifiers.
 Every mutating request should use the current ETag or revision when the endpoint documents one. Handle `409` conflicts by reading the latest resource and presenting the new state to the operator.
 
 ## OAuth flow
+
+For non-interactive OpenAI, Gemini, or xAI OAuth setup, create the upstream
+without credentials and install the bundle via
+`PUT /admin/v1/upstreams/{id}/oauth-credential` with `If-Match`. The request
+body contains `oauth_tokens` and, for Gemini, can also include `project_id`.
+See the [import reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import).
 
 OAuth draft start accepts `provider` values `anthropic`, `openai`, `gemini`, or `xai`. Omitting `provider` keeps Anthropic compatibility. OpenAI defaults to `device_code`; OpenAI and Gemini also support `browser`. Paste-code providers return `flow: "paste_code"` and an `authorize_url`. OpenAI browser start returns `flow: "paste_code"`, `provider: "openai"`, `authorize_url`, and `state_token`; Gemini browser start returns `flow: "browser"`, `provider: "gemini"`, `authorize_url`, and `state_token`.
 

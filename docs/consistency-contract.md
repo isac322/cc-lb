@@ -54,7 +54,7 @@ If step 2 fails, the handler returns `500` with `{"error": "audit_write_failed"}
 A few other failures after the commit also attempt a serving-view rebuild before returning their original error, because the committed change stays in storage. A failed rebuild is logged and does not change the response:
 
 - `PUT`/`PATCH /admin/v1/upstreams/{id}`, when seeding a warmup bootstrap job fails.
-- `POST /admin/v1/upstreams/{id}/oauth/complete`, when seeding the refresh or warmup jobs fails.
+- `POST /admin/v1/upstreams/{id}/oauth/complete` or `PUT /admin/v1/upstreams/{id}/oauth-credential`, when seeding OAuth bootstrap jobs fails.
 - `POST /admin/v1/upstreams/from-oauth-draft`, when deleting the PKCE flow row fails after the upstream and its metadata are stored.
 - `DELETE /admin/v1/plugins/registry/{id}`, `POST /admin/v1/plugins/registry/{id}/delete-with-references`, `DELETE /admin/v1/plugin-chain-entries/{id}`, `POST /admin/v1/principals/{principal_id}/plugin-chain/reorder`, `DELETE /admin/v1/plugins/default-chain-entries/{id}`, and `POST /admin/v1/plugins/default-chains/reorder`, when a storage read that follows the commit fails.
 
@@ -90,6 +90,7 @@ Optimistic concurrency: principal, upstream, federation issuer, federation rule,
 | `POST /admin/v1/principals/{id}/keys/{key_id}/revoke` | Committed | After state | Not rebuilt (serving replica evicts `KeyStore` positive cache synchronously; Postgres peers invalidate immediately on `cclb_managed_key_changed`) |
 | `POST /admin/v1/upstreams`; `PUT`, `PATCH`, `DELETE /admin/v1/upstreams/{id}`; `DELETE /admin/v1/upstreams/{id}/warmup-dialect-plugin` | Committed (an update that turns warmup on for an OAuth upstream also enqueues one warmup job per lane the credential supports) | After state | Rebuilt |
 | `PUT /admin/v1/upstreams/{id}/api-key`, `/google-credential` | Replacement credential and new spec revision committed | After state | Rebuilt |
+| `PUT /admin/v1/upstreams/{id}/oauth-credential` | Replacement bundle and new spec revision committed; OAuth bootstrap jobs enqueued as applicable | After state | Rebuilt |
 | `POST /admin/v1/upstreams/from-oauth-draft`; `POST /admin/v1/upstreams/{id}/oauth/complete` | Committed, and refresh/warmup jobs enqueued as applicable; for `from-oauth-draft`, a failed onboarding step triggers a hard delete that can itself fail | After state | Rebuilt |
 | `POST /admin/v1/principals/{principal_id}/plugin-chain`, `/reorder`; `DELETE /admin/v1/plugin-chain-entries/{id}` | Committed | After state | Rebuilt |
 | `POST /admin/v1/plugins/default-chains`, `/reorder`; `PUT /admin/v1/plugins/default-chains/shape`; `DELETE /admin/v1/plugins/default-chain-entries/{id}` | Committed | After state | Rebuilt |
@@ -161,7 +162,7 @@ Code: `crates/cc-lb-scheduler/src/worker/backend_api.rs`, `crates/cc-lb-schedule
 **Async guaranteed.** `push_adaptive_task` and `push_cron_task` insert a `Pending` job row directly and await the insert. Admin handlers that enqueue jobs await this insert before responding:
 
 - `PUT`/`PATCH /admin/v1/upstreams/{id}` when the update turns warmup on for an OAuth upstream with credentials. It enqueues one bootstrap job per lane the credential supports; a Gemini OAuth credential on the Antigravity profile gets both the primary and third-party lanes.
-- `POST /admin/v1/upstreams/{id}/oauth/complete`, which enqueues the refresh job and the warmup bootstrap jobs.
+- `POST /admin/v1/upstreams/{id}/oauth/complete` or `PUT /admin/v1/upstreams/{id}/oauth-credential`, which seed usage polling and applicable refresh and warmup jobs when the scheduler is configured. `never_refresh` skips the refresh job.
 - `POST /admin/v1/upstreams/from-oauth-draft`, which enqueues the refresh bootstrap job (skipped for `never_refresh` credentials) and, when warmup is on, the warmup bootstrap jobs.
 
 A duplicate idempotency key returns `Conflict`, which handlers treat as already queued. Any other enqueue error returns an error response, but the domain write is already committed. `from-oauth-draft` is the exception: it attempts to delete the new upstream. After a 2xx, the job row exists (or an earlier row with the same idempotency key does). The row is not guaranteed to still be `Pending` when the client sees the response. Bootstrap jobs are enqueued with a run time of now, and the workers run concurrently with the request, so a worker can claim or even finish the job first.
