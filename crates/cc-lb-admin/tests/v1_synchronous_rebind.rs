@@ -131,7 +131,7 @@ fn admin_state(
         aead: Arc::new(cc_lb_aead::AeadService::from_master_key([0; 32])),
         lifecycle: None,
         dynamic_view: holder,
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: Some(rebinder),
         scheduler: None,
         admin_auth: crate::admin_test_common::static_token_auth("test-token"),
@@ -164,10 +164,7 @@ async fn assert_create_is_visible(app: axum::Router, holder: &DynamicViewHolder)
                 .body(Body::from(
                     json!({
                         "name": "sync-primary",
-                        "kind": "anthropic_api_key",
-                        "base_url": "https://example.com",
-                        "api_key_value": "sk-ant-test",
-                        "skip_preflight": true
+                        "kind": "anthropic_api_key"
                     })
                     .to_string(),
                 ))

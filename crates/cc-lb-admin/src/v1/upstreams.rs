@@ -2,15 +2,17 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::api_key::poll_enqueue::enqueue_usage_poll;
+#[cfg(test)]
+use axum::Router;
 use axum::{
-    Extension, Json, Router,
-    extract::{Path, Query, State},
+    Extension, Json,
+    extract::{Path, Query, State, rejection::JsonRejection},
     http::{
-        HeaderMap, HeaderValue, StatusCode,
-        header::{ETAG, IF_MATCH},
+        HeaderMap, HeaderValue, Method, StatusCode,
+        header::{self, ETAG, IF_MATCH},
     },
     response::{IntoResponse, Response},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
 };
 use cc_lb_aead::{AeadEncryptedField, OAuthTokenBundle};
 use cc_lb_clock::Clock;
@@ -21,10 +23,14 @@ use cc_lb_control::anthropic_compat::{
 };
 use cc_lb_control::anthropic_metadata::make_metadata_http_client;
 use cc_lb_control::subscription_metadata_hook::{
-    fetch_metadata_only, store_organization_metadata, store_subscription_metadata,
+    MetadataRefreshRecords, fetch_metadata_only, store_organization_metadata,
+    store_subscription_metadata,
 };
 use cc_lb_control::xai_subscription::{XaiBootstrap, XaiCreditBalances};
-use cc_lb_oauth_protocol::{OAuthAccountIdentity, account_id_from_access_token};
+use cc_lb_oauth_protocol::{
+    GeminiOAuthOperation, GeminiOAuthProfile, OAuthAccountIdentity, XAI_GROK_CLIENT_VERSION,
+    account_id_from_access_token, resolve_gemini_oauth_target,
+};
 use cc_lb_quota::{
     UnifiedQuotaObservation, build_subscription_quota_samples, parse_anthropic_unified_headers,
 };
@@ -36,15 +42,14 @@ use cc_lb_storage_api::upstream::{
     VertexTarget, VertexUpstreamConfig,
 };
 use cc_lb_storage_api::{
-    ApiKeyAccessWrite, ApiKeyCapabilities, ApiKeyClass, ApiKeyInference, ApiKeyOrgCapability,
-    ApiKeyResolution, ApiKeyWorkspace, ApiKeyWorkspaceMode, OAuthTokensCreate,
-    OrganizationMetadataRecord, Provider, ProviderProjectSource, RemediationCode, Storage,
+    OAuthTokensCreate, OrganizationMetadataRecord, Provider, RemediationCode, Storage,
     StorageError, SubscriptionQuotaSample, SubscriptionQuotaWindow, UpstreamApiKeyDetailsRecord,
     UpstreamApiKeyStore, UpstreamCreate, UpstreamRecord, UpstreamStatusUpdate, UpstreamStore,
     UpstreamSubscriptionMetadataRecord, UpstreamUpdate, WarmupAttemptOutcome, WarmupDispatchKind,
     WarmupLane, WarmupPermanentFailureReason, WarmupSkipReason, WarmupTransientFailureReason,
 };
-use cc_lb_vertex_auth::{CanonicalCredential, parse_credential, vertex_credential_aad};
+use cc_lb_vertex_auth::{parse_credential, vertex_credential_aad};
+use http_body_util::Full;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
@@ -54,16 +59,18 @@ use uuid::Uuid;
 use super::add_dynamic_rebind_headers;
 use super::api_key::access::{ApiKeyAccessResponse, api_key_access_response};
 use super::api_key::preflight::{
-    ApiKeyUpdateRequest, KeyCheck, PREFLIGHT_ROUTE, PreflightRequest, PreparedApiKeyCreate,
-    PreparedApiKeyUpdate, no_store, prepare_api_key_create, prepare_api_key_update,
-    validate_base_url_input, vertex_config, vertex_preflight,
+    ApiKeyUpdateRequest, KeyCheck, PREFLIGHT_ROUTE, PreparedApiKeyUpdate, configured_project_id,
+    gate_key, no_store, normalize_key_input, prepare_api_key_update, validate_base_url_input,
+    validate_workspace_input, vertex_api_key_preflight, vertex_config, vertex_credential_preflight,
 };
 use super::post_commit::{PostCommitAborted, complete_after_commit, rebuild_after_audit_failure};
+use super::upstream_warmup::WarmupDialectPluginResponse;
 use crate::ports::{WarmupAttemptInput, WarmupAttemptResult};
 use crate::{
     AdminState, WarmupDialectDispatchErrorKind, WarmupNativeDispatchOutcome,
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const DEFAULT_LIMIT: usize = 100;
@@ -96,162 +103,6 @@ fn warmup_unsupported_detail(kind: UpstreamKind) -> String {
     }
 }
 
-fn prepare_imported_oauth_bundle(
-    kind: UpstreamKind,
-    bundle: Option<OAuthTokenBundle>,
-    request_project_id: Option<&str>,
-    now_unix_secs: u64,
-) -> Result<Option<OAuthTokenBundle>, UpstreamError> {
-    let Some(mut bundle) = bundle else {
-        if kind == UpstreamKind::GeminiOauth && request_project_id.is_some() {
-            return Err(UpstreamError::BadRequest {
-                error: "missing_oauth_tokens",
-                detail: "Gemini OAuth requires oauth_tokens".to_owned(),
-            });
-        }
-        if kind == UpstreamKind::OpenaiOauth && request_project_id.is_some() {
-            return Err(UpstreamError::BadRequest {
-                error: "unexpected_project_id",
-                detail: "OpenAI OAuth does not accept project_id".to_owned(),
-            });
-        }
-        if matches!(
-            kind,
-            UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
-        ) {
-            return Err(UpstreamError::BadRequest {
-                error: "missing_oauth_tokens",
-                detail: match kind {
-                    UpstreamKind::OpenaiOauth => "OpenAI OAuth requires oauth_tokens",
-                    UpstreamKind::GeminiOauth => "Gemini OAuth requires oauth_tokens",
-                    _ => "xAI OAuth requires oauth_tokens",
-                }
-                .to_owned(),
-            });
-        }
-        return Ok(None);
-    };
-
-    if bundle.access_token.trim().is_empty() {
-        return Err(UpstreamError::BadRequest {
-            error: "invalid_oauth_tokens",
-            detail: "access_token must be non-empty".to_owned(),
-        });
-    }
-    if kind == UpstreamKind::XaiOauth && bundle.refresh_token.is_empty() {
-        bundle.never_refresh = true;
-    }
-    let access_only = matches!(
-        kind,
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
-    ) && bundle.never_refresh;
-    if access_only {
-        if !bundle.refresh_token.is_empty() || bundle.refresh_token_expires_at_unix_secs.is_some() {
-            return Err(UpstreamError::BadRequest {
-                error: "invalid_oauth_tokens",
-                detail: "access-only OAuth imports must not include a refresh token or refresh-token expiry"
-                    .to_owned(),
-            });
-        }
-    } else {
-        if bundle.refresh_token.trim().is_empty() {
-            return Err(UpstreamError::BadRequest {
-                error: "invalid_oauth_tokens",
-                detail: "refresh_token must be non-empty".to_owned(),
-            });
-        }
-        if bundle
-            .refresh_token_expires_at_unix_secs
-            .is_some_and(|deadline| deadline <= now_unix_secs)
-        {
-            return Err(UpstreamError::BadRequest {
-                error: "refresh_token_expired",
-                detail: "refresh_token_expires_at_unix_secs must be in the future".to_owned(),
-            });
-        }
-    }
-
-    match kind {
-        UpstreamKind::OpenaiOauth => {
-            if request_project_id.is_some() || bundle.project_id.is_some() {
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_project_id",
-                    detail: "OpenAI OAuth does not accept project_id".to_owned(),
-                });
-            }
-            if bundle
-                .account_id
-                .as_deref()
-                .is_none_or(|account_id| account_id.trim().is_empty())
-            {
-                bundle.account_id = account_id_from_access_token(&bundle.access_token);
-            }
-        }
-        UpstreamKind::XaiOauth if request_project_id.is_some() || bundle.project_id.is_some() => {
-            return Err(UpstreamError::BadRequest {
-                error: "unexpected_project_id",
-                detail: "xAI OAuth does not accept project_id".to_owned(),
-            });
-        }
-        UpstreamKind::GeminiOauth => {
-            let request_project_id_was_present = request_project_id.is_some();
-            let request_project_id = request_project_id
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
-            if request_project_id_was_present && request_project_id.is_none() {
-                return Err(UpstreamError::BadRequest {
-                    error: "missing_project_id",
-                    detail: "Gemini OAuth project_id must be non-empty".to_owned(),
-                });
-            }
-            let bundle_project_id = bundle
-                .project_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|id| !id.is_empty());
-            if bundle.project_id.is_some() && bundle_project_id.is_none() {
-                return Err(UpstreamError::BadRequest {
-                    error: "missing_project_id",
-                    detail: "Gemini OAuth project_id must be non-empty".to_owned(),
-                });
-            }
-            if let (Some(requested), Some(from_bundle)) = (request_project_id, bundle_project_id)
-                && requested != from_bundle
-            {
-                return Err(UpstreamError::BadRequest {
-                    error: "project_id_mismatch",
-                    detail: "request project_id does not match oauth_tokens.project_id".to_owned(),
-                });
-            }
-            let project_id = request_project_id.or(bundle_project_id).ok_or_else(|| {
-                UpstreamError::BadRequest {
-                    error: "missing_project_id",
-                    detail: "Gemini OAuth requires a non-empty project_id".to_owned(),
-                }
-            })?;
-            bundle.project_id = Some(project_id.to_owned());
-        }
-        UpstreamKind::XaiOauth => {
-            if bundle
-                .account_id
-                .as_deref()
-                .is_none_or(|value| value.trim().is_empty())
-            {
-                bundle.account_id =
-                    cc_lb_oauth_protocol::xai_identity_from_token(&bundle.access_token).account_id;
-            }
-        }
-        _ => {
-            return Err(UpstreamError::BadRequest {
-                error: "unexpected_oauth_tokens",
-                detail: "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
-                    .to_owned(),
-            });
-        }
-    }
-    Ok(Some(bundle))
-}
-
 async fn write_warmup_status_after_success(
     storage: &dyn Storage,
     upstream_id: Uuid,
@@ -266,8 +117,8 @@ async fn write_warmup_status_after_success(
     }
 }
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route(
             "/admin/v1/upstreams",
             post(create_upstream).get(list_upstreams),
@@ -286,6 +137,22 @@ pub fn router() -> Router<AdminState> {
                 .put(update_upstream)
                 .patch(update_upstream)
                 .delete(delete_upstream),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/api-key",
+            put(put_upstream_api_key),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/google-credential",
+            put(put_upstream_google_credential),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/oauth-credential",
+            put(put_upstream_oauth_credential),
+        )
+        .route(
+            "/admin/v1/upstreams/{id}/destination",
+            put(put_upstream_destination),
         )
         .route(
             "/admin/v1/upstreams/{id}/subscription-metadata",
@@ -338,28 +205,64 @@ pub fn router() -> Router<AdminState> {
         .merge(super::api_key::reporting::router())
 }
 
-struct ImportedOAuthBundle(OAuthTokenBundle);
+/// Keep only field presence, including explicit null, without retaining a secret.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct CredentialFields {
+    #[serde(deserialize_with = "field_present")]
+    base_url: bool,
+    #[serde(deserialize_with = "field_present")]
+    clear_base_url: bool,
+    #[serde(deserialize_with = "field_present")]
+    api_key_value: bool,
+    #[serde(deserialize_with = "field_present")]
+    oauth_token_bundle: bool,
+    #[serde(deserialize_with = "field_present")]
+    oauth_tokens: bool,
+    #[serde(deserialize_with = "field_present")]
+    google_credential: bool,
+}
 
-impl<'de> Deserialize<'de> for ImportedOAuthBundle {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        #[serde(remote = "OAuthTokenBundle")]
-        struct WireBundle {
-            access_token: String,
-            #[serde(default)]
-            refresh_token: String,
-            expires_at_unix_secs: u64,
-            refresh_token_expires_at_unix_secs: Option<u64>,
-            account_id: Option<String>,
-            project_id: Option<String>,
-            #[serde(default)]
-            oauth_profile: cc_lb_aead::GeminiOAuthProfile,
-            #[serde(default)]
-            scopes: Vec<String>,
-            #[serde(default)]
-            never_refresh: bool,
-        }
-        WireBundle::deserialize(deserializer).map(Self)
+fn field_present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
+}
+
+impl CredentialFields {
+    fn reject(&self) -> Result<(), UpstreamError> {
+        let (field, reason) = if self.api_key_value {
+            ("api_key_value", "Use PUT /admin/v1/upstreams/{id}/api-key")
+        } else if self.oauth_token_bundle {
+            (
+                "oauth_token_bundle",
+                "Use PUT /admin/v1/upstreams/{id}/oauth-credential",
+            )
+        } else if self.oauth_tokens {
+            (
+                "oauth_tokens",
+                "Use PUT /admin/v1/upstreams/{id}/oauth-credential",
+            )
+        } else if self.google_credential {
+            (
+                "google_credential",
+                "Use PUT /admin/v1/upstreams/{id}/google-credential",
+            )
+        } else if self.base_url {
+            (
+                "base_url",
+                "Use PUT /admin/v1/upstreams/{id}/destination or set base_url when installing credentials",
+            )
+        } else if self.clear_base_url {
+            (
+                "clear_base_url",
+                "Use PUT /admin/v1/upstreams/{id}/destination",
+            )
+        } else {
+            return Ok(());
+        };
+        Err(UpstreamError::InvalidInput {
+            field: field.to_owned(),
+            reason: reason.to_owned(),
+        })
     }
 }
 
@@ -367,166 +270,111 @@ impl<'de> Deserialize<'de> for ImportedOAuthBundle {
 struct UpstreamCreateBody {
     name: String,
     kind: UpstreamKind,
-    #[serde(default)]
-    api_key_value: Option<String>,
-    base_url: Option<Url>,
-    /// OAuth token bundle for non-interactive credential import.
-    #[serde(default, alias = "oauth_tokens")]
-    oauth_token_bundle: Option<ImportedOAuthBundle>,
-    #[serde(default)]
     location: Option<String>,
-    #[serde(default)]
     express: Option<bool>,
-    #[serde(default)]
-    google_credential: Option<String>,
-    #[serde(default)]
     api_version: Option<VertexApiVersion>,
-    /// Gemini Code Assist project used in the request envelope.
-    #[serde(default)]
+    vertex_credential_type: Option<VertexCredentialType>,
     project_id: Option<String>,
-    #[serde(default)]
     warmup_enabled: Option<bool>,
-    #[serde(default)]
     warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
-    /// Anthropic workspace for an org-scoped API key.
-    #[serde(default)]
     workspace_id: Option<String>,
-    /// Store the API key unverified without probing it. The local prefix
-    /// gate still applies.
+    #[serde(flatten)]
+    forbidden: CredentialFields,
+}
+
+#[derive(Deserialize)]
+struct UpstreamUpdateBody {
+    name: Option<String>,
+    location: Option<String>,
+    express: Option<bool>,
+    api_version: Option<VertexApiVersion>,
+    project_id: Option<String>,
+    enabled: Option<bool>,
+    warmup_enabled: Option<bool>,
+    warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
+    /// Missing or explicit `null` preserves the workspace.
+    workspace_id: Option<String>,
+    #[serde(default)]
+    clear_workspace_id: bool,
+    /// Store a workspace or project change without probing.
+    #[serde(default)]
+    skip_preflight: bool,
+    #[serde(flatten)]
+    forbidden: CredentialFields,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutApiKeyBody {
+    api_key_value: String,
+    base_url: Option<String>,
+    #[serde(default)]
+    clear_base_url: bool,
+    workspace_id: Option<String>,
+    #[serde(default)]
+    clear_workspace_id: bool,
+    #[serde(default)]
+    skip_preflight: bool,
+}
+
+impl std::fmt::Debug for PutApiKeyBody {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PutApiKeyBody")
+            .field("api_key_value", &"[REDACTED]")
+            .field("workspace_id", &self.workspace_id)
+            .field("clear_workspace_id", &self.clear_workspace_id)
+            .field("skip_preflight", &self.skip_preflight)
+            .finish()
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutGoogleCredentialBody {
+    google_credential: String,
+    vertex_credential_type: VertexCredentialType,
+    base_url: Option<String>,
+    #[serde(default)]
+    clear_base_url: bool,
     #[serde(default)]
     skip_preflight: bool,
 }
 
 #[derive(Deserialize)]
-struct UpstreamUpdateBody {
-    #[serde(default)]
-    name: Option<String>,
-    /// Missing or explicit `null` preserves the override; a non-null
-    /// value sets it. Clearing requires `clear_base_url`.
-    base_url: Option<Url>,
-    api_key_value: Option<String>,
-    /// Explicitly clears the `base_url` override. Mutually exclusive
-    /// with a non-null `base_url`.
+#[serde(deny_unknown_fields)]
+struct PutOAuthCredentialBody {
+    #[serde(alias = "oauth_token_bundle", with = "ImportedOAuthBundle")]
+    oauth_tokens: OAuthTokenBundle,
+    project_id: Option<String>,
+    base_url: Option<String>,
     #[serde(default)]
     clear_base_url: bool,
-    /// OAuth token bundle for non-interactive credential replacement.
-    #[serde(default, alias = "oauth_tokens")]
-    oauth_token_bundle: Option<ImportedOAuthBundle>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutDestinationBody {
+    base_url: Option<String>,
     #[serde(default)]
-    location: Option<String>,
+    clear_base_url: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "OAuthTokenBundle")]
+struct ImportedOAuthBundle {
+    access_token: String,
     #[serde(default)]
-    express: Option<bool>,
-    #[serde(default)]
-    google_credential: Option<String>,
-    #[serde(default)]
-    api_version: Option<VertexApiVersion>,
-    /// Gemini Code Assist project used in the request envelope.
-    #[serde(default)]
+    refresh_token: String,
+    expires_at_unix_secs: u64,
+    refresh_token_expires_at_unix_secs: Option<u64>,
+    account_id: Option<String>,
     project_id: Option<String>,
     #[serde(default)]
-    enabled: Option<bool>,
+    oauth_profile: cc_lb_aead::GeminiOAuthProfile,
     #[serde(default)]
-    warmup_enabled: Option<bool>,
+    scopes: Vec<String>,
     #[serde(default)]
-    warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
-    /// Missing or `null` preserves the workspace; a non-null value sets it.
-    /// Clearing requires `clear_workspace_id`.
-    #[serde(default)]
-    workspace_id: Option<String>,
-    #[serde(default)]
-    clear_workspace_id: bool,
-    /// Store a new key, workspace, or host unverified without probing.
-    #[serde(default)]
-    skip_preflight: bool,
-}
-
-/// `Some("[REDACTED]")` for a present secret, so `Debug` shows presence only.
-fn redacted_presence(value: &Option<String>) -> Option<&'static str> {
-    value.as_ref().map(|_| "[REDACTED]")
-}
-
-impl std::fmt::Debug for UpstreamCreateBody {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            name,
-            kind,
-            base_url,
-            api_key_value,
-            oauth_token_bundle,
-            location,
-            express,
-            google_credential,
-            api_version,
-            project_id,
-            warmup_enabled,
-            warmup_dialect_plugin,
-            workspace_id,
-            skip_preflight,
-        } = self;
-        f.debug_struct("UpstreamCreateBody")
-            .field("name", name)
-            .field("kind", kind)
-            .field("base_url", base_url)
-            .field("api_key_value", &redacted_presence(api_key_value))
-            .field(
-                "oauth_token_bundle",
-                &oauth_token_bundle.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("location", location)
-            .field("express", express)
-            .field("google_credential", &redacted_presence(google_credential))
-            .field("api_version", api_version)
-            .field("project_id", project_id)
-            .field("warmup_dialect_plugin", warmup_dialect_plugin)
-            .field("warmup_enabled", warmup_enabled)
-            .field("workspace_id", workspace_id)
-            .field("skip_preflight", skip_preflight)
-            .finish()
-    }
-}
-
-impl std::fmt::Debug for UpstreamUpdateBody {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            name,
-            base_url,
-            clear_base_url,
-            api_key_value,
-            oauth_token_bundle,
-            location,
-            express,
-            google_credential,
-            api_version,
-            project_id,
-            enabled,
-            warmup_enabled,
-            warmup_dialect_plugin,
-            workspace_id,
-            clear_workspace_id,
-            skip_preflight,
-        } = self;
-        f.debug_struct("UpstreamUpdateBody")
-            .field("name", name)
-            .field("base_url", base_url)
-            .field("clear_base_url", clear_base_url)
-            .field("api_key_value", &redacted_presence(api_key_value))
-            .field(
-                "oauth_token_bundle",
-                &oauth_token_bundle.as_ref().map(|_| "[REDACTED]"),
-            )
-            .field("location", location)
-            .field("express", express)
-            .field("google_credential", &redacted_presence(google_credential))
-            .field("api_version", api_version)
-            .field("project_id", project_id)
-            .field("enabled", enabled)
-            .field("warmup_enabled", warmup_enabled)
-            .field("warmup_dialect_plugin", warmup_dialect_plugin)
-            .field("workspace_id", workspace_id)
-            .field("clear_workspace_id", clear_workspace_id)
-            .field("skip_preflight", skip_preflight)
-            .finish()
-    }
+    never_refresh: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -544,7 +392,6 @@ struct VertexResponse {
     api_version: Option<VertexApiVersion>,
     express: bool,
     credential_type: Option<VertexCredentialType>,
-    principal_hint: Option<String>,
     quota_project_id: Option<String>,
 }
 #[derive(Debug, Serialize)]
@@ -555,7 +402,7 @@ struct UpstreamResponse {
     base_url: Option<Url>,
     enabled: bool,
     warmup_enabled: bool,
-    warmup_dialect_plugin: Option<UpstreamWarmupDialectPlugin>,
+    warmup_dialect_plugin: Option<WarmupDialectPluginResponse>,
     spec_revision: u64,
     status: UpstreamStatusResponse,
     /// API-key upstreams with a details row only.
@@ -646,6 +493,7 @@ pub(crate) enum UpstreamError {
     RefreshFailed {
         detail: String,
     },
+    StaleOAuthCredential,
     MetadataRefreshTimeout,
     WarmupUnavailable,
     /// Claim body account/org no longer matches the live OAuth identity.
@@ -693,6 +541,7 @@ impl UpstreamError {
             Self::StaleRevision { .. }
             | Self::NameConflict { .. }
             | Self::Conflict { .. }
+            | Self::StaleOAuthCredential
             | Self::StaleIdentity => StatusCode::CONFLICT,
             Self::NotOauthUpstream => StatusCode::BAD_REQUEST,
             Self::CredentialDecrypt | Self::ApiKeyCredentialDecrypt => {
@@ -737,6 +586,7 @@ impl UpstreamError {
             Self::ApiKeyCredentialDecrypt => "api_key_credential_decrypt_failed",
             Self::RefreshUnavailable => "oauth_refresh_unavailable",
             Self::RefreshFailed { .. } => "oauth_refresh_failed",
+            Self::StaleOAuthCredential => "stale_oauth_credential",
             Self::MetadataRefreshTimeout => "metadata_refresh_timeout",
             Self::WarmupUnavailable => "warmup_unavailable",
             Self::StaleIdentity => "stale_identity",
@@ -840,6 +690,14 @@ impl IntoResponse for UpstreamError {
             Self::RefreshFailed { detail } => (
                 StatusCode::BAD_GATEWAY,
                 Json(json!({ "error": "oauth_refresh_failed", "detail": detail })),
+            )
+                .into_response(),
+            Self::StaleOAuthCredential => (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": "stale_oauth_credential",
+                    "detail": "Reconnect the upstream to refresh account metadata."
+                })),
             )
                 .into_response(),
             Self::MetadataRefreshTimeout => (
@@ -956,13 +814,37 @@ impl From<PostCommitAborted> for UpstreamError {
     }
 }
 
-fn normalize_vertex_base_url(base_url: Option<Url>) -> Option<Url> {
-    base_url.map(|mut url| {
+fn destination_update(
+    kind: UpstreamKind,
+    base_url: Option<&str>,
+    clear_base_url: bool,
+) -> Result<Option<Option<Url>>, UpstreamError> {
+    if clear_base_url {
+        if base_url.is_some() {
+            return Err(UpstreamError::BadRequest {
+                error: "conflicting_base_url",
+                detail: "provide either base_url or clear_base_url, not both".to_owned(),
+            });
+        }
+        return Ok(Some(None));
+    }
+    let Some(base_url) = base_url else {
+        return Ok(None);
+    };
+    let mut url = Url::parse(base_url).map_err(|_| UpstreamError::InvalidInput {
+        field: "base_url".to_owned(),
+        reason: "base_url must be an absolute http or https URL".to_owned(),
+    })?;
+    validate_base_url_input(&url)?;
+    if matches!(
+        kind,
+        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
+    ) {
         url.set_path("/");
         url.set_query(None);
         url.set_fragment(None);
-        url
-    })
+    }
+    Ok(Some(Some(url)))
 }
 
 fn validate_vertex_fields(
@@ -970,13 +852,9 @@ fn validate_vertex_fields(
     project_id: Option<&str>,
     location: Option<&str>,
     express: Option<bool>,
-    google_credential: Option<&str>,
     api_version: Option<VertexApiVersion>,
 ) -> Result<Option<VertexUpstreamConfig>, UpstreamError> {
-    let has_vertex_fields = location.is_some()
-        || express.is_some()
-        || google_credential.is_some()
-        || api_version.is_some();
+    let has_vertex_fields = location.is_some() || express.is_some() || api_version.is_some();
     if !matches!(
         kind,
         UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
@@ -989,64 +867,7 @@ fn validate_vertex_fields(
         }
         return Ok(None);
     }
-    let config = vertex_config(kind, project_id, location, express, api_version)?;
-    if kind == UpstreamKind::VertexApiKey {
-        if google_credential.is_some() {
-            return Err(UpstreamError::InvalidInput {
-                field: "google_credential".to_owned(),
-                reason: "Vertex API-key upstreams require api_key_value".to_owned(),
-            });
-        }
-    } else if google_credential.is_none() {
-        return Err(UpstreamError::InvalidInput {
-            field: "google_credential".to_owned(),
-            reason: "google_credential is required".to_owned(),
-        });
-    }
-    Ok(Some(config))
-}
-
-fn vertex_access(
-    verified: bool,
-    key_hint: String,
-    project_id: Option<&str>,
-    checked_at: Option<u64>,
-    now: u64,
-    remediation: Vec<RemediationCode>,
-    last_error: Option<String>,
-) -> ApiKeyAccessWrite {
-    ApiKeyAccessWrite {
-        verified,
-        key_class: ApiKeyClass::Unknown,
-        key_hint,
-        api_key_id: None,
-        needs_workspace: false,
-        capabilities: ApiKeyCapabilities {
-            inference: if verified {
-                ApiKeyInference::Ok
-            } else {
-                ApiKeyInference::Unverified
-            },
-            workspace: ApiKeyWorkspace {
-                mode: ApiKeyWorkspaceMode::Required,
-                id: None,
-                name: None,
-            },
-            workspace_list: ApiKeyOrgCapability::NotApplicable,
-            api_key_resolution: ApiKeyResolution::NotApplicable,
-            key_type: None,
-        },
-        remediation,
-        usage_report_state: Some(ApiKeyOrgCapability::NotApplicable),
-        provider: Some(Provider::Gemini),
-        project_id: project_id.map(ToOwned::to_owned),
-        project_source: project_id.map(|_| ProviderProjectSource::Configured),
-        provider_report_state: None,
-        provider_report_status_metadata: None,
-        last_error,
-        checked_at_unix_secs: checked_at,
-        last_attempt_at_unix_secs: now,
-    }
+    vertex_config(kind, project_id, location, express, api_version).map(Some)
 }
 
 async fn validate_warmup_plugin(
@@ -1089,71 +910,49 @@ async fn create_upstream(
     Extension(identity): Extension<AdminIdentity>,
     Json(body): Json<UpstreamCreateBody>,
 ) -> Result<Response, UpstreamError> {
+    body.forbidden.reject()?;
     let storage = storage(&state)?;
-    if let Some(base_url) = body.base_url.as_ref() {
-        validate_base_url_input(base_url)?;
-    }
-    if matches!(
-        body.kind,
-        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-    ) && body.api_key_value.as_deref().is_some_and(|value| {
-        let trimmed = value.trim_start();
-        trimmed.starts_with('{') || trimmed.starts_with('[')
-    }) {
-        return Err(UpstreamError::InvalidInput {
-            field: "api_key_value".to_owned(),
-            reason: "Vertex API-key value must not be credential JSON".to_owned(),
-        });
-    }
-    // The id is allocated up front so the credential — sealed with AAD = id —
-    // and the spec row can be committed in one storage transaction (#852).
-    let id = Uuid::new_v4();
-    let name = body.name.clone();
     let kind = body.kind;
-    let vertex_credential = if kind == UpstreamKind::VertexCredential {
-        let raw = body
-            .google_credential
-            .as_deref()
-            .ok_or_else(|| UpstreamError::InvalidInput {
-                field: "google_credential".to_owned(),
-                reason: "google_credential is required".to_owned(),
-            })?;
-        Some(
-            parse_credential(raw.as_bytes()).map_err(|error| UpstreamError::InvalidInput {
-                field: "google_credential".to_owned(),
-                reason: error.code().to_owned(),
-            })?,
-        )
+    match (kind, body.vertex_credential_type) {
+        (UpstreamKind::VertexCredential, None) => {
+            return Err(UpstreamError::InvalidInput {
+                field: "vertex_credential_type".to_owned(),
+                reason: "Select a Vertex credential type".to_owned(),
+            });
+        }
+        (UpstreamKind::VertexCredential, Some(_)) | (_, None) => {}
+        (_, Some(_)) => {
+            return Err(UpstreamError::InvalidInput {
+                field: "vertex_credential_type".to_owned(),
+                reason: "Only Vertex credential upstreams have a credential type".to_owned(),
+            });
+        }
+    }
+    let vertex = validate_vertex_fields(
+        kind,
+        body.project_id.as_deref(),
+        body.location.as_deref(),
+        body.express,
+        body.api_version,
+    )?;
+    validate_workspace_fields(kind, body.workspace_id.as_deref(), false)?;
+    let api_key_access = if vertex.is_none() {
+        configured_project_id(kind, body.project_id.as_deref())?.map(|project_id| {
+            KeyCheck::unverified(
+                None,
+                body.workspace_id.as_deref(),
+                kind,
+                Some(&project_id),
+                cc_lb_clock::unix_secs(state.clock.now()),
+            )
+            .access
+        })
     } else {
         None
     };
-    let effective_project_id = body.project_id.clone().or_else(|| {
-        vertex_credential
-            .as_ref()
-            .and_then(CanonicalCredential::project_id)
-            .map(str::to_owned)
-    });
-    let vertex = validate_vertex_fields(
-        kind,
-        effective_project_id.as_deref(),
-        body.location.as_deref(),
-        body.express,
-        body.google_credential.as_deref(),
-        body.api_version,
-    )?;
-    let stored_base_url = if matches!(
-        kind,
-        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-    ) {
-        normalize_vertex_base_url(body.base_url.clone())
-    } else {
-        body.base_url.clone()
-    };
-
-    if !matches!(
-        kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-    ) && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
+    let supports_warmup = !WarmupLane::lanes_for_kind(kind).is_empty();
+    if !supports_warmup
+        && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
     {
         return Err(UpstreamError::BadRequest {
             error: "warmup_unsupported_kind",
@@ -1161,311 +960,24 @@ async fn create_upstream(
         });
     }
     validate_warmup_plugin(storage, kind, body.warmup_dialect_plugin.as_ref()).await?;
-    let oauth_bundle = match kind {
-        UpstreamKind::GeminiOauth if body.oauth_token_bundle.is_none() => {
-            if body.api_key_value.is_some() || body.workspace_id.is_some() {
-                return Err(UpstreamError::BadRequest {
-                    error: "invalid_gemini_oauth_credential",
-                    detail: "Gemini OAuth accepts only oauth_tokens and project_id".to_owned(),
-                });
-            }
-            return Err(UpstreamError::BadRequest {
-                error: "missing_oauth_tokens",
-                detail: "Gemini OAuth requires oauth_tokens".to_owned(),
-            });
-        }
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
-            if body.api_key_value.is_some() {
-                if kind == UpstreamKind::GeminiOauth {
-                    return Err(UpstreamError::BadRequest {
-                        error: "invalid_gemini_oauth_credential",
-                        detail: "Gemini OAuth accepts only oauth_tokens and project_id".to_owned(),
-                    });
-                }
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_api_key",
-                    detail: format!("{} upstreams do not accept api_key_value", kind.as_str()),
-                });
-            }
-            if body.workspace_id.is_some() {
-                return Err(if kind == UpstreamKind::GeminiOauth {
-                    UpstreamError::BadRequest {
-                        error: "invalid_gemini_oauth_credential",
-                        detail: "Gemini OAuth accepts only oauth_tokens and project_id".to_owned(),
-                    }
-                } else {
-                    UpstreamError::NotApiKeyUpstream
-                });
-            }
-            prepare_imported_oauth_bundle(
-                kind,
-                body.oauth_token_bundle
-                    .as_ref()
-                    .map(|bundle| bundle.0.clone()),
-                body.project_id.as_deref(),
-                cc_lb_clock::unix_secs(state.clock.now()),
-            )?
-        }
-        _ => {
-            if body.oauth_token_bundle.is_some() {
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_oauth_tokens",
-                    detail:
-                        "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
-                            .to_owned(),
-                });
-            }
-            if body.project_id.is_some()
-                && !matches!(
-                    kind,
-                    UpstreamKind::OpenaiApiKey
-                        | UpstreamKind::GeminiApiKey
-                        | UpstreamKind::VertexApiKey
-                        | UpstreamKind::VertexCredential
-                )
-            {
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_project_id",
-                    detail: "project_id is supported only for OpenAI and Gemini/Vertex upstreams"
-                        .to_owned(),
-                });
-            }
-            None
-        }
-    };
-    if matches!(
-        kind,
-        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-    ) {
-        if kind == UpstreamKind::VertexApiKey && body.workspace_id.is_some() {
-            return Err(UpstreamError::BadRequest {
-                error: "unexpected_workspace_id",
-                detail: "Vertex API-key upstreams do not accept workspace_id".to_owned(),
-            });
-        }
-        if kind == UpstreamKind::VertexCredential && body.api_key_value.is_some() {
-            return Err(UpstreamError::BadRequest {
-                error: "unexpected_api_key",
-                detail: "Vertex credential upstreams do not accept api_key_value".to_owned(),
-            });
-        }
-    }
-    if let Some(existing) = UpstreamStore::get_by_name(storage, &name).await? {
-        return Err(UpstreamError::NameConflict {
-            name: name.clone(),
-            existing_id: existing.id,
-        });
-    }
-    let mut vertex_preflight_access = None;
-    if kind == UpstreamKind::VertexCredential && !body.skip_preflight {
-        let outcome = vertex_preflight(
-            &state,
-            &PreflightRequest {
-                api_key_value: None,
-                kind: Some(kind),
-                project_id: effective_project_id.clone(),
-                location: body.location.clone(),
-                express: body.express,
-                google_credential: body.google_credential.clone(),
-                api_version: body.api_version,
-                workspace_id: None,
-                base_url: stored_base_url.as_ref().map(Url::to_string),
-            },
-            kind,
-        )
-        .await?;
-        if outcome.wire.verdict != cc_lb_control::anthropic_api_key::PreflightVerdict::Ok {
-            let code = vertex_preflight_failure_code(&outcome);
-            return Err(UpstreamError::Remediation {
-                status: cc_lb_control::anthropic_api_key::http_status(code)
-                    .unwrap_or(StatusCode::BAD_REQUEST),
-                code,
-                message: cc_lb_control::anthropic_api_key::operator_message(code).to_owned(),
-            });
-        }
-        vertex_preflight_access = Some(outcome.access);
-    }
-    let api_key = match kind {
-        UpstreamKind::VertexApiKey => {
-            if let Some(existing) = UpstreamStore::get_by_name(storage, &name).await? {
-                return Err(UpstreamError::NameConflict {
-                    name,
-                    existing_id: existing.id,
-                });
-            }
-            let key =
-                super::api_key::preflight::normalize_key_input(body.api_key_value.as_deref())?;
-            super::api_key::preflight::gate_key(&key)?;
-            let check = if body.skip_preflight {
-                KeyCheck::unverified(
-                    &key,
-                    None,
-                    kind,
-                    body.project_id.as_deref(),
-                    cc_lb_clock::unix_secs(state.clock.now()),
-                )
-            } else {
-                let outcome = vertex_preflight(
-                    &state,
-                    &PreflightRequest {
-                        api_key_value: Some(key.as_str().to_owned()),
-                        kind: Some(kind),
-                        project_id: body.project_id.clone(),
-                        location: body.location.clone(),
-                        express: body.express,
-                        google_credential: None,
-                        api_version: body.api_version,
-                        workspace_id: None,
-                        base_url: stored_base_url.as_ref().map(Url::to_string),
-                    },
-                    kind,
-                )
-                .await?;
-                if outcome.wire.verdict != cc_lb_control::anthropic_api_key::PreflightVerdict::Ok {
-                    let code = vertex_preflight_failure_code(&outcome);
-                    return Err(UpstreamError::Remediation {
-                        status: cc_lb_control::anthropic_api_key::http_status(code)
-                            .unwrap_or(StatusCode::BAD_REQUEST),
-                        code,
-                        message: cc_lb_control::anthropic_api_key::operator_message(code)
-                            .to_owned(),
-                    });
-                }
-                KeyCheck::from_outcome(outcome, None)
-            };
-            Some(PreparedApiKeyCreate { key, check })
-        }
-        UpstreamKind::AnthropicApiKey
-        | UpstreamKind::OpenaiApiKey
-        | UpstreamKind::GeminiApiKey
-        | UpstreamKind::XaiApiKey => {
-            // A taken name is refused before the key is probed.
-            if let Some(existing) = UpstreamStore::get_by_name(storage, &name).await? {
-                return Err(UpstreamError::NameConflict {
-                    name,
-                    existing_id: existing.id,
-                });
-            }
-            Some(
-                prepare_api_key_create(
-                    &state,
-                    kind,
-                    body.api_key_value.as_deref(),
-                    body.base_url.as_ref(),
-                    body.workspace_id.as_deref(),
-                    body.project_id.as_deref(),
-                    body.skip_preflight,
-                )
-                .await?,
-            )
-        }
-        UpstreamKind::AnthropicOauth
-        | UpstreamKind::OpenaiOauth
-        | UpstreamKind::GeminiOauth
-        | UpstreamKind::XaiOauth => {
-            if body.api_key_value.is_some() {
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_api_key",
-                    detail: format!("{} upstreams do not accept api_key_value", kind.as_str()),
-                });
-            }
-            if body.workspace_id.is_some() {
-                return Err(UpstreamError::NotApiKeyUpstream);
-            }
-            None
-        }
-        UpstreamKind::VertexCredential => None,
-    };
-    let vertex_credential_ciphertext = vertex_credential
-        .as_ref()
-        .map(|credential| {
-            let bytes = serde_json::to_vec(credential).map_err(|_| UpstreamError::BadRequest {
-                error: "credential_parse_failed",
-                detail: "invalid Google credential".to_owned(),
-            })?;
-            state
-                .aead
-                .encrypt(&bytes, &vertex_credential_aad(&id.to_string()))
-                .map_err(|error| UpstreamError::BadRequest {
-                    error: "credential_encryption_failed",
-                    detail: error.to_string(),
-                })
-        })
-        .transpose()?;
-    let vertex_access = if let Some(access) = vertex_preflight_access {
-        Some(access)
-    } else if let Some(credential) = vertex_credential.as_ref() {
-        let project_id = vertex.as_ref().and_then(|config| match &config.target {
-            VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
-            VertexTarget::Express => None,
-        });
-        Some(vertex_access(
-            false,
-            credential.principal_hint().to_owned(),
-            project_id,
-            None,
-            cc_lb_clock::unix_secs(state.clock.now()),
-            if body.skip_preflight {
-                vec![RemediationCode::ProbeUnreachable]
-            } else {
-                Vec::new()
-            },
-            None,
-        ))
-    } else {
-        api_key
-            .as_ref()
-            .map(|prepared| prepared.check.access.clone())
-    };
-    let warmup_enabled = body.warmup_enabled.unwrap_or(matches!(
-        kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-    ));
-    // The api key is sealed under the preallocated id so the spec row and its
-    // credential land in one storage transaction; no reader ever observes an
-    // api-key upstream without its key.
-    let api_key_ciphertext = if let Some(ciphertext) = vertex_credential_ciphertext {
-        Some(ciphertext)
-    } else {
-        api_key
-            .as_ref()
-            .map(|prepared| encrypt_plaintext_value(&state, prepared.key.as_str(), id.as_bytes()))
-            .transpose()?
-    };
-    let oauth_tokens = oauth_bundle
-        .as_ref()
-        .map(|bundle| {
-            AeadEncryptedField::<OAuthTokenBundle>::encrypt(&state.aead, bundle, id.as_bytes()).map(
-                |tokens| OAuthTokensCreate {
-                    tokens,
-                    never_refresh: bundle.never_refresh,
-                },
-            )
-        })
-        .transpose()
-        .map_err(|_| UpstreamError::CredentialDecrypt)?;
+
+    let name = body.name.clone();
     let record = match UpstreamStore::create(
         storage,
         UpstreamCreate {
-            id,
+            id: Uuid::new_v4(),
             name: body.name,
             kind,
-            base_url: stored_base_url,
-            api_key_ciphertext,
-            oauth_tokens,
-            warmup_enabled,
+            base_url: None,
+            api_key_ciphertext: None,
+            oauth_tokens: None,
+            warmup_enabled: body.warmup_enabled.unwrap_or(supports_warmup),
             warmup_dialect_plugin: body.warmup_dialect_plugin,
-            workspace_id: api_key
-                .as_ref()
-                .and_then(|prepared| prepared.check.workspace_id.clone()),
+            workspace_id: body.workspace_id,
             vertex,
-            vertex_credential_type: vertex_credential
-                .as_ref()
-                .map(CanonicalCredential::credential_type),
-            vertex_quota_project_id: vertex_credential
-                .as_ref()
-                .and_then(|credential| credential.quota_project_id().map(ToOwned::to_owned)),
-            api_key_access: vertex_access,
+            vertex_credential_type: body.vertex_credential_type,
+            vertex_quota_project_id: None,
+            api_key_access,
         },
     )
     .await
@@ -1484,27 +996,15 @@ async fn create_upstream(
         }
         Err(error) => return Err(error.into()),
     };
-    let check = api_key.map(|prepared| prepared.check);
-    let imported_oauth = oauth_bundle.is_some();
     let storage = storage_arc(&state)?;
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        if imported_oauth
-            && let Err(error) = super::oauth::seed_oauth_bootstrap_tasks(&state, &record).await
-        {
-            super::oauth::rebuild_after_committed_failure(&state, "oauth import scheduler seeding")
-                .await;
-            return Err(UpstreamError::from(error));
-        }
         let payload = AuditPayload::UpstreamCreate {
             upstream_id: record.id.to_string(),
             kind: record.kind.as_str().to_owned(),
-            key_hint: check.as_ref().and_then(KeyCheck::key_hint),
-            verdict: check.as_ref().and_then(KeyCheck::verdict_label),
-            remediation: check
-                .as_ref()
-                .map(KeyCheck::remediation_labels)
-                .unwrap_or_default(),
+            key_hint: None,
+            verdict: None,
+            remediation: Vec::new(),
         };
         if let Err(error) = audit_upstream_action(
             &state,
@@ -1518,9 +1018,6 @@ async fn create_upstream(
         {
             rebuild_after_audit_failure(&state).await;
             return Err(error);
-        }
-        if let Some(checked_at) = check.as_ref().and_then(KeyCheck::usage_reported_at) {
-            enqueue_usage_poll(&state, record.id, record.revision, checked_at).await;
         }
         let details = api_key_details_after_commit(storage.as_ref(), &record).await;
         let location = match HeaderValue::from_str(&format!("/admin/v1/upstreams/{}", record.id)) {
@@ -1540,6 +1037,9 @@ async fn create_upstream(
         response
             .headers_mut()
             .insert(axum::http::header::LOCATION, location);
+        response
+            .headers_mut()
+            .insert(ETAG, etag_value(record.revision)?);
         add_dynamic_rebind_headers(&mut response, &state).await;
         Ok(key_handling_response(&record, response))
     })
@@ -1685,6 +1185,34 @@ async fn refresh_upstream_subscription_metadata(
     Path(upstream_id): Path<Uuid>,
     Extension(identity): Extension<AdminIdentity>,
 ) -> Result<Json<SubscriptionMetadataResponse>, UpstreamError> {
+    refresh_subscription_metadata(
+        state,
+        upstream_id,
+        identity,
+        |id, access_token, user_agent, clock| async move {
+            fetch_metadata_only(
+                &make_metadata_http_client(),
+                id,
+                &access_token,
+                &user_agent,
+                &CancellationToken::new(),
+                clock.as_ref(),
+            )
+            .await
+        },
+    )
+    .await
+}
+
+async fn refresh_subscription_metadata<F>(
+    state: AdminState,
+    upstream_id: Uuid,
+    identity: AdminIdentity,
+    fetch: impl FnOnce(Uuid, String, String, cc_lb_clock::ClockHandle) -> F,
+) -> Result<Json<SubscriptionMetadataResponse>, UpstreamError>
+where
+    F: Future<Output = MetadataRefreshRecords> + Send,
+{
     let storage = storage_arc(&state)?;
     let upstream = UpstreamStore::get_by_id(storage.as_ref(), upstream_id)
         .await?
@@ -1694,22 +1222,20 @@ async fn refresh_upstream_subscription_metadata(
     }
 
     let bundle = decrypt_oauth_bundle(&state, &upstream)?;
-    let access_token =
-        fresh_enough_access_token(&state, storage.clone(), &upstream, bundle).await?;
+    let now = cc_lb_clock::unix_secs(state.clock.now());
+    if bundle.expires_at_unix_secs <= now.saturating_add(METADATA_REFRESH_LOOKAHEAD_SECS) {
+        return Err(UpstreamError::StaleOAuthCredential);
+    }
     let user_agent = metadata_user_agent(storage.as_ref()).await?;
-    let client = make_metadata_http_client();
-    let cancel = CancellationToken::new();
     // One deadline covers the fetch and both metadata writes, as before the
     // writes were split around the post-commit boundary.
     let deadline = tokio::time::Instant::now() + METADATA_REFRESH_TIMEOUT;
     let records = tokio::time::timeout_at(deadline, async {
-        let records = fetch_metadata_only(
-            &client,
+        let records = fetch(
             upstream_id,
-            &access_token,
-            &user_agent,
-            &cancel,
-            &*state.clock,
+            bundle.access_token,
+            user_agent,
+            state.clock.clone(),
         )
         .await;
         store_subscription_metadata(storage.as_ref(), &records)
@@ -2812,67 +2338,15 @@ async fn update_upstream(
     Extension(identity): Extension<AdminIdentity>,
     Json(body): Json<UpstreamUpdateBody>,
 ) -> Result<Response, UpstreamError> {
-    let expected_revision = parse_if_match(&headers)?;
-    let current = find_upstream(&state, &id)
-        .await?
-        .ok_or(UpstreamError::NotFound)?;
-    if current.revision != expected_revision {
-        return Err(UpstreamError::StaleRevision {
-            current_revision: current.revision,
-        });
-    }
-    if body.clear_base_url && body.base_url.is_some() {
-        return Err(UpstreamError::BadRequest {
-            error: "conflicting_base_url",
-            detail: "provide either base_url or clear_base_url, not both".to_owned(),
-        });
-    }
-    if body.clear_workspace_id && body.workspace_id.is_some() {
-        return Err(UpstreamError::InvalidInput {
-            field: "workspace_id".to_owned(),
-            reason: "provide either workspace_id or clear_workspace_id, not both".to_owned(),
-        });
-    }
-    if let Some(base_url) = body.base_url.as_ref() {
-        validate_base_url_input(base_url)?;
-    }
-    if current.kind == UpstreamKind::VertexApiKey
-        && (body.google_credential.is_some() || body.workspace_id.is_some())
-    {
-        return Err(UpstreamError::BadRequest {
-            error: "unexpected_vertex_credential_fields",
-            detail: "Vertex API-key upstreams do not accept google_credential or workspace_id"
-                .to_owned(),
-        });
-    }
-    if current.kind == UpstreamKind::VertexApiKey
-        && body.api_key_value.as_deref().is_some_and(|value| {
-            let trimmed = value.trim_start();
-            trimmed.starts_with('{') || trimmed.starts_with('[')
-        })
-    {
-        return Err(UpstreamError::InvalidInput {
-            field: "api_key_value".to_owned(),
-            reason: "Vertex API-key value must not be credential JSON".to_owned(),
-        });
-    }
-    if current.kind == UpstreamKind::VertexCredential && body.api_key_value.is_some() {
-        return Err(UpstreamError::BadRequest {
-            error: "unexpected_api_key",
-            detail: "Vertex credential upstreams do not accept api_key_value".to_owned(),
-        });
-    }
-    let vertex_update = if matches!(
+    body.forbidden.reject()?;
+    let current = upstream_for_write(&state, &id, &headers).await?;
+    validate_workspace_fields(
         current.kind,
-        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-    ) {
-        let Some(current_config) = current.vertex.as_ref() else {
-            return Err(UpstreamError::BadRequest {
-                error: "invalid_vertex_config",
-                detail: "Vertex upstream is missing its configuration".to_owned(),
-            });
-        };
-        let current_express = matches!(current_config.target, VertexTarget::Express);
+        body.workspace_id.as_deref(),
+        body.clear_workspace_id,
+    )?;
+    let vertex = if let Some(config) = current.vertex.as_ref() {
+        let current_express = matches!(config.target, VertexTarget::Express);
         if body
             .express
             .is_some_and(|express| express != current_express)
@@ -2882,27 +2356,19 @@ async fn update_upstream(
                 reason: "express is immutable".to_owned(),
             });
         }
-        let (project_id, location) = match &current_config.target {
+        let (project_id, location) = match &config.target {
             VertexTarget::Express => (None, None),
             VertexTarget::Regional {
                 project_id,
                 location,
             } => (Some(project_id.as_ref()), Some(location.as_ref())),
         };
-        let _ = validate_vertex_fields(
-            current.kind,
-            body.project_id.as_deref().or(project_id),
-            body.location.as_deref().or(location),
-            Some(current_express),
-            (current.kind == UpstreamKind::VertexCredential).then_some("stored"),
-            body.api_version.or(Some(current_config.api_version)),
-        )?;
         Some(vertex_config(
             current.kind,
             body.project_id.as_deref().or(project_id),
             body.location.as_deref().or(location),
             Some(current_express),
-            body.api_version.or(Some(current_config.api_version)),
+            body.api_version.or(Some(config.api_version)),
         )?)
     } else {
         validate_vertex_fields(
@@ -2910,147 +2376,19 @@ async fn update_upstream(
             body.project_id.as_deref(),
             body.location.as_deref(),
             body.express,
-            body.google_credential.as_deref(),
             body.api_version,
         )?
     };
-    let vertex_replacement = if current.kind == UpstreamKind::VertexCredential {
-        body.google_credential
-            .as_deref()
-            .map(|raw| {
-                parse_credential(raw.as_bytes()).map_err(|error| UpstreamError::InvalidInput {
-                    field: "google_credential".to_owned(),
-                    reason: error.code().to_owned(),
-                })
-            })
-            .transpose()?
-    } else {
-        None
-    };
-    let mut vertex_key_check = None;
-    let mut vertex_credential_access = None;
-    if matches!(
-        current.kind,
-        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-    ) && (!body.skip_preflight
-        && (body.api_key_value.is_some()
-            || body.google_credential.is_some()
-            || body.project_id.is_some()
-            || body.location.is_some()
-            || body.base_url.is_some()
-            || body.clear_base_url))
-    {
-        let target_base_url = if body.clear_base_url {
-            None
-        } else {
-            normalize_vertex_base_url(body.base_url.clone().or_else(|| current.base_url.clone()))
-        };
-        let (project_id, location, express, api_version) = match vertex_update.as_ref() {
-            Some(config) => match &config.target {
-                VertexTarget::Express => (None, None, Some(true), Some(config.api_version)),
-                VertexTarget::Regional {
-                    project_id,
-                    location,
-                } => (
-                    Some(project_id.to_string()),
-                    Some(location.to_string()),
-                    Some(false),
-                    Some(config.api_version),
-                ),
-            },
-            None => (None, None, None, None),
-        };
-        let (api_key_value, google_credential) = if current.kind == UpstreamKind::VertexApiKey {
-            let bytes = if let Some(value) = body.api_key_value.as_deref() {
-                value.as_bytes().to_vec()
-            } else {
-                let ciphertext = current
-                    .api_key_ciphertext
-                    .as_deref()
-                    .ok_or(UpstreamError::ApiKeyCredentialDecrypt)?;
-                state
-                    .aead
-                    .decrypt(ciphertext, current.id.as_bytes())
-                    .map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?
-            };
-            (
-                Some(String::from_utf8(bytes).map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?),
-                None,
-            )
-        } else {
-            let bytes = if let Some(credential) = vertex_replacement.as_ref() {
-                serde_json::to_vec(credential).map_err(|_| UpstreamError::InvalidInput {
-                    field: "google_credential".to_owned(),
-                    reason: "credential_invalid".to_owned(),
-                })?
-            } else {
-                let ciphertext = current
-                    .api_key_ciphertext
-                    .as_deref()
-                    .ok_or(UpstreamError::ApiKeyCredentialDecrypt)?;
-                state
-                    .aead
-                    .decrypt(ciphertext, &vertex_credential_aad(&current.id.to_string()))
-                    .map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?
-            };
-            (
-                None,
-                Some(String::from_utf8(bytes).map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?),
-            )
-        };
-        let outcome = vertex_preflight(
-            &state,
-            &PreflightRequest {
-                api_key_value,
-                workspace_id: None,
-                base_url: target_base_url.map(|url| url.to_string()),
-                kind: Some(current.kind),
-                project_id,
-                location,
-                express,
-                google_credential,
-                api_version,
-            },
-            current.kind,
-        )
-        .await?;
-        if outcome.wire.verdict != cc_lb_control::anthropic_api_key::PreflightVerdict::Ok {
-            let code = outcome
-                .wire
-                .remediation
-                .first()
-                .map(|item| item.code)
-                .unwrap_or(RemediationCode::KeyInvalid);
-            return Err(UpstreamError::Remediation {
-                status: cc_lb_control::anthropic_api_key::http_status(code)
-                    .unwrap_or(StatusCode::BAD_REQUEST),
-                code,
-                message: cc_lb_control::anthropic_api_key::operator_message(code).to_owned(),
-            });
-        }
-        if current.kind == UpstreamKind::VertexApiKey {
-            vertex_key_check = Some(KeyCheck::from_outcome(outcome, None));
-        } else {
-            vertex_credential_access = Some(outcome.access);
-        }
-    }
-    if !matches!(
-        current.kind,
-        UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-    ) && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
+    let supports_warmup = !WarmupLane::lanes_for_kind(current.kind).is_empty();
+    if !supports_warmup
+        && (body.warmup_enabled == Some(true) || body.warmup_dialect_plugin.is_some())
     {
         return Err(UpstreamError::BadRequest {
             error: "warmup_unsupported_kind",
             detail: warmup_unsupported_detail(current.kind),
         });
     }
-    if body.warmup_enabled == Some(true)
-        && matches!(
-            current.kind,
-            UpstreamKind::AnthropicOauth | UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth
-        )
-        && current.oauth_credentials.is_none()
-    {
+    if body.warmup_enabled == Some(true) && current.oauth_credentials.is_none() {
         return Err(UpstreamError::BadRequest {
             error: "warmup_requires_oauth_credentials",
             detail: "complete OAuth before enabling warmup".to_owned(),
@@ -3058,485 +2396,911 @@ async fn update_upstream(
     }
     let storage = storage(&state)?;
     validate_warmup_plugin(storage, current.kind, body.warmup_dialect_plugin.as_ref()).await?;
-    let imported_oauth_bundle = match current.kind {
-        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth => {
-            if body.api_key_value.is_some() {
-                if current.kind == UpstreamKind::GeminiOauth {
-                    return Err(UpstreamError::BadRequest {
-                        error: "invalid_gemini_oauth_credential",
-                        detail: "Gemini OAuth accepts only oauth_tokens and project_id".to_owned(),
-                    });
-                }
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_api_key",
-                    detail: format!(
-                        "{} upstreams do not accept api_key_value",
-                        current.kind.as_str()
-                    ),
-                });
+
+    let mut vertex_check = None;
+    let mut oauth_tokens = None;
+    let api_key = match current.kind {
+        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
+            if !body.skip_preflight
+                && (body.project_id.is_some()
+                    || body.location.is_some()
+                    || body.api_version.is_some())
+                && let Some(config) = vertex.as_ref()
+            {
+                vertex_check =
+                    check_stored_vertex(&state, &current, config, current.base_url.as_ref())
+                        .await?;
             }
-            if body.workspace_id.is_some() || body.clear_workspace_id {
-                return Err(if current.kind == UpstreamKind::GeminiOauth {
-                    UpstreamError::BadRequest {
-                        error: "invalid_gemini_oauth_credential",
-                        detail: "Gemini OAuth accepts only oauth_tokens and project_id".to_owned(),
-                    }
-                } else {
-                    UpstreamError::NotApiKeyUpstream
-                });
+            PreparedApiKeyUpdate::default()
+        }
+        UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::XaiApiKey => {
+            if body.workspace_id.is_some() || body.clear_workspace_id || body.project_id.is_some() {
+                let existing_details = storage.get_api_key_details(current.id).await?;
+                prepare_api_key_update(
+                    &state,
+                    &current,
+                    ApiKeyUpdateRequest {
+                        api_key_value: None,
+                        workspace_id: body.workspace_id.as_deref(),
+                        clear_workspace_id: body.clear_workspace_id,
+                        project_id: body.project_id.as_deref(),
+                        existing_details: existing_details.as_ref(),
+                        base_url: current.base_url.as_ref(),
+                        skip_preflight: body.skip_preflight,
+                    },
+                )
+                .await?
+            } else {
+                PreparedApiKeyUpdate::default()
             }
-            if body.oauth_token_bundle.is_some() {
-                prepare_imported_oauth_bundle(
-                    current.kind,
-                    body.oauth_token_bundle
-                        .as_ref()
-                        .map(|bundle| bundle.0.clone()),
-                    body.project_id.as_deref(),
-                    cc_lb_clock::unix_secs(state.clock.now()),
-                )?
-            } else if current.kind != UpstreamKind::GeminiOauth {
-                if body.project_id.is_some() {
+        }
+        _ => {
+            if let Some(project_id) = body.project_id.as_deref() {
+                if current.kind != UpstreamKind::GeminiOauth {
                     return Err(UpstreamError::BadRequest {
                         error: "unexpected_project_id",
                         detail: format!("{} does not accept project_id", current.kind.as_str()),
                     });
                 }
-                None
-            } else if let Some(raw_project_id) = body.project_id.as_deref() {
-                let project_id = raw_project_id.trim();
+                let project_id = project_id.trim();
                 if project_id.is_empty() {
                     return Err(UpstreamError::BadRequest {
                         error: "missing_project_id",
                         detail: "Gemini OAuth project_id must be non-empty".to_owned(),
                     });
                 }
-                let mut bundle = current
-                    .oauth_credentials
-                    .as_ref()
-                    .ok_or(UpstreamError::CredentialDecrypt)?
-                    .decrypt(&state.aead, current.id.as_bytes())
-                    .map_err(|_| UpstreamError::CredentialDecrypt)?;
+                let mut bundle = decrypt_oauth_bundle(&state, &current)?;
                 bundle.project_id = Some(project_id.to_owned());
-                Some(bundle)
-            } else {
-                None
+                oauth_tokens = Some(encrypt_oauth_tokens(&state, current.id, &bundle)?);
             }
-        }
-        _ => {
-            if body.oauth_token_bundle.is_some() {
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_oauth_tokens",
-                    detail:
-                        "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
-                            .to_owned(),
-                });
-            }
-            if body.project_id.is_some()
-                && !matches!(
-                    current.kind,
-                    UpstreamKind::OpenaiApiKey | UpstreamKind::GeminiApiKey
-                )
-            {
-                return Err(UpstreamError::BadRequest {
-                    error: "unexpected_project_id",
-                    detail: "project_id is supported only for OpenAI and Gemini upstreams"
-                        .to_owned(),
-                });
-            }
-            None
+            PreparedApiKeyUpdate::default()
         }
     };
-    if let Some(bundle) = imported_oauth_bundle {
-        let mut fields_changed = changed_fields(&body);
-        if body.oauth_token_bundle.is_some() {
-            fields_changed.push("oauth_tokens");
-        }
-        if current.kind == UpstreamKind::GeminiOauth
-            && (body.project_id.is_some() || body.oauth_token_bundle.is_some())
-            && !fields_changed.contains(&"project_id")
-        {
-            fields_changed.push("project_id");
-        }
-        let target_base_url = if body.clear_base_url {
-            None
-        } else {
-            body.base_url.clone().or_else(|| current.base_url.clone())
-        };
-        let target_base_url = if matches!(
-            current.kind,
-            UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-        ) {
-            normalize_vertex_base_url(target_base_url)
-        } else {
-            target_base_url
-        };
-        let base_url_written = body.base_url.is_some() || body.clear_base_url;
-        let (old_host, new_host) = if base_url_written {
-            (
-                current.base_url.as_ref().map(audit_host),
-                target_base_url.as_ref().map(audit_host),
-            )
-        } else {
-            (None, None)
-        };
-        let encrypted = AeadEncryptedField::<OAuthTokenBundle>::encrypt(
-            &state.aead,
-            &bundle,
-            current.id.as_bytes(),
-        )
-        .map_err(|_| UpstreamError::CredentialDecrypt)?;
-        let updated = match UpstreamStore::update(
-            storage,
-            current.id,
-            expected_revision,
-            UpstreamUpdate {
-                name: body.name,
-                base_url: if body.clear_base_url {
-                    Some(None)
-                } else {
-                    body.base_url.map(Some)
-                },
-                api_key_ciphertext: None,
-                oauth_tokens: Some(OAuthTokensCreate {
-                    tokens: encrypted,
-                    never_refresh: bundle.never_refresh,
-                }),
-                oauth_token_generation: None,
-                enabled: body.enabled,
-                warmup_enabled: body.warmup_enabled,
-                warmup_dialect_plugin: body.warmup_dialect_plugin,
-                workspace_id: None,
-                vertex: None,
-                vertex_credential_type: None,
-                vertex_quota_project_id: None,
-                api_key_access: None,
-                reset_api_key_poll_state: false,
-            },
-        )
-        .await
-        {
-            Ok(updated) => updated,
-            Err(StorageError::Conflict { message }) => {
-                return stale_or_conflict(&state, &id, expected_revision, message).await;
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let payload = AuditPayload::UpstreamUpdate {
-            upstream_id: updated.id.to_string(),
-            fields_changed,
-            key_hint: None,
-            verdict: None,
-            remediation: Vec::new(),
-            old_host,
-            new_host,
-        };
-        let mut response = respond_with_etag(&updated, None);
-        add_dynamic_rebind_headers(&mut response, &state).await;
-        let post_commit_tracker = state.post_commit_tracker.clone();
-        complete_after_commit(&post_commit_tracker, async move {
-            if let Err(error) = super::oauth::seed_oauth_bootstrap_tasks(&state, &updated).await {
-                super::oauth::rebuild_after_committed_failure(
-                    &state,
-                    "oauth import scheduler seeding",
-                )
-                .await;
-                return Err(UpstreamError::from(error));
-            }
-            audit_upstream_action(
-                &state,
-                &identity,
-                &payload,
-                &format!("/admin/v1/upstreams/{}", updated.id),
-                Some(&updated.name),
-                StatusCode::OK,
-            )
-            .await?;
-            Ok(response)
-        })
-        .await?
+
+    let fields_changed = changed_fields(&body);
+    write_upstream(
+        state,
+        identity,
+        current,
+        UpstreamUpdate {
+            name: body.name,
+            enabled: body.enabled,
+            oauth_tokens,
+            warmup_enabled: body.warmup_enabled,
+            warmup_dialect_plugin: body.warmup_dialect_plugin,
+            workspace_id: api_key.workspace_id,
+            vertex: vertex.map(Some),
+            api_key_access: vertex_check.map(|check| check.access),
+            reset_api_key_poll_state: api_key.reset_poll_state,
+            ..UpstreamUpdate::default()
+        },
+        fields_changed,
+        api_key.check,
+        "",
+    )
+    .await
+}
+
+async fn put_upstream_destination(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(identity): Extension<AdminIdentity>,
+    body: Result<Json<PutDestinationBody>, JsonRejection>,
+) -> Response {
+    let result = match body {
+        Ok(Json(body)) => update_upstream_destination(state, &id, &headers, identity, body).await,
+        Err(rejection) => return credential_body_error(rejection, "invalid_destination_request"),
+    };
+    no_store(result.into_response())
+}
+
+async fn update_upstream_destination(
+    state: AdminState,
+    id: &str,
+    headers: &HeaderMap,
+    identity: AdminIdentity,
+    body: PutDestinationBody,
+) -> Result<Response, UpstreamError> {
+    let current = upstream_for_write(&state, id, headers).await?;
+    let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?
+        .ok_or_else(|| UpstreamError::InvalidInput {
+            field: "base_url".to_owned(),
+            reason: "provide base_url or clear_base_url: true".to_owned(),
+        })?;
+    let mut reset_api_key_poll_state = false;
+    let check = if base_url == current.base_url {
+        None
     } else {
-        let target_base_url = if body.clear_base_url {
-            None
-        } else {
-            body.base_url.clone().or_else(|| current.base_url.clone())
-        };
-        let target_base_url = if matches!(
-            current.kind,
-            UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential
-        ) {
-            normalize_vertex_base_url(target_base_url)
-        } else {
-            target_base_url
-        };
-        let api_key = match current.kind {
-            UpstreamKind::VertexApiKey => {
-                if body.workspace_id.is_some() || body.clear_workspace_id {
-                    return Err(UpstreamError::InvalidInput {
-                        field: "workspace_id".to_owned(),
-                        reason: "workspace_id is not supported for Vertex".to_owned(),
-                    });
-                }
-                let new_key = body
-                    .api_key_value
-                    .as_deref()
-                    .map(|raw| {
-                        let key = super::api_key::preflight::normalize_key_input(Some(raw))?;
-                        super::api_key::preflight::gate_key(&key)?;
-                        Ok::<_, UpstreamError>(key)
-                    })
-                    .transpose()?;
-                let check = if body.skip_preflight {
-                    new_key.as_ref().map(|key| {
-                        KeyCheck::unverified(
-                            key,
-                            None,
-                            current.kind,
-                            body.project_id.as_deref(),
-                            cc_lb_clock::unix_secs(state.clock.now()),
-                        )
-                    })
-                } else {
-                    vertex_key_check
-                };
-                PreparedApiKeyUpdate {
-                    new_key,
-                    check,
-                    workspace_id: None,
-                    reset_poll_state: body.api_key_value.is_some(),
-                }
+        match current.kind {
+            UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
+                let config = vertex_config_for_write(&current)?;
+                let check =
+                    check_stored_vertex(&state, &current, config, base_url.as_ref()).await?;
+                reset_api_key_poll_state = check.is_some();
+                check
             }
             UpstreamKind::AnthropicApiKey
             | UpstreamKind::OpenaiApiKey
             | UpstreamKind::GeminiApiKey
             | UpstreamKind::XaiApiKey => {
-                if current.kind == UpstreamKind::AnthropicApiKey && body.project_id.is_some() {
-                    return Err(UpstreamError::BadRequest {
-                        error: "unexpected_oauth_tokens",
-                        detail:
-                            "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
-                                .to_owned(),
-                    });
-                }
-                let existing_details = match storage.get_api_key_details(current.id).await {
-                    Ok(details) => details,
-                    Err(error) => {
-                        tracing::warn!(
-                            upstream_id = %current.id,
-                            ?error,
-                            "admin upstream update proceeds without api-key details after a failed read"
-                        );
-                        None
-                    }
-                };
-                prepare_api_key_update(
+                let existing_details = storage(&state)?.get_api_key_details(current.id).await?;
+                let prepared = prepare_api_key_update(
                     &state,
                     &current,
                     ApiKeyUpdateRequest {
-                        api_key_value: body.api_key_value.as_deref(),
-                        workspace_id: body.workspace_id.as_deref(),
-                        clear_workspace_id: body.clear_workspace_id,
-                        project_id: body.project_id.as_deref(),
+                        api_key_value: None,
+                        workspace_id: None,
+                        clear_workspace_id: false,
+                        project_id: None,
                         existing_details: existing_details.as_ref(),
-                        base_url: target_base_url.as_ref(),
-                        skip_preflight: body.skip_preflight,
+                        base_url: base_url.as_ref(),
+                        skip_preflight: false,
                     },
                 )
-                .await?
+                .await?;
+                reset_api_key_poll_state = prepared.reset_poll_state;
+                prepared.check
             }
-            UpstreamKind::AnthropicOauth => {
-                if body.api_key_value.is_some() {
-                    return Err(UpstreamError::BadRequest {
-                        error: "unexpected_api_key",
-                        detail: format!(
-                            "{} upstreams do not accept api_key_value",
-                            current.kind.as_str()
-                        ),
-                    });
+            UpstreamKind::AnthropicOauth
+            | UpstreamKind::OpenaiOauth
+            | UpstreamKind::GeminiOauth
+            | UpstreamKind::XaiOauth => {
+                if current.oauth_credentials.is_some() {
+                    let bundle = decrypt_oauth_bundle(&state, &current)?;
+                    probe_oauth_destination(&state, current.kind, base_url.as_ref(), &bundle)
+                        .await?;
                 }
-                if body.workspace_id.is_some() || body.clear_workspace_id {
-                    return Err(UpstreamError::NotApiKeyUpstream);
-                }
-                Default::default()
+                None
             }
-            UpstreamKind::OpenaiOauth | UpstreamKind::XaiOauth => {
-                if body.api_key_value.is_some() {
-                    return Err(UpstreamError::BadRequest {
-                        error: "unexpected_api_key",
-                        detail: format!(
-                            "{} upstreams do not accept api_key_value",
-                            current.kind.as_str()
-                        ),
-                    });
-                }
-                if body.workspace_id.is_some() || body.clear_workspace_id {
-                    return Err(UpstreamError::NotApiKeyUpstream);
-                }
-                Default::default()
-            }
-            UpstreamKind::GeminiOauth => {
-                if body.api_key_value.is_some() || body.workspace_id.is_some() {
-                    return Err(UpstreamError::BadRequest {
-                        error: "invalid_gemini_oauth_credential",
-                        detail: "Gemini OAuth accepts only oauth_tokens and project_id".to_owned(),
-                    });
-                }
-                Default::default()
-            }
-            UpstreamKind::VertexCredential => Default::default(),
-        };
-
-        let mut fields_changed = changed_fields(&body);
-        if api_key.workspace_id.is_some() && !fields_changed.contains(&"workspace_id") {
-            fields_changed.push("workspace_id");
         }
-        let replacement_ciphertext = vertex_replacement
-            .as_ref()
-            .map(|credential| {
-                let bytes =
-                    serde_json::to_vec(credential).map_err(|_| UpstreamError::BadRequest {
-                        error: "credential_parse_failed",
-                        detail: "invalid Google credential".to_owned(),
-                    })?;
-                state
-                    .aead
-                    .encrypt(&bytes, &vertex_credential_aad(&current.id.to_string()))
-                    .map_err(|error| UpstreamError::BadRequest {
-                        error: "credential_encryption_failed",
-                        detail: error.to_string(),
-                    })
-            })
-            .transpose()?;
-        let api_key_ciphertext = if let Some(ciphertext) = replacement_ciphertext {
-            Some(ciphertext)
-        } else {
-            api_key
-                .new_key
-                .as_ref()
-                .map(|key| encrypt_plaintext_value(&state, key.as_str(), current.id.as_bytes()))
-                .transpose()?
-        };
-        let vertex_access_update = vertex_credential_access.take().or_else(|| {
-            vertex_replacement.as_ref().map(|credential| {
-                let project_id = vertex_update
-                    .as_ref()
-                    .and_then(|config| match &config.target {
-                        VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
-                        VertexTarget::Express => None,
-                    });
-                vertex_access(
-                    false,
-                    credential.principal_hint().to_owned(),
+    };
+    write_upstream(
+        state,
+        identity,
+        current,
+        UpstreamUpdate {
+            base_url: Some(base_url),
+            reset_api_key_poll_state,
+            ..UpstreamUpdate::default()
+        },
+        Vec::new(),
+        check,
+        "/destination",
+    )
+    .await
+}
+
+fn vertex_config_for_write(
+    current: &UpstreamRecord,
+) -> Result<&VertexUpstreamConfig, UpstreamError> {
+    current
+        .vertex
+        .as_ref()
+        .ok_or_else(|| UpstreamError::BadRequest {
+            error: "invalid_vertex_config",
+            detail: "Vertex upstream is missing its configuration".to_owned(),
+        })
+}
+
+async fn check_stored_vertex(
+    state: &AdminState,
+    current: &UpstreamRecord,
+    config: &VertexUpstreamConfig,
+    base_url: Option<&Url>,
+) -> Result<Option<KeyCheck>, UpstreamError> {
+    let Some(ciphertext) = current.api_key_ciphertext.as_deref() else {
+        return Ok(None);
+    };
+    let check = if current.kind == UpstreamKind::VertexApiKey {
+        let bytes = state
+            .aead
+            .decrypt(ciphertext, current.id.as_bytes())
+            .map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?;
+        let key = String::from_utf8(bytes).map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?;
+        check_vertex_api_key(state, config, base_url, &normalize_key_input(Some(&key))?).await?
+    } else {
+        let bytes = state
+            .aead
+            .decrypt(ciphertext, &vertex_credential_aad(&current.id.to_string()))
+            .map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?;
+        let credential =
+            parse_credential(&bytes).map_err(|_| UpstreamError::ApiKeyCredentialDecrypt)?;
+        require_vertex_probe_ok(
+            vertex_credential_preflight(state, config, base_url, &credential).await?,
+        )?
+    };
+    Ok(Some(check))
+}
+
+async fn put_upstream_api_key(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(identity): Extension<AdminIdentity>,
+    Json(body): Json<PutApiKeyBody>,
+) -> Response {
+    let result = install_upstream_api_key(state, &id, &headers, identity, body).await;
+    no_store(result.into_response())
+}
+
+async fn install_upstream_api_key(
+    state: AdminState,
+    id: &str,
+    headers: &HeaderMap,
+    identity: AdminIdentity,
+    body: PutApiKeyBody,
+) -> Result<Response, UpstreamError> {
+    let current = upstream_for_write(&state, id, headers).await?;
+    let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
+    let target = base_url.as_ref().unwrap_or(&current.base_url).as_ref();
+    validate_workspace_fields(
+        current.kind,
+        body.workspace_id.as_deref(),
+        body.clear_workspace_id,
+    )?;
+    let api_key = match current.kind {
+        UpstreamKind::VertexApiKey => {
+            let config = vertex_config_for_write(&current)?;
+            if body.api_key_value.trim_start().starts_with(['{', '[']) {
+                return Err(UpstreamError::InvalidInput {
+                    field: "api_key_value".to_owned(),
+                    reason: "Vertex API-key value must not be credential JSON".to_owned(),
+                });
+            }
+            let key = normalize_key_input(Some(&body.api_key_value))?;
+            gate_key(&key)?;
+            let check = if body.skip_preflight {
+                let project_id = match &config.target {
+                    VertexTarget::Express => None,
+                    VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
+                };
+                KeyCheck::unverified(
+                    Some(&key),
+                    None,
+                    current.kind,
                     project_id,
-                    None,
                     cc_lb_clock::unix_secs(state.clock.now()),
-                    vec![RemediationCode::ProbeUnreachable],
-                    None,
                 )
-            })
-        });
-        let base_url_written = body.base_url.is_some() || body.clear_base_url;
-        let (old_host, new_host) = if base_url_written {
-            (
-                current.base_url.as_ref().map(audit_host),
-                target_base_url.as_ref().map(audit_host),
-            )
-        } else {
-            (None, None)
-        };
-        let check = api_key.check;
-        let result = UpstreamStore::update(
-            storage,
-            current.id,
-            expected_revision,
-            UpstreamUpdate {
-                name: body.name,
-                base_url: if body.clear_base_url {
-                    Some(None)
-                } else if body.base_url.is_some() {
-                    Some(target_base_url.clone())
-                } else {
-                    None
+            } else {
+                check_vertex_api_key(&state, config, target, &key).await?
+            };
+            PreparedApiKeyUpdate {
+                new_key: Some(key),
+                workspace_id: None,
+                check: Some(check),
+                reset_poll_state: true,
+            }
+        }
+        UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::XaiApiKey => {
+            let existing_details = storage(&state)?.get_api_key_details(current.id).await?;
+            prepare_api_key_update(
+                &state,
+                &current,
+                ApiKeyUpdateRequest {
+                    api_key_value: Some(&body.api_key_value),
+                    workspace_id: body.workspace_id.as_deref(),
+                    clear_workspace_id: body.clear_workspace_id,
+                    project_id: None,
+                    existing_details: existing_details.as_ref(),
+                    base_url: target,
+                    skip_preflight: body.skip_preflight,
                 },
-                api_key_ciphertext,
-                oauth_tokens: None,
-                oauth_token_generation: None,
-                enabled: body.enabled,
-                warmup_enabled: body.warmup_enabled,
-                warmup_dialect_plugin: body.warmup_dialect_plugin,
-                workspace_id: api_key.workspace_id,
-                vertex: vertex_update.map(Some),
-                vertex_credential_type: vertex_replacement
-                    .as_ref()
-                    .map(|credential| Some(credential.credential_type())),
-                vertex_quota_project_id: vertex_replacement
-                    .as_ref()
-                    .map(|credential| credential.quota_project_id().map(ToOwned::to_owned)),
-                api_key_access: vertex_access_update
-                    .or_else(|| check.as_ref().map(|check| check.access.clone())),
-                reset_api_key_poll_state: api_key.reset_poll_state,
-            },
+            )
+            .await?
+        }
+        _ => return Err(UpstreamError::NotApiKeyUpstream),
+    };
+    let api_key_ciphertext = api_key
+        .new_key
+        .as_ref()
+        .map(|key| encrypt_plaintext_value(&state, key.as_str(), current.id.as_bytes()))
+        .transpose()?;
+    write_upstream(
+        state,
+        identity,
+        current,
+        UpstreamUpdate {
+            base_url,
+            api_key_ciphertext,
+            workspace_id: api_key.workspace_id,
+            reset_api_key_poll_state: api_key.reset_poll_state,
+            ..UpstreamUpdate::default()
+        },
+        vec!["api_key_ciphertext"],
+        api_key.check,
+        "/api-key",
+    )
+    .await
+}
+
+async fn put_upstream_google_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(identity): Extension<AdminIdentity>,
+    body: Result<Json<PutGoogleCredentialBody>, JsonRejection>,
+) -> Response {
+    let result = match body {
+        Ok(Json(body)) => {
+            install_upstream_google_credential(state, &id, &headers, identity, body).await
+        }
+        Err(rejection) => {
+            return credential_body_error(rejection, "invalid_google_credential_request");
+        }
+    };
+    no_store(result.into_response())
+}
+
+async fn install_upstream_google_credential(
+    state: AdminState,
+    id: &str,
+    headers: &HeaderMap,
+    identity: AdminIdentity,
+    body: PutGoogleCredentialBody,
+) -> Result<Response, UpstreamError> {
+    let current = upstream_for_write(&state, id, headers).await?;
+    if current.kind != UpstreamKind::VertexCredential {
+        return Err(UpstreamError::BadRequest {
+            error: "not_vertex_credential_upstream",
+            detail: "Only Vertex credential upstreams accept Google credentials".to_owned(),
+        });
+    }
+    let credential = parse_credential(body.google_credential.as_bytes()).map_err(|error| {
+        UpstreamError::InvalidInput {
+            field: "google_credential".to_owned(),
+            reason: error.code().to_owned(),
+        }
+    })?;
+    if credential.credential_type() != body.vertex_credential_type {
+        return Err(UpstreamError::InvalidInput {
+            field: "vertex_credential_type".to_owned(),
+            reason: "Must match the supplied Google credential type".to_owned(),
+        });
+    }
+    let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
+    let target = base_url.as_ref().unwrap_or(&current.base_url).as_ref();
+    let config = vertex_config_for_write(&current)?;
+    let check = if body.skip_preflight {
+        let project_id = match &config.target {
+            VertexTarget::Regional { project_id, .. } => Some(project_id.as_ref()),
+            VertexTarget::Express => None,
+        };
+        KeyCheck::unverified(
+            None,
+            None,
+            current.kind,
+            project_id,
+            cc_lb_clock::unix_secs(state.clock.now()),
         )
-        .await;
-        match result {
-            Ok(updated) => {
-                let storage = storage_arc(&state)?;
-                let post_commit_tracker = state.post_commit_tracker.clone();
-                complete_after_commit(&post_commit_tracker, async move {
-                    if let Err(error) = seed_warmup_if_toggled(&state, &current, &updated).await {
-                        // The update is committed even though seeding failed;
-                        // keep routing in step before returning the seed error.
-                        if let Err(rebuild_error) =
-                            super::apply_dynamic_view_after_mutation(&state).await
-                        {
-                            tracing::error!(
-                                error = %rebuild_error,
-                                "admin v1 dynamic view rebind deferred after warmup seeding failure"
-                            );
-                        }
-                        return Err(error);
-                    }
-                    let payload = AuditPayload::UpstreamUpdate {
-                        upstream_id: updated.id.to_string(),
-                        fields_changed,
-                        key_hint: check.as_ref().and_then(KeyCheck::key_hint),
-                        verdict: check.as_ref().and_then(KeyCheck::verdict_label),
-                        remediation: check
-                            .as_ref()
-                            .map(KeyCheck::remediation_labels)
-                            .unwrap_or_default(),
-                        old_host,
-                        new_host,
-                    };
-                    let route = format!("/admin/v1/upstreams/{}", updated.id);
-                    if let Err(error) = audit_upstream_action(
-                        &state,
-                        &identity,
-                        &payload,
-                        &route,
-                        Some(&updated.name),
-                        StatusCode::OK,
-                    )
-                    .await
-                    {
-                        rebuild_after_audit_failure(&state).await;
-                        return Err(error);
-                    }
-                    if let Some(checked_at) = check.as_ref().and_then(KeyCheck::usage_reported_at) {
-                        enqueue_usage_poll(&state, updated.id, updated.revision, checked_at).await;
-                    }
-                    let details = api_key_details_after_commit(storage.as_ref(), &updated).await;
-                    let mut response = respond_with_etag(&updated, details.as_ref());
-                    add_dynamic_rebind_headers(&mut response, &state).await;
-                    Ok(key_handling_response(&updated, response))
-                })
-                .await?
+    } else {
+        require_vertex_probe_ok(
+            vertex_credential_preflight(&state, config, target, &credential).await?,
+        )?
+    };
+    let bytes = serde_json::to_vec(&credential).map_err(|_| UpstreamError::BadRequest {
+        error: "credential_parse_failed",
+        detail: "invalid Google credential".to_owned(),
+    })?;
+    let ciphertext = state
+        .aead
+        .encrypt(&bytes, &vertex_credential_aad(&current.id.to_string()))
+        .map_err(|error| UpstreamError::BadRequest {
+            error: "credential_encryption_failed",
+            detail: error.to_string(),
+        })?;
+    let mut fields_changed = vec!["google_credential"];
+    if current.vertex_credential_type != Some(body.vertex_credential_type) {
+        fields_changed.push("vertex_credential_type");
+    }
+    write_upstream(
+        state,
+        identity,
+        current,
+        UpstreamUpdate {
+            base_url,
+            api_key_ciphertext: Some(ciphertext),
+            vertex_credential_type: Some(Some(body.vertex_credential_type)),
+            vertex_quota_project_id: Some(credential.quota_project_id().map(str::to_owned)),
+            reset_api_key_poll_state: true,
+            ..UpstreamUpdate::default()
+        },
+        fields_changed,
+        Some(check),
+        "/google-credential",
+    )
+    .await
+}
+
+async fn put_upstream_oauth_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(identity): Extension<AdminIdentity>,
+    body: Result<Json<PutOAuthCredentialBody>, JsonRejection>,
+) -> Response {
+    let result = match body {
+        Ok(Json(body)) => {
+            install_upstream_oauth_credential(state, &id, &headers, identity, body).await
+        }
+        Err(rejection) => {
+            return credential_body_error(rejection, "invalid_oauth_credential_request");
+        }
+    };
+    no_store(result.into_response())
+}
+
+fn credential_body_error(rejection: JsonRejection, error: &'static str) -> Response {
+    let status = match rejection.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        other => other,
+    };
+    no_store((status, Json(json!({"error": error}))).into_response())
+}
+
+async fn install_upstream_oauth_credential(
+    state: AdminState,
+    id: &str,
+    headers: &HeaderMap,
+    identity: AdminIdentity,
+    mut body: PutOAuthCredentialBody,
+) -> Result<Response, UpstreamError> {
+    let current = upstream_for_write(&state, id, headers).await?;
+    prepare_imported_oauth_bundle(
+        current.kind,
+        &mut body.oauth_tokens,
+        body.project_id.as_deref(),
+        cc_lb_clock::unix_secs(state.clock.now()),
+    )?;
+    let base_url = destination_update(current.kind, body.base_url.as_deref(), body.clear_base_url)?;
+    if let Some(target) = base_url.as_ref() {
+        probe_oauth_destination(&state, current.kind, target.as_ref(), &body.oauth_tokens).await?;
+    }
+    let oauth_tokens = encrypt_oauth_tokens(&state, current.id, &body.oauth_tokens)?;
+    drop(body);
+    let mut fields_changed = vec!["oauth_tokens"];
+    if current.kind == UpstreamKind::GeminiOauth {
+        fields_changed.push("project_id");
+    }
+    write_upstream(
+        state,
+        identity,
+        current,
+        UpstreamUpdate {
+            base_url,
+            oauth_tokens: Some(oauth_tokens),
+            ..UpstreamUpdate::default()
+        },
+        fields_changed,
+        None,
+        "/oauth-credential",
+    )
+    .await
+}
+
+/// Check the proposed request destination with a read-only catalog call. The
+/// probe client does not follow redirects, refresh the token, or write status.
+async fn probe_oauth_destination(
+    state: &AdminState,
+    kind: UpstreamKind,
+    base_url: Option<&Url>,
+    bundle: &OAuthTokenBundle,
+) -> Result<(), UpstreamError> {
+    if bundle.expires_at_unix_secs <= cc_lb_clock::unix_secs(state.clock.now()) {
+        return Err(UpstreamError::StaleOAuthCredential);
+    }
+    let (method, mut url, body) = if kind == UpstreamKind::GeminiOauth {
+        let (profile, default) = match bundle.oauth_profile {
+            cc_lb_aead::GeminiOAuthProfile::GeminiCli => (
+                GeminiOAuthProfile::GeminiCli,
+                state
+                    .config
+                    .oauth
+                    .gemini
+                    .as_ref()
+                    .map(|config| &config.code_assist_url),
+            ),
+            cc_lb_aead::GeminiOAuthProfile::Antigravity => (
+                GeminiOAuthProfile::Antigravity,
+                state
+                    .config
+                    .oauth
+                    .antigravity
+                    .as_ref()
+                    .map(|config| &config.code_assist_url),
+            ),
+        };
+        let target = resolve_gemini_oauth_target(
+            profile,
+            base_url,
+            None,
+            default,
+            GeminiOAuthOperation::FetchAvailableModels,
+        )
+        .map_err(|_| invalid_warmup_state("invalid Gemini OAuth catalog URL"))?;
+        (
+            Method::POST,
+            target.into_endpoint(),
+            bytes::Bytes::from(json!({"project": bundle.project_id}).to_string()),
+        )
+    } else {
+        let mut url = match base_url {
+            Some(url) => url.clone(),
+            None => cc_lb_providers::builtin_provider_registry()
+                .auth_kind_for_upstream_kind(kind)
+                .ok_or(UpstreamError::NotOauthUpstream)?
+                .default_base_url_parsed()
+                .map_err(|_| invalid_warmup_state("invalid default OAuth destination"))?,
+        };
+        match kind {
+            UpstreamKind::OpenaiOauth => {
+                let path = format!("{}/models", url.path().trim_end_matches('/'));
+                url.set_path(&path);
             }
-            Err(StorageError::Conflict { message }) => {
-                stale_or_conflict(&state, &id, expected_revision, message).await
+            UpstreamKind::AnthropicOauth | UpstreamKind::XaiOauth => url.set_path("/v1/models"),
+            _ => return Err(UpstreamError::NotOauthUpstream),
+        }
+        url.set_query(None);
+        (Method::GET, url, bytes::Bytes::new())
+    };
+    url.set_fragment(None);
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .header(
+            header::AUTHORIZATION,
+            format!("Bearer {}", bundle.access_token),
+        )
+        .header(header::ACCEPT, "application/json");
+    match kind {
+        UpstreamKind::AnthropicOauth => {
+            request = request
+                .header("anthropic-version", "2023-06-01")
+                .header("anthropic-beta", "oauth-2025-04-20");
+        }
+        UpstreamKind::OpenaiOauth => {
+            if !url.query_pairs().any(|(key, _)| key == "client_version") {
+                url.query_pairs_mut()
+                    .append_pair("client_version", "0.171.0");
             }
-            Err(error) => Err(error.into()),
+            if let Some(account_id) = bundle.account_id.as_deref() {
+                request = request.header("chatgpt-account-id", account_id);
+            }
+        }
+        UpstreamKind::GeminiOauth => {
+            request = request.header(header::CONTENT_TYPE, "application/json");
+            if bundle.oauth_profile == cc_lb_aead::GeminiOAuthProfile::Antigravity {
+                request = request.header(
+                    header::USER_AGENT,
+                    state
+                        .config
+                        .oauth
+                        .antigravity
+                        .as_ref()
+                        .map(|config| config.user_agent.as_str())
+                        .unwrap_or(cc_lb_oauth_protocol::ANTIGRAVITY_OAUTH_USER_AGENT),
+                );
+            }
+        }
+        UpstreamKind::XaiOauth => {
+            request = request.header("x-grok-client-version", XAI_GROK_CLIENT_VERSION);
+        }
+        _ => return Err(UpstreamError::NotOauthUpstream),
+    }
+    let request = request
+        .uri(url.as_str())
+        .body(Full::new(body))
+        .map_err(|_| UpstreamError::BadRequest {
+            error: "invalid_oauth_probe",
+            detail:
+                "The destination or OAuth credential cannot be used to build a provider request"
+                    .to_owned(),
+        })?;
+    let response = tokio::time::timeout(
+        state.anthropic_org_api.limits().per_probe,
+        state.anthropic_org_api.http().request(request),
+    )
+    .await
+    .map_err(|_| UpstreamError::ProviderTimeout)?
+    .map_err(|_| UpstreamError::ProviderUnreachable {
+        detail: "Could not contact the credential destination".to_owned(),
+    })?;
+    if !response.status().is_success() {
+        return Err(UpstreamError::ProviderError {
+            status: response.status().as_u16(),
+        });
+    }
+    Ok(())
+}
+
+fn prepare_imported_oauth_bundle(
+    kind: UpstreamKind,
+    bundle: &mut OAuthTokenBundle,
+    project_id: Option<&str>,
+    now: u64,
+) -> Result<(), UpstreamError> {
+    if !matches!(
+        kind,
+        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+    ) {
+        return Err(UpstreamError::BadRequest {
+            error: "unexpected_oauth_tokens",
+            detail: "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
+                .to_owned(),
+        });
+    }
+    if bundle.access_token.trim().is_empty() {
+        return Err(UpstreamError::BadRequest {
+            error: "invalid_oauth_tokens",
+            detail: "access_token must be non-empty".to_owned(),
+        });
+    }
+    if kind == UpstreamKind::XaiOauth && bundle.refresh_token.is_empty() {
+        bundle.never_refresh = true;
+    }
+    if bundle.never_refresh {
+        if !bundle.refresh_token.is_empty() || bundle.refresh_token_expires_at_unix_secs.is_some() {
+            return Err(UpstreamError::BadRequest {
+                error: "invalid_oauth_tokens",
+                detail: "access-only OAuth imports must not include a refresh token or refresh-token expiry"
+                    .to_owned(),
+            });
+        }
+    } else {
+        if bundle.refresh_token.trim().is_empty() {
+            return Err(UpstreamError::BadRequest {
+                error: "invalid_oauth_tokens",
+                detail: "refresh_token must be non-empty".to_owned(),
+            });
+        }
+        if bundle
+            .refresh_token_expires_at_unix_secs
+            .is_some_and(|deadline| deadline <= now)
+        {
+            return Err(UpstreamError::BadRequest {
+                error: "refresh_token_expired",
+                detail: "refresh_token_expires_at_unix_secs must be in the future".to_owned(),
+            });
         }
     }
+
+    if kind == UpstreamKind::GeminiOauth {
+        let missing_project_id = || UpstreamError::BadRequest {
+            error: "missing_project_id",
+            detail: "Gemini OAuth requires a non-empty project_id".to_owned(),
+        };
+        let request = project_id.map(str::trim);
+        let from_bundle = bundle.project_id.as_deref().map(str::trim);
+        if request == Some("") || from_bundle == Some("") {
+            return Err(missing_project_id());
+        }
+        if let (Some(request), Some(from_bundle)) = (request, from_bundle)
+            && request != from_bundle
+        {
+            return Err(UpstreamError::BadRequest {
+                error: "project_id_mismatch",
+                detail: "request project_id does not match oauth_tokens.project_id".to_owned(),
+            });
+        }
+        let project_id = request.or(from_bundle).ok_or_else(missing_project_id)?;
+        if bundle.project_id.as_deref() != Some(project_id) {
+            bundle.project_id = Some(project_id.to_owned());
+        }
+    } else {
+        if project_id.is_some() || bundle.project_id.is_some() {
+            let provider = if kind == UpstreamKind::OpenaiOauth {
+                "OpenAI"
+            } else {
+                "xAI"
+            };
+            return Err(UpstreamError::BadRequest {
+                error: "unexpected_project_id",
+                detail: format!("{provider} OAuth does not accept project_id"),
+            });
+        }
+        if bundle
+            .account_id
+            .as_deref()
+            .is_none_or(|account_id| account_id.trim().is_empty())
+        {
+            bundle.account_id = if kind == UpstreamKind::OpenaiOauth {
+                account_id_from_access_token(&bundle.access_token)
+            } else {
+                cc_lb_oauth_protocol::xai_identity_from_token(&bundle.access_token).account_id
+            };
+        }
+    }
+    Ok(())
+}
+
+fn encrypt_oauth_tokens(
+    state: &AdminState,
+    id: Uuid,
+    bundle: &OAuthTokenBundle,
+) -> Result<OAuthTokensCreate, UpstreamError> {
+    let tokens =
+        AeadEncryptedField::<OAuthTokenBundle>::encrypt(&state.aead, bundle, id.as_bytes())
+            .map_err(|_| UpstreamError::CredentialDecrypt)?;
+    Ok(OAuthTokensCreate {
+        tokens,
+        never_refresh: bundle.never_refresh,
+    })
+}
+
+fn validate_workspace_fields(
+    kind: UpstreamKind,
+    workspace_id: Option<&str>,
+    clear_workspace_id: bool,
+) -> Result<(), UpstreamError> {
+    if workspace_id.is_some() && clear_workspace_id {
+        return Err(UpstreamError::InvalidInput {
+            field: "workspace_id".to_owned(),
+            reason: "provide either workspace_id or clear_workspace_id, not both".to_owned(),
+        });
+    }
+    if workspace_id.is_none() && !clear_workspace_id {
+        return Ok(());
+    }
+    match kind {
+        UpstreamKind::AnthropicApiKey
+        | UpstreamKind::OpenaiApiKey
+        | UpstreamKind::GeminiApiKey
+        | UpstreamKind::XaiApiKey => workspace_id.map_or(Ok(()), validate_workspace_input),
+        UpstreamKind::VertexApiKey | UpstreamKind::VertexCredential => {
+            Err(UpstreamError::InvalidInput {
+                field: "workspace_id".to_owned(),
+                reason: "workspace_id is not supported for Vertex".to_owned(),
+            })
+        }
+        _ => Err(UpstreamError::NotApiKeyUpstream),
+    }
+}
+
+async fn check_vertex_api_key(
+    state: &AdminState,
+    config: &VertexUpstreamConfig,
+    base_url: Option<&Url>,
+    key: &cc_lb_control::anthropic_api_key::NormalizedApiKey,
+) -> Result<KeyCheck, UpstreamError> {
+    require_vertex_probe_ok(vertex_api_key_preflight(state, config, base_url, key).await)
+}
+
+fn require_vertex_probe_ok(
+    outcome: cc_lb_control::anthropic_api_key::PreflightOutcome,
+) -> Result<KeyCheck, UpstreamError> {
+    if outcome.wire.verdict != cc_lb_control::anthropic_api_key::PreflightVerdict::Ok {
+        let code = vertex_preflight_failure_code(&outcome);
+        return Err(UpstreamError::Remediation {
+            status: cc_lb_control::anthropic_api_key::http_status(code)
+                .unwrap_or(StatusCode::BAD_REQUEST),
+            code,
+            message: cc_lb_control::anthropic_api_key::operator_message(code).to_owned(),
+        });
+    }
+    Ok(KeyCheck::from_outcome(outcome, None))
+}
+
+async fn upstream_for_write(
+    state: &AdminState,
+    id: &str,
+    headers: &HeaderMap,
+) -> Result<UpstreamRecord, UpstreamError> {
+    let expected_revision = parse_if_match(headers)?;
+    let id = Uuid::parse_str(id).map_err(|_| UpstreamError::NotFound)?;
+    let current = UpstreamStore::get_by_id(storage(state)?, id)
+        .await?
+        .filter(|upstream| upstream.deleted_at_unix_secs.is_none())
+        .ok_or(UpstreamError::NotFound)?;
+    if current.revision != expected_revision {
+        return Err(UpstreamError::StaleRevision {
+            current_revision: current.revision,
+        });
+    }
+    Ok(current)
+}
+
+async fn write_upstream(
+    state: AdminState,
+    identity: AdminIdentity,
+    current: UpstreamRecord,
+    mut update: UpstreamUpdate,
+    mut fields_changed: Vec<&'static str>,
+    check: Option<KeyCheck>,
+    route_suffix: &'static str,
+) -> Result<Response, UpstreamError> {
+    let storage = storage_arc(&state)?;
+    let (old_host, new_host) = update.base_url.as_ref().map_or((None, None), |url| {
+        (
+            current.base_url.as_ref().map(audit_host),
+            url.as_ref().map(audit_host),
+        )
+    });
+    if update.base_url.is_some() {
+        fields_changed.push("base_url");
+    }
+    if update.workspace_id.is_some() {
+        fields_changed.push("workspace_id");
+    }
+    let payload = AuditPayload::UpstreamUpdate {
+        upstream_id: current.id.to_string(),
+        fields_changed,
+        key_hint: check.as_ref().and_then(KeyCheck::key_hint),
+        verdict: check.as_ref().and_then(KeyCheck::verdict_label),
+        remediation: check
+            .as_ref()
+            .map(KeyCheck::remediation_labels)
+            .unwrap_or_default(),
+        old_host,
+        new_host,
+    };
+    let checked_at = check.as_ref().and_then(KeyCheck::usage_reported_at);
+    if let Some(check) = check {
+        update.api_key_access = Some(check.access);
+    }
+    let oauth_changed = update.oauth_tokens.is_some();
+    let updated =
+        match UpstreamStore::update(storage.as_ref(), current.id, current.revision, update).await {
+            Ok(updated) => updated,
+            Err(StorageError::Conflict { message }) => {
+                return stale_or_conflict(
+                    &state,
+                    &current.id.to_string(),
+                    current.revision,
+                    message,
+                )
+                .await;
+            }
+            Err(error) => return Err(error.into()),
+        };
+
+    let post_commit_tracker = state.post_commit_tracker.clone();
+    complete_after_commit(&post_commit_tracker, async move {
+        if oauth_changed {
+            if let Err(error) = super::oauth::seed_oauth_bootstrap_tasks(&state, &updated).await {
+                super::oauth::rebuild_after_committed_failure(
+                    &state,
+                    "OAuth credential change seeding",
+                )
+                .await;
+                return Err(UpstreamError::from(error));
+            }
+        } else if let Err(error) = seed_warmup_if_toggled(&state, &current, &updated).await {
+            if let Err(rebuild_error) = super::apply_dynamic_view_after_mutation(&state).await {
+                tracing::error!(
+                    error = %rebuild_error,
+                    "admin v1 dynamic view rebind deferred after warmup seeding failure"
+                );
+            }
+            return Err(error);
+        }
+        let route = format!("/admin/v1/upstreams/{}{route_suffix}", updated.id);
+        if let Err(error) = audit_upstream_action(
+            &state,
+            &identity,
+            &payload,
+            &route,
+            Some(&updated.name),
+            StatusCode::OK,
+        )
+        .await
+        {
+            rebuild_after_audit_failure(&state).await;
+            return Err(error);
+        }
+        if let Some(checked_at) = checked_at {
+            enqueue_usage_poll(&state, updated.id, updated.revision, checked_at).await;
+        }
+        let details = api_key_details_after_commit(storage.as_ref(), &updated).await;
+        let mut response = respond_with_etag(&updated, details.as_ref());
+        add_dynamic_rebind_headers(&mut response, &state).await;
+        Ok(key_handling_response(&updated, response))
+    })
+    .await?
 }
 
 /// Create and update answers for an API-key upstream follow a key check, so
@@ -3971,11 +3735,12 @@ fn upstream_response(
     details: Option<&UpstreamApiKeyDetailsRecord>,
 ) -> UpstreamResponse {
     let api_key_access = api_key_access_response(record, details);
-    let key_hint = api_key_access
-        .as_ref()
-        .and(details)
-        .map(|details| details.key_hint.clone())
-        .filter(|hint| !hint.is_empty());
+    let key_hint = (record.kind != UpstreamKind::VertexCredential)
+        .then_some(api_key_access.as_ref().and(details))
+        .flatten()
+        .map(|details| details.key_hint.as_str())
+        .filter(|hint| !hint.is_empty())
+        .map(str::to_owned);
     let vertex = record.vertex.as_ref().map(|config| {
         let (project_id, location, express) = match &config.target {
             VertexTarget::Express => (None, None, true),
@@ -3994,9 +3759,6 @@ fn upstream_response(
             api_version: Some(config.api_version),
             express,
             credential_type: record.vertex_credential_type,
-            principal_hint: details
-                .map(|details| details.key_hint.clone())
-                .filter(|hint| !hint.is_empty()),
             quota_project_id: record.vertex_quota_project_id.clone(),
         }
     });
@@ -4007,7 +3769,10 @@ fn upstream_response(
         base_url: record.base_url.clone(),
         enabled: record.enabled,
         warmup_enabled: record.warmup_enabled,
-        warmup_dialect_plugin: record.warmup_dialect_plugin.clone(),
+        warmup_dialect_plugin: record
+            .warmup_dialect_plugin
+            .as_ref()
+            .map(WarmupDialectPluginResponse::from),
         spec_revision: record.revision,
         status: UpstreamStatusResponse {
             last_apply_error: record.last_apply_error.clone(),
@@ -4069,15 +3834,6 @@ fn changed_fields(body: &UpstreamUpdateBody) -> Vec<&'static str> {
     let mut fields = Vec::new();
     if body.name.is_some() {
         fields.push("name");
-    }
-    if body.base_url.is_some() || body.clear_base_url {
-        fields.push("base_url");
-    }
-    if body.api_key_value.is_some() {
-        fields.push("api_key_ciphertext");
-    }
-    if body.google_credential.is_some() {
-        fields.push("google_credential");
     }
     if body.location.is_some() {
         fields.push("location");
@@ -4225,22 +3981,15 @@ mod tests {
         );
     }
 
-    /// SEC-09: Debug of the create/update bodies never prints the key.
+    /// SEC-09: Debug of the credential writer never prints the key.
     #[test]
-    fn sec_09_debug_redacts_upstream_bodies() {
-        let update: UpstreamUpdateBody =
+    fn sec_09_debug_redacts_api_key_install_body() {
+        let body: PutApiKeyBody =
             serde_json::from_value(json!({ "api_key_value": "sk-ant-api03-SECRETVALUE1234" }))
-                .expect("update body parses");
-        let create: UpstreamCreateBody = serde_json::from_value(json!({
-            "name": "primary",
-            "kind": "anthropic_api_key",
-            "api_key_value": "sk-ant-api03-SECRETVALUE1234",
-        }))
-        .expect("create body parses");
-        for rendered in [format!("{update:?}"), format!("{create:?}")] {
-            assert!(!rendered.contains("SECRETVALUE"), "{rendered}");
-            assert!(rendered.contains("[REDACTED]"), "{rendered}");
-        }
+                .expect("key body parses");
+        let rendered = format!("{body:?}");
+        assert!(!rendered.contains("SECRETVALUE"), "{rendered}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 
     struct TestContext {
@@ -5376,6 +5125,7 @@ mod tests {
             None => format!("/admin/v1/upstreams/{upstream_id}/warmup/fire-now"),
         };
         let response = router()
+            .into_router()
             .with_state(state)
             .oneshot(
                 Request::builder()
@@ -5396,14 +5146,29 @@ mod tests {
     }
 
     async fn create_upstream_response(context: &TestContext, body: Value) -> (StatusCode, Value) {
+        write_upstream_response(context, Method::POST, "/admin/v1/upstreams", None, body).await
+    }
+
+    async fn write_upstream_response(
+        context: &TestContext,
+        method: Method,
+        uri: &str,
+        revision: Option<u64>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .extension(test_admin_identity());
+        if let Some(revision) = revision {
+            request = request.header(IF_MATCH, etag_value(revision).expect("etag"));
+        }
         let response = router()
+            .into_router()
             .with_state(context.state.clone())
             .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
+                request
                     .body(AxumBody::from(body.to_string()))
                     .expect("request builds"),
             )
@@ -5422,17 +5187,6 @@ mod tests {
             "name": format!("oauth-warmup-{kind}-{}", Uuid::new_v4().simple()),
             "kind": kind,
         });
-        if matches!(kind, "openai_oauth" | "gemini_oauth") {
-            body["oauth_token_bundle"] = json!({
-                "access_token": "test-access-token",
-                "refresh_token": "test-refresh-token",
-                "expires_at_unix_secs": 4_000_000_000u64,
-                "scopes": [],
-            });
-        }
-        if kind == "gemini_oauth" {
-            body["project_id"] = json!("test-project");
-        }
         if let Some(warmup_enabled) = warmup_enabled {
             body["warmup_enabled"] = json!(warmup_enabled);
         }
@@ -5443,8 +5197,6 @@ mod tests {
         let mut body = json!({
             "name": format!("api-key-warmup-{kind}-{}", Uuid::new_v4().simple()),
             "kind": kind,
-            "api_key_value": "test-api-key",
-            "skip_preflight": true,
         });
         if let Some(warmup_enabled) = warmup_enabled {
             body["warmup_enabled"] = json!(warmup_enabled);
@@ -5469,186 +5221,305 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn xai_upstreams_store_credentials_without_exposing_them() {
+    async fn spec_routes_reject_credentials_and_api_key_install_bumps_revision() {
         let context = test_context().await;
-        let (status, api_key) =
-            create_upstream_response(&context, api_key_create_body("xai_api_key", None)).await;
-        assert_eq!(status, StatusCode::CREATED, "{api_key}");
-        assert_eq!(api_key["kind"], "xai_api_key");
-        assert!(!api_key.to_string().contains("test-api-key"));
-        assert_eq!(api_key["warmup_enabled"], false);
-
-        let (status, oauth) = create_upstream_response(
-            &context,
-            json!({
-                "name": "grok-subscription",
-                "kind": "xai_oauth",
-                "oauth_tokens": {
-                    "access_token": "synthetic-grok-access",
-                    "expires_at_unix_secs": 4_000_000_000u64
-                }
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{oauth}");
-        assert_eq!(oauth["kind"], "xai_oauth");
-        assert_eq!(oauth["warmup_enabled"], false);
-        assert!(!oauth.to_string().contains("synthetic-grok-access"));
-        let id = serde_json::from_value(oauth["id"].clone()).expect("upstream ID");
-        let stored = context
-            .storage
-            .get_by_id(id)
-            .await
-            .expect("read")
-            .expect("upstream");
-        assert!(stored.oauth_never_refresh);
-        for (id, expected) in [
-            (oauth["id"].as_str().expect("id"), "active"),
-            (api_key["id"].as_str().expect("id"), "wrong_kind"),
-        ] {
-            let response = super::super::oauth::router()
-                .with_state(context.state.clone())
-                .oneshot(
-                    Request::builder()
-                        .uri(format!("/admin/v1/upstreams/{id}/oauth/status"))
-                        .body(AxumBody::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("response");
-            assert_eq!(response.status(), StatusCode::OK);
-            let bytes = to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            let status: Value = serde_json::from_slice(&bytes).expect("json");
-            assert_eq!(status["status"], expected);
-            assert_eq!(status["can_refresh"], false);
-            assert_eq!(status["refresh_token_present"], false);
-            assert!(!status.to_string().contains("synthetic-grok-access"));
-        }
-
-        let mut invalid_api_key = api_key_create_body("xai_api_key", None);
-        invalid_api_key["oauth_tokens"] = json!({
-            "access_token": "fixture-access",
-            "expires_at_unix_secs": 4_000_000_000u64
-        });
-        let (status, rejected) = create_upstream_response(&context, invalid_api_key).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(rejected["error"], "unexpected_oauth_tokens");
-
-        let (status, rejected) = create_upstream_response(
-            &context,
-            json!({
-                "name": "grok-contradictory",
-                "kind": "xai_oauth",
-                "oauth_tokens": {
-                    "access_token": "fixture-access",
-                    "refresh_token": "fixture-refresh",
-                    "expires_at_unix_secs": 4_000_000_000u64,
-                    "never_refresh": true
-                }
-            }),
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(rejected["error"], "invalid_oauth_tokens");
-
-        let (status, rejected) =
-            create_upstream_response(&context, api_key_create_body("xai_api_key", Some(true)))
-                .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert_eq!(rejected["error"], "warmup_unsupported_kind");
-
-        let (status, _) =
-            create_upstream_response(&context, oauth_create_body("anthropic_oauth", None)).await;
-        assert_eq!(status, StatusCode::CREATED);
-        let admin = router().with_state(context.state.clone());
-        let response = admin
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/admin/v1/upstreams?providers=xai")
-                    .body(AxumBody::empty())
-                    .expect("request"),
-            )
-            .await
-            .expect("list");
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["x-total-count"], "2");
-
-        for (created, replacement, new_secret) in [
+        for (field, value) in [
+            ("api_key_value", json!("test-api-key")),
             (
-                &api_key,
-                json!({"api_key_value":"rotated-api-key","skip_preflight":true}),
-                "rotated-api-key",
+                "oauth_token_bundle",
+                json!({"access_token": "test-access-token"}),
             ),
-            (
-                &oauth,
-                json!({"name":"grok-renamed","oauth_tokens":{
-                    "access_token":"rotated-access","refresh_token":"rotated-refresh",
-                    "expires_at_unix_secs":4_000_000_000u64
-                }}),
-                "rotated-refresh",
-            ),
+            ("oauth_tokens", json!({"access_token": "test-access-token"})),
+            ("google_credential", json!("test-google-credential")),
         ] {
-            let id = created["id"].as_str().expect("id");
-            let route = format!("/admin/v1/upstreams/{id}");
-            let revision = created["spec_revision"].as_u64().expect("revision");
-            let response = admin
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method(Method::PATCH)
-                        .uri(route.as_str())
-                        .header("content-type", "application/json")
-                        .header(IF_MATCH, etag_value(revision).expect("etag"))
-                        .extension(test_admin_identity())
-                        .body(AxumBody::from(replacement.to_string()))
-                        .expect("request"),
-                )
-                .await
-                .expect("update");
-            assert_eq!(response.status(), StatusCode::OK);
-            let etag = response.headers()[ETAG].clone();
-            let bytes = to_bytes(response.into_body(), usize::MAX)
-                .await
-                .expect("body");
-            let changed: Value = serde_json::from_slice(&bytes).expect("json");
-            assert_eq!(changed["kind"], created["kind"]);
-            assert_eq!(changed["spec_revision"], revision + 1);
-            assert!(!changed.to_string().contains(new_secret));
-
-            for (tag, status) in [
-                (etag_value(revision).expect("etag"), StatusCode::CONFLICT),
-                (etag, StatusCode::NO_CONTENT),
-            ] {
-                let response = admin
-                    .clone()
-                    .oneshot(
-                        Request::builder()
-                            .method(Method::DELETE)
-                            .uri(route.as_str())
-                            .header(IF_MATCH, tag)
-                            .extension(test_admin_identity())
-                            .body(AxumBody::empty())
-                            .expect("request"),
-                    )
-                    .await
-                    .expect("delete");
-                assert_eq!(response.status(), status);
+            for value in [value, Value::Null] {
+                let name = "spec-route-rejects-credentials";
+                let mut body = json!({"name": name, "kind": "xai_oauth"});
+                body[field] = value;
+                let (status, rejected) = create_upstream_response(&context, body).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+                assert_eq!(rejected["field"], field);
+                assert!(context.storage.get_by_name(name).await.unwrap().is_none());
             }
-            let response = admin
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .uri(route)
-                        .body(AxumBody::empty())
-                        .expect("request"),
-                )
-                .await
-                .expect("read");
-            assert_eq!(response.status(), StatusCode::NOT_FOUND);
         }
+
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("xai_api_key", None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let id: Uuid = serde_json::from_value(shell["id"].clone()).unwrap();
+        let uri = format!("/admin/v1/upstreams/{id}");
+        let before = context.storage.get_by_id(id).await.unwrap().unwrap();
+        assert!(before.api_key_ciphertext.is_none());
+        for method in [Method::PUT, Method::PATCH] {
+            for field in [
+                "api_key_value",
+                "oauth_token_bundle",
+                "oauth_tokens",
+                "google_credential",
+            ] {
+                let mut body = json!({"name": "must-not-change"});
+                body[field] = Value::Null;
+                let (status, rejected) = write_upstream_response(
+                    &context,
+                    method.clone(),
+                    &uri,
+                    Some(before.revision),
+                    body,
+                )
+                .await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{rejected}");
+                assert_eq!(rejected["field"], field);
+                assert_eq!(
+                    context.storage.get_by_id(id).await.unwrap().unwrap(),
+                    before
+                );
+            }
+        }
+        let (status, installed) = install_test_key(&context, &shell).await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        assert!(!installed.to_string().contains("test-api-key"));
+        assert_eq!(installed["spec_revision"], before.revision + 1);
+        let after = context.storage.get_by_id(id).await.unwrap().unwrap();
+        assert_eq!(
+            context
+                .aead
+                .decrypt(after.api_key_ciphertext.as_deref().unwrap(), id.as_bytes())
+                .unwrap(),
+            b"test-api-key"
+        );
+        let (status, rejected) = install_test_key(&context, &shell).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{rejected}");
+        assert_eq!(context.storage.get_by_id(id).await.unwrap().unwrap(), after);
+
+        for kind in [
+            "anthropic_oauth",
+            "openai_oauth",
+            "gemini_oauth",
+            "xai_oauth",
+        ] {
+            let (status, shell) =
+                create_upstream_response(&context, oauth_create_body(kind, None)).await;
+            assert_eq!(status, StatusCode::CREATED, "{shell}");
+            let id = serde_json::from_value(shell["id"].clone()).unwrap();
+            let record = context.storage.get_by_id(id).await.unwrap().unwrap();
+            assert!(record.oauth_credentials.is_none());
+        }
+    }
+
+    async fn install_test_key(context: &TestContext, shell: &Value) -> (StatusCode, Value) {
+        let id = shell["id"].as_str().unwrap();
+        let revision = shell["spec_revision"].as_u64().unwrap();
+        write_upstream_response(
+            context,
+            Method::PUT,
+            &format!("/admin/v1/upstreams/{id}/api-key"),
+            Some(revision),
+            json!({"api_key_value": "test-api-key", "skip_preflight": true}),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn metadata_refresh_uses_only_a_stored_fresh_token() {
+        let mut context = test_context().await;
+        let now = 1_700_000_000;
+        context.state.clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(now));
+        let upstream =
+            create_oauth_upstream(context.storage.as_ref(), &context.aead, false, None).await;
+        let id = upstream.id;
+        let mut revision = upstream.revision;
+        for (expires_at, stale) in [(now - 1, true), (now + 60, true), (now + 61, false)] {
+            let mut bundle = decrypt_oauth_bundle(&context.state, &upstream).unwrap();
+            bundle.expires_at_unix_secs = expires_at;
+            bundle.access_token = "existing-access-token".to_owned();
+            let ciphertext = AeadEncryptedField::<OAuthTokenBundle>::encrypt(
+                &context.aead,
+                &bundle,
+                id.as_bytes(),
+            )
+            .unwrap();
+            let before = context
+                .storage
+                .store_oauth_tokens(id, revision, ciphertext, false)
+                .await
+                .unwrap();
+            revision = before.revision;
+            let result = refresh_subscription_metadata(
+                context.state.clone(),
+                id,
+                test_admin_identity(),
+                |requested_id, access_token, _user_agent, _clock| async move {
+                    assert!(
+                        !stale,
+                        "a stale credential must not reach the metadata provider"
+                    );
+                    assert_eq!(requested_id, id);
+                    assert_eq!(access_token, "existing-access-token");
+                    MetadataRefreshRecords {
+                        subscription_metadata_record: UpstreamSubscriptionMetadataRecord {
+                            upstream_id: id,
+                            organization_uuid: None,
+                            organization_role: Some("member".to_owned()),
+                            workspace_role: None,
+                            observed_at_unix_millis: i64::try_from(now * 1000).unwrap(),
+                            last_error: None,
+                            raw_roles: None,
+                            raw_bootstrap: None,
+                        },
+                        organization_metadata_record: None,
+                    }
+                },
+            )
+            .await;
+            if stale {
+                let error = result.unwrap_err();
+                assert_eq!(error.status(), StatusCode::CONFLICT);
+                let (status, body) = write_upstream_response(
+                    &context,
+                    Method::POST,
+                    &format!("/admin/v1/upstreams/{id}/subscription-metadata/refresh"),
+                    None,
+                    json!({}),
+                )
+                .await;
+                assert_eq!(status, StatusCode::CONFLICT, "{body}");
+                assert_eq!(body["error"], "stale_oauth_credential");
+                assert!(
+                    storage(&context.state)
+                        .unwrap()
+                        .get_upstream_subscription_metadata(id)
+                        .await
+                        .unwrap()
+                        .is_none()
+                );
+            } else {
+                let Json(response) = result.unwrap();
+                assert_eq!(
+                    response
+                        .subscription_metadata
+                        .unwrap()
+                        .organization_role
+                        .as_deref(),
+                    Some("member"),
+                );
+            }
+            let after = context.storage.get_by_id(id).await.unwrap().unwrap();
+            assert_eq!(after.oauth_credentials, before.oauth_credentials);
+            assert_eq!(after.oauth_token_generation, before.oauth_token_generation);
+        }
+    }
+
+    struct ClaimRefresher {
+        storage: Arc<TestStorage>,
+        token: cc_lb_aead::EncryptedOAuthTokens,
+        revision: u64,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl cc_lb_signer_anthropic_oauth::LazyRefreshHandle for ClaimRefresher {
+        async fn refresh_one(
+            &self,
+            id: Uuid,
+        ) -> Result<(), cc_lb_signer_anthropic_oauth::LazyRefreshError> {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.storage
+                .store_oauth_tokens(id, self.revision, self.token.clone(), false)
+                .await
+                .expect("store refreshed claim token");
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn limit_reset_claim_still_refreshes_a_near_expiry_token() {
+        use wiremock::matchers::{header, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        const RENEWED: &str = "fixture-renewed-access-token";
+
+        let provider = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/api/oauth/profile"))
+            .and(header("authorization", format!("Bearer {RENEWED}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "account": {"uuid": "fixture-account"},
+                "organization": {"uuid": "fixture-org"},
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/api/organizations/fixture-org/reset_rate_limits"))
+            .and(header("authorization", format!("Bearer {RENEWED}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "result": "reset", "cleared": ["five_hour"], "resets_left": 0,
+            })))
+            .expect(1)
+            .mount(&provider)
+            .await;
+
+        let mut context = test_context().await;
+        let now = 1_700_000_000;
+        context.state.clock = Arc::new(cc_lb_clock::TestClock::new_at_secs(now));
+        let upstream = create_oauth_upstream(
+            context.storage.as_ref(),
+            &context.aead,
+            false,
+            Some(Url::parse(&provider.uri()).unwrap()),
+        )
+        .await;
+        let id = upstream.id;
+        let mut bundle = decrypt_oauth_bundle(&context.state, &upstream).unwrap();
+        bundle.expires_at_unix_secs = now + 30;
+        bundle.never_refresh = false;
+        let near_expiry =
+            AeadEncryptedField::encrypt(&context.aead, &bundle, id.as_bytes()).unwrap();
+        let before = context
+            .storage
+            .store_oauth_tokens(id, upstream.revision, near_expiry, false)
+            .await
+            .unwrap();
+        bundle.access_token = RENEWED.to_owned();
+        bundle.expires_at_unix_secs = now + 3600;
+        let refresher = Arc::new(ClaimRefresher {
+            storage: context.storage.clone(),
+            token: AeadEncryptedField::encrypt(&context.aead, &bundle, id.as_bytes()).unwrap(),
+            revision: before.revision,
+            calls: std::sync::atomic::AtomicUsize::new(0),
+        });
+        context.state.lazy_refresher = Some(refresher.clone());
+
+        let (status, body) = write_upstream_response(
+            &context,
+            Method::POST,
+            &format!("/admin/v1/upstreams/{id}/limit-resets/claim"),
+            None,
+            json!({
+                "account_id": "fixture-account",
+                "organization_id": "fixture-org",
+                "grant_id": "fixture-grant",
+                "request_id": Uuid::new_v4(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["result"], "reset");
+        assert_eq!(
+            refresher.calls.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        let after = context.storage.get_by_id(id).await.unwrap().unwrap();
+        assert_eq!(
+            after.oauth_token_generation,
+            before.oauth_token_generation + 1
+        );
+        assert_eq!(
+            decrypt_oauth_bundle(&context.state, &after)
+                .unwrap()
+                .access_token,
+            RENEWED
+        );
     }
 
     #[tokio::test]
@@ -5708,7 +5579,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 axum::serve(listener, app).await.expect("serve");
             });
-            let response = router().with_state(context.state.clone()).oneshot(
+            let response = router().into_router().with_state(context.state.clone()).oneshot(
                 Request::builder().method(Method::POST).uri(PREFLIGHT_ROUTE)
                     .header("content-type", "application/json")
                     .extension(test_admin_identity())
@@ -5719,12 +5590,22 @@ mod tests {
                 .await
                 .expect("body");
             let body: Value = serde_json::from_slice(&bytes).expect("JSON");
-            let mut create = api_key_create_body("xai_api_key", None);
-            create["base_url"] = json!(base);
-            let (status_code, created) = create_upstream_response(&context, create).await;
-            assert_eq!(status_code, StatusCode::CREATED, "{created}");
+            let (status_code, shell) =
+                create_upstream_response(&context, api_key_create_body("xai_api_key", None)).await;
+            assert_eq!(status_code, StatusCode::CREATED, "{shell}");
+            let id = shell["id"].as_str().expect("upstream id");
+            let (status_code, created) = write_upstream_response(
+                &context,
+                Method::PUT,
+                &format!("/admin/v1/upstreams/{id}/api-key"),
+                shell["spec_revision"].as_u64(),
+                json!({"api_key_value": "test-api-key", "base_url": base, "skip_preflight": true}),
+            )
+            .await;
+            assert_eq!(status_code, StatusCode::OK, "{created}");
             let id = created["id"].as_str().expect("upstream id");
             let rechecked = router()
+                .into_router()
                 .with_state(context.state.clone())
                 .oneshot(
                     Request::builder()
@@ -5814,6 +5695,7 @@ mod tests {
                 axum::serve(listener, app).await.expect("serve");
             });
             let response = router()
+                .into_router()
                 .with_state(context.state.clone())
                 .oneshot(
                     Request::builder()
@@ -5898,14 +5780,10 @@ mod tests {
                 .expect("read succeeds")
                 .expect("upstream exists");
             assert!(stored.warmup_enabled, "{kind}");
-            if kind == "anthropic_oauth" {
-                assert!(
-                    stored.oauth_credentials.is_none(),
-                    "Anthropic direct create keeps its no-credential shape"
-                );
-            } else {
-                assert!(stored.oauth_credentials.is_some(), "{kind}");
-            }
+            assert!(
+                stored.oauth_credentials.is_none(),
+                "{kind}: a spec create does not install credentials"
+            );
         }
     }
 
@@ -5977,34 +5855,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_api_key_upstream_binds_ciphertext_to_upstream_id() {
+    async fn install_api_key_binds_ciphertext_to_upstream_id() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-aad-bound",
-            "kind": "anthropic_api_key",
-            "api_key_value": "sk-ant-UPSTREAM-SECRET",
-            "skip_preflight": true,
-        });
-        let response = router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        let upstream_id: Uuid = body["id"]
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None))
+                .await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let (status, body) = install_test_key(&context, &shell).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let upstream_id: Uuid = shell["id"]
             .as_str()
             .expect("id is a string")
             .parse()
@@ -6024,7 +5883,7 @@ mod tests {
             .aead
             .decrypt(ciphertext, upstream_id.as_bytes())
             .expect("ciphertext decrypts under the upstream id");
-        assert_eq!(plaintext, b"sk-ant-UPSTREAM-SECRET");
+        assert_eq!(plaintext, b"test-api-key");
         assert!(
             context
                 .aead
@@ -6035,35 +5894,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_api_key_upstream_reports_null_last_apply_error() {
+    async fn install_api_key_reports_null_last_apply_error() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-clean-status",
-            "kind": "anthropic_api_key",
-            "api_key_value": "sk-ant-CLEAN-STATUS",
-            "skip_preflight": true,
-        });
-        let response = router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        assert!(body["status"]["last_apply_error"].is_null());
-        assert!(body["status"]["last_apply_at_unix_secs"].is_null());
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None))
+                .await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let (status, body) = install_test_key(&context, &shell).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"].get("last_apply_error"), Some(&Value::Null));
+        assert_eq!(
+            body["status"].get("last_apply_at_unix_secs"),
+            Some(&Value::Null)
+        );
     }
 
     #[test]
@@ -6095,84 +5938,48 @@ mod tests {
     }
 
     #[tokio::test]
-
-    async fn create_api_key_upstream_missing_secret_writes_no_row() {
+    async fn install_api_key_missing_secret_leaves_upstream_unchanged() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-missing-secret",
-            "kind": "anthropic_api_key",
-        });
-        let response = router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        assert_eq!(body["error"], "missing_api_key");
-        assert!(
-            context
-                .storage
-                .get_by_name("api-key-missing-secret")
-                .await
-                .expect("lookup succeeds")
-                .is_none(),
-            "invalid create must not leave an upstream row"
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None))
+                .await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let id: Uuid = shell["id"].as_str().unwrap().parse().unwrap();
+        let before = context.storage.get_by_id(id).await.unwrap().unwrap();
+        let (status, error) = write_upstream_response(
+            &context,
+            Method::PUT,
+            &format!("/admin/v1/upstreams/{id}/api-key"),
+            Some(before.revision),
+            json!({"api_key_value": "", "skip_preflight": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "missing_api_key");
+        assert_eq!(
+            context.storage.get_by_id(id).await.unwrap().unwrap(),
+            before
         );
     }
 
-    /// The removed `api_key_env` field is not part of the request contract:
-    /// upstream bodies ignore unknown fields like every other admin v1 DTO,
-    /// so an env-only create is simply a create without `api_key_value` and
-    /// never reads the server environment.
     #[tokio::test]
     async fn create_api_key_upstream_ignores_removed_api_key_env_field() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-removed-env-field",
-            "kind": "anthropic_api_key",
-            "api_key_env": "ANTHROPIC_API_KEY",
-        });
-        let response = router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        assert_eq!(body["error"], "missing_api_key");
+        let (status, shell) = create_upstream_response(
+            &context,
+            json!({
+                "name": "api-key-removed-env-field",
+                "kind": "anthropic_api_key",
+                "api_key_env": "CARGO_PKG_NAME",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let id = shell["id"].as_str().unwrap().parse().unwrap();
+        let stored = context.storage.get_by_id(id).await.unwrap().unwrap();
         assert!(
-            context
-                .storage
-                .get_by_name("api-key-removed-env-field")
-                .await
-                .expect("lookup succeeds")
-                .is_none(),
-            "create carrying only the removed field must not leave an upstream row"
+            stored.api_key_ciphertext.is_none(),
+            "spec creation must not load credentials from the environment"
         );
     }
 
@@ -6184,6 +5991,7 @@ mod tests {
                 .await;
 
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6340,6 +6148,7 @@ mod tests {
         assert!(upstream.oauth_credentials.is_none());
 
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6394,6 +6203,7 @@ mod tests {
         assert!(upstream.oauth_credentials.is_none());
 
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()

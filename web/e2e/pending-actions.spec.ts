@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { Principal } from '../src/lib/queries';
 
 type ApiKeyRecord = {
@@ -133,6 +134,7 @@ async function installPrincipalFixtures(page: Page) {
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (method === 'GET' && pathname === '/admin/v1/principals') {

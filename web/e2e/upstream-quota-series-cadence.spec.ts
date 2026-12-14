@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 const UPSTREAM_ID = 'oauth-cadence';
 const INITIAL_TIME = new Date('2026-06-18T00:00:01.000Z');
@@ -93,6 +94,7 @@ async function installAppFixtures(
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET') {

@@ -27,7 +27,7 @@ const sources = [
     target: 'src/content/docs/reference/source/runtime-management.md',
     title: 'Runtime management source notes',
     description: 'Curated sections from the database-backed runtime management reference.',
-    sections: ['Overview', 'Architecture', 'Admin v1 REST API', 'Status and Export API'],
+    sections: ['Overview', 'Architecture', 'Admin v1 REST API', 'Status and Export API', 'Editing startup configuration'],
   },
   {
     source: 'docs/upstream-warmup.md',
@@ -59,6 +59,7 @@ const sources = [
       'Guarantee classes',
       'Summary',
       'Admin mutations and audit records',
+      'Admin RBAC policy',
       'Dynamic routing view',
       'Configuration draft and save',
       'Scheduler jobs',

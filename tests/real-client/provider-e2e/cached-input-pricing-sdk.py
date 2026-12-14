@@ -188,9 +188,12 @@ class ProviderHandler(BaseHTTPRequestHandler):
         self.send_payload(payload, "text/event-stream" if stream else "application/json")
 
 
-def admin(opener, base, token, path, body=None):
+def admin(opener, base, token, path, body=None, *, method=None, if_match=None):
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
+    if if_match is not None:
+        headers["If-Match"] = if_match
     request = Request(base + path, data=None if body is None else json.dumps(body).encode(),
-                      headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+                      headers=headers, method=method)
     with opener.open(request, timeout=5) as response:
         return json.load(response)
 
@@ -394,10 +397,12 @@ def run(args):
             for provider in MODELS:
                 upstream = admin(opener, admin_base, token, "/admin/v1/upstreams", {
                     "name": f"sdk-loopback-{provider}", "kind": f"{provider}_api_key",
-                    "base_url": f"http://127.0.0.1:{fixture.server_port}",
+                    "warmup_enabled": False})
+                admin(opener, admin_base, token, f"/admin/v1/upstreams/{upstream['id']}/api-key", {
                     "api_key_value": "sk-loopback-openai-fixture" if provider == "openai"
                                      else "AIza-loopback-gemini-fixture",
-                    "skip_preflight": True, "warmup_enabled": False})
+                    "base_url": f"http://127.0.0.1:{fixture.server_port}",
+                    "skip_preflight": True}, method="PUT", if_match=f'W/"{upstream["spec_revision"]}"')
                 upstreams[provider] = upstream["id"]
             for provider, model in MODELS.items():
                 for stream in (False, True):

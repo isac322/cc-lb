@@ -5,7 +5,7 @@ import {
   QueryClient,
 } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import { ApiError } from './api';
+import { ApiError, isPermissionDenied } from './api';
 
 function isSilencedError(error: unknown): boolean {
   // 401 is handled by AuthRequiredGate via the cclb:auth-required event;
@@ -32,7 +32,7 @@ function messageOf(error: unknown): string {
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
-      retry: 1,
+      retry: (failures, error) => failures < 1 && !isPermissionDenied(error),
       refetchOnWindowFocus: false,
       staleTime: 10_000,
       gcTime: 5 * 60_000,
@@ -45,7 +45,7 @@ export const queryClient = new QueryClient({
   },
   queryCache: new QueryCache({
     onError: (error, query) => {
-      if (isSilencedError(error)) return;
+      if (isSilencedError(error) || isPermissionDenied(error)) return;
       // Queries that render their own error surface (a `role="alert"` next to
       // the data) opt out, so a failure is announced exactly once.
       if (query.meta?.inlineError === true) return;

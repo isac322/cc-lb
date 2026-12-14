@@ -2,6 +2,7 @@ import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { useMemo } from 'react';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { DocumentFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   SECTION_LINK_CLASS,
   Section,
@@ -13,7 +14,7 @@ import {
 } from '../components/ui/RequestEventsFeed';
 import { useUpstreamUsageData } from '../components/upstreams/UpstreamUsageTable';
 import { PoolWeightingHelp, UsageBlock } from '../designs/default/OverviewPage';
-import type { DashboardUsageResponse } from '../lib/api';
+import { type DashboardUsageResponse, isPermissionDenied } from '../lib/api';
 import { GENERATION_REQUEST_EVENT_KINDS } from '../lib/logRows';
 import {
   PROVIDER_LABELS,
@@ -77,6 +78,7 @@ type UsageResult = {
   data: DashboardUsageResponse | undefined;
   isPending: boolean;
   isError: boolean;
+  error: Error | null;
 };
 
 function stepFor(range: TimePreset): 'hour' | 'minute' {
@@ -133,6 +135,9 @@ function PrincipalUsageSection({
     (provider) => usageQueries[provider].isPending,
   );
   const anyError = providers.some((provider) => usageQueries[provider].isError);
+  const denied = providers.some((provider) =>
+    isPermissionDenied(usageQueries[provider].error),
+  );
   return (
     <UsageBlock
       bleed
@@ -148,13 +153,17 @@ function PrincipalUsageSection({
         </Link>
       }
     >
-      <PrincipalProviderTable
-        error={anyError}
-        loading={anyLoading}
-        providers={providers}
-        rows={rows}
-        tableClassName="md:[&_td:first-child]:pl-6 md:[&_td:last-child]:pr-6 md:[&_th:first-child]:pl-6 md:[&_th:last-child]:pr-6"
-      />
+      {denied ? (
+        <PermissionState headingLevel={3} />
+      ) : (
+        <PrincipalProviderTable
+          error={anyError}
+          loading={anyLoading}
+          providers={providers}
+          rows={rows}
+          tableClassName="md:[&_td:first-child]:pl-6 md:[&_td:last-child]:pr-6 md:[&_th:first-child]:pl-6 md:[&_th:last-child]:pr-6"
+        />
+      )}
     </UsageBlock>
   );
 }
@@ -273,18 +282,22 @@ export function MultiProviderOverview() {
                 />
               }
             >
-              <div className={poolGridClass}>
-                {poolProviders.map((provider) => (
-                  <ProviderPoolCard
-                    compact
-                    hasSubscription={hasSubscription(provider)}
-                    key={provider}
-                    provider={provider}
-                    rangeSecs={TIME_PRESET_SECONDS[range]}
-                    retention={poolRetention}
-                  />
-                ))}
-              </div>
+              {upstreamUsage.quotaDenied ? (
+                <PermissionState headingLevel={3} />
+              ) : (
+                <div className={poolGridClass}>
+                  {poolProviders.map((provider) => (
+                    <ProviderPoolCard
+                      compact
+                      hasSubscription={hasSubscription(provider)}
+                      key={provider}
+                      provider={provider}
+                      rangeSecs={TIME_PRESET_SECONDS[range]}
+                      retention={poolRetention}
+                    />
+                  ))}
+                </div>
+              )}
             </UsageBlock>
           ) : null}
           <PrincipalUsageSection

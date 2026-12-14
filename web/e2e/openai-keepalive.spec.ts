@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 const PRINCIPAL_ID = 'openai-principal';
 
@@ -85,6 +86,7 @@ async function installFixtures(page: Page) {
         display_name: 'E2E operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/status') {

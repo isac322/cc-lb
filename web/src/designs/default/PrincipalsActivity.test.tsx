@@ -1,12 +1,19 @@
 import { cleanup, render, screen } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { DashboardUsageResponse, UsageBucket } from '../../lib/api';
+import {
+  ApiError,
+  type DashboardUsageResponse,
+  type UsageBucket,
+} from '../../lib/api';
 import { useUsage } from '../../lib/queries';
-import { successQuery } from '../../lib/test-utils/hook-results';
+import { failedQuery, successQuery } from '../../lib/test-utils/hook-results';
 import type * as timePresets from '../../lib/timePresets';
 import { PrincipalsActivity } from './PrincipalsActivity';
 
-vi.mock('../../lib/queries', () => ({ useUsage: vi.fn() }));
+vi.mock('../../lib/queries', () => ({
+  useUsage: vi.fn(),
+  useUpstreams: vi.fn(() => ({ error: null })),
+}));
 vi.mock('../../lib/previewControls', () => ({
   usePreviewInstallation: () => ({
     mode: 'multi',
@@ -184,5 +191,16 @@ describe('PrincipalsActivity cost completeness', () => {
     expect(screen.getByTestId('usage-io-in').textContent).toBe('10,000');
     expect(screen.getByTestId('usage-io-sep').textContent).toBe('/');
     expect(screen.getByTestId('usage-io-out').textContent).toBe('500');
+  });
+});
+
+describe('PrincipalsActivity without usage access', () => {
+  it('shows a permission state instead of an unavailable or failed message', () => {
+    vi.mocked(useUsage).mockReturnValue(
+      failedQuery(new ApiError(403, 'forbidden', null, 'Permission required')),
+    );
+    render(<PrincipalsActivity principalId="principal" />);
+    expect(screen.getByText('Permission required')).toBeDefined();
+    expect(screen.queryByText('Provider consumption unavailable.')).toBeNull();
   });
 });

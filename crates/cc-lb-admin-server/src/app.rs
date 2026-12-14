@@ -345,6 +345,24 @@ async fn build_admin_app_with_storage_inner(
     .await
     .map_err(|message| AdminBuildError::FederationBootstrap { message })?;
 
+    let admin_auth = match admin_auth_override {
+        Some(auth) => auth,
+        None => Arc::new(AdminAuthenticator::new(
+            build_providers(&config.admin.auth).map_err(|error| AdminBuildError::AdminAuth {
+                message: error.to_string(),
+            })?,
+        )),
+    };
+    cc_lb_admin::rbac::reconcile_startup(
+        storage.as_ref(),
+        &config.admin.auth,
+        cc_lb_clock::unix_secs(clock.now()),
+    )
+    .await
+    .map_err(|error| AdminBuildError::AdminAuth {
+        message: error.to_string(),
+    })?;
+
     let data_dir = resolve_data_dir(None, config.runtime.data_dir.as_deref(), "CC_LB_DATA_DIR")?;
     let replica_identity = Some(cc_lb_domain::ReplicaIdentity {
         id: load_or_create_replica_id_or_ephemeral(&data_dir),
@@ -428,16 +446,6 @@ async fn build_admin_app_with_storage_inner(
 
     let admin_addr = config.listener.admin_addr;
     let admin_config = Arc::new(config);
-    let admin_auth = match admin_auth_override {
-        Some(auth) => auth,
-        None => Arc::new(AdminAuthenticator::new(
-            build_providers(&admin_config.admin.auth).map_err(|error| {
-                AdminBuildError::AdminAuth {
-                    message: error.to_string(),
-                }
-            })?,
-        )),
-    };
     let runtime = cc_lb_runtime_sync::wasmtime_builder::build_wasmtime_runtime(
         &admin_config.runtime.wasmtime,
     )?;
@@ -759,9 +767,9 @@ mod tests {
                 .and_then(|value| value.to_str().ok());
             if provided == Some(expected.as_str()) {
                 cc_lb_admin::auth::ProviderOutcome::Verified(cc_lb_admin::auth::AdminIdentity {
-                    authority: "test".to_owned(),
-                    subject: "shutdown-test".to_owned(),
-                    kind: cc_lb_admin::auth::AdminActorKind::Service,
+                    authority: cc_lb_storage_api::RBAC_BREAK_GLASS_AUTHORITY.to_owned(),
+                    subject: self.id().to_owned(),
+                    kind: cc_lb_admin::auth::AdminActorKind::BreakGlass,
                     provider_id: self.id().to_owned(),
                     email: None,
                     display_name: None,
@@ -802,6 +810,10 @@ mod tests {
             ..Config::default()
         };
         config.listener.admin_addr = addr;
+        config.admin.auth.providers = vec![cc_lb_config::AdminAuthProviderConfig::StaticToken {
+            id: "fixed-test-token".to_owned(),
+            token_env: "CC_LB_TEST_SHUTDOWN_TOKEN".to_owned(),
+        }];
         config.aead.key_env = "__CC_LB_TEST_SHUTDOWN_KEY__".to_owned();
         config.runtime.data_dir = Some(dir.path().to_path_buf());
         config.event_bus.storage_tail_poll_interval_ms = 25;

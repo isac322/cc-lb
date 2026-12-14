@@ -20,7 +20,7 @@ use cc_lb_storage_conformance::{
         anthropic_compatibility_kv_store, cache_keepalive_session_reads,
         organization_metadata_store, plan_tier_store, plugin_registry_store,
         pool_quota_history_store, price_catalog, principal_store, prompt_cache_observation_store,
-        request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
+        rbac_store, request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
         storage_roundtrips_latency_stages, storage_roundtrips_upstream_diagnostics,
         thread_sticky_subagent_store, upstream_api_key_store, upstream_rate_limit_store,
         upstream_subscription_metadata_store, upstream_subscription_quota_store,
@@ -235,6 +235,40 @@ impl price_catalog::PriceCatalogCorruptionBackend for PostgresConformanceBackend
 #[test]
 fn storage_roundtrips_postgres() {
     run_postgres_scenario("storage_roundtrips", storage_roundtrips::run_all);
+}
+
+#[test]
+fn rbac_store_postgres() {
+    run_postgres_scenario("rbac_store", rbac_store::run_all);
+}
+
+#[tokio::test]
+async fn rbac_store_upgrades_from_prior_schema_postgres() -> anyhow::Result<()> {
+    let Some(url) = postgres_url() else {
+        eprintln!("skip: CI_POSTGRES_URL or PG_URL not set");
+        return Ok(());
+    };
+    let isolated = crate::pg_template_helper::IsolatedPg::create_empty(&url).await?;
+    let result = async {
+        let pool = isolated.pool(2).await?;
+        let result = async {
+            {
+                let mut conn = pool.acquire().await?;
+                sqlx::migrate!("../cc-lb-storage-postgres/migrations")
+                    .run_direct(Some(191), &mut *conn, false)
+                    .await?;
+            }
+            let storage = PostgresStorage::new(pool.clone(), system_clock());
+            rbac_store::upgrade_preserves_existing_rows(&storage).await
+        }
+        .await;
+        pool.close().await;
+        result
+    }
+    .await;
+    let cleanup = isolated.drop().await;
+    result?;
+    cleanup
 }
 
 #[test]

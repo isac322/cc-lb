@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::multi_replica_auth::json_field;
+use crate::multi_replica_auth::{install_upstream_key, json_field};
 use crate::multi_replica_http::{request, wait_for_healthy, wait_for_tcp};
 use crate::supervisor_process::SupervisedChild;
 use crate::t1_chaos::{Ports, ServerPorts};
@@ -159,7 +159,7 @@ fn seed_runtime(admin_port: u16, fake_port: u16) -> Result<String, String> {
         return Err(format!("create T1 principal returned {}", principal.status));
     }
     let upstream_body = format!(
-        r#"{{"name":"t1-fake","kind":"{}","base_url":"http://127.0.0.1:{fake_port}","api_key_value":"sk-ant-t1"}}"#,
+        r#"{{"name":"t1-fake","kind":"{}"}}"#,
         ["anthropic", "_api_key"].concat()
     );
     let upstream = request(
@@ -172,6 +172,13 @@ fn seed_runtime(admin_port: u16, fake_port: u16) -> Result<String, String> {
     if upstream.status != 201 {
         return Err(format!("create T1 upstream returned {}", upstream.status));
     }
+    install_upstream_key(
+        address(admin_port),
+        ADMIN_TOKEN,
+        &upstream,
+        "sk-ant-t1",
+        fake_port,
+    )?;
     let key = request(
         address(admin_port),
         "POST",

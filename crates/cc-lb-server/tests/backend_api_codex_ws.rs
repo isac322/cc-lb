@@ -448,22 +448,18 @@ async fn responses_websocket_raw_api_key_fallback_strips_ingress_proxy_and_cf_co
         )
         .await;
     }
-    let (status, body, _) = crate::openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "openai-raw-ws-fallback",
             "kind": "openai_api_key",
             "base_url": format!("http://{fake_addr}"),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201, "{body}");
 
     let mut request = format!(
         "ws://{}/openai/v1/responses?trace=raw-fallback",
@@ -933,22 +929,18 @@ async fn backend_codex_realtime_websocket_never_routes_to_api_key_or_api_key_cal
         )
         .await;
     }
-    let (status, _, _) = crate::openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(serde_json::json!({
+        server.admin_addr,
+        "admin-token",
+        serde_json::json!({
             "name": "api-key-ws-only",
             "kind": "openai_api_key",
             "base_url": format!("{}v1", fake.origin),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
     let key = &server.managed_key.plaintext;
 
     // Standalone Codex realtime fails 503 when only API-key upstreams exist.
@@ -1213,22 +1205,18 @@ async fn backend_codex_realtime_v3_live_supports_standalone_sideband_and_pinning
         "acct-live-2",
     )
     .await;
-    let (status, _, _) = crate::openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(serde_json::json!({
+        server.admin_addr,
+        "admin-token",
+        serde_json::json!({
             "name": "api-key-live",
             "kind": "openai_api_key",
             "base_url": format!("{}v1", fake.origin),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
 
     let principals = crate::openai_oauth_public_compat::admin(
         &client,
@@ -1664,31 +1652,25 @@ async fn setup_interactive_upstream(
     upstream: &InteractiveWsUpstream,
     client: &Client,
 ) {
-    let resp = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth("admin-token")
-        .json(&json!({
+    common::create_upstream_with_credential(
+        client,
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "oauth-ws-interrupt",
             "kind": "openai_oauth",
             "base_url": upstream.base,
-            "oauth_tokens": {
-                "access_token": "test-access",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-test",
-                "scopes": [],
-                "never_refresh": true
-            },
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .unwrap();
-    assert!(
-        resp.status().is_success(),
-        "upstream creation failed: {}",
-        resp.status()
-    );
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test",
+            "scopes": [],
+            "never_refresh": true
+        })),
+    )
+    .await;
 }
 
 async fn recv_text(
@@ -2032,31 +2014,26 @@ async fn backend_codex_websocket_forwards_response_failed_after_in_response_erro
     .await;
     // Keep u2 disabled via PATCH during Turn 1 / Turn 1b so UUID ordering cannot route Turn 1 to u2
     // (POST ignores `enabled`).
-    let (st_u2, u2_body, _) = crate::openai_oauth_public_compat::admin(
+    let u2_id = common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "oauth-healthy-2",
             "kind": "openai_oauth",
             "base_url": format!("http://{u2_addr}/backend-api/codex"),
-            "oauth_tokens": {
-                "access_token": "access-acct-u2",
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": "acct-u2",
-                "scopes": [],
-                "never_refresh": true
-            },
             "warmup_enabled": false,
-            "skip_preflight": true
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "access-acct-u2",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-u2",
+            "scopes": [],
+            "never_refresh": true
         })),
-        None,
     )
     .await;
-    assert_eq!(st_u2, 201, "{u2_body}");
-    let u2_id = u2_body["id"].as_str().unwrap().to_owned();
     let (_, _, u2_init_etag) = crate::openai_oauth_public_compat::admin(
         &client,
         &server,

@@ -4,7 +4,7 @@ description: Create an upstream, principal, proxy key, and first authenticated r
 slug: docs/getting-started/install
 ---
 
-After the [binary or container setup](/docs/getting-started/), cc-lb keeps upstreams, principals, proxy keys, and plugin chains in database-backed runtime state. The admin API is authenticated with the Bearer token configured at startup.
+After the [binary or container setup](/docs/getting-started/), cc-lb keeps upstreams, principals, proxy keys, and plugin chains in database-backed runtime state. These examples use the static admin Bearer token configured at startup. For deployments with multiple operators, see [admin access control](/docs/reference/source/runtime-management/#admin-access-control-rbac).
 
 The examples below use `http://127.0.0.1:9090` for the admin API and `http://127.0.0.1:8080` for the proxy. For a container deployment, use the host address and published ports you selected. In a [split deployment](/docs/getting-started/#split-control-plane-and-data-plane-deployment), `cc-lb-admin` serves `:9090` and `cc-lb-proxy` (`--role proxy-worker` or `--role proxy`) serves `:8080` (and replica proxy ports) against the shared PostgreSQL database; all resource and proxy calls below follow the same contracts, except `POST /admin/v1/config/save` stays read-only (`409 file_not_writable`) on `cc-lb-admin` in favor of draft validation and TOML download.
 
@@ -14,63 +14,83 @@ The complete Anthropic API-key flow is shown first; the same admin create endpoi
 
 ## Create an Anthropic API-key upstream
 
-The API-key upstream stores the literal Anthropic API key sent as `api_key_value` and encrypts the credential for database storage:
+First create the upstream without a credential:
 
 ```bash
-curl -X POST http://127.0.0.1:9090/admin/v1/upstreams \
+curl -fsS -i -X POST http://127.0.0.1:9090/admin/v1/upstreams \
   -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
   -H "Content-Type: application/json" \
-  -d '{
-    "name": "primary-api-key",
-    "kind": "anthropic_api_key",
-    "base_url": "https://api.anthropic.com",
-    "api_key_value": "replace-with-your-upstream-secret"
-  }'
+  -d '{"name":"primary-api-key","kind":"anthropic_api_key","base_url":"https://api.anthropic.com"}'
 ```
 
-Substitute your real Anthropic API key for the placeholder. Use a standard Console API key (a workspace key `sk-ant-api03-…` or a personal or service-account key `sk-ant-usr-…`); Admin keys, Enterprise management keys, and OAuth tokens are rejected before anything is stored. cc-lb checks the key against `base_url` first and answers `201` with a masked `key_hint`; it never returns the key itself. Keep literal credentials out of saved commands, shell history, and source control.
+Use a standard Console API key, such as a workspace key `sk-ant-api03-…` or
+a personal or service-account key `sk-ant-usr-…`. Admin keys, Enterprise
+management keys, and OAuth tokens cannot serve inference. If the key was
+created for **All workspaces**, include `"workspace_id":"wrkspc_…"` in the
+credential request below. See [key types and workspaces](/docs/concepts/upstreams/#anthropic-api-key-upstreams).
 
-If the key was created for **All workspaces**, the create fails with `workspace_required`. Add `"workspace_id": "wrkspc_…"` with the workspace the key should bill. Anthropic reports usage for such a key when its account's org role allows it; other keys and custom endpoints show cc-lb's estimates. The credit balance is not available through Anthropic's API, so cc-lb does not show it. The [upstreams concept page](/docs/concepts/upstreams/) covers key types, workspaces, usage, and credits.
+### Install the API key
+
+Copy the new upstream's `id` and the exact `ETag` from the `201` response.
+Prepare a private `provider-key.json` file with the following shape and
+replace the placeholder with the real key:
+
+```json
+{"api_key_value":"<PROVIDER_API_KEY>"}
+```
+
+```bash
+UPSTREAM_ID='<id from create response>'
+UPSTREAM_ETAG='<ETag from create response>'
+
+curl -fsS -i -X PUT "http://127.0.0.1:9090/admin/v1/upstreams/${UPSTREAM_ID}/api-key" \
+  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
+  -H "If-Match: $UPSTREAM_ETAG" \
+  -H "Content-Type: application/json" \
+  --data-binary @provider-key.json
+```
+
+cc-lb verifies the credential against the configured endpoint, encrypts it at
+rest, and returns `200` with a masked key hint and a new `ETag`. If the
+provider rejects the key, the upstream remains and the key is not saved.
+For `workspace_required`, add the workspace to the credential request.
+Keep the file out of source control and remove it after installing the key.
 
 ## Create an OpenAI, Gemini, or xAI API-key upstream
 
-Use the shared `POST /admin/v1/upstreams` request with the provider-specific values in this table. `base_url` may be omitted to use the listed default. `project_id` is optional for `openai_api_key` and `gemini_api_key`; it is accepted for provider metadata and must be non-empty when supplied. None of these kinds require an Anthropic key or an Anthropic workspace.
+Use the same `POST /admin/v1/upstreams` request with the body for your provider.
+Omit `base_url` to use the listed default. OpenAI and Gemini accept an optional
+non-empty `project_id`. None of these kinds use `workspace_id`.
 
-| Provider | `kind` | Default `base_url` | Credential field | Project requirement |
-| --- | --- | --- | --- | --- |
-| OpenAI | `openai_api_key` | `https://api.openai.com/` | `api_key_value`: OpenAI API key | No project required; optional non-empty `project_id` |
-| Gemini | `gemini_api_key` | `https://generativelanguage.googleapis.com/` | `api_key_value`: Gemini API key | No project required; optional non-empty `project_id` |
-| xAI | `xai_api_key` | `https://api.x.ai/` | `api_key_value`: xAI API key | Not used |
+| Provider | Create body | Default `base_url` |
+| --- | --- | --- |
+| OpenAI | `{"name":"openai-api-key","kind":"openai_api_key"}` | `https://api.openai.com/` |
+| Gemini | `{"name":"gemini-api-key","kind":"gemini_api_key"}` | `https://generativelanguage.googleapis.com/` |
+| xAI | `{"name":"xai-api-key","kind":"xai_api_key"}` | `https://api.x.ai/` |
 
-Create an OpenAI API-key upstream:
+[Install the API key](#install-the-api-key) with the new upstream's ID and
+`ETag`, using the key for the selected provider.
 
-```bash
-curl -X POST http://127.0.0.1:9090/admin/v1/upstreams \
-  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "openai-api-key",
-    "kind": "openai_api_key",
-    "base_url": "https://api.openai.com",
-    "api_key_value": "replace-with-your-openai-api-key"
-  }'
-```
+## Create a Vertex upstream
 
-Create a Gemini API-key upstream:
+Set the [Vertex target fields](/docs/reference/admin-api/#upstream-vertex-fields)
+when creating the upstream. Install an Express or regional `vertex_api_key`
+credential through the API-key writer. For a regional `vertex_credential`,
+set `vertex_credential_type` at creation and use
+`PUT /admin/v1/upstreams/{id}/google-credential` with `If-Match` and a JSON
+body containing `google_credential` (the credential JSON encoded as a
+string) and its `vertex_credential_type`.
 
-```bash
-curl -X POST http://127.0.0.1:9090/admin/v1/upstreams \
-  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "name": "gemini-api-key",
-    "kind": "gemini_api_key",
-    "base_url": "https://generativelanguage.googleapis.com",
-    "api_key_value": "replace-with-your-gemini-api-key"
-  }'
-```
+## Connect an OAuth upstream
 
-The admin API validates API-key credentials against the configured provider endpoint before storing them, encrypts them at rest, and returns only a masked key hint. Keep the literal key out of saved commands, shell history, and source control. For interactive OAuth setup, use the [provider OAuth flow](/docs/reference/admin-api/#oauth-flow). For OpenAI, Gemini, or xAI bundle imports, use the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import); Gemini subscription sign-in additionally requires the operator's [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers) and carries the [Antigravity terms warning](/docs/reference/admin-api/#oauth-flow).
+For interactive setup, use the [provider OAuth flow](/docs/reference/admin-api/#oauth-flow).
+To import an OpenAI, Gemini, or xAI token bundle, create the upstream, then
+call `PUT /admin/v1/upstreams/{id}/oauth-credential`. The
+[CLI/API OAuth bundle guide](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import)
+covers the request body and CLI command.
+Gemini subscription sign-in requires operator-configured [Antigravity client
+credentials](/docs/reference/configuration/#subscription-oauth-providers) and
+carries the [Antigravity terms warning](/docs/reference/admin-api/#oauth-flow).
 
 ## Create a principal and proxy key
 

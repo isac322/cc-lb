@@ -371,23 +371,53 @@ scanStaleClaims('install page', installPage, { allowAnthropicExample: true });
 // to provider-specific API-key and OAuth setup without requiring an Anthropic
 // credential first.
 const installDocs = `${readText('site/src/content/docs/getting-started/index.md')}\n${installPage}`;
+const anthropicInstall = extractMarkdownSection(installPage, /^## Create an Anthropic API-key upstream$/m);
 requirePattern(
-  'install docs: Anthropic API-key example',
-  installPage,
-  /curl[\s\S]{0,240}\/admin\/v1\/upstreams[\s\S]{0,500}"kind":\s*"anthropic_api_key"[\s\S]{0,180}"api_key_value"/i,
+  'install docs: Anthropic upstream create command',
+  anthropicInstall,
+  /curl[^\r\n]*\bPOST\b[^\r\n]*\/admin\/v1\/upstreams\s+\\[\s\S]*-d '[^'\r\n]*"kind"\s*:\s*"anthropic_api_key"/,
+);
+const upstreamCreateExamples = installPage.matchAll(/(?:-d '|`)(\{[^\r\n]*"kind"\s*:[^\r\n]*?\})(?:'|`)/g);
+const installKinds = new Set();
+for (const [, body] of upstreamCreateExamples) {
+  let example;
+  try {
+    example = JSON.parse(body);
+  } catch {
+    fail('install docs: invalid upstream create example JSON');
+    continue;
+  }
+  installKinds.add(example.kind);
+  for (const field of ['api_key_value', 'google_credential', 'oauth_tokens', 'oauth_token_bundle']) {
+    if (Object.hasOwn(example, field)) {
+      fail(`install docs: ${example.kind} create example includes credential field ${field}`);
+    }
+  }
+}
+for (const kind of ['anthropic_api_key', 'openai_api_key', 'gemini_api_key', 'xai_api_key']) {
+  if (!installKinds.has(kind)) fail(`install docs: missing ${kind} create example`);
+}
+const keyInstall = extractMarkdownSection(installPage, /^### Install the API key$/m);
+requirePattern('install docs: API-key body', keyInstall, /"api_key_value"\s*:/);
+requirePattern(
+  'install docs: API-key writer and revision',
+  keyInstall,
+  /curl[^\r\n]*\bPUT\b[^\r\n]*\/admin\/v1\/upstreams\/[^\r\n]+\/api-key"[\s\S]*If-Match:[^\r\n]*\r?\n[^\r\n]*\r?\n[^\r\n]*--data-binary @provider-key\.json/,
+);
+const oauthImport = extractMarkdownSection(endpointReference, /^### CLI\/API OAuth bundle import$/m);
+requirePattern(
+  'endpoint reference: OAuth credential writer',
+  oauthImport,
+  /PUT \/admin\/v1\/upstreams\/\{id\}\/oauth-credential`[\s\S]*?If-Match[\s\S]*?oauth_tokens[\s\S]*?oauth_token_bundle/,
+);
+const vertexInstall = extractMarkdownSection(installPage, /^## Create a Vertex upstream$/m);
+requirePattern(
+  'install docs: Vertex credential writer and fields',
+  vertexInstall,
+  /vertex_credential_type[\s\S]*PUT \/admin\/v1\/upstreams\/\{id\}\/google-credential` with `If-Match`[\s\S]*google_credential/,
 );
 requirePattern('install docs: README pointer', installDocs, /README/i);
 requirePattern('install docs: runtime-management pointer', installDocs, /runtime[- ]management/i);
-requirePattern(
-  'install docs: OpenAI API-key setup',
-  installPage,
-  /Create an OpenAI API-key upstream[\s\S]{0,700}"kind":\s*"openai_api_key"[\s\S]{0,180}"api_key_value"/i,
-);
-requirePattern(
-  'install docs: Gemini API-key setup',
-  installPage,
-  /Create a Gemini API-key upstream[\s\S]{0,700}"kind":\s*"gemini_api_key"[\s\S]{0,180}"api_key_value"/i,
-);
 requirePattern('install docs: interactive OAuth link', installPage, /\]\(\/docs\/reference\/admin-api\/#oauth-flow\)/i);
 requirePattern(
   'install docs: OAuth bundle link',
@@ -443,7 +473,8 @@ function extractMarkdownSection(text, headingPattern) {
 
   const bodyStart = headingMatch.index + headingMatch[0].length;
   const remainder = text.slice(bodyStart);
-  const nextHeadingOffset = remainder.search(/^###\s+/m);
+  const depth = headingMatch[0].match(/^#+/)[0].length;
+  const nextHeadingOffset = remainder.search(new RegExp(`^#{1,${depth}}\\s+`, 'm'));
   const sectionEnd = nextHeadingOffset === -1 ? text.length : bodyStart + nextHeadingOffset;
   return text.slice(headingMatch.index, sectionEnd);
 }

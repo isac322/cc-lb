@@ -117,7 +117,7 @@ impl Fixture {
             limit_reset_usage_refresh: None,
             dynamic_view: admin_test_common::dynamic_view_holder(&config),
             dynamic_view_rebinder: None,
-            config: Arc::new(config),
+            config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
             scheduler,
             admin_auth: admin_test_common::static_token_auth("test-token"),
             start_time: std::time::Instant::now(),
@@ -2332,7 +2332,7 @@ async fn background_identity_reads_remain_bound_to_current_credentials()
 }
 
 #[tokio::test]
-async fn documented_project_only_gemini_import_reads_credential_bound_metadata()
+async fn project_only_gemini_credential_reads_generation_bound_metadata()
 -> Result<(), Box<dyn std::error::Error>> {
     let mock = MockServer::start().await;
     let fixture = Fixture::new(&mock).await;
@@ -2340,15 +2340,8 @@ async fn documented_project_only_gemini_import_reads_credential_bound_metadata()
         .post(
             "/admin/v1/upstreams",
             json!({
-                "name": "project-only-import",
+                "name": "project-only-credential",
                 "kind": "gemini_oauth",
-                "project_id": "synthetic-project",
-                "oauth_tokens": {
-                    "access_token": "project-only-synthetic-access",
-                    "refresh_token": "project-only-synthetic-refresh",
-                    "expires_at_unix_secs": 1_900_000_000u64,
-                    "scopes": ["openid", "profile", "email"]
-                }
             }),
         )
         .await;
@@ -2357,17 +2350,29 @@ async fn documented_project_only_gemini_import_reads_credential_bound_metadata()
         .as_str()
         .ok_or("missing upstream id")?
         .parse::<Uuid>()?;
+    let mut bundle = OAuthTokenBundle {
+        access_token: "project-only-synthetic-access".to_owned(),
+        refresh_token: "project-only-synthetic-refresh".to_owned(),
+        expires_at_unix_secs: 1_900_000_000,
+        refresh_token_expires_at_unix_secs: None,
+        account_id: None,
+        project_id: Some("synthetic-project".to_owned()),
+        oauth_profile: Default::default(),
+        scopes: vec!["openid".to_owned()],
+        never_refresh: false,
+    };
+    let ciphertext = AeadEncryptedField::encrypt(&fixture.aead, &bundle, id.as_bytes())?;
     let upstream = fixture
         .storage
-        .get_by_id(id)
-        .await?
-        .ok_or("missing imported upstream")?;
-    let mut bundle = fixture.bundle(&upstream);
-    assert_eq!(
-        bundle.account_id, None,
-        "documented import does not invent an email"
-    );
-    assert_eq!(bundle.project_id.as_deref(), Some("synthetic-project"));
+        .store_oauth_tokens(
+            id,
+            created["spec_revision"]
+                .as_u64()
+                .ok_or("missing revision")?,
+            ciphertext,
+            false,
+        )
+        .await?;
     fixture.storage.put_upstream_subscription_metadata(
         &cc_lb_storage_api::UpstreamSubscriptionMetadataRecord {
             upstream_id: id, organization_uuid: None, organization_role: None, workspace_role: None,

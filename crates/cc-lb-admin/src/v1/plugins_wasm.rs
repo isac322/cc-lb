@@ -4,13 +4,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::Json;
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Extension, Multipart, Request, State};
 use axum::http::{StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::{Json, Router};
 use cc_lb_control::AuditPayload;
 use cc_lb_plugin_wire::schema::HookKind;
 use cc_lb_runtime_wasmtime::{ModuleInspection, WasmtimeRuntimeError};
@@ -33,6 +33,7 @@ use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const WASM_MAGIC: &[u8; 4] = b"\0asm";
@@ -77,17 +78,17 @@ struct UploadParts {
     expected_revision: Option<u64>,
 }
 
-pub fn router() -> Router<AdminState> {
+pub(crate) fn router() -> ProtectedRouter {
     let limiter = UploadRateLimitState::default();
-    let upload_layers =
-        ServiceBuilder::new().layer(middleware::from_fn_with_state(limiter, upload_rate_limit));
-
-    Router::new()
-        .route(UPLOAD_ROUTE, post(upload_wasm).route_layer(upload_layers))
-        .route(GC_ROUTE, post(gc_wasm))
+    let upload_layers = ServiceBuilder::new()
+        .layer(middleware::from_fn_with_state(limiter, upload_rate_limit))
         .layer(DefaultBodyLimit::max(
             (MAX_WASM_BLOB_BYTES as usize) + 4 * 1024 * 1024,
-        ))
+        ));
+
+    ProtectedRouter::new()
+        .route(UPLOAD_ROUTE, post(upload_wasm).route_layer(upload_layers))
+        .route(GC_ROUTE, post(gc_wasm))
 }
 
 async fn upload_rate_limit(

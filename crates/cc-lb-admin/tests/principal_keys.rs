@@ -429,7 +429,7 @@ async fn list_keys_queries_target_principal_without_scanning_all_keys() {
         warmup_window_verifier: None,
         limit_reset_usage_refresh: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: None,
         scheduler: None,
         admin_auth: admin_test_common::static_token_auth("test-token"),

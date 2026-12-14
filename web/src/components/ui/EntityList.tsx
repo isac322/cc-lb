@@ -144,6 +144,8 @@ export interface EntityListProps<T, F extends string, S extends string> {
   onSelect: (id: string) => void;
   /** First-run state when there is nothing at all. */
   empty: ReactNode;
+  /** Replaces the list and its toolbar when access to the data was denied. */
+  unavailable?: ReactNode;
   skeletonTestId: string;
   countSkeletonTestId?: string;
   className?: string;
@@ -262,6 +264,7 @@ export function EntityList<T, F extends string, S extends string>({
   selectedId,
   onSelect,
   empty,
+  unavailable,
   skeletonTestId,
   countSkeletonTestId,
   className,
@@ -319,6 +322,15 @@ export function EntityList<T, F extends string, S extends string>({
   const showToolbar = result.toolbar && !loading;
   const clear = toolbar.onClear;
   const query = toolbar.view.q.trim();
+
+  if (unavailable) {
+    return (
+      <aside className="flex w-full min-w-0 flex-col pt-4">
+        <PageHeader title={title} />
+        {unavailable}
+      </aside>
+    );
+  }
 
   return (
     <aside className={cx('flex min-h-0 flex-col', className)}>

@@ -1,8 +1,10 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+use axum::Router;
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, State},
     http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
@@ -59,8 +61,8 @@ const PKCE_FLOW_TTL_SECS: u64 = 900;
 const METADATA_REFRESH_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_OAUTH_UPSTREAM_BASE_URL: &str = "https://api.anthropic.com";
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> crate::rbac::routes::ProtectedRouter {
+    crate::rbac::routes::ProtectedRouter::new()
         .route("/admin/v1/oauth/draft/start", post(start_oauth_draft))
         .route("/admin/v1/oauth/draft/complete", post(complete_oauth_draft))
         .route(

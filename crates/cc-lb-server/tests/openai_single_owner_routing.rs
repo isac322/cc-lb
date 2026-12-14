@@ -138,16 +138,18 @@ async fn disable_seeded_upstreams(c: &reqwest::Client, s: &common::TestServer) {
 }
 
 async fn add_api_key_upstream(c: &reqwest::Client, s: &common::TestServer, fake: &Fake) {
-    let body = json!({
-        "name": format!("openai-{}", fake.account.name),
-        "kind": "openai_api_key",
-        "base_url": fake.base,
-        "api_key_value": format!("sk-{}", fake.account.name),
-        "skip_preflight": true,
-    });
-    let (status, value, _) =
-        admin(c, s, Method::POST, "/admin/v1/upstreams", Some(body), None).await;
-    assert_eq!(status, 201, "{value}");
+    common::create_upstream_with_credential(
+        c,
+        s.admin_addr,
+        "admin-token",
+        json!({
+            "name": format!("openai-{}", fake.account.name),
+            "kind": "openai_api_key",
+            "base_url": fake.base,
+        }),
+        common::FixtureCredential::ApiKey(&format!("sk-{}", fake.account.name)),
+    )
+    .await;
 }
 
 async fn proxy(

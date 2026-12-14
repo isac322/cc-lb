@@ -1077,7 +1077,7 @@ async fn rpl_05_key_replace_rebinds_live() {
     let put = stack
         .admin(
             Method::PUT,
-            &format!("{UPSTREAMS}/{}", upstream.id),
+            &format!("{UPSTREAMS}/{}/api-key", upstream.id),
             Some(json!({"api_key_value": KEY_2})),
             Some(&before.etag()),
         )

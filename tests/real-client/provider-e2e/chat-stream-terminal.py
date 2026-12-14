@@ -84,15 +84,17 @@ class Ledger:
         self.record(kind, identifier, "already stopped by this harness", "stopped")
 
 
-def request(port, path, body=None, token=None, timeout=2):
+def request(port, path, body=None, token=None, timeout=2, *, method=None, if_match=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     headers = {}
     if token:
         headers["Authorization"] = "Bearer " + token
     if body is not None:
         headers["Content-Type"] = "application/json"
+    if if_match is not None:
+        headers["If-Match"] = if_match
     try:
-        connection.request("POST" if body is not None else "GET", path,
+        connection.request(method or ("POST" if body is not None else "GET"), path,
                            json.dumps(body) if body is not None else None, headers)
         response = connection.getresponse()
         return response.status, response.read()
@@ -338,8 +340,9 @@ class Run:
         thread.start()
         return server
 
-    def admin(self, path, body=None):
-        status, data = request(self.admin_port, "/admin/v1/" + path, body, ADMIN_TOKEN)
+    def admin(self, path, body=None, *, method=None, if_match=None):
+        status, data = request(self.admin_port, "/admin/v1/" + path, body, ADMIN_TOKEN,
+                               method=method, if_match=if_match)
         require(status in (200, 201), f"admin {path.split('?')[0]} returned {status}: {data[:200]!r}")
         return json.loads(data)
 
@@ -414,9 +417,13 @@ token_env = "CC_LB_ADMIN_TOKEN"
             except OSError:
                 return False
         self.until("server readiness", ready)
-        self.upstream_id = self.admin("upstreams", {"name": "chat-terminal-loopback", "kind": "openai_api_key",
-            "api_key_value": UPSTREAM_KEY, "base_url": f"http://127.0.0.1:{upstream.server_port}",
-            "skip_preflight": True, "warmup_enabled": False})["id"]
+        seeded = self.admin("upstreams", {"name": "chat-terminal-loopback", "kind": "openai_api_key",
+            "warmup_enabled": False})
+        self.upstream_id = seeded["id"]
+        self.admin(f"upstreams/{self.upstream_id}/api-key",
+            {"api_key_value": UPSTREAM_KEY, "skip_preflight": True,
+             "base_url": f"http://127.0.0.1:{upstream.server_port}"},
+            method="PUT", if_match=f'W/"{seeded["spec_revision"]}"')
         self.principal = self.admin("principals", {"name": "chat-terminal-loopback", "kind": "machine",
             "allowed_models": [MODEL], "allowed_upstreams": [self.upstream_id], "default_limits": []})["id"]
         self.key = self.admin(f"principals/{self.principal}/keys", {"label": "chat-terminal"})["plaintext_key"]

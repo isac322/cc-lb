@@ -51,18 +51,12 @@ cc-lb does not retry `400`, `403`, `5xx`, `529`, or connection failures on anoth
 
 ## Anthropic API-key upstreams
 
-An API-key upstream stores a literal Anthropic API key supplied at create time:
-
-```json
-{
-  "name": "primary-api-key",
-  "kind": "anthropic_api_key",
-  "base_url": "https://api.anthropic.com",
-  "api_key_value": "sk-ant-..."
-}
-```
-
-Send the key itself as `api_key_value` in the create request. cc-lb encrypts the credential for database storage and never returns the key; responses carry a masked `key_hint` such as `sk-ant-api03-...wxyz` instead. Keep plaintext credentials out of saved commands, shell history, and source control.
+Create an `anthropic_api_key` upstream without a credential. Use its ID and
+`ETag` to install the key with `PUT /admin/v1/upstreams/{id}/api-key`.
+Send `api_key_value` in the body and the `ETag` in `If-Match`. cc-lb encrypts
+the credential at rest and returns only a masked `key_hint`, such as
+`sk-ant-api03-...wxyz`. Keep plaintext credentials out of saved commands, shell
+history, and source control.
 
 ### Supported keys
 
@@ -78,7 +72,7 @@ Unknown prefixes are not rejected locally; the probes classify them.
 
 ### Preflight
 
-Create and key, workspace, or `base_url` updates run preflight before anything is stored. `POST /admin/v1/upstreams/preflight` runs the same checks on a candidate key without saving it, and `POST /admin/v1/upstreams/{id}/preflight` re-checks a stored key. The inference probe goes to the configured `base_url`, the same host proxied traffic uses. A rejected key returns a remediation code, such as `key_invalid` for a `401`, with an operator message and nothing stored. Send `skip_preflight: true` to save a key the provider cannot be asked about; it is stored unverified until a re-check.
+Key installation runs preflight before storing the key. Changing connection fields can recheck the stored credential. `POST /admin/v1/upstreams/preflight` checks a candidate key without saving it, and `POST /admin/v1/upstreams/{id}/preflight` rechecks a stored key. The inference probe uses the same host as proxied traffic. A rejected key returns a remediation code such as `key_invalid` for a `401`. Rejection does not change the stored credential or delete the upstream. Send `skip_preflight: true` to store a locally valid key without the provider check.
 
 ### Workspaces
 
@@ -94,41 +88,44 @@ Credits used are always an estimate at list price, because Anthropic reports tok
 
 ### Endpoint and security
 
-`base_url` must use `http` or `https` and must not contain credentials. Workspace lists and reported usage need the default endpoint, `https://api.anthropic.com`. Changing `base_url` does not require re-entering the key, so an admin who can edit an upstream can direct its stored key to any host. The change is audited with the old and new hosts and the key is re-checked at the new host.
+`base_url` must use `http` or `https` and cannot contain credentials. Workspace lists and reported usage need the default endpoint, `https://api.anthropic.com`. Changing `base_url` does not require re-entering the key. Grant upstream edit access only to operators trusted to redirect credentialed traffic. The audit entry records the old and new hosts, not the key.
 
 API-key preflight and usage state do not affect `/readyz`.
 
 ## OpenAI and Gemini API-key upstreams
 
-OpenAI and Gemini API-key upstreams use the same authenticated `POST /admin/v1/upstreams` create request as Anthropic. The request must include `name`, the provider-specific `kind`, and the literal provider key in `api_key_value`; `base_url` is optional and defaults as shown:
+Use the same create and install steps as for Anthropic. Set the provider's
+`kind` and `name` on `POST /admin/v1/upstreams`, then install the key through
+`PUT /admin/v1/upstreams/{id}/api-key`.
 
-| Provider | `kind` | Default `base_url` | Credential field | `project_id` |
-| --- | --- | --- | --- | --- |
-| OpenAI | `openai_api_key` | `https://api.openai.com/` | `api_key_value` (OpenAI API key) | Optional; if supplied, it must be non-empty |
-| Gemini | `gemini_api_key` | `https://generativelanguage.googleapis.com/` | `api_key_value` (Gemini API key) | Optional; if supplied, it must be non-empty |
+| Provider | `kind` | Default `base_url` | `project_id` |
+| --- | --- | --- | --- |
+| OpenAI | `openai_api_key` | `https://api.openai.com/` | Optional; if supplied, it must be non-empty |
+| Gemini | `gemini_api_key` | `https://generativelanguage.googleapis.com/` | Optional; if supplied, it must be non-empty |
 
 cc-lb applies the stored credential using the provider-native signer: OpenAI requests use `Authorization: Bearer <key>`, and Gemini native requests use `x-goog-api-key: <key>`. Clients still authenticate to cc-lb with the issued proxy key.
 
-For either kind, send a body such as:
-
-```json
-{
-  "name": "provider-api-key",
-  "kind": "openai_api_key",
-  "base_url": "https://api.openai.com",
-  "api_key_value": "replace-with-the-provider-api-key"
-}
-```
-
-Change `kind` and `base_url` to `gemini_api_key` and `https://generativelanguage.googleapis.com` for Gemini. `project_id` is accepted for either API-key kind but is not required; Anthropic-only `workspace_id` is not used. The admin API preflights the key against the configured provider endpoint unless `skip_preflight` is requested, encrypts the stored credential, and returns only a masked key hint. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists the provider-native routes and eligible API-key credentials.
+These kinds do not use Anthropic's `workspace_id`. The admin API preflights
+the key against the configured provider endpoint unless you pass
+`skip_preflight: true`. The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary)
+lists provider-native routes and eligible credentials.
 
 Choose a model supported by the provider for the principal's `allowed_models`; the principal and proxy key are provider-neutral and do not require an Anthropic key. The request's model must match that allowed model and the provider-native route.
+
+## Vertex credentials
+
+For `vertex_api_key`, create an Express or regional upstream, then install the
+key through the API-key writer. For `vertex_credential`, create a regional
+upstream with `project_id`, `location`, and `vertex_credential_type`. Install
+its JSON credential through `PUT /admin/v1/upstreams/{id}/google-credential`
+with the credential's type and the current `ETag` in `If-Match`. The write
+can change the stored credential type. See the [Vertex admin fields](/docs/reference/admin-api/#upstream-vertex-fields).
 
 ## OAuth upstreams
 
 For an Anthropic, OpenAI, Gemini, or xAI (`xai_oauth`) OAuth upstream, use the authenticated [interactive provider OAuth flow](/docs/reference/admin-api/#oauth-flow): start the provider-specific draft, open the returned authorization or verification URL (follow the device-code instructions for OpenAI device mode or Grok/xAI), then complete it with the returned state token (and code where required).
 
-OpenAI, Gemini, and xAI also accept imported OAuth token bundles through the authenticated admin API; see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import) for provider-specific fields. Gemini subscription sign-in requires operator-configured [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers); Vertex uses its separate `vertex_api_key` or `vertex_credential` upstreams and does not use subscription OAuth or ambient ADC.
+OpenAI, Gemini, and xAI also accept token bundles via `PUT /admin/v1/upstreams/{id}/oauth-credential` with `If-Match`; see the [CLI/API OAuth bundle reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import) for provider-specific fields. Gemini subscription sign-in requires operator-configured [Antigravity client credentials](/docs/reference/configuration/#subscription-oauth-providers); Vertex uses its separate `vertex_api_key` or `vertex_credential` upstreams and does not use subscription OAuth or ambient ADC.
 
 OAuth warm-up is opt-out after credentials exist for all three warm-up-eligible OAuth kinds (`anthropic_oauth`, `openai_oauth`, and `gemini_oauth`; `xai_oauth` excludes warm-up). Operators can disable it per upstream with an ETag-protected update.
 

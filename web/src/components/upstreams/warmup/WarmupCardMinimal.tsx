@@ -1,7 +1,8 @@
-import { ChevronRight, History, Zap } from 'lucide-react';
+import { History, Zap } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { windowLabel } from '../../../lib/api';
+import { useOrdinaryPermission } from '../../../lib/authSession';
 import { getWindowColor } from '../../../lib/colors';
 import {
   COPY,
@@ -43,7 +44,6 @@ import {
 import { RelativeTime } from '../../ui/RelativeTime';
 import { Select } from '../../ui/Select';
 import { OUTCOME_LABEL, REASON_LABEL } from './parts/copy';
-import { WarmupConfigModal } from './parts/WarmupConfigModal';
 import {
   laneFailureAttempt,
   OUTCOME_SEVERITY,
@@ -287,21 +287,6 @@ function FailurePanel({
           ? ' Reconnect from the notice above.'
           : null}
       </p>
-      {attempt.error_detail ? (
-        <details className="group mt-1">
-          <summary className="inline-flex cursor-pointer list-none items-center gap-1 rounded-sm text-caption text-text-muted transition-colors hover:text-text max-md:min-h-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1 [&::-webkit-details-marker]:hidden">
-            <ChevronRight
-              aria-hidden="true"
-              strokeWidth={1.75}
-              className="size-3 transition-transform group-open:rotate-90"
-            />
-            Details
-          </summary>
-          <code className="mt-1 block break-words font-mono text-data text-text-muted">
-            {attempt.error_detail}
-          </code>
-        </details>
-      ) : null}
     </div>
   );
 }
@@ -335,6 +320,9 @@ function WarmupCardMinimalInner({
   upstream,
   credentialNoticeShown,
 }: Required<WarmupCardProps>) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('upstreams:update');
+  const canFire = can('upstreams:warmup');
   const updateSettings = useUpdateUpstreamWarmupSettings();
   const clearPlugin = useClearUpstreamWarmupDialectPlugin();
   const fireWarmup = useFireNowUpstreamWarmup();
@@ -365,7 +353,6 @@ function WarmupCardMinimalInner({
   const [fireLaneChoice, setFireLaneChoice] = useState<FireLaneChoice>('both');
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [historyLane, setHistoryLane] = useState<WarmupLane | 'all'>('all');
-  const [configOpen, setConfigOpen] = useState(false);
 
   const isMountedRef = useRef(true);
   const cooldownTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -459,6 +446,7 @@ function WarmupCardMinimalInner({
       }
       return;
     }
+    if (val === storedPluginId) return;
     setPendingPluginValue(val);
 
     updateSettings.mutate(
@@ -655,15 +643,7 @@ function WarmupCardMinimalInner({
   const summaryPending = summaryQ.isPending;
   const pluginRegistryPending = registry.isPending;
 
-  const pluginSnapshot =
-    summary?.dialect_plugin ??
-    (upstream.warmup_dialect_plugin
-      ? {
-          wasm_registry_id: upstream.warmup_dialect_plugin.wasm_registry_id,
-          wire_version: upstream.warmup_dialect_plugin.wire_version,
-          config: upstream.warmup_dialect_plugin.config ?? {},
-        }
-      : null);
+  const plugin = summary?.dialect_plugin ?? upstream.warmup_dialect_plugin;
 
   let statusTone: 'ok' | 'warn' | 'danger' | 'neutral' | 'live' = 'neutral';
   let statusLabel = 'Paused';
@@ -719,6 +699,7 @@ function WarmupCardMinimalInner({
         // Lane choices come from the summary; firing before it loads would
         // silently drop the default "Both" on multi-lane upstreams.
         disabled={
+          !canFire ||
           !summary ||
           firing ||
           fireWarmup.isPending ||
@@ -743,7 +724,7 @@ function WarmupCardMinimalInner({
         aria-label="Toggle warmup"
         checked={upstream.warmup_enabled}
         data-testid="warmup-switch"
-        disabled={settingsPending}
+        disabled={!canEdit || settingsPending}
         onChange={handleToggle}
         className="ml-1"
       />
@@ -854,17 +835,8 @@ function WarmupCardMinimalInner({
                     <ShapePluginHelpHover />
                   </span>
                 }
-                action={
-                  pluginSnapshot ? (
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      data-testid="warmup-config-button"
-                      onClick={() => setConfigOpen(true)}
-                    >
-                      View plugin config
-                    </Button>
-                  ) : undefined
+                description={
+                  plugin?.config_set ? 'Plugin config set' : undefined
                 }
               >
                 {pluginRegistryPending ? (
@@ -891,7 +863,7 @@ function WarmupCardMinimalInner({
                       size="sm"
                       value={selectedPluginValue}
                       onChange={handlePluginChange}
-                      disabled={settingsPending}
+                      disabled={!canEdit || settingsPending}
                       aria-label={COPY.dialectPluginLabel}
                       allLabel={COPY.defaultPluginOption}
                       options={[
@@ -976,7 +948,7 @@ function WarmupCardMinimalInner({
         </div>
 
         <ConfirmDialog
-          open={confirmFireOpen}
+          open={canFire && confirmFireOpen}
           onOpenChange={handleConfirmFireOpenChange}
           title={COPY.confirmFireTitle}
           description={COPY.confirmFireBody.replace(
@@ -1042,14 +1014,6 @@ function WarmupCardMinimalInner({
           destructive={true}
         />
       </DetailSection>
-
-      {pluginSnapshot && (
-        <WarmupConfigModal
-          open={configOpen}
-          onOpenChange={setConfigOpen}
-          plugin={pluginSnapshot}
-        />
-      )}
 
       <WarmupHistoryDrawer
         open={drawerOpen}

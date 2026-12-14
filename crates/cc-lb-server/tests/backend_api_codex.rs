@@ -479,34 +479,27 @@ async fn backend_codex_mixed_pool_fails_over_only_between_oauth_upstreams() {
     let server = common::spawn_test_server_with_openai_budget("").await;
     let client = Client::new();
     openai_oauth_public_compat::setup(&server, &fake.base, &client).await;
-    let (status, _, _) = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name":"api-key-mixed","kind":"openai_api_key",
-            "base_url":fake.base,"api_key_value":"test-api-key","skip_preflight":true
-        })),
-        None,
+        server.admin_addr,
+        "admin-token",
+        json!({"name": "api-key-mixed", "kind": "openai_api_key", "base_url": fake.base}),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
-    let _ = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name":"oauth-second","kind":"openai_oauth","base_url":fake.base,
-            "oauth_tokens":{
-                "access_token":"test-access-2","refresh_token":"",
-                "expires_at_unix_secs":4102444800u64,
-                "account_id":"acct-test-2","scopes":[],"never_refresh":true
-            },
-            "skip_preflight":true
+        server.admin_addr,
+        "admin-token",
+        json!({"name": "oauth-second", "kind": "openai_oauth", "base_url": fake.base}),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access-2",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test-2",
+            "scopes": [],
+            "never_refresh": true
         })),
-        None,
     )
     .await;
     let principals = openai_oauth_public_compat::admin(
@@ -605,21 +598,14 @@ async fn backend_codex_api_key_only_principal_has_no_eligible_upstream() {
         )
         .await;
     }
-    let (status, _, _) = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name":"api-key-only",
-            "kind":"openai_api_key",
-            "api_key_value":"test-api-key",
-            "skip_preflight":true
-        })),
-        None,
+        server.admin_addr,
+        "admin-token",
+        json!({"name": "api-key-only", "kind": "openai_api_key"}),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
     let response = client
         .post(format!(
             "http://{}/openai/backend-api/codex/responses",
@@ -941,30 +927,26 @@ pub(crate) async fn add_oauth_upstream(
     base: &str,
     account_id: &str,
 ) {
-    let (status, body, _) = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         client,
-        server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": name,
             "kind": "openai_oauth",
             "base_url": base,
-            "oauth_tokens": {
-                "access_token": format!("access-{account_id}"),
-                "refresh_token": "",
-                "expires_at_unix_secs": 4102444800u64,
-                "account_id": account_id,
-                "scopes": [],
-                "never_refresh": true
-            },
             "warmup_enabled": false,
-            "skip_preflight": true
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": format!("access-{account_id}"),
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": account_id,
+            "scopes": [],
+            "never_refresh": true
         })),
-        None,
     )
     .await;
-    assert_eq!(status, 201, "{body}");
 }
 
 #[tokio::test]
@@ -1198,22 +1180,14 @@ async fn backend_codex_images_edits_uses_files_cap_and_rejects_api_key_only_pool
     assert_eq!(edit_over_messages_cap.status(), 200);
 
     disable_all_seeded_upstreams(&client, &server).await;
-    let (status, _, _) = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
-            "name": "api-key-only-images",
-            "kind": "openai_api_key",
-            "base_url": fake.base,
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        server.admin_addr,
+        "admin-token",
+        json!({"name": "api-key-only-images", "kind": "openai_api_key", "base_url": fake.base}),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
 
     let gen_count_before = fake
         .state
@@ -1401,22 +1375,18 @@ async fn backend_codex_realtime_call_pins_hangup_to_owning_oauth_upstream() {
     add_oauth_upstream(&client, &server, "oauth-first", &fake.base, "acct-first").await;
     add_oauth_upstream(&client, &server, "oauth-second", &fake.base, "acct-second").await;
 
-    let (status, _, _) = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "api-key-mixed",
             "kind": "openai_api_key",
             "base_url": format!("{}v1", fake.origin),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
 
     let principals = openai_oauth_public_compat::admin(
         &client,
@@ -1573,22 +1543,18 @@ async fn backend_codex_hangup_never_routes_to_api_key_owner() {
     .await;
     let client = Client::new();
     disable_all_seeded_upstreams(&client, &server).await;
-    let (status, _, _) = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "api-key-owner",
             "kind": "openai_api_key",
             "base_url": format!("{}v1", fake.origin),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(status, 201);
 
     let key = &server.managed_key.plaintext;
     let public_create = client
@@ -1828,22 +1794,18 @@ async fn backend_codex_disabled_oauth_owner_fails_over_with_encrypted_state() {
 
     add_oauth_upstream(&client, &server, "oauth-owner-a", &base, "acct-a").await;
     add_oauth_upstream(&client, &server, "oauth-fallback-b", &base, "acct-b").await;
-    let (api_st, api_body, _) = openai_oauth_public_compat::admin(
+    common::create_upstream_with_credential(
         &client,
-        &server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        "admin-token",
+        json!({
             "name": "api-key-c",
             "kind": "openai_api_key",
             "base_url": format!("http://{addr}/v1"),
-            "api_key_value": "test-api-key",
-            "skip_preflight": true
-        })),
-        None,
+        }),
+        common::FixtureCredential::ApiKey("test-api-key"),
     )
     .await;
-    assert_eq!(api_st, 201, "{api_body}");
 
     let (_, ups, _) = openai_oauth_public_compat::admin(
         &client,

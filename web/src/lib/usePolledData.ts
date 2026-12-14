@@ -4,6 +4,7 @@ import {
   useQuery,
 } from '@tanstack/react-query';
 import { useEffect, useRef } from 'react';
+import { isPermissionDenied } from './api';
 import { useVisibility } from './visibilityManager';
 
 export type PolledDataResult<TData, TError> = UseQueryResult<TData, TError>;
@@ -23,7 +24,10 @@ export function usePolledData<
 
   const query = useQuery({
     ...options,
-    refetchInterval: isHidden ? false : refetchInterval,
+    // A denied read stays denied until the role changes; polling it only
+    // writes another authz_denied audit row each interval.
+    refetchInterval: (q) =>
+      isHidden || isPermissionDenied(q.state.error) ? false : refetchInterval,
   });
 
   useEffect(() => {

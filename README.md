@@ -151,7 +151,7 @@ docker run --rm --name cc-lb \
 
 The image's default command is `serve --config /etc/cc-lb/cc-lb.toml`, matching the read-only mount above.
 
-Create a database-backed upstream with `POST /admin/v1/upstreams`, create a principal with `POST /admin/v1/principals`, and issue its proxy key with `POST /admin/v1/principals/{id}/keys`. Use the admin Bearer token from `CC_LB_ADMIN_TOKEN`. With this container's loopback-only port publishing, the admin API and dashboard are at `http://127.0.0.1:9090/`; a native source build with default listeners uses `http://[::1]:9090/` instead.
+Create a database-backed upstream with `POST /admin/v1/upstreams`, then install its API key with `PUT /admin/v1/upstreams/{id}/api-key` and the create response's `ETag` in `If-Match`. Create a principal with `POST /admin/v1/principals` and issue its proxy key with `POST /admin/v1/principals/{id}/keys`. The quick start uses the `CC_LB_ADMIN_TOKEN` static bearer; see [admin access control](./docs/runtime-management.md#admin-access-control-rbac) before granting access to other operators. With this container's loopback-only port publishing, the admin API and dashboard are at `http://127.0.0.1:9090/`; a native source build with default listeners uses `http://[::1]:9090/` instead.
 
 With an empty database, `/healthz` returns `200` while `/readyz` returns `503` with `no_ready_principal`. Configure a principal and an upstream through the admin API or dashboard before sending client requests.
 

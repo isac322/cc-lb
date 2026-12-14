@@ -13,6 +13,7 @@ import {
 } from 'react';
 import { toast } from 'sonner';
 import { ApiError } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { type CouponAdvice, deriveCouponAdvice } from '../../lib/couponAdvice';
 import { couponInventoryForUpstream } from '../../lib/couponInventory';
 import { formatWait, type NudgeQuotaWindow } from '../../lib/couponNudge';
@@ -205,8 +206,11 @@ export function LimitResetAction({
   initialOwnedCount?: number | null;
   returnFocus?: HTMLElement | null;
 }) {
+  const can = useOrdinaryPermission();
+  const canReadAccount = can('upstreams:read_account');
+  const canClaim = can('upstreams:claim_limit_reset');
   const isOpenAI = upstream.kind === 'openai_oauth';
-  const isOauth = capabilitiesOf(upstream.kind).limitReset;
+  const isOauth = capabilitiesOf(upstream.kind).limitReset && canReadAccount;
   const surfaceUrl = isOpenAI
     ? 'https://chatgpt.com/codex/settings/usage'
     : 'https://claude.ai/settings/usage';
@@ -821,7 +825,9 @@ export function LimitResetAction({
                     variant="primary"
                     size="sm"
                     loading={claimInFlight}
-                    disabled={!selectedUsable || !data || queryError}
+                    disabled={
+                      !canClaim || !selectedUsable || !data || queryError
+                    }
                     onClick={() => {
                       if (!selected || !data || !selectedUsable || queryError)
                         return;

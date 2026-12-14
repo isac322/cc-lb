@@ -56,12 +56,12 @@ describe('ApiKeyNotice', () => {
     onRecheck: vi.fn(),
   });
 
-  test('K1: rejection keeps last_error and offers Replace key', () => {
+  test('K1: rejection explains the remediation and offers Replace key', () => {
     const h = handlers();
     render(
       <ApiKeyNotice
         kind="rejected"
-        lastError="Anthropic rejected this key. Check for a typo, or the key is expired or deleted."
+        lastError="key_invalid"
         rechecking={false}
         recheckError={null}
         {...h}
@@ -70,7 +70,7 @@ describe('ApiKeyNotice', () => {
     expect(screen.getByText('Anthropic rejected this key')).toBeDefined();
     expect(
       screen.getByText(
-        'Anthropic rejected this key. Check for a typo, or the key is expired or deleted. Replace the key → requests through this upstream succeed again.',
+        'Check for a typo or an expired or deleted key. Replace the key → requests through this upstream succeed again.',
       ),
     ).toBeDefined();
     expect(screen.queryByText(/endpoint/)).toBeNull();
@@ -83,7 +83,7 @@ describe('ApiKeyNotice', () => {
     render(
       <ApiKeyNotice
         kind="rejected"
-        lastError="Your endpoint rejected this key. Check the key and the Base URL."
+        lastError="key_forbidden"
         rechecking={false}
         recheckError={null}
         {...handlers(null)}
@@ -168,7 +168,7 @@ describe('ApiKeyNotice', () => {
     render(
       <ApiKeyNotice
         kind="check_failed"
-        lastError="Couldn't reach Anthropic — the key wasn't checked."
+        lastError="probe_unreachable"
         rechecking
         recheckError="timeout"
         {...handlers()}
@@ -177,7 +177,7 @@ describe('ApiKeyNotice', () => {
     expect(screen.getByText('Last check failed')).toBeDefined();
     expect(
       screen.getByText(
-        "Couldn't reach Anthropic — the key wasn't checked. Re-check → confirm the key works.",
+        'Could not reach the endpoint to check the key. Re-check → confirm the key works.',
       ),
     ).toBeDefined();
     expect(screen.getByRole('button', { name: 'Checking…' })).toBeDefined();
@@ -186,23 +186,18 @@ describe('ApiKeyNotice', () => {
     );
   });
 
-  // UI-K-05: operator-phrased last_error never overflows a 390 px pane.
-  test('K1/K3 bodies wrap long last_error text', () => {
-    const long = `Anthropic answered 401 - invalid x-api-key ${'x'.repeat(160)}`;
-    for (const kind of ['rejected', 'check_failed'] as const) {
-      const view = render(
-        <ApiKeyNotice
-          kind={kind}
-          lastError={long}
-          rechecking={false}
-          recheckError={null}
-          {...handlers()}
-        />,
-      );
-      expect(screen.getByText(new RegExp(long)).className).toContain(
-        'break-words',
-      );
-      view.unmount();
-    }
+  test('does not render text from a legacy provider failure', () => {
+    const legacyFailure = 'provider echoed internal credential metadata';
+    render(
+      <ApiKeyNotice
+        kind="rejected"
+        lastError={legacyFailure as never}
+        rechecking={false}
+        recheckError={null}
+        {...handlers()}
+      />,
+    );
+    expect(screen.queryByText(new RegExp(legacyFailure))).toBeNull();
+    expect(screen.getByRole('button', { name: 'Replace key' })).toBeDefined();
   });
 });

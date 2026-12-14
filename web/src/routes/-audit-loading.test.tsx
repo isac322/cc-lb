@@ -502,3 +502,22 @@ test('background audit fetching leaves manual Refresh idle and enabled', () => {
   expect(refresh.hasAttribute('aria-busy')).toBe(false);
   expect(refresh.textContent).toBe('Refresh');
 });
+
+test('a shadow decision row shows no response status', () => {
+  mockEntries([
+    {
+      request_id: 'shadow-1',
+      ts: 961_286_400,
+      status: 200,
+      principal_id: '',
+      route: '/admin/v1/upstreams',
+      upstream: 'admin',
+      admin_action: 'shadow_would_deny',
+    },
+  ]);
+  Object.assign(AuditRoute, { useSearch: () => ({ type: 'all' }) });
+  render(<AuditComponent />);
+  const [row] = tableRows();
+  expect(row?.textContent).toContain('/upstreams');
+  expect(within(row as HTMLElement).queryByText('200')).toBeNull();
+});

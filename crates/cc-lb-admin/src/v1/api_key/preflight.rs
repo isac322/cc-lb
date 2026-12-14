@@ -28,8 +28,8 @@ use cc_lb_storage_api::{
     RemediationCode, UpstreamApiKeyDetailsRecord, UpstreamKind, UpstreamRecord,
 };
 use cc_lb_vertex_auth::{
-    MintError, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport, mint_once,
-    parse_credential,
+    CanonicalCredential, MintError, TokenEndpoint, TokenRequest, TokenResponse, TokenTransport,
+    mint_once, parse_credential,
 };
 use http_body_util::{BodyExt, Full, Limited};
 use serde::{Deserialize, Serialize};
@@ -363,6 +363,82 @@ pub(crate) async fn vertex_preflight(
     body: &PreflightRequest,
     kind: UpstreamKind,
 ) -> Result<PreflightOutcome, UpstreamError> {
+    vertex_preflight_with_transport(state, body, kind, || vertex_token_transport(state)).await
+}
+
+fn vertex_token_transport(state: &AdminState) -> std::sync::Arc<dyn TokenTransport> {
+    std::sync::Arc::new(AdminTokenTransport {
+        http: state.anthropic_org_api.http().clone(),
+        max_body_bytes: state.anthropic_org_api.limits().max_body_bytes,
+        timeout: state.anthropic_org_api.limits().per_probe,
+    })
+}
+
+pub(in crate::v1) async fn vertex_api_key_preflight(
+    state: &AdminState,
+    config: &VertexUpstreamConfig,
+    base_url: Option<&Url>,
+    key: &NormalizedApiKey,
+) -> PreflightOutcome {
+    let default_origin;
+    let origin = match base_url {
+        Some(url) => url,
+        None => {
+            default_origin = vertex_default_origin(config);
+            &default_origin
+        }
+    };
+    let result = vertex_probe(state, origin, config, "x-goog-api-key", key.as_str()).await;
+    provider_outcome_with_hint(
+        key_hint(key.as_str()),
+        now_unix_secs(state),
+        UpstreamKind::VertexApiKey,
+        vertex_project_id(config),
+        result,
+    )
+}
+
+pub(crate) async fn vertex_credential_preflight(
+    state: &AdminState,
+    config: &VertexUpstreamConfig,
+    base_url: Option<&Url>,
+    credential: &CanonicalCredential,
+) -> Result<PreflightOutcome, UpstreamError> {
+    let default_origin;
+    let origin = match base_url {
+        Some(url) => url,
+        None => {
+            default_origin = vertex_default_origin(config);
+            &default_origin
+        }
+    };
+    vertex_credential_outcome(
+        state,
+        config,
+        origin,
+        credential,
+        vertex_token_transport(state),
+    )
+    .await
+}
+
+fn vertex_default_origin(config: &VertexUpstreamConfig) -> Url {
+    Url::parse(&cc_lb_domain::vertex_origin(&config.target)).expect("Vertex origin is a valid URL")
+}
+
+fn vertex_project_id(config: &VertexUpstreamConfig) -> Option<&str> {
+    match &config.target {
+        VertexTarget::Regional { project_id, .. } => Some(project_id),
+        VertexTarget::Express => None,
+    }
+}
+
+async fn vertex_preflight_with_transport(
+    state: &AdminState,
+    body: &PreflightRequest,
+    kind: UpstreamKind,
+    transport: impl FnOnce() -> std::sync::Arc<dyn TokenTransport>,
+) -> Result<PreflightOutcome, UpstreamError> {
     let config = vertex_config(
         kind,
         body.project_id.as_deref(),
@@ -388,11 +464,7 @@ pub(crate) async fn vertex_preflight(
             Ok::<Url, UpstreamError>(origin)
         })
         .transpose()?;
-    let base_url = custom.unwrap_or_else(|| {
-        Url::parse(&cc_lb_domain::vertex_origin(&config.target))
-            .expect("Vertex origin is a valid URL")
-    });
-    let (hint, result) = match kind {
+    match kind {
         UpstreamKind::VertexApiKey => {
             if body.google_credential.is_some() {
                 return Err(UpstreamError::InvalidInput {
@@ -402,9 +474,7 @@ pub(crate) async fn vertex_preflight(
             }
             let key = normalize_key_input(body.api_key_value.as_deref())?;
             gate_key(&key)?;
-            let result =
-                vertex_probe(state, &base_url, &config, "x-goog-api-key", key.as_str()).await;
-            (key_hint(key.as_str()), result)
+            Ok(vertex_api_key_preflight(state, &config, custom.as_ref(), &key).await)
         }
         UpstreamKind::VertexCredential => {
             if body.api_key_value.is_some() {
@@ -425,66 +495,53 @@ pub(crate) async fn vertex_preflight(
                     field: "google_credential".to_owned(),
                     reason: error.code().to_owned(),
                 })?;
-            let token = mint_once(
-                &credential,
-                std::sync::Arc::new(AdminTokenTransport {
-                    http: state.anthropic_org_api.http().clone(),
-                    max_body_bytes: state.anthropic_org_api.limits().max_body_bytes,
-                    timeout: state.anthropic_org_api.limits().per_probe,
-                }),
-                state.clock.clone(),
-            )
-            .await;
-            let result = match token {
-                Ok(token) => {
-                    let bearer =
-                        token
-                            .header
-                            .to_str()
-                            .map_err(|_| UpstreamError::InvalidInput {
-                                field: "google_credential".to_owned(),
-                                reason: "invalid Google credential".to_owned(),
-                            })?;
-                    vertex_probe(state, &base_url, &config, "authorization", bearer).await
-                }
-                Err(error) => {
-                    tracing::warn!(error_kind = %error, "Vertex credential preflight mint failed");
-                    let code = match error {
-                        MintError::PermissionDenied => RemediationCode::KeyForbidden,
-                        MintError::InvalidClient
-                        | MintError::UnauthorizedClient
-                        | MintError::InvalidScope
-                        | MintError::Unauthorized
-                        | MintError::InvalidGrant
-                        | MintError::InvalidGrantTerminal => RemediationCode::KeyInvalid,
-                        _ => RemediationCode::ProbeUnreachable,
-                    };
-                    ProviderProbeResult::Rejected { code }
-                }
-            };
-            (Some(credential.principal_hint().to_owned()), result)
+            let base_url = custom.unwrap_or_else(|| vertex_default_origin(&config));
+            vertex_credential_outcome(state, &config, &base_url, &credential, transport()).await
         }
         _ => unreachable!(),
+    }
+}
+
+async fn vertex_credential_outcome(
+    state: &AdminState,
+    config: &VertexUpstreamConfig,
+    origin: &Url,
+    credential: &CanonicalCredential,
+    transport: std::sync::Arc<dyn TokenTransport>,
+) -> Result<PreflightOutcome, UpstreamError> {
+    let result = match mint_once(credential, transport, state.clock.clone()).await {
+        Ok(token) => {
+            let bearer = token
+                .header
+                .to_str()
+                .map_err(|_| UpstreamError::InvalidInput {
+                    field: "google_credential".to_owned(),
+                    reason: "invalid Google credential".to_owned(),
+                })?;
+            vertex_probe(state, origin, config, "authorization", bearer).await
+        }
+        Err(error) => {
+            tracing::warn!(error_kind = %error, "Vertex credential preflight mint failed");
+            let code = match error {
+                MintError::PermissionDenied => RemediationCode::KeyForbidden,
+                MintError::InvalidClient
+                | MintError::UnauthorizedClient
+                | MintError::InvalidScope
+                | MintError::Unauthorized
+                | MintError::InvalidGrant
+                | MintError::InvalidGrantTerminal => RemediationCode::KeyInvalid,
+                _ => RemediationCode::ProbeUnreachable,
+            };
+            ProviderProbeResult::Rejected { code }
+        }
     };
-    let probe_key =
-        normalize_api_key(hint.as_deref().unwrap_or("vertex-credential")).map_err(|_| {
-            UpstreamError::Internal {
-                detail: "failed to construct Vertex preflight identity".to_owned(),
-            }
-        })?;
-    let mut outcome = provider_outcome(
-        &probe_key,
+    Ok(provider_outcome_with_hint(
+        None,
         now_unix_secs(state),
-        kind,
-        match &config.target {
-            VertexTarget::Regional { project_id, .. } => Some(project_id),
-            VertexTarget::Express => None,
-        },
+        UpstreamKind::VertexCredential,
+        vertex_project_id(config),
         result,
-    );
-    outcome.wire.key_hint = hint.clone();
-    outcome.access.key_hint = hint.unwrap_or_default();
-    Ok(outcome)
+    ))
 }
 
 async fn vertex_probe(
@@ -1111,7 +1168,7 @@ fn provider_for_kind(kind: UpstreamKind) -> Option<Provider> {
     }
 }
 
-fn configured_project_id(
+pub(crate) fn configured_project_id(
     kind: UpstreamKind,
     project_id: Option<&str>,
 ) -> Result<Option<String>, UpstreamError> {
@@ -1289,7 +1346,22 @@ fn provider_outcome(
     project_id: Option<&str>,
     result: ProviderProbeResult,
 ) -> PreflightOutcome {
-    let hint = key_hint(key.as_str());
+    provider_outcome_with_hint(
+        key_hint(key.as_str()),
+        now_unix_secs,
+        kind,
+        project_id,
+        result,
+    )
+}
+
+fn provider_outcome_with_hint(
+    hint: Option<String>,
+    now_unix_secs: u64,
+    kind: UpstreamKind,
+    project_id: Option<&str>,
+    result: ProviderProbeResult,
+) -> PreflightOutcome {
     let (verdict, inference, remediation, last_error, checked, transport) = match result {
         ProviderProbeResult::Ok => (
             PreflightVerdict::Ok,
@@ -1455,7 +1527,7 @@ impl KeyCheck {
     /// Snapshot stored by `skip_preflight`: nothing is known about the key,
     /// so it reads as "not checked" until a Re-check.
     pub(crate) fn unverified(
-        key: &NormalizedApiKey,
+        key: Option<&NormalizedApiKey>,
         workspace_id: Option<&str>,
         kind: UpstreamKind,
         project_id: Option<&str>,
@@ -1473,7 +1545,9 @@ impl KeyCheck {
             access: ApiKeyAccessWrite {
                 verified: false,
                 key_class: ApiKeyClass::Unknown,
-                key_hint: key_hint(key.as_str()).unwrap_or_default(),
+                key_hint: key
+                    .and_then(|key| key_hint(key.as_str()))
+                    .unwrap_or_default(),
                 api_key_id: None,
                 needs_workspace: false,
                 capabilities,
@@ -1526,53 +1600,7 @@ impl KeyCheck {
     }
 }
 
-/// A validated API-key create: the key and its check.
-pub(crate) struct PreparedApiKeyCreate {
-    pub(crate) key: NormalizedApiKey,
-    pub(crate) check: KeyCheck,
-}
-
-/// Validates and checks the key of an API-key create. Failures persist
-/// nothing; P0 applies even with `skip_preflight`.
-pub(crate) async fn prepare_api_key_create(
-    state: &AdminState,
-    kind: UpstreamKind,
-    api_key_value: Option<&str>,
-    base_url: Option<&Url>,
-    workspace_id: Option<&str>,
-    project_id: Option<&str>,
-    skip_preflight: bool,
-) -> Result<PreparedApiKeyCreate, UpstreamError> {
-    let key = normalize_key_input(api_key_value)?;
-    let project_id = configured_project_id(kind, project_id)?;
-    if let Some(id) = workspace_id {
-        validate_workspace_input(id)?;
-    }
-    gate_key(&key)?;
-    let now = now_unix_secs(state);
-    let _ = effective_base_url(base_url, kind)?;
-    let check = if skip_preflight {
-        KeyCheck::unverified(&key, workspace_id, kind, project_id.as_deref(), now)
-    } else {
-        let base_url = effective_base_url(base_url, kind)?;
-        probe_strict(
-            state,
-            &key,
-            &base_url,
-            StrictProbeContext {
-                workspace_id,
-                explicit_workspace: workspace_id.is_some(),
-                kind,
-                project_id: project_id.as_deref(),
-                now_unix_secs: now,
-            },
-        )
-        .await?
-    };
-    Ok(PreparedApiKeyCreate { key, check })
-}
-
-/// The API-key part of a PUT.
+/// Workspace, access and optional credential changes prepared for storage.
 #[derive(Default)]
 pub(crate) struct PreparedApiKeyUpdate {
     /// The replacement key, when `api_key_value` was sent.
@@ -1641,6 +1669,21 @@ pub(crate) async fn prepare_api_key_update(
     }
 
     let now = now_unix_secs(state);
+    if new_key.is_none() && current.api_key_ciphertext.is_none() {
+        return Ok(PreparedApiKeyUpdate {
+            workspace_id: workspace_changed.then(|| target_workspace.clone()),
+            check: project_changed.then(|| {
+                KeyCheck::unverified(
+                    None,
+                    target_workspace.as_deref(),
+                    current.kind,
+                    configured_project.as_deref(),
+                    now,
+                )
+            }),
+            ..PreparedApiKeyUpdate::default()
+        });
+    }
     let stored_key;
     let key = match new_key.as_ref() {
         Some(key) => key,
@@ -1658,7 +1701,7 @@ pub(crate) async fn prepare_api_key_update(
     });
     let mut check = if request.skip_preflight {
         KeyCheck::unverified(
-            key,
+            Some(key),
             target_workspace.as_deref(),
             current.kind,
             project_for_check,
@@ -1880,6 +1923,65 @@ pub(crate) const fn verdict_label(verdict: PreflightVerdict) -> &'static str {
 mod tests {
     use super::*;
 
+    struct FixtureTokenTransport;
+
+    #[async_trait::async_trait]
+    impl TokenTransport for FixtureTokenTransport {
+        async fn post(
+            &self,
+            _endpoint: TokenEndpoint,
+            _request: TokenRequest,
+        ) -> Result<TokenResponse, cc_lb_vertex_auth::TransportError> {
+            Ok(TokenResponse {
+                status: 200,
+                headers: Vec::new(),
+                body:
+                    br#"{"access_token":"fixture-bearer","token_type":"Bearer","expires_in":3600}"#
+                        .to_vec(),
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn vertex_service_account_probe_has_no_principal_hint() {
+        use wiremock::matchers::{header, method};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let provider = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(header("authorization", "Bearer fixture-bearer"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"totalTokens": 1})))
+            .expect(1)
+            .mount(&provider)
+            .await;
+        let state = crate::routes::tests::test_state_without_storage();
+        let kind = UpstreamKind::VertexCredential;
+        let body = PreflightRequest {
+            api_key_value: None,
+            kind: Some(kind),
+            project_id: Some("fixture-project".to_owned()),
+            location: Some("global".to_owned()),
+            express: None,
+            google_credential: Some(json!({
+                "type": "service_account",
+                "client_email": "fixture-principal@fixture-project.iam.gserviceaccount.com",
+                "private_key": include_str!("../../../../cc-lb-server/tests/fixtures/tls/key-a.pem"),
+            }).to_string()),
+            api_version: None,
+            workspace_id: None,
+            base_url: Some(provider.uri()),
+        };
+        let outcome = vertex_preflight_with_transport(&state, &body, kind, || {
+            std::sync::Arc::new(FixtureTokenTransport)
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.wire.verdict, PreflightVerdict::Ok);
+        assert_eq!(outcome.wire.key_hint, None);
+        assert!(outcome.access.key_hint.is_empty());
+    }
+
     fn input_error(raw: &str) -> Option<String> {
         normalize_key_input(Some(raw))
             .err()
@@ -1968,7 +2070,7 @@ mod tests {
         assert!(key.is_ok());
         let Ok(key) = key else { return };
         let check = KeyCheck::unverified(
-            &key,
+            Some(&key),
             Some("wrkspc_P"),
             UpstreamKind::AnthropicApiKey,
             None,

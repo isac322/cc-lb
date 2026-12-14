@@ -1,6 +1,7 @@
 import { Link } from '@tanstack/react-router';
 import { ChevronRight } from 'lucide-react';
 import { memo, useMemo } from 'react';
+import { PermissionState } from '../components/ui/PermissionState';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import { cx, Skeleton } from '../components/ui/primitives';
 import {
@@ -14,6 +15,7 @@ import {
 } from '../designs/default/OverviewPage';
 import {
   type AggregateResponse,
+  isPermissionDenied,
   isXaiQuotaWindow,
   type PoolHistoryWindowResponse,
   XAI_QUOTA_WINDOWS,
@@ -208,7 +210,11 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
   );
   const resets = poolWindowResets(normalizedAggregate);
   const paces = poolWindowPace(normalizedAggregate);
-  const error = hasSubscription && (aggregate.isError || history.isError);
+  // A denied quota read is a permission state, not a failed load.
+  const denied =
+    isPermissionDenied(aggregate.error) || isPermissionDenied(history.error);
+  const error =
+    hasSubscription && !denied && (aggregate.isError || history.isError);
   const nowUnixSecs =
     normalizedAggregate?.now_unix_secs ?? Math.floor(Date.now() / 1000);
   const caveats = useMemo(
@@ -238,7 +244,11 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
     compact &&
     (provider === 'anthropic'
       ? headline != null
-      : hasSubscription && !loading && !error && visibleWindows.length > 0);
+      : hasSubscription &&
+        !loading &&
+        !error &&
+        !denied &&
+        visibleWindows.length > 0);
 
   return (
     <article
@@ -287,6 +297,8 @@ export const ProviderPoolCard = memo(function ProviderPoolCard({
           <p className="py-8 text-body-sm text-text-muted">
             No subscription quota - API keys only
           </p>
+        ) : denied ? (
+          <PermissionState headingLevel={4} />
         ) : error ? (
           <p className="py-8 text-body-sm text-danger-text" role="alert">
             Quota data could not be loaded. Refresh to try again.

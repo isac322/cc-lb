@@ -63,6 +63,7 @@ import {
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { SplitFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import {
   Badge,
@@ -102,6 +103,7 @@ import {
   serverClockOffsetMillis,
 } from '../components/upstreams/codexCredits';
 import {
+  apiKeyRemediationMessage,
   isAnthropicBaseUrl,
   usageFixLine,
 } from '../components/upstreams/connect/apiKeyCopy';
@@ -150,6 +152,7 @@ import {
   ApiError,
   type ApiKeyProvider,
   apiKeyAccessOf,
+  isPermissionDenied,
   keyUsageProvenance,
   type OrganizationMetadataInner,
   type SubscriptionMetadataResponse,
@@ -157,6 +160,7 @@ import {
   windowLabel,
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { getWindowColor } from '../lib/colors';
 import {
   creditChartCoordinate,
@@ -176,6 +180,7 @@ import { providerPlanLabel } from '../lib/providerPlan';
 import {
   capabilitiesOf,
   classifyVertexCredential,
+  isMissingCredentialError,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -437,6 +442,8 @@ function rowProblem(
   row: UpstreamUsageRow,
 ): { tone: 'warn' | 'danger'; label: string } | null {
   if (row.nudge) return { tone: row.nudge.tone, label: row.nudge.label };
+  if (isMissingCredentialError(row.upstream.status.last_apply_error))
+    return { tone: 'warn', label: 'Needs credential' };
   if (
     row.upstream.kind !== 'anthropic_oauth' &&
     row.upstream.kind.endsWith('_oauth') &&
@@ -813,6 +820,10 @@ function UpstreamSidebarToolbar({
 }
 
 function UpstreamsPage() {
+  const can = useOrdinaryPermission();
+  const mayCreate =
+    can('upstreams:create') || can('upstream_credentials:update');
+  const mayReconnect = can('upstream_credentials:update');
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
   const { selectedId, action } = search;
@@ -874,12 +885,12 @@ function UpstreamsPage() {
     }
     if (handledCreateAction.current) return;
     handledCreateAction.current = true;
-    openCreate();
+    if (mayCreate) openCreate();
     navigate({
       replace: true,
       search: (previous) => ({ ...previous, action: undefined }),
     });
-  }, [action, navigate, openCreate]);
+  }, [action, mayCreate, navigate, openCreate]);
 
   // One clock for every quota judgment on this render: the row figures, the
   // attention filter and the attention sort.
@@ -1004,8 +1015,10 @@ function UpstreamsPage() {
   useQueries({
     queries: searchedRows.map((row) => ({
       ...upstreamSubscriptionMetadataQueryOptions(row.upstream.id),
-      refetchInterval:
-        !isHidden && !mountedMetadataIds.has(row.upstream.id)
+      refetchInterval: (query: { state: { error: unknown } }) =>
+        !isHidden &&
+        !mountedMetadataIds.has(row.upstream.id) &&
+        !isPermissionDenied(query.state.error)
           ? POLLING_INTERVALS.UPSTREAM_SUB_META_MS
           : (false as const),
     })),
@@ -1096,6 +1109,7 @@ function UpstreamsPage() {
   }, [sortInputsPending, selected, firstVisibleId, navigate]);
 
   const total = scopedRows.length;
+  const denied = isPermissionDenied(upstreamUsage.inventoryError);
 
   return (
     <SplitFrame>
@@ -1124,14 +1138,16 @@ function UpstreamsPage() {
                 .join(' · ')
         }
         action={
-          <Button
-            size="sm"
-            variant="primary"
-            iconLeft={<Plus />}
-            onClick={openCreate}
-          >
-            Add upstream
-          </Button>
+          mayCreate && !denied ? (
+            <Button
+              size="sm"
+              variant="primary"
+              iconLeft={<Plus />}
+              onClick={openCreate}
+            >
+              Add upstream
+            </Button>
+          ) : undefined
         }
         loading={upstreamUsage.isLoading}
         totalCount={total}
@@ -1433,7 +1449,10 @@ function UpstreamsPage() {
         }}
         selectedId={selectedId}
         onSelect={select}
-        empty={<UpstreamsListEmpty onCreate={openCreate} />}
+        empty={
+          <UpstreamsListEmpty onCreate={mayCreate ? openCreate : undefined} />
+        }
+        unavailable={denied ? <PermissionState /> : undefined}
         skeletonTestId="upstream-list-loading-row"
       />
 
@@ -1444,11 +1463,11 @@ function UpstreamsPage() {
         key={selected?.id ?? 'none'}
         className={cx(
           'min-h-0 min-w-0 flex-1 flex-col',
-          selected ? 'flex' : 'hidden md:flex',
+          denied ? 'hidden' : selected ? 'flex' : 'hidden md:flex',
         )}
         data-testid="upstream-detail-pane"
       >
-        {selected ? (
+        {denied ? null : selected ? (
           <DetailView
             key={selected.id}
             upstream={selected}
@@ -1479,7 +1498,12 @@ function UpstreamsPage() {
       </div>
 
       <UpstreamConnectDialog
-        target={connectTarget}
+        target={
+          !denied &&
+          (connectTarget?.mode === 'reconnect' ? mayReconnect : mayCreate)
+            ? connectTarget
+            : null
+        }
         onClose={() => setConnectTarget(null)}
         onCreated={(created) => select(created.id)}
       />
@@ -1743,6 +1767,12 @@ export function DetailView({
   /** Opens the shared connect dialog for this provider. */
   onConnect: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('upstreams:update');
+  const canDelete = can('upstreams:delete');
+  const canReplace = can('upstream_credentials:update');
+  const canEditVertexTarget = canEdit && upstream.vertex?.express === false;
+  const canRecheck = can('upstreams:probe_stored');
   const { action } = Route.useSearch();
   const capabilities = capabilitiesOf(upstream.kind);
   const authMode = upstreamAuthMode(upstream.kind);
@@ -1796,8 +1826,8 @@ export function DetailView({
       replace: true,
       search: (previous) => ({ ...previous, action: undefined }),
     });
-    if (isSubscription) onConnect();
-  }, [action, isSubscription, onConnect, navigate]);
+    if (isSubscription && canReplace) onConnect();
+  }, [action, canReplace, isSubscription, onConnect, navigate]);
 
   // Keep a separate wall clock for snapshot freshness/countdowns. Series
   // requests use stable range keys and resolve their own absolute bounds
@@ -2112,6 +2142,8 @@ export function DetailView({
     ? upstreamOAuthQ.data
     : null;
   const hasBoundToken = Boolean(principalEntry);
+  // Credential status needs `upstreams:read_account`; a denial is not a failure.
+  const oauthStatusDenied = isPermissionDenied(upstreamOAuthQ.error);
   const reconnectNudge = isSubscription
     ? classifyOAuthReconnect(
         upstreamOAuthQ.data,
@@ -2132,6 +2164,7 @@ export function DetailView({
     upstream.enabled,
     upstreamRuntimeStatus?.status,
     reconnectNudge,
+    upstream.status.last_apply_error,
   );
   const recheckKey = useRecheckApiKey();
   const keyAccess = apiKeyAccessOf(upstream);
@@ -2181,11 +2214,16 @@ export function DetailView({
           upstreamRuntimeStatus?.last_apply_error,
       )
     : null;
-  const vertexCredentialError = isVertexCredential
+  // A credential-less shell is a setup step owned by the `No credential yet`
+  // notice, not an error to repeat as raw validator text.
+  const vertexApplyError = isVertexCredential
     ? (upstream.status.last_apply_error ??
       upstreamRuntimeStatus?.last_apply_error ??
       null)
     : null;
+  const vertexCredentialError = isMissingCredentialError(vertexApplyError)
+    ? null
+    : vertexApplyError;
   // metadata section keeps only what the header does not say. API-key
   // endpoint and key status live in Access, where they are edited.
   const accountEmail =
@@ -2256,7 +2294,7 @@ export function DetailView({
     });
 
   const identityRefreshButton =
-    upstreamProvider === 'anthropic' ? (
+    upstreamProvider === 'anthropic' && canRecheck ? (
       <IconButton
         label="Refresh subscription metadata"
         disabled={triggerSubscriptionMetadataRefresh.isPending}
@@ -2264,6 +2302,19 @@ export function DetailView({
           triggerSubscriptionMetadataRefresh.mutate(upstream.id, {
             onSuccess: () => toast.success('Metadata refreshed'),
             onError: (error) => {
+              if (
+                error instanceof ApiError &&
+                error.status === 409 &&
+                error.code === 'stale_oauth_credential'
+              ) {
+                toast.error(
+                  'Reconnect this upstream to refresh account metadata.',
+                  {
+                    action: { label: 'Reconnect', onClick: onConnect },
+                  },
+                );
+                return;
+              }
               const message =
                 error instanceof ApiError
                   ? error.message || `Request failed (${error.status})`
@@ -2295,7 +2346,9 @@ export function DetailView({
       headerAction={identityRefreshButton}
     >
       <div data-testid="upstream-metadata-strip" className="min-h-9">
-        {metadataPending ? (
+        {isPermissionDenied(subscriptionMetadataQ.error) ? (
+          <PermissionState headingLevel={3} />
+        ) : metadataPending ? (
           <IdentitySkeleton />
         ) : subscriptionMetadataQ.isError && !subscriptionMetadataQ.data ? (
           <p className="text-body-sm text-danger-text">
@@ -2858,13 +2911,19 @@ export function DetailView({
       orgMeta?.overage_credit_eligible ||
       (orgMeta?.overage_credit_amount_minor_units != null &&
         orgMeta.overage_credit_amount_minor_units > 0));
-  const applyError = isSubscription
-    ? null
-    : upstreamRuntimeStatus?.last_apply_error;
+  // A shell created before its credential is installed is a setup step.
+  const credentialMissing =
+    isMissingCredentialError(upstream.status.last_apply_error) ||
+    isMissingCredentialError(upstreamRuntimeStatus?.last_apply_error);
+  const applyError =
+    isSubscription || credentialMissing
+      ? null
+      : upstreamRuntimeStatus?.last_apply_error;
   const refreshFailing =
     isSubscription &&
     upstream.kind !== 'anthropic_oauth' &&
     !reconnectNudge &&
+    !credentialMissing &&
     Boolean(
       upstream.status.last_apply_error ||
         upstreamRuntimeStatus?.last_apply_error,
@@ -2872,6 +2931,7 @@ export function DetailView({
   const hasNotices =
     reconnectNudge != null ||
     refreshFailing ||
+    credentialMissing ||
     keyNotice != null ||
     !!applyError ||
     !!hasBillingNotice ||
@@ -2917,9 +2977,10 @@ export function DetailView({
             onEnabledChange={(checked) =>
               setEnabledConfirm({ open: true, enabled: checked })
             }
-            enabledDisabled={toggle.isPending}
+            enabledDisabled={!canEdit || toggle.isPending}
             pendingLabel={togglePendingLabel}
             onDelete={() => setConfirmDeleteOpen(true)}
+            deleteDisabled={!canDelete}
             deleting={del.isPending}
           />
         }
@@ -2942,8 +3003,14 @@ export function DetailView({
                   kind={keyNotice}
                   provider={apiKeyProvider}
                   lastError={keyAccess?.last_error ?? null}
-                  onReplace={() => setReplaceOpen(true)}
-                  onRecheck={() => recheckKey.mutate(upstream.id)}
+                  onReplace={
+                    canReplace ? () => setReplaceOpen(true) : undefined
+                  }
+                  onRecheck={
+                    canRecheck
+                      ? () => recheckKey.mutate(upstream.id)
+                      : undefined
+                  }
                   rechecking={recheckKey.isPending}
                   recheckError={
                     recheckKey.error ? errorMessage(recheckKey.error) : null
@@ -2965,13 +3032,14 @@ export function DetailView({
                     <Button
                       size="sm"
                       iconLeft={<KeyRound />}
+                      disabled={!canReplace}
                       onClick={() => setReplaceOpen(true)}
                     >
                       Replace credential
                     </Button>
                   }
                 >
-                  Replace the credential → get requests routing again.
+                  Replace the credential to restore routing.
                 </Notice>
               ) : null}
               {isVertexCredential && vertexCredentialHealth === 'warning' ? (
@@ -2983,6 +3051,7 @@ export function DetailView({
                       size="sm"
                       iconLeft={<RefreshCw />}
                       loading={recheckKey.isPending}
+                      disabled={!canRecheck}
                       onClick={() => recheckKey.mutate(upstream.id)}
                     >
                       {recheckKey.isPending ? 'Checking…' : 'Re-check'}
@@ -2998,6 +3067,12 @@ export function DetailView({
                       Re-check failed: {errorMessage(recheckKey.error)}
                     </p>
                   ) : null}
+                </Notice>
+              ) : null}
+              {credentialMissing ? (
+                <Notice tone="warning" title="No credential yet">
+                  Connect a credential to start routing requests to this
+                  upstream.
                 </Notice>
               ) : null}
               {applyError ? (
@@ -3129,7 +3204,7 @@ export function DetailView({
                         <span>Credential</span>
                         {oauthStatusPending ? (
                           <Skeleton as="span" className="h-5 w-20" />
-                        ) : (
+                        ) : oauthStatusDenied ? null : (
                           <span data-testid="oauth-current-status">
                             <StatusBadge
                               tone={oauthStatusBadge.tone}
@@ -3146,6 +3221,7 @@ export function DetailView({
                         <Button
                           size="sm"
                           iconLeft={<KeyRound />}
+                          disabled={!canReplace}
                           onClick={onConnect}
                         >
                           {hasBoundToken ? 'Reconnect' : 'Connect'}
@@ -3175,6 +3251,8 @@ export function DetailView({
                             <Skeleton className="mt-1 h-3 w-full max-w-56" />
                           </div>
                         </div>
+                      ) : oauthStatusDenied ? (
+                        <PermissionState headingLevel={4} />
                       ) : upstreamOAuthQ.isError || !upstreamOAuthQ.data ? (
                         <p className="text-body-sm text-danger-text">
                           Credential status could not be loaded. Refresh this
@@ -3376,6 +3454,7 @@ export function DetailView({
                         <Button
                           size="sm"
                           iconLeft={<KeyRound />}
+                          disabled={!canReplace}
                           onClick={onConnect}
                         >
                           {hasBoundToken ? 'Reconnect' : 'Connect'}
@@ -3387,8 +3466,10 @@ export function DetailView({
                       data-testid="provider-oauth-connection"
                       className="space-y-3"
                     >
-                      {(upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
-                      !reconnectNudge ? (
+                      {oauthStatusDenied ? (
+                        <PermissionState headingLevel={4} />
+                      ) : (upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
+                        !reconnectNudge ? (
                         <p className="text-body-sm text-danger-text">
                           Connection status could not be loaded. Refresh this
                           page to try again.
@@ -3439,32 +3520,39 @@ export function DetailView({
                     ) : (
                       <StatusBadge
                         tone={keyAccess?.verified ? 'ok' : 'neutral'}
-                        label={keyAccess?.verified ? 'Verified' : 'Unverified'}
+                        label={
+                          !upstream.api_key_access
+                            ? 'No credentials installed'
+                            : keyAccess?.verified
+                              ? 'Verified'
+                              : 'Unverified'
+                        }
                       />
                     )}
                   </span>
                 </span>
               }
               action={
-                vertexCredentialHealth === 'rejected' ? undefined : (
+                canReplace && vertexCredentialHealth !== 'rejected' ? (
                   <Button
                     size="sm"
                     iconLeft={<KeyRound />}
                     onClick={() => setReplaceOpen(true)}
                   >
-                    Replace credential
+                    {upstream.api_key_access
+                      ? 'Replace credential'
+                      : 'Install credential'}
                   </Button>
-                )
+                ) : !canReplace && canEditVertexTarget ? (
+                  <Button size="sm" onClick={() => setReplaceOpen(true)}>
+                    Edit target
+                  </Button>
+                ) : undefined
               }
             >
               <DetailFacts>
                 <DetailFact label="Type">
                   {upstream.vertex?.credential_type ?? 'Unknown'}
-                </DetailFact>
-                <DetailFact label="Principal hint">
-                  {upstream.vertex?.principal_hint ??
-                    keyAccess?.key_hint ??
-                    '—'}
                 </DetailFact>
                 <DetailFact label="Quota project">
                   {upstream.vertex?.quota_project_id ? (
@@ -3472,17 +3560,13 @@ export function DetailView({
                       {upstream.vertex.quota_project_id}
                     </span>
                   ) : (
-                    <span>
-                      Not set
-                      <span className="mt-0.5 block text-caption text-text-faint">
-                        Add a quota project to the credential file → get
-                        requests billed to your project.
-                      </span>
-                    </span>
+                    <span>Not set</span>
                   )}
                 </DetailFact>
                 <DetailFact label="Last error">
-                  {keyAccess?.last_error ?? vertexCredentialError ?? '—'}
+                  {apiKeyRemediationMessage(keyAccess?.last_error) ??
+                    vertexCredentialError ??
+                    '—'}
                 </DetailFact>
               </DetailFacts>
               <DetailRows className="mt-3">
@@ -3511,14 +3595,18 @@ export function DetailView({
 
       {isSubscription ? null : (
         <UpstreamConnectDialog
-          target={replaceOpen ? { mode: 'replace', upstream } : null}
+          target={
+            (canReplace || canEditVertexTarget) && replaceOpen
+              ? { mode: 'replace', upstream }
+              : null
+          }
           onClose={() => setReplaceOpen(false)}
           onCreated={() => setReplaceOpen(false)}
         />
       )}
 
       <ConfirmDialog
-        open={confirmDeleteOpen}
+        open={canDelete && confirmDeleteOpen}
         onOpenChange={setConfirmDeleteOpen}
         title="Delete upstream?"
         description={
@@ -3546,7 +3634,7 @@ export function DetailView({
       />
 
       <ConfirmDialog
-        open={enabledConfirm.open}
+        open={canEdit && enabledConfirm.open}
         onOpenChange={(open) =>
           setEnabledConfirm((prev) => ({ ...prev, open }))
         }

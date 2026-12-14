@@ -1,5 +1,5 @@
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
@@ -22,14 +22,15 @@ use super::post_commit::{PostCommitAborted, complete_after_commit, rebuild_after
 use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
-    auth::{AdminAction, AdminIdentity, authorize},
+    auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const DEFAULT_IDENTITIES_LIMIT: usize = 200;
 const MAX_IDENTITIES_LIMIT: usize = 1000;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route(
             "/admin/v1/federation/issuers",
             get(list_issuers).post(create_issuer),
@@ -202,13 +203,7 @@ where
     Deserialize::deserialize(deserializer).map(Some)
 }
 
-async fn list_issuers(
-    State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
-) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Read).is_err() {
-        return forbidden();
-    }
+async fn list_issuers(State(state): State<AdminState>) -> axum::response::Response {
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -220,12 +215,8 @@ async fn list_issuers(
 
 async fn get_issuer(
     State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Read).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -241,9 +232,6 @@ async fn create_issuer(
     Extension(identity): Extension<AdminIdentity>,
     Json(body): Json<CreateIssuerBody>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -294,9 +282,6 @@ async fn update_issuer(
     Path(id): Path<String>,
     Json(body): Json<UpdateIssuerBody>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -351,9 +336,6 @@ async fn delete_issuer(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -386,12 +368,8 @@ async fn delete_issuer(
 
 async fn list_rules(
     State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
     Query(query): Query<ListRulesQuery>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Read).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -406,12 +384,8 @@ async fn list_rules(
 
 async fn get_rule(
     State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Read).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -427,9 +401,6 @@ async fn create_rule(
     Extension(identity): Extension<AdminIdentity>,
     Json(body): Json<CreateRuleBody>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -479,9 +450,6 @@ async fn update_rule(
     Path(id): Path<String>,
     Json(body): Json<UpdateRuleBody>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -537,9 +505,6 @@ async fn delete_rule(
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -569,12 +534,8 @@ async fn delete_rule(
 
 async fn list_identities(
     State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
     Query(query): Query<ListIdentitiesQuery>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Read).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -609,9 +570,6 @@ async fn delete_identity(
     Extension(identity): Extension<AdminIdentity>,
     Path(id): Path<Uuid>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -640,13 +598,7 @@ async fn delete_identity(
     }
 }
 
-async fn list_signing_keys(
-    State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
-) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Read).is_err() {
-        return forbidden();
-    }
+async fn list_signing_keys(State(state): State<AdminState>) -> axum::response::Response {
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -663,9 +615,6 @@ async fn rotate_signing_key(
     State(state): State<AdminState>,
     Extension(identity): Extension<AdminIdentity>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -707,9 +656,6 @@ async fn retire_signing_key(
     Extension(identity): Extension<AdminIdentity>,
     Path(kid): Path<String>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return forbidden();
-    }
     let Some(storage) = state.storage.as_deref() else {
         return storage_unavailable();
     };
@@ -878,10 +824,6 @@ fn insert_header(
     if let Ok(value) = HeaderValue::from_str(value) {
         headers.insert(name, value);
     }
-}
-
-fn forbidden() -> axum::response::Response {
-    error_response(StatusCode::FORBIDDEN, "forbidden")
 }
 
 fn not_found(code: &'static str) -> axum::response::Response {

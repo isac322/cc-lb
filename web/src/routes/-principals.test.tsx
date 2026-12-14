@@ -10,6 +10,7 @@ import {
 import type React from 'react';
 import { toast } from 'sonner';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { AuthSessionProvider } from '../lib/authSession';
 import * as previewControls from '../lib/previewControls';
 import type { ProviderFamily } from '../lib/providers';
 import * as queries from '../lib/queries';
@@ -2735,6 +2736,47 @@ test('Delete principal confirmation shows loading skeleton and error warning whe
       'Could not verify whether explicit federation rules target this principal.',
     ),
   ).toBeDefined();
+});
+
+test('a reader without principals:update gets no add-restriction affordance', () => {
+  const selectedPrincipal = principalFixture({ allowed_models: ['*'] });
+  Object.assign(Route, {
+    useSearch: () => ({ selectedId: selectedPrincipal.id }),
+  });
+  vi.mocked(queries.usePrincipals).mockReturnValue({
+    data: { principals: [selectedPrincipal] },
+    isLoading: false,
+    isPending: false,
+  } as never);
+  render(
+    withProviders(
+      <AuthSessionProvider
+        session={{
+          authority: 'issuer',
+          subject: 'viewer',
+          kind: 'human',
+          provider_id: 'access',
+          auth_mode: 'external',
+          mode: 'enforce',
+          permissions: ['principals:read'],
+          email: null,
+          display_name: null,
+          expires_at_unix_secs: null,
+          catalog_epoch: 1,
+          actor_id: 'viewer-id',
+          actor_etag: 1,
+          settings_etag: 1,
+        }}
+        refreshSession={async () => {}}
+      >
+        <Component />
+      </AuthSessionProvider>,
+    ),
+  );
+  expect(cardNamed('Allowed models')).toBeDefined();
+  for (const name of ['+ Allowed upstreams', '+ Default limits']) {
+    expect(screen.queryByRole('button', { name })).toBeNull();
+  }
 });
 
 test('ApiKeysCard shows disabled mode, blocks Issue key, styles keys as Blocked with hover state, and preserves revoke when proxy_keys_disabled is true', async () => {

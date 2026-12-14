@@ -92,7 +92,7 @@ test('UI-R-01: Replace from a rejected stored key (K1)', async ({
   page.on('request', (request) => {
     if (
       request.method() === 'PUT' &&
-      new URL(request.url()).pathname === `/admin/v1/upstreams/${upstream.id}`
+      new URL(request.url()).pathname === `/admin/v1/upstreams/${upstream.id}/api-key`
     ) {
       puts.push({
         ifMatch: request.headers()['if-match'] ?? null,
@@ -191,7 +191,7 @@ test('UI-R-02: Replace from the bound-key usage nudge (FX-PW)', async ({
     spec_revision: upstream.spec_revision + 1,
     api_key_access: orgAccess(),
   };
-  await routeEnvelope(`/admin/v1/upstreams/${upstream.id}`, 200, saved, 'PUT');
+  await routeEnvelope(`/admin/v1/upstreams/${upstream.id}/api-key`, 200, saved, 'PUT');
   access = orgAccess;
   await dialog.getByRole('button', { name: 'Save key' }).click();
   await expect(dialog).toBeHidden();

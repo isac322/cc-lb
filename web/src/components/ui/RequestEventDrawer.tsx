@@ -1,6 +1,6 @@
 import { Copy } from 'lucide-react';
 import { useRef } from 'react';
-import type { ApiKeyProvider } from '../../lib/api';
+import { type ApiKeyProvider, isPermissionDenied } from '../../lib/api';
 import { fmtBytes, fmtMs, fmtN } from '../../lib/format';
 import { effectiveRequestEventKind } from '../../lib/logRows';
 import type { ProviderFamily } from '../../lib/providers';
@@ -8,6 +8,7 @@ import { useRequestEventDetail } from '../../lib/queries';
 import type { RequestEventWithPhase } from '../../lib/RequestEventTypes';
 import { useCopyButton } from '../../lib/useCopyButton';
 import { LatencyTimeline } from './latency/LatencyTimeline';
+import { PermissionState } from './PermissionState';
 import { Badge, Drawer, Skeleton } from './primitives';
 import {
   COPY_BUTTON_CLASS,
@@ -302,6 +303,14 @@ function RequestDetail({
             provider={latencyProvider}
           />
         </DetailSection>
+
+        {/* The list row is all a reader without `request_events:get` gets;
+            say the full detail is withheld instead of showing it as complete. */}
+        {isPermissionDenied(detail.error) ? (
+          <DetailSection title="Full request detail">
+            <PermissionState headingLevel={3} />
+          </DetailSection>
+        ) : null}
       </div>
     </>
   );

@@ -19,7 +19,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{HeaderMap, Request, StatusCode, header};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use cc_lb_admin::v1::{CC_LB_REBIND_STATUS_HEADER, add_dynamic_rebind_headers};
 use cc_lb_admin::{AdminState, DynamicViewRebinder, router};
 use cc_lb_aead::AeadService;
@@ -43,12 +43,14 @@ use cc_lb_storage_api::{
 use cc_lb_storage_sqlite::SqliteStorage as Storage;
 use parking_lot::Mutex;
 use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tower::ServiceExt;
 use uuid::Uuid;
 
 const AEAD_KEY: [u8; 32] = [25; 32];
 const TOKEN: &str = "rebuild-serialization-token";
+const PROVIDER_ID: &str = "rebuild-serialization-static";
 const PRINCIPAL: &str = "rebuild-serialization-principal";
 
 // ---------------------------------------------------------------- gates
@@ -342,7 +344,7 @@ struct StaticToken;
 #[async_trait]
 impl cc_lb_admin::auth::AdminAuthProvider for StaticToken {
     fn id(&self) -> &str {
-        "rebuild-serialization-static"
+        PROVIDER_ID
     }
     fn is_static_token(&self) -> bool {
         true
@@ -360,9 +362,9 @@ impl cc_lb_admin::auth::AdminAuthProvider for StaticToken {
             Some(_) => {
                 cc_lb_admin::auth::ProviderOutcome::Verified(cc_lb_admin::auth::AdminIdentity {
                     authority: "static-token".to_owned(),
-                    subject: "rebuild-serialization-static".to_owned(),
+                    subject: self.id().to_owned(),
                     kind: cc_lb_admin::auth::AdminActorKind::BreakGlass,
-                    provider_id: "rebuild-serialization-static".to_owned(),
+                    provider_id: self.id().to_owned(),
                     email: None,
                     display_name: None,
                     groups: Vec::new(),
@@ -446,12 +448,25 @@ async fn fixture() -> Fixture {
         "sqlite://{}",
         dir.path().join("rebuild-serialization.sqlite").display()
     );
+    let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
     let storage = Arc::new(
-        cc_lb_storage_sqlite::open_sqlite(&url, Arc::new(cc_lb_clock::SystemClock))
+        cc_lb_storage_sqlite::open_sqlite(&url, clock.clone())
             .await
             .expect("sqlite"),
     );
     storage.initialize().await.expect("init");
+    let mut config = cc_lb_config::Config::default();
+    config.admin.auth.providers = vec![cc_lb_config::AdminAuthProviderConfig::StaticToken {
+        id: PROVIDER_ID.to_owned(),
+        token_env: cc_lb_config::DEFAULT_ADMIN_TOKEN_ENV.to_owned(),
+    }];
+    cc_lb_admin::rbac::reconcile_startup(
+        storage.as_ref(),
+        &config.admin.auth,
+        cc_lb_clock::unix_secs(clock.now()),
+    )
+    .await
+    .expect("initialize test admin policy");
 
     let principal = PrincipalStore::create(
         storage.as_ref(),
@@ -523,11 +538,10 @@ async fn fixture() -> Fixture {
         30,
         Arc::new(cc_lb_control::NoopPromptCacheObservationSink),
         1800,
-        Arc::new(cc_lb_clock::SystemClock),
+        clock.clone(),
         None,
         None,
     ));
-    let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
     let state = AdminState {
         config_path: None,
         build: cc_lb_server::build_meta::BuildMeta::current().admin_build_info(),
@@ -543,7 +557,7 @@ async fn fixture() -> Fixture {
         warmup_window_verifier: None,
         limit_reset_usage_refresh: None,
         dynamic_view: holder.clone(),
-        config: Arc::new(cc_lb_config::Config::default()),
+        config: Arc::new(config),
         dynamic_view_rebinder: Some(rebinder as Arc<dyn DynamicViewRebinder>),
         scheduler: None,
         admin_auth: Arc::new(cc_lb_admin::auth::AdminAuthenticator::new(vec![Arc::new(
@@ -616,6 +630,31 @@ fn upstream_enabled_in_view(view: &DynamicView, name: &str) -> Option<bool> {
         .map(|upstream| upstream.enabled)
 }
 
+async fn park_admin_rebuild(
+    fx: &Fixture,
+    gate: GateHandle,
+) -> (oneshot::Sender<()>, JoinHandle<Response>) {
+    let app = fx.app.clone();
+    let patch = patch_enable(fx.other.id, fx.other.revision, true);
+    let mut request =
+        tokio::spawn(async move { app.oneshot(patch).await.expect("admin responds") });
+    tokio::select! {
+        reached = gate.reached => reached.expect("admin rebuild reaches its gate"),
+        response = &mut request => {
+            let response = response.expect("admin request joins");
+            let status = response.status();
+            let body = axum::body::to_bytes(response.into_body(), 4096)
+                .await
+                .expect("read early admin response");
+            panic!(
+                "admin PATCH returned {status} before reaching the rebuild gate: {}",
+                String::from_utf8_lossy(&body),
+            );
+        }
+    }
+    (gate.release, request)
+}
+
 /// Runs the admin rebind step for mutation B (whose domain change is already
 /// committed) against the parked rebuild A of the admin request `request_a`.
 ///
@@ -626,8 +665,8 @@ fn upstream_enabled_in_view(view: &DynamicView, name: &str) -> Option<bool> {
 async fn race_admin_rebind_against_parked_rebuild(
     fx: &Fixture,
     release_a: oneshot::Sender<()>,
-    request_a: tokio::task::JoinHandle<Result<axum::response::Response, std::convert::Infallible>>,
-) -> (axum::response::Response, axum::response::Response) {
+    request_a: JoinHandle<Response>,
+) -> (Response, Response) {
     let mut response_b = StatusCode::OK.into_response();
     let response_a = {
         let mut rebind_b = std::pin::pin!(add_dynamic_rebind_headers(&mut response_b, &fx.state));
@@ -637,10 +676,7 @@ async fn race_admin_rebind_against_parked_rebuild(
         );
 
         release_a.send(()).expect("release rebuild A");
-        let response_a = request_a
-            .await
-            .expect("request A joins")
-            .expect("request A responds");
+        let response_a = request_a.await.expect("request A joins");
         rebind_b.await;
         response_a
     };
@@ -660,15 +696,7 @@ async fn concurrent_admin_upstream_disable_is_resident_when_response_returns() {
     assert!(candidate_names(&fx.holder.load()).contains(&"u-target".to_owned()));
 
     let gate_a = arm(&fx.rate_limit_gate.slots);
-    let request_a = tokio::spawn(fx.app.clone().oneshot(patch_enable(
-        fx.other.id,
-        fx.other.revision,
-        true,
-    )));
-    gate_a
-        .reached
-        .await
-        .expect("rebuild A parked after reading upstream contents");
+    let (release_a, request_a) = park_admin_rebuild(&fx, gate_a).await;
 
     UpstreamStore::update(
         fx.storage.as_ref(),
@@ -682,7 +710,7 @@ async fn concurrent_admin_upstream_disable_is_resident_when_response_returns() {
     .await
     .expect("mutation B commits");
     let (response_a, response_b) =
-        race_admin_rebind_against_parked_rebuild(&fx, gate_a.release, request_a).await;
+        race_admin_rebind_against_parked_rebuild(&fx, release_a, request_a).await;
     assert_eq!(response_a.status(), StatusCode::OK);
     let generation_a = generation_header(&response_a).expect("A generation header");
 
@@ -744,15 +772,7 @@ async fn concurrent_admin_principal_disable_rejects_authentication_when_response
         .expect("principal authenticates before the disable");
 
     let gate_a = arm(&fx.chain_gate.slots);
-    let request_a = tokio::spawn(fx.app.clone().oneshot(patch_enable(
-        fx.other.id,
-        fx.other.revision,
-        true,
-    )));
-    gate_a
-        .reached
-        .await
-        .expect("rebuild A parked after reading principal contents");
+    let (release_a, request_a) = park_admin_rebuild(&fx, gate_a).await;
 
     let disabled = PrincipalStore::set_enabled(
         fx.storage.as_ref(),
@@ -766,7 +786,7 @@ async fn concurrent_admin_principal_disable_rejects_authentication_when_response
     .expect("principal exists");
     assert!(!disabled.enabled);
     let (response_a, response_b) =
-        race_admin_rebind_against_parked_rebuild(&fx, gate_a.release, request_a).await;
+        race_admin_rebind_against_parked_rebuild(&fx, release_a, request_a).await;
     assert_eq!(response_a.status(), StatusCode::OK);
     assert_eq!(response_b.status(), StatusCode::OK);
     assert!(

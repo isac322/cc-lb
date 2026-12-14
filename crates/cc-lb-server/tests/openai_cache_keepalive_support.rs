@@ -379,33 +379,16 @@ impl OpenAiFixture {
         lead_secs: u32,
         max_duration_secs: u64,
     ) {
-        let body = json!({
-            "cache_keepalive": {
-                "enabled": enabled,
-                "refresh_lead_time_5m_secs": lead_secs,
-                "refresh_lead_time_1h_secs": 300,
-                "max_refreshes_per_session": 20,
-                "max_total_duration_secs": max_duration_secs,
-                "snapshot_max_bytes": 8_388_608,
-                "min_cache_tokens": 1024,
-                "classifier": {"openai_responses_enabled": openai_enabled}
-            }
-        });
         let (status, _, etag) = principal_get(&self.client, &self.server, &self.principal_id).await;
         assert_eq!(status, StatusCode::OK);
-        let response = self
-            .client
-            .patch(format!(
-                "http://{}/admin/v1/principals/{}",
-                self.server.admin_addr, self.principal_id
-            ))
-            .bearer_auth(self.server.admin_token)
-            .header("if-match", etag.expect("principal ETag"))
-            .json(&body)
-            .send()
-            .await
-            .expect("update cache keepalive principal");
-        assert_eq!(response.status(), StatusCode::OK, "principal update");
+        put_cache_keepalive(
+            &self.client,
+            &self.server,
+            &self.principal_id,
+            &etag.expect("principal ETag"),
+            keepalive_body(enabled, openai_enabled, lead_secs, max_duration_secs),
+        )
+        .await;
     }
 
     pub async fn post(&self, session: &str, body: Value) -> reqwest::Response {
@@ -518,29 +501,18 @@ async fn disable_seeded_and_create_openai(
             .expect("disable seeded upstream");
         assert_eq!(disabled.status(), StatusCode::OK);
     }
-    let response = admin_json(
+    crate::common::create_upstream_with_credential(
         client,
-        server,
-        reqwest::Method::POST,
-        "/admin/v1/upstreams",
-        Some(json!({
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "strict-openai-cache",
             "kind": "openai_api_key",
             "base_url": base_url,
-            "api_key_value": "sk-openai-cache-test",
-            "skip_preflight": true
-        })),
+        }),
+        crate::common::FixtureCredential::ApiKey("sk-openai-cache-test"),
     )
-    .await;
-    assert_eq!(
-        response.status(),
-        StatusCode::CREATED,
-        "create OpenAI upstream"
-    );
-    response.json::<Value>().await.expect("created OpenAI JSON")["id"]
-        .as_str()
-        .expect("created OpenAI upstream id")
-        .to_owned()
+    .await
 }
 
 async fn principal_get(
@@ -564,6 +536,52 @@ async fn principal_get(
         .map(ToOwned::to_owned);
     let body = response.json().await.expect("principal JSON");
     (status, body, etag)
+}
+
+fn keepalive_body(
+    enabled: bool,
+    openai_enabled: bool,
+    lead_secs: u32,
+    max_duration_secs: u64,
+) -> Value {
+    json!({
+        "cache_keepalive": {
+            "enabled": enabled,
+            "refresh_lead_time_5m_secs": lead_secs,
+            "refresh_lead_time_1h_secs": 300,
+            "max_refreshes_per_session": 20,
+            "max_total_duration_secs": max_duration_secs,
+            "snapshot_max_bytes": 8_388_608,
+            "min_cache_tokens": 1024,
+            "classifier": {"openai_responses_enabled": openai_enabled}
+        }
+    })
+}
+
+async fn put_cache_keepalive(
+    client: &reqwest::Client,
+    server: &InProcessServer,
+    principal_id: &str,
+    etag: &str,
+    body: Value,
+) {
+    let response = client
+        .put(format!(
+            "http://{}/admin/v1/principals/{principal_id}/cache-keepalive",
+            server.admin_addr
+        ))
+        .bearer_auth(server.admin_token)
+        .header("if-match", etag)
+        .json(&body)
+        .send()
+        .await
+        .expect("update principal cache keepalive");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "update principal cache keepalive: {}",
+        response.text().await.expect("read error response")
+    );
 }
 
 async fn configure_principal(
@@ -595,23 +613,29 @@ async fn configure_principal(
         ))
         .bearer_auth(server.admin_token)
         .header("if-match", etag.expect("principal ETag"))
-        .json(&json!({
-            "allowed_upstreams": [upstream_id],
-            "cache_keepalive": {
-                "enabled": true,
-                "refresh_lead_time_5m_secs": 30,
-                "refresh_lead_time_1h_secs": 300,
-                "max_refreshes_per_session": 20,
-                "max_total_duration_secs": 7200,
-                "snapshot_max_bytes": 8_388_608,
-                "min_cache_tokens": 1024,
-                "classifier": {"openai_responses_enabled": true}
-            }
-        }))
+        .json(&json!({"allowed_upstreams": [upstream_id]}))
         .send()
         .await
         .expect("configure seeded principal");
-    assert_eq!(response.status(), StatusCode::OK, "configure principal");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "configure principal upstreams: {}",
+        response.text().await.expect("read error response")
+    );
+    let etag = response
+        .headers()
+        .get("etag")
+        .and_then(|value| value.to_str().ok())
+        .expect("updated principal ETag");
+    put_cache_keepalive(
+        client,
+        server,
+        &id,
+        etag,
+        keepalive_body(true, true, 30, 7200),
+    )
+    .await;
     id
 }
 

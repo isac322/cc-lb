@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 const PRINCIPAL_PROD = 'prn-prod';
 const PRINCIPAL_HUMAN = 'prn-human';
@@ -31,6 +32,7 @@ async function installPrincipalsFixtures(page: Page, theme: 'dark' | 'light' = '
         display_name: 'Isac',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       }),
     ),
   );

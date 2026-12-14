@@ -61,7 +61,6 @@ function attempt(
     gives_back_weekly: false,
     result: 'reset',
     usage_refresh: 'refreshed',
-    actor: null,
     request_id: null,
     cleared: ['7d'],
     windows_reset: null,

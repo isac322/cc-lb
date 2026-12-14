@@ -1,4 +1,5 @@
 import type { Page } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { PeriodUnknownQuotaMeter, QuotaSnapshot, UpstreamLatestSnapshots } from '../src/lib/api';
 import type { ProviderFamily } from '../src/lib/providers';
 
@@ -68,6 +69,7 @@ export async function installQuotaSettledFixtures(page: Page, options: {
     if (path === '/admin/v1/auth/session') return json({
       authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static',
       email: null, display_name: 'Synthetic QA', expires_at_unix_secs: null, auth_mode: 'static_token',
+      ...ENROLLED_SESSION_POLICY,
     });
     if (path === '/admin/health') return json({ status: 'ok', version: 'fixture', git_sha: 'fixture', uptime_secs: 1 });
     if (path === '/admin/v1/upstreams') return json({ upstreams: [upstream] });

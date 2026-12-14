@@ -24,6 +24,7 @@ import {
 } from '../components/federation/setupGenerators';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { DocumentFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Badge,
   Button,
@@ -47,7 +48,11 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { Tabs, tabPanelProps } from '../components/ui/Tabs';
-import type { FederationIssuer, FederationRule } from '../lib/api';
+import {
+  type FederationIssuer,
+  type FederationRule,
+  isPermissionDenied,
+} from '../lib/api';
 import { resolveDefaultProxyOrigin } from '../lib/proxyOrigin';
 import {
   useFederationIssuers,
@@ -583,7 +588,11 @@ function ConnectPage() {
           </div>
         </div>
 
-        {authKind === 'federation' && federationError ? (
+        {authKind === 'federation' &&
+        (isPermissionDenied(issuersQuery.error) ||
+          isPermissionDenied(rulesQuery.error)) ? (
+          <PermissionState />
+        ) : authKind === 'federation' && federationError ? (
           <Notice
             tone="danger"
             title="Failed to load federation status"
@@ -827,7 +836,7 @@ function ConnectPage() {
             ). Existing keys are preserved without being revoked. Use Federation
             to connect clients.
           </Notice>
-        ) : !principalsQuery.isPending && principalsCount === 0 ? (
+        ) : principalsQuery.isSuccess && principalsCount === 0 ? (
           <Notice tone="warning" title="No principal exists yet">
             Create a principal and issue its first proxy key in{' '}
             <Link

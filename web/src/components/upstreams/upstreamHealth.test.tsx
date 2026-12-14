@@ -25,6 +25,28 @@ const expiredNudge: OAuthReconnectNudge = {
 };
 
 describe('upstreamHealth', () => {
+  it.each([
+    'anthropic api-key upstream missing api_key_ciphertext',
+    'openai oauth upstream missing oauth credentials',
+    'vertex credential upstream missing credential ciphertext',
+  ])('shows a credential-less shell as needing a credential: %s', (error) => {
+    expect(upstreamHealth(true, 'error', null, error)).toEqual({
+      tone: 'warn',
+      label: 'No credential',
+    });
+  });
+
+  it('still reports other apply errors as runtime errors', () => {
+    expect(
+      upstreamHealth(
+        true,
+        'error',
+        null,
+        'anthropic api-key upstream credential is not decryptable',
+      ),
+    ).toEqual({ tone: 'danger', label: 'Error' });
+  });
+
   it('keeps a disabled OAuth upstream visibly in reconnect danger', () => {
     expect(upstreamHealth(false, 'active', expiredNudge)).toEqual({
       tone: 'danger',

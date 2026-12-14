@@ -2,6 +2,12 @@ use std::path::PathBuf;
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
+#[cfg(feature = "admin")]
+#[path = "admin_profile.rs"]
+mod admin_profile;
+#[cfg(feature = "admin")]
+pub use admin_profile::run_admin_profile;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "cc-lb",
@@ -40,6 +46,44 @@ pub enum Command {
         #[command(subcommand)]
         command: AdminCommand,
     },
+    /// Inspect or replace the deployment-owned admin admission profile.
+    AdminProfile {
+        #[command(subcommand)]
+        command: AdminProfileCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AdminProfileCommand {
+    /// Compare the loaded admission profile with the policy database.
+    Show {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+    },
+    /// Adopt the intended admission profile while admin ingress is drained.
+    Replace {
+        #[arg(long, value_name = "PATH")]
+        config: PathBuf,
+        /// Stored fingerprint reported by admin-profile show.
+        #[arg(long, value_name = "HEX")]
+        expected_fingerprint: String,
+        /// Settings etag reported by admin-profile show.
+        #[arg(long, value_name = "N")]
+        expected_settings_etag: u64,
+        /// File containing the raw break-glass bearer token.
+        #[arg(
+            long,
+            value_name = "PATH",
+            conflicts_with = "preflight_access_jwt_file"
+        )]
+        preflight_bearer_file: Option<PathBuf>,
+        /// File containing the Access JWT for the intended human manager.
+        #[arg(long, value_name = "PATH")]
+        preflight_access_jwt_file: Option<PathBuf>,
+        /// Select the credential header by provider ID if Access providers use different headers.
+        #[arg(long, value_name = "ID", requires = "preflight_access_jwt_file")]
+        preflight_access_provider: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -60,10 +104,10 @@ pub enum AdminUpstreamsCommand {
 
 #[derive(Debug, Args)]
 pub struct AdminCredentialArgs {
-    /// Existing upstream id to update; omit to create a new upstream.
+    /// Existing upstream ID to update; omit to create a new upstream.
     #[arg(long)]
     pub id: Option<String>,
-    /// JSON file containing the credential request body, or `-` for stdin.
+    /// JSON file (or `-` for stdin) with upstream fields, credentials, or destination.
     #[arg(long, value_name = "PATH")]
     pub input: PathBuf,
     /// Revision required when updating an existing upstream.
@@ -112,7 +156,7 @@ mod tests {
         assert!(matches!(cli.command, Some(Command::Admin { .. })));
     }
     #[test]
-    fn admin_gemini_credential_import_parses_from_stdin() {
+    fn admin_credential_import_parses_from_stdin() {
         let cli = Cli::try_parse_from([
             "cc-lb",
             "admin",
@@ -128,10 +172,40 @@ mod tests {
             cli.command,
             Some(Command::Admin {
                 command: AdminCommand::Upstreams {
-                    command: AdminUpstreamsCommand::Credential(_),
+                    command: AdminUpstreamsCommand::Credential(args),
                 },
                 ..
-            })
+            }) if args.input.as_os_str() == "-" && args.id.is_none()
+        ));
+    }
+
+    #[test]
+    fn admin_credential_import_alias_parses_replacement() {
+        let cli = Cli::try_parse_from([
+            "cc-lb",
+            "admin",
+            "--base-url",
+            "http://127.0.0.1:9090",
+            "upstreams",
+            "import",
+            "--id",
+            "b92d314f-70e1-4337-91c4-d83ff2422973",
+            "--revision",
+            "3",
+            "--input",
+            "credential.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Admin {
+                command: AdminCommand::Upstreams {
+                    command: AdminUpstreamsCommand::Credential(args),
+                },
+                ..
+            }) if args.input.as_os_str() == "credential.json"
+                && args.id.as_deref() == Some("b92d314f-70e1-4337-91c4-d83ff2422973")
+                && args.revision == Some(3)
         ));
     }
 }

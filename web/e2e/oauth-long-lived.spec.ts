@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { UpstreamOAuthStatusResponse } from '../src/lib/api';
 
 type UpstreamFixture = {
@@ -97,6 +98,7 @@ async function installAppFixtures(
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET') {

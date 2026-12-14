@@ -95,6 +95,7 @@ vi.mock('../lib/queries', async () => {
     useSubscriptionQuotaSeries: vi.fn(),
     useTriggerSubscriptionMetadataRefresh: vi.fn(),
     useUpdateUpstream: vi.fn(),
+    useUpdateUpstreamDestination: vi.fn(),
     useUpdateUpstreamWarmupSettings: vi.fn(),
     useUpstreamKeyUsage: vi.fn(),
     useUpstreamOAuthStatus: vi.fn(),
@@ -121,7 +122,7 @@ const REJECTED: ApiKeyAccess = {
   ...ORG_OK,
   inference: 'denied',
   usage_report: 'not_applicable',
-  last_error: 'Anthropic answered 401 - invalid x-api-key.',
+  last_error: 'key_invalid',
 };
 const CHECK_FAILED: ApiKeyAccess = {
   ...ORG_OK,
@@ -131,7 +132,7 @@ const CHECK_FAILED: ApiKeyAccess = {
   inference: 'unverified',
   workspace_list: 'not_applicable',
   usage_report: 'not_applicable',
-  last_error: "Couldn't reach your endpoint — the key wasn't checked.",
+  last_error: 'probe_unreachable',
 };
 
 const BASE: Upstream = {
@@ -251,6 +252,9 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   mockRecheck();
   vi.mocked(queries.useUpdateUpstream).mockReturnValue(idleMutation());
+  vi.mocked(queries.useUpdateUpstreamDestination).mockReturnValue(
+    idleMutation(),
+  );
   vi.mocked(queries.useUpstreamWorkspaces).mockReturnValue(pendingQuery());
   vi.mocked(queries.useDeleteUpstream).mockReturnValue(idleMutation());
   vi.mocked(queries.useUpdateUpstreamWarmupSettings).mockReturnValue(
@@ -342,7 +346,7 @@ describe('UI-K-01 K1 rejected key', () => {
       .getAllByRole('alert')
       .find((el) => el.textContent?.includes('Anthropic rejected this key'));
     expect(alert?.textContent).toContain(
-      'Anthropic answered 401 - invalid x-api-key. Replace the key → requests through this upstream succeed again.',
+      'Check for a typo or an expired or deleted key. Replace the key → requests through this upstream succeed again.',
     );
     // One Replace key in the whole pane: the notice's.
     const replace = screen.getAllByRole('button', { name: 'Replace key' });
@@ -414,7 +418,7 @@ describe('UI-K-03 K3 last check failed', () => {
     );
     expect(notice?.getAttribute('role')).toBe('status');
     expect(notice?.textContent).toContain(
-      "Couldn't reach your endpoint — the key wasn't checked. Re-check → confirm the key works.",
+      'Could not reach the endpoint to check the key. Re-check → confirm the key works.',
     );
     const alerts = screen.getAllByRole('alert');
     expect(alerts).toHaveLength(1);
@@ -684,7 +688,6 @@ describe('Vertex admin web QA', () => {
         api_version: 'v1beta1',
         express: false,
         credential_type: null,
-        principal_hint: null,
         quota_project_id: null,
       },
       ...overrides,
@@ -700,7 +703,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: true,
           credential_type: null,
-          principal_hint: null,
           quota_project_id: null,
         },
       }),
@@ -722,10 +724,11 @@ describe('Vertex admin web QA', () => {
     ).toBeNull();
   });
 
-  test('QA-WEB-6 renders terminal replacement copy, transient warning, and no OAuth reconnect', () => {
+  test('QA-WEB-6 keeps Vertex health and credential replacement without exposing principals', () => {
     renderPane(
       vertex({
         kind: 'vertex_credential',
+        api_key_access: REJECTED,
         status: {
           last_apply_error: 'vertex_credential_invalid_grant',
           last_apply_at_unix_secs: null,
@@ -737,7 +740,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: false,
           credential_type: 'authorized_user',
-          principal_hint: 'operator@example.com',
           quota_project_id: null,
         },
       }),
@@ -749,14 +751,10 @@ describe('Vertex admin web QA', () => {
       screen.getByRole('button', { name: 'Replace credential' }),
     ).toBeDefined();
     expect(
-      screen.getByText('Replace the credential → get requests routing again.'),
+      screen.getByText('Replace the credential to restore routing.'),
     ).toBeDefined();
     expect(screen.getByText('Quota project')).toBeDefined();
-    expect(
-      screen.getByText(
-        'Add a quota project to the credential file → get requests billed to your project.',
-      ),
-    ).toBeDefined();
+    expect(screen.queryByText('Principal hint')).toBeNull();
     fireEvent.click(
       screen.getByRole('button', { name: 'Vertex credential security' }),
     );
@@ -767,6 +765,7 @@ describe('Vertex admin web QA', () => {
     renderPane(
       vertex({
         kind: 'vertex_credential',
+        api_key_access: CHECK_FAILED,
         status: {
           last_apply_error: 'vertex_credential_transient',
           last_apply_at_unix_secs: null,
@@ -778,7 +777,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: false,
           credential_type: 'service_account',
-          principal_hint: 'svc@example.com',
           quota_project_id: 'runbear',
         },
       }),
@@ -786,14 +784,57 @@ describe('Vertex admin web QA', () => {
     expect(screen.getByText('Credential check warning')).toBeDefined();
     expect(screen.getByRole('button', { name: 'Re-check' })).toBeDefined();
     expect(
-      screen.queryByText(
-        'Replace the credential → get requests routing again.',
-      ),
+      screen.queryByText('Replace the credential to restore routing.'),
     ).toBeNull();
-    // A healthy or warning credential can still be rotated from its section.
     expect(
-      screen.getAllByRole('button', { name: 'Replace credential' }),
-    ).toHaveLength(1);
+      screen.getByRole('button', { name: 'Replace credential' }),
+    ).toBeDefined();
+  });
+
+  test('an empty Vertex shell offers to install a credential', () => {
+    renderPane(
+      vertex({
+        kind: 'vertex_credential',
+        vertex: {
+          project_id: 'fixture-project',
+          location: 'global',
+          express: false,
+          credential_type: 'service_account',
+          quota_project_id: null,
+        },
+      }),
+    );
+    expect(screen.getByText('No credentials installed')).toBeDefined();
+    expect(
+      screen.getByRole('button', { name: 'Install credential' }),
+    ).toBeDefined();
+    expect(
+      screen.queryByRole('button', { name: 'Replace credential' }),
+    ).toBeNull();
+  });
+
+  test('a keyless Vertex shell shows setup guidance, not raw validator text', () => {
+    renderPane(
+      vertex({
+        kind: 'vertex_credential',
+        status: {
+          last_apply_error:
+            'vertex credential upstream missing credential ciphertext',
+          last_apply_at_unix_secs: null,
+          last_warmup_at_unix_secs: null,
+        },
+        vertex: {
+          project_id: 'fixture-project',
+          location: 'global',
+          express: false,
+          credential_type: 'service_account',
+          quota_project_id: null,
+        },
+      }),
+    );
+    expect(screen.getByText('No credential yet')).toBeDefined();
+    expect(screen.queryByText('Last apply failed')).toBeNull();
+    expect(screen.queryByText(/missing credential ciphertext/)).toBeNull();
   });
 
   test('Vertex credential Usage links to the project credits in Google Cloud', () => {
@@ -806,7 +847,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: false,
           credential_type: 'service_account',
-          principal_hint: 'svc@example.com',
           quota_project_id: null,
         },
       }),

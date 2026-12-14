@@ -157,13 +157,16 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-def http_request(port, path, body=None, token=None, timeout=20):
+def http_request(port, path, body=None, token=None, timeout=20, *, method=None, if_match=None):
     connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
     try:
         headers = {"Content-Type": "application/json"}
         if token:
             headers["Authorization"] = "Bearer " + token
-        connection.request("POST" if body is not None else "GET", path, json.dumps(body) if body is not None else None, headers)
+        if if_match is not None:
+            headers["If-Match"] = if_match
+        connection.request(method or ("POST" if body is not None else "GET"), path,
+                           json.dumps(body) if body is not None else None, headers)
         response = connection.getresponse()
         return response.status, response.read()
     finally:
@@ -201,8 +204,9 @@ class Run:
         self.proc = None
         self.server = None
 
-    def admin(self, path, body=None, timeout=20):
-        status, data = http_request(self.admin_port, "/admin/v1/" + path, body, ADMIN_TOKEN, timeout=timeout)
+    def admin(self, path, body=None, timeout=20, *, method=None, if_match=None):
+        status, data = http_request(self.admin_port, "/admin/v1/" + path, body, ADMIN_TOKEN,
+                                    timeout=timeout, method=method, if_match=if_match)
         require(status in (200, 201), f"admin {path.split('?')[0]} status {status}")
         return json.loads(data)
 
@@ -256,7 +260,12 @@ token_env = "CC_LB_ADMIN_TOKEN"
         else:
             raise AssertionError("cc-lb startup timed out")
         for provider in ("openai", "gemini"):
-            value = self.admin("upstreams", {"name": "loopback-" + provider, "kind": provider + "_api_key", "api_key_value": SYNTHETIC_KEY, "base_url": f"http://127.0.0.1:{self.server.server_port}", "skip_preflight": True, "warmup_enabled": False})
+            value = self.admin("upstreams", {"name": "loopback-" + provider, "kind": provider + "_api_key",
+                                            "warmup_enabled": False})
+            self.admin(f"upstreams/{value['id']}/api-key",
+                       {"api_key_value": SYNTHETIC_KEY, "skip_preflight": True,
+                        "base_url": f"http://127.0.0.1:{self.server.server_port}"},
+                       method="PUT", if_match=f'W/"{value["spec_revision"]}"')
             self.upstreams[provider] = value["id"]
         principal = self.admin("principals", {"name": "local-error-contract", "kind": "machine", "allowed_models": [], "allowed_upstreams": list(self.upstreams.values()), "default_limits": []})
         self.principal = principal["id"]

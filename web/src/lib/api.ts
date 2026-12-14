@@ -96,6 +96,18 @@ export function apiErrorDetail(error: ApiError): string | null {
   return null;
 }
 
+export function isPermissionDenied(error: unknown): boolean {
+  // The admin RBAC middleware audits authz_denied and returns forbidden.
+  return (
+    error instanceof ApiError &&
+    error.status === 403 &&
+    (error.code === 'forbidden' || error.code === 'authz_denied')
+  );
+}
+
+export const RbacModeSchema = z.enum(['off', 'shadow', 'enforce']);
+export type RbacMode = z.infer<typeof RbacModeSchema>;
+
 export function getUnauthorizedAuthMode(error: unknown): AdminAuthMode | null {
   if (!(error instanceof ApiError) || error.status !== 401) {
     return null;
@@ -113,6 +125,12 @@ export const AuthSessionSchema = z.object({
   display_name: z.string().nullable(),
   expires_at_unix_secs: z.number().int().nonnegative().nullable(),
   auth_mode: AdminAuthModeSchema,
+  permissions: z.array(z.string()),
+  catalog_epoch: z.number().int().nonnegative(),
+  mode: RbacModeSchema,
+  actor_id: z.string().nullable(),
+  actor_etag: z.number().int().nonnegative().nullable(),
+  settings_etag: z.number().int().nonnegative(),
 });
 
 export type AuthSession = z.infer<typeof AuthSessionSchema>;
@@ -357,6 +375,7 @@ export function downloadConfigDraft(
   expectedRevision: number,
   storageUrlReplacement?: string,
   storageListenerUrlReplacement?: string,
+  antigravityClientSecretReplacement?: string,
 ): Promise<void> {
   if (pendingConfigDraftDownload) return pendingConfigDraftDownload;
 
@@ -372,6 +391,8 @@ export function downloadConfigDraft(
               storage_listener_url_replacement: storageListenerUrlReplacement,
             }
           : {}),
+        antigravity_client_secret_replacement:
+          antigravityClientSecretReplacement,
       }),
     });
     const blob = await response.blob();
@@ -1012,40 +1033,6 @@ export const ProviderReportStateSchema = z.enum([
 ]);
 export type ProviderReportState = z.infer<typeof ProviderReportStateSchema>;
 
-/** Stored capability snapshot; Anthropic fields remain backward-compatible. */
-export const ApiKeyAccessSchema = z.object({
-  /** False until a probe succeeds: migrated keys and "Save without checking". */
-  verified: z.boolean(),
-  checked_at_unix_secs: z.number().int().nonnegative().nullable(),
-  key_class: z.enum([
-    'admin',
-    'enterprise',
-    'oauth_token',
-    'workspace_bound',
-    'org_scoped',
-    'unknown',
-  ]),
-  inference: z.enum(['ok', 'denied', 'unverified']),
-  workspace: ApiKeyWorkspaceSchema,
-  workspace_list: z.enum(['ok', 'denied', 'error', 'not_applicable']),
-  usage_report: z.enum(['ok', 'denied', 'error', 'not_applicable']),
-  key_type: z.enum(['personal', 'service_account', 'workspace']).nullable(),
-  /** Recognizable non-secret fragment, when the provider supplies one. */
-  key_hint: z.string().nullable().optional(),
-  /** Last probe failure, already phrased for operators. */
-  last_error: z.string().nullable(),
-  provider: ApiKeyProviderSchema.nullable().optional(),
-  project_id: z.string().nullable().optional(),
-  project_source: z
-    .enum(['configured', 'admin_resolved', 'unverified'])
-    .nullable()
-    .optional(),
-  provider_report_state: ProviderReportStateSchema.nullable().optional(),
-  /** Redacted backend metadata; never rendered as raw provider output. */
-  provider_report_status_metadata: z.string().nullable().optional(),
-});
-export type ApiKeyAccess = z.infer<typeof ApiKeyAccessSchema>;
-
 /**
  * The single remediation vocabulary (plan §5): preflight `remediation[].code`,
  * create/update `error.code` and usage `fix.code` all carry these, and every
@@ -1071,6 +1058,40 @@ export const REMEDIATION_CODES = [
   'usage_poll_failed',
 ] as const;
 export type RemediationCode = (typeof REMEDIATION_CODES)[number];
+
+/** Stored capability snapshot; Anthropic fields remain backward-compatible. */
+export const ApiKeyAccessSchema = z.object({
+  /** False until a probe succeeds: migrated keys and "Save without checking". */
+  verified: z.boolean(),
+  checked_at_unix_secs: z.number().int().nonnegative().nullable(),
+  key_class: z.enum([
+    'admin',
+    'enterprise',
+    'oauth_token',
+    'workspace_bound',
+    'org_scoped',
+    'unknown',
+  ]),
+  inference: z.enum(['ok', 'denied', 'unverified']),
+  workspace: ApiKeyWorkspaceSchema,
+  workspace_list: z.enum(['ok', 'denied', 'error', 'not_applicable']),
+  usage_report: z.enum(['ok', 'denied', 'error', 'not_applicable']),
+  key_type: z.enum(['personal', 'service_account', 'workspace']).nullable(),
+  /** Recognizable non-secret fragment, when the provider supplies one. */
+  key_hint: z.string().nullable().optional(),
+  /** Remediation for the last failed probe, when known. */
+  last_error: z.enum(REMEDIATION_CODES).nullable(),
+  provider: ApiKeyProviderSchema.nullable().optional(),
+  project_id: z.string().nullable().optional(),
+  project_source: z
+    .enum(['configured', 'admin_resolved', 'unverified'])
+    .nullable()
+    .optional(),
+  provider_report_state: ProviderReportStateSchema.nullable().optional(),
+  /** Redacted backend metadata; never rendered as raw provider output. */
+  provider_report_status_metadata: z.string().nullable().optional(),
+});
+export type ApiKeyAccess = z.infer<typeof ApiKeyAccessSchema>;
 
 export interface Remediation {
   code: RemediationCode;
@@ -1415,7 +1436,6 @@ export const VertexResponseSchema = z.object({
   api_version: z.enum(['v1', 'v1beta1']).optional(),
   express: z.boolean(),
   credential_type: VertexCredentialTypeSchema.nullable(),
-  principal_hint: z.string().nullable(),
   quota_project_id: z.string().nullable(),
 });
 export type VertexResponse = z.infer<typeof VertexResponseSchema>;
@@ -1432,12 +1452,13 @@ export const UpstreamSchema = z.object({
 
   /** All API-key upstream kinds; absent on rows never checked. */
   api_key_access: ApiKeyAccessSchema.nullable().optional(),
+  key_hint: z.string().optional(),
   warmup_enabled: z.boolean(),
   warmup_dialect_plugin: z
     .object({
       wasm_registry_id: z.string(),
-      config: z.record(z.string(), z.unknown()),
       wire_version: z.number().int().optional(),
+      config_set: z.boolean(),
     })
     .nullable(),
   spec_revision: z.number().int().nonnegative(),
@@ -1945,6 +1966,23 @@ export function completeOauthDraft(body: {
   code?: string;
 }): Promise<DraftCompleteResponse | OAuthCompletePendingResponse> {
   return postJson('/admin/v1/oauth/draft/complete', body);
+}
+
+export type UpstreamDestinationRequest =
+  | { base_url: string; clear_base_url?: never }
+  | { clear_base_url: true; base_url?: never };
+
+export async function updateUpstreamDestination(
+  id: string,
+  revision: number,
+  body: UpstreamDestinationRequest,
+): Promise<Upstream> {
+  const response = await putJson<unknown, UpstreamDestinationRequest>(
+    `/admin/v1/upstreams/${id}/destination`,
+    body,
+    { ifMatch: revision },
+  );
+  return UpstreamSchema.parse(response);
 }
 
 export async function createUpstreamFromOauthDraft(body: {

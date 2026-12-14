@@ -189,8 +189,25 @@ async fn admin(
     (st, x.json().await.unwrap_or(json!({})), e)
 }
 pub(crate) async fn setup(s: &common::TestServer, f: &Fake, c: &reqwest::Client) -> String {
-    let (_,v,_)=admin(c,s,Method::POST,"/admin/v1/upstreams",Some(json!({"name":"oauth-media","kind":"openai_oauth","base_url":f.base,"oauth_tokens":{"access_token":"test-access","refresh_token":"","expires_at_unix_secs":4102444800u64,"account_id":"acct-test","scopes":[],"never_refresh":true},"skip_preflight":true})),None).await;
-    v["id"].as_str().unwrap().into()
+    common::create_upstream_with_credential(
+        c,
+        s.admin_addr,
+        "admin-token",
+        json!({
+            "name": "oauth-media",
+            "kind": "openai_oauth",
+            "base_url": f.base,
+        }),
+        common::FixtureCredential::OAuth(json!({
+            "access_token": "test-access",
+            "refresh_token": "",
+            "expires_at_unix_secs": 4102444800u64,
+            "account_id": "acct-test",
+            "scopes": [],
+            "never_refresh": true,
+        })),
+    )
+    .await
 }
 
 #[tokio::test]

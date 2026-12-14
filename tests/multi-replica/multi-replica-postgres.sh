@@ -421,8 +421,8 @@ create_principal() {
 
 create_oauth_upstream() {
   local output="$TMP_DIR/upstream-create.json"
-  local body
-  body=$(printf '{"name":"%s","kind":"anthropic_oauth","base_url":"http://127.0.0.1:%s"}' "$UPSTREAM_NAME" "$FAKE_PORT")
+  local body upstream_id revision
+  body=$(printf '{"name":"%s","kind":"anthropic_oauth"}' "$UPSTREAM_NAME")
   local code
   code=$(request_with_retry POST "http://127.0.0.1:$ADMIN_A_PORT/admin/v1/upstreams" "$body" "$output") || true
   if [ "$code" != "201" ]; then
@@ -430,7 +430,15 @@ create_oauth_upstream() {
     cat "$output" >&2 || true
     fail "create upstream expected HTTP 201, got $code"
   fi
-  json_get "$output" id
+  upstream_id=$(json_get "$output" id)
+  revision=$(json_get "$output" spec_revision)
+  body=$(printf '{"base_url":"http://127.0.0.1:%s"}' "$FAKE_PORT")
+  code=$(curl -sS -o "$TMP_DIR/upstream-destination.json" -w '%{http_code}' -X PUT \
+    -H "authorization: Bearer $ADMIN_TOKEN" -H "If-Match: W/\"$revision\"" \
+    -H 'content-type: application/json' --data "$body" \
+    "http://127.0.0.1:$ADMIN_A_PORT/admin/v1/upstreams/$upstream_id/destination") || code=000
+  assert_status_200 "$code" "set upstream destination"
+  printf '%s\n' "$upstream_id"
 }
 
 complete_oauth() {

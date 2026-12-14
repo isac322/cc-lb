@@ -153,6 +153,7 @@ function data(
     statusPending: false,
     usagePending: false,
     quotaError: false,
+    quotaDenied: false,
   };
 }
 

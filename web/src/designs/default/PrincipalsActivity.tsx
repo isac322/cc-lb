@@ -1,13 +1,14 @@
 import type { ReactNode } from 'react';
 import { DetailSection } from '../../components/ui/DetailPane';
 import { HelpIcon } from '../../components/ui/HelpIcon';
+import { PermissionState } from '../../components/ui/PermissionState';
 import {
   cx,
   EmptyState,
   SegmentedControl,
   Skeleton,
 } from '../../components/ui/primitives';
-import type { UsageBucket } from '../../lib/api';
+import { isPermissionDenied, type UsageBucket } from '../../lib/api';
 import { formatCostMicrosInteger, formatCount } from '../../lib/format';
 import {
   usePreviewInstallation,
@@ -19,7 +20,7 @@ import {
   sumBucketPricing,
 } from '../../lib/pricingCompleteness';
 import { PROVIDER_LABELS } from '../../lib/providers';
-import { useUsage } from '../../lib/queries';
+import { useUpstreams, useUsage } from '../../lib/queries';
 import {
   TIME_PRESET_OPTIONS,
   type TimePreset,
@@ -81,6 +82,7 @@ export function PrincipalsActivity({
   logsAction?: ReactNode;
 }) {
   const installation = usePreviewInstallation();
+  const inventory = useUpstreams();
   const { scope } = useProviderScope();
   const { range, setRange } = useSharedTimeRange();
   const providers =
@@ -147,7 +149,11 @@ export function PrincipalsActivity({
         </div>
       }
     >
-      {installation.mode === 'unknown' ? (
+      {/* Per-provider usage needs both the usage read and the upstream inventory. */}
+      {isPermissionDenied(query.error) ||
+      isPermissionDenied(inventory.error) ? (
+        <PermissionState headingLevel={3} />
+      ) : installation.mode === 'unknown' ? (
         <p role="status" className="text-body-sm text-text-muted">
           {installation.stale
             ? 'Provider inventory unavailable.'

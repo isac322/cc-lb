@@ -118,24 +118,18 @@ async fn spawn_fake_openai() -> FakeOpenAi {
 
 async fn configure_openai(server: &common::InProcessServer, fake: &FakeOpenAi) {
     let client = Client::new();
-    let response = client
-        .post(format!("http://{}/admin/v1/upstreams", server.admin_addr))
-        .bearer_auth(server.admin_token)
-        .json(&json!({
+    common::create_upstream_with_credential(
+        &client,
+        server.admin_addr,
+        server.admin_token,
+        json!({
             "name": "codex-zstd-openai",
             "kind": "openai_api_key",
             "base_url": fake.base_url,
-            "api_key_value": "sk-codex-zstd-test",
-            "skip_preflight": true
-        }))
-        .send()
-        .await
-        .expect("create fake OpenAI upstream");
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let _ = response
-        .text()
-        .await
-        .expect("read create upstream response");
+        }),
+        common::FixtureCredential::ApiKey("sk-codex-zstd-test"),
+    )
+    .await;
 }
 
 async fn wait_for_malformed_event(server: &common::InProcessServer) -> (i64, Option<String>) {

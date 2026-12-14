@@ -48,6 +48,7 @@ import {
   fetchEventsHistogram,
   fetchWithAuth,
   getJson,
+  isPermissionDenied,
   type KeyListResponse,
   type LatestResponse,
   listFederationIdentities,
@@ -76,11 +77,14 @@ import {
   triggerSubscriptionMetadataRefresh,
   type UpdateFederationIssuerInput,
   type UpdateFederationRuleInput,
+  type UpstreamDestinationRequest,
   type UpstreamKeyUsageResponse,
   type UpstreamOAuthStatusResponse,
   type UpstreamWorkspacesResponse,
   updateFederationIssuer,
   updateFederationRule,
+  updateUpstreamDestination,
+  type VertexCredentialType,
 } from './api';
 
 import {
@@ -122,7 +126,7 @@ export const POLLING_INTERVALS = {
 };
 
 export type Upstream = ApiUpstream;
-export type UpstreamWarmupDialectPlugin = NonNullable<
+export type WarmupDialectPluginSnapshot = NonNullable<
   Upstream['warmup_dialect_plugin']
 >;
 
@@ -667,8 +671,10 @@ export function useEventsHistogram(
     // trailing bucket would only grow when a bucket boundary rolls over.
     // Matches the request list interval so both advance together. A parked
     // historical view does not poll: those buckets cannot change.
-    refetchInterval:
-      options?.poll === false ? false : POLLING_INTERVALS.RECENT_EVENTS_MS,
+    refetchInterval: (query) =>
+      options?.poll === false || isPermissionDenied(query.state.error)
+        ? false
+        : POLLING_INTERVALS.RECENT_EVENTS_MS,
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey[0] === 'events' &&
       previousQuery.queryKey[1] === 'histogram' &&
@@ -851,6 +857,7 @@ export function useUpstreamSubscriptionMetadata(
 export function useTriggerSubscriptionMetadataRefresh() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: (upstreamId: string) =>
       triggerSubscriptionMetadataRefresh(upstreamId),
     onSuccess: (data, upstreamId) => {
@@ -1173,18 +1180,13 @@ export function useCreditHistory(
 export interface CreateUpstreamRequest {
   name: string;
   kind: string;
-  base_url?: string | null;
-  api_key_value?: string | null;
-  oauth_token_bundle?: Record<string, unknown> | null;
   project_id?: string | null;
   location?: string | null;
   express?: boolean;
   api_version?: 'v1' | 'v1beta1';
-  google_credential?: string | null;
+  vertex_credential_type?: VertexCredentialType;
   /** Org-scoped API keys: the `anthropic-workspace-id` every request carries. */
   workspace_id?: string | null;
-  /** Save an API key Anthropic could not be asked about; stored unverified. */
-  skip_preflight?: boolean;
 }
 
 /**
@@ -1216,17 +1218,12 @@ export function useDeleteUpstream() {
 }
 export interface UpdateUpstreamRequest {
   name?: string | null;
-  base_url?: string | null;
-  clear_base_url?: boolean;
-  api_key_value?: string | null;
   project_id?: string | null;
   location?: string | null;
   api_version?: 'v1' | 'v1beta1';
-  google_credential?: string | null;
   /**
-   * Org-scoped API keys only; the server re-probes before persisting. Like
-   * `base_url`, `null` keeps the stored value: clearing needs
-   * `clear_workspace_id`.
+   * Org-scoped API keys only; the server re-probes before persisting.
+   * `null` keeps the stored value: clearing needs `clear_workspace_id`.
    */
   workspace_id?: string | null;
   clear_workspace_id?: boolean;
@@ -1236,7 +1233,11 @@ export interface UpdateUpstreamRequest {
 export interface UpdateUpstreamWarmupSettingsRequest {
   enabled?: boolean;
   warmup_enabled?: boolean;
-  warmup_dialect_plugin?: UpstreamWarmupDialectPlugin | null;
+  warmup_dialect_plugin?: {
+    wasm_registry_id: string;
+    wire_version?: number;
+    config?: Record<string, unknown>;
+  };
 }
 
 export type FireNowErrorReason =
@@ -1274,10 +1275,101 @@ export function useUpdateUpstream({
       ),
     onSuccess: (_d, vars) => {
       qc.invalidateQueries({ queryKey: qk.upstreams });
-      // Key, workspace and endpoint edits change whose usage the card reads
-      // and which workspaces the key lists.
+      // Workspace and project edits change the usage read by the card.
       qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(vars.id) });
       qc.invalidateQueries({ queryKey: ['upstream-key-usage', vars.id] });
+    },
+  });
+}
+
+export function useUpdateUpstreamDestination() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: UpstreamDestinationRequest;
+      spec_revision: number;
+    }) => updateUpstreamDestination(id, spec_revision, body),
+    onSuccess: async (_response, { id }) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(id) }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
+    },
+  });
+}
+
+interface InstallUpstreamApiKeyRequest {
+  api_key_value: string;
+  base_url?: string;
+  workspace_id?: string;
+  clear_workspace_id?: boolean;
+  skip_preflight?: boolean;
+}
+
+export function useInstallUpstreamApiKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamApiKeyRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamApiKeyRequest>(
+        `/admin/v1/upstreams/${id}/api-key`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async (_response, { id }) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(id) }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
+    },
+  });
+}
+
+interface InstallUpstreamGoogleCredentialRequest {
+  google_credential: string;
+  vertex_credential_type: VertexCredentialType;
+  base_url?: string;
+}
+
+export function useInstallUpstreamGoogleCredential() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamGoogleCredentialRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamGoogleCredentialRequest>(
+        `/admin/v1/upstreams/${id}/google-credential`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async () => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.status }),
+      ]);
     },
   });
 }
@@ -1643,11 +1735,14 @@ export function useUpdatePrincipalCacheKeepalive() {
       expected_revision,
     }: {
       id: string;
-      cache_keepalive: Principal['cache_keepalive'];
+      cache_keepalive: NonNullable<Principal['cache_keepalive']> | null;
       expected_revision: number;
     }) =>
-      patchJson<Principal, { cache_keepalive: Principal['cache_keepalive'] }>(
-        `/admin/v1/principals/${id}`,
+      putJson<
+        Principal,
+        { cache_keepalive: NonNullable<Principal['cache_keepalive']> | null }
+      >(
+        `/admin/v1/principals/${id}/cache-keepalive`,
         { cache_keepalive },
         { ifMatch: expected_revision },
       ),
@@ -1812,15 +1907,18 @@ export function useDeletePlugin() {
       cascade?: boolean;
       referenceFingerprint?: string;
     }) => {
-      const headers: Record<string, string> = {};
-      if (referenceFingerprint) {
-        headers['X-Reference-Fingerprint'] = referenceFingerprint;
-      }
-      const qs = cascade ? '?cascade=references' : '';
-      return deleteJson(`/admin/v1/plugins/registry/${id}${qs}`, {
-        ifMatch: revision,
-        headers,
-      });
+      const route = `/admin/v1/plugins/registry/${id}`;
+      if (!cascade) return deleteJson(route, { ifMatch: revision });
+      return postJson(
+        `${route}/delete-with-references`,
+        {},
+        {
+          ifMatch: revision,
+          headers: referenceFingerprint
+            ? { 'X-Reference-Fingerprint': referenceFingerprint }
+            : undefined,
+        },
+      );
     },
     onSuccess: async (_data, vars) => {
       const invalidations = [
@@ -2045,10 +2143,12 @@ export function useValidateConfig() {
       expected_revision,
       storage_url_replacement,
       storage_listener_url_replacement,
+      antigravity_client_secret_replacement,
     }: {
       expected_revision: number;
       storage_url_replacement?: string;
       storage_listener_url_replacement?: string;
+      antigravity_client_secret_replacement?: string;
     }) =>
       postJson<
         ConfigValidationReport,
@@ -2056,10 +2156,12 @@ export function useValidateConfig() {
           expected_revision: number;
           storage_url_replacement?: string;
           storage_listener_url_replacement?: string;
+          antigravity_client_secret_replacement?: string;
         }
       >('/admin/v1/config/draft/validate', {
         expected_revision,
         storage_url_replacement,
+        antigravity_client_secret_replacement,
         ...(storage_listener_url_replacement !== undefined
           ? { storage_listener_url_replacement }
           : {}),
@@ -2096,11 +2198,13 @@ export function useSaveConfigFile() {
       expected_fingerprint,
       storage_url_replacement,
       storage_listener_url_replacement,
+      antigravity_client_secret_replacement,
       confirm_self_lockout,
     }: {
       expected_revision: number;
       expected_fingerprint: string | null;
       storage_url_replacement?: string;
+      antigravity_client_secret_replacement?: string;
       storage_listener_url_replacement?: string;
       confirm_self_lockout: boolean;
     }) =>
@@ -2110,6 +2214,7 @@ export function useSaveConfigFile() {
           expected_revision: number;
           expected_fingerprint: string | null;
           storage_url_replacement?: string;
+          antigravity_client_secret_replacement?: string;
           storage_listener_url_replacement?: string;
           confirm_self_lockout: boolean;
         }
@@ -2117,6 +2222,7 @@ export function useSaveConfigFile() {
         expected_revision,
         expected_fingerprint,
         storage_url_replacement,
+        antigravity_client_secret_replacement,
         ...(storage_listener_url_replacement !== undefined
           ? { storage_listener_url_replacement }
           : {}),
@@ -2208,12 +2314,6 @@ export type WarmupLaneIneligibleReason =
   | 'profile_unsupported'
   | 'quota_group_absent';
 
-export interface WarmupDialectPluginSnapshot {
-  wasm_registry_id: string;
-  wire_version?: number;
-  config: Record<string, unknown>;
-}
-
 export interface WarmupAttempt {
   id: string;
   upstream_id: string;
@@ -2236,8 +2336,7 @@ export interface WarmupAttempt {
   replica_id: string | null;
   lease_holder: string | null;
   upstream_spec_revision: number;
-  dialect_plugin_snapshot: WarmupDialectPluginSnapshot | null;
-  error_detail: string | null;
+  dialect_plugin: WarmupDialectPluginSnapshot | null;
 }
 
 export interface WarmupLaneSummary {
@@ -2381,8 +2480,8 @@ export function useCacheKeepaliveSessions(
     queryKey: overviewKey,
     enabled: enabled && Boolean(principalId),
     meta: { inlineError: true },
-    refetchInterval:
-      enabled && !isHidden
+    refetchInterval: (query) =>
+      enabled && !isHidden && !isPermissionDenied(query.state.error)
         ? POLLING_INTERVALS.CACHE_KEEPALIVE_SESSIONS_MS
         : false,
     queryFn: () =>
@@ -2554,7 +2653,12 @@ export function useCacheKeepaliveSessionDetail(
     refetchOnWindowFocus: (query) => !isMissing(query.state.error),
     refetchOnReconnect: (query) => !isMissing(query.state.error),
     refetchInterval: (query) => {
-      if (isHidden || isMissing(query.state.error)) return false;
+      if (
+        isHidden ||
+        isMissing(query.state.error) ||
+        isPermissionDenied(query.state.error)
+      )
+        return false;
       const detail = query.state.data as CacheKeepaliveDetail | undefined;
       return detail?.is_active === true ||
         detail?.state === 'in_request' ||

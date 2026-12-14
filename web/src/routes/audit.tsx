@@ -33,6 +33,7 @@ import {
 } from '../components/audit/auditEntry';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { ConsoleFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   cx,
@@ -52,7 +53,7 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { TimeRangeBounds } from '../components/ui/TimeRangeBounds';
-import { eventTime } from '../lib/api';
+import { eventTime, isPermissionDenied } from '../lib/api';
 import { httpStatusTextClass } from '../lib/format';
 import { useLocale, useTimezone } from '../lib/locale';
 import {
@@ -406,6 +407,14 @@ function AuditPage() {
     </Button>
   ) : null;
 
+  if (isPermissionDenied(audit.error)) {
+    return (
+      <ConsoleFrame title="Audit">
+        <PermissionState />
+      </ConsoleFrame>
+    );
+  }
+
   let emptyState: ReactNode = null;
   if (audit.isError) {
     emptyState = (
@@ -757,14 +766,18 @@ function AuditPage() {
                       </TableCell>
                       <TableCell>
                         <div className="flex min-w-0 items-baseline justify-end gap-2 @4xl:justify-start">
-                          <span
-                            className={cx(
-                              'shrink-0 tabular-nums',
-                              httpStatusTextClass(entry.status),
-                            )}
-                          >
-                            {entry.status}
-                          </span>
+                          {/* A shadow row is recorded at the policy decision,
+                          before the handler; it has no response status. */}
+                          {entry.admin_action === 'shadow_would_deny' ? null : (
+                            <span
+                              className={cx(
+                                'shrink-0 tabular-nums',
+                                httpStatusTextClass(entry.status),
+                              )}
+                            >
+                              {entry.status}
+                            </span>
+                          )}
                           {/* Every admin route shares `/admin/v1`; the title
                           keeps the full path. */}
                           {entry.route ? (
@@ -848,15 +861,19 @@ function AuditPage() {
                         <span className="min-w-0 truncate">
                           {auditActorLabel(entry)}
                         </span>
-                        <span aria-hidden="true">·</span>
-                        <span
-                          className={cx(
-                            'shrink-0 tabular-nums',
-                            httpStatusTextClass(entry.status),
-                          )}
-                        >
-                          {entry.status}
-                        </span>
+                        {entry.admin_action === 'shadow_would_deny' ? null : (
+                          <>
+                            <span aria-hidden="true">·</span>
+                            <span
+                              className={cx(
+                                'shrink-0 tabular-nums',
+                                httpStatusTextClass(entry.status),
+                              )}
+                            >
+                              {entry.status}
+                            </span>
+                          </>
+                        )}
                       </span>
                     </button>
                   </li>

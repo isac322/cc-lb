@@ -126,7 +126,7 @@ export function ResetHistoryPanel({
                     Usage not refreshed.
                   </p>
                 ) : null}
-                {item.actor || item.request_id ? (
+                {item.request_id ? (
                   <details className="group mt-1 text-caption text-text-muted">
                     <summary className="flex min-h-11 cursor-pointer list-none items-center gap-1 md:min-h-8">
                       <ChevronRight
@@ -136,20 +136,10 @@ export function ResetHistoryPanel({
                       Details
                     </summary>
                     <dl className="space-y-2 pb-2">
-                      {item.actor ? (
-                        <div>
-                          <dt className="text-text-faint">Requested by</dt>
-                          <dd className="break-words">{item.actor}</dd>
-                        </div>
-                      ) : null}
-                      {item.request_id ? (
-                        <div>
-                          <dt className="text-text-faint">Request reference</dt>
-                          <dd className="break-all font-mono text-data">
-                            {item.request_id}
-                          </dd>
-                        </div>
-                      ) : null}
+                      <dt className="text-text-faint">Request reference</dt>
+                      <dd className="break-all font-mono text-data">
+                        {item.request_id}
+                      </dd>
                     </dl>
                   </details>
                 ) : null}

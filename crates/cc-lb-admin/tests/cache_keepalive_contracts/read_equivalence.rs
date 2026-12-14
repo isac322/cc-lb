@@ -17,8 +17,8 @@ use uuid::Uuid;
 use crate::config_admin_common::{app, authed_bytes, authed_json};
 
 use super::fixtures::{
-    cache_keepalive_replace_request, principal_create_body_named, seed_cache_keepalive_decision,
-    seed_cache_keepalive_turn,
+    cache_keepalive_replace_request, create_configured_principal, principal_create_body_named,
+    seed_cache_keepalive_decision, seed_cache_keepalive_turn,
 };
 use super::{
     NOW_UNIX_SECS, create_principal_id, keepalive_detail_uri, seed_cache_keepalive_contract_rows,
@@ -37,14 +37,7 @@ async fn get_json(state: &cc_lb_admin::AdminState, uri: &str) -> (StatusCode, Va
 }
 
 async fn create_principal(state: &cc_lb_admin::AdminState, name: &str, enabled: bool) -> String {
-    let (status, _headers, body, _raw) = authed_json(
-        app(state.clone()),
-        "POST",
-        "/admin/v1/principals",
-        Some(principal_create_body_named(name, enabled)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "principal create: {body:?}");
+    let body = create_configured_principal(state, principal_create_body_named(name, enabled)).await;
     body["id"]
         .as_str()
         .expect("created principal id")
@@ -450,15 +443,18 @@ async fn detail_query_transport_preserves_validation_lookup_and_fallback_boundar
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(raw.is_empty(), "legacy path must use unmatched fallback");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()["error"],
+        "forbidden"
+    );
 
     let (status, _headers, raw) =
         authed_bytes(app(state), "GET", "/admin/v1/not-a-real-route", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(
-        raw.is_empty(),
-        "unknown admin path must use unmatched fallback"
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()["error"],
+        "forbidden"
     );
 }
 

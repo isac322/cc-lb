@@ -5,9 +5,11 @@ import {
   useEffect,
   useRef,
 } from 'react';
+import { isPermissionDenied } from '../../lib/api';
 import type { RequestEventsFeedState } from '../../lib/useRequestEventsFeed';
 import { LiveTailFailureBanner } from '../LiveTailFailureBanner';
 import { LogsPagination } from './LogsPagination';
+import { PermissionState } from './PermissionState';
 import { Notice, StatusBadge } from './primitives';
 import { RequestEventsTable } from './RequestEventsTable';
 
@@ -120,6 +122,10 @@ export function RequestEventsFeed({
     observer.observe(sentinel);
     return () => observer.disconnect();
   }, [infinite, loadMoreIfSentinelVisible, visibleRowCount]);
+
+  if (isPermissionDenied(feed.error)) {
+    return <PermissionState headingLevel={tableProps.emptyHeadingLevel ?? 3} />;
+  }
 
   const movePrevious = () => {
     const nextPage = Math.max(0, feed.page - 1);

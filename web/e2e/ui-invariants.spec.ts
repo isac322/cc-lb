@@ -2,6 +2,7 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import { poolUpstreams, subscriptionPreference } from './issue1297Fixture';
 
 type FrameKind = 'document' | 'console' | 'split';
@@ -148,6 +149,13 @@ const ROUTE_SCENARIOS: readonly RouteScenario[] = [
     expectedScrollPolicy: 'page',
   },
   {
+    routeKey: '/access',
+    url: '/access',
+    expectedPath: '/access',
+    readySelector: '[data-frame="document"] section',
+    expectedScrollPolicy: 'page',
+  },
+  {
     routeKey: '/settings',
     url: '/settings',
     expectedPath: '/settings',
@@ -263,7 +271,14 @@ async function installMockAdminApi(page: Page) {
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
+        permissions: ['admin_roles:read', 'admin_role_bindings:read'],
       });
+    }
+    if (p === '/admin/v1/rbac/roles') return json({ roles: [], catalog: [] });
+    if (p === '/admin/v1/rbac/actors') return json({ actors: [] });
+    if (p === '/admin/v1/rbac/settings') {
+      return json({ mode: 'off', etag: 1, viewer_default_eligible: true, default_role_id: null });
     }
     if (p === '/admin/v1/status') {
       return json({
@@ -446,7 +461,7 @@ test('FR2: every route file under web/src/routes/ matches DESIGN.md frames front
 });
 
 for (const vp of VIEWPORTS) {
-  test(`FR1/FR3/FR4/H1/H2/N1: all 10 routes satisfy frame geometry at ${vp.width}x${vp.height}`, async ({
+  test(`FR1/FR3/FR4/H1/H2/N1: every route satisfies frame geometry at ${vp.width}x${vp.height}`, async ({
     page,
   }) => {
     const declared = loadDeclaredFrames();

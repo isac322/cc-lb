@@ -849,6 +849,48 @@ test('OpenAI reconnect loads stored identity without Anthropic metadata refresh'
   ).toBe(false);
 });
 
+test('Anthropic metadata refresh conflict offers another sign-in', async () => {
+  route = (path) => {
+    if (path.endsWith('/oauth/start')) {
+      return {
+        status: 200,
+        body: {
+          authorize_url: 'https://claude.ai/oauth/authorize?state=claude-state',
+          state_token: 'claude-state',
+          expires_at_unix_secs: Math.floor(Date.now() / 1000) + 900,
+        },
+      };
+    }
+    if (path.endsWith('/oauth/complete')) return { status: 200, body: success };
+    if (path.endsWith('/subscription-metadata/refresh')) {
+      return {
+        status: 409,
+        body: { error: 'stale_oauth_credential' },
+      };
+    }
+    return { status: 404, body: {} };
+  };
+  const rendered = renderDialog({
+    mode: 'reconnect',
+    upstream: upstream('anthropic_oauth'),
+  });
+  const dialog = rendered.dialog();
+  fireEvent.click(
+    await within(dialog).findByRole('link', { name: 'Sign in with Claude' }),
+  );
+  fireEvent.change(within(dialog).getByLabelText('Authorization code'), {
+    target: { value: 'claude-fixture-authorization-code' },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Connect' }));
+  expect(
+    await within(dialog).findByText('Reconnect to refresh account metadata.'),
+  ).toBeDefined();
+  expect(
+    within(dialog).getByRole('button', { name: 'Sign in again' }),
+  ).toBeDefined();
+  expect(within(dialog).queryByRole('button', { name: 'Done' })).toBeNull();
+});
+
 describe('OAuth completion error messages', () => {
   test.each([
     [

@@ -373,6 +373,20 @@ describe('immutable paths and normalization', () => {
     expect(removed.admin.providers).toEqual([{ id: 'updated' }]);
   });
 
+  it.each([
+    ['legacy-secret-for-test', OPAQUE_STORAGE_URL_SENTINEL],
+    [{ raw: 'malformed-secret-for-test' }, OPAQUE_STORAGE_URL_SENTINEL],
+    ['', ''],
+  ])(
+    'keeps Antigravity secrets out of draft submissions',
+    (secret, expected) => {
+      const draft = { oauth: { antigravity: { client_secret: secret } } };
+      expect(normalizeConfigDraft(schema, draft)).toEqual({
+        oauth: { antigravity: { client_secret: expected } },
+      });
+    },
+  );
+
   it('removes null unset markers while preserving unknown file keys', () => {
     expect(
       normalizeConfigDraft(schema, {
@@ -1110,6 +1124,28 @@ describe('downloadConfigDraft', () => {
     expect(click).toHaveBeenCalledTimes(1);
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:config');
   });
+
+  it.each(['replacement-secret-for-test', ''])(
+    'includes an explicit Antigravity replacement in the TOML request',
+    async (replacement) => {
+      const fetchMock = vi.fn(
+        (_input: RequestInfo | URL, _init?: RequestInit) =>
+          Promise.resolve(new Response('[oauth.antigravity]')),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(
+        () => undefined,
+      );
+
+      await downloadConfigDraft(12, undefined, undefined, replacement);
+
+      const body = fetchMock.mock.calls[0]?.[1]?.body as string;
+      expect(JSON.parse(body)).toEqual({
+        expected_revision: 12,
+        antigravity_client_secret_replacement: replacement,
+      });
+    },
+  );
 });
 
 describe('checkConfigScalar', () => {

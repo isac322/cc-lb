@@ -41,6 +41,8 @@ type SessionState =
   /** `storedTokenRejected`: a saved token existed and the server refused it. */
   | { status: 'required'; storedTokenRejected: boolean }
   | { status: 'external_required' }
+  /** The server knows this person, but an access administrator disabled them. */
+  | { status: 'disabled' }
   | { status: 'error' };
 
 export function AuthRequiredGate({ children }: { children: ReactNode }) {
@@ -103,6 +105,14 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
               return 'external_required';
             }
           }
+          if (
+            error instanceof ApiError &&
+            error.status === 403 &&
+            error.code === 'actor_disabled'
+          ) {
+            setSessionState({ status: 'disabled' });
+            return 'disabled';
+          }
           setSessionState({ status: 'error' });
           return 'error';
         }
@@ -147,9 +157,24 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     };
   }, [loadSession, showRequired]);
 
+  const refreshSession = useCallback(async () => {
+    await loadSession(false);
+  }, [loadSession]);
+
+  const authenticated = sessionState.status === 'authenticated';
+  useEffect(() => {
+    if (!authenticated) return;
+    const onFocus = () => void refreshSession();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [authenticated, refreshSession]);
+
   if (sessionState.status === 'authenticated') {
     return (
-      <AuthSessionProvider session={sessionState.session}>
+      <AuthSessionProvider
+        session={sessionState.session}
+        refreshSession={refreshSession}
+      >
         {children}
       </AuthSessionProvider>
     );
@@ -168,6 +193,22 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
         >
           <Spinner />
           Checking admin session…
+        </div>
+      </AuthGateFrame>
+    );
+  }
+
+  if (sessionState.status === 'disabled') {
+    return (
+      <AuthGateFrame>
+        <div className={GATE_PANEL_CLASS}>
+          <h1 className="text-title-section text-text">
+            Admin access disabled
+          </h1>
+          <p className="mt-1.5 text-body text-text-muted">
+            An access administrator disabled admin access for this account. Ask
+            them to enable it, then reload this page.
+          </p>
         </div>
       </AuthGateFrame>
     );

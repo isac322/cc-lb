@@ -156,7 +156,7 @@ export function DeviceCodePanel({
         aria-live="polite"
       >
         {session.completeError
-          ? friendlyCompleteError(session.completeError)
+          ? completeErrorLabel(session.completeError)
           : session.polling
             ? 'Waiting for sign-in…'
             : 'Open the link and enter the code to continue.'}
@@ -395,7 +395,7 @@ export function CodePasteField({
   if (session.completeError) {
     feedback = (
       <span className="text-danger-text">
-        {friendlyCompleteError(session.completeError)}
+        {completeErrorLabel(session.completeError)}
       </span>
     );
   } else if (parsed.kind === 'invalid') {
@@ -464,6 +464,14 @@ export function CodePasteField({
       </div>
     </div>
   );
+}
+
+function completeErrorLabel(
+  error: NonNullable<OAuthConnectSession['completeError']>,
+): string {
+  return error.metadataRequiresReconnect
+    ? error.message
+    : friendlyCompleteError(error.message);
 }
 
 export function friendlyCompleteError(message: string): string {

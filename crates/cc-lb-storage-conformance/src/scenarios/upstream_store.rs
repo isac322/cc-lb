@@ -78,6 +78,7 @@ where
     set_last_apply_error_roundtrip(Arc::clone(&backend)).await?;
     status_update_does_not_bump_spec_revision(Arc::clone(&backend)).await?;
     secret_update_bumps_spec_revision_token_update_does_not(Arc::clone(&backend)).await?;
+    concurrent_oauth_import_rejects_stale_spec_revision(Arc::clone(&backend)).await?;
     soft_delete_sets_deleted_at(Arc::clone(&backend)).await?;
     update_spec_on_soft_deleted_returns_not_found(Arc::clone(&backend)).await?;
     set_status_on_soft_deleted_returns_not_found(Arc::clone(&backend)).await?;
@@ -1433,6 +1434,65 @@ scenario!(
 );
 
 scenario!(
+    concurrent_oauth_import_rejects_stale_spec_revision,
+    |store| async move {
+        let shell = create_named_kind(
+            store.as_ref(),
+            "oauth-import-cas",
+            UpstreamKind::OpenaiOauth,
+        )
+        .await?;
+        let aead = AeadService::from_master_key([45; 32]);
+        let left_bundle = token_bundle("access-left", "refresh-left");
+        let right_bundle = token_bundle("access-right", "refresh-right");
+        let update = |bundle| -> Result<UpstreamUpdate> {
+            Ok(UpstreamUpdate {
+                oauth_tokens: Some(OAuthTokensCreate {
+                    tokens: EncryptedOAuthTokens::encrypt(&aead, bundle, shell.id.as_bytes())?,
+                    never_refresh: false,
+                }),
+                ..UpstreamUpdate::default()
+            })
+        };
+        let left = update(&left_bundle)?;
+        let right = update(&right_bundle)?;
+        let (left, right) = tokio::join!(
+            store.update(shell.id, shell.revision, left),
+            store.update(shell.id, shell.revision, right),
+        );
+        let (winner, bundle) = match (left, right) {
+            (Ok(winner), Err(StorageError::Conflict { .. })) => (winner, left_bundle),
+            (Err(StorageError::Conflict { .. }), Ok(winner)) => (winner, right_bundle),
+            _ => anyhow::bail!("exactly one OAuth import may use the same spec revision"),
+        };
+        ensure!(
+            winner.revision == shell.revision + 1,
+            "import bumps the spec revision"
+        );
+        ensure!(
+            winner.oauth_token_generation == shell.oauth_token_generation + 1,
+            "import bumps the token generation once"
+        );
+        let stored = store
+            .get_by_id(shell.id)
+            .await?
+            .expect("the imported upstream must still exist");
+        ensure!(
+            stored == winner,
+            "the stale write must leave the winner intact"
+        );
+        let encrypted = stored
+            .oauth_credentials
+            .expect("the winner must install a bundle");
+        ensure!(
+            encrypted.decrypt(&aead, shell.id.as_bytes())? == bundle,
+            "the stored tokens must belong to the winning writer"
+        );
+        Ok(())
+    }
+);
+
+scenario!(
     secret_update_bumps_spec_revision_token_update_does_not,
     |store| async move {
         let record = create_named(store.as_ref(), "upstream-secret-token-stable").await?;
@@ -1849,7 +1909,7 @@ where
     teardown
 }
 
-async fn create_named(store: &dyn UpstreamStore, name: &str) -> Result<UpstreamRecord> {
+pub(crate) async fn create_named(store: &dyn UpstreamStore, name: &str) -> Result<UpstreamRecord> {
     create_named_kind(store, name, UpstreamKind::AnthropicOauth).await
 }
 

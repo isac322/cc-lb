@@ -15,7 +15,7 @@ use cc_lb_storage_conformance::{
         anthropic_compatibility_kv_store, atomicity, cache_keepalive_session_reads, managed_keys,
         organization_metadata_store, plan_tier_store, plugin_registry_store,
         pool_quota_history_store, price_catalog, principal_store, prompt_cache_observation_store,
-        request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
+        rbac_store, request_event_list, storage_roundtrips, storage_roundtrips_cache_split,
         storage_roundtrips_latency_stages, storage_roundtrips_upstream_diagnostics,
         thread_sticky_subagent_store, upstream_api_key_store, upstream_rate_limit_store,
         upstream_subscription_metadata_store, upstream_subscription_quota_store,
@@ -872,6 +872,36 @@ fn thread_sticky_subagent_store_sqlite() {
         "thread_sticky_subagent_store",
         thread_sticky_subagent_store::run_all,
     );
+}
+
+#[test]
+fn rbac_store_sqlite() {
+    run_sqlite_scenario_with_backend(
+        "rbac_store",
+        SqliteConformanceBackend {
+            use_template: false,
+        },
+        rbac_store::run_all,
+    );
+}
+
+#[tokio::test]
+async fn rbac_store_upgrades_from_prior_schema_sqlite() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let url = format!(
+        "sqlite://{}",
+        dir.path().join("rbac-upgrade.sqlite").display()
+    );
+    let storage = open_sqlite(&url, system_clock()).await?;
+    {
+        let mut conn = storage.pool().acquire().await?;
+        sqlx::migrate!("../cc-lb-storage-sqlite/migrations")
+            .run_direct(Some(146), &mut *conn, false)
+            .await?;
+    }
+    let result = rbac_store::upgrade_preserves_existing_rows(&storage).await;
+    storage.pool().close().await;
+    result
 }
 
 fn run_sqlite_scenario<F, Fut>(name: &str, scenario: F)

@@ -224,6 +224,57 @@ pub async fn open_storage(
     }
 }
 
+/// Open the configured primary for an operator command without creating a
+/// database, running migrations, or starting the storage listener.
+pub async fn open_existing_storage(
+    config: &StorageConfig,
+    #[cfg_attr(
+        not(any(feature = "sqlite", feature = "postgres")),
+        allow(unused_variables)
+    )]
+    clock: cc_lb_clock::ClockHandle,
+    #[cfg_attr(not(feature = "sqlite"), allow(unused_variables))] sqlite_read_only: bool,
+) -> Result<Arc<dyn Storage>, StorageFactoryError> {
+    let opened: Result<Arc<dyn Storage>, StorageFactoryError> = match config {
+        #[cfg(feature = "sqlite")]
+        StorageConfig::Sqlite { path } => {
+            let database_url = format!("sqlite://{}", path.display());
+            cc_lb_storage_sqlite::open_sqlite_for_operator(&database_url, clock, sqlite_read_only)
+                .await
+                .map(|storage| Arc::new(storage) as Arc<dyn Storage>)
+                .map_err(|error| StorageFactoryError::ConnectionFailed {
+                    message: format!(
+                        "cannot open existing SQLite database at {}: {error}",
+                        path.display()
+                    ),
+                })
+        }
+        #[cfg(not(feature = "sqlite"))]
+        StorageConfig::Sqlite { .. } => Err(StorageFactoryError::FeatureDisabled {
+            backend: "sqlite".to_owned(),
+        }),
+        #[cfg(feature = "postgres")]
+        StorageConfig::Postgres { url, pool } => {
+            let pool = open_postgres_pool(url, pool).await?;
+            Ok(Arc::new(cc_lb_storage_postgres::PostgresStorage::new(
+                pool, clock,
+            )))
+        }
+        #[cfg(not(feature = "postgres"))]
+        StorageConfig::Postgres { .. } => Err(StorageFactoryError::FeatureDisabled {
+            backend: "postgres".to_owned(),
+        }),
+    };
+    let storage = opened?;
+    storage
+        .verify_schema_current()
+        .await
+        .map_err(|error| StorageFactoryError::InitFailed {
+            message: format!("cannot verify existing database schema: {error}"),
+        })?;
+    Ok(storage)
+}
+
 pub async fn probe_postgres_connection(
     url: &str,
     pool_config: &cc_lb_config::PostgresPoolConfig,

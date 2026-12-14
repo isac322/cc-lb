@@ -4,7 +4,7 @@ description: Use authenticated endpoints to manage upstreams, principals, plugin
 slug: docs/reference/admin-api
 ---
 
-Admin endpoints use the Bearer token from the configured authentication provider. Resource changes are database-backed and use optimistic concurrency.
+Admin endpoints require a credential from a configured admin authentication provider. A static-token provider accepts a Bearer token. See [admin access control](/docs/reference/source/runtime-management/#admin-access-control-rbac) for role assignment, enforcement, and break-glass recovery. Resource changes are database-backed and use optimistic concurrency.
 
 The [consistency contract](/docs/reference/source/consistency-contract/) lists what a successful response guarantees for each admin action: which writes and audit records are durable, whether the serving replica's routing view is already rebuilt, and how other replicas and background work converge.
 
@@ -13,37 +13,62 @@ The [consistency contract](/docs/reference/source/consistency-contract/) lists w
 | Resource | Common endpoints |
 | --- | --- |
 | Upstreams | `POST /admin/v1/upstreams`, `GET /admin/v1/upstreams`, `PUT /admin/v1/upstreams/{id}`, `DELETE /admin/v1/upstreams/{id}` |
-| Principals | `POST /admin/v1/principals`, `GET /admin/v1/principals`, `PATCH /admin/v1/principals/{id}` |
+| Upstream credentials | `PUT /admin/v1/upstreams/{id}/api-key`, `PUT /admin/v1/upstreams/{id}/google-credential`, `PUT /admin/v1/upstreams/{id}/oauth-credential`, `PUT /admin/v1/upstreams/{id}/destination` |
+| Principals | `POST /admin/v1/principals`, `GET /admin/v1/principals`, `PATCH /admin/v1/principals/{id}`, `PUT /admin/v1/principals/{id}/cache-keepalive` |
 | Keys | `POST /admin/v1/principals/{id}/keys`, revoke through the key lifecycle endpoint |
 | Plugins | `GET /admin/v1/plugins/registry`, `POST /admin/v1/plugins/wasm` |
 | Federation | `GET`/`POST /admin/v1/federation/issuers`, `PATCH`/`DELETE /admin/v1/federation/issuers/{id}`, `GET`/`POST /admin/v1/federation/rules`, `PATCH`/`DELETE /admin/v1/federation/rules/{id}`, `GET /admin/v1/federation/identities`, `DELETE /admin/v1/federation/identities/{id}`, `GET /admin/v1/federation/signing-keys`, `POST /admin/v1/federation/signing-keys/rotate`, `POST /admin/v1/federation/signing-keys/{kid}/retire` |
 | Status | `GET /admin/v1/status`, `GET /admin/v1/export` |
 
 
+Create upstreams without credentials. Install or replace an API key with
+`PUT /admin/v1/upstreams/{id}/api-key`, the current `ETag` in `If-Match`, and a
+JSON body containing `api_key_value`. The writer accepts `skip_preflight` and,
+for Anthropic, `workspace_id` or `clear_workspace_id`. It returns the updated
+upstream with a new `ETag`, not the key.
+
+All three credential writers accept optional `base_url` or `clear_base_url: true`
+to change the destination in the same write. Without a replacement credential,
+use `PUT /admin/v1/upstreams/{id}/destination` with the current `ETag` in
+`If-Match`. Send `{"base_url":"https://gateway.example.com"}` or
+`{"clear_base_url":true}` to restore the provider default. These routes map
+to `upstream_credentials:update`. Ordinary upstream create and update reject
+both destination fields.
+
+Principal create and PATCH reject `cache_keepalive`. To set or clear it, send
+the `cache_keepalive` object or `null` to
+`PUT /admin/v1/principals/{id}/cache-keepalive` with the current principal
+`ETag` in `If-Match`.
+
 ### xAI upstream kinds
 
-Create or update `xai_api_key` with `api_key_value`; it defaults to `https://api.x.ai/`. Create `xai_oauth` through the Grok device sign-in flow below or provide `oauth_tokens` on create or update. OAuth defaults to `https://cli-chat-proxy.grok.com/` and accepts a per-upstream `base_url` override. Filter upstreams by `providers=xai`. Neither kind supports warm-up. See the [xAI endpoint reference](/docs/reference/source/runtime-management/#xai-endpoint-reference) for host and credential behavior.
+Create an `xai_api_key` upstream, then install the key through the API-key writer. The default endpoint is `https://api.x.ai/`. Create `xai_oauth` through the Grok device sign-in flow below or [import a token bundle](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import). OAuth defaults to `https://cli-chat-proxy.grok.com/` and accepts a per-upstream `base_url` override. Filter upstreams by `providers=xai`. Neither kind supports warm-up. See the [xAI endpoint reference](/docs/reference/source/runtime-management/#xai-endpoint-reference) for host and credential behavior.
 
 ### Upstream Vertex fields
 
-`POST /admin/v1/upstreams` accepts `UpstreamCreateBody`. `PUT
-/admin/v1/upstreams/{id}` accepts `UpstreamUpdateBody`; update fields are
-optional. Both request bodies expose these Vertex fields:
+Use these fields on `POST /admin/v1/upstreams` to create a Vertex upstream:
 
 | Field | Type | Meaning |
 | --- | --- | --- |
-| `google_credential` | string | Regional Vertex credential JSON. Secret; never returned. |
-| `project_id` | string | Google Cloud project identifier or number. |
+| `project_id` | string | Regional Google Cloud project identifier or number. |
 | `location` | string | Regional Vertex location. |
 | `express` | boolean | Selects the Vertex Express API-key target. |
 | `api_version` | `"v1"` \| `"v1beta1"` | Vertex API path version. |
+| `vertex_credential_type` | string | Required for `vertex_credential`: `service_account`, `authorized_user`, or `impersonated_service_account`. |
 
-These fields are accepted only for `vertex_api_key` and
-`vertex_credential`. Regional targets require `project_id` and `location`;
-Express targets use an API key and do not use those regional fields.
+Regional targets require `project_id` and `location`. An Express target must
+use `vertex_api_key` and omit both regional fields. Ordinary upstream updates
+can edit regional target fields and `api_version`, but cannot switch the
+target between Express and regional or install credentials.
 
-`UpstreamResponse` includes a `vertex` object for Vertex kinds and `null` or
-omits it for other kinds:
+Install a `vertex_api_key` credential via `PUT /admin/v1/upstreams/{id}/api-key`.
+For `vertex_credential`, use `PUT /admin/v1/upstreams/{id}/google-credential`
+with the current `ETag` in `If-Match`. Send `google_credential` as a JSON
+string and `vertex_credential_type` matching the supplied credential. This
+write can change the stored type with the credential. Use
+`skip_preflight: true` to skip the provider check.
+
+`UpstreamResponse` includes a `vertex` object for Vertex upstreams:
 
 ```json
 {
@@ -53,19 +78,22 @@ omits it for other kinds:
     "api_version": "v1",
     "express": false,
     "credential_type": "service_account",
-    "principal_hint": null,
     "quota_project_id": null
   }
 }
 ```
 
-The response object fields are `project_id`, `location`, optional
-`api_version`, `express`, `credential_type`, `principal_hint`, and
-`quota_project_id`. Credential secrets are never included.
+The response omits credentials and credential principal identifiers.
 
 Every mutating request should use the current ETag or revision when the endpoint documents one. Handle `409` conflicts by reading the latest resource and presenting the new state to the operator.
 
 ## OAuth flow
+
+For non-interactive OpenAI, Gemini, or xAI OAuth setup, create the upstream
+without credentials and install the bundle via
+`PUT /admin/v1/upstreams/{id}/oauth-credential` with `If-Match`. The request
+body contains `oauth_tokens` and, for Gemini, can also include `project_id`.
+See the [import reference](/docs/reference/source/runtime-management/#cliapi-oauth-bundle-import).
 
 OAuth draft start accepts `provider` values `anthropic`, `openai`, `gemini`, or `xai`. Omitting `provider` keeps Anthropic compatibility. OpenAI defaults to `device_code`; OpenAI and Gemini also support `browser`. Paste-code providers return `flow: "paste_code"` and an `authorize_url`. OpenAI browser start returns `flow: "paste_code"`, `provider: "openai"`, `authorize_url`, and `state_token`; Gemini browser start returns `flow: "browser"`, `provider: "gemini"`, `authorize_url`, and `state_token`.
 
@@ -106,7 +134,7 @@ Warm-up runs in lanes, one per quota group. Every supported upstream has a `prim
 
 ## Plugin chains
 
-Newly created principals (both manual admin creation and Federation JIT provisioning) copy the configured template from `default_principal_plugin_chains_v1` (seeded initially with the built-in `subscription-preference` router entry). Manage the template via `/admin/v1/plugins/default-chains` and per-principal bindings via `/admin/v1/principals/{principal_id}/plugin-chain`. Registry reference counts include principal chains, default principal plugin-chain templates, and upstream warm-up dialect bindings.
+Newly created principals (both manual admin creation and Federation JIT provisioning) copy the configured template from `default_principal_plugin_chains_v1` (seeded initially with the built-in `subscription-preference` router entry). Manage the template via `/admin/v1/plugins/default-chains` and per-principal bindings via `/admin/v1/principals/{principal_id}/plugin-chain`. Registry reference counts include principal chains, default principal plugin-chain templates, and upstream warm-up dialect bindings. To delete a referenced plugin, read its `/references` endpoint, then call `POST /admin/v1/plugins/registry/{id}/delete-with-references` with `If-Match` and `X-Reference-Fingerprint`.
 
 ## Federated proxy authentication
 

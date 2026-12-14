@@ -23,7 +23,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
 
 - Primary operator jobs, in priority order:
   1. Quota and usage monitoring: provider subscription windows (`5h`, `7d`, `7d_fable`, `1mo`), pool quota, credits, and per-upstream / per-principal consumption.
-  2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, and startup settings.
+  2. Configuration management: upstreams, principals and their proxy keys, client onboarding (`/connect`), federation (`/federation`), plugins, admin access, and startup settings.
   3. Cost optimization: pace-relative subscription urgency, prompt-cache efficiency, and cache keepalive.
 - Incident diagnosis through live request logs and audit trails supports the jobs above.
 - Desktop (`1440px`), tablet (`768px`), and mobile (`390px`) are first-class; mobile status checking shows the same truth in a stacked layout (desktop-only setup stays centered in `/connect`, not mobile bottom tabs).
@@ -37,8 +37,9 @@ The embedded admin web is where operators verify pool health, inspect quota move
   - `/logs`
   - `/audit`
   - `/plugins`
+  - `/access`
   - `/settings`
-- Admin access is authenticated through configured admin auth providers mapped to an admin identity; audit logs record who changed what.
+- Configured auth providers verify admin identities. Access shows enrolled identities, role assignments, pending role updates, and the fleet's authorization mode. The server enforces the policy; Audit records who changed it.
 
 ## Capabilities and Constraints
 
@@ -63,7 +64,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
 6. **Any fleet size:** short lists stay quiet (toolbars appear only from 8 items); long lists support search, filter, sort, and keyboard navigation without pushing detail off screen.
 7. **Common path first, custom path on demand:** forms lead with the default path and move rare overrides into collapsed disclosures—while detail and settings views still show effective defaults clearly (e.g. provider default with a quiet `Change`).
 8. **One intent, one path:** entry points may appear in multiple places (header, empty state, `⌘K`), but every affordance starting the same job converges on one full flow instead of shallow forks.
-9. **Limited, never silent:** degraded or permission-restricted modes name their active mode as a status with one short `"do X → get Y"` nudge; missing data never silently renders zeros.
+9. **Limited, never silent:** show the current mode and a short next step when access is restricted. Keep navigation available, and distinguish permission denial from empty data or a service error.
 10. **Zero clutter & on-demand disclosure:** never print self-evident subtitles, repeated default states (`Active`, `Any model`, `No limits`, `Inherited from server`), internal `rev N` tokens in table/list rows, or standing explanatory prose. Keep real operational state, nudges, errors, and destructive confirmations visible; move explanations into `<HelpIcon>` or `<Hint>` popovers.
 11. **Subtraction requires recomposition:** removing headings, subtitles, or banners is incomplete if it leaves orphan controls or dead whitespace. Re-anchor remaining controls to the container they scope and re-verify both `1440px` and `390px`.
 12. **Exception-first banners:** never stack multiple banners or render info/success/warning chrome on pristine, healthy views. Reserve top banners for real errors, conflicts, or restart-required drift; place routine metadata in compact inline status strips and operational-risk caveats in `<HelpIcon tone="warn">` until edited.

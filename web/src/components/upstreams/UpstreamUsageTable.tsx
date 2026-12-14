@@ -23,6 +23,7 @@ import type {
   SubscriptionQuotaWindow,
 } from '../../lib/api';
 import {
+  isPermissionDenied,
   isXaiQuotaWindow,
   windowLabel,
   XAI_QUOTA_WINDOWS,
@@ -171,10 +172,13 @@ export interface UpstreamUsageData {
   rows: UpstreamUsageRow[];
   /** The upstream list itself is still loading. */
   isLoading: boolean;
+  inventoryError?: Error | null;
   quotaPending: boolean;
   statusPending: boolean;
   usagePending: boolean;
   quotaError: boolean;
+  /** The viewer may not read subscription quotas (`quotas:read`). */
+  quotaDenied: boolean;
   creditHistory?: CreditHistoryResponse;
   creditHistoryPending?: boolean;
   coupons?: ReadonlyMap<string, CouponInventory>;
@@ -215,7 +219,12 @@ export function buildUpstreamUsageRows({
     );
     return {
       upstream,
-      health: upstreamHealth(upstream.enabled, runtime?.status, nudge),
+      health: upstreamHealth(
+        upstream.enabled,
+        runtime?.status,
+        nudge,
+        upstream.status.last_apply_error,
+      ),
       nudge,
       runtimeError: runtime?.last_apply_error ?? null,
       windows: latestRow?.windows ?? [],
@@ -359,10 +368,12 @@ export function useUpstreamUsageData(
     couponsLoading: coupons.loading,
     claimingUpstreamIds,
     isLoading: upstreamsQ.isLoading,
+    inventoryError: upstreamsQ.error,
     quotaPending: latestQ.isLoading,
     statusPending: statusQ.data === undefined && statusQ.isPending,
     usagePending: usageQ.data === undefined && usageQ.isPending,
     quotaError: latestQ.isError,
+    quotaDenied: isPermissionDenied(latestQ.error),
     creditHistory: creditQ.data,
     creditHistoryPending: creditQ.isPending,
   };

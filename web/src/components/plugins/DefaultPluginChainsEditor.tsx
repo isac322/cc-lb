@@ -4,6 +4,7 @@ import { RadioGroup as BaseRadioGroup } from '@base-ui/react/radio-group';
 import { ArrowDown, ArrowUp, Plus, Trash2 } from 'lucide-react';
 import { type ReactNode, useMemo, useState } from 'react';
 import { toast } from 'sonner';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   type ChainSlot,
   type DefaultPluginChainEntry,
@@ -111,6 +112,7 @@ function DefaultRouterChainEditor({
   onNavigateToPlugin?: (id: string) => void;
   className?: string;
 }) {
+  const canEdit = useOrdinaryPermission()('plugin_chains:update');
   const chain = useDefaultPluginChain('router');
   const registry = usePluginRegistry();
   const insert = useInsertDefaultChainEntry();
@@ -325,7 +327,7 @@ function DefaultRouterChainEditor({
       className={className}
       title="Router"
       subtitle={subtitle}
-      action={addFilterAction}
+      action={canEdit ? addFilterAction : undefined}
       titleAddon={
         <HelpIcon
           label="Default router chain info"
@@ -428,14 +430,16 @@ function DefaultRouterChainEditor({
                     <div className="flex shrink-0 items-center gap-1 max-md:col-start-2 max-md:row-span-2 max-md:row-start-1">
                       <IconButton
                         label="Move filter up"
-                        disabled={idx === 0 || isBusy}
+                        disabled={!canEdit || idx === 0 || isBusy}
                         onClick={() => swapAndReorder(idx, idx - 1)}
                       >
                         <ArrowUp />
                       </IconButton>
                       <IconButton
                         label="Move filter down"
-                        disabled={idx === entries.length - 1 || isBusy}
+                        disabled={
+                          !canEdit || idx === entries.length - 1 || isBusy
+                        }
                         onClick={() => swapAndReorder(idx, idx + 1)}
                       >
                         <ArrowDown />
@@ -443,7 +447,7 @@ function DefaultRouterChainEditor({
                       <IconButton
                         label="Remove filter"
                         className="hover:text-danger-text"
-                        disabled={isBusy}
+                        disabled={!canEdit || isBusy}
                         onClick={() => removeFilter(entry, pluginName)}
                       >
                         {deletingEntryId === entry.id ? (
@@ -465,6 +469,7 @@ function DefaultRouterChainEditor({
 }
 
 function DefaultShapeSlotEditor({ className }: { className?: string }) {
+  const canEdit = useOrdinaryPermission()('plugin_chains:update');
   const chain = useDefaultPluginChain('shape');
   const registry = usePluginRegistry();
   const replaceShape = useReplaceDefaultShape();
@@ -493,7 +498,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
   const loading = chain.isLoading && chain.data === undefined;
 
   const handleSelect = async (pluginId: string | null) => {
-    if (shapeWritePending) return;
+    if (!canEdit || shapeWritePending) return;
     const currentPluginId = activeEntry?.wasm_registry_id ?? null;
     if (pluginId === currentPluginId) return;
 
@@ -567,7 +572,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
           <BaseRadioGroup
             className="divide-y divide-row"
             aria-busy={shapeWritePending || undefined}
-            disabled={shapeWritePending}
+            disabled={!canEdit || shapeWritePending}
             name="default-shape-slot"
             onValueChange={(nextValue) => {
               void handleSelect(nextValue === 'none' ? null : nextValue);
@@ -581,7 +586,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
               desc="New principals start without a shape plugin."
               isActive={!activeEntry}
               isMutating={mutatingId === 'none'}
-              disabled={shapeWritePending}
+              disabled={!canEdit || shapeWritePending}
             />
             {shapeCandidates.map((plugin) => (
               <DefaultShapeRadioCard
@@ -594,7 +599,7 @@ function DefaultShapeSlotEditor({ className }: { className?: string }) {
                 isBuiltin={plugin.is_builtin}
                 isActive={activeEntry?.wasm_registry_id === plugin.id}
                 isMutating={mutatingId === plugin.id}
-                disabled={shapeWritePending}
+                disabled={!canEdit || shapeWritePending}
               />
             ))}
           </BaseRadioGroup>

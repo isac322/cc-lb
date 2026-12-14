@@ -7,7 +7,12 @@ import {
   useRef,
   useState,
 } from 'react';
-import type { RequestEvent, RequestEventKind } from './api';
+import {
+  isPermissionDenied,
+  type RequestEvent,
+  type RequestEventKind,
+} from './api';
+import { useOrdinaryPermission } from './authSession';
 import {
   filterLiveEventsByUnixSeconds,
   filterLogRows,
@@ -319,6 +324,7 @@ function statusFor(
 export function useRequestEventsFeed(
   options: UseRequestEventsFeedOptions = {},
 ): RequestEventsFeedState {
+  const can = useOrdinaryPermission();
   const {
     principal_id,
     upstream_id,
@@ -378,6 +384,7 @@ export function useRequestEventsFeed(
   const mode: RequestEventsFeedMode = options.mode ?? 'paged';
   const infinite = mode === 'infinite';
   const liveEnabled =
+    can('request_events:get') &&
     options.live !== false &&
     filters.until_unix_secs == null &&
     liveFilters.providers !== '';
@@ -411,7 +418,7 @@ export function useRequestEventsFeed(
   const historySettled = recent.data !== undefined || recent.isError;
   const historyWatermark = recent.data?.cursor;
   const live = useLiveEventStream(liveFilters, {
-    enabled: liveEnabled && historySettled,
+    enabled: liveEnabled && historySettled && !isPermissionDenied(recent.error),
     seedCursor:
       typeof historyWatermark === 'number'
         ? String(historyWatermark)

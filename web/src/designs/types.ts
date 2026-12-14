@@ -12,6 +12,7 @@ export interface NavItem {
     | '/logs'
     | '/plugins'
     | '/federation'
+    | '/access'
     | '/settings'
     | '/audit'
     | '/connect'

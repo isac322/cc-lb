@@ -313,10 +313,10 @@ config surface is JSON persisted through the admin API):
     non-null `cache_keepalive.classifier.llm_judge` payloads
     (`400 unsupported_cache_keepalive_llm_judge`).
 
-Admin API additions: `POST /admin/v1/principals` and
-`PATCH /admin/v1/principals/{id}` accept `cache_keepalive`;
-`GET` returns it in `PrincipalResponse`; audit payload records
-`cache_keepalive` in the changed-fields list.
+The original RFC placed `cache_keepalive` on principal create and PATCH.
+The current API uses `PUT /admin/v1/principals/{id}/cache-keepalive` with
+`If-Match`; `GET /admin/v1/principals/{id}` returns the stored settings.
+See the [operator runbook](../cache-keepalive-operator.md#runbook-enable-for-a-principal).
 
 ## Observability
 

@@ -238,6 +238,11 @@ function startProvider(port, listenerId) {
         'Managed client key leaked to provider',
       );
       check(!req.headers.authorization && !url.searchParams.has('key'), 'Unexpected auth transport at fake provider');
+      if (req.method === 'GET' && url.pathname === '/v1beta/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash' }] }));
+        return;
+      }
       if (req.method === 'POST' && url.pathname === CREATE) {
         check(plan, 'Unexpected unplanned create request');
         const current = plan;
@@ -397,17 +402,17 @@ async function setEnabled(id, enabled) {
   status(updated, 200, `PATCH upstream enabled=${enabled}`);
   assert.equal(updated.json.enabled, enabled, 'Admin did not apply enabled state');
 }
-async function patchUpstream(id, patch, label) {
+async function writeUpstream(id, patch, label, { method = 'PATCH', suffix = '' } = {}) {
   const current = await admin('GET', `/admin/v1/upstreams/${id}`);
   status(current, 200, `${label}: GET upstream`);
   const revision = current.json?.spec_revision ?? current.json?.revision;
   const etag = current.headers.get('etag') ?? `W/"${revision}"`;
-  const updated = await admin('PATCH', `/admin/v1/upstreams/${id}`, patch, { 'if-match': etag });
+  const updated = await admin(method, `/admin/v1/upstreams/${id}${suffix}`, patch, { 'if-match': etag });
   status(updated, 200, label);
   assert.equal(updated.json.id, id, `${label}: update returned another upstream`);
   return updated;
 }
-async function setup() {
+async function setup(legacyAdmin) {
   const p = await admin('POST', '/admin/v1/principals', { name: 'gemini-loopback', kind: 'machine', allowed_models: ['gemini-2.5-flash'], allowed_upstreams: [], default_limits: [] });
   status(p, 201, 'Create principal');
   const k = await admin('POST', `/admin/v1/principals/${p.json.id}/keys`, { label: 'loopback-only' });
@@ -416,12 +421,23 @@ async function setup() {
   clientKey = k.json.plaintext_key; // Memory only: never printed or written.
   const upstreams = {};
   for (const owner of ['A', 'B']) {
+    const credential = {
+      api_key_value: providerKeys[owner],
+      base_url: origin(PORT.provider),
+      skip_preflight: true,
+    };
+    // The explicit historical modes seed a pre-RBAC binary before testing its behavior or upgrading it.
     const result = await admin('POST', '/admin/v1/upstreams', {
-      name: `loopback-${owner}`, kind: 'gemini_api_key', base_url: origin(PORT.provider),
-      api_key_value: providerKeys[owner], skip_preflight: true, warmup_enabled: false,
+      name: `loopback-${owner}`, kind: 'gemini_api_key',
+      warmup_enabled: false, ...(legacyAdmin ? credential : {}),
     });
     status(result, 201, `Create upstream ${owner}`);
     upstreams[owner] = result.json.id;
+    if (!legacyAdmin) {
+      const installed = await admin('PUT', `/admin/v1/upstreams/${upstreams[owner]}/api-key`,
+        credential, { 'if-match': result.headers.get('etag') });
+      status(installed, 200, `Install upstream API key ${owner}`);
+    }
   }
   // enabled is not a create field; use the actual revision-guarded update schema.
   await setEnabled(upstreams.B, false);
@@ -667,12 +683,15 @@ async function newCases(ids) {
     {
       label: 'Gemini API-key secret owner epoch mutation',
       patch: { api_key_value: providerKeys.C, skip_preflight: true },
+      write: { method: 'PUT', suffix: '/api-key' },
       listener: 'fake-provider',
       newName: 'cachedContents/epoch-after-secret',
     },
     {
       label: 'Gemini base URL owner epoch mutation',
-      patch: { base_url: secondaryProviderOrigin, skip_preflight: true },
+      patch: { base_url: secondaryProviderOrigin },
+      write: { method: 'PUT', suffix: '/destination' },
+      probes: [['GET', '/v1beta/models'], ['POST', GENERATE], ['POST', COUNT]],
       listener: 'fake-provider-secondary',
       newName: 'cachedContents/epoch-after-base-url',
     },
@@ -689,9 +708,14 @@ async function newCases(ids) {
   for (const mutation of mutationCases) {
     await test(`${mutation.label} invalidates old cache and rebinds new cache`, async () => {
       const beforeMutation = journal.length;
-      const updated = await patchUpstream(ids.A, mutation.patch, mutation.label);
+      const updated = await writeUpstream(ids.A, mutation.patch, mutation.label, mutation.write);
       check(!updated.text.includes(providerKeys.C), `${mutation.label}: response exposed the rotated secret`);
-      noDispatch(beforeMutation, `${mutation.label} admin update`);
+      if (mutation.probes) {
+        const probes = journal.slice(beforeMutation).map(({ listener, owner, method, path }) => [listener, owner, method, path]);
+        assert.deepEqual(probes, mutation.probes.map(([method, path]) => [mutation.listener, 'C', method, path]));
+      } else {
+        noDispatch(beforeMutation, `${mutation.label} admin update`);
+      }
       if (mutation.projectId) {
         assert.equal(
           updated.json?.api_key_access?.project_id,
@@ -734,7 +758,7 @@ async function newCases(ids) {
       check(!createSettled, 'Create must remain in flight while the provider response is held');
       const beforeMutation = journal.length;
       const projectId = 'loopback-gemini-project-after-in-flight-mutation';
-      const updated = await patchUpstream(ids.A, { project_id: projectId, skip_preflight: true }, 'In-flight project access mutation');
+      const updated = await writeUpstream(ids.A, { project_id: projectId, skip_preflight: true }, 'In-flight project access mutation');
       assert.equal(updated.json?.api_key_access?.project_id, projectId, 'In-flight mutation did not commit project access');
       noDispatch(beforeMutation, 'In-flight admin mutation while provider response is held');
       await awaitSoleOwner(ids.principal, ids.A);
@@ -809,7 +833,7 @@ async function main() {
       await readiness.arrayBuffer();
     }
     await startServer(baselineBinary ?? binary);
-    const ids = await setup();
+    const ids = await setup(baseline || baselineBinary !== undefined);
     if (baselineBinary) {
       await test('populated SQLite upgrade retains principal key and upstreams', async () => {
         const beforeOldGeneration = journal.length;

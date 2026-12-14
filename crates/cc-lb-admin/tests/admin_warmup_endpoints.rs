@@ -49,7 +49,11 @@ async fn test_summary_returns_expected_shape() {
     assert_eq!(body["upstream_id"], fixture.upstream_id.to_string());
     assert_eq!(
         body["dialect_plugin"],
-        serde_json::to_value(&fixture.dialect_plugin).unwrap()
+        json!({
+            "wasm_registry_id": fixture.dialect_plugin.wasm_registry_id,
+            "wire_version": fixture.dialect_plugin.wire_version,
+            "config_set": true,
+        })
     );
     assert_eq!(lanes(&body).len(), 1, "anthropic has only the primary lane");
     let primary = lane(&body, "primary");
@@ -62,6 +66,10 @@ async fn test_summary_returns_expected_shape() {
         fixture.attempts[0].id.to_string()
     );
     assert_eq!(primary["last_attempt"]["lane"], "primary");
+    assert_redacted_attempt(&primary["last_attempt"], &body["dialect_plugin"]);
+    for attempt in primary["recent_attempts"].as_array().unwrap() {
+        assert_redacted_attempt(attempt, &body["dialect_plugin"]);
+    }
     assert_eq!(
         support::attempt_ids(primary, "recent_attempts"),
         support::expected_ids(&fixture.attempts[..10])
@@ -70,6 +78,45 @@ async fn test_summary_returns_expected_shape() {
         primary["next_scheduled_at_unix_secs"],
         support::NEXT_SCHEDULED_AT
     );
+}
+
+fn assert_redacted_attempt(attempt: &Value, dialect_plugin: &Value) {
+    assert!(attempt.get("error_detail").is_none(), "{attempt}");
+    assert!(
+        attempt.get("dialect_plugin_snapshot").is_none(),
+        "{attempt}"
+    );
+    assert_eq!(&attempt["dialect_plugin"], dialect_plugin);
+    assert!(attempt["status"].is_string());
+    assert!(attempt["reason"].is_string());
+}
+
+#[tokio::test]
+async fn warmup_attempt_list_keeps_outcomes_without_provider_payloads() {
+    let fixture = support::new_fixture().await;
+    let (status, body) = support::get_json(
+        fixture.app,
+        &format!(
+            "/admin/v1/upstreams/{}/warmup/attempts",
+            fixture.upstream_id
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let plugin = json!({
+        "wasm_registry_id": fixture.dialect_plugin.wasm_registry_id,
+        "wire_version": fixture.dialect_plugin.wire_version,
+        "config_set": true,
+    });
+    let attempts = body["attempts"].as_array().unwrap();
+    assert!(
+        attempts
+            .iter()
+            .any(|attempt| attempt["status"] == "permanent_failure")
+    );
+    for attempt in attempts {
+        assert_redacted_attempt(attempt, &plugin);
+    }
 }
 
 #[tokio::test]
@@ -457,11 +504,11 @@ async fn test_attempts_404_unknown_upstream() {
 }
 
 #[tokio::test]
-async fn test_upstream_detail_shape_unchanged() {
+async fn upstream_list_and_detail_show_only_dialect_identity() {
     let fixture = support::new_fixture().await;
 
     let (status, body) = support::get_json(
-        fixture.app,
+        fixture.app.clone(),
         &format!("/admin/v1/upstreams/{}", fixture.upstream_id),
     )
     .await;
@@ -485,4 +532,19 @@ async fn test_upstream_detail_shape_unchanged() {
     assert!(body.get("last_attempt").is_none());
     assert!(body.get("recent_attempts").is_none());
     assert!(body.get("lanes").is_none());
+    let projected = json!({
+        "wasm_registry_id": fixture.dialect_plugin.wasm_registry_id,
+        "wire_version": fixture.dialect_plugin.wire_version,
+        "config_set": true,
+    });
+    assert_eq!(body["warmup_dialect_plugin"], projected);
+    let (status, list) = support::get_json(fixture.app, "/admin/v1/upstreams").await;
+    assert_eq!(status, StatusCode::OK);
+    let row = list["upstreams"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == fixture.upstream_id.to_string())
+        .unwrap();
+    assert_eq!(row["warmup_dialect_plugin"], projected);
 }

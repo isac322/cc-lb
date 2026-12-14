@@ -1,4 +1,5 @@
 import { expect, test, type Locator, type Page } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 type Provider = 'anthropic' | 'openai' | 'gemini';
 type Scenario = 'same' | 'different' | 'mismatch' | 'unknown' | 'lifetime';
@@ -103,6 +104,7 @@ async function installFixtures(page: Page, current: CurrentCase) {
         display_name: 'OAuth reconnect operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET')

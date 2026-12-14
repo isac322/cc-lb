@@ -25,14 +25,7 @@ async fn create_cursor_test_principal(
         Some(storage.clone()),
         clock_handle,
     );
-    let (status, _headers, body, _raw) = authed_json(
-        app(state.clone()),
-        "POST",
-        "/admin/v1/principals",
-        Some(principal_create_body_named(name, true)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "principal create: {body:?}");
+    let body = create_configured_principal(&state, principal_create_body_named(name, true)).await;
     let principal_id = body["id"]
         .as_str()
         .expect("created principal id")
@@ -41,14 +34,7 @@ async fn create_cursor_test_principal(
 }
 
 async fn create_additional_principal(state: &cc_lb_admin::AdminState, name: &str) -> String {
-    let (status, _headers, body, _raw) = authed_json(
-        app(state.clone()),
-        "POST",
-        "/admin/v1/principals",
-        Some(principal_create_body_named(name, true)),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "principal create: {body:?}");
+    let body = create_configured_principal(state, principal_create_body_named(name, true)).await;
     body["id"]
         .as_str()
         .expect("created principal id")

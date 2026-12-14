@@ -5,9 +5,14 @@
 // state and hands its matching action to this notice.
 
 import { KeyRound } from 'lucide-react';
-import type { ApiKeyAccess, ApiKeyProvider } from '../../lib/api';
+import type {
+  ApiKeyAccess,
+  ApiKeyProvider,
+  RemediationCode,
+} from '../../lib/api';
 import { PROVIDER_LABELS } from '../../lib/providers';
 import { Button, Notice } from '../ui/primitives';
+import { apiKeyRemediationMessage } from './connect/apiKeyCopy';
 
 export type ApiKeyNoticeKind = 'rejected' | 'never_checked' | 'check_failed';
 
@@ -44,9 +49,9 @@ export function ApiKeyNotice({
   kind: ApiKeyNoticeKind;
   /** Provider context from the API-key upstream kind; null keeps copy neutral. */
   provider: ApiKeyProvider | null;
-  lastError: string | null;
-  onReplace: () => void;
-  onRecheck: () => void;
+  lastError: RemediationCode | null;
+  onReplace?: () => void;
+  onRecheck?: () => void;
   rechecking: boolean;
   /** Why the last Re-check from this notice failed. */
   recheckError: string | null;
@@ -57,13 +62,14 @@ export function ApiKeyNotice({
       Re-check failed: {recheckError}
     </p>
   ) : null;
-  const recheckButton = (
+  const recheckButton = onRecheck ? (
     <Button size="sm" loading={rechecking} onClick={onRecheck}>
       {rechecking ? 'Checking…' : 'Re-check'}
     </Button>
-  );
+  ) : undefined;
+  const remediation = apiKeyRemediationMessage(lastError);
   const withLastError = (fix: string) =>
-    lastError ? `${lastError} ${fix}` : fix;
+    remediation ? `${remediation} ${fix}` : fix;
 
   if (kind === 'rejected') {
     return (
@@ -75,9 +81,11 @@ export function ApiKeyNotice({
             : 'Your endpoint rejected this key'
         }
         action={
-          <Button size="sm" iconLeft={<KeyRound />} onClick={onReplace}>
-            Replace key
-          </Button>
+          onReplace ? (
+            <Button size="sm" iconLeft={<KeyRound />} onClick={onReplace}>
+              Replace key
+            </Button>
+          ) : undefined
         }
       >
         <p className="break-words">

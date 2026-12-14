@@ -15,6 +15,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef } from 'react';
 import {
   getJson,
+  isPermissionDenied,
   type Upstream,
   type UpstreamOAuthStatusResponse,
 } from './api';
@@ -274,7 +275,12 @@ export function useOAuthReconnectNudges(
             `/admin/v1/upstreams/${u.id}/oauth/status`,
             { signal },
           ),
-        refetchInterval: isHidden ? (false as const) : OAUTH_STATUS_POLL_MS,
+        // Stop polling a denied status: retrying only writes more authz_denied
+        // audit rows until the viewer's role changes.
+        refetchInterval: (query: { state: { error: unknown } }) =>
+          isHidden || isPermissionDenied(query.state.error)
+            ? (false as const)
+            : OAUTH_STATUS_POLL_MS,
       })),
     [oauthUpstreams, isHidden],
   );
@@ -303,7 +309,7 @@ export function useOAuthReconnectNudges(
         const upstream = oauthUpstreams[index];
         if (!upstream) return;
         if (result.isPending) isPending = true;
-        if (result.isError) isError = true;
+        if (result.isError && !isPermissionDenied(result.error)) isError = true;
         const nudge = classifyOAuthReconnect(
           result.data,
           upstream.status.last_apply_error,

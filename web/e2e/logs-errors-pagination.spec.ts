@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 test('errors pages contain matching rows even behind newer successes', async ({
   page,
@@ -46,6 +47,7 @@ test('errors pages contain matching rows even behind newer successes', async ({
         display_name: 'E2E Operator',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (url.pathname === '/admin/v1/events/recent') {

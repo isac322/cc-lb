@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
+import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import { AuthRequiredGate } from './AuthRequiredGate';
 
 function SessionConsumer() {
@@ -50,6 +51,7 @@ describe('AuthRequiredGate', () => {
             provider_id: 'cloudflare',
             email: 'alice@example.com',
             display_name: 'Alice',
+            ...ENROLLED_SESSION_POLICY,
             expires_at_unix_secs: 2_000_000_000,
             auth_mode: 'external',
           }),
@@ -70,6 +72,33 @@ describe('AuthRequiredGate', () => {
 
     expect(await screen.findByText('Protected content')).toBeDefined();
     expect(screen.getByText('alice:external')).toBeDefined();
+  });
+
+  it('tells a disabled person their access is disabled instead of offering a retry', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValue(
+        new Response(
+          JSON.stringify({
+            error: 'actor_disabled',
+            message: 'The target actor is disabled.',
+            details: null,
+          }),
+          { status: 403, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    );
+
+    render(
+      <AuthRequiredGate>
+        <div>Protected content</div>
+      </AuthRequiredGate>,
+    );
+
+    expect(await screen.findByText('Admin access disabled')).toBeDefined();
+    expect(screen.queryByText('Unable to verify admin session')).toBeNull();
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull();
+    expect(screen.queryByText('Protected content')).toBeNull();
   });
 
   it('renders the token form when the session is unauthorized and no token is stored', async () => {
@@ -178,6 +207,7 @@ describe('AuthRequiredGate', () => {
             provider_id: 'cloudflare',
             email: 'alice@example.com',
             display_name: 'Alice',
+            ...ENROLLED_SESSION_POLICY,
             expires_at_unix_secs: 2_000_000_000,
             auth_mode: 'external',
           }),

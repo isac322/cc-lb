@@ -139,7 +139,7 @@ test.describe('OAuth pane', () => {
   }) => {
     await serveOAuth(routeEnvelope, oauthUpstream(null));
     await routeEnvelope(
-      new RegExp(`/admin/v1/upstreams/${OAUTH_ID}$`),
+      new RegExp(`/admin/v1/upstreams/${OAUTH_ID}/destination$`),
       200,
       oauthUpstream('https://proxy.example.com', 5),
       'PUT',
@@ -152,7 +152,7 @@ test.describe('OAuth pane', () => {
     await expect(field).toHaveValue('');
     await field.fill('https://proxy.example.com');
     const put = page.waitForRequest(
-      (r) => r.method() === 'PUT' && r.url().endsWith(OAUTH_ID),
+      (r) => r.method() === 'PUT' && r.url().endsWith(`/${OAUTH_ID}/destination`),
     );
     await endpointRow(page).getByRole('button', { name: 'Save' }).click();
     const request = await put;
@@ -166,25 +166,25 @@ test.describe('OAuth pane', () => {
     // The list now reports the stored custom URL.
     await serveOAuth(routeEnvelope, oauthUpstream('https://proxy.example.com', 5));
     await routeEnvelope(
-      new RegExp(`/admin/v1/upstreams/${OAUTH_ID}$`),
+      new RegExp(`/admin/v1/upstreams/${OAUTH_ID}/destination$`),
       200,
       oauthUpstream(null, 6),
       'PUT',
     );
     await page.reload();
     await expect(endpointRow(page)).toContainText('https://proxy.example.com');
+    await endpointRow(page).getByRole('button', { name: 'Change endpoint' }).click();
     await expect(endpointRow(page)).toContainText(
       'Requests go here instead of Anthropic.',
     );
-    await endpointRow(page).getByRole('button', { name: 'Change endpoint' }).click();
     const clear = page.waitForRequest(
-      (r) => r.method() === 'PUT' && r.url().endsWith(OAUTH_ID),
+      (r) => r.method() === 'PUT' && r.url().endsWith(`/${OAUTH_ID}/destination`),
     );
     await endpointRow(page).getByRole('button', { name: 'Use default' }).click();
     expect((await clear).postDataJSON()).toEqual({ clear_base_url: true });
     await expect.poll(() => toasts.texts()).toContain('Using the default endpoint');
     const undo = page.waitForRequest(
-      (r) => r.method() === 'PUT' && r.url().endsWith(OAUTH_ID),
+      (r) => r.method() === 'PUT' && r.url().endsWith(`/${OAUTH_ID}/destination`),
     );
     await page.getByRole('button', { name: 'Undo' }).click();
     expect((await undo).postDataJSON()).toEqual({

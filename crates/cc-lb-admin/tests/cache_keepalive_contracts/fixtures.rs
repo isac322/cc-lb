@@ -342,6 +342,38 @@ pub async fn seed_cache_keepalive_turn(
     .expect("seed cache keepalive turn");
 }
 
+pub async fn create_configured_principal(
+    state: &cc_lb_admin::AdminState,
+    mut body: Value,
+) -> Value {
+    use crate::config_admin_common::{app, authed_bytes_with_headers, authed_json};
+    use axum::http::StatusCode;
+
+    let keepalive = body
+        .as_object_mut()
+        .unwrap()
+        .remove("cache_keepalive")
+        .unwrap();
+    let router = app(state.clone());
+    let (status, headers, principal, _) =
+        authed_json(router.clone(), "POST", "/admin/v1/principals", Some(body)).await;
+    assert_eq!(status, StatusCode::CREATED, "principal create: {principal}");
+    let uri = format!(
+        "/admin/v1/principals/{}/cache-keepalive",
+        principal["id"].as_str().unwrap()
+    );
+    let (status, _, saved) = authed_bytes_with_headers(
+        router,
+        "PUT",
+        &uri,
+        Some(json!({"cache_keepalive": keepalive})),
+        &[("If-Match", headers["etag"].to_str().unwrap())],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "keepalive setup: {saved:?}");
+    principal
+}
+
 pub fn principal_create_body_named(name: &str, enabled: bool) -> Value {
     let mut body = principal_create_body();
     body["name"] = json!(name);

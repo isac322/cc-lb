@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 const NOW = Date.parse('2026-12-10T12:00:00Z') / 1000;
 
@@ -250,6 +251,7 @@ async function installProviderFixture(
         display_name: 'Synthetic QA',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (path === '/admin/health') {

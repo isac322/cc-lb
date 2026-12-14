@@ -388,11 +388,20 @@ export CC_LB_ADMIN_TOKEN=$(openssl rand -hex 24)</code></pre><button class="copy
       <li>
         <h3>Admin v1 API로 upstream/principal/managed key 생성</h3>
         <p>DB upstream이 provider kind와 credential 위치를 소유하고, DB principal이 client identity를 소유합니다.</p>
-        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># upstream creation: POST /admin/v1/upstreams
-curl -s -X POST http://127.0.0.1:9090/admin/v1/upstreams \
+        <div class="codewrap"><span class="lang">bash</span><pre class="has-lang"><code># Create the upstream without a credential.
+upstream=$(curl -fsS -X POST http://127.0.0.1:9090/admin/v1/upstreams \
   -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
   -H &quot;content-type: application/json&quot; \
-  -d &#39;{&quot;name&quot;:&quot;anthropic&quot;,&quot;kind&quot;:&quot;anthropic_api_key&quot;,&quot;base_url&quot;:&quot;https://api.anthropic.com&quot;,&quot;api_key_value&quot;:&quot;sk-ant-api03-...&quot;}&#39;
+  -d &#39;{&quot;name&quot;:&quot;anthropic&quot;,&quot;kind&quot;:&quot;anthropic_api_key&quot;,&quot;base_url&quot;:&quot;https://api.anthropic.com&quot;}&#39;)
+upstream_id=$(jq -er .id &lt;&lt;&lt; &quot;$upstream&quot;)
+revision=$(jq -er .spec_revision &lt;&lt;&lt; &quot;$upstream&quot;)
+
+# Use a private provider-key.json containing {&quot;api_key_value&quot;:&quot;&lt;PROVIDER_API_KEY&gt;&quot;}.
+curl -fsS -X PUT &quot;http://127.0.0.1:9090/admin/v1/upstreams/$upstream_id/api-key&quot; \
+  -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
+  -H &quot;If-Match: $revision&quot; \
+  -H &quot;content-type: application/json&quot; \
+  --data-binary @provider-key.json
 
 # principal creation: POST /admin/v1/principals
 principal_id=$(curl -s -X POST http://127.0.0.1:9090/admin/v1/principals \
@@ -405,8 +414,8 @@ CC_LB_PROXY_KEY=$(curl -s -X POST &quot;http://127.0.0.1:9090/admin/v1/principal
   -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
   -H &quot;content-type: application/json&quot; \
   -d &#39;{&quot;label&quot;:&quot;quickstart&quot;}&#39; | jq -r .plaintext_key)</code></pre><button class="copy">복사</button></div>
-        <p><code>api_key_value</code>는 upstream의 실제 API key 값입니다 — 즉시 암호화되어 저장되고, 키 자체는 다시 반환되지 않습니다(응답에는 <code>sk-ant-api03-...wxyz</code> 같은 마스킹된 <code>key_hint</code>만 포함). 따라서 secret을 나중에 복원할 방법은 없습니다. literal credential은 저장된 명령, 셸 히스토리, 소스 컨트롤에서 제외하세요. 키 <code>label</code>은 생략하거나 빈 문자열로 둘 수 있고, 유효하지 않은 비어있지 않은 label(NUL 바이트, <code>system.</code> 접두사)은 400 <code>invalid_input</code>을 반환합니다. label 없는 키는 v1 목록에서 <code>null</code>로 표시됩니다.</p>
-        <p><b>지원 키 종류.</b> 표준 Console API key만 사용할 수 있습니다: 워크스페이스 키(<code>sk-ant-api03-…</code>)와 계정에 연결된 개인·서비스 계정 키(<code>sk-ant-usr-…</code>). <code>sk-ant-usr-…</code> 키는 여러 워크스페이스에서 동작하므로 <code>workspace_id</code>를 함께 보내야 합니다. Admin key(<code>sk-ant-admin…</code>, <code>key_admin</code>), Enterprise 관리 키(<code>sk-ant-api01…</code>, <code>key_enterprise_scoped</code>), OAuth 토큰(<code>sk-ant-oat01…</code>, <code>key_oat</code> — 대신 <code>anthropic_oauth</code> upstream 사용)은 모델을 호출할 수 없으므로 저장 전에 거부됩니다. 생성 시 <code>base_url</code>로 키를 먼저 확인(preflight)하고, 거부되면 <code>{"error":{"code","message"}}</code>와 함께 아무것도 저장하지 않습니다. 확인할 수 없는 키는 <code>"skip_preflight": true</code>로 미검증 상태로 저장할 수 있습니다.</p>
+        <p>생성 요청에는 키를 넣지 않습니다. <code>PUT /admin/v1/upstreams/{id}/api-key</code>에 현재 revision을 <code>If-Match</code>로, 실제 키를 <code>api_key_value</code>로 보냅니다. cc-lb는 키를 암호화해 저장하고 <code>sk-ant-api03-...wxyz</code> 같은 마스킹된 <code>key_hint</code>만 반환합니다. 키는 셸 히스토리, 로그, 소스 컨트롤에 남기지 마세요. 발급할 프록시 키의 <code>label</code>은 생략하거나 비워 둘 수 있습니다. NUL 바이트나 <code>system.</code> 접두사가 있는 label은 <code>400 invalid_input</code>을 반환합니다. label 없는 키는 조회 시 <code>null</code>로 표시됩니다.</p>
+        <p><b>지원 키 종류.</b> 표준 Console API key만 사용할 수 있습니다: 워크스페이스 키(<code>sk-ant-api03-…</code>)와 계정에 연결된 개인·서비스 계정 키(<code>sk-ant-usr-…</code>). <code>sk-ant-usr-…</code> 키는 여러 워크스페이스에서 동작하므로 <code>workspace_id</code>를 함께 보내야 합니다. Admin key(<code>sk-ant-admin…</code>, <code>key_admin</code>), Enterprise 관리 키(<code>sk-ant-api01…</code>, <code>key_enterprise_scoped</code>), OAuth 토큰(<code>sk-ant-oat01…</code>, <code>key_oat</code> — 대신 <code>anthropic_oauth</code> upstream 사용)은 모델을 호출할 수 없으므로 저장 전에 거부됩니다. 키를 설치할 때 <code>base_url</code>로 먼저 확인합니다. 확인이 실패하면 키는 저장되지 않으며 이미 생성한 upstream은 유지됩니다. <code>"skip_preflight": true</code>를 보내면 공급자 확인 없이 저장합니다.</p>
         <p><b>워크스페이스.</b> <b>All workspaces</b>로 만든 org-scoped 키는 <code>workspace_required</code>로 실패하므로 <code>"workspace_id":"wrkspc_…"</code>를 함께 보내야 합니다. cc-lb는 이 값을 모든 proxy 요청에 <code>anthropic-workspace-id</code>로 보내고, 클라이언트가 보낸 같은 헤더는 항상 제거합니다. 한 워크스페이스에 묶인 키에는 <code>workspace_id</code>를 보낼 수 없습니다.</p>
         <p><b>사용량.</b> Anthropic이 보고한 사용량(<code>real</code>)은 org-scoped 키 + 사용량 보고서를 읽을 수 있는 org role + <code>base_url</code>이 정확히 <code>https://api.anthropic.com</code>일 때만 받을 수 있고, 그 외에는 cc-lb 요청 로그 기반 추정치(<code>estimated</code>)입니다. 비용은 항상 list price 추정치이며, 크레딧 잔액(Balance)은 Anthropic API로 제공되지 않으므로 표시하지 않습니다 — Console Billing 페이지에서 확인하세요. <code>anthropic_api_key</code> upstream의 warm-up 기본값은 그대로 비활성(Disabled)입니다.</p>
         <p><b>보안 참고.</b> <code>base_url</code>은 <code>http</code>/<code>https</code>만 허용되고 자격증명(userinfo)을 포함할 수 없습니다. <code>base_url</code>을 바꿀 때 키를 다시 입력할 필요가 없으므로, upstream을 편집할 수 있는 admin은 저장된 키를 임의의 host로 보낼 수 있습니다. 변경은 이전·새 host와 함께 감사 로그에 남고(키는 남기지 않음), 새 host에서 키를 다시 확인합니다.</p>
@@ -1102,10 +1111,18 @@ curl -s -H &quot;Authorization: Bearer $CC_LB_ADMIN_TOKEN&quot; \
     cmd += '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\\n';
     cmd += '  -H "content-type: application/json" \\\n';
     cmd += '  -d \'{"name":"api-key","kind":"machine","allowed_models":["*"]}\' | jq -r .id)\n';
-    cmd += 'curl -s -X POST http://127.0.0.1:9090/admin/v1/upstreams \\\n';
+    cmd += 'upstream=$(curl -fsS -X POST http://127.0.0.1:9090/admin/v1/upstreams \\\n';
     cmd += '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\\n';
     cmd += '  -H "content-type: application/json" \\\n';
-    cmd += '  -d \'{"name":"' + upstreamName + '","kind":"anthropic_api_key","base_url":"' + upstreamBaseUrl + '","api_key_value":"sk-ant-api03-..."}\'\n';
+    cmd += '  -d \'{"name":"' + upstreamName + '","kind":"anthropic_api_key","base_url":"' + upstreamBaseUrl + '"}\')\n';
+    cmd += 'upstream_id=$(jq -er .id <<< "$upstream")\n';
+    cmd += 'revision=$(jq -er .spec_revision <<< "$upstream")\n';
+    cmd += '# Use a private provider-key.json containing {"api_key_value":"<PROVIDER_API_KEY>"}.\n';
+    cmd += 'curl -fsS -X PUT "http://127.0.0.1:9090/admin/v1/upstreams/$upstream_id/api-key" \\\n';
+    cmd += '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\\n';
+    cmd += '  -H "If-Match: $revision" \\\n';
+    cmd += '  -H "content-type: application/json" \\\n';
+    cmd += '  --data-binary @provider-key.json\n';
     cmd += 'CC_LB_PROXY_KEY=$(curl -s -X POST "http://127.0.0.1:9090/admin/v1/principals/$principal_id/keys" \\\n';
     cmd += '  -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \\\n';
     cmd += '  -H "content-type: application/json" \\\n';

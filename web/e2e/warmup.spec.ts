@@ -1,12 +1,17 @@
 import { expect, type Page, type Request, test } from '@playwright/test';
-import type { AuthSession, QuotaSnapshot } from '../src/lib/api';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
+import type { AuthSession, QuotaSnapshot, Upstream } from '../src/lib/api';
 import { COPY } from '../src/lib/copy/warmup';
 
-type WarmupPlugin = {
-  wasm_registry_id: string;
-  wire_version?: number;
-  config: Record<string, unknown>;
-} | null;
+type WarmupPlugin = Upstream['warmup_dialect_plugin'];
+type WarmupSettingsWrite = {
+  warmup_enabled?: boolean;
+  warmup_dialect_plugin?: {
+    wasm_registry_id: string;
+    wire_version?: number;
+    config: Record<string, unknown> | null;
+  };
+};
 type UpstreamFixture = {
   id: string;
   name: string;
@@ -55,11 +60,7 @@ type WarmupAttemptFixture = {
   replica_id: string | null;
   lease_holder: string | null;
   upstream_spec_revision: number;
-  dialect_plugin_snapshot: {
-    wasm_registry_id: string;
-    config: Record<string, unknown>;
-  } | null;
-  error_detail: string | null;
+  dialect_plugin: WarmupPlugin;
 };
 
 type WarmupLaneFixture = {
@@ -74,7 +75,7 @@ type WarmupLaneFixture = {
 
 type WarmupSummaryFixture = {
   upstream_id: string;
-  dialect_plugin: WarmupAttemptFixture['dialect_plugin_snapshot'];
+  dialect_plugin: WarmupPlugin;
   lanes: WarmupLaneFixture[];
 };
 
@@ -98,10 +99,7 @@ function warmupAttempt(upstream: UpstreamFixture): WarmupAttemptFixture {
     replica_id: 'e2e-replica',
     lease_holder: 'e2e-replica',
     upstream_spec_revision: upstream.spec_revision,
-    dialect_plugin_snapshot: upstream.warmup_dialect_plugin
-      ? { ...upstream.warmup_dialect_plugin }
-      : null,
-    error_detail: null,
+    dialect_plugin: upstream.warmup_dialect_plugin,
   };
 }
 
@@ -109,7 +107,7 @@ function warmupSummary(upstream: UpstreamFixture): WarmupSummaryFixture {
   const attempt = warmupAttempt(upstream);
   return {
     upstream_id: upstream.id,
-    dialect_plugin: attempt.dialect_plugin_snapshot,
+    dialect_plugin: attempt.dialect_plugin,
     lanes: [
       {
         lane: 'primary',
@@ -244,6 +242,7 @@ async function installAppFixtures(
         display_name: 'E2E operator',
         expires_at_unix_secs: Math.floor(Date.now() / 1000) + 3600,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       } satisfies AuthSession);
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET') {
@@ -269,8 +268,13 @@ async function installAppFixtures(
       if (!upstream) return json(404, { error: 'not_found' });
       const override = await options.onPatch?.(request, upstream);
       if (override) return json(override.status, override.body);
-      const body = request.postDataJSON() as Partial<Pick<UpstreamFixture, 'warmup_enabled' | 'warmup_dialect_plugin'>>;
-      Object.assign(upstream, body, { spec_revision: upstream.spec_revision + 1 });
+      const body = request.postDataJSON() as WarmupSettingsWrite;
+      if (body.warmup_enabled !== undefined) upstream.warmup_enabled = body.warmup_enabled;
+      if (body.warmup_dialect_plugin) {
+        const { config, ...identity } = body.warmup_dialect_plugin;
+        upstream.warmup_dialect_plugin = { ...identity, config_set: config !== null };
+      }
+      upstream.spec_revision += 1;
       return json(200, upstream, { etag: `"${upstream.spec_revision}"` });
     }
     const clearMatch = pathname.match(/^\/admin\/v1\/upstreams\/([^/]+)\/warmup-dialect-plugin$/);
@@ -379,7 +383,7 @@ async function noSeriousA11yViolations(page: Page) {
 test.describe('WarmupCard', () => {
 
   test('Scenario 1: Steady-state happy path (OAuth + enabled + populated)', async ({ page }, testInfo) => {
-    const seeded = oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config: {} } });
+    const seeded = oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config_set: true } });
     await installAppFixtures(page, { upstreams: [seeded, oauthDisabled(), apiKeyUpstream()] });
     await openUpstreams(page);
 
@@ -514,22 +518,21 @@ test.describe('WarmupCard', () => {
       upstreams: [oauthHealthy({
         warmup_dialect_plugin: {
           wasm_registry_id: 'previous-shape',
-          config: { source: 'before-save' },
+          config_set: true,
         },
       }), oauthDisabled(), apiKeyUpstream()],
       onPatch: async (request, upstream) => {
         patchBody = request.postDataJSON();
         ifMatch = request.headers()['if-match'] ?? null;
-        upstream.warmup_dialect_plugin = { wasm_registry_id: 'anthropic-shape-v2', config: {} };
+        upstream.warmup_dialect_plugin = { wasm_registry_id: 'anthropic-shape-v2', config_set: true };
         upstream.spec_revision += 1;
         return { status: 200, body: upstream };
       },
     });
     await openUpstreams(page);
     await expect(page.getByTestId('warmup-status-value')).toContainText('Healthy');
-    await page.getByRole('button', { name: 'View plugin config' }).click();
-    await expect(page.getByRole('dialog', { name: 'previous-shape' })).toBeVisible();
-    await page.keyboard.press('Escape');
+    await expect(page.getByText('Plugin config set', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.getByTestId('warmup-plugin-select').click();
     await page.getByRole('option', { name: 'anthropic-shape-v2', exact: true }).click();
 
@@ -538,16 +541,13 @@ test.describe('WarmupCard', () => {
     await testInfo.attach('scenario-6-patch-body.json', { body: JSON.stringify(patchBody, null, 2), contentType: 'application/json' });
     await expect(page.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');
     await expect(page.getByText(COPY.dialectPluginSaveSuccess)).toBeVisible();
-    await page.getByRole('button', { name: 'View plugin config' }).click();
-    const configDialog = page.getByRole('dialog', { name: 'anthropic-shape-v2' });
-    await expect(configDialog).toBeVisible();
-    await expect(configDialog.locator('pre')).toHaveText('{}');
-    await page.keyboard.press('Escape');
+    await expect(page.getByText('Plugin config set', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
     await page.screenshot({ path: testInfo.outputPath('scenario-6-plugin-save.png'), fullPage: true });
   });
 
   test('Scenario 7: Dialect plugin clear (DELETE)', async ({ page }, testInfo) => {
-    const seeded = oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config: {} } });
+    const seeded = oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config_set: true } });
     let deleteUrl = '';
     let ifMatch: string | null = null;
     await installAppFixtures(page, {
@@ -582,7 +582,7 @@ test.describe('WarmupCard', () => {
       onPatch: async (_request, upstream) => {
         attempts += 1;
         if (attempts === 1) return { status: 409, body: { error: 'stale_revision', current_revision: specRevision + 1 } };
-        upstream.warmup_dialect_plugin = { wasm_registry_id: 'anthropic-shape-v2', config: {} };
+        upstream.warmup_dialect_plugin = { wasm_registry_id: 'anthropic-shape-v2', config_set: true };
         upstream.spec_revision = specRevision + 2;
         return { status: 200, body: upstream };
       },
@@ -635,7 +635,7 @@ test.describe('WarmupCard', () => {
 
   test('Scenario 11: Unknown plugin fallback', async ({ page }, testInfo) => {
     await installAppFixtures(page, {
-      upstreams: [oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'ghost-plugin', config: {} } }), oauthDisabled(), apiKeyUpstream()],
+      upstreams: [oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'ghost-plugin', config_set: true } }), oauthDisabled(), apiKeyUpstream()],
       plugins: [shapePlugin('anthropic-shape-v2')],
     });
     await openUpstreams(page);
@@ -658,18 +658,16 @@ test.describe('WarmupCard', () => {
 
   test('Scenario 13: A11y keyboard activation + focus return', async ({ page }, testInfo) => {
     await installAppFixtures(page, {
-      upstreams: [oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config: {} } }), oauthDisabled(), apiKeyUpstream()],
+      upstreams: [oauthHealthy({ warmup_dialect_plugin: { wasm_registry_id: 'anthropic-shape-v2', config_set: true } }), oauthDisabled(), apiKeyUpstream()],
     });
     await openUpstreams(page);
 
-    const opener = page.getByRole('button', { name: 'View plugin config' });
-    await page.getByTestId('warmup-plugin-select').focus();
-    await page.keyboard.press('Tab');
-    await expect(opener).toBeFocused();
+    const selector = page.getByTestId('warmup-plugin-select');
+    await selector.focus();
     await page.keyboard.press('Enter');
-    await expect(page.getByRole('dialog', { name: /anthropic-shape-v2/ })).toBeVisible();
+    await expect(page.getByRole('option', { name: 'anthropic-shape-v2', exact: true })).toBeVisible();
     await page.keyboard.press('Escape');
-    await expect(opener).toBeFocused();
+    await expect(selector).toBeFocused();
 
     await page.getByTestId('warmup-fire-now').click();
     const dialog = page.getByRole('alertdialog', { name: COPY.confirmFireTitle });
@@ -683,20 +681,16 @@ test.describe('WarmupCard', () => {
   });
 });
 
-test('Scenario 14: Current plugin config stays reachable across required viewports', async ({
+test('Scenario 14: Plugin configuration presence is readable across viewports', async ({
   page,
 }, testInfo) => {
   const configured = oauthHealthy({
     warmup_dialect_plugin: {
       wasm_registry_id: 'anthropic-shape-v2',
       wire_version: 3,
-      config: {
-        prompt: 'warm-up-config-'.repeat(24),
-        nested: { retries: 2, mode: 'summary' },
-      },
+      config_set: true,
     },
   });
-  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await installAppFixtures(page, {
     upstreams: [configured, oauthDisabled(), apiKeyUpstream()],
   });
@@ -718,41 +712,13 @@ test('Scenario 14: Current plugin config stays reachable across required viewpor
     }
 
     const card = page.getByTestId('warmup-card');
-    const opener = card.getByRole('button', {
-      name: 'View plugin config',
-      exact: true,
-    });
-    await expect(opener).toBeVisible();
-    await expect(page.locator('html')).toHaveJSProperty(
-      'scrollWidth',
-      viewport.width,
-    );
+    const status = card.getByText('Plugin config set', { exact: true });
+    await expect(status).toBeVisible();
+    await expect(card.getByRole('button', { name: 'View plugin config' })).toHaveCount(0);
+    await expect(card.getByTestId('warmup-plugin-select')).toContainText('anthropic-shape-v2');
+    await expect(page.locator('html')).toHaveJSProperty('scrollWidth', viewport.width);
 
-    await opener.scrollIntoViewIfNeeded();
+    await status.scrollIntoViewIfNeeded();
     await page.screenshot({ path: testInfo.outputPath(`card-${viewport.width}.png`) });
-    await opener.click();
-    const dialog = page.getByRole('dialog', { name: /anthropic-shape-v2/ });
-    await expect(dialog).toBeVisible();
-    await expect(dialog).toContainText('wire v3');
-    await expect(dialog.locator('pre')).toContainText(
-      'warm-up-config-warm-up-config-',
-    );
-    await expect(
-      dialog.getByRole('button', { name: 'Copy JSON' }),
-    ).toBeVisible();
-    await expect(dialog.locator('pre')).toHaveText(
-      JSON.stringify(configured.warmup_dialect_plugin?.config, null, 2),
-    );
-    expect(await dialog.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
-    await expect(dialog).toHaveCSS('opacity', '1');
-    await page.screenshot({ path: testInfo.outputPath(`config-${viewport.width}.png`) });
-    await dialog.getByRole('button', { name: 'Copy JSON' }).click();
-    await expect(dialog.getByRole('button', { name: 'Copied' })).toBeVisible();
-    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-      JSON.stringify(configured.warmup_dialect_plugin?.config, null, 2),
-    );
-
-    await page.keyboard.press('Escape');
-    await expect(opener).toBeFocused();
   }
 });

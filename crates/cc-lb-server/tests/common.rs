@@ -496,6 +496,88 @@ pub async fn lock_custom_catalog() -> CustomCatalogGuard {
     CustomCatalogGuard { prev, _guard }
 }
 
+pub enum FixtureCredential<'a> {
+    ApiKey(&'a str),
+    OAuth(serde_json::Value),
+}
+
+pub async fn create_upstream_with_credential(
+    client: &reqwest::Client,
+    admin_addr: SocketAddr,
+    admin_token: &str,
+    mut spec: serde_json::Value,
+    credential: FixtureCredential<'_>,
+) -> String {
+    use reqwest::{StatusCode, header};
+    use serde_json::{Value, json};
+
+    let url = format!("http://{admin_addr}/admin/v1/upstreams");
+    let base_url = spec
+        .as_object_mut()
+        .expect("upstream spec")
+        .remove("base_url");
+    let created = client
+        .post(&url)
+        .bearer_auth(admin_token)
+        .json(&spec)
+        .send()
+        .await
+        .expect("create test upstream");
+    assert_eq!(
+        created.status(),
+        StatusCode::CREATED,
+        "create test upstream: {}",
+        created.text().await.expect("read error response")
+    );
+    let mut etag = created
+        .headers()
+        .get(header::ETAG)
+        .expect("create ETag")
+        .clone();
+    let created: Value = created.json().await.expect("created upstream JSON");
+    let id = created["id"].as_str().expect("created upstream ID");
+    let (route, mut body) = match credential {
+        FixtureCredential::ApiKey(key) => (
+            "api-key",
+            json!({"api_key_value": key, "skip_preflight": true}),
+        ),
+        FixtureCredential::OAuth(tokens) => ("oauth-credential", json!({"oauth_tokens": tokens})),
+    };
+    if let Some(base_url) = base_url.filter(|value| !value.is_null()) {
+        if route == "api-key" {
+            body["base_url"] = base_url;
+        } else {
+            // These proxy fixtures use synthetic OAuth tokens and may not
+            // serve a model catalog. Set the destination on the empty shell.
+            let destination = client
+                .put(format!("{url}/{id}/destination"))
+                .bearer_auth(admin_token)
+                .header(header::IF_MATCH, etag)
+                .json(&json!({"base_url": base_url}))
+                .send()
+                .await
+                .expect("set test upstream destination");
+            assert_eq!(destination.status(), StatusCode::OK);
+            etag = destination.headers()[header::ETAG].clone();
+        }
+    }
+    let installed = client
+        .put(format!("{url}/{id}/{route}"))
+        .bearer_auth(admin_token)
+        .header(header::IF_MATCH, etag)
+        .json(&body)
+        .send()
+        .await
+        .expect("install test upstream credential");
+    assert_eq!(
+        installed.status(),
+        StatusCode::OK,
+        "install test upstream credential: {}",
+        installed.text().await.expect("read error response")
+    );
+    id.to_owned()
+}
+
 pub struct InProcessServer {
     pub proxy_addr: SocketAddr,
     pub admin_addr: SocketAddr,

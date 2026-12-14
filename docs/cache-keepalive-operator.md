@@ -592,11 +592,11 @@ before raising `snapshot_max_bytes`.
 export CC_LB_ADMIN_TOKEN=<admin token>
 export PRINCIPAL_ID=<principal uuid>
 
-curl -sS -X PATCH \
+curl -sS -X PUT \
      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
      -H "If-Match: \"<current revision>\"" \
      -H "content-type: application/json" \
-     "http://${ADMIN_ADDR}/admin/v1/principals/${PRINCIPAL_ID}" \
+     "http://${ADMIN_ADDR}/admin/v1/principals/${PRINCIPAL_ID}/cache-keepalive" \
      -d '{
            "cache_keepalive": {
              "enabled": true,
@@ -617,11 +617,11 @@ next request from that principal — no server restart required.
 export CC_LB_ADMIN_TOKEN=<admin token>
 export PRINCIPAL_ID=<principal uuid>
 
-curl -sS -X PATCH \
+curl -sS -X PUT \
      -H "Authorization: Bearer $CC_LB_ADMIN_TOKEN" \
      -H "If-Match: \"<current revision>\"" \
      -H "content-type: application/json" \
-     "http://${ADMIN_ADDR}/admin/v1/principals/${PRINCIPAL_ID}" \
+     "http://${ADMIN_ADDR}/admin/v1/principals/${PRINCIPAL_ID}/cache-keepalive" \
      -d '{"cache_keepalive": null}' \
   | jq '.cache_keepalive'
 ```
