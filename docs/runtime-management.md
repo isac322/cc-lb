@@ -25,6 +25,39 @@ Administrative operations use the providers configured in `admin.auth.providers`
 
 The default admin listener is `[::1]:9090`; use `http://[::1]:9090` for the examples below. Proxy traffic uses a separate listener on port 8080 (`http://localhost:8080/v1/messages`).
 
+### Admin access control (RBAC)
+
+Admin RBAC governs the admin API, not proxy principals or proxy keys. Authentication remains required in all three modes:
+
+| Mode | Ordinary admin routes |
+|---|---|
+| `off` (initial mode) | Allow eligible authenticated actors without checking their route grants. |
+| `shadow` | Allow the same requests and record `shadow_would_deny` on a best-effort basis when a grant is missing. |
+| `enforce` | Require the route's permission. Missing grants return `403`. |
+
+RBAC management routes check permissions in every mode. Disabled actors and identity kind mismatches are denied even in off and shadow. `GET /admin/v1/auth/session` reports the current identity, grants, and mode without requiring a route grant.
+
+#### Assign roles and enable enforcement
+
+1. Have the first administrator sign in through the intended provider. cc-lb enrolls verified identities by issuer and subject, not email. Use a verified static bearer on a trusted bearer-only path to bind the built-in **Admin** role to that actor. First sign-in does not promote anyone.
+2. In Access, assign a built-in role to each operator who needs one, then add custom roles for narrower duties. An actor can hold one built-in role plus custom roles; grants from all active bindings are combined. Replacing a built-in leaves custom bindings in place. Check all bindings when revoking a permission.
+3. Leave the default unset or select the eligible adopted **Viewer** role. It applies only when a new human is first enrolled. Changing the default does not backfill existing actors or change their assignments.
+4. Move from `off` to `shadow`, exercise normal operator workflows, and review `shadow_would_deny` in the audit log. Correct missing grants or remove unneeded access, then move to `enforce`. Before enforcing, drain older admin replicas that do not enforce the policy.
+
+**Viewer** can read dashboards and upstream usage, normalized quotas, status, redacted upstream and warmup metadata, principal metadata and allowed models, plugin registry metadata and references, and the recent-event list and histogram. The event list includes session linkage and upstream error summaries but not request or response bodies. Viewer has no write grants and cannot read event detail, delta or streams, account metadata, principal keys, the config editor or audit logs.
+
+**Admin** receives the full catalog when initialized. After an upgrade, review each pending built-in proposal and select **Apply** to adopt its additions and removals for every holder. Until Apply, even a newly assigned Admin receives only the adopted list and may get `403` on a new action. A Viewer proposal that would make the default ineligible cannot be applied until you clear the default.
+
+A standing manager is an enabled human admitted by the shared profile who has `admin_roles:write`, `admin_role_bindings:write`, and `admin_roles:escalate`. In a human-enabled profile, keep at least one standing manager after bootstrap; enforce requires one. A standing manager or verified break-glass can advance one mode at a time.
+
+#### Break-glass, admission changes, and rollback
+
+A verified static bearer such as `CC_LB_ADMIN_TOKEN` has every permission known to the binary. This break-glass identity has no actor row or assignments and never counts as a standing manager. Use it to bootstrap or restore a manager binding and, if necessary, lower the mode. Only break-glass can downgrade. Downgrading reopens ordinary routes to eligible authenticated actors across the admin fleet; drain ordinary ingress first. A deliberately adopted static-only profile can enforce without a human manager.
+
+All admin replicas serving the same policy database must load the same admission profile. Its fingerprint covers provider configuration, including a static token's environment variable name, but excludes the token value. A mismatch blocks admin readiness and authorization. Change the deployment config, then inspect it with `cc-lb admin-profile show --config PATH`. With ordinary ingress and admin replicas and streams drained, use `cc-lb admin-profile replace --config PATH --expected-fingerprint HEX --expected-settings-etag N` with the stored values and the required credential preflight. See [ADR 0018 §5](./adr/0018-admin-rbac-authorization.md#5-break-glass-and-the-admission-profile) for preflight, isolated handoff, and bearer rotation. Rotating the value of the same environment variable requires restarting replicas, not replacing the profile.
+
+Lowering the mode retains role assignments. There is no automatic rollback of an applied built-in: adopt a corrected release proposal or restore a custom role through a fresh edit. An older RBAC binary cannot write at a newer catalog epoch, and a pre-RBAC binary ignores the policy. Keep incompatible binaries off admin ingress and use a compatible writer for recovery. See the [consistency contract](./consistency-contract.md#admin-rbac-policy) for when policy changes take effect.
+
 ### Current-mode client acceptance
 
 The proxy route tables below describe shipped operations and upstream credential eligibility. The agy 1.5.9 Gemini API-key mode has feature-specific client evidence through a clean-master cc-lb build for multi-turn coding tools, thought-signature continuity, conversation resume and native-part preservation. The A01 file-inspection result uses the corrected criterion applied to every run: any actual client file inspection counts, including `run_command(cat)`. The agy Code Assist/OAuth mode remains unverified because no healthy entitled subscription account was available. These observations do not establish full agy subscription compatibility.
@@ -603,11 +636,14 @@ If an operator keeps a local proxy client key file such as `~/.config/cc-lb/prox
 
 | Method | Path | Auth | Request Body | Response Body | Error Codes |
 |---|---|---|---|---|---|
-| POST | `/admin/v1/upstreams` | Bearer | UpstreamCreateBody | UpstreamResponse | `conflict`, `invalid_location`, `invalid_input`, `missing_api_key`, remediation codes |
+| POST | `/admin/v1/upstreams` | Bearer | UpstreamCreateBody | UpstreamResponse | `conflict`, `invalid_location`, `invalid_input` |
 | GET | `/admin/v1/upstreams` | Bearer | None | List of UpstreamResponse | None |
 | GET | `/admin/v1/upstreams/{id}` | Bearer | None | UpstreamResponse | `upstream_not_found` |
 | PUT | `/admin/v1/upstreams/{id}` | Bearer | UpstreamUpdateBody | UpstreamResponse | `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
 | PATCH | `/admin/v1/upstreams/{id}` | Bearer | UpstreamPatchBody (`enabled`, `warmup_enabled`, `name`, ...) | UpstreamResponse | `stale_revision`, `upstream_not_found`, `invalid_input`, remediation codes |
+| PUT | `/admin/v1/upstreams/{id}/api-key` | Bearer + `If-Match` | PutApiKeyBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_api_key_upstream`, `invalid_input`, remediation codes |
+| PUT | `/admin/v1/upstreams/{id}/google-credential` | Bearer + `If-Match` | PutGoogleCredentialBody | UpstreamResponse | `if_match_required`, `stale_revision`, `not_vertex_credential_upstream`, `invalid_input` |
+| POST | `/admin/v1/upstreams/{id}/subscription-metadata/refresh` | Bearer | None | SubscriptionMetadataResponse | `not_oauth_upstream`, `stale_oauth_credential`, `metadata_refresh_timeout`, `oauth_refresh_failed` |
 | DELETE | `/admin/v1/upstreams/{id}` | Bearer | None | None | `referenced_by`, `stale_revision` |
 | POST | `/admin/v1/upstreams/preflight` | Bearer | PreflightRequest | PreflightResponse | `missing_api_key`, `invalid_input` |
 | POST | `/admin/v1/upstreams/{id}/preflight` | Bearer | None | PreflightResponse | `not_api_key_upstream`, `upstream_not_found`, `api_key_credential_decrypt_failed` |
@@ -654,68 +690,58 @@ OpenAI banked reset inventory is independent of routing-window support and ordin
 
 Valid monthly observations remain normal successful scheduled polls and record a `200` attempt cursor. The scheduler's provider-success classification is separate from the post-reset refresh guarantee: without supported main quota publication, `usage_refresh` remains `"failed"`.
 
-`GET /admin/v1/upstreams/{id}/limit-resets/history?limit=100` requires the same sensitive-read permission as the audit endpoint. It returns `{items, has_more, limit}` for recent claim attempts recorded by cc-lb, filtered by the exact claim action and upstream UUID route before the database limit. Upstream renames do not change that identity. The limit defaults to 100 and accepts 1–1000; `has_more` marks a bounded recent view, not a complete ledger.
+`GET /admin/v1/upstreams/{id}/limit-resets/history?limit=100` requires `upstreams:read_account`. It returns `{items, has_more, limit}` for recent claim attempts recorded by cc-lb, filtered by the exact claim action and upstream UUID route before the database limit. Upstream renames do not change that identity. The limit defaults to 100 and accepts 1–1000; `has_more` marks a bounded recent view, not a complete ledger.
 
-Each item reports cc-lb's audit-write time as `recorded_at_unix_millis`, the normalized provider result, and any recorded provider type, weekly-return flag, actor, request ID, cleared windows, reset-window count, and usage-refresh outcome. Missing metadata stays `null`. Errors without a known provider result and older HTTP-success rows without a normalized result remain `unknown`; neither proves that a reset was used or unused. Inventory, grant dates, and disappeared credits do not establish reset history or provider redemption time.
+Each item reports cc-lb's audit-write time as `recorded_at_unix_millis`, the normalized provider result, and any recorded provider type, weekly-return flag, request ID, cleared windows, reset-window count, and usage-refresh outcome. Actor attribution is only available on the audit route. Missing metadata stays `null`. Errors without a known provider result and older HTTP-success rows without a normalized result remain `unknown`; neither proves that a reset was used or unused. Inventory, grant dates, and disappeared credits do not establish reset history or provider redemption time.
 
 
 #### UpstreamCreateBody
+
+Create the upstream without a credential. `POST /admin/v1/upstreams` returns `201` with its ID and an `ETag`. Use that `ETag` as `If-Match` when installing the credential.
 
 ```json
 {
   "name": "upstream-name",
   "kind": "anthropic_api_key",
-  "base_url": "https://api.anthropic.com",
-  "api_key_value": "sk-ant-..."
+  "base_url": "https://api.anthropic.com"
 }
 ```
 
-Vertex upstreams use the same `UpstreamCreateBody` shape with these additional
-fields:
+For regional Vertex, specify `project_id` and `location`. `api_version` is `v1` or `v1beta1`. Use `express: true` only for the `vertex_api_key` Express target, which has no project or location. A `vertex_credential` upstream requires `vertex_credential_type`: `service_account`, `authorized_user`, or `impersonated_service_account`.
 
 ```json
 {
   "name": "vertex-regional",
-  "kind": "vertex_api_key",
-  "api_key_value": "<GOOGLE_API_KEY>",
+  "kind": "vertex_credential",
   "project_id": "my-project",
   "location": "us-central1",
-  "express": false,
-  "api_version": "v1"
+  "api_version": "v1",
+  "vertex_credential_type": "service_account"
 }
 ```
 
-`location`, `express`, `google_credential`, `api_version`, and `project_id`
-are optional on create. They are meaningful only for `vertex_api_key` and
-`vertex_credential`. `google_credential` contains the JSON credential string
-for a regional `vertex_credential` upstream and is never returned. `express`
-selects the Vertex Express API-key target; regional targets require
-`project_id` and `location`. `api_version` is `v1` or `v1beta1`.
+#### Install or replace upstream credentials
 
+Both credential writers require `upstream_credentials:update` and a current `If-Match`. The ordinary create, PUT, and PATCH endpoints reject credential fields even when their values are `null`.
 
-`api_key_value` carries the literal API key. The API encrypts the credential for database storage and never returns the key; responses carry a masked `key_hint` instead. Keep literal credentials out of saved commands, shell history, and source control.
+- `PUT /admin/v1/upstreams/{id}/api-key`: send `{"api_key_value":"<PROVIDER_API_KEY>"}` for Anthropic, OpenAI, Gemini, xAI, or Vertex API-key upstreams. On Anthropic, also send `workspace_id` to use an org-scoped key in a `wrkspc_…` workspace. Use `clear_workspace_id: true` to remove the previous selection; do not send both fields. cc-lb sends the selection as `anthropic-workspace-id` on proxied requests. A key bound to one workspace rejects an explicit selection.
+- `PUT /admin/v1/upstreams/{id}/google-credential`: send `google_credential` as a JSON string and `vertex_credential_type` matching both the upstream and the credential. Use this route only for `vertex_credential`.
 
-`anthropic_api_key` creates also accept:
-
-- `workspace_id`: the `wrkspc_…` workspace an org-scoped key acts in. cc-lb sends it as `anthropic-workspace-id` on every proxied request for the upstream. It must be `wrkspc_` followed by 1–120 letters or digits. A key bound to one workspace rejects it with `400 invalid_input` (`field: "workspace_id"`).
-- `skip_preflight`: `true` stores the key without contacting the provider. The upstream is saved unverified and reports `usage_never_checked` until it is re-checked.
-
-Create normalizes the key, applies the local prefix checks, and runs preflight before anything is stored (see [API-key upstreams](#api-key-upstreams)). A rejected key answers with a nested remediation body, `{"error":{"code":"key_admin","message":"…"}}`, and stores nothing. A key that passes answers `201` with `api_key_access` and `key_hint`.
+The writers validate the credential before storing it. Set `skip_preflight: true` to skip the provider check and store a locally valid credential as unverified. A failed write leaves an existing credential unchanged unless storage already committed and a later step failed; see the [consistency contract](./consistency-contract.md#admin-mutations-and-audit-records). A successful write returns `200` with the updated upstream and a new `ETag`. cc-lb encrypts credentials at rest and never returns them. Keep credential values out of shell history, logs, and source control.
 
 #### UpstreamUpdateBody
 
 ```json
 {
   "base_url": "https://api.anthropic.com",
-  "api_key_value": "sk-ant-...",
   "workspace_id": "wrkspc_...",
   "enabled": true
 }
 ```
 
-Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `base_url` keeps the override and `clear_base_url: true` removes it; sending both is `400 conflicting_base_url`. `workspace_id` works the same way with `clear_workspace_id: true`, except that sending both is `400 invalid_input` with `field: "workspace_id"`. `skip_preflight` applies as on create.
+Every field is optional, and `PUT`/`PATCH` require `If-Match`. A missing or `null` `base_url` keeps the override and `clear_base_url: true` removes it; sending both is `400 conflicting_base_url`. `workspace_id` works the same way with `clear_workspace_id: true`, except that sending both is `400 invalid_input` with `field: "workspace_id"`.
 
-On an API-key upstream, changing the key, workspace, or `base_url` re-runs preflight before the write. A `base_url`-only change never fails on the probe result; the stored access snapshot reflects the new host. The key does not have to be re-entered: an admin who can edit an upstream can direct its stored key to any host they set as `base_url`. The change is audited with the old and new hosts, never the key, and the key is re-probed at the new host. Successful create and update responses for an API-key upstream carry `Cache-Control: no-store`, like preflight.
+Changing connection fields can recheck the stored credential. Set `skip_preflight: true` to skip the provider check. The caller does not need to re-enter the key to change `base_url`; grant upstream edit access only to operators trusted to redirect credentialed traffic. The audit entry records the old and new hosts, not the key. Successful create and update responses for an API-key upstream carry `Cache-Control: no-store`, like preflight.
 
 Any upstream `base_url` must use `http` or `https` and must not contain userinfo; other values are rejected on write.
 
@@ -760,19 +786,20 @@ For Vertex responses, `vertex` is present for `vertex_api_key` and
   "api_version": "v1",
   "express": false,
   "credential_type": "service_account",
-  "principal_hint": null,
   "quota_project_id": null
 }
 ```
 
-The response object contains exactly `project_id`, `location`, optional
-`api_version`, `express`, `credential_type`, `principal_hint`, and
-`quota_project_id`. Credential and principal values are metadata; the
-credential secret is never returned.
+The response object contains `project_id`, `location`, optional `api_version`,
+`express`, `credential_type`, and `quota_project_id`. It omits both the
+credential and the credential's principal identifiers. When present, the
+`warmup_dialect_plugin` object exposes `wasm_registry_id`, optional
+`wire_version`, and `config_set`, without the configuration body. Warmup
+history reports the outcome without raw provider error detail.
 
 `spec_revision` is the user-managed optimistic-lock counter used by `If-Match` and `ETag`. Background controller writes (status/lease/secret/token) never bump it. The nested `status` object holds system-managed operational state: only the apply daemon and warmup observer write here. `status.last_warmup_at_unix_secs` is the time any warm-up lane last succeeded. `warmup_enabled` defaults to `true` for `anthropic_oauth`, `openai_oauth`, and `gemini_oauth` upstreams created through `POST /admin/v1/upstreams` or the OAuth sign-in flow. For API-key upstreams, omitted or `false` remains disabled and explicit `true` is rejected; see [docs/upstream-warmup.md](./upstream-warmup.md).
 
-`key_hint` and `api_key_access` appear only on `anthropic_api_key` upstreams that have been checked. `key_hint` is the key's `sk-ant-<family>-` prefix, plus `...` and the last four characters when the key is at least 20 characters long. `api_key_access` is the last stored capability snapshot. `verified` is `false` until a probe succeeds. `key_class` is `workspace_bound`, `org_scoped`, or `unknown`. `workspace.mode` is `bound` when a check found the key works without a workspace header (`id` is set when Anthropic named the workspace), `selected` when cc-lb sends a chosen workspace `id`, and `required` with no `id` otherwise: the key was never checked, was rejected locally or by the endpoint, was unreachable, or still needs a workspace. `workspace_list` and `usage_report` are `ok`, `denied`, `error`, or `not_applicable`. `key_type` is `personal`, `service_account`, `workspace`, or `null` when Anthropic did not say.
+When present, `key_hint` is a masked fragment, never the full key. For Anthropic, the hint can include the `sk-ant-<family>-` prefix and last four characters. `api_key_access` is the last stored capability snapshot; its `last_error` exposes only a remediation code. `verified` is `false` until a probe succeeds. For Anthropic, `key_class` is `workspace_bound`, `org_scoped`, or `unknown`. `workspace.mode` is `bound` when a check found the key works without a workspace header (`id` is set when Anthropic named the workspace), `selected` when cc-lb sends a chosen workspace `id`, and `required` with no `id` otherwise. `workspace_list` and `usage_report` are `ok`, `denied`, `error`, or `not_applicable`. `key_type` is `personal`, `service_account`, `workspace`, or `null` when Anthropic did not say.
 
 #### API-key upstreams
 
@@ -811,7 +838,7 @@ The response's `remediation[].code`, the nested failure `error.code`, and `/usag
 | `usage_never_checked` | – | Saved without a check, or created before checks existed | Re-check the key |
 | `usage_poll_failed` | – | Usage reports stopped arriving | Fix the role or key; the poller retries |
 
-Codes with a status are failure responses on create, update, and the workspace list. The rest appear only as data. Re-check, the workspace list, and any update that re-probes the stored key answer `500 {"error":"api_key_credential_decrypt_failed"}` when the stored credential cannot be decrypted; send a new `api_key_value` to replace it.
+Codes with a status are failure responses on key installation, applicable connection edits, and the workspace list. A rejected key installation can return a nested remediation body such as `{"error":{"code":"key_admin","message":"…"}}`. Re-check, the workspace list, and an update that rechecks the stored key return `500 {"error":"api_key_credential_decrypt_failed"}` if the credential cannot be decrypted. Replace it through `PUT /admin/v1/upstreams/{id}/api-key`.
 
 `GET /admin/v1/upstreams/{id}/usage` reads storage only and makes no outbound call. It accepts the dashboard `range` (`15m`, `1h`, `6h`, `24h`, `7d`) and `step` (`minute`, `hour`) parameters. Anthropic's reports are hourly, so a `real` response to `step=minute` returns hourly buckets and echoes `"step":"hour"`; an `estimated` response keeps the requested step. `source` is `real` when the series comes from Anthropic's usage report and `estimated` when it comes from cc-lb's own request log. `attribution` is `api_key`, or `workspace` when Anthropic can't attribute usage to the key; `attribution_workspace_id` names the workspace a `workspace` attribution sums and is `null` otherwise. `stale` is `true` while the last report is kept after polling failed. `last_reported_unix_secs` is when the poller last received a usable report, independent of `range`, or `null` when no poll has succeeded. `totals.cost_usd_micros` is always an estimate at list price (`cost_is_estimate: true`), because Anthropic reports tokens per key, not cost. `fix` carries the single remediation code that explains a degraded mode, or `null`.
 
@@ -833,6 +860,7 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
 | POST | `/admin/v1/principals/{id}/enable` | Bearer | None | PrincipalResponse | `stale_revision` |
 | POST | `/admin/v1/principals/{id}/disable` | Bearer | None | PrincipalResponse | `stale_revision` |
 | PUT | `/admin/v1/principals/{id}/allowed_models` | Bearer | AllowedModelsBody | PrincipalResponse | `stale_revision` |
+| PUT | `/admin/v1/principals/{id}/cache-keepalive` | Bearer + `If-Match` | CacheKeepaliveBody | PrincipalResponse | `if_match_required`, `stale_revision` |
 
 #### CreatePrincipalBody
 
@@ -841,7 +869,18 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
   "name": "principal-name",
   "kind": "machine",
   "allowed_models": ["claude-sonnet-4-5-20250929"],
-  "default_limits": [],
+  "default_limits": []
+}
+```
+
+#### CacheKeepaliveBody
+
+Send this body to `PUT /admin/v1/principals/{id}/cache-keepalive` with the
+current principal `ETag` in `If-Match`. The route requires `cache_keepalive:update`.
+Principal create and PATCH reject the `cache_keepalive` field.
+
+```json
+{
   "cache_keepalive": {
     "enabled": true,
     "refresh_lead_time_5m_secs": 10,
@@ -858,11 +897,10 @@ The proxy strips any client-supplied `anthropic-workspace-id` header from every 
 }
 ```
 
-`cache_keepalive` is an optional object. Omit it (or pass `null`) to
-disable the prompt-cache keep-alive feature for this principal. When
-present, `enabled` is required. Full field semantics, defaults, and
-provider-gating rules are documented in
-[docs/cache-keepalive-operator.md](./cache-keepalive-operator.md).
+The field is required. Send `{"cache_keepalive":null}` to clear the configuration,
+or set `enabled: false` to disable keepalive while storing settings. An object
+must include `enabled`. See the [keepalive runbook](./cache-keepalive-operator.md)
+for defaults and provider eligibility.
 
 For OpenAI Responses keep-alive with a selected `openai_api_key` upstream,
 snapshots preserve client-supplied `OpenAI-Organization`, `OpenAI-Project`, and
@@ -887,9 +925,7 @@ that were not stored.
 }
 ```
 
-The `cache_keepalive` field mirrors whatever was persisted on the
-principal, or `null` when unset. `PATCH /admin/v1/principals/{id}` with
-`"cache_keepalive": null` clears the config.
+`cache_keepalive` is the stored configuration, or `null` when unset.
 
 By default, newly created principals (both manual admin creation and Federation
 JIT provisioning) copy the configured template from
@@ -931,7 +967,7 @@ already-pinned sole candidate retains the existing preservation behavior.
 | GET | `/admin/v1/plugins/registry/{id}/references` | Bearer | None | RegistryReferencesResponse | `unknown_registry_entry` |
 | PATCH | `/admin/v1/plugins/registry/{id}` | Bearer | PatchRegistryBody | RegistryEntryResponse | `stale_revision` |
 | DELETE | `/admin/v1/plugins/registry/{id}` | Bearer + `If-Match` | None | None | `referenced_by`, `stale_revision` |
-| DELETE | `/admin/v1/plugins/registry/{id}?cascade=references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
+| POST | `/admin/v1/plugins/registry/{id}/delete-with-references` | Bearer + `If-Match` + `X-Reference-Fingerprint` | None | RegistryCascadeDeleteResponse | `reference_fingerprint_required`, `references_changed`, `stale_revision` |
 | GET | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | None | ChainListResponse | None |
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain` | Bearer | InsertChainBody | PluginChainEntry | `conflict` |
 | POST | `/admin/v1/principals/{principal_id}/plugin-chain/reorder` | Bearer | ReorderBody | None | `stale_revision` |
@@ -1003,7 +1039,7 @@ When replacing or clearing an occupied default Shape slot, supply both `expected
 
 Database migrations in `cc-lb` are forward-only (see [request diagnostics runbook](runbook/request-diagnostics.md)): once an upgraded replica applies PostgreSQL migration `0185`, older binaries fail embedded SQLx migration verification with `VersionMissing` if restarted or rolled back against that database. Upgrade all replicas forward-only to `0185+` before editing default principal chains on a shared PostgreSQL deployment.
 
-`GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` plus the concrete chain and warmup resources that currently reference the plugin. Use that fingerprint when intentionally deleting a referenced plugin with `?cascade=references`; stale fingerprints are rejected with `409 references_changed` so operators see a fresh impact list before removing bindings.
+`GET /admin/v1/plugins/registry/{id}/references` returns a `reference_fingerprint` and the current chain and warmup references. To remove the plugin and those references, send that value as `X-Reference-Fingerprint` and the plugin's current `ETag` as `If-Match` to `POST /admin/v1/plugins/registry/{id}/delete-with-references`. The route requires `plugin_chains:update` and rejects stale fingerprints with `409 references_changed`. Plain DELETE requires `plugins:delete` and rejects `?cascade=references` with `400 invalid_cascade`.
 
 ### Status and Export API
 
@@ -1100,7 +1136,7 @@ Without an explicit upstream base override, Antigravity content requests use the
 
 `retrieveUserQuota` and unlabeled summary buckets retain period-unknown raw meters, exposed as `period_unknown_meters` on `GET /admin/v1/subscription-quotas/latest`. Polling keeps the provider's remaining fraction and reset time without inferring a `5h` or `7d` period from reset distance. A labeled bucket that reports exactly `remainingFraction: 1.0` and no `resetTime` is a window that has not started: it maps to its canonical window at 0% with no reset, and the admin web shows it as **Not started**. A labeled bucket with partial usage and no reset, or with a malformed reset, stays a raw meter. A listed bucket whose remaining fraction cannot be read is neither a reading nor proof of absence, so its window keeps its previous reading. Each poll makes at most one fallback fetch, preserves `429` throttling, and leaves prior observations intact when the fallback fails instead of writing false `Absent` records.
 
-Gemini OAuth quota polls retain successful summary and fallback bodies in storage. `GET /admin/v1/subscription-quotas/latest` returns Gemini's canonical windows and period-unknown meters without those provider bodies. Each stored body retains its own receipt time. If one request fails, the poll preserves that side's previous observation within the same binding and OAuth profile. Canonical windows and period-unknown meters carry the receipt time of the response that supplied them, so a slower poll cannot overwrite a newer reading with an older one.
+Gemini OAuth quota polls retain successful summary and fallback bodies in storage. `GET /admin/v1/subscription-quotas/latest` returns canonical windows and period-unknown meters; it never includes `raw_summary` or `raw_fallback`, regardless of the caller's role. Each stored body retains its own receipt time. If one request fails, the poll preserves that side's previous observation within the same binding and OAuth profile. Canonical windows and period-unknown meters carry the receipt time of the response that supplied them, so a slower poll cannot overwrite a newer reading with an older one.
 
 OpenAI OAuth credit balances are retained as raw decimal strings in quota
 observations. `GET /admin/v1/subscription-quotas/credit-history` returns
@@ -1120,6 +1156,13 @@ include nullable `account_email`, `account_name`, `account_id`, `plan`,
 `plan_name`, and `project_id` fields for OpenAI and Gemini subscriptions.
 `plan` retains the provider's identifier; `plan_name` is a provider-supplied
 display name when available.
+
+For Anthropic OAuth, `POST /admin/v1/upstreams/{id}/subscription-metadata/refresh`
+requires `upstreams:probe_stored` and uses the stored access token. If it has
+expired or will expire within 60 seconds, the route returns
+`409 stale_oauth_credential` without calling the provider or refreshing the
+token. Reconnect the upstream if its credentials need replacement. The
+metadata GET reads storage without contacting the provider.
 
 OpenAI sign-in reads the account name and identity from display-only token
 claims. Background usage polling updates the plan and email from the existing
@@ -1399,11 +1442,14 @@ In multi-replica deployments, replicas coordinate configuration updates and back
 marker also hides `storage.url` and `storage.pool.listener_url`.
 
 Validation, download, and save resolve the marker from the current file.
+`GET /admin/v1/config/history` returns only revision numbers and timestamps.
 To change the Antigravity client secret, send
 `antigravity_client_secret_replacement` with `POST /admin/v1/config/draft/validate`,
 then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.
-The replacement takes precedence over the file value and is never stored in the
-draft. Downloaded TOML contains the actual secret; handle it as a credential.
+The replacement takes precedence over the file value and is never stored in the draft. Download requires `config:export` and returns TOML with
+secrets restored. Handle the file as a credential. The editor cannot publish
+changes to admin admission, the admin listener address, or the policy database
+target. Manage those settings in the deployment configuration.
 
 ## Configuration Restarts and TLS Reloads
 

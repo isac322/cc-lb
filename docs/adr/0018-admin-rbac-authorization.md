@@ -95,7 +95,7 @@ The owner accepted the six catalog recommendations:
 
 #### Ordinary route map
 
-Paths are relative to `/admin/v1`. The baseline has 99 routes: the session exception and 98 mapped routes. The three dedicated splits are marked **new**; the five RBAC permissions govern the separate control-plane operations in §4.
+Paths are relative to `/admin/v1`. The baseline has 99 routes: the session exception and 98 mapped routes. Dedicated routes introduced by this decision are marked **new**. The five RBAC permissions govern the separate control-plane operations in §4.
 
 | Decision | Methods and paths |
 |---|---|
@@ -115,7 +115,7 @@ Paths are relative to `/admin/v1`. The baseline has 99 routes: the session excep
 | `upstreams:probe` | `POST /upstreams/preflight` |
 | `upstreams:probe_stored` | `POST /upstreams/{id}/preflight`, `GET /upstreams/{id}/workspaces`, `POST /upstreams/{id}/subscription-metadata/refresh` |
 | `upstreams:read_account` | `GET /upstreams/{id}/subscription-metadata`, `GET /upstreams/{id}/oauth/status`, `GET /upstreams/limit-resets`, `GET /upstreams/{id}/limit-resets`, `GET /upstreams/{id}/limit-resets/history` |
-| `upstream_credentials:update` | `POST /upstreams/{id}/oauth/start`, `POST /upstreams/{id}/oauth/complete`, `POST /oauth/draft/start`, `POST /oauth/draft/complete`, `POST /upstreams/from-oauth-draft`, **new** `PUT /upstreams/{id}/api-key` |
+| `upstream_credentials:update` | `POST /upstreams/{id}/oauth/start`, `POST /upstreams/{id}/oauth/complete`, `POST /oauth/draft/start`, `POST /oauth/draft/complete`, `POST /upstreams/from-oauth-draft`, **new** `PUT /upstreams/{id}/api-key`, **new** `PUT /upstreams/{id}/google-credential` |
 | `upstreams:warmup` | `POST /upstreams/{id}/warmup/fire-now` |
 | `upstreams:claim_limit_reset` | `POST /upstreams/{id}/limit-resets/claim` |
 | `openai_org_credential:read` | `GET /openai/organization-credential` |
@@ -219,6 +219,14 @@ To replace a fingerprint after initialization, drain the old admin surface and v
 - To retain enforce with a human-enabled profile, preflight a real credential through the intended authenticator on an isolated path that does not serve admin requests under a mismatched fingerprint. Tie the verified identity to that exact proposed fingerprint. Under the lock and CAS, recheck that the same actor is an enabled standing manager. A DB issuer match does not prove that the actor can authenticate with new audiences. If no manager passes, do not adopt the proposed human-enabled profile in enforce.
 - When relying on break-glass, including static-only adoption or temporary recovery, preflight actual bearer-only authentication yielding exactly one verified `BreakGlass` through the intended chain. Provider construction and a configured selector do not prove this. Authenticate outside the DB lock; persist neither the credential nor a token-readiness flag. Confirm the working path on the isolated replacement surface before relying on it.
 - Prefer a pre-enrolled manager verified under the intended profile. If no such successor is available, use the same isolated procedure for planned and emergency changes, even if the old issuer still works: drain ordinary ingress, admin replicas and streams; adopt a compatible token-only recovery profile on the same DB; use verified break-glass to lower mode to shadow; adopt the new human profile with tested temporary break-glass; enroll and bind the successor, verify access, and re-enter enforce before reopening ingress. Off and shadow reopen ordinary routes on every still-serving admin replica. Any temporary overlap uses one shared profile with compatible credential locations, not different issuers on the same header. Before withdrawing the last token, verify the successor under the intended token-free profile.
+
+#### Deployment procedure
+
+1. Run `cc-lb admin-profile show --config PATH` with the intended deployment environment. It reports the loaded and stored fingerprints, settings etag, and mode.
+2. Drain ordinary admin ingress, admin replicas, and streams. Run `cc-lb admin-profile replace --config PATH --expected-fingerprint HEX --expected-settings-etag N` with the **stored** fingerprint and settings etag. To keep a human-enabled profile in enforce, pass `--preflight-access-jwt-file PATH` for a standing manager. If Access providers use different headers, select one with `--preflight-access-provider ID`. For static-only adoption or recovery that relies on break-glass, pass `--preflight-bearer-file PATH`. Put the raw credential in a private file, never in a command-line argument.
+3. If no successor can preflight, keep ordinary ingress drained. Adopt a token-only recovery profile, verify the bearer on an isolated listener, and lower the mode to shadow. Adopt the new human profile with tested temporary break-glass, enroll and bind the successor, verify their access, and return to enforce before reopening ingress. Verify the successor against the intended token-free profile before removing the last bearer.
+
+For bearer rotation, leave `token_env` unchanged. Rotate its value and restart one isolated replica. If no policy write intervenes, both replicas report the same fingerprint and settings etag, but each accepts only the bearer it loaded. Do not run `replace`; drain or restart every replica that still holds the old value.
 
 ### 6. Release staging, Apply and rollback
 
