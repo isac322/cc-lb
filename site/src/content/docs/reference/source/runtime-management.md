@@ -55,7 +55,7 @@ These boundaries preserve the supported operations and credential classes below.
 
 ### Proxy capability boundary
 
-Provider-prefixed routes select the provider explicitly: `/anthropic/v1/...`, `/openai/v1/...`, `/openai/backend-api/codex/...`, and `/gemini/v1beta/...` (plus Gemini `/gemini/v1/...` model catalogs). The tables below list supported operations and eligible credentials. Shared unprefixed routes are kept for backward compatibility and retain their existing operation set only: `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages), `POST /v1/responses` (OpenAI Responses, plus the `GET /v1/responses` WebSocket upgrade), and Gemini `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` / `:countTokens`. Every other unprefixed operation returns `404 operation_not_supported`; new operations require a matching provider prefix.
+Provider-prefixed routes select the provider explicitly: `/anthropic/v1/...`, `/openai/v1/...`, `/openai/backend-api/codex/...`, and `/gemini/v1beta/...` or `/gemini/v1/...` (Gemini model catalogs and model actions such as `generateContent` work under both API versions; other Gemini operations are `v1beta` only). The tables below list supported operations and eligible credentials. Shared unprefixed routes are kept for backward compatibility and retain their existing operation set only: `POST /v1/messages` and `POST /v1/messages/count_tokens` (Anthropic Messages), `POST /v1/responses` (OpenAI Responses, plus the `GET /v1/responses` WebSocket upgrade), and Gemini `POST /v1beta/models/{model}:generateContent` / `:streamGenerateContent` / `:countTokens` (also under `/v1/models/{model}`). Every other unprefixed operation returns `404 operation_not_supported`; new operations require a matching provider prefix.
 
 Provider-owned state referenced inside a supported HTTP generation request is forwarded unchanged and kept on its owning upstream through upstream affinity. cc-lb records a SHA-256 digest of each state id together with the upstream that created it, and routes later requests that reference the id only to that upstream:
 
@@ -128,9 +128,9 @@ Account-owned resources live in one API account. A response created through cc-l
 
 | Method | Client path | Credentials |
 |---|---|---|
-| POST | `/gemini/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens` | API key, OAuth |
+| POST | `/gemini/v1beta/models/{model}:generateContent`, `:streamGenerateContent`, `:countTokens` (also `/gemini/v1/models/{model}:...`) | API key, OAuth |
 | POST | `/gemini/v1beta/cachedContents` (create only) | API key, `vertex_credential` |
-| POST | `/gemini/v1beta/models/{model}:embedContent`, `:batchEmbedContents`, `:predict` | API key |
+| POST | `/gemini/v1beta/models/{model}:embedContent`, `:batchEmbedContents`, `:predict` (also `/gemini/v1/models/{model}:...`) | API key |
 | GET | `/gemini/v1beta/models`, `/gemini/v1/models` | API key, OAuth |
 | GET | `/gemini/v1beta/models/{model}`, `/gemini/v1/models/{model}` | API key |
 | POST | `/gemini/v1beta/openai/chat/completions`, `/gemini/v1beta/openai/embeddings`, `/gemini/v1beta/openai/images/generations` | API key |

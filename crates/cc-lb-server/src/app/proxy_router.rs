@@ -35,6 +35,15 @@ pub(super) fn proxy_route_template(path: &str) -> Option<&'static str> {
         "/v1/tts" => Some("/v1/tts"),
         "/v1/models" => Some("/v1/models"),
         "/v1/files" => Some("/v1/files"),
+        _ if path.starts_with("/v1/models/") && path.ends_with(":generateContent") => {
+            Some("/v1/models/{model}:generateContent")
+        }
+        _ if path.starts_with("/v1/models/") && path.ends_with(":streamGenerateContent") => {
+            Some("/v1/models/{model}:streamGenerateContent")
+        }
+        _ if path.starts_with("/v1/models/") && path.ends_with(":countTokens") => {
+            Some("/v1/models/{model}:countTokens")
+        }
         _ if path.starts_with("/v1/models/") => Some("/v1/models/{id}"),
         _ if path.starts_with("/v1/image-generation-models/") => {
             Some("/v1/image-generation-models/{id}")
@@ -360,7 +369,16 @@ fn scoped_proxy_routes(
         .route("/v1/messages/count_tokens", post(lifecycle_handler))
         .route("/v1/responses", post(lifecycle_handler))
         .route("/v1/models", get(lifecycle_handler))
-        .route("/v1/models/{id}", get(lifecycle_handler))
+        .route(
+            "/v1/models/{id}",
+            // Gemini serves model actions (`{model}:generateContent`) under the
+            // stable `v1` collection as well as `v1beta`.
+            if matches!(provider, None | Some(cc_lb_domain::Provider::Gemini)) {
+                get(lifecycle_handler).post(lifecycle_handler)
+            } else {
+                get(lifecycle_handler)
+            },
+        )
         .route("/v1/files", post(lifecycle_handler).get(lifecycle_handler))
         .route(
             "/v1/files/{id}",
