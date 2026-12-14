@@ -7,11 +7,16 @@
 //! policy write lock. Storage then applies the returned [`RbacWritePlan`] and
 //! its audit rows in the same transaction.
 
+use std::str::FromStr;
+
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as JsonValue;
 
-use crate::{AuditEntry, StorageResult};
+use crate::{AuditEntry, StorageError, StorageResult};
+
+/// Authority reserved for verified break-glass identities, which never enroll.
+pub const RBAC_BREAK_GLASS_AUTHORITY: &str = "static-token";
 
 /// Stable ID of the built-in read-only role.
 pub const RBAC_BUILTIN_VIEWER_ID: &str = "builtin:viewer";
@@ -36,6 +41,21 @@ impl RbacMode {
     }
 }
 
+impl FromStr for RbacMode {
+    type Err = StorageError;
+
+    fn from_str(value: &str) -> StorageResult<Self> {
+        match value {
+            "off" => Ok(Self::Off),
+            "shadow" => Ok(Self::Shadow),
+            "enforce" => Ok(Self::Enforce),
+            _ => Err(StorageError::Corrupted {
+                message: "invalid stored RBAC mode".into(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RbacRoleKind {
@@ -43,11 +63,57 @@ pub enum RbacRoleKind {
     Custom,
 }
 
+impl RbacRoleKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Builtin => "builtin",
+            Self::Custom => "custom",
+        }
+    }
+}
+
+impl FromStr for RbacRoleKind {
+    type Err = StorageError;
+
+    fn from_str(value: &str) -> StorageResult<Self> {
+        match value {
+            "builtin" => Ok(Self::Builtin),
+            "custom" => Ok(Self::Custom),
+            _ => Err(StorageError::Corrupted {
+                message: "invalid stored RBAC role kind".into(),
+            }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RbacActorKind {
     Human,
     Service,
+}
+
+impl RbacActorKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Human => "human",
+            Self::Service => "service",
+        }
+    }
+}
+
+impl FromStr for RbacActorKind {
+    type Err = StorageError;
+
+    fn from_str(value: &str) -> StorageResult<Self> {
+        match value {
+            "human" => Ok(Self::Human),
+            "service" => Ok(Self::Service),
+            _ => Err(StorageError::Corrupted {
+                message: "invalid stored RBAC actor kind".into(),
+            }),
+        }
+    }
 }
 
 /// The singleton `rbac_settings` row (`id = 1`). Seeded by migration as
@@ -221,6 +287,7 @@ pub trait RbacStore: Send + Sync {
     async fn rbac_snapshot(&self) -> StorageResult<RbacSnapshot>;
 
     /// Hot-path authorization read for one verified identity.
+    /// [`RBAC_BREAK_GLASS_AUTHORITY`] reads only settings and ignores the subject.
     async fn rbac_request_view(
         &self,
         authority: &str,

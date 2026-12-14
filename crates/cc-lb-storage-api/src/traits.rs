@@ -520,6 +520,7 @@ pub trait Storage:
     + crate::pool_quota_history::PoolQuotaHistoryStore
     + crate::principal::PrincipalStore
     + crate::federation::FederationStore
+    + crate::rbac::RbacStore
     + crate::upstream::UpstreamStore
     + crate::upstream_api_key::UpstreamApiKeyStore
     + UpstreamAffinityStore
@@ -559,6 +560,7 @@ impl<T> Storage for T where
         + crate::pool_quota_history::PoolQuotaHistoryStore
         + crate::principal::PrincipalStore
         + crate::federation::FederationStore
+        + crate::rbac::RbacStore
         + crate::upstream::UpstreamStore
         + crate::upstream_api_key::UpstreamApiKeyStore
         + UpstreamAffinityStore

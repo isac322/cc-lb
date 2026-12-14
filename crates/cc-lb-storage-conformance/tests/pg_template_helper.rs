@@ -97,7 +97,7 @@ impl IsolatedPg {
         })
     }
 
-    async fn create_schema(url: &str) -> Result<Self> {
+    pub(super) async fn create_schema(url: &str) -> Result<Self> {
         let schema = format!("cc_lb_cs_{}", Uuid::new_v4().simple());
         let base_url_opts = PgConnectOptions::from_str(url)?;
         let admin_pool = PgPoolOptions::new()

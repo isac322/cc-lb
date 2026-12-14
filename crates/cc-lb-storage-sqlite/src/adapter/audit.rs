@@ -10,7 +10,7 @@ const KEY_SEQUENCE_SCALE: u64 = 1_000_000;
 #[async_trait]
 impl AuditStore for SqliteStorage {
     async fn append_audit(&self, entry: &AuditEntry) -> StorageResult<()> {
-        insert_audit_entry(self.pool(), entry).await
+        insert_audit_entry(self.pool(), entry, map_sqlx_error).await
     }
 
     async fn append_audit_entries(&self, entries: &[AuditEntry]) -> StorageResult<()> {
@@ -20,7 +20,7 @@ impl AuditStore for SqliteStorage {
 
         let mut tx = self.begin_immediate().await?;
         for entry in entries {
-            insert_audit_entry(&mut *tx, entry).await?;
+            insert_audit_entry(&mut *tx, entry, map_sqlx_error).await?;
         }
         tx.commit().await.map_err(map_sqlx_error)?;
         Ok(())
@@ -152,7 +152,11 @@ impl AuditStore for SqliteStorage {
     }
 }
 
-async fn insert_audit_entry<'e, E>(executor: E, entry: &AuditEntry) -> StorageResult<()>
+pub(super) async fn insert_audit_entry<'e, E>(
+    executor: E,
+    entry: &AuditEntry,
+    map_error: impl FnOnce(sqlx::Error) -> StorageError,
+) -> StorageResult<()>
 where
     E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
 {
@@ -199,7 +203,7 @@ where
     .bind(payload.as_deref())
     .execute(executor)
     .await
-    .map_err(map_sqlx_error)?;
+    .map_err(map_error)?;
 
     Ok(())
 }

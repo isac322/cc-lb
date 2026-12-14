@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use cc_lb_storage_api::{AuditEntry, AuditQueryScope, AuditStore, StorageResult};
+use cc_lb_storage_api::{AuditEntry, AuditQueryScope, AuditStore, StorageError, StorageResult};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use sqlx::{Postgres, QueryBuilder, Row, postgres::PgRow};
@@ -43,42 +43,7 @@ struct AuditInsertRow<'a> {
 #[async_trait]
 impl AuditStore for PostgresStorage {
     async fn append_audit(&self, entry: &AuditEntry) -> StorageResult<()> {
-        let payload = entry.payload.as_ref().map(serde_json::to_vec).transpose()?;
-
-        sqlx::query(
-            "INSERT INTO audit_log_v1 (ts, request_id, principal_id, route, upstream, model, status, input_tokens, output_tokens, duration_ms, agent_label, api_key_id, cost_usd_micros, limit_violation, admin_action, actor, actor_authority, actor_subject, actor_kind, actor_email, payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
-        )
-        .bind(unix_secs_to_datetime(entry.ts, "audit ts")?)
-        .bind(&entry.request_id)
-        .bind(&entry.principal_id)
-        .bind(&entry.route)
-        .bind(&entry.upstream)
-        .bind(entry.model.as_deref())
-        .bind(i32::from(entry.status))
-        .bind(u64_to_i64(entry.input_tokens.unwrap_or(0), "audit input_tokens")?)
-        .bind(u64_to_i64(entry.output_tokens.unwrap_or(0), "audit output_tokens")?)
-        .bind(u64_to_i64(entry.duration_ms, "audit duration_ms")?)
-        .bind(entry.agent_label.as_deref())
-        .bind(entry.api_key_id.as_deref())
-        .bind(
-            entry
-                .cost_usd_micros
-                .map(|value| u64_to_i64(value, "audit cost_usd_micros"))
-                .transpose()?,
-        )
-        .bind(entry.limit_violation.as_deref())
-        .bind(entry.admin_action.as_deref())
-        .bind(entry.actor.as_deref())
-        .bind(entry.actor_authority.as_deref())
-        .bind(entry.actor_subject.as_deref())
-        .bind(entry.actor_kind.as_deref())
-        .bind(entry.actor_email.as_deref())
-        .bind(payload)
-        .execute(&self.pool)
-        .await
-        .map_err(map_sqlx_error)?;
-
-        Ok(())
+        insert_audit_entry(&self.pool, entry, map_sqlx_error).await
     }
 
     async fn append_audit_entries(&self, entries: &[AuditEntry]) -> StorageResult<()> {
@@ -241,6 +206,45 @@ impl AuditStore for PostgresStorage {
 
         Ok(result.rows_affected())
     }
+}
+
+pub(super) async fn insert_audit_entry<'e, E>(
+    executor: E,
+    entry: &AuditEntry,
+    map_error: impl FnOnce(sqlx::Error) -> StorageError,
+) -> StorageResult<()>
+where
+    E: sqlx::Executor<'e, Database = Postgres>,
+{
+    let row = audit_insert_row(entry)?;
+    sqlx::query(
+        "INSERT INTO audit_log_v1 (ts, request_id, principal_id, route, upstream, model, status, input_tokens, output_tokens, duration_ms, agent_label, api_key_id, cost_usd_micros, limit_violation, admin_action, actor, actor_authority, actor_subject, actor_kind, actor_email, payload) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)",
+    )
+    .bind(row.ts)
+    .bind(row.request_id)
+    .bind(row.principal_id)
+    .bind(row.route)
+    .bind(row.upstream)
+    .bind(row.model)
+    .bind(row.status)
+    .bind(row.input_tokens)
+    .bind(row.output_tokens)
+    .bind(row.duration_ms)
+    .bind(row.agent_label)
+    .bind(row.api_key_id)
+    .bind(row.cost_usd_micros)
+    .bind(row.limit_violation)
+    .bind(row.admin_action)
+    .bind(row.actor)
+    .bind(row.actor_authority)
+    .bind(row.actor_subject)
+    .bind(row.actor_kind)
+    .bind(row.actor_email)
+    .bind(row.payload)
+    .execute(executor)
+    .await
+    .map_err(map_error)?;
+    Ok(())
 }
 
 fn audit_insert_row(entry: &AuditEntry) -> StorageResult<AuditInsertRow<'_>> {

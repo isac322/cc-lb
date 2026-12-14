@@ -1849,7 +1849,7 @@ where
     teardown
 }
 
-async fn create_named(store: &dyn UpstreamStore, name: &str) -> Result<UpstreamRecord> {
+pub(crate) async fn create_named(store: &dyn UpstreamStore, name: &str) -> Result<UpstreamRecord> {
     create_named_kind(store, name, UpstreamKind::AnthropicOauth).await
 }
 
