@@ -319,9 +319,11 @@ async fn update_split(
     expected_revision: u64,
     mut update: UpstreamUpdate,
 ) -> StorageResult<UpstreamRecord> {
-    // An api-key secret replace counts as a spec update: replicas must
-    // rebind the credential, and the spec_revision bump makes in-flight
-    // expected-revision guards fail rather than overwrite the new key.
+    // Replacing credentials through update advances the spec revision in the
+    // same transaction so another writer with the old revision conflicts.
+    // Interactive OAuth completion and refresh use separate write paths.
+    let api_key_changed = update.api_key_ciphertext.is_some();
+    let oauth_changed = update.oauth_tokens.is_some();
     let has_spec_update = update.name.is_some()
         || update.base_url.is_some()
         || update.enabled.is_some()
@@ -331,9 +333,8 @@ async fn update_split(
         || update.vertex.is_some()
         || update.vertex_credential_type.is_some()
         || update.vertex_quota_project_id.is_some()
-        || update.api_key_ciphertext.is_some();
-    let api_key_changed = update.api_key_ciphertext.is_some();
-    let oauth_changed = update.oauth_tokens.is_some();
+        || api_key_changed
+        || oauth_changed;
     let oauth_generation_changed = update.oauth_token_generation.is_some();
     let api_key_ciphertext = update.api_key_ciphertext.take();
     let oauth_tokens = update.oauth_tokens.take();

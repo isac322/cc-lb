@@ -9,6 +9,7 @@ use cc_lb_server::cli::{
     run_admin_profile,
 };
 use cc_lb_server::{run_serve, serve_error_exit_code, validate};
+use cc_lb_storage_api::{WarmupLane, upstream::UpstreamKind};
 use clap::FromArgMatches;
 use reqwest::{Method, StatusCode};
 use serde::Deserialize;
@@ -207,13 +208,7 @@ async fn import_upstream_credential(
     };
 
     let oauth = credential.subresource == "oauth-credential";
-    // An existing shell with no token cannot enable warmup before installation.
-    let enable_warmup = existing.is_some()
-        && oauth
-        && spec.get("warmup_enabled").and_then(Value::as_bool) == Some(true);
-    if enable_warmup {
-        spec.remove("warmup_enabled");
-    }
+    let enable_warmup = oauth && defer_oauth_import_warmup(&mut spec, existing.is_none());
     let (upstream, wrote_spec) = if let Some(upstream) = existing {
         spec.retain(|field, value| match field.as_str() {
             "name"
@@ -286,6 +281,28 @@ async fn import_upstream_credential(
             .map_err(partial);
     }
     Ok(response)
+}
+
+/// Preserve the normal warmup default without enabling it on an empty shell.
+fn defer_oauth_import_warmup(spec: &mut Map<String, Value>, creating: bool) -> bool {
+    let setting = spec.get("warmup_enabled");
+    let enable = if creating {
+        matches!(setting, None | Some(Value::Null | Value::Bool(true)))
+            && spec
+                .get("kind")
+                .and_then(|kind| UpstreamKind::deserialize(kind).ok())
+                .is_some_and(|kind| !WarmupLane::lanes_for_kind(kind).is_empty())
+    } else {
+        setting.and_then(Value::as_bool) == Some(true)
+    };
+    if enable {
+        if creating {
+            spec.insert("warmup_enabled".to_owned(), Value::Bool(false));
+        } else {
+            spec.remove("warmup_enabled");
+        }
+    }
+    enable
 }
 
 fn split_credential(

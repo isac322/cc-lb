@@ -1935,7 +1935,7 @@ async fn oauth_import_installs_and_replaces_supported_bundles() {
         let response = fixture.put_import(&route, Some(revision), body).await;
         assert_eq!(response.status(), StatusCode::OK, "{kind:?}");
         assert_eq!(response.headers()["cache-control"], "no-store");
-        assert_eq!(response.headers()["etag"], format!("W/\"{revision}\""));
+        let installed_etag = response.headers()["etag"].clone();
         let (status, installed) = json_response(response).await;
         assert_eq!(status, StatusCode::OK, "{installed}");
         assert_eq!(installed["name"], name);
@@ -1977,13 +1977,30 @@ async fn oauth_import_installs_and_replaces_supported_bundles() {
         if project_id.is_some() {
             replacement["oauth_token_bundle"]["project_id"] = json!("replacement-project");
         }
-        let (status, replaced) = json_response(
+        let (status, stale) = json_response(
             fixture
-                .put_import(&route, Some(revision), replacement)
+                .put_import(&route, Some(revision), replacement.clone())
                 .await,
         )
         .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{stale}");
+        let installed_revision = installed["spec_revision"].as_u64().unwrap();
+        assert_eq!(installed_revision, revision + 1);
+        assert_eq!(installed_etag, format!("W/\"{installed_revision}\""));
+        assert_eq!(stale["error"], "stale_revision");
+        assert_eq!(stale["current_revision"], installed_revision);
+        assert_eq!(fixture.storage.get_by_id(id).await.unwrap().unwrap(), first);
+
+        let response = fixture
+            .put_import(&route, Some(installed_revision), replacement)
+            .await;
+        assert_eq!(
+            response.headers()["etag"],
+            format!("W/\"{}\"", installed_revision + 1)
+        );
+        let (status, replaced) = json_response(response).await;
         assert_eq!(status, StatusCode::OK, "{replaced}");
+        assert_eq!(replaced["spec_revision"], installed_revision + 1);
         let after = fixture.storage.get_by_id(id).await.unwrap().unwrap();
         assert_eq!(
             after.oauth_token_generation,
@@ -2018,6 +2035,7 @@ async fn oauth_import_installs_and_replaces_supported_bundles() {
         }
         for output in [
             installed.to_string(),
+            stale.to_string(),
             replaced.to_string(),
             serde_json::to_string(&audits).unwrap(),
         ] {

@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
 use cc_lb_aead::AeadService;
@@ -124,13 +124,13 @@ async fn server_and_admin_build_metadata_agree() {
     }
 }
 
-async fn cli_import(
+async fn run_cli_import(
     server: &common::TestServer,
     subcommand: &str,
     existing: Option<(&str, u64)>,
     input_file: Option<&Path>,
     body: Value,
-) -> Value {
+) -> Output {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cc-lb"));
     command
         .args([
@@ -159,7 +159,17 @@ async fn cli_import(
     if input_file.is_none() {
         child.stdin.take().unwrap().write_all(&bytes).await.unwrap();
     }
-    let output = child.wait_with_output().await.unwrap();
+    child.wait_with_output().await.unwrap()
+}
+
+async fn cli_import(
+    server: &common::TestServer,
+    subcommand: &str,
+    existing: Option<(&str, u64)>,
+    input_file: Option<&Path>,
+    body: Value,
+) -> Value {
+    let output = run_cli_import(server, subcommand, existing, input_file, body).await;
     assert!(
         output.status.success(),
         "{}: {}",
@@ -170,6 +180,50 @@ async fn cli_import(
     assert!(!text.contains("cli-fixture-secret"));
     assert!(output.stderr.is_empty());
     serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn admin_credential_cli_keeps_warmup_off_if_oauth_install_fails() {
+    let server = common::spawn_test_server().await;
+    let storage = cc_lb_storage_sqlite::open_sqlite_existing(
+        &format!("sqlite://{}", server.sqlite_path.display()),
+        Arc::new(cc_lb_clock::SystemClock),
+    )
+    .await
+    .unwrap();
+    for (label, warmup) in [
+        ("default", None),
+        ("enabled", Some(true)),
+        ("disabled", Some(false)),
+    ] {
+        let name = format!("cli-incomplete-import-{label}");
+        let mut body = json!({
+            "name": name,
+            "kind": "gemini_oauth",
+            "oauth_tokens": {
+                "access_token": "cli-fixture-secret-invalid",
+                "expires_at_unix_secs": 1,
+                "never_refresh": true,
+            },
+        });
+        // The missing Gemini project fails installation, not shell creation.
+        if let Some(warmup) = warmup {
+            body["warmup_enabled"] = json!(warmup);
+        }
+        let output = run_cli_import(&server, "credential", None, None, body).await;
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let shell = storage.get_by_name(&name).await.unwrap().unwrap();
+        assert!(stderr.contains(&shell.id.to_string()));
+        assert!(stderr.contains("HTTP status 400"));
+        assert!(!stderr.contains("cli-fixture-secret"));
+        assert!(shell.oauth_credentials.is_none());
+        assert!(
+            !shell.warmup_enabled,
+            "{label}: failed import left warmup enabled"
+        );
+    }
 }
 
 #[tokio::test]
@@ -190,7 +244,6 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
             "name": "cli-gemini-import",
             "kind": "gemini_oauth",
             "project_id": "cli-first-project",
-            "warmup_enabled": false,
             "oauth_tokens": {
                 "access_token": "cli-fixture-secret-first",
                 "never_refresh": true,
@@ -204,6 +257,8 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
     let uuid: Uuid = id.parse().unwrap();
     let before = storage.get_by_id(uuid).await.unwrap().unwrap();
     assert!(before.oauth_credentials.is_some());
+    assert!(before.warmup_enabled);
+    assert_eq!(imported["warmup_enabled"], true);
 
     let replacement = cli_import(
         &server,
@@ -212,6 +267,7 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
         Some(&server.config_path().with_file_name("credential.json")),
         json!({
             "name": "cli-gemini-replacement",
+            "warmup_enabled": false,
             "oauth_token_bundle": {
                 "access_token": "cli-fixture-secret-second",
                 "never_refresh": true,
@@ -224,6 +280,7 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
     assert_eq!(replacement["id"], id);
     assert_eq!(replacement["name"], "cli-gemini-replacement");
     let after = storage.get_by_id(uuid).await.unwrap().unwrap();
+    assert!(!after.warmup_enabled);
     assert_eq!(
         after.oauth_token_generation,
         before.oauth_token_generation + 1
@@ -235,6 +292,23 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
         .unwrap();
     assert_eq!(bundle.access_token, "cli-fixture-secret-second");
     assert_eq!(bundle.project_id.as_deref(), Some("cli-next-project"));
+
+    let imported_xai = cli_import(
+        &server,
+        "credential",
+        None,
+        None,
+        json!({
+            "name": "cli-xai-import",
+            "kind": "xai_oauth",
+            "oauth_tokens": {
+                "access_token": "cli-fixture-secret-xai",
+                "expires_at_unix_secs": 1,
+            },
+        }),
+    )
+    .await;
+    assert_eq!(imported_xai["warmup_enabled"], false);
 
     let imported_key = cli_import(
         &server,
