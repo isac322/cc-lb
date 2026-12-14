@@ -7,14 +7,14 @@ import {
   type ReactNode,
 } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { DashboardUsageResponse } from '../lib/api';
+import { ApiError, type DashboardUsageResponse } from '../lib/api';
 import type { CouponInventoryResponse } from '../lib/couponInventory';
 import type * as CouponNudgeModule from '../lib/couponNudge';
 import type * as LimitResetsModule from '../lib/limitResets';
 import type * as ProvidersModule from '../lib/providers';
 import type { ProviderFamily } from '../lib/providers';
 import * as queries from '../lib/queries';
-import { successQuery } from '../lib/test-utils/hook-results';
+import { failedQuery, successQuery } from '../lib/test-utils/hook-results';
 import { MultiProviderOverview } from './MultiProviderOverview';
 
 const overviewMocks = vi.hoisted(() => ({
@@ -250,6 +250,19 @@ describe('MultiProviderOverview layout & usage surface', () => {
     const usageGroup = screen.getByTestId('multi-usage-group');
     expect(usageGroup.innerHTML).toContain('md:grid-cols-2');
     expect(usageGroup.innerHTML).not.toContain('lg:grid-cols-3');
+  });
+
+  it('shows the pool quota as a permission state, not a load failure, when quotas are denied', () => {
+    vi.mocked(queries.useSubscriptionQuotaLatest).mockReturnValue(
+      failedQuery(new ApiError(403, 'forbidden', null, 'Permission required')),
+    );
+    render(page());
+    expect(screen.getAllByText('Permission required')).toHaveLength(1);
+    expect(
+      screen.queryByText(
+        'Quota data could not be loaded. Refresh to try again.',
+      ),
+    ).toBeNull();
   });
 
   it('shows the xAI request-usage column when the provider is installed', () => {

@@ -1012,8 +1012,10 @@ function UpstreamsPage() {
   useQueries({
     queries: searchedRows.map((row) => ({
       ...upstreamSubscriptionMetadataQueryOptions(row.upstream.id),
-      refetchInterval:
-        !isHidden && !mountedMetadataIds.has(row.upstream.id)
+      refetchInterval: (query: { state: { error: unknown } }) =>
+        !isHidden &&
+        !mountedMetadataIds.has(row.upstream.id) &&
+        !isPermissionDenied(query.state.error)
           ? POLLING_INTERVALS.UPSTREAM_SUB_META_MS
           : (false as const),
     })),
@@ -2137,6 +2139,8 @@ export function DetailView({
     ? upstreamOAuthQ.data
     : null;
   const hasBoundToken = Boolean(principalEntry);
+  // Credential status needs `upstreams:read_account`; a denial is not a failure.
+  const oauthStatusDenied = isPermissionDenied(upstreamOAuthQ.error);
   const reconnectNudge = isSubscription
     ? classifyOAuthReconnect(
         upstreamOAuthQ.data,
@@ -3178,7 +3182,7 @@ export function DetailView({
                         <span>Credential</span>
                         {oauthStatusPending ? (
                           <Skeleton as="span" className="h-5 w-20" />
-                        ) : (
+                        ) : oauthStatusDenied ? null : (
                           <span data-testid="oauth-current-status">
                             <StatusBadge
                               tone={oauthStatusBadge.tone}
@@ -3225,6 +3229,8 @@ export function DetailView({
                             <Skeleton className="mt-1 h-3 w-full max-w-56" />
                           </div>
                         </div>
+                      ) : oauthStatusDenied ? (
+                        <PermissionState headingLevel={4} />
                       ) : upstreamOAuthQ.isError || !upstreamOAuthQ.data ? (
                         <p className="text-body-sm text-danger-text">
                           Credential status could not be loaded. Refresh this
@@ -3438,8 +3444,10 @@ export function DetailView({
                       data-testid="provider-oauth-connection"
                       className="space-y-3"
                     >
-                      {(upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
-                      !reconnectNudge ? (
+                      {oauthStatusDenied ? (
+                        <PermissionState headingLevel={4} />
+                      ) : (upstreamOAuthQ.isError || !upstreamOAuthQ.data) &&
+                        !reconnectNudge ? (
                         <p className="text-body-sm text-danger-text">
                           Connection status could not be loaded. Refresh this
                           page to try again.

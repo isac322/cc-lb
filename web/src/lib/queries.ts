@@ -48,6 +48,7 @@ import {
   fetchEventsHistogram,
   fetchWithAuth,
   getJson,
+  isPermissionDenied,
   type KeyListResponse,
   type LatestResponse,
   listFederationIdentities,
@@ -669,8 +670,10 @@ export function useEventsHistogram(
     // trailing bucket would only grow when a bucket boundary rolls over.
     // Matches the request list interval so both advance together. A parked
     // historical view does not poll: those buckets cannot change.
-    refetchInterval:
-      options?.poll === false ? false : POLLING_INTERVALS.RECENT_EVENTS_MS,
+    refetchInterval: (query) =>
+      options?.poll === false || isPermissionDenied(query.state.error)
+        ? false
+        : POLLING_INTERVALS.RECENT_EVENTS_MS,
     placeholderData: (previousData, previousQuery) =>
       previousQuery?.queryKey[0] === 'events' &&
       previousQuery.queryKey[1] === 'histogram' &&
@@ -2476,8 +2479,8 @@ export function useCacheKeepaliveSessions(
     queryKey: overviewKey,
     enabled: enabled && Boolean(principalId),
     meta: { inlineError: true },
-    refetchInterval:
-      enabled && !isHidden
+    refetchInterval: (query) =>
+      enabled && !isHidden && !isPermissionDenied(query.state.error)
         ? POLLING_INTERVALS.CACHE_KEEPALIVE_SESSIONS_MS
         : false,
     queryFn: () =>
@@ -2649,7 +2652,12 @@ export function useCacheKeepaliveSessionDetail(
     refetchOnWindowFocus: (query) => !isMissing(query.state.error),
     refetchOnReconnect: (query) => !isMissing(query.state.error),
     refetchInterval: (query) => {
-      if (isHidden || isMissing(query.state.error)) return false;
+      if (
+        isHidden ||
+        isMissing(query.state.error) ||
+        isPermissionDenied(query.state.error)
+      )
+        return false;
       const detail = query.state.data as CacheKeepaliveDetail | undefined;
       return detail?.is_active === true ||
         detail?.state === 'in_request' ||

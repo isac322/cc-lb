@@ -1222,12 +1222,14 @@ function UpstreamsUsageSection({ provider }: { provider?: ProviderFamily }) {
 
 function ProviderUsageAreas({ provider }: { provider?: ProviderFamily }) {
   const usage = useUpstreamUsageData(provider);
+  // Without `upstreams:read` there is no list to count; say so instead of "0".
+  const denied = isPermissionDenied(usage.inventoryError);
   return (
     <Section
       title="Upstreams"
       titleAddon={
         <span className="inline-flex items-center gap-1.5">
-          {!usage.isLoading ? (
+          {!usage.isLoading && !denied ? (
             <span className="text-caption font-normal tabular-nums text-text-faint">
               {formatCount(usage.rows.length)}
             </span>
@@ -1244,12 +1246,18 @@ function ProviderUsageAreas({ provider }: { provider?: ProviderFamily }) {
         </Link>
       }
     >
-      <UpstreamUsageTable
-        data={usage}
-        empty={
-          <p className="text-body text-text-muted">No upstreams configured.</p>
-        }
-      />
+      {denied ? (
+        <PermissionState headingLevel={3} />
+      ) : (
+        <UpstreamUsageTable
+          data={usage}
+          empty={
+            <p className="text-body text-text-muted">
+              No upstreams configured.
+            </p>
+          }
+        />
+      )}
     </Section>
   );
 }

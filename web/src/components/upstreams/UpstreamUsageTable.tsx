@@ -23,6 +23,7 @@ import type {
   SubscriptionQuotaWindow,
 } from '../../lib/api';
 import {
+  isPermissionDenied,
   isXaiQuotaWindow,
   windowLabel,
   XAI_QUOTA_WINDOWS,
@@ -176,6 +177,8 @@ export interface UpstreamUsageData {
   statusPending: boolean;
   usagePending: boolean;
   quotaError: boolean;
+  /** The viewer may not read subscription quotas (`quotas:read`). */
+  quotaDenied: boolean;
   creditHistory?: CreditHistoryResponse;
   creditHistoryPending?: boolean;
   coupons?: ReadonlyMap<string, CouponInventory>;
@@ -365,6 +368,7 @@ export function useUpstreamUsageData(
     statusPending: statusQ.data === undefined && statusQ.isPending,
     usagePending: usageQ.data === undefined && usageQ.isPending,
     quotaError: latestQ.isError,
+    quotaDenied: isPermissionDenied(latestQ.error),
     creditHistory: creditQ.data,
     creditHistoryPending: creditQ.isPending,
   };

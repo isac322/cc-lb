@@ -282,18 +282,22 @@ export function MultiProviderOverview() {
                 />
               }
             >
-              <div className={poolGridClass}>
-                {poolProviders.map((provider) => (
-                  <ProviderPoolCard
-                    compact
-                    hasSubscription={hasSubscription(provider)}
-                    key={provider}
-                    provider={provider}
-                    rangeSecs={TIME_PRESET_SECONDS[range]}
-                    retention={poolRetention}
-                  />
-                ))}
-              </div>
+              {upstreamUsage.quotaDenied ? (
+                <PermissionState headingLevel={3} />
+              ) : (
+                <div className={poolGridClass}>
+                  {poolProviders.map((provider) => (
+                    <ProviderPoolCard
+                      compact
+                      hasSubscription={hasSubscription(provider)}
+                      key={provider}
+                      provider={provider}
+                      rangeSecs={TIME_PRESET_SECONDS[range]}
+                      retention={poolRetention}
+                    />
+                  ))}
+                </div>
+              )}
             </UsageBlock>
           ) : null}
           <PrincipalUsageSection

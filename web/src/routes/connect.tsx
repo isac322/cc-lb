@@ -779,7 +779,7 @@ function ConnectPage() {
               </div>
             ) : null}
           </div>
-        ) : !principalsQuery.isPending && principalsCount === 0 ? (
+        ) : principalsQuery.isSuccess && principalsCount === 0 ? (
           <Notice tone="warning" title="No principal exists yet">
             Create a principal and issue its first proxy key in{' '}
             <Link

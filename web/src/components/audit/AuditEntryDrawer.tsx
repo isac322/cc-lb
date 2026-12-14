@@ -141,14 +141,20 @@ export function AuditEntryDrawer({
                 </span>
               </DetailRow>
               <DetailRow label="Status">
-                <span
-                  className={cx(
-                    'tabular-nums',
-                    httpStatusTextClass(entry.status),
-                  )}
-                >
-                  {entry.status}
-                </span>
+                {entry.admin_action === 'shadow_would_deny' ? (
+                  <span className="text-text-muted">
+                    Allowed in shadow mode; recorded before the response
+                  </span>
+                ) : (
+                  <span
+                    className={cx(
+                      'tabular-nums',
+                      httpStatusTextClass(entry.status),
+                    )}
+                  >
+                    {entry.status}
+                  </span>
+                )}
               </DetailRow>
               <DetailRow label="Entry ID">
                 <span className="font-mono text-data">{entry.request_id}</span>

@@ -1211,6 +1211,10 @@ function PolicyAndOverridesCard({
     (terminalStrategy.isLoading && terminalStrategy.data === undefined);
   const routingUnavailable =
     routerChain.isError || shapeChain.isError || terminalStrategy.isError;
+  // Plugin chains need `plugin_chains:read`; say so instead of "unavailable".
+  const routingDenied = [routerChain, shapeChain, terminalStrategy].some(
+    (query) => isPermissionDenied(query.error),
+  );
   const routerEntries = routerChain.data?.entries ?? [];
   const shapeEntry = shapeChain.data?.entries[0];
   const shapePluginName = shapeEntry
@@ -1221,15 +1225,17 @@ function PolicyAndOverridesCard({
   const strategyLabel = terminalStrategy.data?.strategy ?? 'first-pick';
   const routingSummary = routingLoading
     ? 'Loading routing policy…'
-    : routingUnavailable
-      ? 'Routing policy unavailable'
-      : [
-          strategyLabel,
-          routerEntries.length > 0
-            ? `${routerEntries.length} ${routerEntries.length === 1 ? 'filter' : 'filters'}`
-            : 'Default chain',
-          shapePluginName ? `Shape: ${shapePluginName}` : 'Shape: None',
-        ].join(' · ');
+    : routingDenied
+      ? 'Permission required to view the routing policy'
+      : routingUnavailable
+        ? 'Routing policy unavailable'
+        : [
+            strategyLabel,
+            routerEntries.length > 0
+              ? `${routerEntries.length} ${routerEntries.length === 1 ? 'filter' : 'filters'}`
+              : 'Default chain',
+            shapePluginName ? `Shape: ${shapePluginName}` : 'Shape: None',
+          ].join(' · ');
 
   const compatOverrideCount = countOpenaiOauthCompatOverrides(
     principal.openai_oauth_compat,
@@ -1482,6 +1488,8 @@ function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
 }
 
 function AccessCard({ principal }: { principal: Principal }) {
+  // Adding a restriction row starts an edit; offer it only to editors.
+  const canEdit = useOrdinaryPermission()('principals:update');
   const locationHash = useLocation({ select: (loc) => loc.hash });
   const hasModels = principal.allowed_models.length > 0;
   const hasUpstreams = principal.allowed_upstreams.length > 0;
@@ -1538,35 +1546,37 @@ function AccessCard({ principal }: { principal: Principal }) {
           <span className="text-body-sm text-text-muted">
             Unrestricted · Any model · All enabled upstreams · No limits
           </span>
-          <div className="flex flex-wrap items-center gap-1.5">
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                setExpandedRows((prev) => ({ ...prev, models: true }))
-              }
-            >
-              Models
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                setExpandedRows((prev) => ({ ...prev, upstreams: true }))
-              }
-            >
-              Upstreams
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                setExpandedRows((prev) => ({ ...prev, limits: true }))
-              }
-            >
-              Limits
-            </Button>
-          </div>
+          {canEdit ? (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  setExpandedRows((prev) => ({ ...prev, models: true }))
+                }
+              >
+                Models
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  setExpandedRows((prev) => ({ ...prev, upstreams: true }))
+                }
+              >
+                Upstreams
+              </Button>
+              <Button
+                size="sm"
+                variant="ghost"
+                onClick={() =>
+                  setExpandedRows((prev) => ({ ...prev, limits: true }))
+                }
+              >
+                Limits
+              </Button>
+            </div>
+          ) : null}
         </div>
       ) : (
         <div className="space-y-2">
@@ -1577,7 +1587,7 @@ function AccessCard({ principal }: { principal: Principal }) {
             ) : null}
             {showLimits ? <DefaultLimitsRow principal={principal} /> : null}
           </div>
-          {!showModels || !showUpstreams || !showLimits ? (
+          {canEdit && (!showModels || !showUpstreams || !showLimits) ? (
             <div className="flex flex-wrap items-center gap-1.5">
               {!showModels ? (
                 <Button

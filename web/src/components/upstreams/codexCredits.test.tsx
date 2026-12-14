@@ -185,6 +185,7 @@ function renderSurfaces(windows: QuotaSnapshot[]) {
             statusPending: false,
             usagePending: false,
             quotaError: false,
+            quotaDenied: false,
             creditHistory,
           }}
         />
@@ -792,6 +793,7 @@ describe('Overview credits column', () => {
           statusPending: false,
           usagePending: false,
           quotaError: false,
+          quotaDenied: false,
           creditHistory,
         }}
       />,
