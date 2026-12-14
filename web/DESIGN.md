@@ -219,7 +219,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
   - **10 sidebar links in 3 groups**: **`Use`** (`Connect` `/connect` at top) → **`Monitor`** (`Overview` `/`, `Logs` `/logs`, `Audit` `/audit`) → **`Configure`** (`Upstreams` `/upstreams`, `Principals` `/principals`, `Plugins` `/plugins`, `Federation` `/federation`, `Access` `/access`, `Settings` `/settings`). Do **not** merge `Audit` into `Logs` or `Plugins` into `Settings`. Rail collapses 208px → 56px (`⌘B`).
   - **Mobile bottom tab bar** (`<lg`): strictly `Overview`, `Upstreams`, `Principals`, `Logs`, `More` (`Connect` stays in `More`/desktop only).
   - **`⌘K` Command Palette**: derives routes dynamically from `useDesignNavigation('desktop')` + quick actions (`Connect local client`, `Filter error logs`, `Configure proxy endpoint`).
-  - **Permission state**: use an unframed `PermissionState` for denied data. Keep navigation and readable sections available; no toast, blank list, or fabricated zero.
+  - **Permission state**: unframed `PermissionState` on 403; keep nav; no toast, blank, zero, error, re-poll. Disabled: `Admin access disabled`. Keyless: `Needs credential`.
 
 - **`/` (`Overview`, `src/routes/index.tsx`, `src/overview/MultiProviderOverview.tsx`)**:
   - `sr-only` `PageHeader`, tight incident banner stack (`LiveTailFailureBanner`, `OAuthReconnectSummary`, `UpstreamApplyFailureSummary`), no header `Connect` CTA button.
