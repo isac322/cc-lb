@@ -934,14 +934,9 @@ describe('RequestEventsTable', () => {
       expect(
         screen.queryByRole('dialog', { name: 'Request detail' }),
       ).toBeNull();
-      // The click opens the icon's Hint. Base UI moves focus into that open
-      // popup, so dismiss it before using the next row's icon.
       expect(
         await screen.findByText('HTTP 499 · client_closed_request'),
       ).toBeDefined();
-      // Let user.click()'s pointerenter 200ms Hint timer flush while the popover is
-      // already open so it cannot reopen immediately after Escape.
-      await new Promise((resolve) => setTimeout(resolve, 220));
       await user.keyboard('{Escape}');
       await waitFor(() => {
         expect(
