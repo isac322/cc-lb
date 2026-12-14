@@ -11,6 +11,7 @@ import {
 import { type ReactNode, useEffect, useState } from 'react';
 import { toast } from 'sonner';
 import type { Upstream, UpstreamKind } from '../../../lib/api';
+import { useOrdinaryPermission } from '../../../lib/authSession';
 import {
   isDefaultProviderEndpoint,
   PROVIDER_FAMILIES,
@@ -184,6 +185,9 @@ function VertexReplaceDialogBody({
   upstream: Upstream;
   onClose: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canEditTarget =
+    upstream.vertex?.express === false && can('upstreams:update');
   const vertex = useVertexConnect({
     replace: upstream,
     onCancel: onClose,
@@ -196,20 +200,29 @@ function VertexReplaceDialogBody({
         if (!next && !vertex.busy) onClose();
       }}
       title={
-        upstream.kind === 'vertex_credential'
-          ? `${upstream.api_key_access ? 'Replace' : 'Install'} credential for ${upstream.name}`
-          : `Replace key for ${upstream.name}`
+        canEditTarget
+          ? `Edit connection for ${upstream.name}`
+          : upstream.kind === 'vertex_credential'
+            ? `${upstream.api_key_access ? 'Replace' : 'Install'} credential for ${upstream.name}`
+            : `Replace key for ${upstream.name}`
       }
       description={
-        upstream.kind === 'vertex_credential' && !upstream.api_key_access
-          ? 'Requests use this credential once it is installed.'
-          : 'The current connection keeps working until you save.'
+        canEditTarget
+          ? undefined
+          : upstream.kind === 'vertex_credential' && !upstream.api_key_access
+            ? 'Requests use this credential once it is installed.'
+            : 'The current connection keeps working until you save.'
       }
       size="lg"
       preventDismiss={vertex.busy}
       footer={vertex.footer}
     >
-      <div className="flex gap-5 min-h-[20rem]">
+      <div
+        className={cx(
+          'flex gap-5',
+          vertex.activeIndex !== 2 && 'min-h-[20rem]',
+        )}
+      >
         <StepRail steps={vertex.rail} activeIndex={vertex.activeIndex} />
         <div className="min-w-0 flex-1">
           <MobileStepLine

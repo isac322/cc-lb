@@ -115,6 +115,8 @@ export function ApiKeyAccessSection({
   const access = apiKeyAccessOf(upstream);
   const anthropic = upstream.kind === 'anthropic_api_key';
   const vertex = upstream.kind === 'vertex_api_key';
+  const canEditVertexTarget =
+    vertex && upstream.vertex?.express === false && canEdit;
   const providerLabel =
     upstream.kind === 'openai_api_key'
       ? 'OpenAI'
@@ -168,9 +170,14 @@ export function ApiKeyAccessSection({
           {recheck.isPending ? 'Checking…' : 'Re-check'}
         </Button>
       )}
-      {!canReplace || (anthropic && notice === 'rejected') ? null : (
-        <Button size="sm" iconLeft={<KeyRound />} onClick={onReplace}>
-          Replace key
+      {(!canReplace && !canEditVertexTarget) ||
+      (anthropic && notice === 'rejected') ? null : (
+        <Button
+          size="sm"
+          iconLeft={canReplace ? <KeyRound /> : undefined}
+          onClick={onReplace}
+        >
+          {canReplace ? 'Replace key' : 'Edit target'}
         </Button>
       )}
     </div>

@@ -7,11 +7,13 @@ import {
   type VertexCredentialType,
   VertexCredentialTypeSchema,
 } from '../../../lib/api';
+import { useOrdinaryPermission } from '../../../lib/authSession';
 import {
   useCreateUpstream,
   useInstallUpstreamApiKey,
   useInstallUpstreamGoogleCredential,
   usePreflightApiKey,
+  useUpdateUpstream,
 } from '../../../lib/queries';
 import { Button, cx, Field, INPUT_CLASS } from '../../ui/primitives';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
@@ -43,13 +45,19 @@ export function useVertexConnect({
   onCancel: () => void;
   onDone: (upstream: Upstream) => void;
 }): VertexConnect {
+  const can = useOrdinaryPermission();
   const preflight = usePreflightApiKey();
   const create = useCreateUpstream();
+  const updateSpec = useUpdateUpstream({ inlineError: true });
   const installKey = useInstallUpstreamApiKey();
   const installCredential = useInstallUpstreamGoogleCredential();
-  const createdShell = useRef<Upstream | null>(null);
   const credentialRead = useRef(0);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const saveInFlight = useRef(false);
   const [opened] = useState(replace);
+  const [savedUpstream, setSavedUpstream] = useState(replace);
+  const [saving, setSaving] = useState(false);
+  const [reading, setReading] = useState(false);
   const [mode, setMode] = useState<VertexConnectMode>(
     opened?.kind === 'vertex_credential'
       ? 'credential'
@@ -71,20 +79,44 @@ export function useVertexConnect({
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
 
-  const busy =
-    preflight.isPending ||
-    create.isPending ||
-    installKey.isPending ||
-    installCredential.isPending;
+  const busy = preflight.isPending || saving || reading;
   const isExpress = mode === 'express';
   const isCredential = mode === 'credential';
-  const lockedSpec = opened !== null || createdShell.current !== null;
-  const saveLabel = isCredential ? 'Save credential' : 'Save key';
+  const lockedSpec = savedUpstream !== null;
+  const canEditTarget =
+    !isExpress && (opened ? can('upstreams:update') : !lockedSpec);
+  const canInstall = !opened || can('upstream_credentials:update');
+  const parsedKey = key.trim();
+  const hasSecret =
+    canInstall && (isCredential ? credential !== null : parsedKey !== '');
+  const storedTarget = savedUpstream?.vertex;
+  const projectId = canEditTarget
+    ? project.trim()
+    : (storedTarget?.project_id ?? '');
+  const region = canEditTarget
+    ? location.trim() || 'global'
+    : (storedTarget?.location ?? 'global');
+  const projectChanged =
+    opened !== null && canEditTarget && projectId !== storedTarget?.project_id;
+  const locationChanged =
+    opened !== null &&
+    canEditTarget &&
+    region !== (storedTarget?.location ?? 'global');
+  const targetChanged = projectChanged || locationChanged;
+  const saveLabel = targetChanged
+    ? hasSecret
+      ? 'Save changes'
+      : 'Save settings'
+    : isCredential
+      ? 'Save credential'
+      : 'Save key';
   const rail = [
     { title: 'Google Cloud', hint: 'Choose a connection' },
-    isCredential
-      ? { title: 'Credential', hint: 'Add access' }
-      : { title: 'API key', hint: 'Add access' },
+    opened && canEditTarget
+      ? { title: 'Connection', hint: 'Project and location' }
+      : isCredential
+        ? { title: 'Credential', hint: 'Add access' }
+        : { title: 'API key', hint: 'Add access' },
     {
       title: opened ? saveLabel : 'Name & save',
       hint: 'Confirm the upstream',
@@ -92,12 +124,10 @@ export function useVertexConnect({
   ];
   const target = isExpress
     ? { express: true }
-    : {
-        project_id: project.trim(),
-        location: location.trim() || 'global',
-      };
+    : { project_id: projectId, location: region };
 
   const loadCredential = (raw: string) => {
+    setReading(false);
     setCredential(null);
     setFieldError(null);
     setRequestError(null);
@@ -131,28 +161,36 @@ export function useVertexConnect({
   };
 
   const check = async () => {
+    if (busy || (canInstall && isCredential && fieldError)) return;
     setRequestError(null);
     setFieldError(null);
-    const parsedKey = key.trim();
-    if (!isCredential) {
-      if (parsedKey.startsWith('{') || parsedKey.startsWith('[')) {
-        setFieldError('Use a Vertex API key, not credential JSON.');
-        return;
-      }
-      if (!parsedKey) {
-        setFieldError('Enter an API key.');
-        return;
-      }
-    }
-    if (isCredential && !credential) {
-      setFieldError('Choose or paste the Google credential JSON.');
+    if (
+      hasSecret &&
+      !isCredential &&
+      (parsedKey.startsWith('{') || parsedKey.startsWith('['))
+    ) {
+      setFieldError('Use a Vertex API key, not credential JSON.');
       return;
     }
-    if (!isExpress && !project.trim()) {
+    if (!hasSecret && !targetChanged) {
+      if (opened && canEditTarget) {
+        setRequestError(
+          'Change the project or location to save settings without a replacement.',
+        );
+      } else {
+        setFieldError(
+          isCredential
+            ? 'Choose or paste the Google credential JSON.'
+            : 'Enter an API key.',
+        );
+      }
+      return;
+    }
+    if (!isExpress && !projectId) {
       setRequestError('Enter a project ID.');
       return;
     }
-    if (isCredential) {
+    if (isCredential || !hasSecret) {
       setStep('finish');
       return;
     }
@@ -185,10 +223,12 @@ export function useVertexConnect({
   };
 
   const save = async () => {
-    if (busy || (isCredential && !credential)) return;
+    if (busy || saveInFlight.current || (!targetChanged && !hasSecret)) return;
+    saveInFlight.current = true;
+    setSaving(true);
     setRequestError(null);
     try {
-      let upstream = opened ?? createdShell.current;
+      let upstream = savedUpstream;
       if (!upstream) {
         upstream = await create.mutateAsync({
           name:
@@ -198,23 +238,38 @@ export function useVertexConnect({
           ...target,
           ...(isCredential ? { vertex_credential_type: credential?.type } : {}),
         });
-        createdShell.current = upstream;
+        setSavedUpstream(upstream);
+      } else if (targetChanged) {
+        // Install against the committed target and its returned revision.
+        upstream = await updateSpec.mutateAsync({
+          id: upstream.id,
+          spec_revision: upstream.spec_revision,
+          body: {
+            ...(projectChanged ? { project_id: projectId } : {}),
+            ...(locationChanged ? { location: region } : {}),
+          },
+        });
+        setSavedUpstream(upstream);
       }
-      const result =
-        isCredential && credential
-          ? await installCredential.mutateAsync({
-              id: upstream.id,
-              spec_revision: upstream.spec_revision,
-              body: {
-                google_credential: credential.raw,
-                vertex_credential_type: credential.type,
-              },
-            })
-          : await installKey.mutateAsync({
-              id: upstream.id,
-              spec_revision: upstream.spec_revision,
-              body: { api_key_value: key.trim() },
-            });
+
+      let result = upstream;
+      if (hasSecret) {
+        result =
+          isCredential && credential
+            ? await installCredential.mutateAsync({
+                id: upstream.id,
+                spec_revision: upstream.spec_revision,
+                body: {
+                  google_credential: credential.raw,
+                  vertex_credential_type: credential.type,
+                },
+              })
+            : await installKey.mutateAsync({
+                id: upstream.id,
+                spec_revision: upstream.spec_revision,
+                body: { api_key_value: parsedKey },
+              });
+      }
       toast.success(`${result.name} ${opened ? 'updated' : 'added'}`);
       onDone(result);
     } catch (error) {
@@ -225,6 +280,9 @@ export function useVertexConnect({
             ? error.message
             : 'The upstream could not be saved.',
       );
+    } finally {
+      saveInFlight.current = false;
+      setSaving(false);
     }
   };
 
@@ -282,13 +340,31 @@ export function useVertexConnect({
     body = (
       <div className="flex flex-col gap-4">
         <StepHeading
-          title={opened ? saveLabel : 'Name & save'}
+          title={
+            targetChanged
+              ? 'Review changes'
+              : opened
+                ? saveLabel
+                : 'Name & save'
+          }
           subtitle={
-            isCredential
-              ? 'cc-lb checks the credential before installing it.'
-              : 'Vertex preflight passed.'
+            targetChanged
+              ? hasSecret
+                ? 'cc-lb saves the target before installing the replacement.'
+                : undefined
+              : isCredential
+                ? 'cc-lb checks the credential before installing it.'
+                : 'Vertex preflight passed.'
           }
         />
+        {targetChanged ? (
+          <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-1 text-body-sm">
+            <dt className="text-text-muted">Project ID</dt>
+            <dd className="wrap-anywhere font-mono text-data">{projectId}</dd>
+            <dt className="text-text-muted">Location</dt>
+            <dd className="wrap-anywhere font-mono text-data">{region}</dd>
+          </dl>
+        ) : null}
         {!opened ? (
           <Field label="Upstream name">
             <input
@@ -300,11 +376,11 @@ export function useVertexConnect({
             />
           </Field>
         ) : null}
-        {createdShell.current && requestError ? (
+        {savedUpstream && savedUpstream !== opened && requestError ? (
           <p className="text-body-sm text-text-muted">
-            Upstream created. Retry installing its{' '}
-            {isCredential ? 'credential' : 'key'} here or from the upstream
-            page.
+            {opened
+              ? `Settings saved. The ${isCredential ? 'credential' : 'key'} replacement could not be confirmed.`
+              : `Upstream created. Retry installing its ${isCredential ? 'credential' : 'key'} here or from the upstream page.`}
           </p>
         ) : null}
         {requestNotice}
@@ -315,28 +391,39 @@ export function useVertexConnect({
       <div className="flex flex-col gap-4">
         <StepHeading
           title={
-            isCredential
-              ? 'Add a Google credential'
-              : isExpress
-                ? 'Add Express key'
-                : 'Add Cloud API key'
+            !canInstall
+              ? 'Project and location'
+              : opened && canEditTarget
+                ? 'Edit connection'
+                : isCredential
+                  ? 'Add a Google credential'
+                  : isExpress
+                    ? 'Add Express key'
+                    : 'Add Cloud API key'
           }
         />
-        {isCredential ? (
+        {!canInstall ? null : isCredential ? (
           <Field
             label="Credential JSON"
-            hint="Stored encrypted. cc-lb never shows its contents."
+            hint={
+              opened && canEditTarget
+                ? 'Leave blank to keep the current credential. Credentials are stored encrypted.'
+                : 'Stored encrypted. cc-lb never shows its contents.'
+            }
             error={fieldError ?? undefined}
           >
             <input
               type="file"
               accept=".json,application/json"
               aria-label="Credential JSON file"
+              ref={fileInput}
               disabled={busy}
               onChange={(event) => {
                 const file = event.target.files?.[0];
                 if (!file) return;
                 setCredential(null);
+                setFieldError(null);
+                setReading(true);
                 const version = ++credentialRead.current;
                 const reader = new FileReader();
                 reader.onload = () => {
@@ -344,8 +431,10 @@ export function useVertexConnect({
                     loadCredential(String(reader.result ?? ''));
                 };
                 reader.onerror = () => {
-                  if (credentialRead.current === version)
+                  if (credentialRead.current === version) {
+                    setReading(false);
                     setFieldError('Could not read the credential file.');
+                  }
                 };
                 reader.readAsText(file);
               }}
@@ -368,9 +457,31 @@ export function useVertexConnect({
                 Credential loaded: {CREDENTIAL_LABEL[credential.type]}
               </p>
             ) : null}
+            {opened && canEditTarget && (credential || fieldError) ? (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={busy}
+                onClick={() => {
+                  if (fileInput.current) fileInput.current.value = '';
+                  setCredential(null);
+                  setFieldError(null);
+                }}
+              >
+                Discard selection
+              </Button>
+            ) : null}
           </Field>
         ) : (
-          <Field label="API key" error={fieldError ?? undefined}>
+          <Field
+            label="API key"
+            hint={
+              opened && canEditTarget
+                ? 'Leave blank to keep the current key.'
+                : undefined
+            }
+            error={fieldError ?? undefined}
+          >
             <input
               className={INPUT_CLASS}
               type="password"
@@ -389,16 +500,16 @@ export function useVertexConnect({
             <Field label="Project ID">
               <input
                 className={INPUT_CLASS}
-                value={project}
-                readOnly={lockedSpec || busy}
+                value={canEditTarget ? project : projectId}
+                readOnly={!canEditTarget || busy}
                 onChange={(event) => setProject(event.target.value)}
               />
             </Field>
             <Field label="Location" hint="Defaults to global.">
               <input
                 className={INPUT_CLASS}
-                value={location}
-                readOnly={lockedSpec || busy}
+                value={canEditTarget ? location : region}
+                readOnly={!canEditTarget || busy}
                 onChange={(event) => setLocation(event.target.value)}
               />
             </Field>

@@ -1934,6 +1934,146 @@ test('Vertex changes credential type through the dedicated install route', async
   });
 });
 
+test.each(['vertex_credential', 'vertex_api_key'] as const)(
+  'edits the regional target without replacing the %s credential',
+  async (kind) => {
+    const existing = upstream({
+      kind,
+      vertex: {
+        credential_type:
+          kind === 'vertex_credential' ? 'authorized_user' : null,
+        express: false,
+        location: 'global',
+        project_id: 'old-project',
+        quota_project_id: null,
+      },
+    });
+    const path = `${UPSTREAMS}/${existing.id}`;
+    route = (call) =>
+      call.path === path && call.method === 'PUT'
+        ? {
+            status: 200,
+            body: {
+              ...existing,
+              spec_revision: 8,
+              vertex: {
+                ...existing.vertex,
+                project_id: 'new-project',
+                location: 'us-central1',
+              },
+            },
+          }
+        : { status: 404, body: {} };
+    const { dialog, onClose } = renderDialog({
+      mode: 'replace',
+      upstream: existing,
+    });
+    const project =
+      within(dialog).getByLabelText<HTMLInputElement>('Project ID');
+    const location =
+      within(dialog).getByLabelText<HTMLInputElement>('Location');
+    expect(project.readOnly).toBe(false);
+    expect(location.readOnly).toBe(false);
+    fireEvent.change(project, { target: { value: 'new-project' } });
+    fireEvent.change(location, { target: { value: 'us-central1' } });
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Save settings' }),
+    );
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+    const writes = calls.filter((call) => call.method !== 'GET');
+    expect(
+      writes.map(({ path, method, body, headers }) => [
+        path,
+        method,
+        body,
+        headers.get('if-match'),
+      ]),
+    ).toEqual([
+      [
+        path,
+        'PUT',
+        { project_id: 'new-project', location: 'us-central1' },
+        'W/"7"',
+      ],
+    ]);
+  },
+);
+
+test('a failed Vertex credential install leaves the saved target and retries only the credential', async () => {
+  const existing = upstream({
+    kind: 'vertex_credential',
+    vertex: {
+      credential_type: 'service_account',
+      express: false,
+      location: 'global',
+      project_id: 'fixture-project',
+      quota_project_id: null,
+    },
+  });
+  const updated = {
+    ...existing,
+    spec_revision: 8,
+    vertex: { ...existing.vertex, location: 'us-central1' },
+  };
+  const specPath = `${UPSTREAMS}/${existing.id}`;
+  const credentialPath = `${specPath}/google-credential`;
+  let installs = 0;
+  route = (call) => {
+    if (call.method === 'PUT' && call.path === specPath)
+      return { status: 200, body: updated };
+    if (call.method === 'PUT' && call.path === credentialPath) {
+      if (++installs === 1)
+        return { status: 422, body: { message: 'Credential rejected' } };
+      return { status: 200, body: { ...updated, spec_revision: 9 } };
+    }
+    return { status: 404, body: {} };
+  };
+  const { dialog, onClose } = renderDialog({
+    mode: 'replace',
+    upstream: existing,
+  });
+  fireEvent.change(within(dialog).getByLabelText('Location'), {
+    target: { value: 'us-central1' },
+  });
+  fireEvent.paste(within(dialog).getByLabelText('Paste credential JSON'), {
+    clipboardData: { getData: () => GOOGLE_CREDENTIAL_JSON },
+  });
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Save changes' }));
+  await within(dialog).findByText(
+    'Settings saved. The credential replacement could not be confirmed.',
+  );
+  expect(within(dialog).getByRole('alert').textContent).toContain(
+    'Credential rejected',
+  );
+  expect(onClose).not.toHaveBeenCalled();
+  fireEvent.click(
+    within(dialog).getByRole('button', { name: 'Save credential' }),
+  );
+  await vi.waitFor(() => expect(onClose).toHaveBeenCalledTimes(1));
+
+  const writes = calls.filter((call) => call.method === 'PUT');
+  expect(
+    writes.map(({ path, body, headers }) => [
+      path,
+      body,
+      headers.get('if-match'),
+    ]),
+  ).toEqual([
+    [specPath, { location: 'us-central1' }, 'W/"7"'],
+    ...[1, 2].map(() => [
+      credentialPath,
+      {
+        google_credential: GOOGLE_CREDENTIAL_JSON,
+        vertex_credential_type: 'authorized_user',
+      },
+      'W/"8"',
+    ]),
+  ]);
+});
+
 test('QA-WEB-8 rejects credential JSON in the Vertex API-key field', () => {
   const before = calls.length;
   const { dialog } = renderDialog({ mode: 'create' });

@@ -1766,6 +1766,7 @@ export function DetailView({
   const canEdit = can('upstreams:update');
   const canDelete = can('upstreams:delete');
   const canReplace = can('upstream_credentials:update');
+  const canEditVertexTarget = canEdit && upstream.vertex?.express === false;
   const canRecheck = can('upstreams:probe_stored');
   const { action } = Route.useSearch();
   const capabilities = capabilitiesOf(upstream.kind);
@@ -3502,8 +3503,7 @@ export function DetailView({
                 </span>
               }
               action={
-                !canReplace ||
-                vertexCredentialHealth === 'rejected' ? undefined : (
+                canReplace && vertexCredentialHealth !== 'rejected' ? (
                   <Button
                     size="sm"
                     iconLeft={<KeyRound />}
@@ -3513,7 +3513,11 @@ export function DetailView({
                       ? 'Replace credential'
                       : 'Install credential'}
                   </Button>
-                )
+                ) : !canReplace && canEditVertexTarget ? (
+                  <Button size="sm" onClick={() => setReplaceOpen(true)}>
+                    Edit target
+                  </Button>
+                ) : undefined
               }
             >
               <DetailFacts>
@@ -3562,7 +3566,9 @@ export function DetailView({
       {isSubscription ? null : (
         <UpstreamConnectDialog
           target={
-            canReplace && replaceOpen ? { mode: 'replace', upstream } : null
+            (canReplace || canEditVertexTarget) && replaceOpen
+              ? { mode: 'replace', upstream }
+              : null
           }
           onClose={() => setReplaceOpen(false)}
           onCreated={() => setReplaceOpen(false)}
