@@ -545,7 +545,65 @@ providers:
         maxTokens: 16384
 ```
 
-### OpenCode, xAI (`/xai/*`), SDKs, and `curl`
+### Codex CLI (`~/.codex/config.toml`)
+
+Codex runs a provider `auth` command itself, sends its output as `Authorization: Bearer`, re-runs it every `refresh_interval_ms`, and re-runs it once on HTTP 401 (including before it reconnects the Responses WebSocket). `args` are passed without a shell, so use `/bin/sh -c` to expand `$HOME`. Do not combine `auth` with `env_key` or `experimental_bearer_token`.
+
+```toml
+model_provider = "cclb"
+
+[model_providers.cclb]
+name = "OpenAI"
+base_url = "https://proxy.example.com/openai/backend-api/codex"
+model_catalog_url = "https://proxy.example.com/openai/backend-api/codex/models"
+wire_api = "responses"
+supports_websockets = true
+
+[model_providers.cclb.auth]
+command = "/bin/sh"
+args = ["-c", "cc-lb-auth token --config \"$HOME/.config/cc-lb-auth/config.toml\" --profile 'default'"]
+timeout_ms = 15000
+refresh_interval_ms = 60000
+
+[model_providers.cclb.http_headers]
+x-openai-actor-authorization = "cclb"
+```
+
+### Gemini CLI
+
+Gemini CLI has no credential-helper setting. It reads `GEMINI_API_KEY` once at startup, so mint a fresh token for each launch and restart sessions that outlive the rule's `token_ttl_secs`. Set `security.auth.selectedType` to `gemini-api-key` in `~/.gemini/settings.json`; headless runs fail with `Invalid auth method selected.` without it.
+
+```sh
+gemini() {
+  GOOGLE_GEMINI_BASE_URL='https://proxy.example.com/gemini' \
+  GEMINI_API_KEY="$(cc-lb-auth token --force-refresh --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')" \
+  command gemini "$@"
+}
+```
+
+### OpenCode 2.x
+
+OpenCode has no credential-helper setting either: `{env:...}` and `{file:...}` are substituted when the config loads, and the background service keeps that value. Point the providers at cc-lb in `~/.config/opencode/opencode.json` without an `apiKey`:
+
+```json
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "anthropic": { "settings": { "baseURL": "https://proxy.example.com/anthropic/v1" } },
+    "openai": { "settings": { "baseURL": "https://proxy.example.com/openai/v1" } },
+    "google": { "settings": { "baseURL": "https://proxy.example.com/gemini/v1beta" } },
+    "xai": { "settings": { "baseURL": "https://proxy.example.com/xai/v1" } }
+  }
+}
+```
+
+Then add a global plugin at `~/.config/opencode/plugins/cc-lb-auth/index.ts` whose `http.request` hook runs the helper for every model request. Admin Web `/connect` → **OpenCode** generates the plugin for the selected profile.
+
+### SDKs
+
+None of the official SDKs runs a shell command by itself, but each takes a callback that runs before every request. Wire `cc-lb-auth token` into it instead of reading a token once at startup: `api_key=<callable>` (OpenAI Python) or `apiKey: async () => ...` (OpenAI and Anthropic TypeScript), `credentials=` returning `AccessToken(token=..., expires_at=0)` (Anthropic Python), and a request hook that sets `x-goog-api-key` (Google Gen AI: `httpx_client` event hook in Python, `httpOptions.fetch` in TypeScript, with API version `v1beta`). Admin Web `/connect` → **SDK** generates both languages.
+
+### xAI (`/xai/*`) and `curl`
 
 Pass the short-lived token in `Authorization: Bearer $(cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile 'default')` (or configure `proxy_header` mode with a placeholder key). The same credential or `proxy_header` authenticates Anthropic (`/anthropic/v1/*` / `/v1/*`), OpenAI (`/openai/v1/*`), Gemini (`/gemini/v1beta/*`), and xAI (`/xai/v1/responses` HTTP+WS, `/xai/v1/chat/completions`, `/xai/v1/models`). Note that overriding oh-my-pi's built-in `xai-oauth` provider against `https://proxy.example.com/xai/v1` also requires `auth: "apiKey"` and `api: "openai-responses"`.
 
@@ -578,7 +636,7 @@ Steps:
 1. Ensure `cc-lb-auth` is installed and on `PATH` (download `install-auth.sh` / `install-auth.ps1` to a temporary file, or use `cargo install --git https://github.com/isac322/cc-lb.git cc-lb-auth-cli --locked` if no release attaches `cc-lb-auth-v*-SHA256SUMS.txt` yet), verify `--version`, and delete temporary installer files.
 2. Write the selected profile to `~/.config/cc-lb-auth/config.toml` (`chmod 600` on Unix; `$env:USERPROFILE\.config\cc-lb-auth\config.toml` + `CC_LB_AUTH_CONFIG` on Windows), refusing symlinks and preserving any existing `[profiles.*]`.
 3. If using `oidc`, run `cc-lb-auth login --config "$cfg" --profile <name>` (or `--device-code` if headless). Verify token exchange without printing any secret: run `cc-lb-auth token --config "$cfg" --profile <name> >/dev/null && cc-lb-auth status --config "$cfg" --profile <name>` (always put subcommand before flags; never pass `--format json` or echo raw tokens).
-4. Merge client configuration (`~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token --config <cfg> --profile <name>"` and `env.ANTHROPIC_BASE_URL`, or `~/.omp/agent/models.yml` with `api: "anthropic-messages"`, `models`, `apiKey: "!cc-lb-auth token --config <cfg> --profile <name>"`, and `authHeader: true`) without overwriting unrelated settings.
+4. Merge client configuration without overwriting unrelated settings, using each client's native credential helper so the short-lived token refreshes during a session: `~/.claude/settings.json` with `apiKeyHelper: "cc-lb-auth token --config <cfg> --profile <name>"` and `env.ANTHROPIC_BASE_URL`; `~/.codex/config.toml` with `[model_providers.<id>.auth]` running `/bin/sh -c "cc-lb-auth token ..."`; or `~/.omp/agent/models.yml` with `apiKey: "!cc-lb-auth token --config <cfg> --profile <name>"`. Gemini CLI has no helper, so launch it with a fresh `cc-lb-auth token --force-refresh` value.
 5. Report changed files and `cc-lb-auth status --config "$cfg" --profile <name>`.
 ```
 
