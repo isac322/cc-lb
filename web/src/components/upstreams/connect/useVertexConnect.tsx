@@ -240,13 +240,15 @@ export function useVertexConnect({
         });
         setSavedUpstream(upstream);
       } else if (targetChanged) {
-        // Install against the committed target and its returned revision.
+        // The install route checks the replacement against the saved target.
+        // Don't probe the old credential first when a replacement follows.
         upstream = await updateSpec.mutateAsync({
           id: upstream.id,
           spec_revision: upstream.spec_revision,
           body: {
             ...(projectChanged ? { project_id: projectId } : {}),
             ...(locationChanged ? { location: region } : {}),
+            skip_preflight: hasSecret || undefined,
           },
         });
         setSavedUpstream(upstream);
