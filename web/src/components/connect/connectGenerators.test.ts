@@ -5,6 +5,7 @@ import {
   buildConnectManualSnippets,
   buildProviderEndpointRows,
   type ConnectClientId,
+  type ConnectSnippet,
   validateStaticProxyOrigin,
 } from './connectGenerators';
 
@@ -55,6 +56,17 @@ const baseFederation = {
 };
 
 describe('connectGenerators', () => {
+  const fedInput = (client: ConnectClientId) => ({
+    authKind: 'federation' as const,
+    client,
+    proxyOrigin: 'https://proxy.example.com',
+    federation: baseFederation,
+  });
+  const snippetCode = (snippets: ConnectSnippet[], id: string) =>
+    snippets.find((s) => s.id === id)?.code ?? '';
+  const helper =
+    'cc-lb-auth token --config "$HOME/.config/cc-lb-auth/config.toml" --profile \'default\'';
+
   test('validateStaticProxyOrigin accepts LAN HTTP and HTTPS URLs and rejects unsafe inputs', () => {
     expect(
       validateStaticProxyOrigin(
@@ -182,6 +194,109 @@ describe('connectGenerators', () => {
     const claudeJson = claudeFedSnippets.find((s) => s.id === 'claude-json');
     expect(claudeJson?.code).toContain('cc-lb-auth token');
     expect(claudeJson?.code).toContain('https://proxy.example.com/anthropic');
+    expect(buildConnectAgentPrompt(fedInput('claude'))).toContain(
+      'Remove `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN`',
+    );
+  });
+
+  test('federated Codex uses the native provider auth command instead of an env key', () => {
+    const codexSnippets = buildConnectManualSnippets(fedInput('codex'));
+    const toml = snippetCode(codexSnippets, 'codex-toml');
+    expect(
+      codexSnippets.find((s) => s.id === 'codex-toml')?.subtitle,
+    ).toContain('remove env_key');
+    expect(toml).toContain('[model_providers.cclb.auth]');
+    expect(toml).toContain('command = "/bin/sh"');
+    expect(toml).toContain(`args = ["-c", ${JSON.stringify(helper)}]`);
+    expect(toml).toContain('refresh_interval_ms = 60000');
+    expect(toml).not.toContain('env_key');
+    expect(toml).not.toContain('CC_LB_PROXY_KEY');
+
+    const prompt = buildConnectAgentPrompt(fedInput('codex'));
+    expect(prompt).toContain('[model_providers.cclb.auth]');
+    expect(prompt).toContain('once on HTTP 401');
+  });
+
+  test('Gemini CLI reads a fresh launch-time token because it has no credential helper', () => {
+    const snippets = buildConnectManualSnippets(fedInput('gemini'));
+    expect(snippetCode(snippets, 'gemini-settings')).toContain(
+      '"selectedType": "gemini-api-key"',
+    );
+    const wrapper = snippetCode(snippets, 'gemini-env');
+    expect(wrapper).toContain('gemini() {');
+    expect(wrapper).toContain(
+      'GEMINI_API_KEY="$(cc-lb-auth token --force-refresh --config',
+    );
+    expect(wrapper).toContain('command gemini "$@"');
+    expect(wrapper).not.toContain('export GEMINI_API_KEY');
+
+    const prompt = buildConnectAgentPrompt(fedInput('gemini'));
+    expect(prompt).toContain('has no credential-helper setting');
+    expect(prompt).toContain("outlives the rule's token TTL (900s)");
+  });
+
+  test('federated OpenCode uses a request hook plugin and versioned provider base URLs', () => {
+    const snippets = buildConnectManualSnippets(fedInput('opencode'));
+    const config = JSON.parse(snippetCode(snippets, 'opencode-json'));
+    expect(config.providers).toEqual({
+      anthropic: {
+        settings: { baseURL: 'https://proxy.example.com/anthropic/v1' },
+      },
+      openai: { settings: { baseURL: 'https://proxy.example.com/openai/v1' } },
+      google: {
+        settings: { baseURL: 'https://proxy.example.com/gemini/v1beta' },
+      },
+      xai: { settings: { baseURL: 'https://proxy.example.com/xai/v1' } },
+    });
+    const plugin = snippetCode(snippets, 'opencode-plugin');
+    expect(plugin).toContain('ctx.session.hook("http.request"');
+    expect(plugin).toContain(
+      '["https://proxy.example.com/anthropic/", "x-api-key"]',
+    );
+    expect(plugin).toContain('event.request.url.startsWith(prefix)');
+    const defaultPortPlugin = snippetCode(
+      buildConnectManualSnippets({
+        ...fedInput('opencode'),
+        proxyOrigin: 'https://Proxy.Example.com:443',
+      }),
+      'opencode-plugin',
+    );
+    expect(defaultPortPlugin).toContain(
+      '["https://proxy.example.com/xai/", "authorization"]',
+    );
+    expect(plugin).toContain(`const HELPER = ${JSON.stringify(helper)}`);
+
+    const staticSnippets = buildConnectManualSnippets({
+      ...fedInput('opencode'),
+      authKind: 'static',
+    });
+    expect(staticSnippets.some((s) => s.id === 'opencode-plugin')).toBe(false);
+    expect(snippetCode(staticSnippets, 'opencode-json')).toContain(
+      '"apiKey": "{file:~/.config/cc-lb/proxy-key}"',
+    );
+  });
+
+  test('oh-my-pi Gemini override includes the v1beta path', () => {
+    const models = snippetCode(
+      buildConnectManualSnippets(fedInput('omp')),
+      'omp-models',
+    );
+    expect(models).toContain(
+      'baseUrl: "https://proxy.example.com/gemini/v1beta"',
+    );
+    expect(models).toContain(`apiKey: ${JSON.stringify(`!${helper}`)}`);
+  });
+
+  test('SDK snippets resolve the credential per request through SDK callbacks', () => {
+    const snippets = buildConnectManualSnippets(fedInput('sdk'));
+    const python = snippetCode(snippets, 'sdk-python');
+    expect(python).toContain(`HELPER = ${JSON.stringify(helper)}`);
+    expect(python).toContain('api_key=cc_lb_token');
+    expect(python).toContain('credentials=lambda *, force_refresh=False');
+    expect(python).toContain('api_version="v1beta"');
+    const typescript = snippetCode(snippets, 'sdk-typescript');
+    expect(typescript).toContain('apiKey: ccLbToken');
+    expect(typescript).toContain('apiVersion: "v1beta"');
   });
 
   test('proxy_header mode generates Zero-CLI prompts and manual snippets across clients', () => {
