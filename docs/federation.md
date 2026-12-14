@@ -597,7 +597,7 @@ OpenCode has no credential-helper setting either: `{env:...}` and `{file:...}` a
 }
 ```
 
-Then add a global plugin at `~/.config/opencode/plugins/cc-lb-auth/index.ts` whose `http.request` hook runs the helper for every model request. Admin Web `/connect` → **OpenCode** generates the plugin for the selected profile.
+Then add a global plugin at `~/.config/opencode/plugins/cc-lb-auth/index.ts` whose `http.request` hook runs the helper for every model request whose URL starts with a cc-lb provider route, so the token never goes to another destination. Admin Web `/connect` → **OpenCode** generates the plugin for the selected profile.
 
 ### SDKs
 

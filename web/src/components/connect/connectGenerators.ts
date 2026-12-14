@@ -341,7 +341,7 @@ function buildClientSetup(
             title: '~/.claude/settings.json',
             subtitle: isProxyHeader
               ? 'Merge without overwriting unrelated settings. Placeholder key; the proxy injects identity.'
-              : 'Merge without overwriting unrelated settings. Claude Code runs apiKeyHelper itself and re-runs it on expiry or 401.',
+              : 'Merge without overwriting unrelated settings, and remove ANTHROPIC_API_KEY / ANTHROPIC_AUTH_TOKEN from env and shell rc files (either disables apiKeyHelper). Claude Code re-runs the helper on expiry or 401.',
             lang: 'json',
             code: JSON.stringify(
               isProxyHeader
@@ -381,7 +381,7 @@ function buildClientSetup(
             title: '~/.codex/config.toml',
             subtitle: isProxyHeader
               ? `Codex provider block (${codexBackendUrl}) with the placeholder key.`
-              : `Codex provider block (${codexBackendUrl}). Codex runs the auth command itself and re-runs it on a timer or 401.`,
+              : 'Replace any existing [model_providers.cclb] block: remove env_key, experimental_bearer_token, and the CC_LB_PROXY_KEY export, because Codex refuses to start when they are combined with auth. Codex re-runs the auth command on a timer and on 401.',
             lang: 'toml',
             code: [
               'model_provider = "cclb"',
@@ -580,6 +580,11 @@ function buildClientSetup(
             : isProxyHeader
               ? 'Use the placeholder key `warp`; the IAP / WARP proxy injects the identity header.'
               : 'The `{file:...}` reference reads the stored key when the config loads, so the key never lands in the file.',
+          ...(usePlugin
+            ? []
+            : [
+                'If `~/.config/opencode/plugins/cc-lb-auth/` exists from an earlier federation setup, delete it; it would replace this key with a federated token.',
+              ]),
         ],
         artifacts: [
           {
@@ -587,7 +592,7 @@ function buildClientSetup(
             title: '~/.config/opencode/opencode.json',
             subtitle: usePlugin
               ? 'Provider base URLs only; the plugin supplies credentials.'
-              : 'Provider base URLs and key reference (OpenCode 2.x).',
+              : 'Provider base URLs and key reference (OpenCode 2.x). Delete ~/.config/opencode/plugins/cc-lb-auth/ if an earlier federation setup created it.',
             lang: 'json',
             code: config,
           },
@@ -597,7 +602,7 @@ function buildClientSetup(
                   id: 'opencode-plugin',
                   title: '~/.config/opencode/plugins/cc-lb-auth/index.ts',
                   subtitle:
-                    'Loaded automatically from the global plugins directory; runs the helper for every model request.',
+                    'Loaded automatically from the global plugins directory. Runs the helper for every model request to this cc-lb origin and never attaches the token to other destinations.',
                   lang: 'ts' as const,
                   code: [
                     'import { execFile } from "node:child_process"',
@@ -605,13 +610,14 @@ function buildClientSetup(
                     '',
                     'const run = promisify(execFile)',
                     `const HELPER = ${JSON.stringify(cred.helperCmd)}`,
-                    'const HEADERS: Record<string, string> = {',
-                    '  anthropic: "x-api-key",',
-                    '  openai: "authorization",',
-                    '  google: "x-goog-api-key",',
-                    '  xai: "authorization",',
-                    '}',
-                    'type HttpRequestEvent = { model: { providerID: string }; request: { headers: Headers } }',
+                    '// Only requests to these cc-lb routes get the token, whatever the provider ID.',
+                    'const ROUTES: [prefix: string, header: string][] = [',
+                    `  [${JSON.stringify(`${anthropicUrl}/`)}, "x-api-key"],`,
+                    `  [${JSON.stringify(`${origin}/openai/`)}, "authorization"],`,
+                    `  [${JSON.stringify(`${geminiUrl}/`)}, "x-goog-api-key"],`,
+                    `  [${JSON.stringify(`${origin}/xai/`)}, "authorization"],`,
+                    ']',
+                    'type HttpRequestEvent = { request: { url: string; headers: Headers } }',
                     'type PluginContext = {',
                     '  session: { hook(name: "http.request", fn: (event: HttpRequestEvent) => Promise<void>): Promise<unknown> }',
                     '}',
@@ -620,7 +626,7 @@ function buildClientSetup(
                     '  id: "cc-lb-auth",',
                     '  async setup(ctx: PluginContext) {',
                     '    await ctx.session.hook("http.request", async (event) => {',
-                    '      const header = HEADERS[event.model.providerID]',
+                    '      const header = ROUTES.find(([prefix]) => event.request.url.startsWith(prefix))?.[1]',
                     '      if (!header) return',
                     '      const token = (await run("/bin/sh", ["-c", HELPER], { timeout: 15_000 })).stdout.trim()',
                     '      event.request.headers.set(header, header === "authorization" ? `Bearer ${token}` : token)',
@@ -664,14 +670,18 @@ function buildClientSetup(
             {
               id: 'sdk-env',
               title: 'Project .env',
-              subtitle: 'Placeholder keys; the proxy injects identity.',
+              subtitle:
+                'Placeholder keys; the proxy injects identity. The OpenAI SDK has no xAI base URL variable, so pass the xAI base URL in code.',
               lang: 'sh',
               code: [
                 `ANTHROPIC_BASE_URL=${anthropicUrl}`,
                 'ANTHROPIC_API_KEY=warp',
                 `OPENAI_BASE_URL=${openaiV1Url}`,
                 'OPENAI_API_KEY=warp',
+                `GOOGLE_GEMINI_BASE_URL=${geminiUrl}`,
+                'GOOGLE_GENAI_API_VERSION=v1beta',
                 'GEMINI_API_KEY=warp',
+                `# xAI: OpenAI(base_url="${xaiUrl}", api_key="warp")`,
                 'XAI_API_KEY=warp',
               ].join('\n'),
             },

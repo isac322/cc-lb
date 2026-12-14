@@ -200,10 +200,11 @@ describe('connectGenerators', () => {
   });
 
   test('federated Codex uses the native provider auth command instead of an env key', () => {
-    const toml = snippetCode(
-      buildConnectManualSnippets(fedInput('codex')),
-      'codex-toml',
-    );
+    const codexSnippets = buildConnectManualSnippets(fedInput('codex'));
+    const toml = snippetCode(codexSnippets, 'codex-toml');
+    expect(
+      codexSnippets.find((s) => s.id === 'codex-toml')?.subtitle,
+    ).toContain('remove env_key');
     expect(toml).toContain('[model_providers.cclb.auth]');
     expect(toml).toContain('command = "/bin/sh"');
     expect(toml).toContain(`args = ["-c", ${JSON.stringify(helper)}]`);
@@ -249,6 +250,10 @@ describe('connectGenerators', () => {
     });
     const plugin = snippetCode(snippets, 'opencode-plugin');
     expect(plugin).toContain('ctx.session.hook("http.request"');
+    expect(plugin).toContain(
+      '["https://proxy.example.com/anthropic/", "x-api-key"]',
+    );
+    expect(plugin).toContain('event.request.url.startsWith(prefix)');
     expect(plugin).toContain(`const HELPER = ${JSON.stringify(helper)}`);
 
     const staticSnippets = buildConnectManualSnippets({
