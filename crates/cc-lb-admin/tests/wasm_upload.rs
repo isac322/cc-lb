@@ -724,7 +724,9 @@ async fn build_admin_state(
         limit_reset_usage_refresh: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&cc_lb_config::Config::default()),
         dynamic_view_rebinder: None,
-        config: Arc::new(cc_lb_config::Config::default()),
+        config: Arc::new(admin_test_common::with_default_admin_profile(
+            cc_lb_config::Config::default(),
+        )),
         scheduler: None,
         admin_auth: crate::admin_test_common::static_token_auth("test-token"),
         start_time: std::time::Instant::now(),

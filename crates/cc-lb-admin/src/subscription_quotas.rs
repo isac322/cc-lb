@@ -6,7 +6,7 @@ mod series;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::{
-    Json, Router,
+    Json,
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
 
-use crate::AdminState;
+use crate::{AdminState, rbac::routes::ProtectedRouter};
 use series::list_subscription_quota_series;
 
 const DEFAULT_SERIES_BUCKET_SECS: u64 = 300;
@@ -48,8 +48,8 @@ const RESET_DROP_THRESHOLD: f64 = 0.5;
 const GAP_MARKER_MULTIPLIER: u64 = 2;
 const POOL_HISTORY_GAP_SLACK_SECS: i64 = 300;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route("/admin/v1/subscription-quotas/latest", get(handle_latest))
         .route("/admin/v1/subscription-quotas/series", get(handle_series))
         .route(

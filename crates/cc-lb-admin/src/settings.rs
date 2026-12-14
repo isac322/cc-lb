@@ -36,8 +36,8 @@ pub enum SettingsError {
     FileNotWritable(String),
     #[error("config path is not configured")]
     ConfigPathMissing,
-    #[error("saving would remove or change the active admin authentication provider")]
-    SelfLockoutConfirmationRequired,
+    #[error("{0} is deployment-owned and cannot be changed in the config editor")]
+    DeploymentOwned(&'static str),
     #[error("configuration validation failed")]
     Validation(Box<ConfigValidationReport>),
     #[error("config I/O failed: {0}")]
@@ -154,8 +154,6 @@ pub struct SaveConfigFileRequest {
     pub storage_url_replacement: Option<String>,
     #[serde(default)]
     pub storage_listener_url_replacement: Option<String>,
-    #[serde(default)]
-    pub confirm_self_lockout: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -339,7 +337,6 @@ impl WrittenConfigFile {
 
 pub async fn write_config_file(
     state: &AdminState,
-    active_provider_id: &str,
     request: SaveConfigFileRequest,
 ) -> Result<WrittenConfigFile, SettingsError> {
     let storage = state
@@ -388,14 +385,9 @@ pub async fn write_config_file(
     if !report_is_valid(&materialized.report) {
         return Err(SettingsError::Validation(Box::new(materialized.report)));
     }
-    if !request.confirm_self_lockout
-        && active_provider_changed(
-            before.bytes.as_deref(),
-            &materialized.file_json,
-            active_provider_id,
-        )?
-    {
-        return Err(SettingsError::SelfLockoutConfirmationRequired);
+    let before_file = partial_file_json(snapshot_text(&before)?)?;
+    if let Some(field) = changed_deployment_field(&before_file, &materialized.file_json) {
+        return Err(SettingsError::DeploymentOwned(field));
     }
 
     let fingerprint = fingerprint_bytes(&materialized.bytes);
@@ -1399,28 +1391,44 @@ fn atomic_replace(
     result
 }
 
-fn active_provider_changed(
-    current_bytes: Option<&[u8]>,
-    next: &Value,
-    active_provider_id: &str,
-) -> Result<bool, SettingsError> {
-    let Some(current_bytes) = current_bytes else {
-        return Ok(false);
-    };
-    let current_toml = std::str::from_utf8(current_bytes).map_err(|error| {
-        SettingsError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, error))
-    })?;
-    let current = partial_file_json(Some(current_toml))?;
-    let before = admin_auth_provider(&current, active_provider_id);
-    let after = admin_auth_provider(next, active_provider_id);
-    Ok(before.is_some() && before != after)
+fn changed_deployment_field(before: &Value, after: &Value) -> Option<&'static str> {
+    // Compare file values before applying environment overrides. Treat an
+    // omitted field and its explicit default alike on new/full-file saves.
+    if admin_auth_source(before) != admin_auth_source(after) {
+        return Some("admin.auth");
+    }
+    let default_admin_addr = Config::default().listener.admin_addr.to_string();
+    [
+        ("listener.admin_addr", Some(default_admin_addr.as_str())),
+        ("storage.kind", Some("sqlite")),
+        ("storage.path", Some(DEFAULT_SQLITE_PATH)),
+        ("storage.url", None),
+        ("storage.pool.listener_url", None),
+    ]
+    .into_iter()
+    .find_map(|(field, default)| {
+        let old = value_at_path(before, field);
+        let new = value_at_path(after, field);
+        let explicit_default = default.is_some()
+            && match (old, new) {
+                (Some(value), None) | (None, Some(value)) => value.as_str() == default,
+                _ => false,
+            };
+        (old != new && !explicit_default).then_some(field)
+    })
 }
 
-fn admin_auth_provider<'a>(config: &'a Value, provider_id: &str) -> Option<&'a Value> {
-    value_at_path(config, "admin.auth.providers")?
-        .as_array()?
-        .iter()
-        .find(|provider| provider.get("id").and_then(Value::as_str) == Some(provider_id))
+fn admin_auth_source(config: &Value) -> Option<&Value> {
+    value_at_path(config, "admin.auth").filter(|auth| {
+        !auth.as_object().is_some_and(|fields| {
+            fields.is_empty()
+                || (fields.len() == 1
+                    && fields
+                        .get("providers")
+                        .and_then(Value::as_array)
+                        .is_some_and(Vec::is_empty))
+        })
+    })
 }
 
 fn history_item(entry: HistoryEntry) -> ConfigHistoryItem {
@@ -1433,6 +1441,24 @@ fn history_item(entry: HistoryEntry) -> ConfigHistoryItem {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deployment_guard_compares_materialized_db_targets_not_pool_size() {
+        let before = json!({"storage":{"kind":"postgres","url":"postgres://db/policy","pool":{"listener_url":"postgres://listener/policy","max_connections":4}}});
+        let mut after = before.clone();
+        after["storage"]["pool"]["max_connections"] = json!(8);
+        assert_eq!(changed_deployment_field(&before, &after), None);
+        after["storage"]["url"] = json!("postgres://db/other");
+        assert_eq!(
+            changed_deployment_field(&before, &after),
+            Some("storage.url")
+        );
+        after["storage"]["url"] = before["storage"]["url"].clone();
+        after["storage"]["pool"]["listener_url"] = json!("postgres://listener/other");
+        assert_eq!(
+            changed_deployment_field(&before, &after),
+            Some("storage.pool.listener_url")
+        );
+    }
 
     #[test]
     fn split_read_only_file_snapshot_skips_write_probe() {

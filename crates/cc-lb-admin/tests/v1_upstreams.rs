@@ -90,7 +90,7 @@ fn test_state(storage: Arc<Storage>) -> AdminState {
         lifecycle: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
         dynamic_view_rebinder: None,
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         scheduler: None,
         admin_auth: crate::admin_test_common::static_token_auth("test-token"),
         lazy_refresher: None,

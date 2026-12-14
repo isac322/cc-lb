@@ -134,7 +134,7 @@ impl Harness {
             warmup_window_verifier: None,
             limit_reset_usage_refresh: None,
             dynamic_view: holder.clone(),
-            config: Arc::new(config),
+            config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
             dynamic_view_rebinder: Some(rebinder.clone()),
             scheduler: None,
             admin_auth: admin_test_common::static_token_auth("test-token"),
@@ -513,6 +513,7 @@ async fn postgres() -> Option<Pg> {
     let pool = isolated.pool(8).await.expect("postgres pool");
     let storage = PostgresStorage::new(pool, Arc::new(cc_lb_clock::SystemClock));
     storage.initialize().await.expect("postgres migrations");
+    crate::admin_test_common::seed_default_admin_policy(&storage, 0).await;
     Some(Pg {
         isolated,
         storage: Arc::new(storage),

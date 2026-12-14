@@ -1,5 +1,5 @@
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
@@ -22,13 +22,14 @@ use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route(
             "/admin/v1/principals",
             post(create_principal).get(list_principals),
@@ -760,7 +761,7 @@ fn if_match_revision(headers: &HeaderMap) -> Option<u64> {
     parse_revision(value)
 }
 
-fn parse_revision(value: &str) -> Option<u64> {
+pub(crate) fn parse_revision(value: &str) -> Option<u64> {
     let trimmed = value.trim();
     if let Some(inner) = trimmed
         .strip_prefix("W/\"")

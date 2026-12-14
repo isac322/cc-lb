@@ -6,7 +6,7 @@ use async_trait::async_trait;
 use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header};
 use axum::{Router, body::Body};
 use cc_lb_clock::{ClockHandle, SystemClock};
-use cc_lb_config::Config;
+use cc_lb_config::{AdminAuthConfig, AdminAuthProviderConfig, Config, DEFAULT_ADMIN_TOKEN_ENV};
 use cc_lb_control::api_keys::principal_view::PrincipalView;
 use cc_lb_control::{DynamicViewBuilder, DynamicViewHolder, UpstreamStatusSnapshot};
 use cc_lb_domain::Upstream;
@@ -19,6 +19,27 @@ use tower::ServiceExt;
 
 fn system_clock() -> ClockHandle {
     Arc::new(SystemClock)
+}
+
+pub fn static_token_config() -> AdminAuthProviderConfig {
+    AdminAuthProviderConfig::StaticToken {
+        id: "test-static-token".to_owned(),
+        token_env: DEFAULT_ADMIN_TOKEN_ENV.to_owned(),
+    }
+}
+
+pub fn with_default_admin_profile(mut config: Config) -> Config {
+    if config.admin.auth.providers.is_empty() {
+        config.admin.auth.providers.push(static_token_config());
+    }
+    config
+}
+
+pub async fn seed_default_admin_policy(storage: &dyn cc_lb_storage_api::Storage, now: u64) {
+    let config = with_default_admin_profile(Config::default());
+    cc_lb_admin::rbac::reconcile_startup(storage, &config.admin.auth, now)
+        .await
+        .expect("initialize test admin policy");
 }
 
 pub fn key_store(storage: Arc<SqliteStorage>) -> Arc<cc_lb_control::api_keys::key_store::KeyStore> {
@@ -152,9 +173,38 @@ pub async fn spawn_admin_server_with_clock_and_auth(
     clock: ClockHandle,
     admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
 ) -> SpawnedAdminServer {
+    spawn_admin_server_with_profile_and_clock(
+        clock,
+        admin_auth,
+        with_default_admin_profile(Config::default()).admin.auth,
+    )
+    .await
+}
+
+pub async fn spawn_admin_server_with_profile(
+    admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
+    profile: AdminAuthConfig,
+) -> SpawnedAdminServer {
+    spawn_admin_server_with_profile_and_clock(system_clock(), admin_auth, profile).await
+}
+
+async fn spawn_admin_server_with_profile_and_clock(
+    clock: ClockHandle,
+    admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
+    profile: AdminAuthConfig,
+) -> SpawnedAdminServer {
     let dir = tempfile::tempdir().expect("temp admin server dir");
-    let storage = sqlite_storage_with_clock(dir.path(), "admin.sqlite", clock.clone()).await;
-    let config = Config::default();
+    let storage =
+        Arc::new(templated_sqlite_storage(&dir.path().join("admin.sqlite"), clock.clone()).await);
+    let mut config = Config::default();
+    config.admin.auth = profile;
+    cc_lb_admin::rbac::reconcile_startup(
+        storage.as_ref(),
+        &config.admin.auth,
+        cc_lb_clock::unix_secs(clock.now()),
+    )
+    .await
+    .expect("initialize test admin policy");
     let dynamic_view = dynamic_view_holder(&config);
     let state = cc_lb_admin::AdminState {
         config_path: None,
@@ -285,7 +335,10 @@ pub async fn sqlite_storage_with_clock(
     filename: &str,
     clock: ClockHandle,
 ) -> Arc<SqliteStorage> {
-    Arc::new(templated_sqlite_storage(&dir.join(filename), clock).await)
+    let now = cc_lb_clock::unix_secs(clock.now());
+    let storage = Arc::new(templated_sqlite_storage(&dir.join(filename), clock).await);
+    seed_default_admin_policy(storage.as_ref(), now).await;
+    storage
 }
 
 impl AdminClient {
@@ -296,10 +349,33 @@ impl AdminClient {
         body: Option<serde_json::Value>,
         headers: &[(&str, &str)],
     ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        self.request(method, uri, body, headers, true).await
+    }
+
+    pub async fn json_without_bearer(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
+        self.request(method, uri, body, headers, false).await
+    }
+
+    async fn request(
+        &self,
+        method: &str,
+        uri: &str,
+        body: Option<serde_json::Value>,
+        headers: &[(&str, &str)],
+        with_bearer: bool,
+    ) -> (StatusCode, HeaderMap, serde_json::Value) {
         let mut builder = Request::builder()
             .method(Method::from_bytes(method.as_bytes()).expect("valid method"))
-            .uri(uri)
-            .header(header::AUTHORIZATION, format!("Bearer {}", self.token));
+            .uri(uri);
+        if with_bearer {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {}", self.token));
+        }
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }

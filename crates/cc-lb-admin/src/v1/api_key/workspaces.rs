@@ -1,9 +1,8 @@
 //! `GET /admin/v1/upstreams/{id}/workspaces`: lists the workspaces the stored
-//! key's org exposes (plan §1.10, S3b). It reads a secret-backed resource, so
-//! the handler also authorizes `SensitiveRead` (D-AUTH04).
+//! key's organization exposes.
 
 use axum::{
-    Extension, Json,
+    Json,
     extract::{Path, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -13,14 +12,10 @@ use cc_lb_control::anthropic_api_key::{
 };
 use cc_lb_storage_api::RemediationCode;
 use serde::Serialize;
-use serde_json::json;
 
 use super::recheck::{load_api_key_upstream, stored_api_key};
+use crate::AdminState;
 use crate::v1::upstreams::{UpstreamError, storage, upstream_base_url};
-use crate::{
-    AdminState,
-    auth::{AdminAction, AdminIdentity, authorize},
-};
 
 #[derive(Debug, Serialize)]
 struct UpstreamWorkspacesResponse {
@@ -29,12 +24,8 @@ struct UpstreamWorkspacesResponse {
 
 pub(crate) async fn list_upstream_workspaces(
     State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
     Path(id): Path<String>,
 ) -> Result<Response, UpstreamError> {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return Ok((StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response());
-    }
     let storage = storage(&state)?;
     let record = load_api_key_upstream(storage, &id).await?;
     let base_url = upstream_base_url(&record)?;

@@ -70,6 +70,8 @@ mod principal_post_commit;
 mod principals_cache_keepalive_roundtrip;
 #[path = "principals_openai_oauth_compat_roundtrip.rs"]
 mod principals_openai_oauth_compat_roundtrip;
+#[path = "rbac_http.rs"]
+mod rbac_http;
 #[path = "reorder_rebalance_revalidates_slot.rs"]
 mod reorder_rebalance_revalidates_slot;
 #[path = "snapshot_audit_query.rs"]

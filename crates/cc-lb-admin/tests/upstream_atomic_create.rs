@@ -81,6 +81,7 @@ impl Backend {
         let pool = isolated.pool(8).await.expect("postgres pool");
         let storage = PostgresStorage::new(pool, test_clock());
         storage.initialize().await.expect("postgres migrations");
+        crate::admin_test_common::seed_default_admin_policy(&storage, 0).await;
         Some(Self::Postgres {
             isolated: Box::new(isolated),
             storage: Arc::new(storage),
@@ -184,7 +185,7 @@ async fn admin_app(storage: Arc<dyn DynStorage>) -> axum::Router {
         limit_reset_usage_refresh: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
         dynamic_view_rebinder: None,
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         scheduler: None,
         admin_auth: admin_test_common::static_token_auth("test-token"),
         start_time: std::time::Instant::now(),

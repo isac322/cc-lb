@@ -1,5 +1,5 @@
 use axum::{
-    Extension, Router,
+    Extension,
     extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
@@ -11,12 +11,13 @@ use serde_json::json;
 use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
-    auth::{AdminAction, AdminIdentity, authorize},
+    auth::AdminIdentity,
     events::{EventsError, fetch_request_event_detail},
+    rbac::routes::ProtectedRouter,
 };
 
-pub fn router() -> Router<AdminState> {
-    Router::new().route("/admin/v1/events/detail", get(handle_event_detail))
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new().route("/admin/v1/events/detail", get(handle_event_detail))
 }
 
 #[derive(Debug, Deserialize)]
@@ -29,10 +30,6 @@ async fn handle_event_detail(
     Extension(identity): Extension<AdminIdentity>,
     Query(query): Query<EventDetailQuery>,
 ) -> Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return forbidden();
-    }
-
     let Some(storage) = state.storage.as_ref() else {
         return service_unavailable();
     };
@@ -66,14 +63,6 @@ async fn handle_event_detail(
         }
         Err(_) => internal_error(),
     }
-}
-
-fn forbidden() -> Response {
-    (
-        StatusCode::FORBIDDEN,
-        axum::Json(json!({ "error": "forbidden" })),
-    )
-        .into_response()
 }
 
 fn audit_write_failed() -> Response {

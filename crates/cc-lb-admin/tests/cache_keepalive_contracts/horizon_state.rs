@@ -80,6 +80,7 @@ async fn selected_horizon_state_matrix_postgres() {
             .initialize()
             .await
             .expect("initialize PostgreSQL storage");
+        crate::admin_test_common::seed_default_admin_policy(storage.as_ref(), NOW_UNIX_SECS).await;
         let mut state = test_state_with_clock(Config::default(), None, clock);
         state.storage = Some(storage.clone());
         let (status, _, principal, _) = authed_json(

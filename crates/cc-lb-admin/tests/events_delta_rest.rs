@@ -329,8 +329,11 @@ async fn event_detail_query_transport_preserves_full_id_and_audit() {
         .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 100, false)
         .await
         .unwrap();
-    assert_eq!(entries.len(), 1);
-    let entry = &entries[0];
+    let mut request_entries = entries
+        .iter()
+        .filter(|entry| entry.admin_action.as_deref() != Some("rbac_policy_seed"));
+    let entry = request_entries.next().expect("detail-read audit");
+    assert!(request_entries.next().is_none());
     assert_eq!(
         entry.admin_action.as_deref(),
         Some("request_event_detail_read")
@@ -428,7 +431,8 @@ async fn event_detail_query_transport_rejects_missing_or_duplicate_id() {
             .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 100, false)
             .await
             .unwrap()
-            .is_empty()
+            .iter()
+            .all(|entry| entry.admin_action.as_deref() == Some("rbac_policy_seed"))
     );
 }
 
@@ -488,20 +492,31 @@ async fn event_detail_query_transport_preserves_empty_extra_and_fallback_boundar
         "/admin/v1/unknown-event-detail",
     ] {
         let (status, _, bytes) = authed_bytes(admin.clone(), "GET", uri, None).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}");
-        assert!(
-            bytes.is_empty(),
-            "unmatched route must retain its empty body: {uri}"
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["error"],
+            "forbidden",
+            "{uri}"
         );
     }
-    let entries = storage
+    let mut entries = storage
         .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 100, false)
         .await
         .unwrap();
+    entries.retain(|entry| {
+        !matches!(
+            entry.admin_action.as_deref(),
+            Some("rbac_policy_seed" | "authz_denied")
+        )
+    });
     assert_eq!(
         entries.len(),
         1,
-        "only the successful detail read is audited"
+        "only the successful detail read reaches the handler audit"
+    );
+    assert_eq!(
+        entries[0].admin_action.as_deref(),
+        Some("request_event_detail_read")
     );
 }
 

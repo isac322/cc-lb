@@ -1,7 +1,7 @@
 use std::{io, sync::Arc};
 
 use axum::{
-    Json, Router,
+    Json,
     extract::{Extension, Path, Query, State},
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::IntoResponse,
@@ -29,13 +29,14 @@ use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 1000;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route("/admin/v1/plugins/registry", get(list_registry))
         .route(
             "/admin/v1/plugins/registry/{id}/references",

@@ -12,6 +12,10 @@ use super::{AdminActorKind, AdminAuthProvider, AdminIdentity, ProviderOutcome};
 
 const CLOCK_SKEW_LEEWAY_SECS: u64 = 60;
 
+pub(crate) fn configured_issuer(issuer: &str) -> &str {
+    issuer.trim_end_matches('/')
+}
+
 pub(crate) struct CloudflareAccessProvider {
     id: String,
     header: HeaderName,
@@ -27,7 +31,7 @@ impl CloudflareAccessProvider {
         issuer: String,
         audiences: Vec<String>,
     ) -> Result<Self, ()> {
-        let issuer = issuer.trim_end_matches('/').to_owned();
+        let issuer = configured_issuer(&issuer).to_owned();
         let jwks_url = format!("{issuer}/cdn-cgi/access/certs");
         Ok(Self {
             id,

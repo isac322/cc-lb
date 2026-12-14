@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use axum::{
-    Extension, Json, Router, extract::State, http::StatusCode, response::IntoResponse, routing::get,
+    Extension, Json, extract::State, http::StatusCode, response::IntoResponse, routing::get,
 };
 use cc_lb_control::ApplyStatus;
 use cc_lb_domain::ReplicaIdentity;
@@ -17,14 +17,15 @@ use serde_json::{Value, json};
 use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
-    auth::{AdminAction, AdminIdentity, authorize},
+    auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const STORE_PAGE_LIMIT: usize = 1000;
 const EXPORT_SCHEMA_VERSION: u64 = 1;
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route("/admin/v1/status", get(status))
         .route("/admin/v1/export", get(export))
 }
@@ -131,10 +132,6 @@ async fn export(
     State(state): State<AdminState>,
     Extension(identity): Extension<AdminIdentity>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
-    }
-
     match build_export(&state, cc_lb_clock::unix_secs(state.clock.now())).await {
         Ok(response) => {
             let action = "config_export";

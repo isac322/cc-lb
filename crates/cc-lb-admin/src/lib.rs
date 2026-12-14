@@ -8,6 +8,7 @@ pub mod events_detail_route;
 pub mod events_routes;
 mod oauth_pkce;
 pub mod ports;
+pub mod rbac;
 mod response_cache;
 pub mod routes;
 pub mod settings;

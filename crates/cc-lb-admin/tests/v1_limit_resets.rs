@@ -1590,7 +1590,7 @@ fn refresh_test_router(
         warmup_window_verifier: None,
         limit_reset_usage_refresh: Some(refresh),
         dynamic_view: server.dynamic_view.clone(),
-        config: std::sync::Arc::new(config),
+        config: std::sync::Arc::new(admin_test_common::with_default_admin_profile(config)),
         dynamic_view_rebinder: None,
         scheduler: None,
         admin_auth: admin_test_common::static_token_auth("test-token"),

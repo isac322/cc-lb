@@ -1,7 +1,7 @@
 use std::future::Future;
 
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, Query, State},
     http::StatusCode,
     response::IntoResponse,
@@ -15,13 +15,10 @@ use serde_json::json;
 
 use super::post_commit::{PostCommitAborted, complete_after_commit};
 use crate::audit::{AdminAuditEvent, record_admin_audit};
-use crate::{
-    AdminState,
-    auth::{AdminAction, AdminIdentity, authorize},
-};
+use crate::{AdminState, auth::AdminIdentity, rbac::routes::ProtectedRouter};
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route(
             "/admin/v1/principals/{id}/keys",
             get(list_keys).post(issue_key),
@@ -225,9 +222,6 @@ async fn list_keys(
     Path(id): Path<String>,
     Query(query): Query<ListKeysQuery>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response();
-    }
     let Some(key_store) = state.key_store.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

@@ -50,7 +50,7 @@ use super::upstreams::{
 use crate::{
     AdminState, LimitResetUsageRefresh,
     audit::{AdminAuditEvent, record_admin_audit},
-    auth::{AdminAction, AdminIdentity, authorize},
+    auth::AdminIdentity,
 };
 
 #[derive(Debug, Serialize)]
@@ -227,16 +227,8 @@ impl LimitResetHistoryItem {
 pub(crate) async fn get_upstream_limit_reset_history(
     State(state): State<AdminState>,
     Path(upstream_id): Path<Uuid>,
-    Extension(identity): Extension<AdminIdentity>,
     Query(query): Query<LimitResetHistoryQuery>,
 ) -> Result<Response, UpstreamError> {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return Ok((
-            axum::http::StatusCode::FORBIDDEN,
-            Json(json!({ "error": "forbidden" })),
-        )
-            .into_response());
-    }
     let limit = query.limit.unwrap_or(100);
     if !(1..=1_000).contains(&limit) {
         return Err(UpstreamError::BadRequest {

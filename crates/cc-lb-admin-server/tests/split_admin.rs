@@ -22,6 +22,63 @@ mod sqlite_tests {
 
     const TEST_TOKEN_ENV: &str = "CC_LB_TEST_SPLIT_ADMIN_TOKEN";
     const TEST_TOKEN: &str = "split-admin-test-secret-token";
+    #[tokio::test]
+    async fn m_fp_split_startup_rejects_a_profile_that_differs_from_the_database() {
+        use cc_lb_storage_api::RbacStore;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let sqlite_path = dir.path().join("storage.sqlite");
+        let clock: ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let storage = Arc::new(
+            cc_lb_storage_sqlite::open_sqlite(
+                &format!("sqlite://{}", sqlite_path.display()),
+                clock.clone(),
+            )
+            .await
+            .unwrap(),
+        );
+        storage.initialize().await.unwrap();
+        let mut config = Config {
+            storage: StorageConfig::Sqlite { path: sqlite_path },
+            ..Config::default()
+        };
+        config.runtime.data_dir = Some(dir.path().to_path_buf());
+        let provider = |audience: &str| AdminAuthProviderConfig::CloudflareAccess {
+            id: "fixture".to_owned(),
+            team_domain: "https://fixture.cloudflareaccess.com".to_owned(),
+            audiences: vec![audience.to_owned()],
+            header: "cf-access-jwt-assertion".to_owned(),
+        };
+        config.admin.auth.providers = vec![provider("original")];
+        let aead = Arc::new(AeadService::from_master_key([0; 32]));
+        let _ready = build_admin_app_with_storage(
+            config.clone(),
+            None,
+            storage.clone(),
+            storage.clone(),
+            aead.clone(),
+            clock.clone(),
+        )
+        .await
+        .unwrap();
+        let settings = storage.rbac_snapshot().await.unwrap().settings;
+        config.admin.auth.providers = vec![provider("different")];
+        let error = build_admin_app_with_storage(
+            config,
+            None,
+            storage.clone(),
+            storage.clone(),
+            aead,
+            clock,
+        )
+        .await
+        .err()
+        .expect("mismatched fingerprint cannot build an admin app")
+        .to_string();
+        assert!(error.contains(settings.admission_profile_fingerprint.as_deref().unwrap()));
+        assert!(error.contains(&format!("settings etag {}", settings.etag)));
+        assert_eq!(storage.rbac_snapshot().await.unwrap().settings, settings);
+    }
 
     #[tokio::test]
     async fn split_admin_serves_db_status_blocks_save_allows_download_and_omits_proxy_routes() {
@@ -1619,7 +1676,7 @@ mod sqlite_tests {
         }
     }
 
-    fn build_split_warmup_test_router(
+    async fn build_split_warmup_test_router(
         storage_arc: Arc<cc_lb_storage_sqlite::SqliteStorage>,
         worker_backend: cc_lb_scheduler::worker::SchedulerBackend,
         clock: ClockHandle,
@@ -1636,9 +1693,10 @@ mod sqlite_tests {
             .with_timeout(timeout, std::time::Duration::from_millis(10)),
         );
         build_split_warmup_test_router_with_port(storage_arc, clock, aead, cfg, split_manual_warmup)
+            .await
     }
 
-    fn build_split_warmup_test_router_with_port(
+    async fn build_split_warmup_test_router_with_port(
         storage_arc: Arc<cc_lb_storage_sqlite::SqliteStorage>,
         clock: ClockHandle,
         aead: Arc<AeadService>,
@@ -1648,6 +1706,13 @@ mod sqlite_tests {
         let admin_auth = Arc::new(cc_lb_admin::auth::AdminAuthenticator::new(
             cc_lb_admin::auth::build_providers(&cfg.admin.auth).expect("auth providers"),
         ));
+        cc_lb_admin::rbac::reconcile_startup(
+            storage_arc.as_ref(),
+            &cfg.admin.auth,
+            cc_lb_clock::unix_secs(clock.now()),
+        )
+        .await
+        .expect("initialize test admin policy");
         let post_commit_tracker = cc_lb_control::PostCommitTracker::default();
         let dynamic_view = Arc::new(cc_lb_control::DynamicViewHolder::new(
             cc_lb_control::DynamicViewBuilder::new(0)
@@ -1835,7 +1900,8 @@ mod sqlite_tests {
             aead.clone(),
             cfg.clone(),
             std::time::Duration::from_millis(80),
-        );
+        )
+        .await;
 
         // 1. Advance TestClock past expiry deterministically right after enqueue while task remains
         // Pending (attempts == 0) -> 503 warmup_expired_before_start + audit row.
@@ -1861,7 +1927,8 @@ mod sqlite_tests {
             aead.clone(),
             cfg.clone(),
             expired_port,
-        );
+        )
+        .await;
 
         let resp_503 = router_expired
             .oneshot(
@@ -1954,7 +2021,8 @@ mod sqlite_tests {
             aead.clone(),
             cfg,
             std::time::Duration::from_millis(1500),
-        );
+        )
+        .await;
         let (claimed_tx, claimed_rx) = tokio::sync::oneshot::channel::<()>();
         let claimed_tx = Arc::new(std::sync::Mutex::new(Some(claimed_tx)));
         let (release_tx, release_rx) = tokio::sync::watch::channel(false);
@@ -2168,7 +2236,8 @@ mod sqlite_tests {
             aead,
             cfg,
             std::time::Duration::from_secs(5),
-        );
+        )
+        .await;
 
         // Issue HTTP request, drop its future as soon as `ManualWarmupJob` is queued
         // (simulating client disconnect right after enqueue), then settle via worker.

@@ -2,9 +2,9 @@
 //! These routes never use a serving upstream credential or base URL.
 
 use axum::{
-    Extension, Json, Router,
+    Json,
     extract::State,
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, header},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -13,13 +13,9 @@ use cc_lb_storage_api::{
     OpenAiOrganizationReportingCredentialWrite,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use super::super::upstreams::{UpstreamError, storage};
-use crate::{
-    AdminState,
-    auth::{AdminAction, AdminIdentity, authorize},
-};
+use crate::{AdminState, rbac::routes::ProtectedRouter};
 
 /// The singleton is deployment-scoped. It deliberately does not contain an
 /// upstream id, so serving credentials cannot be used as organization keys.
@@ -42,8 +38,8 @@ struct CredentialMetadataResponse {
     updated_at_unix_secs: Option<u64>,
 }
 
-pub(crate) fn router() -> Router<AdminState> {
-    Router::new().route(
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new().route(
         "/admin/v1/openai/organization-credential",
         get(get_organization_credential).put(put_organization_credential),
     )
@@ -51,13 +47,7 @@ pub(crate) fn router() -> Router<AdminState> {
 
 async fn get_organization_credential(
     State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
 ) -> Result<Response, UpstreamError> {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return Ok(no_store(
-            (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response(),
-        ));
-    }
     let storage = storage(&state)?;
     let metadata = storage.get_openai_org_reporting_credential().await?;
     let response = credential_metadata_response(metadata.as_ref());
@@ -66,15 +56,9 @@ async fn get_organization_credential(
 
 async fn put_organization_credential(
     State(state): State<AdminState>,
-    Extension(identity): Extension<AdminIdentity>,
     headers: HeaderMap,
     Json(body): Json<PutCredentialBody>,
 ) -> Result<Response, UpstreamError> {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return Ok(no_store(
-            (StatusCode::FORBIDDEN, Json(json!({ "error": "forbidden" }))).into_response(),
-        ));
-    }
     validate_administrator_key(&body.administrator_key)?;
 
     let storage = storage(&state)?;

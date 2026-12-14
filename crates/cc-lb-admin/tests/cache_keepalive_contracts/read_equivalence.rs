@@ -450,15 +450,18 @@ async fn detail_query_transport_preserves_validation_lookup_and_fallback_boundar
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(raw.is_empty(), "legacy path must use unmatched fallback");
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()["error"],
+        "forbidden"
+    );
 
     let (status, _headers, raw) =
         authed_bytes(app(state), "GET", "/admin/v1/not-a-real-route", None).await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
-    assert!(
-        raw.is_empty(),
-        "unknown admin path must use unmatched fallback"
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw).unwrap()["error"],
+        "forbidden"
     );
 }
 

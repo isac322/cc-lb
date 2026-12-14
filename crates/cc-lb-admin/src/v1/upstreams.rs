@@ -2,8 +2,10 @@ use std::sync::Arc;
 use std::time::{Duration, UNIX_EPOCH};
 
 use super::api_key::poll_enqueue::enqueue_usage_poll;
+#[cfg(test)]
+use axum::Router;
 use axum::{
-    Extension, Json, Router,
+    Extension, Json,
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderValue, StatusCode,
@@ -64,6 +66,7 @@ use crate::{
     AdminState, WarmupDialectDispatchErrorKind, WarmupNativeDispatchOutcome,
     audit::{AdminAuditEvent, record_admin_audit},
     auth::AdminIdentity,
+    rbac::routes::ProtectedRouter,
 };
 
 const DEFAULT_LIMIT: usize = 100;
@@ -266,8 +269,8 @@ async fn write_warmup_status_after_success(
     }
 }
 
-pub fn router() -> Router<AdminState> {
-    Router::new()
+pub(crate) fn router() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route(
             "/admin/v1/upstreams",
             post(create_upstream).get(list_upstreams),
@@ -5376,6 +5379,7 @@ mod tests {
             None => format!("/admin/v1/upstreams/{upstream_id}/warmup/fire-now"),
         };
         let response = router()
+            .into_router()
             .with_state(state)
             .oneshot(
                 Request::builder()
@@ -5397,6 +5401,7 @@ mod tests {
 
     async fn create_upstream_response(context: &TestContext, body: Value) -> (StatusCode, Value) {
         let response = router()
+            .into_router()
             .with_state(context.state.clone())
             .oneshot(
                 Request::builder()
@@ -5507,6 +5512,7 @@ mod tests {
             (api_key["id"].as_str().expect("id"), "wrong_kind"),
         ] {
             let response = super::super::oauth::router()
+                .into_router()
                 .with_state(context.state.clone())
                 .oneshot(
                     Request::builder()
@@ -5562,7 +5568,7 @@ mod tests {
         let (status, _) =
             create_upstream_response(&context, oauth_create_body("anthropic_oauth", None)).await;
         assert_eq!(status, StatusCode::CREATED);
-        let admin = router().with_state(context.state.clone());
+        let admin = router().into_router().with_state(context.state.clone());
         let response = admin
             .clone()
             .oneshot(
@@ -5708,7 +5714,7 @@ mod tests {
             let server = tokio::spawn(async move {
                 axum::serve(listener, app).await.expect("serve");
             });
-            let response = router().with_state(context.state.clone()).oneshot(
+            let response = router().into_router().with_state(context.state.clone()).oneshot(
                 Request::builder().method(Method::POST).uri(PREFLIGHT_ROUTE)
                     .header("content-type", "application/json")
                     .extension(test_admin_identity())
@@ -5725,6 +5731,7 @@ mod tests {
             assert_eq!(status_code, StatusCode::CREATED, "{created}");
             let id = created["id"].as_str().expect("upstream id");
             let rechecked = router()
+                .into_router()
                 .with_state(context.state.clone())
                 .oneshot(
                     Request::builder()
@@ -5814,6 +5821,7 @@ mod tests {
                 axum::serve(listener, app).await.expect("serve");
             });
             let response = router()
+                .into_router()
                 .with_state(context.state.clone())
                 .oneshot(
                     Request::builder()
@@ -5986,6 +5994,7 @@ mod tests {
             "skip_preflight": true,
         });
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6044,6 +6053,7 @@ mod tests {
             "skip_preflight": true,
         });
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6103,6 +6113,7 @@ mod tests {
             "kind": "anthropic_api_key",
         });
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6146,6 +6157,7 @@ mod tests {
             "api_key_env": "ANTHROPIC_API_KEY",
         });
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6184,6 +6196,7 @@ mod tests {
                 .await;
 
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6340,6 +6353,7 @@ mod tests {
         assert!(upstream.oauth_credentials.is_none());
 
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()
@@ -6394,6 +6408,7 @@ mod tests {
         assert!(upstream.oauth_credentials.is_none());
 
         let response = router()
+            .into_router()
             .with_state(context.state)
             .oneshot(
                 Request::builder()

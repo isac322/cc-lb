@@ -1709,7 +1709,7 @@ async fn usg_12_estimated_month_starts_at_the_retention_cut() {
     let mut state = h.state.clone();
     let mut config = (*state.config).clone();
     config.request_event_retention_days = 7;
-    state.config = Arc::new(config);
+    state.config = Arc::new(crate::admin_test_common::with_default_admin_profile(config));
     let app = router(state);
 
     let (status, body) = send(

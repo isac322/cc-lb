@@ -2,10 +2,11 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{Extension, MatchedPath, Query, State},
+    handler::Handler as _,
     http::{HeaderValue, Request, Response, StatusCode, header},
     middleware::{self, Next},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{any, get, post, put},
 };
 
 use cc_lb_storage_api::{AuditQueryScope, Storage, StorageError};
@@ -19,7 +20,8 @@ use crate::static_assets::{serve_asset, serve_index};
 use crate::{
     AdminState,
     audit::{AdminAuditEvent, record_admin_audit},
-    auth::{AdminAction, AdminIdentity, authorize, require_admin_auth},
+    auth::{AdminIdentity, AuthLayerState, require_admin_auth},
+    rbac::routes::ProtectedRouter,
     v1::post_commit::{PostCommitAborted, complete_after_commit},
 };
 
@@ -27,8 +29,8 @@ pub fn with_request_tracing(router: Router) -> Router {
     router.layer(middleware::from_fn(admin_request_middleware))
 }
 
-pub fn build_router(state: AdminState) -> Router {
-    let protected_routes = Router::new()
+pub(crate) fn protected_routes() -> ProtectedRouter {
+    ProtectedRouter::new()
         .route("/admin/v1/audit", get(query_audit))
         .route("/admin/v1/config/editor", get(get_config_editor))
         .route("/admin/v1/config/draft", put(put_config_draft))
@@ -77,14 +79,24 @@ pub fn build_router(state: AdminState) -> Router {
         .merge(crate::v1::router::router())
         .merge(crate::v1::status::router())
         .merge(crate::v1::upstreams::router())
+        .merge(crate::rbac::http::router())
+}
+
+pub fn build_router(state: AdminState) -> Router {
+    let auth =
+        middleware::from_fn_with_state(AuthLayerState::new(state.clone()), require_admin_auth);
+    let reject_unmapped = any(|| async { StatusCode::NOT_FOUND }).layer(auth.clone());
+    let protected_routes = protected_routes()
+        .into_router()
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             admin_mutation_shutdown_gate,
         ))
-        .route_layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_admin_auth,
-        ))
+        .route_layer(auth.clone())
+        .method_not_allowed_fallback((|| async { StatusCode::METHOD_NOT_ALLOWED }).layer(auth))
+        .route("/admin/v1", reject_unmapped.clone())
+        .route("/admin/v1/", reject_unmapped.clone())
+        .route("/admin/v1/{*unmapped}", reject_unmapped)
         .layer(middleware::map_response(json_extractor_rejection));
 
     let router = Router::new()
@@ -234,9 +246,6 @@ async fn query_audit(
     Extension(identity): Extension<AdminIdentity>,
     Query(query): Query<AuditQuery>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return dashboard_error(StatusCode::FORBIDDEN, "forbidden");
-    }
     if query.actor_authority.is_some() != query.actor_subject.is_some() {
         return (
             StatusCode::BAD_REQUEST,
@@ -327,9 +336,6 @@ async fn get_config_editor(
     State(state): State<AdminState>,
     Extension(identity): Extension<AdminIdentity>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return dashboard_error(StatusCode::FORBIDDEN, "forbidden");
-    }
     match crate::settings::editor_response(&state).await {
         Ok(response) => {
             let action = "config_editor_read";
@@ -450,11 +456,8 @@ async fn save_config_file(
     Extension(identity): Extension<AdminIdentity>,
     Json(request): Json<crate::settings::SaveConfigFileRequest>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::Write).is_err() {
-        return dashboard_error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let saved_at_unix_secs = cc_lb_clock::unix_secs(state.clock.now());
-    let result = crate::settings::write_config_file(&state, &identity.provider_id, request).await;
+    let result = crate::settings::write_config_file(&state, request).await;
     match result {
         Ok(written) => {
             let post_commit_tracker = state.post_commit_tracker.clone();
@@ -527,9 +530,6 @@ async fn download_config_draft(
     Extension(identity): Extension<AdminIdentity>,
     Json(request): Json<crate::settings::DownloadConfigDraftRequest>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return dashboard_error(StatusCode::FORBIDDEN, "forbidden");
-    }
     match crate::settings::download_config_draft(&state, request).await {
         Ok(bytes) => {
             let action = "config_download";
@@ -578,9 +578,6 @@ async fn get_config_history(
     Extension(identity): Extension<AdminIdentity>,
     Query(query): Query<ConfigHistoryQuery>,
 ) -> axum::response::Response {
-    if authorize(&identity, AdminAction::SensitiveRead).is_err() {
-        return dashboard_error(StatusCode::FORBIDDEN, "forbidden");
-    }
     let storage = match config_storage(&state) {
         Ok(storage) => storage,
         Err(error) => return settings_error_response(error, false),
@@ -664,9 +661,11 @@ fn settings_error_response(
         crate::settings::SettingsError::ConfigPathMissing => {
             dashboard_error(StatusCode::CONFLICT, "config_path_missing")
         }
-        crate::settings::SettingsError::SelfLockoutConfirmationRequired => {
-            dashboard_error(StatusCode::CONFLICT, "self_lockout_confirmation_required")
-        }
+        crate::settings::SettingsError::DeploymentOwned(field) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "deployment_owned_config", "field": field })),
+        )
+            .into_response(),
         crate::settings::SettingsError::Validation(report) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "error": "validation_failed", "validation": report })),
@@ -698,7 +697,7 @@ fn settings_error_status(error: &crate::settings::SettingsError) -> StatusCode {
         | crate::settings::SettingsError::FileChanged { .. }
         | crate::settings::SettingsError::FileNotWritable(_)
         | crate::settings::SettingsError::ConfigPathMissing
-        | crate::settings::SettingsError::SelfLockoutConfirmationRequired => StatusCode::CONFLICT,
+        | crate::settings::SettingsError::DeploymentOwned(_) => StatusCode::CONFLICT,
         crate::settings::SettingsError::Validation(_)
         | crate::settings::SettingsError::Config(_) => StatusCode::BAD_REQUEST,
     }
@@ -713,9 +712,7 @@ fn settings_error_code(error: &crate::settings::SettingsError) -> &'static str {
         crate::settings::SettingsError::FileChanged { .. } => "file_changed",
         crate::settings::SettingsError::FileNotWritable(_) => "file_not_writable",
         crate::settings::SettingsError::ConfigPathMissing => "config_path_missing",
-        crate::settings::SettingsError::SelfLockoutConfirmationRequired => {
-            "self_lockout_confirmation_required"
-        }
+        crate::settings::SettingsError::DeploymentOwned(_) => "deployment_owned_config",
         crate::settings::SettingsError::Validation(_) => "validation_failed",
         crate::settings::SettingsError::Io(_) => "config_io_error",
         crate::settings::SettingsError::Config(_) => "config_invalid",
@@ -747,7 +744,7 @@ fn audit_write_failed_response(action: &str, error: &StorageError) -> axum::resp
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use opentelemetry::Value;
     use opentelemetry::trace::{Status, TracerProvider as _};
     use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
@@ -852,12 +849,7 @@ mod tests {
         }
     }
 
-    /// Pins the intentionally unauthenticated admin listener allowlist documented in
-    /// `AGENTS.md` and `web/PRODUCT.md`: `/admin/health` (and the SPA asset routes when
-    /// `embed-spa` is enabled) sit outside `require_admin_auth`, while all `/admin/v1/*`
-    /// operational routes require authentication.
-    #[tokio::test]
-    async fn admin_unauthenticated_surface_matches_documented_allowlist() {
+    pub(crate) fn test_state_without_storage() -> AdminState {
         use std::collections::HashMap;
         use std::sync::Arc;
 
@@ -873,7 +865,7 @@ mod tests {
             .signer_factory(Arc::new(NoopSignerFactory))
             .principal_view(Arc::new(PrincipalView::from_db(&[], HashMap::new())))
             .build();
-        let state = AdminState {
+        AdminState {
             config_path: None,
             build: crate::AdminBuildInfo {
                 git_sha: "test-git-sha",
@@ -909,8 +901,14 @@ mod tests {
             anthropic_org_api: AnthropicOrgApi::production()
                 .expect("production Anthropic origin parses"),
             post_commit_tracker: Default::default(),
-        };
-        let router = build_router(state);
+        }
+    }
+
+    /// Pins the intentionally unauthenticated admin listener allowlist documented in
+    /// `AGENTS.md` and `web/PRODUCT.md`.
+    #[tokio::test]
+    async fn admin_unauthenticated_surface_matches_documented_allowlist() {
+        let router = build_router(test_state_without_storage());
 
         let health_response = router
             .clone()

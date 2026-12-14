@@ -128,7 +128,7 @@ pub async fn spawn_api_key_harness() -> ApiKeyHarness {
         lifecycle: None,
         dynamic_view: admin_test_common::dynamic_view_holder(&config),
         dynamic_view_rebinder: None,
-        config: Arc::new(config),
+        config: Arc::new(crate::admin_test_common::with_default_admin_profile(config)),
         scheduler: Some(scheduler),
         admin_auth: admin_test_common::static_token_auth(ADMIN_TOKEN),
         lazy_refresher: None,
@@ -412,11 +412,14 @@ impl ApiKeyHarness {
         self._dir.path()
     }
 
-    /// Audit rows, newest first.
+    /// Audit rows from the test requests, newest first.
     pub async fn audit_rows(&self) -> Vec<AuditEntry> {
-        self.storage
+        let mut rows = self
+            .storage
             .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 1000, true)
             .await
-            .expect("list audit")
+            .expect("list audit");
+        rows.retain(|row| row.admin_action.as_deref() != Some("rbac_policy_seed"));
+        rows
     }
 }
