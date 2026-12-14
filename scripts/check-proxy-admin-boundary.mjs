@@ -36,6 +36,9 @@ const FORBIDDEN_CARGO_CRATES = [
 
 const SERVER_ADMIN_COMPOSITION_FILES = new Set([
   'crates/cc-lb-server/src/admin_ports.rs',
+  // Deployment-only `cc-lb admin-profile` command (ADR 0018 §5); never on the proxy path.
+  'crates/cc-lb-server/src/admin_profile.rs',
+  'crates/cc-lb-server/src/admin_profile_tests.rs',
   'crates/cc-lb-server/src/build_meta.rs',
   'crates/cc-lb-server/src/app.rs',
   'crates/cc-lb-server/src/app/admin_wiring.rs',
