@@ -19,6 +19,7 @@ use crate::{AdminState, StartupConfigOverrides};
 
 const INVALID_DRAFT_TTL_SECS: u64 = 24 * 60 * 60;
 const DATA_DIR_ENV: &str = "CC_LB_DATA_DIR";
+const ANTIGRAVITY_CLIENT_SECRET_POINTER: &str = "/oauth/antigravity/client_secret";
 
 #[derive(Debug, Error)]
 pub enum SettingsError {
@@ -144,6 +145,8 @@ pub struct ValidateConfigDraftRequest {
     pub storage_url_replacement: Option<String>,
     #[serde(default)]
     pub storage_listener_url_replacement: Option<String>,
+    #[serde(default)]
+    pub antigravity_client_secret_replacement: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -154,6 +157,8 @@ pub struct SaveConfigFileRequest {
     pub storage_url_replacement: Option<String>,
     #[serde(default)]
     pub storage_listener_url_replacement: Option<String>,
+    #[serde(default)]
+    pub antigravity_client_secret_replacement: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -163,6 +168,8 @@ pub struct DownloadConfigDraftRequest {
     pub storage_url_replacement: Option<String>,
     #[serde(default)]
     pub storage_listener_url_replacement: Option<String>,
+    #[serde(default)]
+    pub antigravity_client_secret_replacement: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,18 +206,18 @@ pub async fn editor_response(state: &AdminState) -> Result<ConfigEditorResponse,
     let snapshot = file_snapshot_for_state(state)?;
     let raw_toml = snapshot_text(&snapshot)?;
     let mut file_config = partial_file_json(raw_toml)?;
-    redact_storage_url(&mut file_config);
+    redact_config_secrets(&mut file_config);
 
     let effective = effective_config_from_state(state);
     let mut effective_config = serde_json::to_value(&effective)?;
-    redact_storage_url(&mut effective_config);
+    redact_config_secrets(&mut effective_config);
     let mut default_config = serde_json::to_value(Config::default())?;
-    redact_storage_url(&mut default_config);
+    redact_config_secrets(&mut default_config);
 
     let draft_state = get_unexpired_draft(storage, &*state.clock).await?;
     let mut draft = draft_state.draft;
     if let Some(value) = &mut draft {
-        redact_storage_url(value);
+        redact_config_secrets(value);
     }
     let overrides = override_provenance(&effective_config, &state.startup_config_overrides);
 
@@ -242,7 +249,7 @@ pub async fn put_draft(
     }
     let mut draft = request.draft;
     normalize_unset(&mut draft);
-    redact_storage_url(&mut draft);
+    redact_config_secrets(&mut draft);
     let state = ConfigDraftState {
         draft: Some(draft),
         revision: 0,
@@ -266,6 +273,7 @@ pub async fn validate_draft(
     let storage = config_storage(state)?;
     let draft_state = storage.get_config_draft().await?;
     ensure_revision(&draft_state, request.expected_revision)?;
+    reject_expired_draft(storage, &draft_state, &*state.clock).await?;
     let draft = draft_state
         .draft
         .ok_or_else(|| draft_missing_report(request.expected_revision))?;
@@ -275,6 +283,7 @@ pub async fn validate_draft(
         request.expected_revision,
         request.storage_url_replacement.as_deref(),
         request.storage_listener_url_replacement.as_deref(),
+        request.antigravity_client_secret_replacement.as_deref(),
     )?;
     let report = materialized.report;
     let valid = report_is_valid(&report);
@@ -354,6 +363,7 @@ pub async fn write_config_file(
                 .unwrap_or_else(|| "atomic replacement is unavailable".to_owned()),
         ));
     }
+    reject_expired_draft(storage.as_ref(), &draft_state, &*state.clock).await?;
     if draft_state.last_validated_revision != Some(request.expected_revision) {
         return Err(SettingsError::DraftNotValidated);
     }
@@ -381,6 +391,7 @@ pub async fn write_config_file(
         request.expected_revision,
         request.storage_url_replacement.as_deref(),
         request.storage_listener_url_replacement.as_deref(),
+        request.antigravity_client_secret_replacement.as_deref(),
     )?;
     if !report_is_valid(&materialized.report) {
         return Err(SettingsError::Validation(Box::new(materialized.report)));
@@ -409,7 +420,7 @@ pub async fn download_config_draft(
     request: DownloadConfigDraftRequest,
 ) -> Result<Vec<u8>, SettingsError> {
     let storage = config_storage(state)?;
-    let draft_state = storage.get_config_draft().await?;
+    let draft_state = get_unexpired_draft(storage, &*state.clock).await?;
     ensure_revision(&draft_state, request.expected_revision)?;
     if !draft_was_validated_for_download(&draft_state, request.expected_revision) {
         return Err(SettingsError::DraftNotValidated);
@@ -423,6 +434,7 @@ pub async fn download_config_draft(
         request.expected_revision,
         request.storage_url_replacement.as_deref(),
         request.storage_listener_url_replacement.as_deref(),
+        request.antigravity_client_secret_replacement.as_deref(),
     )?;
     if !materialized.report.file.valid {
         return Err(SettingsError::Validation(Box::new(materialized.report)));
@@ -456,23 +468,38 @@ async fn get_unexpired_draft(
 ) -> Result<ConfigDraftState, SettingsError> {
     let state = storage.get_config_draft().await?;
     if invalid_draft_expired(&state, cc_lb_clock::unix_secs(clock.now())) {
-        storage
-            .put_config_draft(ConfigDraftState::default(), state.revision)
-            .await?;
-        return Ok(storage.get_config_draft().await?);
+        // Preserve the CAS revision so the next PUT can replace the expired row.
+        return Ok(ConfigDraftState {
+            revision: state.revision,
+            ..Default::default()
+        });
     }
     Ok(state)
+}
+
+async fn reject_expired_draft(
+    storage: &dyn Storage,
+    draft: &ConfigDraftState,
+    clock: &dyn cc_lb_clock::Clock,
+) -> Result<(), SettingsError> {
+    if invalid_draft_expired(draft, cc_lb_clock::unix_secs(clock.now())) {
+        let current = storage
+            .put_config_draft(ConfigDraftState::default(), draft.revision)
+            .await?;
+        return Err(SettingsError::StaleDraftRevision { current });
+    }
+    Ok(())
 }
 
 fn invalid_draft_expired(state: &ConfigDraftState, now_unix_secs: u64) -> bool {
     state.draft.is_some()
         && state
+            .saved_at_unix_secs
+            .is_some_and(|saved_at| now_unix_secs.saturating_sub(saved_at) > INVALID_DRAFT_TTL_SECS)
+        && state
             .last_validation
             .as_ref()
             .is_some_and(|validation| !stored_validation_is_valid(validation))
-        && state
-            .saved_at_unix_secs
-            .is_some_and(|saved_at| now_unix_secs.saturating_sub(saved_at) > INVALID_DRAFT_TTL_SECS)
 }
 
 fn stored_validation_is_valid(validation: &Value) -> bool {
@@ -507,15 +534,17 @@ fn materialize_and_validate(
     revision: u64,
     storage_url_replacement: Option<&str>,
     storage_listener_url_replacement: Option<&str>,
+    antigravity_client_secret_replacement: Option<&str>,
 ) -> Result<MaterializedDraft, SettingsError> {
     normalize_unset(&mut draft);
     let snapshot = file_snapshot_for_state(state)?;
     let current_file = partial_file_json(snapshot_text(&snapshot)?)?;
-    if let Err(issue) = restore_storage_url(
+    if let Err(issue) = restore_config_secrets(
         &mut draft,
         &current_file,
         storage_url_replacement,
         storage_listener_url_replacement,
+        antigravity_client_secret_replacement,
     ) {
         let report = ConfigValidationReport {
             revision,
@@ -889,7 +918,7 @@ fn storage_listener_url(value: &Value) -> Option<&str> {
         .as_str()
 }
 
-fn redact_storage_url(value: &mut Value) {
+fn redact_config_secrets(value: &mut Value) {
     if let Some(url) = storage_url_mut(value)
         && !url.is_null()
     {
@@ -900,13 +929,20 @@ fn redact_storage_url(value: &mut Value) {
     {
         *listener_url = Value::String(STORAGE_URL_REDACTION_SENTINEL.to_owned());
     }
+    if let Some(secret) = value.pointer_mut(ANTIGRAVITY_CLIENT_SECRET_POINTER)
+        && !secret.is_null()
+        && !matches!(secret.as_str(), Some("" | STORAGE_URL_REDACTION_SENTINEL))
+    {
+        *secret = Value::String(STORAGE_URL_REDACTION_SENTINEL.to_owned());
+    }
 }
 
-fn restore_storage_url(
+fn restore_config_secrets(
     draft: &mut Value,
     current_file: &Value,
     replacement: Option<&str>,
     listener_replacement: Option<&str>,
+    antigravity_replacement: Option<&str>,
 ) -> Result<(), ConfigValidationIssue> {
     if let Some(replacement) = replacement
         && let Some(storage) = draft
@@ -956,7 +992,42 @@ fn restore_storage_url(
         *listener_url = Value::String(original.to_owned());
     }
 
+    if let Some(replacement) = antigravity_replacement {
+        if let Some(antigravity) = config_child(draft, "oauth")
+            .and_then(|oauth| config_child(oauth, "antigravity"))
+            .and_then(Value::as_object_mut)
+        {
+            antigravity.insert(
+                "client_secret".to_owned(),
+                Value::String(replacement.to_owned()),
+            );
+        }
+    } else if let Some(secret) = draft.pointer_mut(ANTIGRAVITY_CLIENT_SECRET_POINTER)
+        && secret.as_str() == Some(STORAGE_URL_REDACTION_SENTINEL)
+    {
+        let Some(original) = current_file
+            .pointer(ANTIGRAVITY_CLIENT_SECRET_POINTER)
+            .and_then(Value::as_str)
+        else {
+            return Err(error_issue(
+                "oauth.antigravity.client_secret",
+                "secret_source_missing",
+                "oauth.antigravity.client_secret is marked unchanged, but the current file has no value to restore",
+            ));
+        };
+        *secret = Value::String(original.to_owned());
+    }
+
     Ok(())
+}
+
+fn config_child<'a>(parent: &'a mut Value, key: &str) -> Option<&'a mut Value> {
+    Some(
+        parent
+            .as_object_mut()?
+            .entry(key)
+            .or_insert_with(|| Value::Object(serde_json::Map::new())),
+    )
 }
 
 fn effective_config_from_state(state: &AdminState) -> Config {
@@ -1007,7 +1078,7 @@ fn override_provenance(
 fn override_provenance_from_state(state: &AdminState) -> Vec<ConfigOverrideInfo> {
     let mut effective =
         serde_json::to_value(effective_config_from_state(state)).unwrap_or(Value::Null);
-    redact_storage_url(&mut effective);
+    redact_config_secrets(&mut effective);
     override_provenance(&effective, &state.startup_config_overrides)
 }
 

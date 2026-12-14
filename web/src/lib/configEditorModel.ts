@@ -10,6 +10,7 @@ export type ConfigSchema = Record<string, unknown>;
 
 export const OPAQUE_STORAGE_URL_SENTINEL =
   '__CC_LB_STORAGE_URL_UNCHANGED__' as const;
+export const ANTIGRAVITY_CLIENT_SECRET_PATH = 'oauth.antigravity.client_secret';
 
 export type ConfigEditorLeafKind =
   | 'string'
@@ -2856,7 +2857,19 @@ export function normalizeConfigDraft(
   schema: ConfigSchema,
   draft: Record<string, unknown>,
 ): Record<string, unknown> {
-  return normalizeValue(schema, schema, draft) as Record<string, unknown>;
+  const normalized = normalizeValue(schema, schema, draft) as Record<
+    string,
+    unknown
+  >;
+  const antigravity = objectValue(objectValue(normalized.oauth)?.antigravity);
+  if (
+    antigravity &&
+    antigravity.client_secret !== undefined &&
+    antigravity.client_secret !== ''
+  ) {
+    antigravity.client_secret = OPAQUE_STORAGE_URL_SENTINEL;
+  }
+  return normalized;
 }
 
 function inferredSchema(value: unknown): ConfigSchema {

@@ -1100,7 +1100,7 @@ Without an explicit upstream base override, Antigravity content requests use the
 
 `retrieveUserQuota` and unlabeled summary buckets retain period-unknown raw meters, exposed as `period_unknown_meters` on `GET /admin/v1/subscription-quotas/latest`. Polling keeps the provider's remaining fraction and reset time without inferring a `5h` or `7d` period from reset distance. A labeled bucket that reports exactly `remainingFraction: 1.0` and no `resetTime` is a window that has not started: it maps to its canonical window at 0% with no reset, and the admin web shows it as **Not started**. A labeled bucket with partial usage and no reset, or with a malformed reset, stays a raw meter. A listed bucket whose remaining fraction cannot be read is neither a reading nor proof of absence, so its window keeps its previous reading. Each poll makes at most one fallback fetch, preserves `429` throttling, and leaves prior observations intact when the fallback fails instead of writing false `Absent` records.
 
-Gemini OAuth quota polls retain successful summary and fallback response bodies, including unknown provider fields, without deriving prices or quota periods from them. After credential-fenced publication, `GET /admin/v1/subscription-quotas/latest` exposes optional `upstreams[].raw_summary` and `upstreams[].raw_fallback` objects containing `observed_at_unix_millis` and `body`, subject to the current account/project binding, applicable credential generation, OAuth profile, and source/window filters; each side retains its own successful timestamp, and a failed side preserves its previous observation within the same binding and profile. Canonical Gemini window samples and each group's period-unknown meters likewise carry the receipt time of the summary or fallback response that supplied them, so readings from one response share one time and a poll that waited on its second request cannot replace a newer poll's reading with an older response.
+Gemini OAuth quota polls retain successful summary and fallback bodies in storage. `GET /admin/v1/subscription-quotas/latest` returns Gemini's canonical windows and period-unknown meters without those provider bodies. Each stored body retains its own receipt time. If one request fails, the poll preserves that side's previous observation within the same binding and OAuth profile. Canonical windows and period-unknown meters carry the receipt time of the response that supplied them, so a slower poll cannot overwrite a newer reading with an older one.
 
 OpenAI OAuth credit balances are retained as raw decimal strings in quota
 observations. `GET /admin/v1/subscription-quotas/credit-history` returns
@@ -1390,6 +1390,20 @@ In multi-replica deployments, replicas coordinate configuration updates and back
 - **Database Lease**: For background tasks like OAuth token refresh, replicas use a database-backed UUID lease to ensure only one replica performs the refresh.
 - **Status Monitoring**: You can monitor the status of all replicas and check for partial-failure states via the `/admin/v1/status` endpoint.
 - **Storage Backend**: Use Postgres for multi-replica deployments.
+
+## Editing startup configuration
+
+`GET /admin/v1/config/editor` and `PUT /admin/v1/config/draft` use the marker
+`__CC_LB_STORAGE_URL_UNCHANGED__` instead of non-empty values for
+`oauth.antigravity.client_secret`. The editor keeps empty secrets empty. The
+marker also hides `storage.url` and `storage.pool.listener_url`.
+
+Validation, download, and save resolve the marker from the current file.
+To change the Antigravity client secret, send
+`antigravity_client_secret_replacement` with `POST /admin/v1/config/draft/validate`,
+then with `POST /admin/v1/config/draft/download` or `POST /admin/v1/config/save`.
+The replacement takes precedence over the file value and is never stored in the
+draft. Downloaded TOML contains the actual secret; handle it as a credential.
 
 ## Configuration Restarts and TLS Reloads
 
