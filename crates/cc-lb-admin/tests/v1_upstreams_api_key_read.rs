@@ -633,12 +633,12 @@ async fn rck_04_revoked_key_reads_denied_without_key_material() {
     let access = &detail.body["api_key_access"];
     assert_eq!(access["verified"], false, "{}", detail.body);
     assert_eq!(access["inference"], "denied");
-    let last_error = access["last_error"].as_str().expect("operator last_error");
-    // The harness's org origin is the fake, so the key was checked "at
-    // Anthropic" and the reason says so (D8).
+    let last_error = access["last_error"].as_str().expect("remediation code");
+    assert_eq!(last_error, "key_invalid");
+    let stored_error = h.details(record.id).await.expect("details").last_error;
     assert_eq!(
-        last_error,
-        "Anthropic rejected this key. Check for a typo, or the key is expired or deleted."
+        stored_error.as_deref(),
+        Some("Anthropic rejected this key. Check for a typo, or the key is expired or deleted.")
     );
     // A rejected key has no workspace fact: `required`, no id (D9).
     assert_eq!(
@@ -651,7 +651,7 @@ async fn rck_04_revoked_key_reads_denied_without_key_material() {
     assert_no_key_material(&detail.body.to_string(), BAD_KEY);
 }
 
-async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
+async fn rck_04b_rejection_detail_stays_out_of_reads() {
     let h = spawn_api_key_harness().await;
     let custom_cfg = fake_anthropic::AppConfig::default();
     let rejected_policy = KeyPolicy {
@@ -680,7 +680,7 @@ async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
         .await;
     assert_eq!(
         custom_created.status,
-        StatusCode::CREATED,
+        StatusCode::OK,
         "{}",
         custom_created.body
     );
@@ -688,8 +688,15 @@ async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
     assert_eq!(custom_recheck.status, StatusCode::OK);
     assert_eq!(custom_recheck.body["verdict"], "rejected");
     let custom_detail = h.get_upstream(custom_created.id()).await;
-    let custom_last_error = custom_detail.body["api_key_access"]["last_error"]
-        .as_str()
+    assert_eq!(
+        custom_detail.body["api_key_access"]["last_error"],
+        "key_invalid"
+    );
+    let custom_last_error = h
+        .details(custom_created.id())
+        .await
+        .expect("custom details")
+        .last_error
         .expect("custom operator last_error");
     assert!(
         custom_last_error.contains("Your endpoint"),
@@ -707,8 +714,15 @@ async fn rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic() {
     assert_eq!(org_recheck.status, StatusCode::OK);
     assert_eq!(org_recheck.body["verdict"], "rejected");
     let org_detail = h.get_upstream(org_upstream.id).await;
-    let org_last_error = org_detail.body["api_key_access"]["last_error"]
-        .as_str()
+    assert_eq!(
+        org_detail.body["api_key_access"]["last_error"],
+        "key_invalid"
+    );
+    let org_last_error = h
+        .details(org_upstream.id)
+        .await
+        .expect("org details")
+        .last_error
         .expect("org operator last_error");
     assert!(org_last_error.contains("Anthropic"), "{org_last_error}");
 }
@@ -719,7 +733,7 @@ async fn rck_05_recheck_sends_the_stored_workspace_and_persists_not_found() {
     let created = h
         .create_api_key_upstream("org", ORG, json!({"workspace_id": "wrkspc_P"}))
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     h.recorder.clear();
 
@@ -767,7 +781,7 @@ async fn rck_07_recheck_restores_usage_reports_after_demotion() {
     let created = h
         .create_api_key_upstream("org", ORG, json!({"workspace_id": "wrkspc_P"}))
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     let access_revision = h
         .details(id)
@@ -858,7 +872,7 @@ async fn rck_10_bound_key_stored_with_a_foreign_workspace_is_caught() {
             json!({"skip_preflight": true, "workspace_id": "wrkspc_P"}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
 
     let response = recheck(&h, id).await;
@@ -940,7 +954,7 @@ async fn wsl_03_custom_host_is_refused_with_zero_outbound() {
             json!({"base_url": "http://127.0.0.1:9/", "skip_preflight": true}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     h.recorder.clear();
 
     let response = workspaces(&h, created.id()).await;
@@ -1308,7 +1322,7 @@ async fn usg_06_custom_host_is_estimated_even_when_ok() {
             json!({"base_url": "http://127.0.0.1:9/", "skip_preflight": true}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     h.seed_details(
         id,
@@ -2204,7 +2218,7 @@ async fn conc_02_recheck_racing_a_key_replace_is_discarded() {
             json!({"base_url": endpoint.as_str(), "skip_preflight": true, "workspace_id": "wrkspc_A"}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     let etag = h.get_upstream(id).await.etag();
     let before = h.record(id).await.revision;
@@ -2213,7 +2227,7 @@ async fn conc_02_recheck_racing_a_key_replace_is_discarded() {
         &h,
         &gate,
         id,
-        h.put(
+        h.put_api_key(
             id,
             &etag,
             json!({"api_key_value": ORG_2, "skip_preflight": true}),
@@ -2244,7 +2258,7 @@ async fn conc_03_recheck_racing_a_workspace_change_is_discarded() {
             json!({"base_url": endpoint.as_str(), "skip_preflight": true, "workspace_id": "wrkspc_A"}),
         )
         .await;
-    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    assert_eq!(created.status, StatusCode::OK, "{}", created.body);
     let id = created.id();
     let etag = h.get_upstream(id).await.etag();
 
@@ -2280,7 +2294,7 @@ async fn v1_upstreams_api_key_read_suite_part_1() {
     rck_02_recheck_persists_the_snapshot_for_a_legacy_row().await;
     rck_03_acc_05_recheck_never_bumps_the_spec_or_rebuilds_the_view().await;
     rck_04_revoked_key_reads_denied_without_key_material().await;
-    rck_04b_custom_endpoint_rejection_names_endpoint_not_anthropic().await;
+    rck_04b_rejection_detail_stays_out_of_reads().await;
     rck_05_recheck_sends_the_stored_workspace_and_persists_not_found().await;
     rck_07_recheck_restores_usage_reports_after_demotion().await;
     rck_08_wrong_kind_missing_and_deleted_upstreams_make_no_calls().await;

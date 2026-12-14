@@ -228,26 +228,54 @@ impl ApiKeyHarness {
         }
     }
 
-    /// `POST /admin/v1/upstreams` for an API key. `extra` (an object) is
-    /// merged into the body; `base_url` defaults to the fake.
+    /// `POST /admin/v1/upstreams` without credentials; `base_url` defaults to the fake.
+    pub async fn create_api_key_shell(&self, name: &str, extra: Value) -> HarnessResponse {
+        let mut body = serde_json::json!({
+            "name": name,
+            "kind": "anthropic_api_key",
+            "base_url": self.fake_url.as_str(),
+        });
+        if let Value::Object(extra) = extra {
+            body.as_object_mut()
+                .expect("shell body is an object")
+                .extend(extra);
+        }
+        self.request("POST", UPSTREAMS, Some(body), None).await
+    }
+
+    /// Create a shell, then return the response from installing its key.
     pub async fn create_api_key_upstream(
         &self,
         name: &str,
         key: &str,
-        extra: Value,
+        mut options: Value,
     ) -> HarnessResponse {
-        let mut body = serde_json::json!({
-            "name": name,
-            "kind": "anthropic_api_key",
-            "api_key_value": key,
-            "base_url": self.fake_url.as_str(),
-        });
-        if let (Some(body), Some(extra)) = (body.as_object_mut(), extra.as_object()) {
-            for (field, value) in extra {
-                body.insert(field.clone(), value.clone());
-            }
-        }
-        self.request("POST", UPSTREAMS, Some(body), None).await
+        let key_fields = options.as_object_mut().expect("key options are an object");
+        let shell_fields = ["base_url", "kind"]
+            .into_iter()
+            .filter_map(|field| {
+                key_fields
+                    .remove(field)
+                    .map(|value| (field.to_owned(), value))
+            })
+            .collect();
+        let shell = self
+            .create_api_key_shell(name, Value::Object(shell_fields))
+            .await;
+        assert_eq!(shell.status, StatusCode::CREATED, "{}", shell.body);
+        key_fields.insert("api_key_value".to_owned(), Value::String(key.to_owned()));
+        self.put_api_key(shell.id(), &shell.etag(), options).await
+    }
+
+    /// `PUT /admin/v1/upstreams/{id}/api-key` with `If-Match`.
+    pub async fn put_api_key(&self, id: Uuid, if_match: &str, body: Value) -> HarnessResponse {
+        self.request(
+            "PUT",
+            &format!("{UPSTREAMS}/{id}/api-key"),
+            Some(body),
+            Some(if_match),
+        )
+        .await
     }
 
     /// `POST /admin/v1/upstreams/preflight` with `base_url` at the fake
