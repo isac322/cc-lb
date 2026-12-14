@@ -2214,11 +2214,16 @@ export function DetailView({
           upstreamRuntimeStatus?.last_apply_error,
       )
     : null;
-  const vertexCredentialError = isVertexCredential
+  // A credential-less shell is a setup step owned by the `No credential yet`
+  // notice, not an error to repeat as raw validator text.
+  const vertexApplyError = isVertexCredential
     ? (upstream.status.last_apply_error ??
       upstreamRuntimeStatus?.last_apply_error ??
       null)
     : null;
+  const vertexCredentialError = isMissingCredentialError(vertexApplyError)
+    ? null
+    : vertexApplyError;
   // metadata section keeps only what the header does not say. API-key
   // endpoint and key status live in Access, where they are edited.
   const accountEmail =

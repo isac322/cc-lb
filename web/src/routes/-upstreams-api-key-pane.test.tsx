@@ -813,6 +813,30 @@ describe('Vertex admin web QA', () => {
     ).toBeNull();
   });
 
+  test('a keyless Vertex shell shows setup guidance, not raw validator text', () => {
+    renderPane(
+      vertex({
+        kind: 'vertex_credential',
+        status: {
+          last_apply_error:
+            'vertex credential upstream missing credential ciphertext',
+          last_apply_at_unix_secs: null,
+          last_warmup_at_unix_secs: null,
+        },
+        vertex: {
+          project_id: 'fixture-project',
+          location: 'global',
+          express: false,
+          credential_type: 'service_account',
+          quota_project_id: null,
+        },
+      }),
+    );
+    expect(screen.getByText('No credential yet')).toBeDefined();
+    expect(screen.queryByText('Last apply failed')).toBeNull();
+    expect(screen.queryByText(/missing credential ciphertext/)).toBeNull();
+  });
+
   test('Vertex credential Usage links to the project credits in Google Cloud', () => {
     renderPane(
       vertex({
