@@ -633,11 +633,29 @@ test.describe('workspace step and Finish', () => {
   }) => {
     const dialog = await openApiKeyDialog(page);
     await useCustomEndpoint(dialog, fake.url);
-    await pasteInto(keyField(dialog), apiKey('d26'));
+    const key = apiKey('d26');
+    await pasteInto(keyField(dialog), key);
     const name = dialog.getByRole('textbox', { name: /Upstream name/ });
     await expect(name).toHaveValue('Anthropic API key');
     await name.fill('e2e-d26-key');
+    const create = page.waitForResponse((response) =>
+      new URL(response.url()).pathname === '/admin/v1/upstreams' &&
+      response.request().method() === 'POST',
+    );
+    const install = page.waitForResponse((response) =>
+      new URL(response.url()).pathname.endsWith('/api-key') &&
+      response.request().method() === 'PUT',
+    );
     await dialog.getByRole('button', { name: 'Add upstream' }).click();
+    const created = await create;
+    expect(created.status()).toBe(201);
+    expect(created.request().postDataJSON()).not.toHaveProperty('api_key_value');
+    const shell = await created.json();
+    const installed = await install;
+    expect(installed.status()).toBe(200);
+    expect(new URL(installed.url()).pathname).toBe(`/admin/v1/upstreams/${shell.id}/api-key`);
+    expect(installed.request().headers()['if-match']).toBe(`W/"${shell.spec_revision}"`);
+    expect(installed.request().postDataJSON()).toMatchObject({ api_key_value: key });
     await expect(dialog).toBeHidden();
     await expect(page).toHaveURL(/selectedId=/);
     await expect
@@ -749,7 +767,19 @@ test.describe('workspace step and Finish', () => {
     await expect(currentRailStep(dialog)).toContainText('Key');
     await expect(dialog.getByRole('alert')).toHaveCount(1);
     expect(await toasts.count()).toBe(0);
-    expect(await liveUpstreams(adminApi)).toHaveLength(0);
+    const shells = await liveUpstreams(adminApi);
+    expect(shells).toHaveLength(1);
+    expect(shells[0]?.api_key_access).toBeUndefined();
+
+    await fake.clearKeyPolicies();
+    await pasteInto(keyField(dialog), key);
+    await expect(dialog.getByText('Key verified')).toBeVisible();
+    await dialog.getByRole('button', { name: 'Add upstream' }).click();
+    await expect(dialog).toBeHidden();
+    const installed = await liveUpstreams(adminApi);
+    expect(installed).toHaveLength(1);
+    expect(installed[0]?.id).toBe(shells[0]?.id);
+    expect(installed[0]?.api_key_access?.verified).toBe(true);
   });
 });
 

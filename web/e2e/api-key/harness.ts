@@ -393,16 +393,27 @@ export const test = base.extend<Fixtures>({
         name: options.name ?? `e2e-${testInfo.testId.slice(0, 8)}-${n}`,
         kind: 'anthropic_api_key',
         base_url: baseUrl,
-        api_key_value: options.key,
-        workspace_id: options.workspaceId ?? null,
-        skip_preflight: options.skipPreflight ?? false,
       });
       if (res.status !== 201) {
         throw new Error(
           `seed upstream → ${res.status} ${JSON.stringify(res.body)}`,
         );
       }
-      return res.body as Upstream;
+      const upstream = res.body as Upstream;
+      const installed = await adminApi.request(
+        'PUT',
+        `/admin/v1/upstreams/${upstream.id}/api-key`,
+        {
+          api_key_value: options.key,
+          workspace_id: options.workspaceId,
+          skip_preflight: options.skipPreflight ?? false,
+        },
+        upstream.spec_revision,
+      );
+      if (installed.status !== 200) {
+        throw new Error(`install key → ${installed.status}`);
+      }
+      return installed.body as Upstream;
     });
   },
   routeEnvelope: async ({ page }, use) => {

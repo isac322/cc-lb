@@ -2,6 +2,8 @@ import { expect, test } from '@playwright/test';
 
 test('provider-aware API-key create flow at supported widths', async ({ page }) => {
   const created: Array<Record<string, unknown>> = [];
+  const installs: Array<{ path: string; ifMatch?: string; body: unknown }> = [];
+  const shells = new Map<string, Record<string, unknown>>();
 
   await page.addInitScript(() => {
     localStorage.setItem('cc-lb-admin-token', 'qa');
@@ -68,24 +70,35 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
         unknown
       >;
       created.push(body);
-      return json(
-        {
-          id: `qa-${created.length}`,
-          name: body.name,
-          kind: body.kind,
-          enabled: true,
-          spec_revision: 1,
-          base_url: body.base_url ?? null,
-          warmup_enabled: false,
-          warmup_dialect_plugin: null,
-          status: {
-            last_apply_error: null,
-            last_apply_at_unix_secs: null,
-            last_warmup_at_unix_secs: null,
-          },
+      const id = `qa-${created.length}`;
+      const shell = {
+        id,
+        name: body.name,
+        kind: body.kind,
+        enabled: true,
+        spec_revision: 1,
+        base_url: body.base_url ?? null,
+        warmup_enabled: false,
+        warmup_dialect_plugin: null,
+        status: {
+          last_apply_error: null,
+          last_apply_at_unix_secs: null,
+          last_warmup_at_unix_secs: null,
         },
-        201,
-      );
+      };
+      shells.set(id, shell);
+      return json(shell, 201);
+    }
+    const install = pathname.match(/^\/admin\/v1\/upstreams\/([^/]+)\/api-key$/);
+    if (install && request.method() === 'PUT') {
+      const shell = shells.get(install[1]!);
+      if (!shell) return json({ error: 'upstream_not_found' }, 404);
+      installs.push({
+        path: pathname,
+        ifMatch: request.headers()['if-match'],
+        body: request.postDataJSON(),
+      });
+      return json({ ...shell, spec_revision: 2 });
     }
     return json({});
   });
@@ -122,7 +135,17 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
   expect(created).toHaveLength(3);
   expect(
     created.every(
-      (body) => body.kind === 'openai_api_key' && body.project_id === 'proj-browser',
+      (body) =>
+        body.kind === 'openai_api_key' &&
+        body.project_id === 'proj-browser' &&
+        !('api_key_value' in body),
     ),
   ).toBe(true);
+  expect(installs).toEqual(
+    [1, 2, 3].map((id) => ({
+      path: `/admin/v1/upstreams/qa-${id}/api-key`,
+      ifMatch: 'W/"1"',
+      body: { api_key_value: 'sk-proj-browser-qa' },
+    })),
+  );
 });

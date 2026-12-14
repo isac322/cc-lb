@@ -115,8 +115,8 @@ test.describe('key notices', () => {
       .click();
 
     const k3 = page.getByRole('status').filter({ hasText: 'Last check failed' });
-    // D-UX4: the backend `last_error` names "the endpoint" on a custom host.
-    await expect(k3).toContainText("Couldn't reach the endpoint");
+    // D-UX4: the remediation code maps to endpoint-neutral copy.
+    await expect(k3).toContainText('Could not reach the endpoint');
     await expect(k3).toContainText('Re-check → confirm the key works.');
     await expect(access(page)).toContainText('Last attempt');
     expect(await toasts.errorCount()).toBe(0);
