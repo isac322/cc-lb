@@ -284,6 +284,27 @@ impl Fixture {
         json_response(response).await
     }
 
+    async fn put_import(
+        &self,
+        uri: &str,
+        revision: Option<u64>,
+        body: Value,
+    ) -> axum::response::Response {
+        let mut request = Request::builder()
+            .method("PUT")
+            .uri(uri)
+            .header("Authorization", "Bearer test-token")
+            .header("Content-Type", "application/json");
+        if let Some(revision) = revision {
+            request = request.header("If-Match", format!("W/\"{revision}\""));
+        }
+        self.app
+            .clone()
+            .oneshot(request.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap()
+    }
+
     async fn get_json(&self, uri: &str) -> (StatusCode, Value) {
         let response = self
             .app
@@ -1853,6 +1874,256 @@ fn fingerprint(access_token: &str) -> String {
         out.push_str(&format!("{byte:02x}"));
     }
     out
+}
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn oauth_import_installs_and_replaces_supported_bundles() {
+    let (fixture, scheduler) = Fixture::new_with_scheduler().await;
+    let openai_token = test_openai_access_token("fixture-openai-account");
+    let xai_claims = URL_SAFE_NO_PAD.encode(br#"{"sub":"fixture-xai-account"}"#);
+    let xai_token = format!("fixture.{xai_claims}.signature");
+    for (kind, access_token, expected_account, project_id) in [
+        (
+            UpstreamKind::OpenaiOauth,
+            openai_token.as_str(),
+            Some("fixture-openai-account"),
+            None,
+        ),
+        (
+            UpstreamKind::GeminiOauth,
+            "fixture-gemini-access-first",
+            None,
+            Some("fixture-project"),
+        ),
+        (
+            UpstreamKind::XaiOauth,
+            xai_token.as_str(),
+            Some("fixture-xai-account"),
+            None,
+        ),
+    ] {
+        let name = format!("import-{}", kind.as_str());
+        let (status, shell) = fixture
+            .post_json("/admin/v1/upstreams", json!({"name": name, "kind": kind}))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let id: Uuid = shell["id"].as_str().unwrap().parse().unwrap();
+        let revision = shell["spec_revision"].as_u64().unwrap();
+        let before = fixture.storage.get_by_id(id).await.unwrap().unwrap();
+        assert!(before.oauth_credentials.is_none());
+
+        let mut body = json!({
+            "oauth_tokens": {
+                "access_token": access_token,
+                "expires_at_unix_secs": TEST_NOW_UNIX_SECS + 3600,
+                "scopes": ["openid"],
+            }
+        });
+        let refreshable = kind != UpstreamKind::XaiOauth;
+        if refreshable {
+            body["oauth_tokens"]["refresh_token"] = json!("fixture-refresh-first");
+            body["oauth_tokens"]["refresh_token_expires_at_unix_secs"] =
+                json!(TEST_NOW_UNIX_SECS + 7200);
+        }
+        if let Some(project_id) = project_id {
+            body["project_id"] = json!(format!(" {project_id} "));
+            body["oauth_tokens"]["oauth_profile"] = json!("antigravity");
+        }
+
+        let route = format!("/admin/v1/upstreams/{id}/oauth-credential");
+        let response = fixture.put_import(&route, Some(revision), body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{kind:?}");
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        assert_eq!(response.headers()["etag"], format!("W/\"{revision}\""));
+        let (status, installed) = json_response(response).await;
+        assert_eq!(status, StatusCode::OK, "{installed}");
+        assert_eq!(installed["name"], name);
+        let installed_bundle = fixture.decrypt_bundle(id).await;
+        assert_eq!(installed_bundle.access_token, access_token);
+        assert_eq!(installed_bundle.account_id.as_deref(), expected_account);
+        assert_eq!(installed_bundle.project_id.as_deref(), project_id);
+        assert_eq!(installed_bundle.never_refresh, !refreshable);
+        assert_eq!(installed_bundle.scopes, ["openid"]);
+        assert_eq!(
+            installed_bundle.refresh_token_expires_at_unix_secs,
+            refreshable.then_some(TEST_NOW_UNIX_SECS + 7200)
+        );
+        assert_eq!(
+            scheduler
+                .next_run_for_upstream(id, "oauth_refresh")
+                .await
+                .unwrap()
+                .is_some(),
+            refreshable
+        );
+        assert_eq!(
+            scheduler
+                .next_run_for_upstream(id, "warmup_third_party")
+                .await
+                .unwrap()
+                .is_some(),
+            kind == UpstreamKind::GeminiOauth
+        );
+
+        let first = fixture.storage.get_by_id(id).await.unwrap().unwrap();
+        let mut replacement = json!({
+            "oauth_token_bundle": {
+                "access_token": "fixture-access-replacement",
+                "expires_at_unix_secs": TEST_NOW_UNIX_SECS - 1,
+                "never_refresh": true,
+            }
+        });
+        if project_id.is_some() {
+            replacement["oauth_token_bundle"]["project_id"] = json!("replacement-project");
+        }
+        let (status, replaced) = json_response(
+            fixture
+                .put_import(&route, Some(revision), replacement)
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{replaced}");
+        let after = fixture.storage.get_by_id(id).await.unwrap().unwrap();
+        assert_eq!(
+            after.oauth_token_generation,
+            first.oauth_token_generation + 1
+        );
+        assert_eq!(after.name, first.name);
+        assert_eq!(after.workspace_id, first.workspace_id);
+        let new_bundle = fixture.decrypt_bundle(id).await;
+        assert_eq!(new_bundle.access_token, "fixture-access-replacement");
+        assert!(new_bundle.refresh_token.is_empty());
+        assert!(new_bundle.refresh_token_expires_at_unix_secs.is_none());
+        assert_eq!(new_bundle.account_id, None);
+        assert_eq!(
+            new_bundle.project_id.as_deref(),
+            project_id.map(|_| "replacement-project")
+        );
+        assert!(after.oauth_never_refresh);
+
+        let audits: Vec<_> = fixture
+            .storage
+            .query_recent_audit(AuditQueryScope::All, 0, u64::MAX, 30, true)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|row| row.route == route)
+            .collect();
+        assert_eq!(audits.len(), 2);
+        for audit in &audits {
+            assert_eq!(audit.upstream, name);
+            assert_eq!(audit.actor_kind.as_deref(), Some("break_glass"));
+            assert_eq!(audit.status, 200);
+        }
+        for output in [
+            installed.to_string(),
+            replaced.to_string(),
+            serde_json::to_string(&audits).unwrap(),
+        ] {
+            for secret in [
+                access_token,
+                "fixture-refresh-first",
+                "fixture-access-replacement",
+            ] {
+                assert!(!output.contains(secret));
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn oauth_import_rejects_wrong_kinds_and_invalid_credentials_without_mutation() {
+    let fixture = Fixture::new().await;
+    let bundle = json!({
+        "access_token": "fixture-redacted-access",
+        "refresh_token": "fixture-redacted-refresh",
+        "expires_at_unix_secs": TEST_NOW_UNIX_SECS + 3600,
+    });
+    for kind in [UpstreamKind::AnthropicApiKey, UpstreamKind::AnthropicOauth] {
+        let shell = fixture.create_upstream(kind.as_str(), kind).await;
+        let uri = format!("/admin/v1/upstreams/{}/oauth-credential", shell.id);
+        let (status, body) = json_response(
+            fixture
+                .put_import(&uri, Some(shell.revision), json!({"oauth_tokens": bundle}))
+                .await,
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "unexpected_oauth_tokens");
+        assert_eq!(
+            fixture.storage.get_by_id(shell.id).await.unwrap().unwrap(),
+            shell,
+        );
+    }
+
+    let shell = fixture
+        .create_upstream("gemini-import-validation", UpstreamKind::GeminiOauth)
+        .await;
+    let uri = format!("/admin/v1/upstreams/{}/oauth-credential", shell.id);
+    let mut valid = json!({"oauth_tokens": bundle, "project_id": "project-first"});
+    valid["oauth_tokens"]["project_id"] = json!("project-first");
+    valid["oauth_tokens"]["refresh_token_expires_at_unix_secs"] = json!(TEST_NOW_UNIX_SECS + 7200);
+    valid["oauth_tokens"]["never_refresh"] = json!(false);
+    valid["oauth_tokens"]["oauth_profile"] = json!("gemini_cli");
+
+    for (revision, status, error) in [
+        (None, StatusCode::PRECONDITION_REQUIRED, "if_match_required"),
+        (
+            Some(shell.revision + 1),
+            StatusCode::CONFLICT,
+            "stale_revision",
+        ),
+    ] {
+        let (actual, body) =
+            json_response(fixture.put_import(&uri, revision, valid.clone()).await).await;
+        assert_eq!(actual, status, "{body}");
+        assert_eq!(body["error"], error);
+    }
+
+    for (field, value, error) in [
+        ("project_id", json!("project-other"), "project_id_mismatch"),
+        ("project_id", json!(" "), "missing_project_id"),
+        (
+            "oauth_tokens/access_token",
+            json!(" "),
+            "invalid_oauth_tokens",
+        ),
+        (
+            "oauth_tokens/refresh_token",
+            json!(" "),
+            "invalid_oauth_tokens",
+        ),
+        (
+            "oauth_tokens/refresh_token_expires_at_unix_secs",
+            json!(TEST_NOW_UNIX_SECS),
+            "refresh_token_expired",
+        ),
+        (
+            "oauth_tokens/never_refresh",
+            json!(true),
+            "invalid_oauth_tokens",
+        ),
+        (
+            "oauth_tokens/oauth_profile",
+            json!("fixture-secret-shaped-invalid-profile"),
+            "invalid_oauth_credential_request",
+        ),
+    ] {
+        let mut input = valid.clone();
+        *input.pointer_mut(&format!("/{field}")).unwrap() = value;
+        let response = fixture.put_import(&uri, Some(shell.revision), input).await;
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let (status, body) = json_response(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], error);
+        assert!(!body.to_string().contains("fixture-"));
+    }
+
+    assert_eq!(
+        fixture.storage.get_by_id(shell.id).await.unwrap().unwrap(),
+        shell,
+    );
 }
 
 #[tokio::test]

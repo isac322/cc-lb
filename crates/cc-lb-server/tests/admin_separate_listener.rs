@@ -1,4 +1,12 @@
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+
+use cc_lb_aead::AeadService;
+use cc_lb_storage_api::UpstreamStore;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt as _;
+use uuid::Uuid;
 
 use crate::common;
 
@@ -114,4 +122,190 @@ async fn server_and_admin_build_metadata_agree() {
             .expect("unauthenticated admin request");
         assert_eq!(response.status, 401, "{route} must remain protected");
     }
+}
+
+async fn cli_import(
+    server: &common::TestServer,
+    subcommand: &str,
+    existing: Option<(&str, u64)>,
+    input_file: Option<&Path>,
+    body: Value,
+) -> Value {
+    let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_cc-lb"));
+    command
+        .args([
+            "admin",
+            "--base-url",
+            &format!("http://{}", server.admin_addr),
+            "upstreams",
+            subcommand,
+        ])
+        .env("CC_LB_ADMIN_TOKEN", "admin-token")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    if let Some((id, revision)) = existing {
+        command.args(["--id", id, "--revision", &revision.to_string()]);
+    }
+    command.arg("--input");
+    let bytes = serde_json::to_vec(&body).unwrap();
+    if let Some(file) = input_file {
+        tokio::fs::write(file, &bytes).await.unwrap();
+        command.arg(file);
+    } else {
+        command.arg("-").stdin(Stdio::piped());
+    }
+    let mut child = command.spawn().unwrap();
+    if input_file.is_none() {
+        child.stdin.take().unwrap().write_all(&bytes).await.unwrap();
+    }
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{}: {}",
+        subcommand,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(!text.contains("cli-fixture-secret"));
+    assert!(output.stderr.is_empty());
+    serde_json::from_str(&text).unwrap()
+}
+
+#[tokio::test]
+async fn admin_credential_cli_imports_and_replaces_credentials() {
+    let server = common::spawn_test_server().await;
+    let storage = cc_lb_storage_sqlite::open_sqlite_existing(
+        &format!("sqlite://{}", server.sqlite_path.display()),
+        Arc::new(cc_lb_clock::SystemClock),
+    )
+    .await
+    .unwrap();
+    let imported = cli_import(
+        &server,
+        "credential",
+        None,
+        None,
+        json!({
+            "name": "cli-gemini-import",
+            "kind": "gemini_oauth",
+            "project_id": "cli-first-project",
+            "warmup_enabled": false,
+            "oauth_tokens": {
+                "access_token": "cli-fixture-secret-first",
+                "never_refresh": true,
+                "expires_at_unix_secs": 1,
+            },
+        }),
+    )
+    .await;
+    let id = imported["id"].as_str().unwrap();
+    let revision = imported["spec_revision"].as_u64().unwrap();
+    let uuid: Uuid = id.parse().unwrap();
+    let before = storage.get_by_id(uuid).await.unwrap().unwrap();
+    assert!(before.oauth_credentials.is_some());
+
+    let replacement = cli_import(
+        &server,
+        "import",
+        Some((id, revision)),
+        Some(&server.config_path().with_file_name("credential.json")),
+        json!({
+            "name": "cli-gemini-replacement",
+            "oauth_token_bundle": {
+                "access_token": "cli-fixture-secret-second",
+                "never_refresh": true,
+                "expires_at_unix_secs": 2,
+                "project_id": "cli-next-project",
+            },
+        }),
+    )
+    .await;
+    assert_eq!(replacement["id"], id);
+    assert_eq!(replacement["name"], "cli-gemini-replacement");
+    let after = storage.get_by_id(uuid).await.unwrap().unwrap();
+    assert_eq!(
+        after.oauth_token_generation,
+        before.oauth_token_generation + 1
+    );
+    let bundle = after
+        .oauth_credentials
+        .unwrap()
+        .decrypt(&AeadService::from_master_key([0; 32]), uuid.as_bytes())
+        .unwrap();
+    assert_eq!(bundle.access_token, "cli-fixture-secret-second");
+    assert_eq!(bundle.project_id.as_deref(), Some("cli-next-project"));
+
+    let imported_key = cli_import(
+        &server,
+        "credential",
+        None,
+        None,
+        json!({
+            "name": "cli-api-key-import",
+            "kind": "anthropic_api_key",
+            "api_key_value": "sk-ant-api03-cli-fixture-secret-1234567890",
+            "skip_preflight": true,
+        }),
+    )
+    .await;
+    let key_id = imported_key["id"].as_str().unwrap().parse().unwrap();
+    let record = storage.get_by_id(key_id).await.unwrap().unwrap();
+    assert!(record.api_key_ciphertext.is_some());
+
+    let imported_google = cli_import(
+        &server,
+        "credential",
+        None,
+        None,
+        json!({
+            "name": "cli-vertex-import",
+            "kind": "vertex_credential",
+            "location": "global",
+            "skip_preflight": true,
+            "google_credential": json!({
+                "type": "service_account",
+                "project_id": "cli-vertex-project",
+                "client_email": "cli-fixture-secret@cli-vertex-project.iam.gserviceaccount.com",
+                "private_key": include_str!("fixtures/tls/key-a.pem"),
+            }).to_string(),
+        }),
+    )
+    .await;
+    let google_id = imported_google["id"].as_str().unwrap();
+    let revision = imported_google["spec_revision"].as_u64().unwrap();
+    assert_eq!(
+        imported_google["vertex"]["project_id"],
+        "cli-vertex-project"
+    );
+    assert_eq!(
+        imported_google["vertex"]["credential_type"],
+        "service_account"
+    );
+    let switched_google = cli_import(
+        &server,
+        "credential",
+        Some((google_id, revision)),
+        None,
+        json!({
+            "skip_preflight": true,
+            "google_credential": json!({
+                "type": "authorized_user",
+                "client_id": "cli-vertex-client",
+                "client_secret": "cli-fixture-secret-client",
+                "refresh_token": "cli-fixture-secret-refresh",
+                "quota_project_id": "cli-vertex-quota-project",
+            }).to_string(),
+        }),
+    )
+    .await;
+    assert_eq!(switched_google["id"], google_id);
+    assert_eq!(
+        switched_google["vertex"]["credential_type"],
+        "authorized_user"
+    );
+    assert_eq!(
+        switched_google["vertex"]["quota_project_id"],
+        "cli-vertex-quota-project"
+    );
 }

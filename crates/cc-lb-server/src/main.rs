@@ -1,18 +1,20 @@
 #![deny(unsafe_code)]
 
 use std::io::{Read, Write};
-use std::path::Path;
 use std::process::ExitCode;
 
 use cc_lb_server::app::{BuildError, ServeError};
 use cc_lb_server::cli::{
-    AdminCommand, AdminUpstreamsCommand, Cli, Command, ConfigCommand, run_admin_profile,
+    AdminCommand, AdminCredentialArgs, AdminUpstreamsCommand, Cli, Command, ConfigCommand,
+    run_admin_profile,
 };
 use cc_lb_server::{run_serve, serve_error_exit_code, validate};
 use clap::FromArgMatches;
 use reqwest::{Method, StatusCode};
-use serde_json::Value;
+use serde::Deserialize;
+use serde_json::{Map, Value};
 use thiserror::Error;
+use uuid::Uuid;
 
 #[global_allocator]
 static GLOBAL: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
@@ -42,6 +44,16 @@ enum AdminCliError {
     Json(#[from] serde_json::Error),
     #[error("{0}")]
     InvalidInput(&'static str),
+    #[error("invalid Google credential: {0}")]
+    InvalidGoogleCredential(&'static str),
+    #[error(
+        "upstream {id} has committed changes; check its state before retrying with --id and --revision: {source}"
+    )]
+    PartialWrite {
+        id: Uuid,
+        #[source]
+        source: Box<Self>,
+    },
 }
 
 enum RunError {
@@ -55,88 +67,298 @@ enum RunError {
 }
 
 const ADMIN_TOKEN_ENV: &str = "CC_LB_ADMIN_TOKEN";
+const UPSTREAMS_ROUTE: &str = "/admin/v1/upstreams";
 
 async fn run_admin(base_url: &str, command: AdminCommand) -> Result<(), AdminCliError> {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let client = reqwest::Client::builder()
         .build()
         .map_err(AdminCliError::Request)?;
-    let (method, path, body, revision, token) = match command {
+    let base_url = base_url.trim_end_matches('/');
+    let response = match command {
         AdminCommand::Health => {
-            let url = format!("{}/admin/health", base_url.trim_end_matches('/'));
             let response = client
-                .get(url)
+                .get(format!("{base_url}/admin/health"))
                 .send()
                 .await
                 .map_err(AdminCliError::Request)?;
-            return write_admin_response(response).await;
+            check_admin_status(response)?
         }
         AdminCommand::Upstreams {
             command: AdminUpstreamsCommand::List,
-        } => (
-            Method::GET,
-            "/admin/v1/upstreams".to_owned(),
-            None,
-            None,
-            std::env::var(ADMIN_TOKEN_ENV).map_err(|_| AdminCliError::MissingToken)?,
-        ),
+        } => {
+            AdminApi::new(&client, base_url)?
+                .request(Method::GET, UPSTREAMS_ROUTE, None, None)
+                .await?
+        }
         AdminCommand::Upstreams {
             command: AdminUpstreamsCommand::Credential(args),
-        } => {
-            let input = if args.input.as_os_str() == "-" {
-                let mut input = String::new();
-                std::io::stdin().read_to_string(&mut input)?;
-                input
-            } else {
-                std::fs::read_to_string(Path::new(&args.input))?
-            };
-            if input.trim().is_empty() {
-                return Err(AdminCliError::InvalidInput("credential input is empty"));
-            }
-            let body: Value = serde_json::from_str(&input)?;
-            let token = std::env::var(ADMIN_TOKEN_ENV).map_err(|_| AdminCliError::MissingToken)?;
-            if let Some(id) = args.id {
-                let revision = args.revision.ok_or(AdminCliError::InvalidInput(
-                    "--revision is required when updating an upstream",
-                ))?;
-                (
-                    Method::PUT,
-                    format!("/admin/v1/upstreams/{id}"),
-                    Some(body),
-                    Some(revision),
-                    token,
-                )
-            } else {
-                (
-                    Method::POST,
-                    "/admin/v1/upstreams".to_owned(),
-                    Some(body),
-                    None,
-                    token,
-                )
-            }
-        }
+        } => import_upstream_credential(&client, base_url, args).await?,
     };
-    let url = format!("{}{}", base_url.trim_end_matches('/'), path);
-    let mut request = client.request(method, url).bearer_auth(token);
-    if let Some(revision) = revision {
-        request = request.header("If-Match", revision.to_string());
-    }
-    if let Some(body) = body {
-        request = request.json(&body);
-    }
-    let response = request.send().await.map_err(AdminCliError::Request)?;
-    write_admin_response(response).await
-}
-
-async fn write_admin_response(response: reqwest::Response) -> Result<(), AdminCliError> {
-    let status = response.status();
-    if !status.is_success() {
-        return Err(AdminCliError::HttpStatus(status));
-    }
     let body = response.bytes().await.map_err(AdminCliError::Request)?;
     std::io::stdout().lock().write_all(&body)?;
     Ok(())
+}
+
+struct AdminApi<'a> {
+    client: &'a reqwest::Client,
+    base_url: &'a str,
+    token: String,
+}
+
+impl<'a> AdminApi<'a> {
+    fn new(client: &'a reqwest::Client, base_url: &'a str) -> Result<Self, AdminCliError> {
+        let token = std::env::var(ADMIN_TOKEN_ENV).map_err(|_| AdminCliError::MissingToken)?;
+        Ok(Self {
+            client,
+            base_url,
+            token,
+        })
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        revision: Option<u64>,
+        body: Option<&Map<String, Value>>,
+    ) -> Result<reqwest::Response, AdminCliError> {
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.base_url))
+            .bearer_auth(&self.token);
+        if let Some(revision) = revision {
+            request = request.header("If-Match", revision.to_string());
+        }
+        if let Some(body) = body {
+            request = request.json(body);
+        }
+        check_admin_status(request.send().await.map_err(AdminCliError::Request)?)
+    }
+}
+
+fn check_admin_status(response: reqwest::Response) -> Result<reqwest::Response, AdminCliError> {
+    if !response.status().is_success() {
+        return Err(AdminCliError::HttpStatus(response.status()));
+    }
+    Ok(response)
+}
+
+#[derive(Deserialize)]
+struct UpstreamReceipt {
+    id: Uuid,
+    spec_revision: u64,
+}
+
+struct CredentialWrite {
+    subresource: &'static str,
+    body: Map<String, Value>,
+}
+
+async fn import_upstream_credential(
+    client: &reqwest::Client,
+    base_url: &str,
+    args: AdminCredentialArgs,
+) -> Result<reqwest::Response, AdminCliError> {
+    let input = if args.input.as_os_str() == "-" {
+        let mut input = String::new();
+        std::io::stdin().read_to_string(&mut input)?;
+        input
+    } else {
+        std::fs::read_to_string(&args.input)?
+    };
+    if input.trim().is_empty() {
+        return Err(AdminCliError::InvalidInput("credential input is empty"));
+    }
+    let Value::Object(mut spec) = serde_json::from_str(&input)? else {
+        return Err(AdminCliError::InvalidInput(
+            "credential input must be a JSON object",
+        ));
+    };
+    drop(input);
+    let api = AdminApi::new(client, base_url)?;
+    let existing = args
+        .id
+        .map(|id| -> Result<_, AdminCliError> {
+            let spec_revision = args.revision.ok_or(AdminCliError::InvalidInput(
+                "--revision is required when updating an upstream",
+            ))?;
+            let id = Uuid::parse_str(&id)
+                .map_err(|_| AdminCliError::InvalidInput("--id must be an upstream UUID"))?;
+            Ok(UpstreamReceipt { id, spec_revision })
+        })
+        .transpose()?;
+    let Some(credential) = split_credential(&mut spec, existing.is_none())? else {
+        return match existing {
+            Some(upstream) => {
+                api.request(
+                    Method::PUT,
+                    &format!("{UPSTREAMS_ROUTE}/{}", upstream.id),
+                    Some(upstream.spec_revision),
+                    Some(&spec),
+                )
+                .await
+            }
+            None => {
+                api.request(Method::POST, UPSTREAMS_ROUTE, None, Some(&spec))
+                    .await
+            }
+        };
+    };
+
+    let oauth = credential.subresource == "oauth-credential";
+    // An existing shell with no token cannot enable warmup before installation.
+    let enable_warmup = existing.is_some()
+        && oauth
+        && spec.get("warmup_enabled").and_then(Value::as_bool) == Some(true);
+    if enable_warmup {
+        spec.remove("warmup_enabled");
+    }
+    let (upstream, wrote_spec) = if let Some(upstream) = existing {
+        spec.retain(|field, value| match field.as_str() {
+            "name"
+            | "base_url"
+            | "location"
+            | "express"
+            | "api_version"
+            | "project_id"
+            | "enabled"
+            | "warmup_enabled"
+            | "warmup_dialect_plugin"
+            | "workspace_id" => !value.is_null(),
+            "clear_base_url" | "clear_workspace_id" => value.as_bool() != Some(false),
+            _ => false,
+        });
+        if spec.is_empty() {
+            (upstream, false)
+        } else {
+            if !oauth {
+                // The credential PUT checks the new key against the updated
+                // spec. Do not probe the old credential against the new host.
+                spec.insert("skip_preflight".to_owned(), Value::Bool(true));
+            }
+            let updated = api
+                .request(
+                    Method::PUT,
+                    &format!("{UPSTREAMS_ROUTE}/{}", upstream.id),
+                    Some(upstream.spec_revision),
+                    Some(&spec),
+                )
+                .await?;
+            (updated.json().await.map_err(AdminCliError::Request)?, true)
+        }
+    } else {
+        let created = api
+            .request(Method::POST, UPSTREAMS_ROUTE, None, Some(&spec))
+            .await?;
+        (created.json().await.map_err(AdminCliError::Request)?, true)
+    };
+
+    let id = upstream.id;
+    let partial = |source| AdminCliError::PartialWrite {
+        id,
+        source: Box::new(source),
+    };
+    let path = format!("{UPSTREAMS_ROUTE}/{id}");
+    let response = api
+        .request(
+            Method::PUT,
+            &format!("{path}/{}", credential.subresource),
+            Some(upstream.spec_revision),
+            Some(&credential.body),
+        )
+        .await
+        .map_err(|error| if wrote_spec { partial(error) } else { error })?;
+    if enable_warmup {
+        let installed: UpstreamReceipt = response
+            .json()
+            .await
+            .map_err(|error| partial(AdminCliError::Request(error)))?;
+        let warmup = Map::from_iter([("warmup_enabled".to_owned(), Value::Bool(true))]);
+        return api
+            .request(
+                Method::PUT,
+                &path,
+                Some(installed.spec_revision),
+                Some(&warmup),
+            )
+            .await
+            .map_err(partial);
+    }
+    Ok(response)
+}
+
+fn split_credential(
+    spec: &mut Map<String, Value>,
+    create: bool,
+) -> Result<Option<CredentialWrite>, AdminCliError> {
+    let tokens = spec.remove("oauth_tokens");
+    let bundle = spec.remove("oauth_token_bundle");
+    if tokens.is_some() && bundle.is_some() {
+        return Err(AdminCliError::InvalidInput(
+            "provide either oauth_tokens or oauth_token_bundle, not both",
+        ));
+    }
+    let tokens = tokens.or(bundle).filter(|value| !value.is_null());
+    let key = spec
+        .remove("api_key_value")
+        .filter(|value| !value.is_null());
+    let google = spec
+        .remove("google_credential")
+        .filter(|value| !value.is_null());
+    let mut body = Map::new();
+    let subresource = match (tokens, key, google) {
+        (Some(tokens), None, None) => {
+            body.insert("oauth_tokens".to_owned(), tokens);
+            move_field(spec, &mut body, "project_id");
+            "oauth-credential"
+        }
+        (None, Some(key), None) => {
+            body.insert("api_key_value".to_owned(), key);
+            move_field(spec, &mut body, "workspace_id");
+            if !create {
+                move_field(spec, &mut body, "clear_workspace_id");
+            }
+            move_field(spec, &mut body, "skip_preflight");
+            "api-key"
+        }
+        (None, None, Some(google)) => {
+            let raw = google.as_str().ok_or(AdminCliError::InvalidInput(
+                "google_credential must contain a JSON string",
+            ))?;
+            let canonical = cc_lb_vertex_auth::parse_credential(raw.as_bytes())
+                .map_err(|error| AdminCliError::InvalidGoogleCredential(error.code()))?;
+            let cred_type = serde_json::to_value(canonical.credential_type())?;
+            if create {
+                spec.insert("vertex_credential_type".to_owned(), cred_type.clone());
+                if spec.get("project_id").is_none_or(Value::is_null)
+                    && let Some(project_id) = canonical.project_id()
+                {
+                    spec.insert(
+                        "project_id".to_owned(),
+                        Value::String(project_id.to_owned()),
+                    );
+                }
+            }
+            body.insert("vertex_credential_type".to_owned(), cred_type);
+            body.insert("google_credential".to_owned(), google);
+            move_field(spec, &mut body, "skip_preflight");
+            "google-credential"
+        }
+        (None, None, None) => return Ok(None),
+        _ => {
+            return Err(AdminCliError::InvalidInput(
+                "provide only one upstream credential family",
+            ));
+        }
+    };
+    Ok(Some(CredentialWrite { subresource, body }))
+}
+
+fn move_field(source: &mut Map<String, Value>, destination: &mut Map<String, Value>, field: &str) {
+    if let Some(value) = source.remove(field) {
+        destination.insert(field.to_owned(), value);
+    }
 }
 
 fn main() -> ExitCode {

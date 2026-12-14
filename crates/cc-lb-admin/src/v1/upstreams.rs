@@ -27,7 +27,7 @@ use cc_lb_control::subscription_metadata_hook::{
     store_subscription_metadata,
 };
 use cc_lb_control::xai_subscription::{XaiBootstrap, XaiCreditBalances};
-use cc_lb_oauth_protocol::OAuthAccountIdentity;
+use cc_lb_oauth_protocol::{OAuthAccountIdentity, account_id_from_access_token};
 use cc_lb_quota::{
     UnifiedQuotaObservation, build_subscription_quota_samples, parse_anthropic_unified_headers,
 };
@@ -144,6 +144,10 @@ pub(crate) fn router() -> ProtectedRouter {
             put(put_upstream_google_credential),
         )
         .route(
+            "/admin/v1/upstreams/{id}/oauth-credential",
+            put(put_upstream_oauth_credential),
+        )
+        .route(
             "/admin/v1/upstreams/{id}/subscription-metadata",
             get(get_upstream_subscription_metadata),
         )
@@ -217,13 +221,19 @@ impl ForbiddenCredentials {
         let (field, reason) = if self.api_key_value {
             ("api_key_value", "Use PUT /admin/v1/upstreams/{id}/api-key")
         } else if self.oauth_token_bundle {
-            ("oauth_token_bundle", "Use the OAuth sign-in flow")
+            (
+                "oauth_token_bundle",
+                "Use PUT /admin/v1/upstreams/{id}/oauth-credential",
+            )
         } else if self.oauth_tokens {
-            ("oauth_tokens", "Use the OAuth sign-in flow")
+            (
+                "oauth_tokens",
+                "Use PUT /admin/v1/upstreams/{id}/oauth-credential",
+            )
         } else if self.google_credential {
             (
                 "google_credential",
-                "Google credential installation is not supported here",
+                "Use PUT /admin/v1/upstreams/{id}/google-credential",
             )
         } else {
             return Ok(());
@@ -306,6 +316,32 @@ struct PutGoogleCredentialBody {
     vertex_credential_type: VertexCredentialType,
     #[serde(default)]
     skip_preflight: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PutOAuthCredentialBody {
+    #[serde(alias = "oauth_token_bundle", with = "ImportedOAuthBundle")]
+    oauth_tokens: OAuthTokenBundle,
+    project_id: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(remote = "OAuthTokenBundle")]
+struct ImportedOAuthBundle {
+    access_token: String,
+    #[serde(default)]
+    refresh_token: String,
+    expires_at_unix_secs: u64,
+    refresh_token_expires_at_unix_secs: Option<u64>,
+    account_id: Option<String>,
+    project_id: Option<String>,
+    #[serde(default)]
+    oauth_profile: cc_lb_aead::GeminiOAuthProfile,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    never_refresh: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2421,15 +2457,7 @@ async fn update_upstream(
                 }
                 let mut bundle = decrypt_oauth_bundle(&state, &current)?;
                 bundle.project_id = Some(project_id.to_owned());
-                oauth_tokens = Some(OAuthTokensCreate {
-                    tokens: AeadEncryptedField::<OAuthTokenBundle>::encrypt(
-                        &state.aead,
-                        &bundle,
-                        current.id.as_bytes(),
-                    )
-                    .map_err(|_| UpstreamError::CredentialDecrypt)?,
-                    never_refresh: bundle.never_refresh,
-                });
+                oauth_tokens = Some(encrypt_oauth_tokens(&state, current.id, &bundle)?);
             }
             PreparedApiKeyUpdate::default()
         }
@@ -2587,17 +2615,7 @@ async fn put_upstream_google_credential(
             install_upstream_google_credential(state, &id, &headers, identity, body).await
         }
         Err(rejection) => {
-            let status = match rejection.status() {
-                StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
-                other => other,
-            };
-            return no_store(
-                (
-                    status,
-                    Json(json!({"error": "invalid_google_credential_request"})),
-                )
-                    .into_response(),
-            );
+            return credential_body_error(rejection, "invalid_google_credential_request");
         }
     };
     no_store(result.into_response())
@@ -2617,9 +2635,6 @@ async fn install_upstream_google_credential(
             detail: "Only Vertex credential upstreams accept Google credentials".to_owned(),
         });
     }
-    if current.vertex_credential_type != Some(body.vertex_credential_type) {
-        return Err(vertex_credential_type_mismatch());
-    }
     let credential = parse_credential(body.google_credential.as_bytes()).map_err(|error| {
         UpstreamError::InvalidInput {
             field: "google_credential".to_owned(),
@@ -2627,7 +2642,10 @@ async fn install_upstream_google_credential(
         }
     })?;
     if credential.credential_type() != body.vertex_credential_type {
-        return Err(vertex_credential_type_mismatch());
+        return Err(UpstreamError::InvalidInput {
+            field: "vertex_credential_type".to_owned(),
+            reason: "Must match the supplied Google credential type".to_owned(),
+        });
     }
     let config = current
         .vertex
@@ -2665,28 +2683,201 @@ async fn install_upstream_google_credential(
             error: "credential_encryption_failed",
             detail: error.to_string(),
         })?;
+    let mut fields_changed = vec!["google_credential"];
+    if current.vertex_credential_type != Some(body.vertex_credential_type) {
+        fields_changed.push("vertex_credential_type");
+    }
     write_upstream(
         state,
         identity,
         current,
         UpstreamUpdate {
             api_key_ciphertext: Some(ciphertext),
+            vertex_credential_type: Some(Some(body.vertex_credential_type)),
             vertex_quota_project_id: Some(credential.quota_project_id().map(str::to_owned)),
             reset_api_key_poll_state: true,
             ..UpstreamUpdate::default()
         },
-        vec!["google_credential"],
+        fields_changed,
         Some(check),
         "/google-credential",
     )
     .await
 }
 
-fn vertex_credential_type_mismatch() -> UpstreamError {
-    UpstreamError::InvalidInput {
-        field: "vertex_credential_type".to_owned(),
-        reason: "The Google credential type must match the upstream's credential type".to_owned(),
+async fn put_upstream_oauth_credential(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(identity): Extension<AdminIdentity>,
+    body: Result<Json<PutOAuthCredentialBody>, JsonRejection>,
+) -> Response {
+    let result = match body {
+        Ok(Json(body)) => {
+            install_upstream_oauth_credential(state, &id, &headers, identity, body).await
+        }
+        Err(rejection) => {
+            return credential_body_error(rejection, "invalid_oauth_credential_request");
+        }
+    };
+    no_store(result.into_response())
+}
+
+fn credential_body_error(rejection: JsonRejection, error: &'static str) -> Response {
+    let status = match rejection.status() {
+        StatusCode::UNPROCESSABLE_ENTITY => StatusCode::BAD_REQUEST,
+        other => other,
+    };
+    no_store((status, Json(json!({"error": error}))).into_response())
+}
+
+async fn install_upstream_oauth_credential(
+    state: AdminState,
+    id: &str,
+    headers: &HeaderMap,
+    identity: AdminIdentity,
+    mut body: PutOAuthCredentialBody,
+) -> Result<Response, UpstreamError> {
+    let current = upstream_for_write(&state, id, headers).await?;
+    prepare_imported_oauth_bundle(
+        current.kind,
+        &mut body.oauth_tokens,
+        body.project_id.as_deref(),
+        cc_lb_clock::unix_secs(state.clock.now()),
+    )?;
+    let oauth_tokens = encrypt_oauth_tokens(&state, current.id, &body.oauth_tokens)?;
+    drop(body);
+    let mut fields_changed = vec!["oauth_tokens"];
+    if current.kind == UpstreamKind::GeminiOauth {
+        fields_changed.push("project_id");
     }
+    write_upstream(
+        state,
+        identity,
+        current,
+        UpstreamUpdate {
+            oauth_tokens: Some(oauth_tokens),
+            ..UpstreamUpdate::default()
+        },
+        fields_changed,
+        None,
+        "/oauth-credential",
+    )
+    .await
+}
+
+fn prepare_imported_oauth_bundle(
+    kind: UpstreamKind,
+    bundle: &mut OAuthTokenBundle,
+    project_id: Option<&str>,
+    now: u64,
+) -> Result<(), UpstreamError> {
+    if !matches!(
+        kind,
+        UpstreamKind::OpenaiOauth | UpstreamKind::GeminiOauth | UpstreamKind::XaiOauth
+    ) {
+        return Err(UpstreamError::BadRequest {
+            error: "unexpected_oauth_tokens",
+            detail: "OAuth token import is supported only for OpenAI, Gemini, and xAI OAuth"
+                .to_owned(),
+        });
+    }
+    if bundle.access_token.trim().is_empty() {
+        return Err(UpstreamError::BadRequest {
+            error: "invalid_oauth_tokens",
+            detail: "access_token must be non-empty".to_owned(),
+        });
+    }
+    if kind == UpstreamKind::XaiOauth && bundle.refresh_token.is_empty() {
+        bundle.never_refresh = true;
+    }
+    if bundle.never_refresh {
+        if !bundle.refresh_token.is_empty() || bundle.refresh_token_expires_at_unix_secs.is_some() {
+            return Err(UpstreamError::BadRequest {
+                error: "invalid_oauth_tokens",
+                detail: "access-only OAuth imports must not include a refresh token or refresh-token expiry"
+                    .to_owned(),
+            });
+        }
+    } else {
+        if bundle.refresh_token.trim().is_empty() {
+            return Err(UpstreamError::BadRequest {
+                error: "invalid_oauth_tokens",
+                detail: "refresh_token must be non-empty".to_owned(),
+            });
+        }
+        if bundle
+            .refresh_token_expires_at_unix_secs
+            .is_some_and(|deadline| deadline <= now)
+        {
+            return Err(UpstreamError::BadRequest {
+                error: "refresh_token_expired",
+                detail: "refresh_token_expires_at_unix_secs must be in the future".to_owned(),
+            });
+        }
+    }
+
+    if kind == UpstreamKind::GeminiOauth {
+        let missing_project_id = || UpstreamError::BadRequest {
+            error: "missing_project_id",
+            detail: "Gemini OAuth requires a non-empty project_id".to_owned(),
+        };
+        let request = project_id.map(str::trim);
+        let from_bundle = bundle.project_id.as_deref().map(str::trim);
+        if request == Some("") || from_bundle == Some("") {
+            return Err(missing_project_id());
+        }
+        if let (Some(request), Some(from_bundle)) = (request, from_bundle)
+            && request != from_bundle
+        {
+            return Err(UpstreamError::BadRequest {
+                error: "project_id_mismatch",
+                detail: "request project_id does not match oauth_tokens.project_id".to_owned(),
+            });
+        }
+        let project_id = request.or(from_bundle).ok_or_else(missing_project_id)?;
+        if bundle.project_id.as_deref() != Some(project_id) {
+            bundle.project_id = Some(project_id.to_owned());
+        }
+    } else {
+        if project_id.is_some() || bundle.project_id.is_some() {
+            let provider = if kind == UpstreamKind::OpenaiOauth {
+                "OpenAI"
+            } else {
+                "xAI"
+            };
+            return Err(UpstreamError::BadRequest {
+                error: "unexpected_project_id",
+                detail: format!("{provider} OAuth does not accept project_id"),
+            });
+        }
+        if bundle
+            .account_id
+            .as_deref()
+            .is_none_or(|account_id| account_id.trim().is_empty())
+        {
+            bundle.account_id = if kind == UpstreamKind::OpenaiOauth {
+                account_id_from_access_token(&bundle.access_token)
+            } else {
+                cc_lb_oauth_protocol::xai_identity_from_token(&bundle.access_token).account_id
+            };
+        }
+    }
+    Ok(())
+}
+
+fn encrypt_oauth_tokens(
+    state: &AdminState,
+    id: Uuid,
+    bundle: &OAuthTokenBundle,
+) -> Result<OAuthTokensCreate, UpstreamError> {
+    let tokens =
+        AeadEncryptedField::<OAuthTokenBundle>::encrypt(&state.aead, bundle, id.as_bytes())
+            .map_err(|_| UpstreamError::CredentialDecrypt)?;
+    Ok(OAuthTokensCreate {
+        tokens,
+        never_refresh: bundle.never_refresh,
+    })
 }
 
 fn validate_workspace_fields(
@@ -2825,7 +3016,7 @@ async fn write_upstream(
     if let Some(check) = check {
         update.api_key_access = Some(check.access);
     }
-    let oauth_project_changed = update.oauth_tokens.is_some();
+    let oauth_changed = update.oauth_tokens.is_some();
     let updated =
         match UpstreamStore::update(storage.as_ref(), current.id, current.revision, update).await {
             Ok(updated) => updated,
@@ -2843,11 +3034,11 @@ async fn write_upstream(
 
     let post_commit_tracker = state.post_commit_tracker.clone();
     complete_after_commit(&post_commit_tracker, async move {
-        if oauth_project_changed {
+        if oauth_changed {
             if let Err(error) = super::oauth::seed_oauth_bootstrap_tasks(&state, &updated).await {
                 super::oauth::rebuild_after_committed_failure(
                     &state,
-                    "OAuth project change seeding",
+                    "OAuth credential change seeding",
                 )
                 .await;
                 return Err(UpstreamError::from(error));

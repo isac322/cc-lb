@@ -213,6 +213,96 @@ fn has(value: &Value, permission: &str) -> bool {
 }
 
 #[tokio::test]
+async fn oauth_import_requires_the_credential_grant_in_enforce() {
+    let fixture = RbacTest::new().await;
+    let manager = fixture.manager().await;
+    let spec_writer = fixture.human("spec-writer");
+    let credential_writer = fixture.human("credential-writer");
+    let spec_role = fixture
+        .create(
+            None,
+            "upstream-spec",
+            &["upstreams:create", "upstreams:update"],
+        )
+        .await;
+    let credential_role = fixture
+        .create(
+            None,
+            "upstream-credential",
+            &["upstream_credentials:update"],
+        )
+        .await;
+    fixture
+        .assign(
+            &fixture.session(Some(&spec_writer)).await,
+            &spec_role,
+            false,
+        )
+        .await;
+    fixture
+        .assign(
+            &fixture.session(Some(&credential_writer)).await,
+            &credential_role,
+            false,
+        )
+        .await;
+    fixture.enter_enforce(&manager).await;
+
+    let (status, _, shell) = fixture
+        .request(
+            Some(&spec_writer),
+            "POST",
+            "/admin/v1/upstreams",
+            None,
+            Some(json!({"kind": "openai_oauth", "name": "delegated-import"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{shell}");
+    let uri = format!("/admin/v1/upstreams/{}", text(&shell, "id"));
+    let revision = Some(num(&shell, "spec_revision"));
+    let body = json!({
+        "oauth_tokens": {
+            "access_token": "fixture-oauth-access",
+            "expires_at_unix_secs": 4_000_000_000u64,
+            "never_refresh": true,
+        }
+    });
+    let (status, _, error) = fixture
+        .request(
+            Some(&spec_writer),
+            "PATCH",
+            &uri,
+            revision,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+
+    let route = format!("{uri}/oauth-credential");
+    let (status, _, error) = fixture
+        .request(
+            Some(&spec_writer),
+            "PUT",
+            &route,
+            revision,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    let (status, _, imported) = fixture
+        .request(
+            Some(&credential_writer),
+            "PUT",
+            &route,
+            revision,
+            Some(body),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{imported}");
+    assert_eq!(imported["id"], shell["id"]);
+}
+
+#[tokio::test]
 async fn m_off_head_edge_modes_do_not_weaken_control_plane_or_route_map() {
     let fixture = RbacTest::new().await;
     let manager = fixture.manager().await;

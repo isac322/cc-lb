@@ -400,7 +400,7 @@ async fn qa_adm_5_legacy_vertex_principal_hint_is_hidden_and_credential_cannot_b
 }
 
 #[tokio::test]
-async fn google_credential_put_only_installs_matching_encrypted_credentials() {
+async fn google_credential_put_installs_and_switches_types_with_matching_json() {
     let harness = spawn_api_key_harness().await;
     let (status, shell, headers) = request(
         &harness.app,
@@ -461,20 +461,18 @@ async fn google_credential_put_only_installs_matching_encrypted_credentials() {
         harness.storage.get_by_id(id).await.unwrap().unwrap(),
         before
     );
+    let service_account = json!({
+        "type": "service_account",
+        "client_email": "fixture@fixture-project.iam.gserviceaccount.com",
+        "private_key": include_str!("../../cc-lb-server/tests/fixtures/tls/key-a.pem"),
+    })
+    .to_string();
     for rejected in [
         input(
             "service_account",
             credential("quota-first", "fixture-refresh-first"),
         ),
-        input(
-            "authorized_user",
-            json!({
-                "type": "service_account",
-                "client_email": "fixture@fixture-project.iam.gserviceaccount.com",
-                "private_key": include_str!("../../cc-lb-server/tests/fixtures/tls/key-a.pem"),
-            })
-            .to_string(),
-        ),
+        input("authorized_user", service_account.clone()),
     ] {
         let (status, body, _) =
             request(&harness.app, "PUT", &uri, Some(rejected), Some(etag)).await;
@@ -525,20 +523,29 @@ async fn google_credential_put_only_installs_matching_encrypted_credentials() {
         &harness.app,
         "PUT",
         &uri,
-        Some(input(
-            "authorized_user",
-            credential("quota-second", "fixture-refresh-second"),
-        )),
+        Some(input("service_account", service_account)),
         Some(headers["etag"].to_str().unwrap()),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{replaced}");
     assert_eq!(replaced["spec_revision"], stored.revision + 1);
-    assert_eq!(replaced["vertex"]["quota_project_id"], "quota-second");
+    assert_eq!(replaced["vertex"]["credential_type"], "service_account");
+    assert!(replaced["vertex"]["quota_project_id"].is_null());
     assert!(replaced["status"]["last_apply_error"].is_null());
     let after = harness.storage.get_by_id(id).await.unwrap().unwrap();
-    assert_ne!(after.api_key_ciphertext, stored.api_key_ciphertext);
-    assert!(after.api_key_ciphertext.is_some());
+    let plaintext = harness
+        .state
+        .aead
+        .decrypt(
+            after.api_key_ciphertext.as_ref().unwrap(),
+            &cc_lb_vertex_auth::vertex_credential_aad(&id.to_string()),
+        )
+        .unwrap();
+    let stored_credential = cc_lb_vertex_auth::parse_credential(&plaintext).unwrap();
+    assert_eq!(
+        Some(stored_credential.credential_type()),
+        after.vertex_credential_type
+    );
 
     for body in [installed, replaced] {
         assert!(body.get("google_credential").is_none());
@@ -548,7 +555,7 @@ async fn google_credential_put_only_installs_matching_encrypted_credentials() {
         for private in [
             "fixture-client",
             "fixture-refresh-first",
-            "fixture-refresh-second",
+            "fixture@fixture-project.iam.gserviceaccount.com",
         ] {
             assert!(!text.contains(private));
         }

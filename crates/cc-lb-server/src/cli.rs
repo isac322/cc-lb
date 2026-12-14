@@ -104,7 +104,7 @@ pub enum AdminUpstreamsCommand {
 
 #[derive(Debug, Args)]
 pub struct AdminCredentialArgs {
-    /// Existing upstream id to update; omit to create a new upstream.
+    /// Existing upstream ID to update; omit to create a new upstream.
     #[arg(long)]
     pub id: Option<String>,
     /// JSON file containing the credential request body, or `-` for stdin.
@@ -156,7 +156,7 @@ mod tests {
         assert!(matches!(cli.command, Some(Command::Admin { .. })));
     }
     #[test]
-    fn admin_gemini_credential_import_parses_from_stdin() {
+    fn admin_credential_import_parses_from_stdin() {
         let cli = Cli::try_parse_from([
             "cc-lb",
             "admin",
@@ -172,10 +172,40 @@ mod tests {
             cli.command,
             Some(Command::Admin {
                 command: AdminCommand::Upstreams {
-                    command: AdminUpstreamsCommand::Credential(_),
+                    command: AdminUpstreamsCommand::Credential(args),
                 },
                 ..
-            })
+            }) if args.input.as_os_str() == "-" && args.id.is_none()
+        ));
+    }
+
+    #[test]
+    fn admin_credential_import_alias_parses_replacement() {
+        let cli = Cli::try_parse_from([
+            "cc-lb",
+            "admin",
+            "--base-url",
+            "http://127.0.0.1:9090",
+            "upstreams",
+            "import",
+            "--id",
+            "b92d314f-70e1-4337-91c4-d83ff2422973",
+            "--revision",
+            "3",
+            "--input",
+            "credential.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Admin {
+                command: AdminCommand::Upstreams {
+                    command: AdminUpstreamsCommand::Credential(args),
+                },
+                ..
+            }) if args.input.as_os_str() == "credential.json"
+                && args.id.as_deref() == Some("b92d314f-70e1-4337-91c4-d83ff2422973")
+                && args.revision == Some(3)
         ));
     }
 }
