@@ -292,7 +292,21 @@ export function classifyVertexCredential(
   return reason?.startsWith('vertex_credential_') ? 'warning' : 'ok';
 }
 
+/**
+ * The runtime reports an upstream created without a credential (the first
+ * step of create-then-install) as an apply error. That is a setup step, not a
+ * failure. Matches the validation messages in cc-lb-control.
+ */
+export function isMissingCredentialError(
+  error: string | null | undefined,
+): boolean {
+  return /\bmissing (?:api_key_ciphertext|oauth credentials|credential ciphertext)$/.test(
+    error ?? '',
+  );
+}
+
 export type UpstreamAttentionReason =
+  | 'credential_missing'
   | 'apply_error'
   | 'key_unverified'
   | 'credential_check';
@@ -304,6 +318,8 @@ export function upstreamAttentionReason(
   upstream: Upstream,
 ): UpstreamAttentionReason | null {
   if (!upstream.enabled) return null;
+  if (isMissingCredentialError(upstream.status.last_apply_error))
+    return 'credential_missing';
   if (upstream.status.last_apply_error) return 'apply_error';
   if (apiKeyAccessOf(upstream)?.verified === false) return 'key_unverified';
   if (

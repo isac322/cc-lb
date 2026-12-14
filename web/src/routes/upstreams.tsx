@@ -180,6 +180,7 @@ import { providerPlanLabel } from '../lib/providerPlan';
 import {
   capabilitiesOf,
   classifyVertexCredential,
+  isMissingCredentialError,
   PROVIDER_FAMILIES,
   PROVIDER_LABELS,
   type ProviderFamily,
@@ -441,6 +442,8 @@ function rowProblem(
   row: UpstreamUsageRow,
 ): { tone: 'warn' | 'danger'; label: string } | null {
   if (row.nudge) return { tone: row.nudge.tone, label: row.nudge.label };
+  if (isMissingCredentialError(row.upstream.status.last_apply_error))
+    return { tone: 'warn', label: 'Needs credential' };
   if (
     row.upstream.kind !== 'anthropic_oauth' &&
     row.upstream.kind.endsWith('_oauth') &&
@@ -2161,6 +2164,7 @@ export function DetailView({
     upstream.enabled,
     upstreamRuntimeStatus?.status,
     reconnectNudge,
+    upstream.status.last_apply_error,
   );
   const recheckKey = useRecheckApiKey();
   const keyAccess = apiKeyAccessOf(upstream);
@@ -2902,13 +2906,19 @@ export function DetailView({
       orgMeta?.overage_credit_eligible ||
       (orgMeta?.overage_credit_amount_minor_units != null &&
         orgMeta.overage_credit_amount_minor_units > 0));
-  const applyError = isSubscription
-    ? null
-    : upstreamRuntimeStatus?.last_apply_error;
+  // A shell created before its credential is installed is a setup step.
+  const credentialMissing =
+    isMissingCredentialError(upstream.status.last_apply_error) ||
+    isMissingCredentialError(upstreamRuntimeStatus?.last_apply_error);
+  const applyError =
+    isSubscription || credentialMissing
+      ? null
+      : upstreamRuntimeStatus?.last_apply_error;
   const refreshFailing =
     isSubscription &&
     upstream.kind !== 'anthropic_oauth' &&
     !reconnectNudge &&
+    !credentialMissing &&
     Boolean(
       upstream.status.last_apply_error ||
         upstreamRuntimeStatus?.last_apply_error,
@@ -2916,6 +2926,7 @@ export function DetailView({
   const hasNotices =
     reconnectNudge != null ||
     refreshFailing ||
+    credentialMissing ||
     keyNotice != null ||
     !!applyError ||
     !!hasBillingNotice ||
@@ -3051,6 +3062,12 @@ export function DetailView({
                       Re-check failed: {errorMessage(recheckKey.error)}
                     </p>
                   ) : null}
+                </Notice>
+              ) : null}
+              {credentialMissing ? (
+                <Notice tone="warning" title="No credential yet">
+                  Connect a credential to start routing requests to this
+                  upstream.
                 </Notice>
               ) : null}
               {applyError ? (

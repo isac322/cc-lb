@@ -219,7 +219,12 @@ export function buildUpstreamUsageRows({
     );
     return {
       upstream,
-      health: upstreamHealth(upstream.enabled, runtime?.status, nudge),
+      health: upstreamHealth(
+        upstream.enabled,
+        runtime?.status,
+        nudge,
+        upstream.status.last_apply_error,
+      ),
       nudge,
       runtimeError: runtime?.last_apply_error ?? null,
       windows: latestRow?.windows ?? [],
