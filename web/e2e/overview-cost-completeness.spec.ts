@@ -1,4 +1,5 @@
 import { expect, type Locator, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { PricingCompleteness, UsageBucket } from '../src/lib/api';
 
 const NOW = Date.parse('2026-11-14T12:00:00Z') / 1000;
@@ -62,7 +63,7 @@ async function installPricingFixtures(
     const url = new URL(route.request().url());
     const path = url.pathname;
     const json = (body: unknown) => route.fulfill({ json: body });
-    if (path === '/admin/v1/auth/session') return json({ authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static', email: null, display_name: 'Pricing QA', expires_at_unix_secs: null, auth_mode: 'static_token' });
+    if (path === '/admin/v1/auth/session') return json({ ...ENROLLED_SESSION_POLICY, authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static', email: null, display_name: 'Pricing QA', expires_at_unix_secs: null, auth_mode: 'static_token' });
     if (path === '/admin/health') return json({ status: 'ok', version: 'fixture', git_sha: 'fixture', uptime_secs: 1 });
     if (path === '/admin/v1/upstreams') return json({ upstreams });
     if (path === '/admin/v1/principals') return json({ principals: [{ id: PRINCIPAL, name: 'Pricing principal', kind: 'machine', enabled: true, revision: 1, allowed_models: [], allowed_upstreams: [], default_limits: [] }] });

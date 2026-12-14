@@ -1,5 +1,6 @@
 import { Ticket } from 'lucide-react';
 import type { QuotaSnapshot } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import type { CouponInventory } from '../../lib/couponInventory';
 import type { CouponNudge } from '../../lib/couponNudge';
 import { capabilitiesOf } from '../../lib/providers';
@@ -54,7 +55,11 @@ export function UpstreamCouponTrigger({
   onClick: (trigger: HTMLButtonElement) => void;
   disabled?: boolean;
 }) {
-  if (!capabilitiesOf(upstream.kind).limitReset) {
+  const can = useOrdinaryPermission();
+  if (
+    !can('upstreams:read_account') ||
+    !capabilitiesOf(upstream.kind).limitReset
+  ) {
     return null;
   }
   const count = inventory?.total ?? null;

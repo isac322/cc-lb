@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 const NOW_SEC = 1_794_683_225;
 
@@ -210,6 +211,7 @@ async function installMockAdmin(page: Page, theme: 'dark' | 'light') {
         display_name: 'QA',
         expires_at_unix_secs: null,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (path === '/admin/health') {

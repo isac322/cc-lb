@@ -147,9 +147,24 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     };
   }, [loadSession, showRequired]);
 
+  const refreshSession = useCallback(async () => {
+    await loadSession(false);
+  }, [loadSession]);
+
+  const authenticated = sessionState.status === 'authenticated';
+  useEffect(() => {
+    if (!authenticated) return;
+    const onFocus = () => void refreshSession();
+    window.addEventListener('focus', onFocus);
+    return () => window.removeEventListener('focus', onFocus);
+  }, [authenticated, refreshSession]);
+
   if (sessionState.status === 'authenticated') {
     return (
-      <AuthSessionProvider session={sessionState.session}>
+      <AuthSessionProvider
+        session={sessionState.session}
+        refreshSession={refreshSession}
+      >
         {children}
       </AuthSessionProvider>
     );

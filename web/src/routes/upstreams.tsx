@@ -63,6 +63,7 @@ import {
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { SplitFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import { ProviderLogo } from '../components/ui/ProviderLogo';
 import {
   Badge,
@@ -151,6 +152,7 @@ import {
   ApiError,
   type ApiKeyProvider,
   apiKeyAccessOf,
+  isPermissionDenied,
   keyUsageProvenance,
   type OrganizationMetadataInner,
   type SubscriptionMetadataResponse,
@@ -158,6 +160,7 @@ import {
   windowLabel,
   XAI_QUOTA_WINDOWS,
 } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { getWindowColor } from '../lib/colors';
 import {
   creditChartCoordinate,
@@ -814,6 +817,10 @@ function UpstreamSidebarToolbar({
 }
 
 function UpstreamsPage() {
+  const can = useOrdinaryPermission();
+  const mayCreate =
+    can('upstreams:create') || can('upstream_credentials:update');
+  const mayReconnect = can('upstream_credentials:update');
   const search = Route.useSearch();
   const providerScope = useEffectiveProviders();
   const { selectedId, action } = search;
@@ -875,12 +882,12 @@ function UpstreamsPage() {
     }
     if (handledCreateAction.current) return;
     handledCreateAction.current = true;
-    openCreate();
+    if (mayCreate) openCreate();
     navigate({
       replace: true,
       search: (previous) => ({ ...previous, action: undefined }),
     });
-  }, [action, navigate, openCreate]);
+  }, [action, mayCreate, navigate, openCreate]);
 
   // One clock for every quota judgment on this render: the row figures, the
   // attention filter and the attention sort.
@@ -1097,6 +1104,7 @@ function UpstreamsPage() {
   }, [sortInputsPending, selected, firstVisibleId, navigate]);
 
   const total = scopedRows.length;
+  const denied = isPermissionDenied(upstreamUsage.inventoryError);
 
   return (
     <SplitFrame>
@@ -1125,14 +1133,16 @@ function UpstreamsPage() {
                 .join(' · ')
         }
         action={
-          <Button
-            size="sm"
-            variant="primary"
-            iconLeft={<Plus />}
-            onClick={openCreate}
-          >
-            Add upstream
-          </Button>
+          mayCreate && !denied ? (
+            <Button
+              size="sm"
+              variant="primary"
+              iconLeft={<Plus />}
+              onClick={openCreate}
+            >
+              Add upstream
+            </Button>
+          ) : undefined
         }
         loading={upstreamUsage.isLoading}
         totalCount={total}
@@ -1434,7 +1444,10 @@ function UpstreamsPage() {
         }}
         selectedId={selectedId}
         onSelect={select}
-        empty={<UpstreamsListEmpty onCreate={openCreate} />}
+        empty={
+          <UpstreamsListEmpty onCreate={mayCreate ? openCreate : undefined} />
+        }
+        unavailable={denied ? <PermissionState /> : undefined}
         skeletonTestId="upstream-list-loading-row"
       />
 
@@ -1445,11 +1458,11 @@ function UpstreamsPage() {
         key={selected?.id ?? 'none'}
         className={cx(
           'min-h-0 min-w-0 flex-1 flex-col',
-          selected ? 'flex' : 'hidden md:flex',
+          denied ? 'hidden' : selected ? 'flex' : 'hidden md:flex',
         )}
         data-testid="upstream-detail-pane"
       >
-        {selected ? (
+        {denied ? null : selected ? (
           <DetailView
             key={selected.id}
             upstream={selected}
@@ -1480,7 +1493,12 @@ function UpstreamsPage() {
       </div>
 
       <UpstreamConnectDialog
-        target={connectTarget}
+        target={
+          !denied &&
+          (connectTarget?.mode === 'reconnect' ? mayReconnect : mayCreate)
+            ? connectTarget
+            : null
+        }
         onClose={() => setConnectTarget(null)}
         onCreated={(created) => select(created.id)}
       />
@@ -1744,6 +1762,11 @@ export function DetailView({
   /** Opens the shared connect dialog for this provider. */
   onConnect: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('upstreams:update');
+  const canDelete = can('upstreams:delete');
+  const canReplace = can('upstream_credentials:update');
+  const canRecheck = can('upstreams:probe_stored');
   const { action } = Route.useSearch();
   const capabilities = capabilitiesOf(upstream.kind);
   const authMode = upstreamAuthMode(upstream.kind);
@@ -1797,8 +1820,8 @@ export function DetailView({
       replace: true,
       search: (previous) => ({ ...previous, action: undefined }),
     });
-    if (isSubscription) onConnect();
-  }, [action, isSubscription, onConnect, navigate]);
+    if (isSubscription && canReplace) onConnect();
+  }, [action, canReplace, isSubscription, onConnect, navigate]);
 
   // Keep a separate wall clock for snapshot freshness/countdowns. Series
   // requests use stable range keys and resolve their own absolute bounds
@@ -2257,7 +2280,7 @@ export function DetailView({
     });
 
   const identityRefreshButton =
-    upstreamProvider === 'anthropic' ? (
+    upstreamProvider === 'anthropic' && canRecheck ? (
       <IconButton
         label="Refresh subscription metadata"
         disabled={triggerSubscriptionMetadataRefresh.isPending}
@@ -2309,7 +2332,9 @@ export function DetailView({
       headerAction={identityRefreshButton}
     >
       <div data-testid="upstream-metadata-strip" className="min-h-9">
-        {metadataPending ? (
+        {isPermissionDenied(subscriptionMetadataQ.error) ? (
+          <PermissionState headingLevel={3} />
+        ) : metadataPending ? (
           <IdentitySkeleton />
         ) : subscriptionMetadataQ.isError && !subscriptionMetadataQ.data ? (
           <p className="text-body-sm text-danger-text">
@@ -2931,9 +2956,10 @@ export function DetailView({
             onEnabledChange={(checked) =>
               setEnabledConfirm({ open: true, enabled: checked })
             }
-            enabledDisabled={toggle.isPending}
+            enabledDisabled={!canEdit || toggle.isPending}
             pendingLabel={togglePendingLabel}
             onDelete={() => setConfirmDeleteOpen(true)}
+            deleteDisabled={!canDelete}
             deleting={del.isPending}
           />
         }
@@ -2956,8 +2982,14 @@ export function DetailView({
                   kind={keyNotice}
                   provider={apiKeyProvider}
                   lastError={keyAccess?.last_error ?? null}
-                  onReplace={() => setReplaceOpen(true)}
-                  onRecheck={() => recheckKey.mutate(upstream.id)}
+                  onReplace={
+                    canReplace ? () => setReplaceOpen(true) : undefined
+                  }
+                  onRecheck={
+                    canRecheck
+                      ? () => recheckKey.mutate(upstream.id)
+                      : undefined
+                  }
                   rechecking={recheckKey.isPending}
                   recheckError={
                     recheckKey.error ? errorMessage(recheckKey.error) : null
@@ -2979,6 +3011,7 @@ export function DetailView({
                     <Button
                       size="sm"
                       iconLeft={<KeyRound />}
+                      disabled={!canReplace}
                       onClick={() => setReplaceOpen(true)}
                     >
                       Replace credential
@@ -2997,6 +3030,7 @@ export function DetailView({
                       size="sm"
                       iconLeft={<RefreshCw />}
                       loading={recheckKey.isPending}
+                      disabled={!canRecheck}
                       onClick={() => recheckKey.mutate(upstream.id)}
                     >
                       {recheckKey.isPending ? 'Checking…' : 'Re-check'}
@@ -3160,6 +3194,7 @@ export function DetailView({
                         <Button
                           size="sm"
                           iconLeft={<KeyRound />}
+                          disabled={!canReplace}
                           onClick={onConnect}
                         >
                           {hasBoundToken ? 'Reconnect' : 'Connect'}
@@ -3390,6 +3425,7 @@ export function DetailView({
                         <Button
                           size="sm"
                           iconLeft={<KeyRound />}
+                          disabled={!canReplace}
                           onClick={onConnect}
                         >
                           {hasBoundToken ? 'Reconnect' : 'Connect'}
@@ -3466,6 +3502,7 @@ export function DetailView({
                 </span>
               }
               action={
+                !canReplace ||
                 vertexCredentialHealth === 'rejected' ? undefined : (
                   <Button
                     size="sm"
@@ -3524,14 +3561,16 @@ export function DetailView({
 
       {isSubscription ? null : (
         <UpstreamConnectDialog
-          target={replaceOpen ? { mode: 'replace', upstream } : null}
+          target={
+            canReplace && replaceOpen ? { mode: 'replace', upstream } : null
+          }
           onClose={() => setReplaceOpen(false)}
           onCreated={() => setReplaceOpen(false)}
         />
       )}
 
       <ConfirmDialog
-        open={confirmDeleteOpen}
+        open={canDelete && confirmDeleteOpen}
         onOpenChange={setConfirmDeleteOpen}
         title="Delete upstream?"
         description={
@@ -3559,7 +3598,7 @@ export function DetailView({
       />
 
       <ConfirmDialog
-        open={enabledConfirm.open}
+        open={canEdit && enabledConfirm.open}
         onOpenChange={(open) =>
           setEnabledConfirm((prev) => ({ ...prev, open }))
         }

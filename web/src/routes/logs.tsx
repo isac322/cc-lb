@@ -21,6 +21,7 @@ import {
 import * as z from 'zod';
 import { LOGS_EMPTY_COPY } from '../components/onboarding/logsEmptyCopy';
 import { ConsoleFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   buttonClassName,
@@ -37,10 +38,12 @@ import { TimeRangeBounds } from '../components/ui/TimeRangeBounds';
 import { TimeRangeStrip } from '../components/ui/TimeRangeStrip';
 import {
   eventTime,
+  isPermissionDenied,
   type RequestEvent,
   type RequestEventKind,
   RequestEventKindSchema,
 } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import {
   GENERATION_REQUEST_EVENT_KINDS,
   LOG_STATUS_FILTER_VALUES,
@@ -229,6 +232,7 @@ function resetRowsScroll(el: HTMLElement | null) {
 }
 
 function LogsPage() {
+  const canTail = useOrdinaryPermission()('request_events:get');
   const filters = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const { session: sessionFilter } = filters;
@@ -536,6 +540,14 @@ function LogsPage() {
   ];
   const panelFilterCount = filterChips.length + (hasCustomRange ? 1 : 0);
 
+  if (isPermissionDenied(feed.error)) {
+    return (
+      <ConsoleFrame title="Logs">
+        <PermissionState />
+      </ConsoleFrame>
+    );
+  }
+
   return (
     <ConsoleFrame title="Logs">
       {/* Filters and the density strip sit on the ground; only the table
@@ -632,11 +644,13 @@ function LogsPage() {
                 )}
                 onPressedChange={setUserRequestedTailing}
                 pressed={effectiveTailing}
-                disabled={filters.until_unix_secs != null}
+                disabled={!canTail || filters.until_unix_secs != null}
                 title={
-                  filters.until_unix_secs != null
-                    ? 'Live tail is off while the range has a fixed end. Extend the range to now to resume.'
-                    : undefined
+                  !canTail
+                    ? 'Your current permissions allow request history only.'
+                    : filters.until_unix_secs != null
+                      ? 'Live tail is off while the range has a fixed end. Extend the range to now to resume.'
+                      : undefined
                 }
               >
                 <span

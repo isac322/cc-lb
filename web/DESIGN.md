@@ -57,6 +57,7 @@ frames:
   /logs: console
   /audit: console
   /plugins: document
+  /access: document
   /settings: document
 typography:
   display:
@@ -108,17 +109,6 @@ spacing:
 # cc-lb Admin Web Design System
 
 Mechanical token, primitive, path, and route parity checks run via `bun run check:ui` (`../scripts/check-web-ui.mjs`). This document owns visual tokens, typography, component interaction rules, and route-level UI contracts.
-
-## Section Map
-
-- `## 1. Identity & Brand`
-- `## 2. Colors, Severity & Data Semantics`
-- `## 3. Typography & Readability`
-- `## 4. Spacing, Surfaces & Responsive Rhythm`
-- `## 5. Components & Interaction Anatomy`
-- `## 6. Motion & Keyboard/Touch Accessibility`
-- `## 7. Time Controls, Pricing Completeness & Bounded History`
-- `## 8. Route Contracts` (Shell + all 10 routes: `/`, `/providers/$provider`, `/upstreams`, `/principals`, `/connect`, `/federation`, `/logs`, `/audit`, `/plugins`, `/settings`)
 
 ## 1. Identity & Brand
 
@@ -226,9 +216,10 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 ## 8. Route Contracts
 
 - **Global Shell & `⌘K`** (`src/components/layout/Sidebar.tsx`, `src/components/CommandPalette.tsx`):
-  - **9 sidebar links in 3 groups**: **`Use`** (`Connect` `/connect` at top) → **`Monitor`** (`Overview` `/`, `Logs` `/logs`, `Audit` `/audit`) → **`Configure`** (`Upstreams` `/upstreams`, `Principals` `/principals`, `Plugins` `/plugins`, `Federation` `/federation`, `Settings` `/settings`). Do **not** merge `Audit` into `Logs` or `Plugins` into `Settings`. Rail collapses 208px → 56px (`⌘B`).
+  - **10 sidebar links in 3 groups**: **`Use`** (`Connect` `/connect` at top) → **`Monitor`** (`Overview` `/`, `Logs` `/logs`, `Audit` `/audit`) → **`Configure`** (`Upstreams` `/upstreams`, `Principals` `/principals`, `Plugins` `/plugins`, `Federation` `/federation`, `Access` `/access`, `Settings` `/settings`). Do **not** merge `Audit` into `Logs` or `Plugins` into `Settings`. Rail collapses 208px → 56px (`⌘B`).
   - **Mobile bottom tab bar** (`<lg`): strictly `Overview`, `Upstreams`, `Principals`, `Logs`, `More` (`Connect` stays in `More`/desktop only).
   - **`⌘K` Command Palette**: derives routes dynamically from `useDesignNavigation('desktop')` + quick actions (`Connect local client`, `Filter error logs`, `Configure proxy endpoint`).
+  - **Permission state**: use an unframed `PermissionState` for denied data. Keep navigation and readable sections available; no toast, blank list, or fabricated zero.
 
 - **`/` (`Overview`, `src/routes/index.tsx`, `src/overview/MultiProviderOverview.tsx`)**:
   - `sr-only` `PageHeader`, tight incident banner stack (`LiveTailFailureBanner`, `OAuthReconnectSummary`, `UpstreamApplyFailureSummary`), no header `Connect` CTA button.
@@ -243,6 +234,7 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
   - `EntityList` (always-visible S1 two-row toolbar matching `/principals`: row 1 full-width search alone; row 2 left `Filter` popover with orthogonal **Status** / **Auth** / **Provider** facets plus removable active-filter pill, and right-aligned explicit `Sort: Attention | Highest usage | Name` popover; default sort `Needs attention first`: terminal OAuth reconnect nudges → danger → warn → healthy → disabled) + `DetailPane`. Every `DetailSection` follows `[Title + Status/Help left / Action right]`.
   - List rows: two lines, right peak `%` (omitted for API keys) + provider-specific window facts (`ROW_WINDOWS_BY_PROVIDER`): Anthropic (`5h`, `7d`, `Fable`), OpenAI (`5h`, `7d`, plus whole `Coins` balance), xAI (`XAI_QUOTA_WINDOWS`: weekly `7d` and untimed monthly `1mo`), and Gemini (4 windows with `Stale`/group placeholders).
   - OAuth detail: notices → **Quota** (`LimitResetAction`: coupon confirmation modal preserves positive owned inventory even if temporarily unusable; compact table layout with Fable qualitative giveback `Fable portion restored`, collapsed Details, inline single polite `status` warning guidance for wasted/low-value/expiring coupons without redundant full-limit info banners, History drawer preserves overlay focus; xAI OAuth renders `XaiCreditStrip` for prepaid/pay-as-you-go balances and a quiet `<HelpIcon>` explaining billing-period warm-up exclusion) + **Quota history** (plus 96px Credits subchart for OpenAI) → **Recent requests** → **Credential** (3-col grid) + collapsible **Account metadata** (refresh button in `headerAction`, no empty `min-h-36`) → full-width **Warm-up** (`WarmupCardMinimal`: shared `HelpIcon`, no duplicate `!warmup_enabled` banner or `min-h-12` gap; single status story + action + drawer). API-key detail swaps Quota/Credential for **API usage** (`Get reported usage` in `action`, plain-text tooltip without buttons; xAI `CreditStrip` labels spend `Cost at list price` and surfaces `xai_spending_limit` / `xai_zero_rpm` billing stops) + **Access** (`Endpoint` inline/Change, `Workspace`, `Usage data`).
+  - Install API keys and Vertex credentials through dedicated actions, never ordinary upstream edits. Reconnect and import go through OAuth.
   - OpenAI coupon confirmation: show the selected credit's scope, plan support, and observed main allowance windows. Missing or stale usage stays unknown and never disables Use. Require a selected, available, plan-supported Codex credit; a reported expiry must be valid and in the future. Highlight the selected credit's expiry when it falls within 24h or on or before a covered window's next natural reset. The list and detail triggers show the earliest at-risk expiry among available, plan-supported Codex credits.
   - OpenAI claim results: keep the confirmation open after a definite rejection and show its safe reason, or the provider's HTTP status if the reason is absent. Keep an uncertain result in the pending-result view; checking the outcome must never resubmit the claim.
 
@@ -276,6 +268,11 @@ Shared primitives live in `src/components/ui/`: `primitives.tsx`, `Select.tsx`, 
 
 - **`/plugins` (`src/routes/plugins.tsx`, `src/components/plugins/`)**:
   - Top-level `Tabs` (`Library` | `Default chains`, `?tab=defaults`) with `<Badge tone="neutral">` counts and `Principals` link in `trailing`. `Library` uses a single `Upload plugin` modal trigger (`size="md"`, header leading on phones; no desktop inline dropzone box), clickable keyboard-accessible rows without `Inspect` button, and compact `w-12` `Actions` cell. `Default chains` renders a 2-column `.glass` card layout (`Router` ordered filter steps + header `Add filter` popover, `Shape` single-select radio list) copied onto newly created principals (manual and Federation JIT). Detail page puts `Use this plugin` (including `Configure new principal defaults`) in sticky right sidebar, resolves `default_principal_plugin_chain` entries in `Used by`, moves slot descriptions into focusable `<HelpIcon>` / `<Hint>`, and omits empty `Manage` section on Built-in plugins.
+
+- **`/access` (`src/routes/access.tsx`)**:
+  - `DocumentFrame`: always show the mode badge. Eligible humans see only the next step (Off → Shadow → Enforce). Confirm transitions; downgrade is break-glass only and warns that ordinary routes reopen fleet-wide.
+  - Default: None or adopted Viewer for new humans. Show eligibility separately from proposals. Inline banners show the release, exact adds/removals, risk stars and notes. Apply affects all holders. Clear the default first if the Viewer proposal is ineligible.
+  - People: identity, kind, status, and one built-in picker (Viewer, Admin, No role). Disclose and preserve custom bindings; no custom role editor. Confirm actor status changes. Refetch on stale writes with inline guidance; never replay.
 
 - **`/settings` (`src/routes/settings.tsx`, `src/components/settings-config/ConfigEditor.tsx`)**:
   - `sr-only` `PageHeader`, no Version card. Ordered sections: **Proxy endpoint** (`max-w-3xl`, `INPUT_SM_CLASS` + disabled-when-clean `secondary` Save + `Open Connect`, `<HelpIcon>` instead of Notice) → **Configuration** (single top status strip inside card + right-aligned `CategoryStatusSummary` preventing layout jump; zero routine/valid banners; pristine operational-risk fields use a single merged `<HelpIcon tone="warn">` and show inline banners only when edited; 390px dirty toolbar wraps `Save to config file` full-width on row 2) → collapsible **Config history** (`Button ghost` + `aria-expanded`, auto-expands on error) → **Data & backups** (`max-w-3xl`) → **Localization** (`max-w-3xl`, defensive `try/catch` around locale enumeration).

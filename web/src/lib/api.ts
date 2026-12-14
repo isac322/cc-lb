@@ -96,6 +96,18 @@ export function apiErrorDetail(error: ApiError): string | null {
   return null;
 }
 
+export function isPermissionDenied(error: unknown): boolean {
+  // The admin RBAC middleware audits authz_denied and returns forbidden.
+  return (
+    error instanceof ApiError &&
+    error.status === 403 &&
+    (error.code === 'forbidden' || error.code === 'authz_denied')
+  );
+}
+
+export const RbacModeSchema = z.enum(['off', 'shadow', 'enforce']);
+export type RbacMode = z.infer<typeof RbacModeSchema>;
+
 export function getUnauthorizedAuthMode(error: unknown): AdminAuthMode | null {
   if (!(error instanceof ApiError) || error.status !== 401) {
     return null;
@@ -113,6 +125,12 @@ export const AuthSessionSchema = z.object({
   display_name: z.string().nullable(),
   expires_at_unix_secs: z.number().int().nonnegative().nullable(),
   auth_mode: AdminAuthModeSchema,
+  permissions: z.array(z.string()),
+  catalog_epoch: z.number().int().nonnegative(),
+  mode: RbacModeSchema,
+  actor_id: z.string().nullable(),
+  actor_etag: z.number().int().nonnegative().nullable(),
+  settings_etag: z.number().int().nonnegative(),
 });
 
 export type AuthSession = z.infer<typeof AuthSessionSchema>;

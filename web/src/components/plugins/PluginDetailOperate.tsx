@@ -1,6 +1,7 @@
 import { Trash2 } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { type PluginEntry, usePatchPlugin } from '../../lib/queries';
 import { Button, cx, INPUT_SM_CLASS, Section } from '../ui/primitives';
 
@@ -11,6 +12,11 @@ export function PluginDetailOperate({
   plugin: PluginEntry;
   onDelete: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canRename = can('plugins:update');
+  const canDelete = can(
+    plugin.refcount > 0 ? 'plugin_chains:update' : 'plugins:delete',
+  );
   const patch = usePatchPlugin();
   const [isEditingLabel, setIsEditingLabel] = useState(false);
   const [editLabelValue, setEditLabelValue] = useState(plugin.label ?? '');
@@ -31,7 +37,7 @@ export function PluginDetailOperate({
     );
   };
 
-  if (plugin.is_builtin) {
+  if (plugin.is_builtin || (!canRename && !canDelete)) {
     return null;
   }
 
@@ -40,7 +46,7 @@ export function PluginDetailOperate({
       <div className="space-y-5">
         <div>
           <h3 className="text-title-card text-text">Label</h3>
-          {isEditingLabel ? (
+          {canRename && isEditingLabel ? (
             // Phones: the input takes its own full-width row with Save and
             // Cancel under it; from `sm` all three share one row.
             <div
@@ -88,18 +94,22 @@ export function PluginDetailOperate({
               >
                 {plugin.label || 'No label'}
               </span>
-              <Button size="sm" onClick={() => setIsEditingLabel(true)}>
-                Edit
-              </Button>
+              {canRename ? (
+                <Button size="sm" onClick={() => setIsEditingLabel(true)}>
+                  Edit
+                </Button>
+              ) : null}
             </div>
           )}
         </div>
-        <div className="border-t border-row pt-4">
-          <Button variant="danger" size="sm" onClick={onDelete}>
-            <Trash2 aria-hidden="true" strokeWidth={1.75} />
-            Delete plugin
-          </Button>
-        </div>
+        {canDelete ? (
+          <div className="border-t border-row pt-4">
+            <Button variant="danger" size="sm" onClick={onDelete}>
+              <Trash2 aria-hidden="true" strokeWidth={1.75} />
+              Delete plugin
+            </Button>
+          </div>
+        ) : null}
       </div>
     </Section>
   );

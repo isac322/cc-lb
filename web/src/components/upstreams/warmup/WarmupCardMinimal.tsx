@@ -2,6 +2,7 @@ import { History, Zap } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { windowLabel } from '../../../lib/api';
+import { useOrdinaryPermission } from '../../../lib/authSession';
 import { getWindowColor } from '../../../lib/colors';
 import {
   COPY,
@@ -319,6 +320,9 @@ function WarmupCardMinimalInner({
   upstream,
   credentialNoticeShown,
 }: Required<WarmupCardProps>) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('upstreams:update');
+  const canFire = can('upstreams:warmup');
   const updateSettings = useUpdateUpstreamWarmupSettings();
   const clearPlugin = useClearUpstreamWarmupDialectPlugin();
   const fireWarmup = useFireNowUpstreamWarmup();
@@ -695,6 +699,7 @@ function WarmupCardMinimalInner({
         // Lane choices come from the summary; firing before it loads would
         // silently drop the default "Both" on multi-lane upstreams.
         disabled={
+          !canFire ||
           !summary ||
           firing ||
           fireWarmup.isPending ||
@@ -719,7 +724,7 @@ function WarmupCardMinimalInner({
         aria-label="Toggle warmup"
         checked={upstream.warmup_enabled}
         data-testid="warmup-switch"
-        disabled={settingsPending}
+        disabled={!canEdit || settingsPending}
         onChange={handleToggle}
         className="ml-1"
       />
@@ -858,7 +863,7 @@ function WarmupCardMinimalInner({
                       size="sm"
                       value={selectedPluginValue}
                       onChange={handlePluginChange}
-                      disabled={settingsPending}
+                      disabled={!canEdit || settingsPending}
                       aria-label={COPY.dialectPluginLabel}
                       allLabel={COPY.defaultPluginOption}
                       options={[
@@ -943,7 +948,7 @@ function WarmupCardMinimalInner({
         </div>
 
         <ConfirmDialog
-          open={confirmFireOpen}
+          open={canFire && confirmFireOpen}
           onOpenChange={handleConfirmFireOpenChange}
           title={COPY.confirmFireTitle}
           description={COPY.confirmFireBody.replace(

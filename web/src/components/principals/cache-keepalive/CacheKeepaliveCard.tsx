@@ -1,7 +1,8 @@
 import { History, SlidersHorizontal } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import { ApiError } from '../../../lib/api';
+import { ApiError, isPermissionDenied } from '../../../lib/api';
+import { useOrdinaryPermission } from '../../../lib/authSession';
 import {
   type Principal,
   useCacheKeepaliveSummary,
@@ -11,6 +12,7 @@ import {
 import { undoToast } from '../../../lib/undoToast';
 import { DetailSection } from '../../ui/DetailPane';
 import { HelpIcon } from '../../ui/HelpIcon';
+import { PermissionState } from '../../ui/PermissionState';
 import {
   Button,
   cx,
@@ -99,12 +101,15 @@ function MetricTile({
 }
 
 export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('cache_keepalive:update');
+  const canRead = can('cache_keepalive:read');
   const updateSettings = useUpdatePrincipalCacheKeepalive();
   // Sibling principal writes bump the revision this toggle would submit, so the
   // switch stays locked for the whole shared write, not just its own request.
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const togglePending = updateSettings.isPending;
-  const toggleLocked = togglePending || principalWritePending;
+  const toggleLocked = !canEdit || togglePending || principalWritePending;
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [sessionsOpen, setSessionsOpen] = useState(false);
   const enabled = principal.cache_keepalive?.enabled ?? false;
@@ -195,6 +200,7 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
         variant={!enabled ? 'ghost' : 'secondary'}
         iconLeft={<History />}
         size="sm"
+        disabled={!canRead}
         onClick={() => setSessionsOpen(true)}
       >
         Sessions
@@ -203,6 +209,7 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
         variant={!enabled ? 'ghost' : 'secondary'}
         iconLeft={<SlidersHorizontal />}
         size="sm"
+        disabled={!canEdit}
         onClick={() => setSettingsOpen(true)}
       >
         Settings
@@ -234,7 +241,9 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
         title={headerTitle}
         action={headerActions}
       >
-        {!enabled ? null : summaryQ.isError && !summary ? (
+        {!enabled ? null : isPermissionDenied(summaryQ.error) ? (
+          <PermissionState headingLevel={3} />
+        ) : summaryQ.isError && !summary ? (
           <div
             className="flex items-center justify-between gap-3 rounded-sm bg-danger/8 px-3 py-2 text-body"
             role="alert"
@@ -333,12 +342,12 @@ export function CacheKeepaliveCard({ principal }: { principal: Principal }) {
       </DetailSection>
 
       <CacheKeepaliveSettingsDrawer
-        open={settingsOpen}
+        open={canEdit && settingsOpen}
         onOpenChange={setSettingsOpen}
         principal={principal}
       />
       <CacheKeepaliveSessionsDrawer
-        open={sessionsOpen}
+        open={canRead && sessionsOpen}
         onOpenChange={setSessionsOpen}
         principal={principal}
       />

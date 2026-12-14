@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 // Sanitized admin event shapes captured during dashboard QA (2026-11-15).
 // Provider/model/status values are independent of the table's layout helpers.
@@ -23,7 +24,7 @@ for (const theme of ['light', 'dark']) {
       await page.route('**/admin/**', async (route) => {
         const path = new URL(route.request().url()).pathname;
         const json = (body: unknown) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
-        if (path === '/admin/v1/auth/session') return json({ authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static', email: null, display_name: 'QA', expires_at_unix_secs: null, auth_mode: 'static_token' });
+        if (path === '/admin/v1/auth/session') return json({ ...ENROLLED_SESSION_POLICY, authority: 'e2e', subject: 'operator', kind: 'human', provider_id: 'static', email: null, display_name: 'QA', expires_at_unix_secs: null, auth_mode: 'static_token' });
         if (path === '/admin/v1/events/recent') return json({ events: history, observed: true, count: history.length, limit: 200 });
         if (path === '/admin/v1/events/detail') return json(rows.find((row) => row.event_id === new URL(route.request().url()).searchParams.get('id')));
         if (path === '/admin/v1/events/histogram') return json({ buckets: [], bucket_ms: 60000, bucket_count: 0 });

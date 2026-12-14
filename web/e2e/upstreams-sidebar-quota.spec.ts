@@ -1,4 +1,5 @@
 import { expect, type Page, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 import type { AuthSession, QuotaSnapshot } from '../src/lib/api';
 
 type UpstreamFixture = {
@@ -71,6 +72,7 @@ async function installAppFixtures(
         display_name: 'E2E operator',
         expires_at_unix_secs: Math.floor(Date.now() / 1000) + 3600,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       } satisfies AuthSession);
     }
     if (pathname === '/admin/v1/upstreams' && method === 'GET') {

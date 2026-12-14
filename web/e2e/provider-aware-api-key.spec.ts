@@ -1,4 +1,5 @@
 import { expect, test } from '@playwright/test';
+import { ENROLLED_SESSION_POLICY } from '../src/lib/test-utils/sessionPolicy';
 
 test('provider-aware API-key create flow at supported widths', async ({ page }) => {
   const created: Array<Record<string, unknown>> = [];
@@ -28,6 +29,7 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
         display_name: 'QA',
         expires_at_unix_secs: 2_000_000_000,
         auth_mode: 'static_token',
+        ...ENROLLED_SESSION_POLICY,
       });
     }
     if (pathname === '/admin/v1/upstreams' && request.method() === 'GET') {

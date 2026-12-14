@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
+import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import { AuthRequiredGate } from './AuthRequiredGate';
 
 function SessionConsumer() {
@@ -50,6 +51,7 @@ describe('AuthRequiredGate', () => {
             provider_id: 'cloudflare',
             email: 'alice@example.com',
             display_name: 'Alice',
+            ...ENROLLED_SESSION_POLICY,
             expires_at_unix_secs: 2_000_000_000,
             auth_mode: 'external',
           }),
@@ -178,6 +180,7 @@ describe('AuthRequiredGate', () => {
             provider_id: 'cloudflare',
             email: 'alice@example.com',
             display_name: 'Alice',
+            ...ENROLLED_SESSION_POLICY,
             expires_at_unix_secs: 2_000_000_000,
             auth_mode: 'external',
           }),

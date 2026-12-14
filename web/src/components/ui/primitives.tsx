@@ -451,6 +451,7 @@ export function ConfirmDialog({
   confirmDisabled = false,
   pending = false,
   closeOnConfirm = true,
+  finalFocus,
   children,
 }: {
   open: boolean;
@@ -466,6 +467,7 @@ export function ConfirmDialog({
   confirmDisabled?: boolean;
   pending?: boolean;
   closeOnConfirm?: boolean;
+  finalFocus?: BaseAlertDialog.Popup.Props['finalFocus'];
 }) {
   // While the confirmed action is in flight the dialog owns the interaction:
   // no backdrop click, Escape or Cancel may tear it down mid-request.
@@ -484,6 +486,7 @@ export function ConfirmDialog({
       <BaseAlertDialog.Portal>
         <BaseAlertDialog.Backdrop className="fixed inset-0 z-50 bg-modal-backdrop transition-opacity duration-150 ease-out data-[ending-style]:opacity-0 data-[starting-style]:opacity-0" />
         <BaseAlertDialog.Popup
+          finalFocus={finalFocus}
           className={cx(
             'fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 z-50 w-[calc(100%-2rem)] outline-none',
             'bg-bg-sub border border-subtle-strong rounded-md shadow-overlay flex flex-col max-h-[85vh] max-w-sm',

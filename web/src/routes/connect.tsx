@@ -24,6 +24,7 @@ import {
 } from '../components/federation/setupGenerators';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { DocumentFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Badge,
   Button,
@@ -47,7 +48,11 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { Tabs, tabPanelProps } from '../components/ui/Tabs';
-import type { FederationIssuer, FederationRule } from '../lib/api';
+import {
+  type FederationIssuer,
+  type FederationRule,
+  isPermissionDenied,
+} from '../lib/api';
 import { useProxyOrigin } from '../lib/proxyOrigin';
 import {
   useFederationIssuers,
@@ -570,7 +575,11 @@ function ConnectPage() {
           </div>
         </div>
 
-        {authKind === 'federation' && federationError ? (
+        {authKind === 'federation' &&
+        (isPermissionDenied(issuersQuery.error) ||
+          isPermissionDenied(rulesQuery.error)) ? (
+          <PermissionState />
+        ) : authKind === 'federation' && federationError ? (
           <Notice
             tone="danger"
             title="Failed to load federation status"

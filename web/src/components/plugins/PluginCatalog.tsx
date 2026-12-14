@@ -1,8 +1,11 @@
 import { Copy, Trash2, Upload } from 'lucide-react';
 import { useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { isPermissionDenied } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { useGcPlugins, usePluginRegistry } from '../../lib/queries';
 import { useCopyButton } from '../../lib/useCopyButton';
+import { PermissionState } from '../ui/PermissionState';
 import {
   Badge,
   Button,
@@ -59,6 +62,8 @@ export function PluginCatalog({
   onSelectPlugin: (id: string) => void;
   onUpload?: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canClean = can('plugins:delete');
   const reg = usePluginRegistry();
   const hasRegistryData = reg.data !== undefined;
   const pendingWithoutData =
@@ -102,6 +107,8 @@ export function PluginCatalog({
     });
   };
 
+  if (isPermissionDenied(reg.error)) return <PermissionState />;
+
   return (
     <>
       <Section
@@ -128,17 +135,19 @@ export function PluginCatalog({
         }
         action={
           <div className="flex flex-wrap items-center gap-2 max-sm:w-full max-sm:flex-row-reverse max-sm:justify-end">
-            <Button
-              size="md"
-              variant="secondary"
-              disabled={gcPending}
-              loading={gcPending}
-              title="Remove uploaded WASM blobs no longer referenced by any registered plugin. Registered plugins remain available, even when Used by is 0."
-              onClick={() => setGcConfirmOpen(true)}
-              className="max-sm:order-2"
-            >
-              {gcPending ? 'Cleaning...' : 'Clean orphaned uploads'}
-            </Button>
+            {canClean ? (
+              <Button
+                size="md"
+                variant="secondary"
+                disabled={gcPending}
+                loading={gcPending}
+                title="Remove uploaded WASM blobs no longer referenced by any registered plugin. Registered plugins remain available, even when Used by is 0."
+                onClick={() => setGcConfirmOpen(true)}
+                className="max-sm:order-2"
+              >
+                {gcPending ? 'Cleaning...' : 'Clean orphaned uploads'}
+              </Button>
+            ) : null}
             {onUpload ? (
               <Button
                 size="md"
@@ -398,7 +407,12 @@ export function PluginCatalog({
                           </TableCell>
                           <TableCell className="text-right">
                             <div className="flex items-center justify-end gap-1">
-                              {p.is_builtin ? null : (
+                              {p.is_builtin ||
+                              !can(
+                                p.refcount > 0
+                                  ? 'plugin_chains:update'
+                                  : 'plugins:delete',
+                              ) ? null : (
                                 <IconButton
                                   label="Delete plugin"
                                   title={
@@ -447,7 +461,7 @@ export function PluginCatalog({
       />
 
       <ConfirmDialog
-        open={gcConfirmOpen}
+        open={canClean && gcConfirmOpen}
         onOpenChange={setGcConfirmOpen}
         destructive
         title="Clean orphaned uploads?"

@@ -53,6 +53,7 @@ vi.mock('../lib/queries', async () => {
     useCreateFromOauthDraft: vi.fn(),
     useCreateUpstream: vi.fn(),
     useDeleteUpstream: vi.fn(),
+    useInstallUpstreamApiKey: vi.fn(),
     useOAuthComplete: vi.fn(),
     useOAuthStart: vi.fn(),
     usePrincipalNameMap: vi.fn(),
@@ -576,6 +577,9 @@ beforeEach(() => {
     mutationResult() as never,
   );
   vi.mocked(queries.useCreateUpstream).mockReturnValue(
+    mutationResult() as never,
+  );
+  vi.mocked(queries.useInstallUpstreamApiKey).mockReturnValue(
     mutationResult() as never,
   );
   vi.mocked(queries.useStartOauthDraft).mockReturnValue(
@@ -1958,8 +1962,14 @@ describe('/upstreams refresh retention', () => {
 });
 
 describe('/upstreams mutation pending UX', () => {
-  test('create pending locks resubmission and modal dismissal while showing progress', async () => {
-    const create = vi.fn().mockReturnValue(inFlight());
+  test('creating an API-key upstream locks the modal through credential installation', async () => {
+    const shell = Promise.withResolvers<Upstream>();
+    const create = vi.fn().mockReturnValue(shell.promise);
+    const install = vi.fn().mockReturnValue(inFlight());
+    vi.mocked(queries.useInstallUpstreamApiKey).mockReturnValue({
+      ...mutationResult(),
+      mutateAsync: install,
+    } as never);
     vi.mocked(queries.useCreateUpstream).mockReturnValue({
       mutate: vi.fn(),
       mutateAsync: create,
@@ -2027,9 +2037,8 @@ describe('/upstreams mutation pending UX', () => {
       name: 'api-key-primary',
       kind: 'anthropic_api_key',
       base_url: null,
-      api_key_value: 'sk-ant-api03-test',
-      workspace_id: null,
     });
+    expect(install).not.toHaveBeenCalled();
 
     vi.mocked(queries.useCreateUpstream).mockReturnValue({
       mutate: vi.fn(),
@@ -2067,6 +2076,37 @@ describe('/upstreams mutation pending UX', () => {
     fireEvent.click(adding);
     fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
     expect(create).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('dialog', { name: 'New upstream' })).toBeDefined();
+
+    await act(async () => {
+      shell.resolve(apiKeyUpstream);
+    });
+    expect(install).toHaveBeenCalledExactlyOnceWith({
+      id: apiKeyUpstream.id,
+      spec_revision: apiKeyUpstream.spec_revision,
+      body: {
+        api_key_value: 'sk-ant-api03-test',
+        clear_workspace_id: true,
+        skip_preflight: undefined,
+      },
+    });
+
+    vi.mocked(queries.useCreateUpstream).mockReturnValue(
+      mutationResult() as never,
+    );
+    vi.mocked(queries.useInstallUpstreamApiKey).mockReturnValue({
+      ...mutationResult(),
+      mutateAsync: install,
+      isPending: true,
+    } as never);
+    view.rerender(routeElement());
+
+    expect(
+      within(dialog)
+        .getByTestId('upstream-connect-submit')
+        .hasAttribute('disabled'),
+    ).toBe(true);
+    fireEvent.keyDown(dialog, { key: 'Escape', code: 'Escape' });
     expect(screen.getByRole('dialog', { name: 'New upstream' })).toBeDefined();
   });
 

@@ -11,6 +11,7 @@ vi.mock('sonner', () => ({
 }));
 
 import { toast } from 'sonner';
+import { ApiError } from './api';
 import { queryClient } from './queryClient';
 
 describe('queryClient query error handling (D-UX1)', () => {
@@ -30,6 +31,19 @@ describe('queryClient query error handling (D-UX1)', () => {
         },
       }),
     ).rejects.toThrow('usage load failed');
+    expect(toast.error).not.toHaveBeenCalled();
+  });
+
+  test('leaves permission denial to the page without an error toast', async () => {
+    for (const code of ['forbidden', 'authz_denied']) {
+      await expect(
+        queryClient.fetchQuery({
+          queryKey: ['permission-state', code],
+          queryFn: () =>
+            Promise.reject(new ApiError(403, code, null, 'Permission denied')),
+        }),
+      ).rejects.toThrow('Permission denied');
+    }
     expect(toast.error).not.toHaveBeenCalled();
   });
 

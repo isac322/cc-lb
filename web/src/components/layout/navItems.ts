@@ -7,6 +7,7 @@ import {
   Server,
   Settings,
   ShieldCheck,
+  ShieldUser,
   Users,
 } from 'lucide-react';
 
@@ -19,6 +20,7 @@ export interface NavItem {
     | '/principals'
     | '/plugins'
     | '/federation'
+    | '/access'
     | '/settings';
   label: string;
   Icon: LucideIcon;
@@ -46,6 +48,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
       { path: '/principals', label: 'Principals', Icon: Users },
       { path: '/plugins', label: 'Plugins', Icon: Blocks },
       { path: '/federation', label: 'Federation', Icon: ShieldCheck },
+      { path: '/access', label: 'Access', Icon: ShieldUser },
       { path: '/settings', label: 'Settings', Icon: Settings },
     ],
   },

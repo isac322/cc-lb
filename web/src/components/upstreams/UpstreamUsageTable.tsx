@@ -171,6 +171,7 @@ export interface UpstreamUsageData {
   rows: UpstreamUsageRow[];
   /** The upstream list itself is still loading. */
   isLoading: boolean;
+  inventoryError?: Error | null;
   quotaPending: boolean;
   statusPending: boolean;
   usagePending: boolean;
@@ -359,6 +360,7 @@ export function useUpstreamUsageData(
     couponsLoading: coupons.loading,
     claimingUpstreamIds,
     isLoading: upstreamsQ.isLoading,
+    inventoryError: upstreamsQ.error,
     quotaPending: latestQ.isLoading,
     statusPending: statusQ.data === undefined && statusQ.isPending,
     usagePending: usageQ.data === undefined && usageQ.isPending,

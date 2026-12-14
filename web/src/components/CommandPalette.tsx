@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { useEffect } from 'react';
 import { useDesignNavigation } from '../designs/registry';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { usePrincipals, useUpstreams } from '../lib/queries';
 import { UpstreamPlanCaption } from './upstreams/UpstreamPlanCaption';
 
@@ -23,6 +24,7 @@ export interface CommandPaletteProps {
 }
 
 export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
+  const can = useOrdinaryPermission();
   const navigate = useNavigate();
   const upstreams = useUpstreams();
   const principals = usePrincipals();
@@ -127,18 +129,25 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                   <Settings className="w-4 h-4 text-text-faint" />
                   Configure proxy endpoint
                 </Command.Item>
-                <Command.Item onSelect={() => go('/upstreams?action=new')}>
-                  <Plus className="w-4 h-4 text-text-faint" />
-                  Create upstream
-                </Command.Item>
-                <Command.Item onSelect={() => go('/principals?action=new')}>
-                  <Plus className="w-4 h-4 text-text-faint" />
-                  Create principal
-                </Command.Item>
-                <Command.Item onSelect={() => go('/plugins?action=upload')}>
-                  <Plus className="w-4 h-4 text-text-faint" />
-                  Open plugin upload
-                </Command.Item>
+                {can('upstreams:create') ||
+                can('upstream_credentials:update') ? (
+                  <Command.Item onSelect={() => go('/upstreams?action=new')}>
+                    <Plus className="w-4 h-4 text-text-faint" />
+                    Create upstream
+                  </Command.Item>
+                ) : null}
+                {can('principals:create') ? (
+                  <Command.Item onSelect={() => go('/principals?action=new')}>
+                    <Plus className="w-4 h-4 text-text-faint" />
+                    Create principal
+                  </Command.Item>
+                ) : null}
+                {can('plugins:upload') ? (
+                  <Command.Item onSelect={() => go('/plugins?action=upload')}>
+                    <Plus className="w-4 h-4 text-text-faint" />
+                    Open plugin upload
+                  </Command.Item>
+                ) : null}
               </Command.Group>
               <Command.Group heading="Upstreams">
                 {upstreams.isLoading ? (

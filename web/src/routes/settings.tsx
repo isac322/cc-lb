@@ -25,7 +25,12 @@ import {
   TableHeadCell,
   TableRow,
 } from '../components/ui/Table';
-import { type ConfigHistoryResponse, downloadJson } from '../lib/api';
+import {
+  type ConfigHistoryResponse,
+  downloadJson,
+  isPermissionDenied,
+} from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
 import { useProxyOrigin } from '../lib/proxyOrigin';
 import { useConfigHistory, useStatus } from '../lib/queries';
@@ -292,6 +297,7 @@ function ProxyEndpointSection() {
 }
 
 function SettingsPage() {
+  const can = useOrdinaryPermission();
   const configHistory = useConfigHistory();
   const [downloadingDatabaseSnapshot, setDownloadingDatabaseSnapshot] =
     useState(false);
@@ -350,7 +356,9 @@ function SettingsPage() {
         onNavigate={handleEditorNavigate}
       />
 
-      <ConfigHistorySection history={configHistory} collapsible />
+      {isPermissionDenied(configHistory.error) ? null : (
+        <ConfigHistorySection history={configHistory} collapsible />
+      )}
 
       <Section
         title={
@@ -398,25 +406,27 @@ function SettingsPage() {
         </div>
       </Section>
 
-      <Section title="Data & backups">
-        <Card className="max-w-3xl">
-          <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-            <p className="text-body-sm text-text-muted">
-              JSON snapshot of upstreams, principals, plugins, and chains.
-            </p>
-            <Button
-              className="shrink-0 max-sm:w-full"
-              iconLeft={<Download />}
-              loading={downloadingDatabaseSnapshot}
-              onClick={handleDownloadDatabaseSnapshot}
-            >
-              {downloadingDatabaseSnapshot
-                ? 'Downloading...'
-                : 'Download database snapshot'}
-            </Button>
-          </CardBody>
-        </Card>
-      </Section>
+      {can('resources:export') ? (
+        <Section title="Data & backups">
+          <Card className="max-w-3xl">
+            <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+              <p className="text-body-sm text-text-muted">
+                JSON snapshot of upstreams, principals, plugins, and chains.
+              </p>
+              <Button
+                className="shrink-0 max-sm:w-full"
+                iconLeft={<Download />}
+                loading={downloadingDatabaseSnapshot}
+                onClick={handleDownloadDatabaseSnapshot}
+              >
+                {downloadingDatabaseSnapshot
+                  ? 'Downloading...'
+                  : 'Download database snapshot'}
+              </Button>
+            </CardBody>
+          </Card>
+        </Section>
+      ) : null}
     </DocumentFrame>
   );
 }

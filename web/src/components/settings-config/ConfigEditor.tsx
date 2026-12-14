@@ -32,7 +32,12 @@ import type {
   ConfigValidationIssue,
   ConfigValidationReport,
 } from '../../lib/api';
-import { ApiError, downloadConfigDraft } from '../../lib/api';
+import {
+  ApiError,
+  downloadConfigDraft,
+  isPermissionDenied,
+} from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   ANTIGRAVITY_CLIENT_SECRET_PATH,
   buildConfigEditorModel,
@@ -74,6 +79,7 @@ import {
   useValidateConfig,
 } from '../../lib/queries';
 import { HelpIcon } from '../ui/HelpIcon';
+import { PermissionState } from '../ui/PermissionState';
 import {
   Badge,
   Button,
@@ -778,6 +784,8 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
   query,
   onNavigate,
 }: ConfigEditorSectionProps) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('config:update');
   const editorQuery = useConfigEditor();
   const saveDraft = useSaveDraft();
   const validate = useValidateConfig();
@@ -911,17 +919,22 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
   );
   const fileWritable = editorData?.file.mode === 'writable';
   const canSaveDraft = Boolean(
-    state && (dirty || !state.hasSavedDraft) && !stale,
+    canEdit && state && (dirty || !state.hasSavedDraft) && !stale,
   );
-  const canValidate = Boolean(state?.hasSavedDraft && !dirty && !stale);
+  const canValidate = Boolean(
+    canEdit && state?.hasSavedDraft && !dirty && !stale,
+  );
   const canSaveFile = Boolean(
-    validationCurrent &&
+    canEdit &&
+      validationCurrent &&
       fileValid &&
       effectiveValid &&
       filesystemValid &&
       fileWritable,
   );
-  const canDownload = Boolean(validationCurrent && fileValid);
+  const canDownload = Boolean(
+    can('config:export') && validationCurrent && fileValid,
+  );
   const adminProvidersChanged = Boolean(
     state &&
       editorData &&
@@ -1405,16 +1418,22 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
     </div>
   );
 
+  if (isPermissionDenied(editorQuery.error)) {
+    return (
+      <Section title="Configuration">
+        <PermissionState headingLevel={3} />
+      </Section>
+    );
+  }
+
   return (
     <Section
-      title={
-        <span className="inline-flex items-center gap-1.5">
-          Configuration
-          <HelpIcon
-            label="Startup configuration help"
-            text="Edit the startup configuration, validate it, then save or download TOML."
-          />
-        </span>
+      title="Configuration"
+      titleAddon={
+        <HelpIcon
+          label="Startup configuration help"
+          text="Inspect startup configuration, or save, validate and download it with the required permissions."
+        />
       }
     >
       <div data-testid="config-status-zone" className="space-y-3 empty:hidden">
@@ -1689,7 +1708,7 @@ export const ConfigEditorSection = memo(function ConfigEditorSection({
       </Card>
 
       <ConfirmDialog
-        open={confirmationOpen}
+        open={canEdit && confirmationOpen}
         onOpenChange={(open) => {
           setConfirmationOpen(open);
           if (!open) setSelfLockoutAcknowledged(false);

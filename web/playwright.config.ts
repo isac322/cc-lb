@@ -1,11 +1,10 @@
 import { defineConfig } from '@playwright/test';
 
 // Mocked-network specs: every spec routes `/admin/**` itself, so no backend
-// runs. The real-server API-key suite has its own config
-// (playwright.api-key.config.ts) and is excluded here.
+// runs. The real-server API-key and RBAC suites have separate configs.
 export default defineConfig({
   testDir: './e2e',
-  testIgnore: ['api-key/**', 'csp.spec.ts'],
+  testIgnore: ['api-key/**', 'rbac/**', 'csp.spec.ts'],
   fullyParallel: process.env.PW_FULLY_PARALLEL === '1' || Boolean(process.env.CI),
   forbidOnly: !!process.env.CI,
   retries: process.env.CI ? 2 : 0,

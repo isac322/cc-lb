@@ -50,8 +50,8 @@ export function ApiKeyNotice({
   /** Provider context from the API-key upstream kind; null keeps copy neutral. */
   provider: ApiKeyProvider | null;
   lastError: RemediationCode | null;
-  onReplace: () => void;
-  onRecheck: () => void;
+  onReplace?: () => void;
+  onRecheck?: () => void;
   rechecking: boolean;
   /** Why the last Re-check from this notice failed. */
   recheckError: string | null;
@@ -62,11 +62,11 @@ export function ApiKeyNotice({
       Re-check failed: {recheckError}
     </p>
   ) : null;
-  const recheckButton = (
+  const recheckButton = onRecheck ? (
     <Button size="sm" loading={rechecking} onClick={onRecheck}>
       {rechecking ? 'Checking…' : 'Re-check'}
     </Button>
-  );
+  ) : undefined;
   const remediation = apiKeyRemediationMessage(lastError);
   const withLastError = (fix: string) =>
     remediation ? `${remediation} ${fix}` : fix;
@@ -81,9 +81,11 @@ export function ApiKeyNotice({
             : 'Your endpoint rejected this key'
         }
         action={
-          <Button size="sm" iconLeft={<KeyRound />} onClick={onReplace}>
-            Replace key
-          </Button>
+          onReplace ? (
+            <Button size="sm" iconLeft={<KeyRound />} onClick={onReplace}>
+              Replace key
+            </Button>
+          ) : undefined
         }
       >
         <p className="break-words">

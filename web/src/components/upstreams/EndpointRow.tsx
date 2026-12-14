@@ -7,6 +7,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import { defaultEndpointFor } from '../../lib/providers';
 import { type Upstream, useUpdateUpstream } from '../../lib/queries';
 import { undoToast } from '../../lib/undoToast';
@@ -92,8 +93,9 @@ export function EndpointRow({
   editing?: boolean;
   onEditingChange?: (editing: boolean) => void;
 }) {
+  const canEdit = useOrdinaryPermission()('upstreams:update');
   const [ownEditing, setOwnEditing] = useState(false);
-  const editing = editingProp ?? ownEditing;
+  const editing = canEdit && (editingProp ?? ownEditing);
   const setEditing = (next: boolean) => {
     setOwnEditing(next);
     onEditingChange?.(next);
@@ -275,15 +277,17 @@ export function EndpointRow({
       label="Endpoint"
       data-testid="upstream-endpoint-row"
       action={
-        <button
-          ref={changeRef}
-          type="button"
-          className={QUIET_LINK_CLASS}
-          aria-label="Change endpoint"
-          onClick={() => setEditing(true)}
-        >
-          Change
-        </button>
+        canEdit ? (
+          <button
+            ref={changeRef}
+            type="button"
+            className={QUIET_LINK_CLASS}
+            aria-label="Change endpoint"
+            onClick={() => setEditing(true)}
+          >
+            Change
+          </button>
+        ) : undefined
       }
     >
       {custom ? (

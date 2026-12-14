@@ -25,6 +25,7 @@ import {
 } from '../components/principals/LimitsEditor';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { DocumentFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Badge,
   Button,
@@ -59,7 +60,9 @@ import {
   type FederationJitLimit,
   type FederationJitNameSource,
   type FederationMatchClaims,
+  isPermissionDenied,
 } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import {
   formatTokenTtl,
   middleTruncate,
@@ -292,6 +295,12 @@ interface RuleFormState {
 }
 
 export function FederationPage() {
+  const can = useOrdinaryPermission();
+  const canEditIssuers = can('federation_issuers:write');
+  const canEditRules = can('federation_rules:write');
+  const canUnlink = can('federation_identities:delete');
+  const canRotate = can('federation_signing_keys:rotate');
+  const canRetire = can('federation_signing_keys:retire');
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
   const [activeTab, setActiveTab] = useState<FederationTab>(() =>
@@ -1166,6 +1175,18 @@ export function FederationPage() {
     issuerModal || pendingDeleteIssuer || ruleModal || pendingDeleteRule,
   );
 
+  if (
+    [issuersQuery, rulesQuery, identitiesQuery, signingKeysQuery].every(
+      (query) => isPermissionDenied(query.error),
+    )
+  ) {
+    return (
+      <DocumentFrame title="Federation">
+        <PermissionState />
+      </DocumentFrame>
+    );
+  }
+
   return (
     <DocumentFrame<FederationTab>
       title="Federation"
@@ -1265,9 +1286,10 @@ export function FederationPage() {
                     text="Trusted identity providers accepted on POST /v1/oauth/token (RFC 7523 jwt-bearer) or via an optional reverse-proxy IAP header."
                   />
                 </div>
-                {issuers.length > 0 ||
-                isSigningKeysSelected ||
-                isUnmatchedSelected ? (
+                {canEditIssuers &&
+                (issuers.length > 0 ||
+                  isSigningKeysSelected ||
+                  isUnmatchedSelected) ? (
                   <Button
                     size="sm"
                     variant="primary"
@@ -1568,6 +1590,7 @@ export function FederationPage() {
                                   label={`Unlink ${principalName}`}
                                   title="Unlink identity"
                                   className="hover:bg-danger/12 hover:text-danger-text"
+                                  disabled={!canUnlink}
                                   onClick={() => setPendingUnlink(identity)}
                                 >
                                   <Unlink />
@@ -1590,7 +1613,7 @@ export function FederationPage() {
                     />
                   }
                   action={
-                    signingKeys.length > 0 ? (
+                    canRotate && signingKeys.length > 0 ? (
                       <Button
                         size="sm"
                         variant="secondary"
@@ -1613,6 +1636,8 @@ export function FederationPage() {
                         </tbody>
                       </table>
                     </div>
+                  ) : isPermissionDenied(signingKeysQuery.error) ? (
+                    <PermissionState headingLevel={3} />
                   ) : signingKeysQuery.isError ? (
                     <Notice
                       tone="danger"
@@ -1642,6 +1667,7 @@ export function FederationPage() {
                           <Button
                             variant="secondary"
                             iconLeft={<KeyRound />}
+                            disabled={!canRotate}
                             onClick={() => setRotateConfirmOpen(true)}
                           >
                             Mint signing key
@@ -1762,7 +1788,9 @@ export function FederationPage() {
                                 <Button
                                   size="sm"
                                   variant="danger"
-                                  disabled={key.status !== 'verify_only'}
+                                  disabled={
+                                    !canRetire || key.status !== 'verify_only'
+                                  }
                                   onClick={() => setPendingRetireKid(key.kid)}
                                 >
                                   Retire
@@ -1775,6 +1803,8 @@ export function FederationPage() {
                     </div>
                   )}
                 </Section>
+              ) : isPermissionDenied(issuersQuery.error) ? (
+                <PermissionState />
               ) : issuersQuery.isError ? (
                 <Notice
                   tone="danger"
@@ -1821,6 +1851,7 @@ export function FederationPage() {
                         <Button
                           variant="secondary"
                           iconLeft={<Plus />}
+                          disabled={!canEditIssuers}
                           onClick={openCreateIssuer}
                         >
                           Add issuer manually
@@ -1884,6 +1915,7 @@ export function FederationPage() {
                         size="sm"
                         variant="secondary"
                         iconLeft={<Pencil />}
+                        disabled={!canEditIssuers}
                         onClick={() => openEditIssuer(selectedIssuer)}
                       >
                         Edit
@@ -1892,6 +1924,7 @@ export function FederationPage() {
                         size="sm"
                         variant="danger"
                         iconLeft={<Trash2 />}
+                        disabled={!canEditIssuers}
                         onClick={() => {
                           setDeleteIssuerError(null);
                           setDeleteIssuerSession(selectedIssuer);
@@ -1972,6 +2005,7 @@ export function FederationPage() {
                           size="sm"
                           variant="secondary"
                           iconLeft={<Plus />}
+                          disabled={!canEditRules}
                           onClick={() => openCreateRule(selectedIssuer.id)}
                         >
                           Add rule
@@ -1979,7 +2013,9 @@ export function FederationPage() {
                       ) : undefined
                     }
                   >
-                    {rulesQuery.isError ? (
+                    {isPermissionDenied(rulesQuery.error) ? (
+                      <PermissionState headingLevel={3} />
+                    ) : rulesQuery.isError ? (
                       <Notice
                         tone="danger"
                         title="Failed to load mapping rules"
@@ -2017,6 +2053,7 @@ export function FederationPage() {
                             <Button
                               variant="secondary"
                               iconLeft={<Plus />}
+                              disabled={!canEditRules}
                               onClick={() => openCreateRule(selectedIssuer.id)}
                             >
                               Add rule
@@ -2208,6 +2245,7 @@ export function FederationPage() {
                                       <IconButton
                                         label={`Edit ${rule.name}`}
                                         title="Edit rule"
+                                        disabled={!canEditRules}
                                         onClick={() => openEditRule(rule)}
                                       >
                                         <Pencil />
@@ -2216,6 +2254,7 @@ export function FederationPage() {
                                         label={`Delete ${rule.name}`}
                                         title="Delete rule"
                                         className="hover:bg-danger/12 hover:text-danger-text"
+                                        disabled={!canEditRules}
                                         onClick={() => {
                                           setDeleteRuleError(null);
                                           setDeleteRuleSession(rule);
@@ -2395,6 +2434,7 @@ export function FederationPage() {
                                       label={`Unlink ${principalName}`}
                                       title="Unlink identity"
                                       className="hover:bg-danger/12 hover:text-danger-text"
+                                      disabled={!canUnlink}
                                       onClick={() => setPendingUnlink(identity)}
                                     >
                                       <Unlink />

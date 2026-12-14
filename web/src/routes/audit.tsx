@@ -33,6 +33,7 @@ import {
 } from '../components/audit/auditEntry';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { ConsoleFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Button,
   cx,
@@ -52,7 +53,7 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { TimeRangeBounds } from '../components/ui/TimeRangeBounds';
-import { eventTime } from '../lib/api';
+import { eventTime, isPermissionDenied } from '../lib/api';
 import { httpStatusTextClass } from '../lib/format';
 import { useLocale, useTimezone } from '../lib/locale';
 import {
@@ -405,6 +406,14 @@ function AuditPage() {
       Reset filters
     </Button>
   ) : null;
+
+  if (isPermissionDenied(audit.error)) {
+    return (
+      <ConsoleFrame title="Audit">
+        <PermissionState />
+      </ConsoleFrame>
+    );
+  }
 
   let emptyState: ReactNode = null;
   if (audit.isError) {

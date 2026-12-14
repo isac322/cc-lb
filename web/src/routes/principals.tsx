@@ -61,6 +61,7 @@ import {
 } from '../components/ui/EntityList';
 import { HelpIcon } from '../components/ui/HelpIcon';
 import { SplitFrame } from '../components/ui/PageFrame';
+import { PermissionState } from '../components/ui/PermissionState';
 import {
   Badge,
   Button,
@@ -94,7 +95,8 @@ import {
   TableRow,
 } from '../components/ui/Table';
 import { useDesign } from '../designs/registry';
-import { patchJson } from '../lib/api';
+import { isPermissionDenied, patchJson } from '../lib/api';
+import { useOrdinaryPermission } from '../lib/authSession';
 import { summarizeRuleClaims } from '../lib/federationRuleSummary';
 import { formatCount } from '../lib/format';
 import { useProviderScope } from '../lib/previewControls';
@@ -589,6 +591,8 @@ function PrincipalSidebarToolbar({
 }
 
 function PrincipalsPage() {
+  const can = useOrdinaryPermission();
+  const mayCreate = can('principals:create');
   const search = Route.useSearch();
   const { selectedId, action } = search;
   const legacyFilter = search.filter ?? 'all';
@@ -736,12 +740,12 @@ function PrincipalsPage() {
 
   useEffect(() => {
     if (action !== 'new') return;
-    setCreateOpen(true);
+    if (mayCreate) setCreateOpen(true);
     navigate({
       search: (prev) => ({ ...prev, action: undefined }),
       replace: true,
     });
-  }, [action, navigate]);
+  }, [action, mayCreate, navigate]);
 
   // From md the detail pane is never blank: pick the first row of the
   // current sort and filter.
@@ -758,6 +762,7 @@ function PrincipalsPage() {
   }, [principals.isLoading, selected, firstVisibleId, navigate]);
 
   const disabledCount = all.filter((p) => !p.enabled).length;
+  const denied = isPermissionDenied(principals.error);
 
   return (
     <SplitFrame>
@@ -782,15 +787,17 @@ function PrincipalsPage() {
         }
         countSkeletonTestId="principal-count-skeleton"
         action={
-          <Button
-            id="btn-new-principal"
-            size="sm"
-            variant="primary"
-            iconLeft={<Plus />}
-            onClick={() => setCreateOpen(true)}
-          >
-            New
-          </Button>
+          mayCreate && !denied ? (
+            <Button
+              id="btn-new-principal"
+              size="sm"
+              variant="primary"
+              iconLeft={<Plus />}
+              onClick={() => setCreateOpen(true)}
+            >
+              New
+            </Button>
+          ) : undefined
         }
         loading={principals.isLoading}
         totalCount={all.length}
@@ -877,7 +884,12 @@ function PrincipalsPage() {
         }}
         selectedId={selectedId}
         onSelect={select}
-        empty={<PrincipalsListEmpty onCreate={() => setCreateOpen(true)} />}
+        empty={
+          <PrincipalsListEmpty
+            onCreate={mayCreate ? () => setCreateOpen(true) : undefined}
+          />
+        }
+        unavailable={denied ? <PermissionState /> : undefined}
         skeletonTestId="principal-list-skeleton"
       />
 
@@ -886,11 +898,11 @@ function PrincipalsPage() {
       <div
         className={cx(
           'min-h-0 min-w-0 flex-1 flex-col bg-bg',
-          selected ? 'flex' : 'hidden md:flex',
+          denied ? 'hidden' : selected ? 'flex' : 'hidden md:flex',
         )}
         data-testid="principal-detail-pane"
       >
-        {selected ? (
+        {denied ? null : selected ? (
           <PrincipalDetail
             key={selected.id}
             principal={selected}
@@ -918,7 +930,7 @@ function PrincipalsPage() {
       </div>
 
       <CreatePrincipalModal
-        open={createOpen}
+        open={createOpen && mayCreate && !denied}
         onOpenChange={setCreateOpen}
         onCreated={select}
       />
@@ -933,6 +945,9 @@ function PrincipalDetail({
   principal: Principal;
   onBack: () => void;
 }) {
+  const can = useOrdinaryPermission();
+  const canEdit = can('principals:update');
+  const canDelete = can('principals:delete');
   const { PrincipalsActivity } = useDesign();
   const { providers: scopedProviders } = useProviderScope();
   const inventory = useUpstreams();
@@ -1012,7 +1027,10 @@ function PrincipalDetail({
           enabled={principal.enabled}
           onEnabledChange={() => setConfirmToggleOpen(true)}
           enabledDisabled={
-            toggle.isPending || del.isPending || principalWritePending
+            !canEdit ||
+            toggle.isPending ||
+            del.isPending ||
+            principalWritePending
           }
           pendingLabel={
             toggle.isPending
@@ -1022,13 +1040,15 @@ function PrincipalDetail({
               : null
           }
           onDelete={() => setConfirmDeleteOpen(true)}
-          deleteDisabled={toggle.isPending || principalWritePending}
+          deleteDisabled={
+            !canDelete || toggle.isPending || principalWritePending
+          }
           deleting={del.isPending}
         />
       }
     >
       <ConfirmDialog
-        open={confirmToggleOpen}
+        open={canEdit && confirmToggleOpen}
         onOpenChange={setConfirmToggleOpen}
         title={nextEnabled ? 'Enable principal?' : 'Disable principal?'}
         description={
@@ -1071,7 +1091,7 @@ function PrincipalDetail({
         }
       />
       <ConfirmDialog
-        open={confirmDeleteOpen}
+        open={canDelete && confirmDeleteOpen}
         onOpenChange={setConfirmDeleteOpen}
         title="Delete principal?"
         description={
@@ -1167,6 +1187,9 @@ function PolicyAndOverridesCard({
   showSubscriptionPreference: boolean;
   supportsOpenaiOauthCompat: boolean;
 }) {
+  const can = useOrdinaryPermission();
+  const canEditPrincipal = can('principals:update');
+  const canEditPolicy = canEditPrincipal || can('plugin_chains:update');
   const [policyDrawerOpen, setPolicyDrawerOpen] = useState(false);
   const [compatDrawerOpen, setCompatDrawerOpen] = useState(false);
   const routerChain = usePluginChain(principal.id, 'router');
@@ -1247,6 +1270,7 @@ function PolicyAndOverridesCard({
                 size="sm"
                 variant="secondary"
                 onClick={() => setPolicyDrawerOpen(true)}
+                disabled={!canEditPolicy}
                 data-testid="open-policy-drawer"
               >
                 Edit policy
@@ -1289,6 +1313,7 @@ function PolicyAndOverridesCard({
                   size="sm"
                   variant={compatOverrideCount > 0 ? 'secondary' : 'ghost'}
                   onClick={() => setCompatDrawerOpen(true)}
+                  disabled={!canEditPrincipal}
                   data-testid="open-openai-compat-drawer"
                 >
                   {compatOverrideCount > 0 ? 'Edit overrides' : 'Override'}
@@ -1300,7 +1325,7 @@ function PolicyAndOverridesCard({
       </DetailSection>
 
       <Drawer
-        open={policyDrawerOpen}
+        open={canEditPolicy && policyDrawerOpen}
         onOpenChange={setPolicyDrawerOpen}
         width="lg"
         title="Routing & shaping policy"
@@ -1321,7 +1346,7 @@ function PolicyAndOverridesCard({
       {supportsOpenaiOauthCompat ? (
         <OpenaiOauthCompatDrawer
           principal={principal}
-          open={compatDrawerOpen}
+          open={canEditPrincipal && compatDrawerOpen}
           onOpenChange={setCompatDrawerOpen}
         />
       ) : null}
@@ -1330,6 +1355,7 @@ function PolicyAndOverridesCard({
 }
 
 function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
+  const canEdit = useOrdinaryPermission()('principals:update');
   const upstreamsQ = useUpstreams();
   const qc = useQueryClient();
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
@@ -1398,7 +1424,7 @@ function AllowedUpstreamsRow({ principal }: { principal: Principal }) {
         ) : (
           <Button
             size="sm"
-            disabled={principalWritePending}
+            disabled={!canEdit || principalWritePending}
             onClick={startEditing}
           >
             Edit
@@ -1631,6 +1657,7 @@ function AccessRow({
 }
 
 function AllowedModelsRow({ principal }: { principal: Principal }) {
+  const canEdit = useOrdinaryPermission()('principals:update');
   const setAllowed = useSetAllowedModels();
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const [models, setModels] = useState(principal.allowed_models.join(', '));
@@ -1697,7 +1724,7 @@ function AllowedModelsRow({ principal }: { principal: Principal }) {
         ) : (
           <Button
             size="sm"
-            disabled={principalWritePending}
+            disabled={!canEdit || principalWritePending}
             onClick={startEditing}
           >
             Edit
@@ -1733,6 +1760,7 @@ function AllowedModelsRow({ principal }: { principal: Principal }) {
 }
 
 function DefaultLimitsRow({ principal }: { principal: Principal }) {
+  const canEdit = useOrdinaryPermission()('principals:update');
   const update = useUpdatePrincipalDefaultLimits();
   const principalWritePending = usePrincipalWritePending(principal.id) > 0;
   const saving = update.isPending;
@@ -1799,7 +1827,7 @@ function DefaultLimitsRow({ principal }: { principal: Principal }) {
         ) : (
           <Button
             size="sm"
-            disabled={principalWritePending}
+            disabled={!canEdit || principalWritePending}
             onClick={startEditing}
           >
             Edit
@@ -2202,6 +2230,7 @@ export function RouterSlotEditor({
   principal: Principal;
   showSubscriptionPreference?: boolean;
 }) {
+  const can = useOrdinaryPermission();
   const { providers: scopedProviders } = useProviderScope();
   const principalId = principal.id;
   const slot = 'router' as const;
@@ -2216,8 +2245,10 @@ export function RouterSlotEditor({
   // Every chain write bumps sibling revisions, so one in-flight chain mutation
   // invalidates the expected_revision any other chain edit would submit.
   const isChainBusy = reorder.isPending || insert.isPending || del.isPending;
-  const routerWriteBlocked =
+  const routingBusy =
     isChainBusy || updateTerminalStrategy.isPending || principalWritePending;
+  const routerWriteBlocked = !can('plugin_chains:update') || routingBusy;
+  const terminalWriteBlocked = !can('principals:update') || routingBusy;
   const insertingPluginId = insert.isPending
     ? (insert.variables?.body.wasm_registry_id ?? null)
     : null;
@@ -2350,7 +2381,7 @@ export function RouterSlotEditor({
     );
   };
   const setStrategy = (strategy: string) => {
-    if (!terminalStrategy.data || routerWriteBlocked) return;
+    if (!terminalStrategy.data || terminalWriteBlocked) return;
     const previous = terminalStrategy.data.strategy;
     const [nextName, previousName] = [strategy, previous].map(
       (value) =>
@@ -2598,7 +2629,7 @@ export function RouterSlotEditor({
               <TerminalStrategyRadioGroup
                 name="strategy"
                 value={strategy}
-                disabled={routerWriteBlocked}
+                disabled={terminalWriteBlocked}
                 isPending={updateTerminalStrategy.isPending}
                 pendingValue={pendingStrategy}
                 onSelect={setStrategy}
@@ -2840,6 +2871,7 @@ export function RouterSlotEditor({
 }
 
 function ShapeSlotEditor({ principalId }: { principalId: string }) {
+  const canEdit = useOrdinaryPermission()('plugin_chains:update');
   const slot = 'shape';
   const chain = usePluginChain(principalId, slot);
   const registry = usePluginRegistry();
@@ -2858,7 +2890,8 @@ function ShapeSlotEditor({ principalId }: { principalId: string }) {
   const [mutatingId, setMutatingId] = useState<string | null>(null);
   const shapeWritePending =
     mutatingId !== null || insert.isPending || del.isPending;
-  const shapeWriteBlocked = shapeWritePending || principalWritePending;
+  const shapeWriteBlocked =
+    !canEdit || shapeWritePending || principalWritePending;
 
   const handleSelect = async (pluginId: string | null) => {
     if (shapeWriteBlocked) return;
@@ -3035,6 +3068,9 @@ function apiKeyTail(key: { key_id: string; last_4: string }): string {
 }
 
 export function ApiKeysCard({ principal }: { principal: Principal }) {
+  const can = useOrdinaryPermission();
+  const canIssue = can('principal_keys:issue');
+  const canRevoke = can('principal_keys:revoke');
   const keys = usePrincipalKeys(principal.id);
   const issue = useIssueKey();
   const revoke = useRevokeKey();
@@ -3200,7 +3236,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
             <span>Setup in Connect</span>
             <ArrowUpRight className="size-3.5" aria-hidden="true" />
           </Link>
-          {bulkCount > 0 ? (
+          {canRevoke && bulkCount > 0 ? (
             <Button
               size="sm"
               variant="danger"
@@ -3213,209 +3249,222 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               Revoke selected ({bulkCount})
             </Button>
           ) : null}
-          <Button
-            size="sm"
-            iconLeft={<KeyRound className="w-3 h-3" />}
-            onClick={() => setIssueOpen(true)}
-          >
-            Issue key
-          </Button>
+          {canIssue ? (
+            <Button
+              size="sm"
+              iconLeft={<KeyRound className="w-3 h-3" />}
+              onClick={() => setIssueOpen(true)}
+            >
+              Issue key
+            </Button>
+          ) : null}
         </div>
       }
     >
-      <div
-        className={cx(
-          'glass rounded-md overflow-x-auto',
-          keys.isLoading && 'min-h-32',
-        )}
-        data-testid="api-keys-table-slot"
-      >
-        <Table className="@max-2xl:block @2xl:whitespace-nowrap">
-          <TableHead className="@max-2xl:block">
-            <tr className="@max-2xl:flex">
-              <TableHeadCell className="w-10 @max-2xl:flex @max-2xl:h-10 @max-2xl:w-full @max-2xl:items-center @max-2xl:gap-3 @max-2xl:after:content-['Select_all']">
-                <label className={API_KEY_CHECKBOX_HIT_CLASS}>
-                  <input
-                    type="checkbox"
-                    aria-label="Select all active keys"
-                    className={API_KEY_CHECKBOX_CLASS}
-                    checked={allActiveSelected}
-                    ref={(el) => {
-                      if (el) el.indeterminate = someActiveSelected;
-                    }}
-                    disabled={activeKeys.length === 0 || revokePending}
-                    onChange={toggleAllActive}
-                  />
-                </label>
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Label
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Key ID
-              </TableHeadCell>
-              <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                Last 4
-              </TableHeadCell>
-              <TableHeadCell
-                className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
-              >
-                Issued
-              </TableHeadCell>
-              <TableHeadCell
-                className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
-              >
-                Last used
-              </TableHeadCell>
-              {showStatusColumn ? (
-                <TableHeadCell className={API_KEY_PHONE_HIDE}>
-                  Status
+      {isPermissionDenied(keys.error) ? (
+        <PermissionState headingLevel={3} />
+      ) : (
+        <div
+          className={cx(
+            'glass rounded-md overflow-x-auto',
+            keys.isLoading && 'min-h-32',
+          )}
+          data-testid="api-keys-table-slot"
+        >
+          <Table className="@max-2xl:block @2xl:whitespace-nowrap">
+            <TableHead className="@max-2xl:block">
+              <tr className="@max-2xl:flex">
+                <TableHeadCell className="w-10 @max-2xl:flex @max-2xl:h-10 @max-2xl:w-full @max-2xl:items-center @max-2xl:gap-3 @max-2xl:after:content-['Select_all']">
+                  <label className={API_KEY_CHECKBOX_HIT_CLASS}>
+                    <input
+                      type="checkbox"
+                      aria-label="Select all active keys"
+                      className={API_KEY_CHECKBOX_CLASS}
+                      checked={allActiveSelected}
+                      ref={(el) => {
+                        if (el) el.indeterminate = someActiveSelected;
+                      }}
+                      disabled={
+                        !canRevoke || activeKeys.length === 0 || revokePending
+                      }
+                      onChange={toggleAllActive}
+                    />
+                  </label>
                 </TableHeadCell>
-              ) : null}
-              <TableHeadCell className={cx('w-10', API_KEY_PHONE_HIDE)}>
-                <span className="sr-only">Actions</span>
-              </TableHeadCell>
-            </tr>
-          </TableHead>
-          <tbody className="@max-2xl:block">
-            {keys.isLoading ? (
-              Array.from({ length: 3 }).map((_, i) => (
-                <SkeletonRow
-                  key={i}
-                  cols={showStatusColumn ? 8 : 7}
-                  cellClassNames={skeletonCellClasses}
-                  skeletonClassNames={skeletonClasses}
-                />
-              ))
-            ) : keys.data?.keys.length ? (
-              keys.data.keys.map((k) => {
-                const revoked = Boolean(k.revoked_at_unix_secs);
-                return (
-                  <TableRow
-                    key={k.key_id}
-                    className={cx(
-                      API_KEY_PHONE_ROW,
-                      revoked && 'text-text-faint',
-                    )}
-                  >
-                    <TableCell
-                      className={cx('w-10', API_KEY_PHONE_CELL.select)}
-                    >
-                      {!revoked ? (
-                        // Phone cards: the label pads the 16px box out to a
-                        // 40px target without moving it.
-                        <label className={API_KEY_CHECKBOX_HIT_CLASS}>
-                          <input
-                            type="checkbox"
-                            aria-label={`Select key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
-                            className={API_KEY_CHECKBOX_CLASS}
-                            checked={selectedKeyIds.has(k.key_id)}
-                            disabled={revokePending}
-                            onChange={() => toggleKeySelected(k.key_id)}
-                          />
-                        </label>
-                      ) : null}
-                    </TableCell>
-                    <TableCell className={API_KEY_PHONE_CELL.label}>
-                      {k.label ?? <EmptyValue label="No label" />}
-                    </TableCell>
-                    <TableCell mono className={API_KEY_PHONE_CELL.keyId}>
-                      {k.key_id}
-                    </TableCell>
-                    <TableCell
-                      mono
+                <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                  Label
+                </TableHeadCell>
+                <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                  Key ID
+                </TableHeadCell>
+                <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                  Last 4
+                </TableHeadCell>
+                <TableHeadCell
+                  className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
+                >
+                  Issued
+                </TableHeadCell>
+                <TableHeadCell
+                  className={cx(API_KEY_PHONE_HIDE, '@2xl:text-right')}
+                >
+                  Last used
+                </TableHeadCell>
+                {showStatusColumn ? (
+                  <TableHeadCell className={API_KEY_PHONE_HIDE}>
+                    Status
+                  </TableHeadCell>
+                ) : null}
+                <TableHeadCell className={cx('w-10', API_KEY_PHONE_HIDE)}>
+                  <span className="sr-only">Actions</span>
+                </TableHeadCell>
+              </tr>
+            </TableHead>
+            <tbody className="@max-2xl:block">
+              {keys.isLoading ? (
+                Array.from({ length: 3 }).map((_, i) => (
+                  <SkeletonRow
+                    key={i}
+                    cols={showStatusColumn ? 8 : 7}
+                    cellClassNames={skeletonCellClasses}
+                    skeletonClassNames={skeletonClasses}
+                  />
+                ))
+              ) : keys.data?.keys.length ? (
+                keys.data.keys.map((k) => {
+                  const revoked = Boolean(k.revoked_at_unix_secs);
+                  return (
+                    <TableRow
+                      key={k.key_id}
                       className={cx(
-                        'text-text-muted',
-                        API_KEY_PHONE_CELL.last4,
+                        API_KEY_PHONE_ROW,
+                        revoked && 'text-text-faint',
                       )}
                     >
-                      {k.last_4 ? (
-                        `···${k.last_4}`
-                      ) : (
-                        <EmptyValue label="Unknown" />
-                      )}
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        API_KEY_PHONE_CELL.fact,
-                        '@2xl:text-right tabular-nums text-text-faint',
-                        "@max-2xl:before:content-['Issued_']",
-                      )}
-                    >
-                      <RelativeTime
-                        compact
-                        ts={new Date(k.issued_at_unix_secs * 1000)}
-                      />
-                    </TableCell>
-                    <TableCell
-                      className={cx(
-                        API_KEY_PHONE_CELL.fact,
-                        '@2xl:text-right tabular-nums text-text-muted',
-                        "@max-2xl:before:content-['Used_']",
-                      )}
-                    >
-                      <RelativeTime
-                        compact
-                        ts={
-                          k.last_used_at_unix_secs
-                            ? new Date(k.last_used_at_unix_secs * 1000)
-                            : null
-                        }
-                      />
-                    </TableCell>
-                    {showStatusColumn ? (
                       <TableCell
-                        className={
-                          revoked ? API_KEY_PHONE_CELL.fact : API_KEY_PHONE_HIDE
-                        }
+                        className={cx('w-10', API_KEY_PHONE_CELL.select)}
                       >
-                        {revoked ? (
-                          <StatusBadge tone="neutral" label="Revoked" />
+                        {!revoked ? (
+                          // Phone cards: the label pads the 16px box out to a
+                          // 40px target without moving it.
+                          <label className={API_KEY_CHECKBOX_HIT_CLASS}>
+                            <input
+                              type="checkbox"
+                              aria-label={`Select key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
+                              className={API_KEY_CHECKBOX_CLASS}
+                              checked={selectedKeyIds.has(k.key_id)}
+                              disabled={revokePending}
+                              onChange={() => toggleKeySelected(k.key_id)}
+                            />
+                          </label>
+                        ) : null}
+                      </TableCell>
+                      <TableCell className={API_KEY_PHONE_CELL.label}>
+                        {k.label ?? <EmptyValue label="No label" />}
+                      </TableCell>
+                      <TableCell mono className={API_KEY_PHONE_CELL.keyId}>
+                        {k.key_id}
+                      </TableCell>
+                      <TableCell
+                        mono
+                        className={cx(
+                          'text-text-muted',
+                          API_KEY_PHONE_CELL.last4,
+                        )}
+                      >
+                        {k.last_4 ? (
+                          `···${k.last_4}`
                         ) : (
-                          <span className="sr-only">Active</span>
+                          <EmptyValue label="Unknown" />
                         )}
                       </TableCell>
-                    ) : null}
-                    <TableCell
-                      className={cx(
-                        'py-1 text-right',
-                        API_KEY_PHONE_CELL.action,
-                      )}
-                    >
-                      {!revoked ? (
-                        <IconButton
-                          className="hover:text-danger-text"
-                          label={`Revoke key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
-                          disabled={revokePending}
-                          onClick={() =>
-                            setPendingRevoke({
-                              key_id: k.key_id,
-                              label: k.label ?? k.key_id,
-                            })
+                      <TableCell
+                        className={cx(
+                          API_KEY_PHONE_CELL.fact,
+                          '@2xl:text-right tabular-nums text-text-faint',
+                          "@max-2xl:before:content-['Issued_']",
+                        )}
+                      >
+                        <RelativeTime
+                          compact
+                          ts={new Date(k.issued_at_unix_secs * 1000)}
+                        />
+                      </TableCell>
+                      <TableCell
+                        className={cx(
+                          API_KEY_PHONE_CELL.fact,
+                          '@2xl:text-right tabular-nums text-text-muted',
+                          "@max-2xl:before:content-['Used_']",
+                        )}
+                      >
+                        <RelativeTime
+                          compact
+                          ts={
+                            k.last_used_at_unix_secs
+                              ? new Date(k.last_used_at_unix_secs * 1000)
+                              : null
+                          }
+                        />
+                      </TableCell>
+                      {showStatusColumn ? (
+                        <TableCell
+                          className={
+                            revoked
+                              ? API_KEY_PHONE_CELL.fact
+                              : API_KEY_PHONE_HIDE
                           }
                         >
-                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                        </IconButton>
+                          {revoked ? (
+                            <StatusBadge tone="neutral" label="Revoked" />
+                          ) : (
+                            <span className="sr-only">Active</span>
+                          )}
+                        </TableCell>
                       ) : null}
-                    </TableCell>
-                  </TableRow>
-                );
-              })
-            ) : (
-              <tr className="@max-2xl:block">
-                <td
-                  colSpan={showStatusColumn ? 8 : 7}
-                  className="px-4 py-8 text-center @max-2xl:block"
-                >
-                  <p className="text-body text-text-muted">
-                    No proxy keys issued.
-                  </p>
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </Table>
-      </div>
+                      <TableCell
+                        className={cx(
+                          'py-1 text-right',
+                          API_KEY_PHONE_CELL.action,
+                        )}
+                      >
+                        {!revoked ? (
+                          <IconButton
+                            className="hover:text-danger-text"
+                            label={`Revoke key ${k.label ? `${k.label} (${k.key_id})` : k.key_id}`}
+                            disabled={!canRevoke || revokePending}
+                            onClick={() =>
+                              setPendingRevoke({
+                                key_id: k.key_id,
+                                label: k.label ?? k.key_id,
+                              })
+                            }
+                          >
+                            <Trash2
+                              className="w-3.5 h-3.5"
+                              aria-hidden="true"
+                            />
+                          </IconButton>
+                        ) : null}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              ) : (
+                <tr className="@max-2xl:block">
+                  <td
+                    colSpan={showStatusColumn ? 8 : 7}
+                    className="px-4 py-8 text-center @max-2xl:block"
+                  >
+                    <p className="text-body text-text-muted">
+                      No proxy keys issued.
+                    </p>
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </Table>
+        </div>
+      )}
 
       {/*
         The issued plaintext cannot be recovered once this dialog closes, so it
@@ -3423,7 +3472,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
         operator acknowledges the key with Done.
       */}
       <Modal
-        open={issueOpen}
+        open={issueOpen && (canIssue || issued !== null)}
         onOpenChange={(o) => {
           setIssueOpen(o);
           if (!o) {
@@ -3539,7 +3588,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
       </Modal>
 
       <ConfirmDialog
-        open={pendingRevoke !== null}
+        open={canRevoke && pendingRevoke !== null}
         onOpenChange={(o) => {
           if (!o) setPendingRevoke(null);
         }}
@@ -3563,7 +3612,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
       />
 
       <ConfirmDialog
-        open={bulkConfirmOpen}
+        open={canRevoke && bulkConfirmOpen}
         onOpenChange={setBulkConfirmOpen}
         title={
           bulkTargets.length === 1
@@ -3749,6 +3798,7 @@ function CreatePrincipalModal({
 }
 
 function PrincipalFederationCard({ principal }: { principal: Principal }) {
+  const canUnlink = useOrdinaryPermission()('federation_identities:delete');
   const rulesQuery = useFederationRules();
   const issuersQuery = useFederationIssuers();
   const identitiesQuery = useFederationIdentities(principal.id);
@@ -3832,7 +3882,11 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
         </Link>
       }
     >
-      {isInitialLoading ? (
+      {[rulesQuery, identitiesQuery, issuersQuery].every((query) =>
+        isPermissionDenied(query.error),
+      ) ? (
+        <PermissionState headingLevel={3} />
+      ) : isInitialLoading ? (
         <div className="space-y-2">
           <Skeleton className="h-9" />
           <Skeleton className="h-9" />
@@ -3991,6 +4045,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
                             size="sm"
                             variant="danger"
                             iconLeft={<Unlink />}
+                            disabled={!canUnlink}
                             onClick={() => setPendingUnlink(identity)}
                           >
                             Unlink
@@ -4007,7 +4062,7 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
       )}
 
       <ConfirmDialog
-        open={Boolean(pendingUnlink)}
+        open={canUnlink && Boolean(pendingUnlink)}
         onOpenChange={(open) => {
           if (!open && !unlinkMutation.isPending) setPendingUnlink(null);
         }}

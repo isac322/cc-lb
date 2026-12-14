@@ -32,6 +32,7 @@ import {
 import { HelpIcon } from '../../components/ui/HelpIcon';
 import { MetricCell } from '../../components/ui/MetricCell';
 import { DocumentFrame } from '../../components/ui/PageFrame';
+import { PermissionState } from '../../components/ui/PermissionState';
 import { ProviderLogo } from '../../components/ui/ProviderLogo';
 import {
   Button,
@@ -81,6 +82,7 @@ import {
 import {
   type AggregateResponse,
   type CreditPoolHistory,
+  isPermissionDenied,
   isXaiQuotaWindow,
   type PoolHistoryWindowResponse,
   type RequestEventKind,
@@ -2403,7 +2405,11 @@ export function ProviderOverviewPage({
               />
             </header>
             <div className="md:divide-y md:divide-subtle">
-              {showPoolQuota ? (
+              {isPermissionDenied(quotaAggregate.error) ? (
+                <UsageBlock title="Pool quota usage">
+                  <PermissionState headingLevel={3} />
+                </UsageBlock>
+              ) : showPoolQuota ? (
                 <PoolQuotaUsage
                   aggregate={normalizedPoolAggregate}
                   chart={poolQuotaChart}
@@ -2419,135 +2425,145 @@ export function ProviderOverviewPage({
               ) : null}
 
               <UsageBlock testId="overview-traffic" title="Traffic">
-                <div className="min-w-0" data-testid="overview-kpi-strip">
-                  <div className="grid grid-cols-2 gap-y-6 sm:grid-cols-3 xl:grid-cols-5">
-                    <ValueTile
-                      className={KPI_CELL_CLASS[0]}
-                      chartId="request-rate"
-                      label="Requests/s"
-                      loading={summary.isPending}
-                      value={kpiRate.value}
-                      valueExact={kpiRate.exact}
-                      sub={`${formatCount(totals?.request_count)} in ${range}`}
-                      spark={kpiPoints.rate}
-                      sparkColor={KPI_SERIES_COLOR}
-                      chartLabel="Req/s"
-                      formatChartValue={formatRate}
-                      activeIndex={activeKpiIndex}
-                      onActiveIndexChange={setActiveKpiIndex}
-                    />
-                    <ValueTile
-                      className={KPI_CELL_CLASS[1]}
-                      chartId="tokens"
-                      label="Tokens"
-                      loading={summary.isPending}
-                      value={fmtTokens(totalTokens)}
-                      valueExact={`${formatCount(totalTokens)} tokens`}
-                      legend={
-                        <TokensLegend
-                          cacheMissPct={
-                            cacheMissAvg == null ? null : cacheMissAvg * 100
-                          }
-                        />
-                      }
-                      spark={kpiPoints.tokens}
-                      sparkColor={KPI_SERIES_COLOR}
-                      formatChartValue={fmtTokensReadout}
-                      secondary={TOKENS_CACHE_MISS_SERIES}
-                      activeIndex={activeKpiIndex}
-                      onActiveIndexChange={setActiveKpiIndex}
-                    />
-                    <ValueTile
-                      className={KPI_CELL_CLASS[2]}
-                      chartId="cost"
-                      label="Cost at list price"
-                      loading={summary.isPending}
-                      value={noTraffic ? '—' : costValue}
-                      valueSuffix={
-                        !costIndeterminate && costPartial ? '+' : undefined
-                      }
-                      valueExact={noTraffic ? undefined : costExact}
-                      legend={
-                        !noTraffic && (costIndeterminate || costPartial) ? (
-                          <p className="text-caption text-text-faint">
-                            {costQualifier}
-                          </p>
-                        ) : undefined
-                      }
-                      chartLabel="Cost"
-                      spark={kpiPoints.cost}
-                      sparkColor={KPI_SERIES_COLOR}
-                      formatChartValue={(value) =>
-                        fmtCostKpi(value * 1_000_000)
-                      }
-                      activeIndex={activeKpiIndex}
-                      onActiveIndexChange={setActiveKpiIndex}
-                    />
-                    <ValueTile
-                      className={KPI_CELL_CLASS[3]}
-                      chartId="latency"
-                      label={latencyLabel}
-                      loading={summary.isPending}
-                      value={noTraffic ? '—' : fmtMs(latency)}
-                      spark={kpiPoints.latency}
-                      sparkColor={KPI_SERIES_COLOR}
-                      formatChartValue={fmtMs}
-                      activeIndex={activeKpiIndex}
-                      onActiveIndexChange={setActiveKpiIndex}
-                    />
-                    <ValueTile
-                      className={KPI_CELL_CLASS[4]}
-                      chartId="error-rate"
-                      label="Error rate"
-                      loading={summary.isPending}
-                      value={noTraffic ? '—' : fmtErrorPercent(errRate)}
-                      spark={kpiPoints.error}
-                      sparkColor={
-                        errRate > 0 ? 'var(--color-danger)' : KPI_SERIES_COLOR
-                      }
-                      formatChartValue={fmtErrorPercent}
-                      activeIndex={activeKpiIndex}
-                      onActiveIndexChange={setActiveKpiIndex}
-                    />
+                {isPermissionDenied(summary.error) ? (
+                  <PermissionState headingLevel={3} />
+                ) : (
+                  <div className="min-w-0" data-testid="overview-kpi-strip">
+                    <div className="grid grid-cols-2 gap-y-6 sm:grid-cols-3 xl:grid-cols-5">
+                      <ValueTile
+                        className={KPI_CELL_CLASS[0]}
+                        chartId="request-rate"
+                        label="Requests/s"
+                        loading={summary.isPending}
+                        value={kpiRate.value}
+                        valueExact={kpiRate.exact}
+                        sub={`${formatCount(totals?.request_count)} in ${range}`}
+                        spark={kpiPoints.rate}
+                        sparkColor={KPI_SERIES_COLOR}
+                        chartLabel="Req/s"
+                        formatChartValue={formatRate}
+                        activeIndex={activeKpiIndex}
+                        onActiveIndexChange={setActiveKpiIndex}
+                      />
+                      <ValueTile
+                        className={KPI_CELL_CLASS[1]}
+                        chartId="tokens"
+                        label="Tokens"
+                        loading={summary.isPending}
+                        value={fmtTokens(totalTokens)}
+                        valueExact={`${formatCount(totalTokens)} tokens`}
+                        legend={
+                          <TokensLegend
+                            cacheMissPct={
+                              cacheMissAvg == null ? null : cacheMissAvg * 100
+                            }
+                          />
+                        }
+                        spark={kpiPoints.tokens}
+                        sparkColor={KPI_SERIES_COLOR}
+                        formatChartValue={fmtTokensReadout}
+                        secondary={TOKENS_CACHE_MISS_SERIES}
+                        activeIndex={activeKpiIndex}
+                        onActiveIndexChange={setActiveKpiIndex}
+                      />
+                      <ValueTile
+                        className={KPI_CELL_CLASS[2]}
+                        chartId="cost"
+                        label="Cost at list price"
+                        loading={summary.isPending}
+                        value={noTraffic ? '—' : costValue}
+                        valueSuffix={
+                          !costIndeterminate && costPartial ? '+' : undefined
+                        }
+                        valueExact={noTraffic ? undefined : costExact}
+                        legend={
+                          !noTraffic && (costIndeterminate || costPartial) ? (
+                            <p className="text-caption text-text-faint">
+                              {costQualifier}
+                            </p>
+                          ) : undefined
+                        }
+                        chartLabel="Cost"
+                        spark={kpiPoints.cost}
+                        sparkColor={KPI_SERIES_COLOR}
+                        formatChartValue={(value) =>
+                          fmtCostKpi(value * 1_000_000)
+                        }
+                        activeIndex={activeKpiIndex}
+                        onActiveIndexChange={setActiveKpiIndex}
+                      />
+                      <ValueTile
+                        className={KPI_CELL_CLASS[3]}
+                        chartId="latency"
+                        label={latencyLabel}
+                        loading={summary.isPending}
+                        value={noTraffic ? '—' : fmtMs(latency)}
+                        spark={kpiPoints.latency}
+                        sparkColor={KPI_SERIES_COLOR}
+                        formatChartValue={fmtMs}
+                        activeIndex={activeKpiIndex}
+                        onActiveIndexChange={setActiveKpiIndex}
+                      />
+                      <ValueTile
+                        className={KPI_CELL_CLASS[4]}
+                        chartId="error-rate"
+                        label="Error rate"
+                        loading={summary.isPending}
+                        value={noTraffic ? '—' : fmtErrorPercent(errRate)}
+                        spark={kpiPoints.error}
+                        sparkColor={
+                          errRate > 0 ? 'var(--color-danger)' : KPI_SERIES_COLOR
+                        }
+                        formatChartValue={fmtErrorPercent}
+                        activeIndex={activeKpiIndex}
+                        onActiveIndexChange={setActiveKpiIndex}
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
               </UsageBlock>
 
               <div data-testid="overview-principal-area">
-                <TopPrincipalsSection
-                  idleCount={principalRanking.idleCount}
-                  loading={
-                    principalUsage.data === undefined &&
-                    principalUsage.isPending
-                  }
-                  principals={principalRanking.principals}
-                  rangeWords={rangeWords}
-                  suppressEmpty={showPrincipalSetup}
-                  emptyFallback={
-                    showPrincipalSetup ? (
-                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-body-sm text-text-muted">
-                        <p>
-                          {principalCount === 0
-                            ? 'Create a principal to start sending requests.'
-                            : scopedProvider
-                              ? `No requests through ${PROVIDER_LABELS[scopedProvider]} upstreams yet.`
-                              : 'No requests through the pool yet.'}
-                        </p>
-                        <OnboardingLink
-                          target={
-                            principalCount === 0
-                              ? 'new-principal'
-                              : 'principals'
-                          }
-                        >
-                          {principalCount === 0
-                            ? 'Create a principal'
-                            : 'Issue a proxy key and send a request'}
-                        </OnboardingLink>
-                      </div>
-                    ) : undefined
-                  }
-                />
+                {isPermissionDenied(principalUsage.error) ? (
+                  <UsageBlock title="Top principals">
+                    <PermissionState headingLevel={3} />
+                  </UsageBlock>
+                ) : (
+                  <TopPrincipalsSection
+                    idleCount={principalRanking.idleCount}
+                    loading={
+                      principalUsage.data === undefined &&
+                      principalUsage.isPending
+                    }
+                    principals={principalRanking.principals}
+                    rangeWords={rangeWords}
+                    suppressEmpty={showPrincipalSetup}
+                    emptyFallback={
+                      showPrincipalSetup ? (
+                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-body-sm text-text-muted">
+                          <p>
+                            {principalCount === 0
+                              ? 'Create a principal to start sending requests.'
+                              : scopedProvider
+                                ? `No requests through ${PROVIDER_LABELS[scopedProvider]} upstreams yet.`
+                                : 'No requests through the pool yet.'}
+                          </p>
+                          <OnboardingLink
+                            target={
+                              principalCount === 0
+                                ? 'new-principal'
+                                : 'principals'
+                            }
+                          >
+                            {principalCount === 0
+                              ? 'Create a principal'
+                              : 'Issue a proxy key and send a request'}
+                          </OnboardingLink>
+                        </div>
+                      ) : undefined
+                    }
+                  />
+                )}
               </div>
             </div>
           </section>

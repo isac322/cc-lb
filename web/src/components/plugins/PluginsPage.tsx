@@ -1,5 +1,7 @@
 import { useNavigate } from '@tanstack/react-router';
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { isPermissionDenied } from '../../lib/api';
+import { useOrdinaryPermission } from '../../lib/authSession';
 import {
   useDefaultPluginChain,
   usePluginRegistry,
@@ -8,6 +10,7 @@ import {
 import { Route } from '../../routes/plugins';
 import { HelpIcon } from '../ui/HelpIcon';
 import { DocumentFrame } from '../ui/PageFrame';
+import { PermissionState } from '../ui/PermissionState';
 import {
   Badge,
   Button,
@@ -116,7 +119,7 @@ function PluginsCatalogFrame({
   activeTab: 'library' | 'defaults';
   libraryCount: number | undefined;
   onSelectPlugin: (id: string) => void;
-  onUpload: () => void;
+  onUpload?: () => void;
   onChangeTab: (next: 'library' | 'defaults') => void;
   uploadModal: React.ReactNode;
 }) {
@@ -160,7 +163,12 @@ function PluginsCatalogFrame({
       }}
     >
       {activeTab === 'defaults' ? (
-        <DefaultPluginChainsEditor onNavigateToPlugin={onSelectPlugin} />
+        isPermissionDenied(defaultRouterChain.error) ||
+        isPermissionDenied(defaultShapeChain.error) ? (
+          <PermissionState />
+        ) : (
+          <DefaultPluginChainsEditor onNavigateToPlugin={onSelectPlugin} />
+        )
       ) : (
         <PluginCatalog onSelectPlugin={onSelectPlugin} onUpload={onUpload} />
       )}
@@ -170,6 +178,8 @@ function PluginsCatalogFrame({
 }
 
 export function PluginsPage() {
+  const can = useOrdinaryPermission();
+  const canUpload = can('plugins:upload');
   const { plugin: selectedPluginId, action, tab } = Route.useSearch();
   const navigate = useNavigate({ from: Route.id });
   const reg = usePluginRegistry();
@@ -178,7 +188,8 @@ export function PluginsPage() {
   const [uploadOpen, setUploadOpen] = useState(false);
 
   const activeTab = tab === 'defaults' ? 'defaults' : 'library';
-  const libraryCount = reg.data?.entries.length;
+  const denied = isPermissionDenied(reg.error);
+  const libraryCount = denied ? undefined : reg.data?.entries.length;
 
   const setSelectedPluginId = (id: string | null) => {
     navigate({
@@ -194,8 +205,8 @@ export function PluginsPage() {
       handledUploadAction.current = false;
       return;
     }
-    setUploadOpen(true);
-  }, [action]);
+    if (canUpload) setUploadOpen(true);
+  }, [action, canUpload]);
 
   const consumeUploadAction = useCallback(() => {
     if (action !== 'upload' || handledUploadAction.current) return;
@@ -225,7 +236,7 @@ export function PluginsPage() {
 
   const uploadModal = (
     <Modal
-      open={uploadOpen}
+      open={canUpload && uploadOpen}
       onOpenChange={setUploadOpen}
       preventDismiss={upload.isPending}
       size="md"
@@ -240,6 +251,17 @@ export function PluginsPage() {
       />
     </Modal>
   );
+
+  if (selectedPluginId && denied) {
+    return (
+      <DocumentFrame
+        back={<BackToCatalogLink onBack={backToCatalog} />}
+        title="Plugins"
+      >
+        <PermissionState />
+      </DocumentFrame>
+    );
+  }
 
   if (detailLoading || detailError || selectedPlugin) {
     return (
@@ -296,7 +318,7 @@ export function PluginsPage() {
       activeTab={activeTab}
       libraryCount={libraryCount}
       onSelectPlugin={setSelectedPluginId}
-      onUpload={() => setUploadOpen(true)}
+      onUpload={canUpload ? () => setUploadOpen(true) : undefined}
       onChangeTab={(nextTab) => {
         void navigate({
           search: (previous) => ({
