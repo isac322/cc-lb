@@ -90,6 +90,11 @@ fn environment_provenance_is_schema_filtered_and_excludes_secret_payload_envs() 
                 && !entry.sensitive
         }));
         assert!(overrides.iter().any(|entry| {
+            entry.path == "proxy_keys.disabled"
+                && entry.name == "CC_LB_PROXY_KEYS__DISABLED"
+                && !entry.sensitive
+        }));
+        assert!(overrides.iter().any(|entry| {
             entry.path == "upstream_affinity.ttl_days"
                 && entry.name == "CC_LB_UPSTREAM_AFFINITY__TTL_DAYS"
                 && !entry.sensitive
@@ -132,6 +137,7 @@ fn environment_provenance_is_schema_filtered_and_excludes_secret_payload_envs() 
             "CC_LB_LISTENER__PUBLIC_PROXY_URL",
             "https://proxy.example.com",
         )
+        .env("CC_LB_PROXY_KEYS__DISABLED", "true")
         .env(
             "CC_LB_UPSTREAM_AFFINITY__UNKNOWN_OPENAI_REASONING",
             "fail_closed",

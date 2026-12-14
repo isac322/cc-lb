@@ -53,7 +53,7 @@ import {
   type FederationRule,
   isPermissionDenied,
 } from '../lib/api';
-import { useProxyOrigin } from '../lib/proxyOrigin';
+import { resolveDefaultProxyOrigin } from '../lib/proxyOrigin';
 import {
   useFederationIssuers,
   useFederationRules,
@@ -172,9 +172,10 @@ function CodePanel({
 
 function ConnectPage() {
   const statusQuery = useStatus();
-  const { defaultProxyOrigin } = useProxyOrigin(
+  const defaultProxyOrigin = resolveDefaultProxyOrigin(
     statusQuery.data?.public_proxy_url,
   );
+  const proxyKeysDisabled = statusQuery.data?.proxy_keys_disabled === true;
   const search = Route.useSearch();
   const navigate = useNavigate({ from: Route.fullPath });
 
@@ -210,7 +211,7 @@ function ConnectPage() {
   );
 
   const [authKind, setAuthKind] = useState<ConnectAuthKind>(
-    () => search.auth ?? 'static',
+    () => search.auth ?? (proxyKeysDisabled ? 'federation' : 'static'),
   );
   const [userPickedAuth, setUserPickedAuth] = useState(Boolean(search.auth));
 
@@ -222,11 +223,22 @@ function ConnectPage() {
   }, [search.auth]);
 
   // Automatically default to Static when Federation has no working enabled
-  // issuer + rule pair, unless the user explicitly clicked the Federation tab.
+  // issuer + rule pair, unless static proxy keys are disabled by config or
+  // the user explicitly clicked a tab.
   useEffect(() => {
-    if (!federationLoaded || userPickedAuth) return;
+    if (userPickedAuth) return;
+    if (proxyKeysDisabled) {
+      setAuthKind('federation');
+      return;
+    }
+    if (!federationLoaded) return;
     setAuthKind(hasWorkingFederation ? 'federation' : 'static');
-  }, [federationLoaded, hasWorkingFederation, userPickedAuth]);
+  }, [
+    federationLoaded,
+    hasWorkingFederation,
+    proxyKeysDisabled,
+    userPickedAuth,
+  ]);
 
   const [client, setClient] = useState<ConnectClientId>(
     () => search.tool ?? 'claude',
@@ -442,6 +454,7 @@ function ConnectPage() {
     federationLoaded &&
     !federationError &&
     !hasWorkingFederation;
+  const staticBlocked = authKind === 'static' && proxyKeysDisabled;
   const idPrefix = 'connect-setup';
 
   return (
@@ -482,7 +495,7 @@ function ConnectPage() {
               Proxy origin:
               <HelpIcon
                 label="Proxy origin default"
-                text="Defaults to your browser override, then listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when set, or this browser origin."
+                text="Defaults to listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when set, or this browser origin."
               />
             </span>
             {editingOrigin ? (
@@ -779,6 +792,50 @@ function ConnectPage() {
               </div>
             ) : null}
           </div>
+        ) : staticBlocked ? (
+          <Notice
+            tone="warning"
+            title="Static proxy keys are disabled"
+            action={
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    setUserPickedAuth(true);
+                    setAuthKind('federation');
+                    void navigate({
+                      search: (prev) => ({ ...prev, auth: 'federation' }),
+                      replace: true,
+                      resetScroll: false,
+                    });
+                  }}
+                >
+                  Use Federation
+                </Button>
+                <Link
+                  to="/settings"
+                  search={{
+                    category: 'identity',
+                    field: 'proxy_keys.disabled',
+                    q: undefined,
+                  }}
+                  className={buttonClassName('ghost', 'sm')}
+                >
+                  <span>Open Settings</span>
+                  <ArrowUpRight className="size-3.5" aria-hidden="true" />
+                </Link>
+              </div>
+            }
+          >
+            Server configuration blocks static proxy-key authentication and new
+            key issuance (
+            <code className="font-mono text-data">
+              proxy_keys.disabled = true
+            </code>
+            ). Existing keys are preserved without being revoked. Use Federation
+            to connect clients.
+          </Notice>
         ) : principalsQuery.isSuccess && principalsCount === 0 ? (
           <Notice tone="warning" title="No principal exists yet">
             Create a principal and issue its first proxy key in{' '}
@@ -811,6 +868,7 @@ function ConnectPage() {
         )}
 
         {!federationBlocked &&
+        !staticBlocked &&
         !(
           authKind === 'federation' &&
           hasWorkingFederation &&

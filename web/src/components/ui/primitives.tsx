@@ -1,7 +1,7 @@
 import { AlertDialog as BaseAlertDialog } from '@base-ui/react/alert-dialog';
 import { Button as BaseButton } from '@base-ui/react/button';
 import { Dialog as BaseDialog } from '@base-ui/react/dialog';
-import { Popover as BasePopover } from '@base-ui/react/popover';
+import { Tooltip as BaseTooltip } from '@base-ui/react/tooltip';
 import {
   CircleAlert,
   CircleCheck,
@@ -14,18 +14,14 @@ import {
   type ButtonHTMLAttributes,
   cloneElement,
   createContext,
-  type FocusEventHandler,
+  Fragment,
   type HTMLAttributes,
   type InputHTMLAttributes,
   isValidElement,
   type KeyboardEvent,
-  type MouseEventHandler,
-  type PointerEventHandler,
   type ReactNode,
   useContext,
-  useEffect,
   useId,
-  useLayoutEffect,
   useRef,
   useState,
 } from 'react';
@@ -536,13 +532,6 @@ export function ConfirmDialog({
   );
 }
 
-type HintChildProps = {
-  onPointerEnter?: PointerEventHandler;
-  onPointerLeave?: PointerEventHandler;
-  onFocus?: FocusEventHandler;
-  onClick?: MouseEventHandler;
-};
-
 export function Hint({
   label,
   children,
@@ -564,112 +553,71 @@ export function Hint({
    */
   openOnActivate?: boolean;
 }) {
-  const [engaged, setEngaged] = useState(false);
   const [open, setOpen] = useState(false);
-  const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const triggerRef = useRef<HTMLElement>(null);
-  const transferFocusRef = useRef(false);
+  const tooltipId = useId();
+  const enabled = Boolean(label);
 
-  useLayoutEffect(() => {
-    // Engagement replaces the lightweight trigger. Transfer actual focus only;
-    // a pointer hover must leave the operator's current focus alone.
-    if (engaged && transferFocusRef.current) {
-      transferFocusRef.current = false;
-      triggerRef.current?.focus({ preventScroll: true });
-    }
-  }, [engaged]);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current) clearTimeout(timerRef.current);
-    };
-  }, []);
-  const engage = (trigger: Element) => {
-    transferFocusRef.current = trigger === document.activeElement;
-    setEngaged(true);
-    setOpen(true);
-  };
-  if (!label) return children;
-
-  if (!engaged) {
-    if (isValidElement<HintChildProps>(children)) {
-      const childElement = children;
-      return cloneElement(childElement, {
-        onPointerEnter: (e) => {
-          childElement.props.onPointerEnter?.(e);
-          const trigger = e.currentTarget;
-          timerRef.current = setTimeout(() => engage(trigger), 200);
-        },
-        onPointerLeave: (e) => {
-          childElement.props.onPointerLeave?.(e);
-          if (timerRef.current) clearTimeout(timerRef.current);
-        },
-        onFocus: (e) => {
-          childElement.props.onFocus?.(e);
-          if (!openOnFocus) return;
-          engage(e.currentTarget);
-        },
-        onClick: (e) => {
-          if (stopClickPropagation) e.stopPropagation();
-          childElement.props.onClick?.(e);
-          if (!openOnFocus || openOnActivate) engage(e.currentTarget);
-        },
-      });
-    }
-    return (
-      <span
-        onPointerEnter={(e) => {
-          const trigger = e.currentTarget;
-          timerRef.current = setTimeout(() => engage(trigger), 200);
-        }}
-        onPointerLeave={() => {
-          if (timerRef.current) clearTimeout(timerRef.current);
-        }}
-        onFocus={(e) => {
-          if (!openOnFocus) return;
-          engage(e.currentTarget);
-        }}
-        onClick={(e) => {
-          if (stopClickPropagation) e.stopPropagation();
-          if (!openOnFocus || openOnActivate) engage(e.currentTarget);
-        }}
-      >
-        {children}
-      </span>
+  const trigger =
+    isValidElement<Pick<HTMLAttributes<HTMLElement>, 'aria-describedby'>>(
+      children,
+    ) && children.type !== Fragment ? (
+      children
+    ) : (
+      <span>{children}</span>
     );
-  }
 
+  // Mount the trigger once. Focus can open its hint between mouse down and up.
+  // Base UI mounts the portal contents only while the hint is open.
   return (
-    <BasePopover.Root open={open} onOpenChange={setOpen}>
-      <BasePopover.Trigger
-        ref={(element: HTMLElement | null) => {
-          triggerRef.current = element;
-        }}
+    <BaseTooltip.Root
+      open={open}
+      disabled={!enabled}
+      onOpenChange={(next, details) => {
+        // Blurring a closed trigger must not cancel an in-progress hover.
+        if (
+          details.reason === 'trigger-focus' &&
+          (next ? !openOnFocus : !open)
+        ) {
+          details.cancel();
+          return;
+        }
+        setOpen(next);
+      }}
+    >
+      <BaseTooltip.Trigger
         delay={200}
-        onFocus={() => {
-          if (openOnFocus) setOpen(true);
-        }}
-        onClick={(event: React.MouseEvent) => {
-          if (stopClickPropagation) event.stopPropagation();
-        }}
-        openOnHover
-        render={isValidElement(children) ? children : <span />}
-      >
-        {!isValidElement(children) ? children : null}
-      </BasePopover.Trigger>
-      <BasePopover.Portal>
-        <BasePopover.Positioner className="z-50" side={side} sideOffset={4}>
-          {/* Tall breakdowns scroll inside the popup instead of running past the viewport edge. */}
-          <BasePopover.Popup
-            initialFocus={false}
-            finalFocus={false}
-            className="max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2 py-1 text-caption rounded-sm bg-bg-sub border border-subtle-strong text-text shadow-overlay"
-          >
-            {label}
-          </BasePopover.Popup>
-        </BasePopover.Positioner>
-      </BasePopover.Portal>
-    </BasePopover.Root>
+        closeOnClick={false}
+        onFocus={enabled && openOnFocus ? () => setOpen(true) : undefined}
+        onClick={
+          enabled
+            ? (event) => {
+                if (stopClickPropagation) event.stopPropagation();
+                if (!openOnFocus) setOpen((current) => !current);
+                else if (openOnActivate) setOpen(true);
+              }
+            : undefined
+        }
+        render={
+          enabled && open && !trigger.props['aria-describedby']
+            ? cloneElement(trigger, { 'aria-describedby': tooltipId })
+            : trigger
+        }
+      />
+      {enabled ? (
+        <BaseTooltip.Portal>
+          <BaseTooltip.Positioner className="z-50" side={side} sideOffset={4}>
+            {/* Tall breakdowns scroll inside the popup instead of running past the viewport edge. */}
+            <BaseTooltip.Popup
+              id={tooltipId}
+              role="tooltip"
+              className="max-h-[var(--available-height)] max-w-xs overflow-y-auto px-2 py-1 text-caption rounded-sm bg-bg-sub border border-subtle-strong text-text shadow-overlay"
+            >
+              {label}
+            </BaseTooltip.Popup>
+          </BaseTooltip.Positioner>
+        </BaseTooltip.Portal>
+      ) : null}
+    </BaseTooltip.Root>
   );
 }
 

@@ -173,10 +173,19 @@ pub async fn spawn_admin_server_with_clock_and_auth(
     clock: ClockHandle,
     admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
 ) -> SpawnedAdminServer {
-    spawn_admin_server_with_profile_and_clock(
+    spawn_admin_server_with_config_clock_and_auth(
+        with_default_admin_profile(Config::default()),
         clock,
         admin_auth,
-        with_default_admin_profile(Config::default()).admin.auth,
+    )
+    .await
+}
+
+pub async fn spawn_admin_server_with_config(config: Config) -> SpawnedAdminServer {
+    spawn_admin_server_with_config_clock_and_auth(
+        with_default_admin_profile(config),
+        system_clock(),
+        static_token_auth("test-token"),
     )
     .await
 }
@@ -185,19 +194,19 @@ pub async fn spawn_admin_server_with_profile(
     admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
     profile: AdminAuthConfig,
 ) -> SpawnedAdminServer {
-    spawn_admin_server_with_profile_and_clock(system_clock(), admin_auth, profile).await
+    let mut config = Config::default();
+    config.admin.auth = profile;
+    spawn_admin_server_with_config_clock_and_auth(config, system_clock(), admin_auth).await
 }
 
-async fn spawn_admin_server_with_profile_and_clock(
+pub async fn spawn_admin_server_with_config_clock_and_auth(
+    config: Config,
     clock: ClockHandle,
     admin_auth: Arc<cc_lb_admin::auth::AdminAuthenticator>,
-    profile: AdminAuthConfig,
 ) -> SpawnedAdminServer {
     let dir = tempfile::tempdir().expect("temp admin server dir");
     let storage =
         Arc::new(templated_sqlite_storage(&dir.path().join("admin.sqlite"), clock.clone()).await);
-    let mut config = Config::default();
-    config.admin.auth = profile;
     cc_lb_admin::rbac::reconcile_startup(
         storage.as_ref(),
         &config.admin.auth,

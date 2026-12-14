@@ -94,6 +94,16 @@ async fn issue_key(
     Path(id): Path<String>,
     Json(body): Json<IssueKeyRequest>,
 ) -> axum::response::Response {
+    if state.config.proxy_keys.disabled {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "error": "proxy_keys_disabled",
+                "message": "Proxy keys are disabled by server configuration."
+            })),
+        )
+            .into_response();
+    }
     let Some(key_store) = state.key_store.clone() else {
         return (
             StatusCode::SERVICE_UNAVAILABLE,

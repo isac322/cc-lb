@@ -811,6 +811,52 @@ async fn gemini_camel_case_tier_reaches_limit_estimator_without_rewriting_body()
     }
 }
 
+/// Google Gen AI SDKs default to the stable `v1` API. A Gemini API key
+/// upstream must receive the client's own API version, with the same
+/// pre-dispatch cost reservation as `v1beta`.
+#[tokio::test]
+async fn gemini_v1_model_actions_reach_api_key_upstream_with_client_version() {
+    for version in ["v1beta", "v1"] {
+        for action in ["generateContent", "streamGenerateContent", "countTokens"] {
+            let state = TestState::default();
+            let estimator = Arc::new(RecordingLimitCostEstimator::default());
+            let dispatch = CapturingSignedDispatch::default();
+            let lifecycle = limited_lifecycle(
+                StorageUpstreamKind::GeminiApiKey,
+                Vec::new(),
+                &state,
+                Some(Arc::new(dispatch.clone())),
+            )
+            .with_limit_cost_estimator(estimator.clone());
+            let path = format!("/{version}/models/{PRICED_GEMINI_MODEL}:{action}");
+            let response = handle(
+                &lifecycle,
+                provider_post_request(&path, Bytes::from_static(br#"{"contents":[]}"#)),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            response.into_body().collect().await.expect("response body");
+            let urls = dispatch.urls.lock().expect("captured URLs").clone();
+            assert_eq!(urls.len(), 1, "{path}: {urls:?}");
+            assert!(
+                urls.first().is_some_and(|url| url.contains(path.as_str())),
+                "{path}: {urls:?}"
+            );
+            if action != "countTokens" {
+                assert_eq!(
+                    estimator
+                        .service_tiers
+                        .lock()
+                        .expect("recorded tiers")
+                        .len(),
+                    1,
+                    "{path} must reserve pre-dispatch cost like v1beta"
+                );
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn review_1166_gemini_blank_tier_is_omitted_from_limit_reservation() {
     for raw_tier in ["", " \t "] {
@@ -3910,6 +3956,7 @@ async fn admission_missing_and_unsupported_image_sources_keep_generic_estimate()
 #[derive(Clone, Default)]
 struct CapturingSignedDispatch {
     bodies: Arc<Mutex<Vec<Bytes>>>,
+    urls: Arc<Mutex<Vec<String>>>,
 }
 
 #[async_trait]
@@ -3922,6 +3969,10 @@ impl UpstreamDispatch for CapturingSignedDispatch {
             .lock()
             .expect("captured bodies lock")
             .push(request.body().clone());
+        self.urls
+            .lock()
+            .expect("captured URLs lock")
+            .push(request.url().to_string());
         Ok(http::Response::new(Body::from(Bytes::from_static(
             br#"{"type":"message","usage":{"input_tokens":1,"output_tokens":1}}"#,
         ))))

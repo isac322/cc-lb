@@ -276,6 +276,7 @@ interface StatusResponse {
   build: { rust_version: string; profile: string; target: string };
   generation: number;
   public_proxy_url?: string | null;
+  proxy_keys_disabled?: boolean;
   upstreams: StatusUpstream[];
 }
 

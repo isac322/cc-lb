@@ -69,6 +69,8 @@ pub struct Config {
     pub limit_reservation_ttl: LimitReservationTtlConfig,
     #[serde(default)]
     pub federation: FederationConfig,
+    #[serde(default)]
+    pub proxy_keys: ProxyKeysConfig,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -96,8 +98,23 @@ impl Default for Config {
             prompt_cache_shadow: PromptCacheShadowConfig::default(),
             limit_reservation_ttl: LimitReservationTtlConfig::default(),
             federation: FederationConfig::default(),
+            proxy_keys: ProxyKeysConfig::default(),
         }
     }
+}
+
+/// Controls static proxy-key authentication and issuance (`[proxy_keys]`).
+///
+/// Setting `disabled = true` (or `CC_LB_PROXY_KEYS__DISABLED=true`) blocks both
+/// static proxy-key authentication on the proxy path and issuing new proxy keys
+/// in the Admin API/UI without revoking existing keys. Defaults to `false`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyKeysConfig {
+    /// When `true`, blocks static proxy-key authentication and new key issuance
+    /// while preserving existing keys unrevoked. Defaults to `false`.
+    #[serde(default)]
+    pub disabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -1673,5 +1690,22 @@ audiences = ["cc-lb"]
                 "expected bad_id '{bad_id}' to fail validation"
             );
         }
+    }
+
+    #[test]
+    fn proxy_keys_config_defaults_to_enabled_and_rejects_unknown_fields() {
+        let defaults = Config::default();
+        assert!(!defaults.proxy_keys.disabled);
+
+        let loaded_empty = load_config("").expect("empty config loads");
+        assert!(!loaded_empty.proxy_keys.disabled);
+
+        let loaded_disabled =
+            load_config("[proxy_keys]\ndisabled = true\n").expect("proxy_keys config loads");
+        assert!(loaded_disabled.proxy_keys.disabled);
+
+        let unknown = load_config("[proxy_keys]\ndisabled = true\nextra = 1\n")
+            .expect_err("unknown field under [proxy_keys] must be rejected");
+        assert!(unknown.to_string().contains("unknown"), "{unknown}");
     }
 }

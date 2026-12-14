@@ -10,12 +10,108 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Hint } from './primitives';
 
+function hover(trigger: HTMLElement) {
+  fireEvent.pointerEnter(trigger, { pointerType: 'mouse' });
+  fireEvent.mouseEnter(trigger);
+  fireEvent.mouseMove(trigger);
+}
+
 describe('Hint', () => {
   beforeEach(() => vi.useFakeTimers());
 
   afterEach(() => {
     cleanup();
     vi.useRealTimers();
+  });
+
+  it('keeps the pressed button mounted when focus opens the hint', async () => {
+    vi.useRealTimers();
+    const onClick = vi.fn();
+    const user = userEvent.setup();
+    render(
+      <Hint label="Tooltip Content">
+        <button type="button" onClick={onClick}>
+          Run action
+        </button>
+      </Hint>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Run action' });
+    await user.pointer({ target: trigger, keys: '[MouseLeft>]' });
+
+    expect(screen.getByText('Tooltip Content')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Run action' })).toBe(trigger);
+    expect(document.activeElement).toBe(trigger);
+
+    await user.pointer({ target: trigger, keys: '[/MouseLeft]' });
+    expect(onClick).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    {
+      described: false,
+      closedDescription: '',
+      openDescription: 'Tooltip Content',
+    },
+    {
+      described: true,
+      closedDescription: 'Existing instructions.',
+      openDescription: 'Existing instructions.',
+    },
+  ])(
+    'describes the open hint without overriding a child description (provided=$described)',
+    ({ described, closedDescription, openDescription }) => {
+      render(
+        <>
+          <span id="instructions">Existing instructions.</span>
+          <Hint label="Tooltip Content">
+            <button
+              type="button"
+              aria-describedby={described ? 'instructions' : undefined}
+            >
+              Show help
+            </button>
+          </Hint>
+        </>,
+      );
+
+      const trigger = screen.getByRole('button', {
+        name: 'Show help',
+        description: closedDescription,
+      });
+      act(() => trigger.focus());
+      expect(screen.getByRole('tooltip').textContent).toBe('Tooltip Content');
+      expect(
+        screen.getByRole('button', {
+          name: 'Show help',
+          description: openDescription,
+        }),
+      ).toBe(trigger);
+
+      fireEvent.keyDown(document, { key: 'Escape' });
+      act(() => vi.advanceTimersByTime(1000));
+      expect(
+        screen.getByRole('button', {
+          name: 'Show help',
+          description: closedDescription,
+        }),
+      ).toBe(trigger);
+    },
+  );
+
+  it('opens on activation without requiring the trigger to take focus', () => {
+    render(
+      <Hint label="Tooltip Content" openOnActivate>
+        <button type="button">Show help</button>
+      </Hint>,
+    );
+
+    const trigger = screen.getByRole('button', { name: 'Show help' });
+    // A touch tap may activate the button without also focusing it.
+    fireEvent.click(trigger);
+    expect(screen.getByText('Tooltip Content')).toBeDefined();
+    expect(screen.getByRole('button', { name: 'Show help' })).toBe(trigger);
+    expect(document.activeElement).not.toBe(trigger);
   });
 
   it('mounts no popover until the full hover delay elapses', () => {
@@ -34,14 +130,15 @@ describe('Hint', () => {
 
     const trigger = screen.getByTestId('hint-trigger');
     expect(screen.queryByTestId('hint-content')).toBeNull();
-    fireEvent.pointerEnter(trigger);
+    hover(trigger);
     expect(onPointerEnter).toHaveBeenCalledOnce();
 
     act(() => vi.advanceTimersByTime(199));
     expect(screen.queryByTestId('hint-content')).toBeNull();
     act(() => vi.advanceTimersByTime(1));
     expect(screen.getByTestId('hint-content')).toBeDefined();
-    expect(document.activeElement).not.toBe(screen.getByTestId('hint-trigger'));
+    expect(screen.getByTestId('hint-trigger')).toBe(trigger);
+    expect(document.activeElement).not.toBe(trigger);
   });
 
   it('keeps the first keyboard activation focused and Escape leaves focus on the trigger', () => {
@@ -111,7 +208,7 @@ describe('Hint', () => {
       act(() => screen.getByTestId('hint-trigger').focus());
       const trigger = screen.getByTestId('hint-trigger');
       if (!openOnFocus) expect(screen.queryByTestId('hint-content')).toBeNull();
-      fireEvent.pointerEnter(trigger, { pointerType: 'mouse' });
+      hover(trigger);
       act(() => vi.advanceTimersByTime(200));
       expect(screen.getByTestId('hint-content')).toBeDefined();
       expect(document.activeElement).toBe(screen.getByTestId('hint-trigger'));
@@ -144,7 +241,7 @@ describe('Hint', () => {
 
       const other = screen.getByTestId('other-control');
       act(() => other.focus());
-      fireEvent.pointerEnter(screen.getByTestId('hint-trigger'));
+      hover(screen.getByTestId('hint-trigger'));
       act(() => vi.advanceTimersByTime(200));
       expect(screen.getByTestId('hint-content')).toBeDefined();
       expect(document.activeElement).toBe(other);
@@ -155,7 +252,7 @@ describe('Hint', () => {
     },
   );
 
-  it('samples focus when the hover delay completes rather than at pointer entry', () => {
+  it('does not steal focus moved elsewhere while hover is pending', () => {
     render(
       <>
         <button type="button" data-testid="other-control">
@@ -173,7 +270,7 @@ describe('Hint', () => {
     );
 
     act(() => screen.getByTestId('hint-trigger').focus());
-    fireEvent.pointerEnter(screen.getByTestId('hint-trigger'));
+    hover(screen.getByTestId('hint-trigger'));
     act(() => vi.advanceTimersByTime(100));
     const other = screen.getByTestId('other-control');
     act(() => other.focus());
@@ -187,7 +284,7 @@ describe('Hint', () => {
   });
 
   it.each([true, false])(
-    'preserves openOnFocus=%s after the hint has already been engaged',
+    'preserves openOnFocus=%s after closing a hovered hint',
     (openOnFocus) => {
       render(
         <Hint
@@ -200,7 +297,7 @@ describe('Hint', () => {
         </Hint>,
       );
 
-      fireEvent.pointerEnter(screen.getByTestId('hint-trigger'));
+      hover(screen.getByTestId('hint-trigger'));
       act(() => vi.advanceTimersByTime(200));
       expect(screen.getByTestId('hint-content')).toBeDefined();
       fireEvent.keyDown(document, { key: 'Escape' });
@@ -212,7 +309,35 @@ describe('Hint', () => {
     },
   );
 
-  it('leaves children untouched when no label is provided', () => {
+  it('keeps a plain-text trigger in place when hovered', () => {
+    render(<Hint label="Tooltip Content">Hover me</Hint>);
+    const trigger = screen.getByText('Hover me');
+
+    hover(trigger);
+    act(() => vi.advanceTimersByTime(200));
+
+    expect(screen.getByText('Tooltip Content')).toBeDefined();
+    expect(screen.getByText('Hover me')).toBe(trigger);
+  });
+
+  it('keeps focus and the same trigger when its label changes or disappears', () => {
+    const button = <button type="button">Show help</button>;
+    const { rerender } = render(<Hint label="First label">{button}</Hint>);
+
+    const trigger = screen.getByRole('button', { name: 'Show help' });
+    act(() => trigger.focus());
+    expect(screen.getByRole('tooltip').textContent).toBe('First label');
+
+    rerender(<Hint label="New label">{button}</Hint>);
+    expect(screen.getByRole('tooltip').textContent).toBe('New label');
+
+    rerender(<Hint label="">{button}</Hint>);
+    expect(screen.queryByRole('tooltip')).toBeNull();
+    expect(screen.getByRole('button', { name: 'Show help' })).toBe(trigger);
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it('lets clicks bubble when no label is provided', () => {
     const onChildClick = vi.fn();
     const onParentClick = vi.fn();
     render(

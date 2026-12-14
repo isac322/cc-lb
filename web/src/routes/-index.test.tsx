@@ -3753,7 +3753,9 @@ describe('Top principal cost breakdown and cache hit', () => {
     vi.useFakeTimers();
     try {
       renderPrincipals([COMPLETE_PRINCIPAL]);
-      fireEvent.pointerEnter(costTrigger('Complete principal'));
+      const trigger = costTrigger('Complete principal');
+      fireEvent.mouseEnter(trigger);
+      fireEvent.mouseMove(trigger);
 
       act(() => vi.advanceTimersByTime(199));
       expect(screen.queryByTestId('top-principal-cost-details')).toBeNull();

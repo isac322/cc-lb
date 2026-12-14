@@ -23,6 +23,7 @@ fn double_underscore_env_names_map_to_nested_config_fields() {
             "CC_LB_LISTENER__PUBLIC_PROXY_URL",
             "https://proxy.example.com/",
         )
+        .env("CC_LB_PROXY_KEYS__DISABLED", "true")
         .env("CC_LB_UPSTREAM_AFFINITY__TTL_DAYS", "21")
         .env(
             "CC_LB_UPSTREAM_AFFINITY__UNKNOWN_OPENAI_REASONING",
@@ -157,6 +158,7 @@ proxy_addr = "[::]:7777"
         config.upstream_affinity.unavailable_openai_reasoning_owner,
         cc_lb_config::UnavailableOpenaiReasoningOwnerPolicy::FailClosed
     );
+    assert!(config.proxy_keys.disabled);
 }
 
 #[test]

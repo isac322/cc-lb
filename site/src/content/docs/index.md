@@ -26,7 +26,7 @@ These routes preserve each provider's native request and response format:
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | OpenAI | `POST /v1/responses`, `GET /v1/responses` WebSocket |
 | xAI | Scoped [HTTP routes and Responses WebSocket mode](/docs/reference/source/runtime-management/#xai-endpoint-reference) under `/xai/v1/` |
-| Gemini | `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, `POST /v1beta/models/{model}:countTokens` |
+| Gemini | `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, `POST /v1beta/models/{model}:countTokens` (also under `/v1/models/{model}`) |
 
 Provider-prefixed routes select a provider explicitly. See the [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) for supported operations and eligible credentials.
 

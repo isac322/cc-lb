@@ -239,6 +239,7 @@ fn key_auth_failure_reason(source: &BuiltinAuthError) -> &'static str {
         BuiltinAuthError::KeyRevoked => "Revoked",
         BuiltinAuthError::PrincipalDisabled => "PrincipalDisabled",
         BuiltinAuthError::AccessDenied => "AccessDenied",
+        BuiltinAuthError::ProxyKeysDisabled => "ProxyKeysDisabled",
         BuiltinAuthError::Unavailable => "Unavailable",
         BuiltinAuthError::MissingHeader
         | BuiltinAuthError::InvalidFormat
@@ -263,6 +264,15 @@ mod tests {
             reject_unauthenticated_for_provider(&BuiltinAuthError::PrincipalDisabled, None, None)
                 .status(),
             StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            reject_unauthenticated_for_provider(&BuiltinAuthError::ProxyKeysDisabled, None, None)
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            key_auth_failure_reason(&BuiltinAuthError::ProxyKeysDisabled),
+            "ProxyKeysDisabled"
         );
         let unavailable =
             reject_unauthenticated_for_provider(&BuiltinAuthError::Unavailable, None, None);
@@ -305,11 +315,14 @@ mod tests {
             for error in [
                 BuiltinAuthError::MissingHeader,
                 BuiltinAuthError::PrincipalDisabled,
+                BuiltinAuthError::ProxyKeysDisabled,
                 BuiltinAuthError::Unavailable,
             ] {
                 let expected_status = match &error {
                     BuiltinAuthError::MissingHeader => StatusCode::UNAUTHORIZED,
-                    BuiltinAuthError::PrincipalDisabled => StatusCode::FORBIDDEN,
+                    BuiltinAuthError::PrincipalDisabled | BuiltinAuthError::ProxyKeysDisabled => {
+                        StatusCode::FORBIDDEN
+                    }
                     BuiltinAuthError::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
                     _ => unreachable!("fixture covers only status mapping"),
                 };

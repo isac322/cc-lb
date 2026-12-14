@@ -15,6 +15,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   ArrowUpRight,
+  Ban,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -126,6 +127,7 @@ import {
   useRevokeKey,
   useRouterTerminalStrategy,
   useSetAllowedModels,
+  useStatus,
   useTogglePrincipal,
   useUnlinkFederationIdentity,
   useUpdatePrincipalDefaultLimits,
@@ -3081,6 +3083,8 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
   const can = useOrdinaryPermission();
   const canIssue = can('principal_keys:issue');
   const canRevoke = can('principal_keys:revoke');
+  const status = useStatus();
+  const proxyKeysDisabled = status.data?.proxy_keys_disabled === true;
   const keys = usePrincipalKeys(principal.id);
   const issue = useIssueKey();
   const revoke = useRevokeKey();
@@ -3099,6 +3103,8 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
     key_id: string;
     label: string;
   } | null>(null);
+  const [hoveredKeyId, setHoveredKeyId] = useState<string | null>(null);
+  const [focusedKeyId, setFocusedKeyId] = useState<string | null>(null);
   const [selectedKeyIds, setSelectedKeyIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
@@ -3146,7 +3152,7 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
   };
 
   const submitIssue = () => {
-    if (issueInFlight.current || issuePending) return;
+    if (proxyKeysDisabled || issueInFlight.current || issuePending) return;
     issueInFlight.current = true;
     issue.mutate(
       { id: principal.id, label },
@@ -3218,7 +3224,8 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
   const hasRevokedKeys = (keys.data?.keys ?? []).some((k) =>
     Boolean(k.revoked_at_unix_secs),
   );
-  const showStatusColumn = hasRevokedKeys;
+  const showStatusColumn =
+    hasRevokedKeys || (proxyKeysDisabled && activeKeys.length > 0);
   const skeletonCellClasses = showStatusColumn
     ? API_KEY_SKELETON_CELL_CLASSES
     : [
@@ -3229,15 +3236,43 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
     ? API_KEY_SKELETON_CLASSES
     : [...API_KEY_SKELETON_CLASSES.slice(0, 6), API_KEY_SKELETON_CLASSES[7]];
 
+  const issueKeyButton = (
+    <Button
+      size="sm"
+      disabled={proxyKeysDisabled}
+      iconLeft={<KeyRound className="w-3 h-3" />}
+      onClick={() => {
+        if (!proxyKeysDisabled) setIssueOpen(true);
+      }}
+    >
+      Issue key
+    </Button>
+  );
+
   return (
     <DetailSection
       span="full"
       title="Proxy keys"
+      titleAddon={
+        proxyKeysDisabled ? (
+          <span className="inline-flex flex-wrap items-center gap-1.5">
+            <Badge tone="warn">
+              <Ban className="size-3" aria-hidden="true" />
+              Disabled by config
+            </Badge>
+            <HelpIcon
+              tone="warn"
+              label="Proxy keys disabled info"
+              text="Server configuration sets proxy_keys.disabled = true. Existing proxy keys are blocked without being revoked, and new keys cannot be issued."
+            />
+          </span>
+        ) : undefined
+      }
       action={
         <div className="flex flex-wrap items-center gap-2">
           <Link
             to="/connect"
-            search={{ auth: 'static' }}
+            search={proxyKeysDisabled ? {} : { auth: 'static' }}
             className={cx(
               buttonClassName('ghost', 'sm'),
               'text-accent-text hover:text-accent-text',
@@ -3260,17 +3295,45 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
             </Button>
           ) : null}
           {canIssue ? (
-            <Button
-              size="sm"
-              iconLeft={<KeyRound className="w-3 h-3" />}
-              onClick={() => setIssueOpen(true)}
-            >
-              Issue key
-            </Button>
+            proxyKeysDisabled ? (
+              <Hint label="Proxy keys are disabled by server configuration (proxy_keys.disabled = true).">
+                <span className="inline-flex">{issueKeyButton}</span>
+              </Hint>
+            ) : (
+              issueKeyButton
+            )
           ) : null}
         </div>
       }
     >
+      {proxyKeysDisabled ? (
+        <Notice
+          tone="warning"
+          title="Proxy keys are disabled"
+          className="mb-3"
+          action={
+            <Link
+              to="/settings"
+              search={{
+                category: 'identity',
+                field: 'proxy_keys.disabled',
+                q: undefined,
+              }}
+              className={buttonClassName('secondary', 'sm')}
+            >
+              <span>Open setting</span>
+              <ArrowUpRight className="size-3.5" aria-hidden="true" />
+            </Link>
+          }
+        >
+          Static proxy-key authentication and new key issuance are blocked by
+          server configuration (
+          <code className="font-mono text-data">
+            proxy_keys.disabled = true
+          </code>
+          ). Existing keys are preserved without being revoked.
+        </Notice>
+      ) : null}
       {isPermissionDenied(keys.error) ? (
         <PermissionState headingLevel={3} />
       ) : (
@@ -3343,12 +3406,43 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
               ) : keys.data?.keys.length ? (
                 keys.data.keys.map((k) => {
                   const revoked = Boolean(k.revoked_at_unix_secs);
+                  const blockedByConfig = !revoked && proxyKeysDisabled;
+                  const rowHovered = hoveredKeyId === k.key_id;
+                  const rowFocused = focusedKeyId === k.key_id;
                   return (
                     <TableRow
                       key={k.key_id}
+                      onMouseEnter={
+                        blockedByConfig
+                          ? () => setHoveredKeyId(k.key_id)
+                          : undefined
+                      }
+                      onMouseLeave={
+                        blockedByConfig
+                          ? () =>
+                              setHoveredKeyId((prev) =>
+                                prev === k.key_id ? null : prev,
+                              )
+                          : undefined
+                      }
+                      onPointerEnter={
+                        blockedByConfig
+                          ? () => setHoveredKeyId(k.key_id)
+                          : undefined
+                      }
+                      onPointerLeave={
+                        blockedByConfig
+                          ? () =>
+                              setHoveredKeyId((prev) =>
+                                prev === k.key_id ? null : prev,
+                              )
+                          : undefined
+                      }
                       className={cx(
                         API_KEY_PHONE_ROW,
                         revoked && 'text-text-faint',
+                        blockedByConfig &&
+                          'bg-overlay-1 hover:bg-overlay-2 text-text-disabled',
                       )}
                     >
                       <TableCell
@@ -3369,16 +3463,29 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                           </label>
                         ) : null}
                       </TableCell>
-                      <TableCell className={API_KEY_PHONE_CELL.label}>
+                      <TableCell
+                        className={cx(
+                          API_KEY_PHONE_CELL.label,
+                          blockedByConfig && 'text-text-disabled',
+                        )}
+                      >
                         {k.label ?? <EmptyValue label="No label" />}
                       </TableCell>
-                      <TableCell mono className={API_KEY_PHONE_CELL.keyId}>
+                      <TableCell
+                        mono
+                        className={cx(
+                          API_KEY_PHONE_CELL.keyId,
+                          blockedByConfig && 'text-text-disabled',
+                        )}
+                      >
                         {k.key_id}
                       </TableCell>
                       <TableCell
                         mono
                         className={cx(
-                          'text-text-muted',
+                          blockedByConfig
+                            ? 'text-text-disabled'
+                            : 'text-text-muted',
                           API_KEY_PHONE_CELL.last4,
                         )}
                       >
@@ -3403,7 +3510,10 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                       <TableCell
                         className={cx(
                           API_KEY_PHONE_CELL.fact,
-                          '@2xl:text-right tabular-nums text-text-muted',
+                          '@2xl:text-right tabular-nums',
+                          blockedByConfig
+                            ? 'text-text-faint'
+                            : 'text-text-muted',
                           "@max-2xl:before:content-['Used_']",
                         )}
                       >
@@ -3419,13 +3529,74 @@ export function ApiKeysCard({ principal }: { principal: Principal }) {
                       {showStatusColumn ? (
                         <TableCell
                           className={
-                            revoked
+                            revoked || blockedByConfig
                               ? API_KEY_PHONE_CELL.fact
                               : API_KEY_PHONE_HIDE
                           }
                         >
                           {revoked ? (
                             <StatusBadge tone="neutral" label="Revoked" />
+                          ) : blockedByConfig ? (
+                            <BasePopover.Root
+                              open={rowHovered || rowFocused}
+                              onOpenChange={(open, eventDetails) => {
+                                if (!open) {
+                                  if (eventDetails.reason === 'trigger-press') {
+                                    setFocusedKeyId((prev) =>
+                                      prev === k.key_id ? null : prev,
+                                    );
+                                    return;
+                                  }
+                                  setHoveredKeyId((prev) =>
+                                    prev === k.key_id ? null : prev,
+                                  );
+                                  setFocusedKeyId((prev) =>
+                                    prev === k.key_id ? null : prev,
+                                  );
+                                }
+                              }}
+                            >
+                              <BasePopover.Trigger
+                                render={
+                                  <button
+                                    type="button"
+                                    onFocus={() => setFocusedKeyId(k.key_id)}
+                                    onBlur={() =>
+                                      setFocusedKeyId((prev) =>
+                                        prev === k.key_id ? null : prev,
+                                      )
+                                    }
+                                    onClick={() => setFocusedKeyId(k.key_id)}
+                                    aria-label={`Proxy key ${k.label ? `${k.label} (${k.key_id})` : k.key_id} blocked status`}
+                                    className="relative inline-flex min-h-5 items-center gap-1 rounded-sm border border-dashed border-warn/50 bg-warn/12 px-1.5 text-caption font-medium text-warn-text cursor-help after:absolute after:content-[''] max-md:after:-inset-2.5 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
+                                  />
+                                }
+                              >
+                                <Ban className="size-3" aria-hidden="true" />
+                                <span>Blocked</span>
+                              </BasePopover.Trigger>
+                              <BasePopover.Portal>
+                                <BasePopover.Positioner
+                                  className="z-50 pointer-events-none"
+                                  side="top"
+                                  sideOffset={6}
+                                >
+                                  <BasePopover.Popup
+                                    initialFocus={false}
+                                    finalFocus={false}
+                                    className="pointer-events-none max-w-xs rounded-sm border border-subtle-strong bg-bg-sub px-2.5 py-2 text-caption text-text shadow-overlay"
+                                  >
+                                    Blocked by server config (
+                                    <code className="font-mono text-data">
+                                      proxy_keys.disabled = true
+                                    </code>
+                                    ). Authentication with this key is blocked,
+                                    but the key is not revoked and will work
+                                    again if re-enabled.
+                                  </BasePopover.Popup>
+                                </BasePopover.Positioner>
+                              </BasePopover.Portal>
+                            </BasePopover.Root>
                           ) : (
                             <span className="sr-only">Active</span>
                           )}
@@ -3809,6 +3980,8 @@ function CreatePrincipalModal({
 
 function PrincipalFederationCard({ principal }: { principal: Principal }) {
   const canUnlink = useOrdinaryPermission()('federation_identities:delete');
+  const status = useStatus();
+  const proxyKeysDisabled = status.data?.proxy_keys_disabled === true;
   const rulesQuery = useFederationRules();
   const issuersQuery = useFederationIssuers();
   const identitiesQuery = useFederationIdentities(principal.id);
@@ -3859,6 +4032,22 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
     const issuer = issuerById.get(rule.issuer_id);
     return !rule.enabled || (issuer !== undefined && !issuer.enabled);
   }).length;
+  const shouldAutoExpandRules = disabledRuleCount > 0 || proxyKeysDisabled;
+  const [rulesOpen, setRulesOpen] = useState(shouldAutoExpandRules);
+  const prevPrincipalIdRef = useRef(principal.id);
+  const prevAutoExpandRef = useRef(shouldAutoExpandRules);
+  useEffect(() => {
+    if (prevPrincipalIdRef.current !== principal.id) {
+      prevPrincipalIdRef.current = principal.id;
+      prevAutoExpandRef.current = shouldAutoExpandRules;
+      setRulesOpen(shouldAutoExpandRules);
+      return;
+    }
+    if (shouldAutoExpandRules && !prevAutoExpandRef.current) {
+      setRulesOpen(true);
+    }
+    prevAutoExpandRef.current = shouldAutoExpandRules;
+  }, [principal.id, shouldAutoExpandRules]);
 
   return (
     <DetailSection
@@ -3931,7 +4120,8 @@ function PrincipalFederationCard({ principal }: { principal: Principal }) {
 
           {targetRules.length > 0 ? (
             <details
-              open={disabledRuleCount > 0}
+              open={rulesOpen}
+              onToggle={(e) => setRulesOpen(e.currentTarget.open)}
               className="group space-y-2"
               data-testid="principal-federation-rules"
             >

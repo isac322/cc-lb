@@ -127,6 +127,12 @@
         "grace_margin_secs": 0
       }
     },
+    "proxy_keys": {
+      "$ref": "#/$defs/ProxyKeysConfig",
+      "default": {
+        "disabled": false
+      }
+    },
     "request_event_retention_days": {
       "type": "integer",
       "format": "uint64",
@@ -1369,6 +1375,18 @@
           "format": "uint64",
           "default": 0,
           "minimum": 0
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProxyKeysConfig": {
+      "description": "Controls static proxy-key authentication and issuance (`[proxy_keys]`).\n\nSetting `disabled = true` (or `CC_LB_PROXY_KEYS__DISABLED=true`) blocks both\nstatic proxy-key authentication on the proxy path and issuing new proxy keys\nin the Admin API/UI without revoking existing keys. Defaults to `false`.",
+      "type": "object",
+      "properties": {
+        "disabled": {
+          "description": "When `true`, blocks static proxy-key authentication and new key issuance\nwhile preserving existing keys unrevoked. Defaults to `false`.",
+          "type": "boolean",
+          "default": false
         }
       },
       "additionalProperties": false

@@ -27,9 +27,9 @@ The pool can contain all supported kinds. cc-lb selects only enabled candidates 
 | --- | --- |
 | Anthropic | `POST /v1/messages`, `POST /v1/messages/count_tokens` |
 | OpenAI | `POST /v1/responses`, `GET /v1/responses` WebSocket |
-| Gemini | `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, `POST /v1beta/models/{model}:countTokens` |
+| Gemini | `POST /v1beta/models/{model}:generateContent`, `POST /v1beta/models/{model}:streamGenerateContent`, `POST /v1beta/models/{model}:countTokens` (also under `/v1/models/{model}`) |
 
-Provider-prefixed routes use `/anthropic/v1/...`, `/openai/v1/...`, or `/gemini/v1beta/...` (plus Gemini model catalogs under `/gemini/v1/...`). The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists supported operations and credential restrictions.
+Provider-prefixed routes use `/anthropic/v1/...`, `/openai/v1/...`, or `/gemini/v1beta/...` (Gemini model catalogs and model actions also work under `/gemini/v1/...`). The [runtime endpoint reference](/docs/reference/source/runtime-management/#proxy-capability-boundary) lists supported operations and credential restrictions.
 
 xAI uses `/xai/v1/` for Responses, Chat Completions, compaction, synchronous image generation (`/xai/v1/images/generations`), and model/image-model list/detail (`/xai/v1/models`, `/xai/v1/image-generation-models`). Responses WebSocket mode, stored responses (`store: true`), external resource requests (`collections_search`, `attachment_search`, `input_file`/`file_id`), and image endpoints require the public API host (`api.x.ai` or `*.api.x.ai`) and exclude `cli-chat-proxy.grok.com`. Requests referencing external resources without a prior `previous_response_id` binding require a single eligible `api.x.ai` owner (rejecting ambiguous multi-account pools with `409 Conflict` and keeping failover disabled), while stateless built-in tools (`web_search`, `x_search`, `code_execution`, `mcp`) with `store: false` keep soft session affinity and normal failover. Synchronous image generation rejects `"deferred": true` pre-dispatch with `400`. See the [xAI endpoint reference](/docs/reference/source/runtime-management/#xai-endpoint-reference) for the OAuth `base_url` override. Unscoped `/v1/responses` stays OpenAI-only.
 

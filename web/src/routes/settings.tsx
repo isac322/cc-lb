@@ -1,5 +1,5 @@
-import { createFileRoute, Link, useNavigate } from '@tanstack/react-router';
-import { ArrowUpRight, ChevronDown, Download } from 'lucide-react';
+import { createFileRoute, useNavigate } from '@tanstack/react-router';
+import { ChevronDown, Download } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { ConfigEditorSection } from '../components/settings-config';
@@ -11,8 +11,6 @@ import {
   CardBody,
   cx,
   Field,
-  INPUT_SM_CLASS,
-  SECTION_LINK_CLASS,
   Section,
   Skeleton,
 } from '../components/ui/primitives';
@@ -32,8 +30,7 @@ import {
 } from '../lib/api';
 import { useOrdinaryPermission } from '../lib/authSession';
 import { formatAbsolute, useLocale, useTimezone } from '../lib/locale';
-import { useProxyOrigin } from '../lib/proxyOrigin';
-import { useConfigHistory, useStatus } from '../lib/queries';
+import { useConfigHistory } from '../lib/queries';
 
 const ALL_BCP47_LOCALES = [
   'af-ZA',
@@ -222,80 +219,6 @@ export const Route = createFileRoute('/settings')({
   component: SettingsPage,
 });
 
-function ProxyEndpointSection() {
-  const statusQuery = useStatus();
-  const {
-    proxyOriginOverride,
-    serverDefaultProxyOrigin,
-    fallbackProxyOrigin,
-    setProxyOriginOverride,
-  } = useProxyOrigin(statusQuery.data?.public_proxy_url);
-  const [draft, setDraft] = useState(proxyOriginOverride);
-  useEffect(() => {
-    setDraft(proxyOriginOverride);
-  }, [proxyOriginOverride]);
-  const unchanged = draft.trim() === proxyOriginOverride;
-
-  return (
-    <Section
-      title="Proxy endpoint"
-      action={
-        <Link to="/connect" className={SECTION_LINK_CLASS}>
-          <span>Open Connect</span>
-          <ArrowUpRight className="size-3.5" aria-hidden="true" />
-        </Link>
-      }
-    >
-      <Card className="max-w-3xl">
-        <CardBody className="flex flex-col gap-3 sm:flex-row sm:items-end sm:gap-2">
-          <div className="min-w-0 w-full sm:flex-1">
-            <Field
-              label="Proxy origin URL"
-              labelHelp="Stored locally in this browser. Defaults to listener.public_proxy_url (CC_LB_LISTENER__PUBLIC_PROXY_URL) when configured, otherwise this browser origin. Server bind sockets are configured under listener.proxy_addr below."
-            >
-              <input
-                type="url"
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                placeholder={fallbackProxyOrigin}
-                className={cx(INPUT_SM_CLASS, 'font-mono text-data')}
-              />
-            </Field>
-          </div>
-          <div className="flex w-full sm:w-auto items-center gap-2 max-sm:[&>button]:flex-1">
-            <Button
-              variant="secondary"
-              disabled={unchanged}
-              onClick={() => {
-                setProxyOriginOverride(draft.trim());
-                toast.success('Saved proxy origin for Connect');
-              }}
-            >
-              Save
-            </Button>
-            {proxyOriginOverride ? (
-              <Button
-                variant="ghost"
-                onClick={() => {
-                  setDraft('');
-                  setProxyOriginOverride('');
-                  toast.success(
-                    serverDefaultProxyOrigin
-                      ? 'Reset to server default proxy URL'
-                      : 'Reset to browser origin',
-                  );
-                }}
-              >
-                Reset
-              </Button>
-            ) : null}
-          </div>
-        </CardBody>
-      </Card>
-    </Section>
-  );
-}
-
 function SettingsPage() {
   const can = useOrdinaryPermission();
   const configHistory = useConfigHistory();
@@ -346,8 +269,6 @@ function SettingsPage() {
 
   return (
     <DocumentFrame title="Settings">
-      <ProxyEndpointSection />
-
       <ConfigEditorSection
         history={editorHistory}
         category={search.category}
