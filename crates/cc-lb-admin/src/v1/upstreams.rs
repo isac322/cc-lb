@@ -5550,14 +5550,10 @@ mod tests {
                 .expect("read succeeds")
                 .expect("upstream exists");
             assert!(stored.warmup_enabled, "{kind}");
-            if kind == "anthropic_oauth" {
-                assert!(
-                    stored.oauth_credentials.is_none(),
-                    "Anthropic direct create keeps its no-credential shape"
-                );
-            } else {
-                assert!(stored.oauth_credentials.is_some(), "{kind}");
-            }
+            assert!(
+                stored.oauth_credentials.is_none(),
+                "{kind}: a spec create does not install credentials"
+            );
         }
     }
 
@@ -5629,35 +5625,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_api_key_upstream_binds_ciphertext_to_upstream_id() {
+    async fn install_api_key_binds_ciphertext_to_upstream_id() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-aad-bound",
-            "kind": "anthropic_api_key",
-            "api_key_value": "sk-ant-UPSTREAM-SECRET",
-            "skip_preflight": true,
-        });
-        let response = router()
-            .into_router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        let upstream_id: Uuid = body["id"]
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let (status, body) = install_test_key(&context, &shell).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let upstream_id: Uuid = shell["id"]
             .as_str()
             .expect("id is a string")
             .parse()
@@ -5677,7 +5652,7 @@ mod tests {
             .aead
             .decrypt(ciphertext, upstream_id.as_bytes())
             .expect("ciphertext decrypts under the upstream id");
-        assert_eq!(plaintext, b"sk-ant-UPSTREAM-SECRET");
+        assert_eq!(plaintext, b"test-api-key");
         assert!(
             context
                 .aead
@@ -5688,36 +5663,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn create_api_key_upstream_reports_null_last_apply_error() {
+    async fn install_api_key_reports_null_last_apply_error() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-clean-status",
-            "kind": "anthropic_api_key",
-            "api_key_value": "sk-ant-CLEAN-STATUS",
-            "skip_preflight": true,
-        });
-        let response = router()
-            .into_router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::CREATED);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        assert!(body["status"]["last_apply_error"].is_null());
-        assert!(body["status"]["last_apply_at_unix_secs"].is_null());
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let (status, body) = install_test_key(&context, &shell).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"].get("last_apply_error"), Some(&Value::Null));
+        assert_eq!(
+            body["status"].get("last_apply_at_unix_secs"),
+            Some(&Value::Null)
+        );
     }
 
     #[test]
@@ -5749,86 +5706,44 @@ mod tests {
     }
 
     #[tokio::test]
-
-    async fn create_api_key_upstream_missing_secret_writes_no_row() {
+    async fn install_api_key_missing_secret_leaves_upstream_unchanged() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-missing-secret",
-            "kind": "anthropic_api_key",
-        });
-        let response = router()
-            .into_router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        assert_eq!(body["error"], "missing_api_key");
-        assert!(
-            context
-                .storage
-                .get_by_name("api-key-missing-secret")
-                .await
-                .expect("lookup succeeds")
-                .is_none(),
-            "invalid create must not leave an upstream row"
-        );
+        let (status, shell) =
+            create_upstream_response(&context, api_key_create_body("anthropic_api_key", None)).await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let id: Uuid = shell["id"].as_str().unwrap().parse().unwrap();
+        let before = context.storage.get_by_id(id).await.unwrap().unwrap();
+        let (status, error) = write_upstream_response(
+            &context,
+            Method::PUT,
+            &format!("/admin/v1/upstreams/{id}/api-key"),
+            Some(before.revision),
+            json!({"api_key_value": "", "skip_preflight": true}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+        assert_eq!(error["error"], "missing_api_key");
+        assert_eq!(context.storage.get_by_id(id).await.unwrap().unwrap(), before);
     }
 
-    /// The removed `api_key_env` field is not part of the request contract:
-    /// upstream bodies ignore unknown fields like every other admin v1 DTO,
-    /// so an env-only create is simply a create without `api_key_value` and
-    /// never reads the server environment.
     #[tokio::test]
     async fn create_api_key_upstream_ignores_removed_api_key_env_field() {
         let context = test_context().await;
-        let body = serde_json::json!({
-            "name": "api-key-removed-env-field",
-            "kind": "anthropic_api_key",
-            "api_key_env": "ANTHROPIC_API_KEY",
-        });
-        let response = router()
-            .into_router()
-            .with_state(context.state)
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/admin/v1/upstreams")
-                    .header("content-type", "application/json")
-                    .extension(test_admin_identity())
-                    .body(AxumBody::from(body.to_string()))
-                    .expect("request builds"),
-            )
-            .await
-            .expect("request completes");
-
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = to_bytes(response.into_body(), usize::MAX)
-            .await
-            .expect("body read succeeds");
-        let body: Value = serde_json::from_slice(&bytes).expect("response is json");
-        assert_eq!(body["error"], "missing_api_key");
+        let (status, shell) = create_upstream_response(
+            &context,
+            json!({
+                "name": "api-key-removed-env-field",
+                "kind": "anthropic_api_key",
+                "api_key_env": "CARGO_PKG_NAME",
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "{shell}");
+        let id = shell["id"].as_str().unwrap().parse().unwrap();
+        let stored = context.storage.get_by_id(id).await.unwrap().unwrap();
         assert!(
-            context
-                .storage
-                .get_by_name("api-key-removed-env-field")
-                .await
-                .expect("lookup succeeds")
-                .is_none(),
-            "create carrying only the removed field must not leave an upstream row"
+            stored.api_key_ciphertext.is_none(),
+            "spec creation must not load credentials from the environment"
         );
     }
 
