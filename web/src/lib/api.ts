@@ -357,6 +357,7 @@ export function downloadConfigDraft(
   expectedRevision: number,
   storageUrlReplacement?: string,
   storageListenerUrlReplacement?: string,
+  antigravityClientSecretReplacement?: string,
 ): Promise<void> {
   if (pendingConfigDraftDownload) return pendingConfigDraftDownload;
 
@@ -372,6 +373,7 @@ export function downloadConfigDraft(
               storage_listener_url_replacement: storageListenerUrlReplacement,
             }
           : {}),
+        antigravity_client_secret_replacement: antigravityClientSecretReplacement,
       }),
     });
     const blob = await response.blob();

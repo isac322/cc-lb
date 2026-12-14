@@ -2044,10 +2044,12 @@ export function useValidateConfig() {
       expected_revision,
       storage_url_replacement,
       storage_listener_url_replacement,
+      antigravity_client_secret_replacement,
     }: {
       expected_revision: number;
       storage_url_replacement?: string;
       storage_listener_url_replacement?: string;
+      antigravity_client_secret_replacement?: string;
     }) =>
       postJson<
         ConfigValidationReport,
@@ -2055,10 +2057,12 @@ export function useValidateConfig() {
           expected_revision: number;
           storage_url_replacement?: string;
           storage_listener_url_replacement?: string;
+          antigravity_client_secret_replacement?: string;
         }
       >('/admin/v1/config/draft/validate', {
         expected_revision,
         storage_url_replacement,
+        antigravity_client_secret_replacement,
         ...(storage_listener_url_replacement !== undefined
           ? { storage_listener_url_replacement }
           : {}),
@@ -2095,11 +2099,13 @@ export function useSaveConfigFile() {
       expected_fingerprint,
       storage_url_replacement,
       storage_listener_url_replacement,
+      antigravity_client_secret_replacement,
       confirm_self_lockout,
     }: {
       expected_revision: number;
       expected_fingerprint: string | null;
       storage_url_replacement?: string;
+      antigravity_client_secret_replacement?: string;
       storage_listener_url_replacement?: string;
       confirm_self_lockout: boolean;
     }) =>
@@ -2109,6 +2115,7 @@ export function useSaveConfigFile() {
           expected_revision: number;
           expected_fingerprint: string | null;
           storage_url_replacement?: string;
+          antigravity_client_secret_replacement?: string;
           storage_listener_url_replacement?: string;
           confirm_self_lockout: boolean;
         }
@@ -2116,6 +2123,7 @@ export function useSaveConfigFile() {
         expected_revision,
         expected_fingerprint,
         storage_url_replacement,
+        antigravity_client_secret_replacement,
         ...(storage_listener_url_replacement !== undefined
           ? { storage_listener_url_replacement }
           : {}),
