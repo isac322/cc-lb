@@ -99,7 +99,7 @@ zstd.workspace = true
 sha2.workspace = true
 siphasher = "1"
 thiserror.workspace = true
-tikv-jemallocator = "0.7"
+tikv-jemallocator = "0.8"
 tokio = { workspace = true, features = ["fs", "io-util", "net", "process", "rt", "rt-multi-thread", "signal", "sync", "time"] }
 tokio-util.workspace = true
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
@@ -122,7 +122,7 @@ metrics-exporter-prometheus.workspace = true
 fake-anthropic = { path = "../../tests/fixtures/fake-anthropic", features = ["debug-endpoints"] }
 flate2.workspace = true
 hex.workspace = true
-nix = { version = "0.31.3", features = ["resource"] }
+nix = { version = "0.32.0", features = ["resource"] }
 opentelemetry.workspace = true
 opentelemetry_sdk = { workspace = true, features = ["testing"] }
 reqwest = { workspace = true, features = ["multipart"] }
