@@ -248,7 +248,7 @@ async fn rbac_store_upgrades_from_prior_schema_postgres() -> anyhow::Result<()> 
         eprintln!("skip: CI_POSTGRES_URL or PG_URL not set");
         return Ok(());
     };
-    let isolated = crate::pg_template_helper::IsolatedPg::create_schema(&url).await?;
+    let isolated = crate::pg_template_helper::IsolatedPg::create_empty(&url).await?;
     let result = async {
         let pool = isolated.pool(2).await?;
         let result = async {

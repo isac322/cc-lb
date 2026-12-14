@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use anyhow::Result;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
-use sqlx::{AssertSqlSafe, PgPool};
+use sqlx::{AssertSqlSafe, Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
 enum Backend {
@@ -97,7 +97,25 @@ impl IsolatedPg {
         })
     }
 
-    pub(super) async fn create_schema(url: &str) -> Result<Self> {
+    pub(super) async fn create_empty(url: &str) -> Result<Self> {
+        let db = format!("cc_lb_c_{}", Uuid::new_v4().simple());
+        let base_url_opts = PgConnectOptions::from_str(url)?;
+        let admin_opts = base_url_opts.clone().database("postgres");
+        let mut conn = PgConnection::connect_with(&admin_opts).await?;
+
+        // The test database and template1 can already contain application objects.
+        let sql = format!("CREATE DATABASE {} TEMPLATE template0", quote_ident(&db));
+        sqlx::query(AssertSqlSafe(sql)).execute(&mut conn).await?;
+
+        Ok(Self {
+            base_options: base_url_opts.database(&db),
+            backend: Backend::Database { db },
+            admin_url: url.to_owned(),
+            schema_name: "public".to_owned(),
+        })
+    }
+
+    async fn create_schema(url: &str) -> Result<Self> {
         let schema = format!("cc_lb_cs_{}", Uuid::new_v4().simple());
         let base_url_opts = PgConnectOptions::from_str(url)?;
         let admin_pool = PgPoolOptions::new()
