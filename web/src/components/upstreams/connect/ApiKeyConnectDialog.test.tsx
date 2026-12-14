@@ -1874,12 +1874,12 @@ test('Vertex connects by creating the typed spec then installing credentials', a
   expect(localStorage.length).toBe(0);
 });
 
-test('Vertex replaces a credential only on its dedicated route and checks its type', async () => {
+test('Vertex changes credential type through the dedicated install route', async () => {
   const existing = upstream({
     kind: 'vertex_credential',
     api_key_access: ORG_ACCESS,
     vertex: {
-      credential_type: 'authorized_user',
+      credential_type: 'service_account',
       express: false,
       location: 'global',
       project_id: 'fixture-project',
@@ -1889,7 +1889,14 @@ test('Vertex replaces a credential only on its dedicated route and checks its ty
   const credentialPath = `${UPSTREAMS}/${existing.id}/google-credential`;
   route = (call) =>
     call.path === credentialPath && call.method === 'PUT'
-      ? { status: 200, body: { ...existing, spec_revision: 8 } }
+      ? {
+          status: 200,
+          body: {
+            ...existing,
+            spec_revision: 8,
+            vertex: { ...existing.vertex, credential_type: 'authorized_user' },
+          },
+        }
       : { status: 404, body: {} };
   const { dialog, onClose } = renderDialog({
     mode: 'replace',
@@ -1897,12 +1904,10 @@ test('Vertex replaces a credential only on its dedicated route and checks its ty
   });
   const pasteField = within(dialog).getByLabelText('Paste credential JSON');
   fireEvent.paste(pasteField, {
-    clipboardData: { getData: () => '{"type":"service_account"}' },
+    clipboardData: { getData: () => '{"type":"unsupported"}' },
   });
   expect(
-    within(dialog).getByText(
-      'Select a credential of this type: Authorized user.',
-    ),
+    within(dialog).getByText('Choose a supported Google credential type.'),
   ).toBeDefined();
   expect(calls.filter((call) => call.method === 'PUT')).toHaveLength(0);
   await userEvent.setup().upload(

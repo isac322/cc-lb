@@ -79,8 +79,6 @@ export function useVertexConnect({
   const isExpress = mode === 'express';
   const isCredential = mode === 'credential';
   const lockedSpec = opened !== null || createdShell.current !== null;
-  const installedType = (opened ?? createdShell.current)?.vertex
-    ?.credential_type;
   const saveLabel = isCredential ? 'Save credential' : 'Save key';
   const rail = [
     { title: 'Google Cloud', hint: 'Choose a connection' },
@@ -119,12 +117,6 @@ export function useVertexConnect({
     const type = VertexCredentialTypeSchema.safeParse(parsed.type);
     if (!type.success) {
       setFieldError('Choose a supported Google credential type.');
-      return;
-    }
-    if (installedType && installedType !== type.data) {
-      setFieldError(
-        `Select a credential of this type: ${CREDENTIAL_LABEL[installedType]}.`,
-      );
       return;
     }
     if (
@@ -333,11 +325,7 @@ export function useVertexConnect({
         {isCredential ? (
           <Field
             label="Credential JSON"
-            hint={
-              installedType
-                ? `Expected type: ${CREDENTIAL_LABEL[installedType]}.`
-                : 'Stored encrypted. cc-lb never shows its contents.'
-            }
+            hint="Stored encrypted. cc-lb never shows its contents."
             error={fieldError ?? undefined}
           >
             <input
