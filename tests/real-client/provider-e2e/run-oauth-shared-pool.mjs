@@ -167,37 +167,37 @@ async function adminCall(adminToken, method, routePath, body, extraHeaders = {})
 
 const rereadHistory = [];
 
-async function rereadAndPatchUpstream(adminToken, upstreamId, kind, triggerReason) {
+async function installOAuthCredential(adminToken, upstreamId, etag, body) {
+  if (!etag) throw new Error(`Missing ETag for upstream ${upstreamId}`);
+  const response = await adminCall(adminToken, 'PUT', `/admin/v1/upstreams/${upstreamId}/oauth-credential`,
+    body, { 'If-Match': etag });
+  if (response.status !== 200) throw new Error(`Install OAuth credential for ${upstreamId} failed: ${response.status}`);
+  return response.json;
+}
+
+async function rereadAndInstallCredential(adminToken, upstreamId, kind, triggerReason) {
   const cur = await adminCall(adminToken, 'GET', `/admin/v1/upstreams/${upstreamId}`);
   if (cur.status !== 200) throw new Error(`GET upstream ${upstreamId} failed: ${cur.status}`);
-  const etag = cur.headers.get('etag') ?? `"${cur.json.revision}"`;
+  const etag = cur.headers.get('etag');
 
   if (kind === 'gemini_oauth') {
     const fresh = readLocalOmpGeminiAccessOnly();
-    const patched = await adminCall(
-      adminToken,
-      'PATCH',
-      `/admin/v1/upstreams/${upstreamId}`,
-      {
+    const installed = await installOAuthCredential(adminToken, upstreamId, etag, {
+      oauth_tokens: {
+        access_token: fresh.access_token,
+        refresh_token: '',
+        expires_at_unix_secs: fresh.expires_at_unix_secs,
+        scopes: [],
+        never_refresh: true,
         project_id: fresh.project_id,
-        oauth_tokens: {
-          access_token: fresh.access_token,
-          refresh_token: '',
-          expires_at_unix_secs: fresh.expires_at_unix_secs,
-          scopes: [],
-          never_refresh: true,
-          project_id: fresh.project_id,
-        },
       },
-      { 'If-Match': etag },
-    );
-    if (patched.status !== 200) throw new Error(`PATCH gemini_oauth failed: ${patched.status} ${patched.text}`);
+    });
     const entry = {
       at: new Date().toISOString(),
       kind,
       upstreamId,
       triggerReason,
-      newRevision: patched.json.revision,
+      newRevision: installed.spec_revision,
       accessFp12: sha12(fresh.access_token),
       expiresAt: fresh.expires_at_unix_secs,
       neverRefresh: true,
@@ -209,29 +209,22 @@ async function rereadAndPatchUpstream(adminToken, upstreamId, kind, triggerReaso
 
   if (kind === 'openai_oauth') {
     const fresh = readCliproxyOpenaiAccessOnly();
-    const patched = await adminCall(
-      adminToken,
-      'PATCH',
-      `/admin/v1/upstreams/${upstreamId}`,
-      {
-        oauth_tokens: {
-          access_token: fresh.access_token,
-          refresh_token: '',
-          expires_at_unix_secs: fresh.expires_at_unix_secs,
-          scopes: [],
-          never_refresh: true,
-          account_id: fresh.account_id,
-        },
+    const installed = await installOAuthCredential(adminToken, upstreamId, etag, {
+      oauth_tokens: {
+        access_token: fresh.access_token,
+        refresh_token: '',
+        expires_at_unix_secs: fresh.expires_at_unix_secs,
+        scopes: [],
+        never_refresh: true,
+        account_id: fresh.account_id,
       },
-      { 'If-Match': etag },
-    );
-    if (patched.status !== 200) throw new Error(`PATCH openai_oauth failed: ${patched.status} ${patched.text}`);
+    });
     const entry = {
       at: new Date().toISOString(),
       kind,
       upstreamId,
       triggerReason,
-      newRevision: patched.json.revision,
+      newRevision: installed.spec_revision,
       accessFp12: sha12(fresh.access_token),
       expiresAt: fresh.expires_at_unix_secs,
       neverRefresh: true,
@@ -309,7 +302,7 @@ function startGeminiOAuthTap({ listenPort, targetPort, adminToken, geminiUpstrea
       let attempt = await forwardOnce();
       let rereadTriggered = false;
       if (attempt.status === 401 || attempt.status === 502) {
-        await rereadAndPatchUpstream(adminToken, geminiUpstreamId, 'gemini_oauth', `tap_http_${attempt.status}`);
+        await rereadAndInstallCredential(adminToken, geminiUpstreamId, 'gemini_oauth', `tap_http_${attempt.status}`);
         rereadTriggered = true;
         attempt = await forwardOnce();
       }
@@ -387,7 +380,7 @@ function startCodexOAuthTap({ listenPort, targetPort, adminToken, openaiUpstream
       let upRes = await forwardHttp();
       let rereadTriggered = false;
       if (upRes.status === 401) {
-        await rereadAndPatchUpstream(adminToken, openaiUpstreamId, 'openai_oauth', 'codex_tap_http_401');
+        await rereadAndInstallCredential(adminToken, openaiUpstreamId, 'openai_oauth', 'codex_tap_http_401');
         rereadTriggered = true;
         upRes = await forwardHttp();
       }
@@ -966,8 +959,11 @@ async function main() {
       name: 'omp-local-gemini-oauth',
       kind: 'gemini_oauth',
       base_url: 'https://daily-cloudcode-pa.googleapis.com',
-      project_id: geminiMeta.project_id,
       warmup_enabled: false,
+    });
+    if (gemCreate.status !== 201) throw new Error(`Create gemini_oauth failed: ${gemCreate.text}`);
+    const geminiUpstreamId = gemCreate.json.id;
+    await installOAuthCredential(adminToken, geminiUpstreamId, gemCreate.headers.get('etag'), {
       oauth_tokens: {
         access_token: 'invalid_initial_gemini_token_to_trigger_auto_reread',
         refresh_token: '',
@@ -977,13 +973,15 @@ async function main() {
         project_id: geminiMeta.project_id,
       },
     });
-    if (gemCreate.status !== 201) throw new Error(`Create gemini_oauth failed: ${gemCreate.text}`);
-    const geminiUpstreamId = gemCreate.json.id;
 
     const oaCreate = await adminCall(adminToken, 'POST', '/admin/v1/upstreams', {
       name: 'cliproxy-openai-oauth',
       kind: 'openai_oauth',
       warmup_enabled: false,
+    });
+    if (oaCreate.status !== 201) throw new Error(`Create openai_oauth failed: ${oaCreate.text}`);
+    const openaiUpstreamId = oaCreate.json.id;
+    await installOAuthCredential(adminToken, openaiUpstreamId, oaCreate.headers.get('etag'), {
       oauth_tokens: {
         access_token: 'invalid_initial_openai_token_to_trigger_auto_reread',
         refresh_token: '',
@@ -993,8 +991,6 @@ async function main() {
         account_id: 'invalid-account',
       },
     });
-    if (oaCreate.status !== 201) throw new Error(`Create openai_oauth failed: ${oaCreate.text}`);
-    const openaiUpstreamId = oaCreate.json.id;
 
 
     // Verify D2: OAuth status endpoint works for both gemini_oauth and openai_oauth

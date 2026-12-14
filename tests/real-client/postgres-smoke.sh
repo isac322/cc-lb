@@ -96,7 +96,7 @@ PY
 }
 
 seed_runtime() {
-  upstream_body=$(printf '{"name":"real_client","kind":"anthropic_api_key","base_url":"http://127.0.0.1:%s","api_key_value":"sk-ant-test"}' "$fake_port")
+  upstream_body=$(printf '{"name":"real_client","kind":"anthropic_api_key","base_url":"http://127.0.0.1:%s"}' "$fake_port")
   upstream_code=$(curl -sS -o "$TMP_DIR/admin-upstream.json" -w '%{http_code}' -X POST \
     -H 'Authorization: Bearer test' \
     -H 'content-type: application/json' \
@@ -114,6 +114,17 @@ seed_runtime() {
   fi
   if [ -z "$upstream_id" ]; then
     echo "FAIL: could not resolve real_client upstream id" >&2
+    exit 1
+  fi
+  upstream_url="http://127.0.0.1:$admin_port/admin/v1/upstreams/$upstream_id"
+  revision=$(curl -fsS -H 'Authorization: Bearer test' "$upstream_url" \
+    | python3 -c 'import json,sys; print(json.load(sys.stdin)["spec_revision"])')
+  key_install_code=$(curl -sS -o "$TMP_DIR/admin-upstream-key.json" -w '%{http_code}' -X PUT \
+    -H 'Authorization: Bearer test' -H "If-Match: W/\"$revision\"" \
+    -H 'content-type: application/json' --data '{"api_key_value":"sk-ant-test"}' \
+    "$upstream_url/api-key") || key_install_code=000
+  if [ "$key_install_code" != "200" ]; then
+    echo "FAIL: install upstream key expected 200, got $key_install_code" >&2
     exit 1
   fi
 

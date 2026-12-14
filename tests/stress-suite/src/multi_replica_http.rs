@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 pub struct HttpResponse {
     pub status: u16,
     pub body: String,
+    pub etag: Option<String>,
 }
 
 pub fn request(
@@ -45,9 +46,15 @@ pub fn request(
         .ok_or_else(|| "HTTP response is missing status".to_owned())?
         .parse::<u16>()
         .map_err(|error| error.to_string())?;
+    let etag = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+        .map(|(_, value)| value.trim().to_owned());
     Ok(HttpResponse {
         status,
         body: body.to_owned(),
+        etag,
     })
 }
 

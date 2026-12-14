@@ -331,13 +331,21 @@ async function main() {
     return response.ok && readFileSync(join(scratch, 'server.log'), 'utf8').includes('installed latest local LiteLLM price catalog');
   }, running.child);
   db = await openEvidence(join(scratch, 'storage.sqlite'));
-  async function admin(path, body) {
-    const response = await guardedFetch(adminBase + path, { method: 'POST', headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  async function admin(path, body, { method = 'POST', ifMatch } = {}) {
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+    if (ifMatch !== undefined) headers['If-Match'] = ifMatch;
+    const response = await guardedFetch(adminBase + path, { method, headers, body: JSON.stringify(body) });
     const text = await response.text(); assert(response.ok, `Admin ${path}: ${response.status} ${text}`); return JSON.parse(text);
   }
   const upstreams = {};
   for (const providerName of ['openai', 'gemini']) {
-    const upstream = await admin('/admin/v1/upstreams', { name: `image-${providerName}`, kind: `${providerName}_api_key`, base_url: provider.url, api_key_value: providerName === 'openai' ? 'sk-loopback-image-fixture' : 'AIza-loopback-image-fixture', skip_preflight: true, warmup_enabled: false });
+    const upstream = await admin('/admin/v1/upstreams', {
+      name: `image-${providerName}`, kind: `${providerName}_api_key`, base_url: provider.url, warmup_enabled: false,
+    });
+    await admin(`/admin/v1/upstreams/${upstream.id}/api-key`, {
+      api_key_value: providerName === 'openai' ? 'sk-loopback-image-fixture' : 'AIza-loopback-image-fixture',
+      skip_preflight: true,
+    }, { method: 'PUT', ifMatch: `W/"${upstream.spec_revision}"` });
     upstreams[providerName] = upstream.id;
   }
   async function managedCase(label, providerName, expectImage, invoke) {

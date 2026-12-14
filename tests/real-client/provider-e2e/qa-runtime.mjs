@@ -842,23 +842,25 @@ export async function prepareSlice(opts) {
     const cred = creds[u.provider];
     const baseUrl = u.baseUrl ?? cred.baseUrl;
     const prior = existingUpstreams.find((e) => e.name === u.name);
-    let id;
+    let upstream = prior;
     if (prior) {
       if (prior.kind !== cred.kind) throw new Error(`resume: upstream ${u.name} kind ${prior.kind} != ${cred.kind}`);
-      id = prior.id;
-      ctx.recovered.upstreams = [...(ctx.recovered.upstreams ?? []), id];
+      ctx.recovered.upstreams = [...(ctx.recovered.upstreams ?? []), prior.id];
     } else {
-      const created = expectStatus(await admin(ctx, '/admin/v1/upstreams', 'POST', {
-        name: u.name, kind: cred.kind, api_key_value: cred.apiKey, base_url: baseUrl,
-        skip_preflight: true, warmup_enabled: false,
-      }), [200, 201], `create upstream ${u.name}`);
-      id = created.id;
+      upstream = expectStatus(await admin(ctx, '/admin/v1/upstreams', 'POST', {
+        name: u.name, kind: cred.kind, base_url: baseUrl, warmup_enabled: false,
+      }), [201], `create upstream ${u.name}`);
       await recordResource(ctx, {
-        kind: 'qa_sqlite_row_upstream', id: `${id} (${u.name}) in ${ctx.storagePath}`,
+        kind: 'qa_sqlite_row_upstream', id: `${upstream.id} (${u.name}) in ${ctx.storagePath}`,
         delete: 'Contained in slice QA SQLite; removed with slice root after cleanup signal',
       });
     }
-    ctx.upstreams.push({ id, name: u.name, provider: u.provider, kind: cred.kind, baseUrl, host: hostOf(baseUrl) });
+    if (!prior || (!upstream.key_hint && !upstream.api_key_access)) {
+      expectStatus(await admin(ctx, `/admin/v1/upstreams/${upstream.id}/api-key`, 'PUT', {
+        api_key_value: cred.apiKey, skip_preflight: true,
+      }, { 'if-match': `W/"${upstream.spec_revision}"` }), [200], `install upstream key ${u.name}`);
+    }
+    ctx.upstreams.push({ id: upstream.id, name: u.name, provider: u.provider, kind: cred.kind, baseUrl, host: hostOf(baseUrl) });
   }
   ctx.upstreamId = ctx.upstreams[0].id;
   await snapshotSliceLedger(ctx);

@@ -122,11 +122,13 @@ class Mock(BaseHTTPRequestHandler):
         pass
 
 
-def admin(port: int, method: str, path: str, body: dict | None = None) -> dict:
+def admin(port: int, method: str, path: str, body: dict | None = None, *, if_match: str | None = None) -> dict:
     request = urllib.request.Request(f"http://127.0.0.1:{port}{path}", method=method,
                                      data=None if body is None else json.dumps(body).encode())
     request.add_header("Authorization", f"Bearer {TOKEN}")
     request.add_header("Content-Type", "application/json")
+    if if_match is not None:
+        request.add_header("If-Match", if_match)
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.loads(response.read())
 
@@ -193,8 +195,10 @@ token_env = "CC_LB_ADMIN_TOKEN"
         eventually(lambda: admin(admin_port, "GET", "/admin/health"), "admin ready", 30)
         upstream = admin(admin_port, "POST", "/admin/v1/upstreams", {
             "name": "sdk-openai", "kind": "openai_api_key",
-            "base_url": f"http://127.0.0.1:{provider.server_port}/", "api_key_value": PROVIDER_KEY,
-            "skip_preflight": True})
+            "base_url": f"http://127.0.0.1:{provider.server_port}/"})
+        admin(admin_port, "PUT", f"/admin/v1/upstreams/{upstream['id']}/api-key",
+              {"api_key_value": PROVIDER_KEY, "skip_preflight": True},
+              if_match=f'W/"{upstream["spec_revision"]}"')
         principal = admin(admin_port, "POST", "/admin/v1/principals", {
             "name": "sdk-cache", "kind": "machine", "allowed_upstreams": [upstream["id"]],
             "cache_keepalive": {"enabled": True, "max_refreshes_per_session": 20,

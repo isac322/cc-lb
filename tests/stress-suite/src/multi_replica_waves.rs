@@ -3,7 +3,7 @@ use std::process::Command;
 
 use crate::docker::Docker;
 use crate::fabric_state::{ResourceNames, label};
-use crate::multi_replica_auth::json_field;
+use crate::multi_replica_auth::install_upstream_key;
 use crate::multi_replica_config::{ReplicaConfig, ReplicaPorts, render_config};
 use crate::multi_replica_evidence::{
     HotpathEffect, StorageError, StorageEvidence, StoragePlaneEffect,
@@ -117,14 +117,15 @@ pub fn seed_runtime(ports: &[ReplicaPorts], fake_port: u16) -> Result<(), String
             ("Content-Type", "application/json"),
         ],
         &format!(
-            r#"{{"name":"stress-upstream","kind":"{}","base_url":"http://127.0.0.1:{fake_port}","api_key_value":"sk-ant-stress"}}"#,
+            r#"{{"name":"stress-upstream","kind":"{}","base_url":"http://127.0.0.1:{fake_port}"}}"#,
             ["anthropic", "_api_key"].concat()
         ),
     )?;
     if upstream.status != 201 {
         return Err(format!("create upstream returned {}", upstream.status));
     }
-    let upstream_id = json_field(&upstream.body, "id")?;
+    let upstream_id =
+        install_upstream_key(address(ports[0].admin), ADMIN_TOKEN, &upstream, "sk-ant-stress")?;
     let principal = request(
         address(ports[0].admin),
         "POST",
