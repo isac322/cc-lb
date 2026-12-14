@@ -123,9 +123,16 @@ export function CommandPalette({ open, onOpenChange }: CommandPaletteProps) {
                   <AlertTriangle className="w-4 h-4 text-text-faint" />
                   Filter error logs
                 </Command.Item>
-                <Command.Item onSelect={() => go('/settings')}>
+                <Command.Item
+                  onSelect={() =>
+                    go('/settings', {
+                      category: 'network',
+                      field: 'listener.public_proxy_url',
+                    })
+                  }
+                >
                   <Settings className="w-4 h-4 text-text-faint" />
-                  Configure proxy endpoint
+                  Configure public proxy URL
                 </Command.Item>
                 <Command.Item onSelect={() => go('/upstreams?action=new')}>
                   <Plus className="w-4 h-4 text-text-faint" />

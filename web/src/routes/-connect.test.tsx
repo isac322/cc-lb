@@ -104,7 +104,6 @@ function renderConnect() {
 
 beforeEach(() => {
   vi.clearAllMocks();
-  window.localStorage.removeItem('cclb.proxyOriginOverride.v1');
   routeMocks.search = {};
   Object.defineProperty(navigator, 'clipboard', {
     configurable: true,
@@ -136,7 +135,6 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
-  window.localStorage.removeItem('cclb.proxyOriginOverride.v1');
 });
 
 test('defaults to Static when no enabled issuer+rule pair exists and warns on Federation tab', () => {
@@ -563,7 +561,7 @@ test('auto-selects proxy_header Zero-CLI mode when enabled issuer configures pro
   ).toBeNull();
 });
 
-test('uses server public_proxy_url as default Proxy origin and cfAppUrl while letting localStorage override take precedence', () => {
+test('uses server public_proxy_url as default Proxy origin and cfAppUrl without browser localStorage override', () => {
   vi.mocked(queries.useStatus).mockReturnValue({
     data: {
       uptime_secs: 120,
@@ -573,7 +571,7 @@ test('uses server public_proxy_url as default Proxy origin and cfAppUrl while le
     isLoading: false,
   } as never);
 
-  const { unmount } = renderConnect();
+  renderConnect();
   const originWell = screen.getByTestId('connect-proxy-origin-inline');
   expect(originWell.textContent).toContain('https://proxy.example.com');
   const promptPanel = screen
@@ -582,16 +580,28 @@ test('uses server public_proxy_url as default Proxy origin and cfAppUrl while le
   expect(promptPanel?.textContent).toContain(
     'https://proxy.example.com/anthropic',
   );
-  unmount();
+});
 
-  window.localStorage.setItem(
-    'cclb.proxyOriginOverride.v1',
-    'https://browser-override.example.com',
-  );
+test('defaults to Federation and blocks Static proxy key setup when proxy_keys_disabled is true', () => {
+  vi.mocked(queries.useStatus).mockReturnValue({
+    data: {
+      uptime_secs: 120,
+      proxy_keys_disabled: true,
+    },
+    isPending: false,
+    isLoading: false,
+  } as never);
+
   renderConnect();
-  expect(
-    screen.getByTestId('connect-proxy-origin-inline').textContent,
-  ).toContain('https://browser-override.example.com');
+
+  const fedTab = screen.getByRole('radio', { name: 'Federation' });
+  const staticTab = screen.getByRole('radio', { name: 'Static proxy key' });
+  expect(fedTab.getAttribute('aria-checked')).toBe('true');
+  expect(staticTab.getAttribute('aria-checked')).toBe('false');
+
+  fireEvent.click(staticTab);
+  expect(screen.getByText('Static proxy keys are disabled')).toBeDefined();
+  expect(screen.queryByText('Claude Code prompt')).toBeNull();
 });
 
 test('does not flash Federation unconfigured while loading and surfaces query failures with Retry', () => {

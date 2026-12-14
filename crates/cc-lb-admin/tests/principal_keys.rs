@@ -464,3 +464,69 @@ async fn list_keys_queries_target_principal_without_scanning_all_keys() {
     assert_eq!(keys[0]["label"], "target-key");
     let _ = KeyStatus::Active;
 }
+
+#[tokio::test]
+async fn proxy_keys_disabled_blocks_issue_while_preserving_list_and_revoke() {
+    let mut config = cc_lb_config::Config::default();
+    config.proxy_keys.disabled = true;
+    let server = admin_test_common::spawn_admin_server_with_config(config).await;
+
+    let (_, _, principal) = server
+        .client
+        .post_json(
+            "/admin/v1/principals",
+            json!({ "name": "blocked-keys", "kind": "machine", "allowed_models": [], "default_limits": [] }),
+        )
+        .await;
+    let principal_id = principal["id"].as_str().unwrap();
+
+    // Seed a pre-existing active key directly in storage to simulate a key issued before disabling.
+    let key_store = admin_test_common::key_store(server.storage.clone());
+    let (_existing_record, existing_plaintext) = key_store
+        .create(
+            principal_id,
+            cc_lb_control::api_keys::key_store::CreateParams {
+                label: "pre-existing".to_owned(),
+                description: None,
+                expires_at_unix_secs: None,
+                limit_overrides: Vec::new(),
+            },
+        )
+        .await
+        .expect("seed pre-existing key");
+    let (existing_key_id, _) = cc_lb_control::api_keys::secret::parse(existing_plaintext.expose())
+        .expect("parse seeded key");
+
+    // Issuing a new key is blocked with 403 proxy_keys_disabled.
+    let (status, _, issue_body) = server
+        .client
+        .post_json(
+            &format!("/admin/v1/principals/{principal_id}/keys"),
+            json!({ "label": "blocked-new" }),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(issue_body["error"], "proxy_keys_disabled");
+
+    // Pre-existing active key remains listed and unrevoked.
+    let (status, _, list_body) = server
+        .client
+        .get(&format!("/admin/v1/principals/{principal_id}/keys"))
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let keys = list_body["keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(keys[0]["key_id"], existing_key_id);
+    assert!(keys[0]["revoked_at_unix_secs"].is_null());
+
+    // Operators can still manually revoke an existing key while proxy keys are disabled.
+    let (status, _, revoke_body) = server
+        .client
+        .post_json(
+            &format!("/admin/v1/principals/{principal_id}/keys/{existing_key_id}/revoke"),
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoke_body["key_id"], existing_key_id);
+}

@@ -1,7 +1,7 @@
 import { ArrowRight, Check, ChevronRight, Copy } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import type { FederationMappingMode } from '../../lib/api';
-import { useProxyOrigin } from '../../lib/proxyOrigin';
+import { resolveDefaultProxyOrigin } from '../../lib/proxyOrigin';
 import { useCopyButton } from '../../lib/useCopyButton';
 import {
   Button,
@@ -111,7 +111,9 @@ export function FederationSetupPanel({
   serverDefaultProxyOrigin,
   onOpenConfiguration,
 }: FederationSetupPanelProps) {
-  const { defaultProxyOrigin } = useProxyOrigin(serverDefaultProxyOrigin);
+  const defaultProxyOrigin = resolveDefaultProxyOrigin(
+    serverDefaultProxyOrigin,
+  );
   const adminDefaultOrigin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin

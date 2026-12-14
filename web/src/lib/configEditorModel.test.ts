@@ -492,7 +492,7 @@ describe('resolved editor model', () => {
     );
 
     expect(CONFIG_EDITOR_CATEGORIES).toHaveLength(7);
-    expect(new Set(roots).size).toBe(23);
+    expect(new Set(roots).size).toBe(24);
     expect(roots).toEqual(
       expect.arrayContaining([
         'listener',
@@ -510,6 +510,7 @@ describe('resolved editor model', () => {
         'admin',
         'event_bus',
         'federation',
+        'proxy_keys',
         'oauth',
         'openai_oauth_compat',
         'subscription_quota',
@@ -856,6 +857,17 @@ describe('config field guidance', () => {
     expect(guidance.recommendation).toContain(
       'CC_LB_LISTENER__PUBLIC_PROXY_URL',
     );
+  });
+  it('expands proxy_keys.disabled from the committed schema and provides guidance', () => {
+    const paths = expandConfigSchema(realSchema).map((leaf) => leaf.pathString);
+    expect(paths).toEqual(expect.arrayContaining(['proxy_keys.disabled']));
+    const guidance = resolveConfigFieldGuidance(
+      'proxy_keys.disabled',
+      undefined,
+      'boolean',
+    );
+    expect(guidance.description).toContain('static proxy-key authentication');
+    expect(guidance.recommendation).toContain('false');
   });
   it('provides guidance for every OpenAI OAuth compatibility leaf', () => {
     const keys = [
