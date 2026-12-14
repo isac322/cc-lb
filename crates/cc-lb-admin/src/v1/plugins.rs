@@ -49,6 +49,10 @@ pub(crate) fn router() -> ProtectedRouter {
                 .delete(delete_registry),
         )
         .route(
+            "/admin/v1/plugins/registry/{id}/delete-with-references",
+            post(delete_registry_with_references),
+        )
+        .route(
             "/admin/v1/principals/{principal_id}/plugin-chain",
             get(list_chain).post(insert_chain),
         )
@@ -382,6 +386,16 @@ async fn delete_registry(
     Query(query): Query<DeleteRegistryQuery>,
     headers: HeaderMap,
 ) -> axum::response::Response {
+    if query.cascade.as_deref() == Some("references") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": "invalid_cascade",
+                "detail": "Use POST /admin/v1/plugins/registry/{id}/delete-with-references"
+            })),
+        )
+            .into_response();
+    }
     let Some(expected_revision) = if_match_revision(&headers) else {
         return error(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
     };
@@ -390,71 +404,6 @@ async fn delete_registry(
     };
     if id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
         return builtin_plugin_immutable();
-    }
-    if query.cascade.as_deref() == Some("references") {
-        let Some(fingerprint) = reference_fingerprint_header(&headers) else {
-            return error(
-                StatusCode::PRECONDITION_REQUIRED,
-                "reference_fingerprint_required",
-            );
-        };
-        return match storage_handle
-            .cascade_delete_registry_entry(id, expected_revision, fingerprint)
-            .await
-        {
-            Ok(Some(deleted)) => {
-                let state = state.clone();
-                let post_commit_tracker = state.post_commit_tracker.clone();
-                let storage_handle = Arc::clone(&storage_handle);
-                finish_after_commit(&post_commit_tracker, async move {
-                    let size_bytes =
-                        match registry_size_bytes(&*storage_handle, deleted.entry.sha256).await {
-                            Ok(size_bytes) => size_bytes,
-                            Err(error) => return post_commit_storage_error(&state, error).await,
-                        };
-                    remove_wasm_cache_file(&state, deleted.entry.sha256).await;
-                    let payload = AuditPayload::PluginRegistryDelete {
-                        sha256: hex::encode(deleted.entry.sha256),
-                    };
-                    let action = payload.to_string();
-                    let route = format!("/admin/v1/plugins/registry/{id}");
-                    if let Some(response) = audit_committed_change(
-                        &state,
-                        AdminAuditEvent {
-                            identity: Some(&identity),
-                            system_component: None,
-                            action: &action,
-                            route: &route,
-                            target_principal_id: None,
-                            target_upstream: None,
-                            api_key_id: None,
-                            status: StatusCode::OK.as_u16(),
-                            payload: None,
-                        },
-                    )
-                    .await
-                    {
-                        return response;
-                    }
-                    let reference_fingerprint = fingerprint_hex(
-                        &WasmRegistryReferenceFingerprint::from_references(&deleted.references),
-                    );
-                    let mut response = Json(RegistryCascadeDeleteResponse {
-                        deleted: registry_response(deleted.entry, size_bytes),
-                        reference_fingerprint,
-                        removed_references: deleted.references,
-                    })
-                    .into_response();
-                    add_dynamic_rebind_headers(&mut response, &state).await;
-                    response
-                })
-                .await
-            }
-            Ok(None) => error(StatusCode::NOT_FOUND, "unknown_registry_entry"),
-            Err(StorageError::StalePluginRegistryRevision { current }) => stale_revision(current),
-            Err(StorageError::StalePluginRegistryReferences) => references_changed(),
-            Err(error) => storage_mutation_error(error),
-        };
     }
     match storage_handle
         .delete_registry_entry(id, expected_revision)
@@ -497,6 +446,84 @@ async fn delete_registry(
         Ok(None) => error(StatusCode::NOT_FOUND, "unknown_registry_entry"),
         Err(StorageError::PluginRegistryReferenced { id }) => plugin_registry_referenced(id),
         Err(StorageError::StalePluginRegistryRevision { current }) => stale_revision(current),
+        Err(error) => storage_mutation_error(error),
+    }
+}
+
+async fn delete_registry_with_references(
+    State(state): State<AdminState>,
+    Extension(identity): Extension<AdminIdentity>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> axum::response::Response {
+    let Some(expected_revision) = if_match_revision(&headers) else {
+        return error(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
+    };
+    let Some(storage_handle) = state.storage.clone() else {
+        return storage_unavailable();
+    };
+    if id == BUILTIN_SUBSCRIPTION_PREFERENCE_ID {
+        return builtin_plugin_immutable();
+    }
+    let Some(fingerprint) = reference_fingerprint_header(&headers) else {
+        return error(
+            StatusCode::PRECONDITION_REQUIRED,
+            "reference_fingerprint_required",
+        );
+    };
+    match storage_handle
+        .cascade_delete_registry_entry(id, expected_revision, fingerprint)
+        .await
+    {
+        Ok(Some(deleted)) => {
+            let post_commit_tracker = state.post_commit_tracker.clone();
+            finish_after_commit(&post_commit_tracker, async move {
+                let size_bytes =
+                    match registry_size_bytes(&*storage_handle, deleted.entry.sha256).await {
+                        Ok(size_bytes) => size_bytes,
+                        Err(error) => return post_commit_storage_error(&state, error).await,
+                    };
+                remove_wasm_cache_file(&state, deleted.entry.sha256).await;
+                let payload = AuditPayload::PluginRegistryDelete {
+                    sha256: hex::encode(deleted.entry.sha256),
+                };
+                let action = payload.to_string();
+                let route = format!("/admin/v1/plugins/registry/{id}/delete-with-references");
+                if let Some(response) = audit_committed_change(
+                    &state,
+                    AdminAuditEvent {
+                        identity: Some(&identity),
+                        system_component: None,
+                        action: &action,
+                        route: &route,
+                        target_principal_id: None,
+                        target_upstream: None,
+                        api_key_id: None,
+                        status: StatusCode::OK.as_u16(),
+                        payload: None,
+                    },
+                )
+                .await
+                {
+                    return response;
+                }
+                let reference_fingerprint = fingerprint_hex(
+                    &WasmRegistryReferenceFingerprint::from_references(&deleted.references),
+                );
+                let mut response = Json(RegistryCascadeDeleteResponse {
+                    deleted: registry_response(deleted.entry, size_bytes),
+                    reference_fingerprint,
+                    removed_references: deleted.references,
+                })
+                .into_response();
+                add_dynamic_rebind_headers(&mut response, &state).await;
+                response
+            })
+            .await
+        }
+        Ok(None) => error(StatusCode::NOT_FOUND, "unknown_registry_entry"),
+        Err(StorageError::StalePluginRegistryRevision { current }) => stale_revision(current),
+        Err(StorageError::StalePluginRegistryReferences) => references_changed(),
         Err(error) => storage_mutation_error(error),
     }
 }

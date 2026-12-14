@@ -139,7 +139,6 @@ export interface LimitResetHistoryItem {
   /** Legacy HTTP success and uncertain errors remain unknown. */
   result: LimitResetClaimResult;
   usage_refresh: 'refreshed' | 'failed' | 'not_applicable' | null;
-  actor: string | null;
   request_id: string | null;
   cleared: string[] | null;
   windows_reset: number | null;

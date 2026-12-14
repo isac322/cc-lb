@@ -57,6 +57,12 @@ let route: (call: Call) => Reply | Promise<Reply>;
 const PREFLIGHT = '/admin/v1/upstreams/preflight';
 const UPSTREAMS = '/admin/v1/upstreams';
 
+function keyWriteCalls(): Call[] {
+  return calls.filter(
+    (call) => call.method === 'PUT' && call.path.endsWith('/api-key'),
+  );
+}
+
 function preflightCalls(): Call[] {
   return calls.filter((c) => c.method === 'POST' && c.path === PREFLIGHT);
 }
@@ -445,7 +451,9 @@ describe('provider selection and imported credentials', () => {
               inference: 'ok',
             }),
           };
-        if (call.path === UPSTREAMS) return { status: 200, body: created };
+        if (call.path === UPSTREAMS) return { status: 201, body: created };
+        if (call.path === `${UPSTREAMS}/${created.id}/api-key`)
+          return { status: 200, body: created };
         return { status: 404, body: {} };
       };
       const { dialog, onCreated } = renderDialog({ mode: 'create' });
@@ -474,8 +482,9 @@ describe('provider selection and imported credentials', () => {
       expect(calls.find((call) => call.path === UPSTREAMS)?.body).toEqual({
         name: `${label} production`,
         kind,
-        api_key_value: key,
       });
+      expect(keyWriteCalls()[0]?.body).toEqual({ api_key_value: key });
+      expect(keyWriteCalls()[0]?.headers.get('if-match')).toBe('W/"7"');
       expect(onCreated).toHaveBeenCalledWith(created);
       cleanup();
     },
@@ -560,6 +569,8 @@ describe('provider-native API-key checks', () => {
     expect(calls.find((call) => call.path === UPSTREAMS)?.body).toEqual({
       name: 'Gemini unverified',
       kind: 'gemini_api_key',
+    });
+    expect(keyWriteCalls()[0]?.body).toEqual({
       api_key_value: 'AIza-unreachable-key',
       skip_preflight: true,
     });
@@ -1396,18 +1407,20 @@ describe('notices and Finish (UI-AY-05, UI-CP-01/02/05/07)', () => {
 
 describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
   test('UI-D-33: a key revoked between Check and Add goes back to Key with one alert and no toast', async () => {
-    route = (call) =>
-      call.path === PREFLIGHT
-        ? { status: 200, body: BOUND }
-        : {
-            status: 400,
-            body: {
-              error: {
-                code: 'key_invalid',
-                message: 'Anthropic answered 401 — invalid x-api-key.',
-              },
-            },
-          };
+    let keyRejected = true;
+    route = (call) => {
+      if (call.path === PREFLIGHT) return { status: 200, body: BOUND };
+      if (call.path === UPSTREAMS) return { status: 201, body: upstream() };
+      if (keyRejected) {
+        return {
+          status: 400,
+          body: {
+            error: { code: 'key_invalid', message: 'The key was revoked.' },
+          },
+        };
+      }
+      return { status: 200, body: upstream({ spec_revision: 8 }) };
+    };
     const { dialog, onCreated } = openApiKeyStep();
     await paste(dialog, KEY);
     await within(dialog).findByText('Key verified');
@@ -1431,9 +1444,24 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
       name: 'Anthropic API key',
       kind: 'anthropic_api_key',
       base_url: null,
-      api_key_value: KEY,
-      workspace_id: null,
     });
+    expect(keyWriteCalls()[0]?.body).toEqual({
+      api_key_value: KEY,
+      clear_workspace_id: true,
+    });
+
+    keyRejected = false;
+    await paste(dialog, KEY);
+    await within(dialog).findByText('Key verified');
+    fireEvent.click(
+      within(dialog).getByRole('button', { name: 'Add upstream' }),
+    );
+    await vi.waitFor(() => expect(onCreated).toHaveBeenCalledTimes(1));
+    expect(calls.filter((call) => call.path === UPSTREAMS)).toHaveLength(1);
+    expect(keyWriteCalls()).toHaveLength(2);
+    expect(keyWriteCalls()[1]?.path).toBe(
+      '/admin/v1/upstreams/up-api-1/api-key',
+    );
   });
 
   test('UI-D-33: a non-§5 save failure is one danger alert on the step, no toast', async () => {
@@ -1526,7 +1554,7 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     });
     const put = calls.filter((c) => c.method === 'PUT');
     expect(put).toHaveLength(1);
-    expect(put[0]?.path).toBe('/admin/v1/upstreams/up-api-1');
+    expect(put[0]?.path).toBe('/admin/v1/upstreams/up-api-1/api-key');
     expect(put[0]?.headers.get('if-match')).toBe('W/"7"');
     expect(put[0]?.body).toEqual({
       api_key_value: KEY,
@@ -1646,13 +1674,13 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
   });
 });
 
-test('QA-WEB-4 sends flat Express, Cloud API key, and credential-file bodies without browser persistence', async () => {
+test('QA-WEB-4 creates Vertex specs and installs their keys separately', async () => {
   const created = upstream({ id: 'vertex-created', name: 'Vertex' });
   route = (call) => {
-    if (call.path === PREFLIGHT) {
-      return { status: 200, body: BOUND };
-    }
-    if (call.path === UPSTREAMS) return { status: 200, body: created };
+    if (call.path === PREFLIGHT) return { status: 200, body: BOUND };
+    if (call.path === UPSTREAMS) return { status: 201, body: created };
+    if (call.path === `${UPSTREAMS}/${created.id}/api-key`)
+      return { status: 200, body: { ...created, spec_revision: 8 } };
     return { status: 404, body: {} };
   };
 
@@ -1689,6 +1717,18 @@ test('QA-WEB-4 sends flat Express, Cloud API key, and credential-file bodies wit
     project_id: 'runbear',
     location: 'global',
   });
+  fireEvent.click(
+    within(cloud.dialog).getByRole('button', { name: 'Add upstream' }),
+  );
+  await vi.waitFor(() => expect(cloud.onCreated).toHaveBeenCalledTimes(1));
+  expect(calls.find((call) => call.path === UPSTREAMS)?.body).toEqual({
+    name: 'Vertex API key',
+    kind: 'vertex_api_key',
+    project_id: 'runbear',
+    location: 'global',
+  });
+  expect(keyWriteCalls()[0]?.body).toEqual({ api_key_value: 'AIza-cloud-key' });
+  expect(keyWriteCalls()[0]?.headers.get('if-match')).toBe('W/"7"');
   cleanup();
 
   const express = renderDialog({ mode: 'create' });
@@ -1722,46 +1762,17 @@ test('QA-WEB-4 sends flat Express, Cloud API key, and credential-file bodies wit
     api_key_value: 'AIza-express-key',
     express: true,
   });
-  cleanup();
-
-  const credential = renderDialog({ mode: 'create' });
   fireEvent.click(
-    within(credential.dialog).getByRole('button', { name: /Gemini/ }),
+    within(express.dialog).getByRole('button', { name: 'Add upstream' }),
   );
-  fireEvent.click(
-    within(credential.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(credential.dialog).getByRole('radio', { name: /Google Cloud/ }),
-  );
-  fireEvent.click(
-    within(credential.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(credential.dialog).getByRole('radio', { name: /Credential file/ }),
-  );
-  fireEvent.click(
-    within(credential.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  const json = '{"type":"authorized_user","quota_project_id":"runbear"}';
-  const pasteField = within(credential.dialog).getByLabelText(
-    'Paste credential JSON',
-  );
-  fireEvent.paste(pasteField, {
-    clipboardData: { getData: () => json },
+  await vi.waitFor(() => expect(express.onCreated).toHaveBeenCalledTimes(1));
+  expect(calls.filter((call) => call.path === UPSTREAMS)[1]?.body).toEqual({
+    name: 'Vertex API key',
+    kind: 'vertex_api_key',
+    express: true,
   });
-  expect((pasteField as HTMLTextAreaElement).value).toBe('');
-  fireEvent.click(
-    within(credential.dialog).getByRole('button', { name: 'Continue' }),
-  );
-  fireEvent.click(
-    within(credential.dialog).getByRole('button', { name: 'Add upstream' }),
-  );
-  await act(async () => {});
-  expect(calls.find((call) => call.path === UPSTREAMS)?.body).toMatchObject({
-    kind: 'vertex_credential',
-    google_credential: json,
-    location: 'global',
+  expect(keyWriteCalls()[1]?.body).toEqual({
+    api_key_value: 'AIza-express-key',
   });
   expect(localStorage.length).toBe(0);
 });
@@ -1792,23 +1803,25 @@ test('Vertex permission copy for a forbidden preflight', async () => {
   ).toBeDefined();
 });
 
-test('QA-WEB-8 rejects malformed credential paste without a request', () => {
+test('QA-WEB-8 does not offer Google credential import or accept JSON as a key', () => {
   const before = calls.length;
   const { dialog } = renderDialog({ mode: 'create' });
   fireEvent.click(within(dialog).getByRole('button', { name: /Gemini/ }));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
   fireEvent.click(within(dialog).getByRole('radio', { name: /Google Cloud/ }));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.click(
-    within(dialog).getByRole('radio', { name: /Credential file/ }),
-  );
+  expect(
+    within(dialog).queryByRole('radio', { name: /Credential file/ }),
+  ).toBeNull();
+  fireEvent.click(within(dialog).getByRole('radio', { name: /Cloud API key/ }));
   fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
-  fireEvent.paste(within(dialog).getByLabelText('Paste credential JSON'), {
-    clipboardData: { getData: () => 'not-json' },
+  fireEvent.change(within(dialog).getByLabelText('API key'), {
+    target: { value: '{"type":"authorized_user"}' },
   });
-  expect(within(dialog).getByRole('alert').textContent).toContain(
-    'Paste a JSON object',
-  );
+  fireEvent.click(within(dialog).getByRole('button', { name: 'Continue' }));
+  expect(
+    within(dialog).getByText('Use a Vertex API key, not credential JSON.'),
+  ).toBeDefined();
   expect(calls.length).toBe(before);
 });
 
@@ -1903,8 +1916,11 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
       };
     }
     if (call.method === 'POST' && call.path === UPSTREAMS) {
+      return { status: 201, body: upstream({ kind: 'xai_api_key' }) };
+    }
+    if (call.method === 'PUT' && call.path.endsWith('/api-key')) {
       return {
-        status: 201,
+        status: 200,
         body: upstream({
           kind: 'xai_api_key',
           name: 'xAI (Grok) API key',
@@ -1940,9 +1956,7 @@ test('media-only xAI ok/unverified preflight shows Key not verified with backend
 
   fireEvent.click(within(dialog).getByRole('button', { name: 'Add upstream' }));
   await vi.waitFor(() => {
-    const saveCall = calls.find(
-      (c) => c.method === 'POST' && c.path === UPSTREAMS,
-    );
+    const saveCall = keyWriteCalls()[0];
     expect(saveCall).toBeDefined();
     expect(
       (saveCall?.body as Record<string, unknown> | undefined)?.skip_preflight,

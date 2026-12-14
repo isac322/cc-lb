@@ -442,7 +442,12 @@ describe('useUpdateUpstreamWarmupSettings', () => {
     const updatedUpstream = makeOauthUpstream({
       id: UPSTREAM_ID,
       spec_revision: SPEC_REVISION + 1,
-      ...patch,
+      warmup_enabled: patch.warmup_enabled,
+      warmup_dialect_plugin: {
+        wasm_registry_id: patch.warmup_dialect_plugin.wasm_registry_id,
+        wire_version: patch.warmup_dialect_plugin.wire_version,
+        config_set: true,
+      },
     });
     const fetchMock = stubFetchOnce(updatedUpstream);
     const client = makeClient();
@@ -503,12 +508,12 @@ describe('warm-up plugin snapshot after mutation', () => {
       const previousPlugin = {
         wasm_registry_id: 'shape-before',
         wire_version: 1,
-        config: { source: 'before' },
+        config_set: true,
       };
       const nextPlugin = {
         wasm_registry_id: 'shape-after',
         wire_version: 2,
-        config: { source: 'after' },
+        config_set: true,
       };
       let upstream = makeOauthUpstream({
         id: UPSTREAM_ID,
@@ -534,10 +539,16 @@ describe('warm-up plugin snapshot after mutation', () => {
             return response;
           }
           if (init?.method === 'PATCH') {
-            const patch = JSON.parse(String(init.body));
+            expect(JSON.parse(String(init.body))).toEqual({
+              warmup_dialect_plugin: {
+                wasm_registry_id: nextPlugin.wasm_registry_id,
+                wire_version: nextPlugin.wire_version,
+                config: { source: 'after' },
+              },
+            });
             upstream = {
               ...upstream,
-              ...patch,
+              warmup_dialect_plugin: nextPlugin,
               spec_revision: upstream.spec_revision + 1,
             };
           } else if (init?.method === 'DELETE') {
@@ -574,7 +585,13 @@ describe('warm-up plugin snapshot after mutation', () => {
             ? result.current.save.mutateAsync({
                 id: UPSTREAM_ID,
                 spec_revision: SPEC_REVISION,
-                body: { warmup_dialect_plugin: nextPlugin },
+                body: {
+                  warmup_dialect_plugin: {
+                    wasm_registry_id: nextPlugin.wasm_registry_id,
+                    wire_version: nextPlugin.wire_version,
+                    config: { source: 'after' },
+                  },
+                },
               })
             : result.current.clear.mutateAsync({
                 id: UPSTREAM_ID,

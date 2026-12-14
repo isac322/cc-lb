@@ -35,8 +35,8 @@ import {
 } from '../../../lib/providers';
 import {
   useCreateUpstream,
+  useInstallUpstreamApiKey,
   usePreflightApiKey,
-  useUpdateUpstream,
 } from '../../../lib/queries';
 import { DetailFact, DetailFacts } from '../../ui/DetailPane';
 import {
@@ -175,8 +175,8 @@ export function useApiKeyConnect({
 }): ApiKeyConnect {
   const preflight = usePreflightApiKey();
   const createUpstream = useCreateUpstream();
-  // Refusals render on the step that owns their fix: never a toast too.
-  const updateUpstream = useUpdateUpstream({ inlineError: true });
+  const installKey = useInstallUpstreamApiKey();
+  const createdShell = useRef<Upstream | null>(null);
   // Replace mode: the upstream as the dialog opened on it. The draft is built
   // from this snapshot and saved against its revision, so a poll that brings
   // in another admin's newer save makes Save a stale_revision refusal
@@ -222,6 +222,7 @@ export function useApiKeyConnect({
   useEffect(() => {
     if (previousKind.current === kind) return;
     previousKind.current = kind;
+    createdShell.current = null;
     setStep('key');
     setGuideVisited(false);
     setKeyValue('');
@@ -252,7 +253,7 @@ export function useApiKeyConnect({
   const gate = anthropicHost && parsed.kind === 'key' ? parsed.gate : null;
   const problem: KeyProblem | null =
     gate ?? (checked ? problemOf(checked) : null);
-  const saving = createUpstream.isPending || updateUpstream.isPending;
+  const saving = createUpstream.isPending || installKey.isPending;
   const busy = preflight.isPending || saving;
   const isReplace = replace !== null;
   /** The key itself is wrong; a fresh key (the Guide) is the fix. */
@@ -429,31 +430,16 @@ export function useApiKeyConnect({
   };
 
   const save = async () => {
-    const apiKeyValue = parsed.kind === 'key' ? parsed.key : null;
+    if (parsed.kind !== 'key' || saving) return;
     const workspace =
       final?.workspace.mode === 'selected'
         ? (final.workspace.id ?? null)
         : null;
     setSaveError(null);
     try {
-      if (opened) {
-        const updated = await updateUpstream.mutateAsync({
-          id: opened.id,
-          spec_revision: opened.spec_revision,
-          body: {
-            api_key_value: apiKeyValue,
-            ...(provider === 'anthropic'
-              ? workspace
-                ? { workspace_id: workspace }
-                : { clear_workspace_id: true }
-              : {}),
-            skip_preflight: unverified || undefined,
-          },
-        });
-        toast.success(`Key replaced on ${updated.name}`);
-        onDone(updated);
-      } else {
-        const created = await createUpstream.mutateAsync({
+      let upstream = opened ?? createdShell.current;
+      if (!upstream) {
+        upstream = await createUpstream.mutateAsync({
           name: name.trim(),
           kind,
           ...(provider === 'anthropic'
@@ -461,18 +447,30 @@ export function useApiKeyConnect({
             : isDefaultEndpoint
               ? {}
               : { base_url: baseUrl.trim() }),
-          api_key_value: apiKeyValue,
-          ...(provider === 'anthropic'
-            ? { workspace_id: workspace }
-            : (provider === 'openai' || provider === 'gemini') &&
-                projectId.trim()
-              ? { project_id: projectId.trim() }
-              : {}),
-          skip_preflight: unverified || undefined,
+          ...((provider === 'openai' || provider === 'gemini') &&
+          projectId.trim()
+            ? { project_id: projectId.trim() }
+            : {}),
         });
-        toast.success(`${created.name} added`);
-        onDone(created);
+        createdShell.current = upstream;
       }
+      const updated = await installKey.mutateAsync({
+        id: upstream.id,
+        spec_revision: upstream.spec_revision,
+        body: {
+          api_key_value: parsed.key,
+          ...(provider === 'anthropic'
+            ? workspace
+              ? { workspace_id: workspace }
+              : { clear_workspace_id: true }
+            : {}),
+          skip_preflight: unverified || undefined,
+        },
+      });
+      toast.success(
+        opened ? `Key replaced on ${updated.name}` : `${updated.name} added`,
+      );
+      onDone(updated);
     } catch (error) {
       // Both save mutations are `inlineError`: exactly one surface. A §5
       // code from the server's re-probe sends the operator to the step that
@@ -836,7 +834,7 @@ export function useApiKeyConnect({
           onOpenGuide={provider === 'anthropic' ? openGuide : undefined}
           busy={busy}
         />
-        {isReplace ? null : (
+        {isReplace || createdShell.current ? null : (
           <CustomEndpointDisclosure
             open={endpointOpen}
             value={baseUrl}
@@ -968,7 +966,7 @@ export function useApiKeyConnect({
         }
         name={isReplace ? null : name}
         onNameChange={setName}
-        disabled={saving}
+        disabled={saving || createdShell.current !== null}
         saveError={saveError}
         onSubmit={() => void save()}
       />

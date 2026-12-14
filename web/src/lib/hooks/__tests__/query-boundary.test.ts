@@ -25,6 +25,7 @@ import {
   usePrincipalWritePending,
   useRouterTerminalStrategy,
   useSetAllowedModels,
+  useUpdatePrincipalCacheKeepalive,
   useUpdateRouterTerminalStrategy,
   useUpstreams,
 } from '../../queries';
@@ -155,7 +156,7 @@ describe('query observer boundaries', () => {
       warmup_enabled: true,
       warmup_dialect_plugin: {
         wasm_registry_id: pluginId,
-        config: { mode: 'anthropic' },
+        config_set: true,
         wire_version: 1,
       },
       status: {
@@ -219,11 +220,18 @@ describe('query observer boundaries', () => {
           });
         }
         if (
-          method === 'DELETE' &&
-          url === `/admin/v1/plugins/registry/${pluginId}?cascade=references`
+          method === 'POST' &&
+          url ===
+            `/admin/v1/plugins/registry/${pluginId}/delete-with-references`
         ) {
+          expect(new Headers(init?.headers).get('If-Match')).toBe('W/"4"');
+          expect(
+            new Headers(init?.headers).get('X-Reference-Fingerprint'),
+          ).toBe('references-v1');
           cascadeApplied = true;
-          return new Response(null, { status: 204 });
+          return jsonResponse({
+            removed_references: [],
+          });
         }
         throw new Error(`Unexpected request: ${method} ${url}`);
       },
@@ -280,6 +288,34 @@ describe('query observer boundaries', () => {
         client.getQueryData(qk.pluginReferences(pluginId)),
       ).toBeUndefined();
     });
+  });
+
+  it('saves keepalive on its own resource with the principal revision', async () => {
+    const client = new QueryClient();
+    const fetchMock = vi.fn(async (_url: string, _init: RequestInit) =>
+      jsonResponse({ revision: 8 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    const { result } = renderHook(useUpdatePrincipalCacheKeepalive, {
+      wrapper: ({ children }: { readonly children: ReactNode }) =>
+        createElement(QueryClientProvider, { client }, children),
+    });
+    await act(async () => {
+      await result.current.mutateAsync({
+        id: 'principal-1',
+        expected_revision: 7,
+        cache_keepalive: null,
+      });
+    });
+    expect(fetchMock).toHaveBeenCalledExactlyOnceWith(
+      '/admin/v1/principals/principal-1/cache-keepalive',
+      expect.objectContaining({
+        method: 'PUT',
+        body: JSON.stringify({ cache_keepalive: null }),
+      }),
+    );
+    const [, init] = fetchMock.mock.calls[0]!;
+    expect(new Headers(init.headers).get('If-Match')).toBe('W/"7"');
   });
 
   it('keeps principal writes pending until Router has the new server revision', async () => {

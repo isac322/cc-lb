@@ -70,8 +70,6 @@ struct CreatePrincipalBody {
     #[serde(default)]
     default_limits: Vec<Limit>,
     #[serde(default)]
-    cache_keepalive: Option<CacheKeepaliveConfig>,
-    #[serde(default)]
     openai_oauth_compat: Option<OpenaiOauthCompatOverride>,
 }
 
@@ -86,12 +84,6 @@ struct UpdatePrincipalBody {
         deserialize_with = "deserialize_double_option",
         skip_serializing_if = "Option::is_none"
     )]
-    cache_keepalive: Option<Option<CacheKeepaliveConfig>>,
-    #[serde(
-        default,
-        deserialize_with = "deserialize_double_option",
-        skip_serializing_if = "Option::is_none"
-    )]
     openai_oauth_compat: Option<Option<OpenaiOauthCompatOverride>>,
 }
 
@@ -101,6 +93,14 @@ where
     D: serde::Deserializer<'de>,
 {
     Deserialize::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CacheKeepaliveBody {
+    // Explicit null clears the configuration; omission is a malformed PUT.
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    cache_keepalive: Option<CacheKeepaliveConfig>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -165,12 +165,12 @@ async fn create_principal(
         Ok(raw) => raw,
         Err(error) => return error.into_response(),
     };
-    let Some(storage) = state.storage.as_deref() else {
-        return storage_unavailable();
-    };
     let body: CreatePrincipalBody = match parse_principal_body(raw) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
+    };
+    let Some(storage) = state.storage.as_deref() else {
+        return storage_unavailable();
     };
     if let Err(error) = cc_lb_storage_api::validate_limits("default_limits", &body.default_limits) {
         return storage_error(error);
@@ -183,7 +183,7 @@ async fn create_principal(
         allowed_models: body.allowed_models,
         allowed_upstreams: body.allowed_upstreams,
         default_limits: body.default_limits,
-        cache_keepalive: body.cache_keepalive,
+        cache_keepalive: None,
         openai_oauth_compat: body.openai_oauth_compat,
     };
 
@@ -284,12 +284,12 @@ async fn update_principal(
         Ok(raw) => raw,
         Err(error) => return error.into_response(),
     };
-    let Some(expected_revision) = if_match_revision(&headers) else {
-        return error_response(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
-    };
     let body: UpdatePrincipalBody = match parse_principal_body(raw) {
         Ok(body) => body,
         Err(error) => return error.into_response(),
+    };
+    let Some(expected_revision) = if_match_revision(&headers) else {
+        return error_response(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
     };
     if let Some(limits) = body.default_limits.as_deref()
         && let Err(error) = cc_lb_storage_api::validate_limits("default_limits", limits)
@@ -309,10 +309,47 @@ async fn update_principal(
             allowed_upstreams: body.allowed_upstreams,
             default_limits: body.default_limits,
             router_terminal_strategy: None,
-            cache_keepalive: body.cache_keepalive,
+            cache_keepalive: None,
             openai_oauth_compat: body.openai_oauth_compat,
         },
         fields_changed,
+        identity,
+    )
+    .await
+}
+
+pub(super) async fn update_cache_keepalive(
+    State(state): State<AdminState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Extension(identity): Extension<AdminIdentity>,
+    body: Result<Json<serde_json::Value>, axum::extract::rejection::JsonRejection>,
+) -> axum::response::Response {
+    let raw = match extract_principal_json(body) {
+        Ok(raw) => raw,
+        Err(error) => return error.into_response(),
+    };
+    let Some(expected_revision) = if_match_revision(&headers) else {
+        return error_response(StatusCode::PRECONDITION_REQUIRED, "if_match_required");
+    };
+    if has_non_null_llm_judge(&raw) {
+        return unsupported_llm_judge_response();
+    }
+    let body: CacheKeepaliveBody = match deserialize_principal_body(raw) {
+        Ok(body) => body,
+        Err(error) => return error.into_response(),
+    };
+    let route = format!("/admin/v1/principals/{id}/cache-keepalive");
+    update_principal_record(
+        state,
+        id,
+        route,
+        expected_revision,
+        PrincipalUpdate {
+            cache_keepalive: Some(body.cache_keepalive),
+            ..PrincipalUpdate::default()
+        },
+        vec!["cache_keepalive"],
         identity,
     )
     .await
@@ -729,9 +766,6 @@ fn update_fields_changed(body: &UpdatePrincipalBody) -> Vec<&'static str> {
     if body.default_limits.is_some() {
         fields.push("default_limits");
     }
-    if body.cache_keepalive.is_some() {
-        fields.push("cache_keepalive");
-    }
     if body.openai_oauth_compat.is_some() {
         fields.push("openai_oauth_compat");
     }
@@ -860,14 +894,22 @@ fn error_response(status: StatusCode, code: &str) -> axum::response::Response {
 }
 
 enum PrincipalBodyError {
-    UnsupportedLlmJudge,
+    KeepaliveMoved,
     Validation { status: StatusCode, message: String },
 }
 
 impl axum::response::IntoResponse for PrincipalBodyError {
     fn into_response(self) -> axum::response::Response {
         match self {
-            Self::UnsupportedLlmJudge => unsupported_llm_judge_response(),
+            Self::KeepaliveMoved => (
+                StatusCode::BAD_REQUEST,
+                Json(json!({
+                    "error": "invalid_input",
+                    "field": "cache_keepalive",
+                    "reason": "Use PUT /admin/v1/principals/{id}/cache-keepalive"
+                })),
+            )
+                .into_response(),
             Self::Validation { status, message } => validation_failed_response(status, message),
         }
     }
@@ -886,9 +928,15 @@ fn extract_principal_json(
 fn parse_principal_body<T: serde::de::DeserializeOwned>(
     value: serde_json::Value,
 ) -> Result<T, PrincipalBodyError> {
-    if has_non_null_llm_judge(&value) {
-        return Err(PrincipalBodyError::UnsupportedLlmJudge);
+    if value.get("cache_keepalive").is_some() {
+        return Err(PrincipalBodyError::KeepaliveMoved);
     }
+    deserialize_principal_body(value)
+}
+
+fn deserialize_principal_body<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<T, PrincipalBodyError> {
     serde_json::from_value(value).map_err(|error| PrincipalBodyError::Validation {
         status: StatusCode::UNPROCESSABLE_ENTITY,
         message: error.to_string(),

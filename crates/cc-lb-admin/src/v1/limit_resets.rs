@@ -163,7 +163,6 @@ struct LimitResetHistoryItem {
     gives_back_weekly: Option<bool>,
     result: String,
     usage_refresh: Option<String>,
-    actor: Option<String>,
     request_id: Option<String>,
     cleared: Option<Vec<String>>,
     windows_reset: Option<i64>,
@@ -206,7 +205,6 @@ impl LimitResetHistoryItem {
                 .and_then(serde_json::Value::as_bool),
             result,
             usage_refresh: string("usage_refresh"),
-            actor: entry.actor,
             request_id: string("request_id"),
             cleared: payload
                 .and_then(|value| value.get("cleared"))

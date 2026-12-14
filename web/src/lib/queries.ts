@@ -122,7 +122,7 @@ export const POLLING_INTERVALS = {
 };
 
 export type Upstream = ApiUpstream;
-export type UpstreamWarmupDialectPlugin = NonNullable<
+export type WarmupDialectPluginSnapshot = NonNullable<
   Upstream['warmup_dialect_plugin']
 >;
 
@@ -850,6 +850,7 @@ export function useUpstreamSubscriptionMetadata(
 export function useTriggerSubscriptionMetadataRefresh() {
   const qc = useQueryClient();
   return useMutation({
+    meta: { inlineError: true },
     mutationFn: (upstreamId: string) =>
       triggerSubscriptionMetadataRefresh(upstreamId),
     onSuccess: (data, upstreamId) => {
@@ -1173,17 +1174,12 @@ export interface CreateUpstreamRequest {
   name: string;
   kind: string;
   base_url?: string | null;
-  api_key_value?: string | null;
-  oauth_token_bundle?: Record<string, unknown> | null;
   project_id?: string | null;
   location?: string | null;
   express?: boolean;
   api_version?: 'v1' | 'v1beta1';
-  google_credential?: string | null;
   /** Org-scoped API keys: the `anthropic-workspace-id` every request carries. */
   workspace_id?: string | null;
-  /** Save an API key Anthropic could not be asked about; stored unverified. */
-  skip_preflight?: boolean;
 }
 
 /**
@@ -1217,11 +1213,9 @@ export interface UpdateUpstreamRequest {
   name?: string | null;
   base_url?: string | null;
   clear_base_url?: boolean;
-  api_key_value?: string | null;
   project_id?: string | null;
   location?: string | null;
   api_version?: 'v1' | 'v1beta1';
-  google_credential?: string | null;
   /**
    * Org-scoped API keys only; the server re-probes before persisting. Like
    * `base_url`, `null` keeps the stored value: clearing needs
@@ -1235,7 +1229,11 @@ export interface UpdateUpstreamRequest {
 export interface UpdateUpstreamWarmupSettingsRequest {
   enabled?: boolean;
   warmup_enabled?: boolean;
-  warmup_dialect_plugin?: UpstreamWarmupDialectPlugin | null;
+  warmup_dialect_plugin?: {
+    wasm_registry_id: string;
+    wire_version?: number;
+    config?: Record<string, unknown>;
+  };
 }
 
 export type FireNowErrorReason =
@@ -1277,6 +1275,41 @@ export function useUpdateUpstream({
       // and which workspaces the key lists.
       qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(vars.id) });
       qc.invalidateQueries({ queryKey: ['upstream-key-usage', vars.id] });
+    },
+  });
+}
+
+interface InstallUpstreamApiKeyRequest {
+  api_key_value: string;
+  workspace_id?: string;
+  clear_workspace_id?: boolean;
+  skip_preflight?: boolean;
+}
+
+export function useInstallUpstreamApiKey() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: InstallUpstreamApiKeyRequest;
+      spec_revision: number;
+    }) =>
+      putJson<Upstream, InstallUpstreamApiKeyRequest>(
+        `/admin/v1/upstreams/${id}/api-key`,
+        body,
+        { ifMatch: spec_revision },
+      ),
+    onSuccess: async (_response, { id }) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(id) }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
     },
   });
 }
@@ -1642,11 +1675,14 @@ export function useUpdatePrincipalCacheKeepalive() {
       expected_revision,
     }: {
       id: string;
-      cache_keepalive: Principal['cache_keepalive'];
+      cache_keepalive: NonNullable<Principal['cache_keepalive']> | null;
       expected_revision: number;
     }) =>
-      patchJson<Principal, { cache_keepalive: Principal['cache_keepalive'] }>(
-        `/admin/v1/principals/${id}`,
+      putJson<
+        Principal,
+        { cache_keepalive: NonNullable<Principal['cache_keepalive']> | null }
+      >(
+        `/admin/v1/principals/${id}/cache-keepalive`,
         { cache_keepalive },
         { ifMatch: expected_revision },
       ),
@@ -1811,15 +1847,18 @@ export function useDeletePlugin() {
       cascade?: boolean;
       referenceFingerprint?: string;
     }) => {
-      const headers: Record<string, string> = {};
-      if (referenceFingerprint) {
-        headers['X-Reference-Fingerprint'] = referenceFingerprint;
-      }
-      const qs = cascade ? '?cascade=references' : '';
-      return deleteJson(`/admin/v1/plugins/registry/${id}${qs}`, {
-        ifMatch: revision,
-        headers,
-      });
+      const route = `/admin/v1/plugins/registry/${id}`;
+      if (!cascade) return deleteJson(route, { ifMatch: revision });
+      return postJson(
+        `${route}/delete-with-references`,
+        {},
+        {
+          ifMatch: revision,
+          headers: referenceFingerprint
+            ? { 'X-Reference-Fingerprint': referenceFingerprint }
+            : undefined,
+        },
+      );
     },
     onSuccess: async (_data, vars) => {
       const invalidations = [
@@ -2215,12 +2254,6 @@ export type WarmupLaneIneligibleReason =
   | 'profile_unsupported'
   | 'quota_group_absent';
 
-export interface WarmupDialectPluginSnapshot {
-  wasm_registry_id: string;
-  wire_version?: number;
-  config: Record<string, unknown>;
-}
-
 export interface WarmupAttempt {
   id: string;
   upstream_id: string;
@@ -2243,8 +2276,7 @@ export interface WarmupAttempt {
   replica_id: string | null;
   lease_holder: string | null;
   upstream_spec_revision: number;
-  dialect_plugin_snapshot: WarmupDialectPluginSnapshot | null;
-  error_detail: string | null;
+  dialect_plugin: WarmupDialectPluginSnapshot | null;
 }
 
 export interface WarmupLaneSummary {

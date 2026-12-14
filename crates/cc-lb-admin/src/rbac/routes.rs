@@ -40,7 +40,7 @@ macro_rules! route {
     };
 }
 
-const ORDINARY_ROUTES: [Route; 99] = [
+const ORDINARY_ROUTES: [Route; 102] = [
     route!(GET "/auth/session", RouteRule::Session),
     route!(GET "/audit" => "audit_logs:read"),
     route!(GET "/config/editor" => "config:read"),
@@ -74,6 +74,7 @@ const ORDINARY_ROUTES: [Route; 99] = [
     route!(GET "/upstreams/{id}/subscription-metadata" => "upstreams:read_account"),
     route!(POST "/upstreams/{id}/subscription-metadata/refresh" => "upstreams:probe_stored"),
     route!(GET "/upstreams/{id}/oauth/status" => "upstreams:read_account"),
+    route!(PUT "/upstreams/{id}/api-key" => "upstream_credentials:update"),
     route!(POST "/upstreams/{id}/oauth/start" => "upstream_credentials:update"),
     route!(POST "/upstreams/{id}/oauth/complete" => "upstream_credentials:update"),
     route!(POST "/oauth/draft/start" => "upstream_credentials:update"),
@@ -104,6 +105,7 @@ const ORDINARY_ROUTES: [Route; 99] = [
     route!(POST "/principals/{id}/keys" => "principal_keys:issue"),
     route!(POST "/principals/{id}/keys/{key_id}/revoke" => "principal_keys:revoke"),
     route!(GET "/principals/{principal_id}/cache-keepalive" => "cache_keepalive:read"),
+    route!(PUT "/principals/{principal_id}/cache-keepalive" => "cache_keepalive:update"),
     route!(GET "/principals/{principal_id}/cache-keepalive/detail" => "cache_keepalive:read"),
     route!(GET "/federation/issuers" => "federation_issuers:read"),
     route!(POST "/federation/issuers" => "federation_issuers:write"),
@@ -125,6 +127,7 @@ const ORDINARY_ROUTES: [Route; 99] = [
     route!(GET "/plugins/registry/{id}/references" => "plugins:read"),
     route!(PATCH "/plugins/registry/{id}" => "plugins:update"),
     route!(DELETE "/plugins/registry/{id}" => "plugins:delete"),
+    route!(POST "/plugins/registry/{id}/delete-with-references" => "plugin_chains:update"),
     route!(POST "/plugins/wasm" => "plugins:upload"),
     route!(POST "/plugins/wasm/gc" => "plugins:delete"),
     route!(GET "/principals/{principal_id}/plugin-chain" => "plugin_chains:read"),

@@ -5,9 +5,14 @@
 // state and hands its matching action to this notice.
 
 import { KeyRound } from 'lucide-react';
-import type { ApiKeyAccess, ApiKeyProvider } from '../../lib/api';
+import type {
+  ApiKeyAccess,
+  ApiKeyProvider,
+  RemediationCode,
+} from '../../lib/api';
 import { PROVIDER_LABELS } from '../../lib/providers';
 import { Button, Notice } from '../ui/primitives';
+import { apiKeyRemediationMessage } from './connect/apiKeyCopy';
 
 export type ApiKeyNoticeKind = 'rejected' | 'never_checked' | 'check_failed';
 
@@ -44,7 +49,7 @@ export function ApiKeyNotice({
   kind: ApiKeyNoticeKind;
   /** Provider context from the API-key upstream kind; null keeps copy neutral. */
   provider: ApiKeyProvider | null;
-  lastError: string | null;
+  lastError: RemediationCode | null;
   onReplace: () => void;
   onRecheck: () => void;
   rechecking: boolean;
@@ -62,8 +67,9 @@ export function ApiKeyNotice({
       {rechecking ? 'Checking…' : 'Re-check'}
     </Button>
   );
+  const remediation = apiKeyRemediationMessage(lastError);
   const withLastError = (fix: string) =>
-    lastError ? `${lastError} ${fix}` : fix;
+    remediation ? `${remediation} ${fix}` : fix;
 
   if (kind === 'rejected') {
     return (

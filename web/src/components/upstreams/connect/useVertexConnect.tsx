@@ -1,22 +1,18 @@
 import { RadioGroup } from '@base-ui/react/radio-group';
-import { KeyRound, UserRound } from 'lucide-react';
-import { type ReactNode, useMemo, useState } from 'react';
+import { KeyRound } from 'lucide-react';
+import { type ReactNode, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import {
-  ApiError,
-  type PreflightResponse,
-  type Upstream,
-} from '../../../lib/api';
+import type { Upstream } from '../../../lib/api';
 import {
   useCreateUpstream,
+  useInstallUpstreamApiKey,
   usePreflightApiKey,
-  useUpdateUpstream,
 } from '../../../lib/queries';
-import { Button, cx, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
+import { Button, Field, INPUT_CLASS } from '../../ui/primitives';
+import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import { KindOption, StepHeading } from './parts';
 
-export type VertexConnectMode = 'express' | 'cloud_api_key' | 'credential';
-
+type VertexConnectMode = 'express' | 'cloud_api_key';
 type VertexStep = 'mode' | 'input' | 'finish';
 
 export interface VertexConnect {
@@ -25,31 +21,6 @@ export interface VertexConnect {
   body: ReactNode;
   footer: ReactNode;
   busy: boolean;
-}
-
-function errorReason(error: unknown, field: string): string | null {
-  if (
-    !(error instanceof ApiError) ||
-    !error.body ||
-    typeof error.body !== 'object'
-  ) {
-    return null;
-  }
-  const body = error.body as Record<string, unknown>;
-  const nested =
-    body.error && typeof body.error === 'object'
-      ? (body.error as Record<string, unknown>)
-      : body;
-  return nested.field === field && typeof nested.reason === 'string'
-    ? nested.reason
-    : null;
-}
-
-function credentialHint(value: Record<string, unknown>): string | null {
-  const email = value.client_email;
-  if (typeof email === 'string' && email.trim()) return email;
-  const quota = value.quota_project_id;
-  return typeof quota === 'string' && quota.trim() ? quota : null;
 }
 
 export function useVertexConnect({
@@ -63,92 +34,43 @@ export function useVertexConnect({
 }): VertexConnect {
   const preflight = usePreflightApiKey();
   const create = useCreateUpstream();
-  const update = useUpdateUpstream({ inlineError: true });
+  const installKey = useInstallUpstreamApiKey();
+  const createdShell = useRef<Upstream | null>(null);
+  const [opened] = useState(replace);
   const [mode, setMode] = useState<VertexConnectMode>(
-    replace?.kind === 'vertex_credential'
-      ? 'credential'
-      : replace?.vertex?.express
-        ? 'express'
-        : 'cloud_api_key',
+    opened?.vertex?.express ? 'express' : 'cloud_api_key',
   );
-  const [step, setStep] = useState<VertexStep>('mode');
+  const [step, setStep] = useState<VertexStep>(opened ? 'input' : 'mode');
   const [key, setKey] = useState('');
-  const [project, setProject] = useState(replace?.vertex?.project_id ?? '');
+  const [project, setProject] = useState(opened?.vertex?.project_id ?? '');
   const [location, setLocation] = useState(
-    replace?.vertex?.location ?? 'global',
+    opened?.vertex?.location ?? 'global',
   );
-  const [credential, setCredential] = useState('');
-  const [credentialMeta, setCredentialMeta] = useState<{
-    type: string;
-    hint: string | null;
-    name: string | null;
-  } | null>(null);
-  const [name, setName] = useState(replace?.name ?? '');
-  const [checked, setChecked] = useState<PreflightResponse | null>(null);
+  const [name, setName] = useState('');
   const [fieldError, setFieldError] = useState<string | null>(null);
   const [requestError, setRequestError] = useState<string | null>(null);
 
-  const busy = preflight.isPending || create.isPending || update.isPending;
-  const isCredential = mode === 'credential';
+  const busy = preflight.isPending || create.isPending || installKey.isPending;
   const isExpress = mode === 'express';
+  const lockedSpec = opened !== null || createdShell.current !== null;
   const rail = [
     { title: 'Google Cloud', hint: 'Choose a connection' },
-    { title: isCredential ? 'Credential' : 'API key', hint: 'Add access' },
-    { title: 'Name & save', hint: 'Confirm the upstream' },
+    { title: 'API key', hint: 'Add access' },
+    {
+      title: opened ? 'Save key' : 'Name & save',
+      hint: 'Confirm the upstream',
+    },
   ];
-
-  const parseCredential = (
-    raw: string,
-    source: 'file' | 'paste',
-    name: string | null = null,
-  ) => {
-    const trimmed = raw.trim();
-    if (!trimmed.startsWith('{')) {
-      setFieldError(
-        source === 'file'
-          ? 'Choose a JSON credential file.'
-          : 'Paste a JSON object.',
-      );
-      setCredentialMeta(null);
-      return;
-    }
-    try {
-      const parsed: unknown = JSON.parse(trimmed);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
-        throw new Error();
-      const object = parsed as Record<string, unknown>;
-      if (typeof object.type !== 'string' || !object.type.trim()) {
-        setFieldError('Credential JSON must include a type.');
-        setCredentialMeta(null);
-        return;
-      }
-      setCredential(raw);
-      setCredentialMeta({
-        type: object.type,
-        hint: credentialHint(object),
-        name,
-      });
-      setFieldError(null);
-      setRequestError(null);
-    } catch {
-      setFieldError('Choose a valid JSON credential file.');
-      setCredentialMeta(null);
-    }
-  };
+  const target = isExpress
+    ? { express: true }
+    : {
+        project_id: project.trim(),
+        location: location.trim() || 'global',
+      };
 
   const check = async () => {
     setRequestError(null);
     setFieldError(null);
-    if (isCredential) {
-      if (!credentialMeta || credential.trim() === '') {
-        setFieldError(
-          'Add a Google credential JSON file or paste its contents.',
-        );
-        return;
-      }
-      setStep('finish');
-      return;
-    }
     const parsedKey = key.trim();
     if (parsedKey.startsWith('{') || parsedKey.startsWith('[')) {
       setFieldError('Use a Vertex API key, not credential JSON.');
@@ -166,14 +88,10 @@ export function useVertexConnect({
       const result = await preflight.mutateAsync({
         kind: 'vertex_api_key',
         api_key_value: parsedKey,
-        ...(isExpress
-          ? { express: true }
-          : {
-              project_id: project.trim(),
-              location: location.trim() || 'global',
-            }),
+        ...target,
+        base_url: opened?.base_url ?? undefined,
+        api_version: opened?.vertex?.api_version,
       });
-      setChecked(result);
       if (result.verdict === 'ok') setStep('finish');
       else {
         const code = result.remediation[0]?.code;
@@ -195,297 +113,186 @@ export function useVertexConnect({
   };
 
   const save = async () => {
+    if (busy) return;
     setRequestError(null);
     try {
-      const body = isCredential
-        ? {
-            google_credential: credential,
-            project_id: project.trim() || undefined,
-            location: location.trim() || 'global',
-          }
-        : {
-            api_key_value: key.trim(),
-            ...(isExpress
-              ? { express: true }
-              : {
-                  project_id: project.trim(),
-                  location: location.trim() || 'global',
-                }),
-          };
-      const result = replace
-        ? await update.mutateAsync({
-            id: replace.id,
-            spec_revision: replace.spec_revision,
-            body,
-          })
-        : await create.mutateAsync({
-            name:
-              name.trim() ||
-              (isCredential ? 'Vertex credential' : 'Vertex API key'),
-            kind: isCredential ? 'vertex_credential' : 'vertex_api_key',
-            ...body,
-          });
-      toast.success(`${result.name} ${replace ? 'updated' : 'added'}`);
+      let upstream = opened ?? createdShell.current;
+      if (!upstream) {
+        upstream = await create.mutateAsync({
+          name: name.trim() || 'Vertex API key',
+          kind: 'vertex_api_key',
+          ...target,
+        });
+        createdShell.current = upstream;
+      }
+      const result = await installKey.mutateAsync({
+        id: upstream.id,
+        spec_revision: upstream.spec_revision,
+        body: { api_key_value: key.trim() },
+      });
+      toast.success(`${result.name} ${opened ? 'updated' : 'added'}`);
       onDone(result);
     } catch (error) {
-      const reason = errorReason(error, 'google_credential');
-      if (reason) {
-        setFieldError(reason);
-        setStep('input');
-      } else {
-        setRequestError(
-          error instanceof Error
+      setRequestError(
+        isStaleRevision(error)
+          ? STALE_EDITOR_MESSAGE
+          : error instanceof Error
             ? error.message
             : 'The upstream could not be saved.',
-        );
-      }
+      );
     }
   };
 
-  // The rendered body intentionally follows the current local draft state;
-  // mutation callbacks are recreated with the hook state on each render.
-  // biome-ignore lint/correctness/useExhaustiveDependencies: local draft state is listed explicitly below.
-  const body = useMemo(() => {
-    if (step === 'mode') {
-      return (
-        <div className="flex flex-col gap-4">
-          <StepHeading
-            title="Connect Google Cloud"
-            subtitle="Use Vertex AI through the Gemini-compatible API."
+  const requestNotice = requestError ? (
+    <p role="alert" className="text-caption text-danger-text">
+      {requestError}
+    </p>
+  ) : null;
+
+  let body: ReactNode;
+  if (step === 'mode') {
+    body = (
+      <div className="flex flex-col gap-4">
+        <StepHeading
+          title="Connect Google Cloud"
+          subtitle="Use Vertex AI through the Gemini-compatible API."
+        />
+        <RadioGroup
+          name="vertex-mode"
+          value={mode}
+          onValueChange={(value) => {
+            setMode(value as VertexConnectMode);
+            setFieldError(null);
+          }}
+          className="flex flex-col gap-2"
+        >
+          <KindOption
+            value="express"
+            selected={mode === 'express'}
+            icon={<KeyRound className="w-4 h-4" />}
+            title="Express key"
+            description="Generate and count content only."
+            onActivate={() => setStep('input')}
           />
-          <RadioGroup
-            name="vertex-mode"
-            value={mode}
-            onValueChange={(value) => {
-              setMode(value as VertexConnectMode);
-              setFieldError(null);
-            }}
-            className="flex flex-col gap-2"
-          >
-            <KindOption
-              value="express"
-              selected={mode === 'express'}
-              icon={<KeyRound className="w-4 h-4" />}
-              title="Express key"
-              description="Generate and count content only."
-              onActivate={() => setStep('input')}
-            />
-            <KindOption
-              value="cloud_api_key"
-              selected={mode === 'cloud_api_key'}
-              icon={<KeyRound className="w-4 h-4" />}
-              title="Cloud API key"
-              description="A project-bound key for generation, streaming, and token counting. Cache, model catalog, and Live use a credential."
-              onActivate={() => setStep('input')}
-            />
-            <KindOption
-              value="credential"
-              selected={mode === 'credential'}
-              icon={<UserRound className="w-4 h-4" />}
-              title="Credential file"
-              description="A Google service account or authorized-user credential for generation, streaming, token counting, cache, model catalog, and Live."
-              onActivate={() => setStep('input')}
-            />
-          </RadioGroup>
-        </div>
-      );
-    }
-    if (step === 'finish') {
-      return (
-        <div className="flex flex-col gap-4">
-          <StepHeading
-            title="Name & save"
-            subtitle="Nothing is saved until you confirm the upstream."
+          <KindOption
+            value="cloud_api_key"
+            selected={mode === 'cloud_api_key'}
+            icon={<KeyRound className="w-4 h-4" />}
+            title="Cloud API key"
+            description="A project-bound key for generation, streaming, and token counting."
+            onActivate={() => setStep('input')}
           />
+        </RadioGroup>
+      </div>
+    );
+  } else if (step === 'finish') {
+    body = (
+      <div className="flex flex-col gap-4">
+        <StepHeading
+          title={opened ? 'Save key' : 'Name & save'}
+          subtitle="Vertex preflight passed."
+        />
+        {!opened ? (
           <Field label="Upstream name">
             <input
               className={INPUT_CLASS}
               value={name}
+              readOnly={lockedSpec || busy}
               autoFocus
               onChange={(event) => setName(event.target.value)}
             />
           </Field>
-          {checked ? (
-            <p className="text-body-sm text-text-muted">
-              Vertex preflight passed.
-            </p>
-          ) : null}
-          {credentialMeta ? (
-            <p className="text-body-sm text-text-muted">
-              {credentialMeta.type}
-              {credentialMeta.hint ? ` · ${credentialMeta.hint}` : ''}
-            </p>
-          ) : null}
-          {requestError ? (
-            <p role="alert" className="text-caption text-danger-text">
-              {requestError}
-            </p>
-          ) : null}
-        </div>
-      );
-    }
-    return (
-      <div className="flex flex-col gap-4">
-        <StepHeading
-          title={
-            isCredential
-              ? 'Add credential'
-              : isExpress
-                ? 'Add Express key'
-                : 'Add Cloud API key'
-          }
-        />
-        {isCredential ? (
-          <>
-            <Field
-              label="Credential JSON"
-              hint="Stored encrypted. cc-lb never shows it again."
-            >
-              <input
-                type="file"
-                accept=".json,application/json"
-                aria-label="Credential JSON file"
-                onChange={(event) => {
-                  const file = event.target.files?.[0];
-                  if (!file) return;
-                  const reader = new FileReader();
-                  reader.addEventListener('load', () =>
-                    parseCredential(
-                      String(reader.result ?? ''),
-                      'file',
-                      file.name,
-                    ),
-                  );
-                  reader.readAsText(file);
-                }}
-              />
-              <textarea
-                className={cx(INPUT_CLASS, 'mt-2 min-h-28 font-mono text-data')}
-                aria-label="Paste credential JSON"
-                value=""
-                onPaste={(event) => {
-                  event.preventDefault();
-                  parseCredential(event.clipboardData.getData('text'), 'paste');
-                }}
-                readOnly
-                placeholder="Paste credential JSON; contents stay hidden"
-              />
-            </Field>
-            {credentialMeta ? (
-              <Notice>
-                {credentialMeta.name ? `${credentialMeta.name} · ` : ''}
-                Type: {credentialMeta.type}
-                {credentialMeta.hint ? ` · ${credentialMeta.hint}` : ''}
-              </Notice>
-            ) : null}
-          </>
-        ) : (
-          <>
-            <Field label="API key">
-              <input
-                className={INPUT_CLASS}
-                type="password"
-                value={key}
-                autoFocus
-                onChange={(event) => {
-                  setKey(event.target.value);
-                  setFieldError(null);
-                }}
-              />
-            </Field>
-            {!isExpress ? (
-              <>
-                <Field label="Project ID">
-                  <input
-                    className={INPUT_CLASS}
-                    value={project}
-                    onChange={(event) => setProject(event.target.value)}
-                  />
-                </Field>
-                <Field label="Location" hint="Defaults to global.">
-                  <input
-                    className={INPUT_CLASS}
-                    value={location}
-                    onChange={(event) => setLocation(event.target.value)}
-                  />
-                </Field>
-              </>
-            ) : null}
-          </>
-        )}
-        {fieldError ? (
-          <p role="alert" className="text-caption text-danger-text">
-            {fieldError}
+        ) : null}
+        {createdShell.current && requestError ? (
+          <p className="text-body-sm text-text-muted">
+            Upstream created. Retry installing its key here or from the upstream
+            page.
           </p>
         ) : null}
-        {requestError ? (
-          <p role="alert" className="text-caption text-danger-text">
-            {requestError}
-          </p>
-        ) : null}
+        {requestNotice}
       </div>
     );
-  }, [
-    checked,
-    credential,
-    credentialMeta,
-    fieldError,
-    isCredential,
-    isExpress,
-    key,
-    location,
-    mode,
-    name,
-    project,
-    requestError,
-    step,
-  ]);
-
-  const footer =
-    step === 'mode' ? (
-      <>
-        <Button disabled={busy} onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button
-          variant="primary"
-          disabled={busy}
-          onClick={() => setStep('input')}
-        >
-          Continue
-        </Button>
-      </>
-    ) : step === 'input' ? (
-      <>
-        <Button disabled={busy} onClick={() => setStep('mode')}>
-          Back
-        </Button>
-        <Button disabled={busy} onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button variant="primary" loading={busy} onClick={() => void check()}>
-          Continue
-        </Button>
-      </>
-    ) : (
-      <>
-        <Button disabled={busy} onClick={() => setStep('input')}>
-          Back
-        </Button>
-        <Button disabled={busy} onClick={onCancel}>
-          Cancel
-        </Button>
-        <Button variant="primary" loading={busy} onClick={() => void save()}>
-          Add upstream
-        </Button>
-      </>
+  } else {
+    body = (
+      <div className="flex flex-col gap-4">
+        <StepHeading
+          title={isExpress ? 'Add Express key' : 'Add Cloud API key'}
+        />
+        <Field label="API key" error={fieldError ?? undefined}>
+          <input
+            className={INPUT_CLASS}
+            type="password"
+            value={key}
+            readOnly={busy}
+            autoFocus
+            onChange={(event) => {
+              setKey(event.target.value);
+              setFieldError(null);
+            }}
+          />
+        </Field>
+        {!isExpress ? (
+          <>
+            <Field label="Project ID">
+              <input
+                className={INPUT_CLASS}
+                value={project}
+                readOnly={lockedSpec || busy}
+                onChange={(event) => setProject(event.target.value)}
+              />
+            </Field>
+            <Field label="Location" hint="Defaults to global.">
+              <input
+                className={INPUT_CLASS}
+                value={location}
+                readOnly={lockedSpec || busy}
+                onChange={(event) => setLocation(event.target.value)}
+              />
+            </Field>
+          </>
+        ) : null}
+        {requestNotice}
+      </div>
     );
+  }
 
   return {
     rail,
     activeIndex: step === 'mode' ? 0 : step === 'input' ? 1 : 2,
     body,
-    footer,
+    footer: (
+      <>
+        {step === 'finish' || (step === 'input' && !lockedSpec) ? (
+          <Button
+            disabled={busy}
+            onClick={() => {
+              setRequestError(null);
+              setStep(step === 'finish' ? 'input' : 'mode');
+            }}
+          >
+            Back
+          </Button>
+        ) : null}
+        <Button disabled={busy} onClick={onCancel}>
+          Cancel
+        </Button>
+        <Button
+          variant="primary"
+          loading={busy}
+          onClick={() => {
+            if (step === 'mode') setStep('input');
+            else if (step === 'input') void check();
+            else void save();
+          }}
+        >
+          {step === 'finish'
+            ? opened
+              ? 'Save key'
+              : 'Add upstream'
+            : 'Continue'}
+        </Button>
+      </>
+    ),
     busy,
   };
 }

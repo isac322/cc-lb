@@ -1,4 +1,4 @@
-import { ChevronRight, X } from 'lucide-react';
+import { X } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { COPY } from '../../../lib/copy/warmup';
 import {
@@ -454,17 +454,6 @@ function AttemptDetail({
   showLane: boolean;
   onClose: () => void;
 }) {
-  const [rawOpen, setRawOpen] = useState(false);
-  const [pluginOpen, setPluginOpen] = useState(false);
-  const rawJson = useMemo(() => JSON.stringify(attempt, null, 2), [attempt]);
-  const pluginJson = useMemo(
-    () =>
-      attempt.dialect_plugin_snapshot
-        ? JSON.stringify(attempt.dialect_plugin_snapshot, null, 2)
-        : null,
-    [attempt],
-  );
-
   const completed = attempt.completed_at_unix_secs;
   const duration =
     completed != null ? completed - attempt.attempted_at_unix_secs : null;
@@ -493,11 +482,6 @@ function AttemptDetail({
         <p className="text-body-sm text-text-muted">
           {formatFreshnessLine(attempt)}
         </p>
-        {attempt.error_detail && (
-          <p className="mt-2 rounded-sm bg-overlay-2 px-2.5 py-1.5 font-mono text-data break-words text-text-muted">
-            {attempt.error_detail}
-          </p>
-        )}
       </div>
 
       {/* Tier 2: 5 secondary fields */}
@@ -572,55 +556,21 @@ function AttemptDetail({
         <dd className="tabular-nums text-text">
           {attempt.upstream_spec_revision ?? '—'}
         </dd>
+        {attempt.dialect_plugin ? (
+          <>
+            <dt className="text-label text-text-faint">Shape plugin</dt>
+            <dd className="text-text">
+              <span className="font-mono text-data break-all">
+                {attempt.dialect_plugin.wasm_registry_id}
+              </span>
+              {attempt.dialect_plugin.wire_version != null
+                ? ` · wire v${attempt.dialect_plugin.wire_version}`
+                : null}
+              {attempt.dialect_plugin.config_set ? ' · Config set' : null}
+            </dd>
+          </>
+        ) : null}
       </dl>
-
-      {/* Plugin snapshot collapsible */}
-      {pluginJson && (
-        <div>
-          <button
-            type="button"
-            onClick={() => setPluginOpen((v) => !v)}
-            aria-expanded={pluginOpen}
-            className="inline-flex items-center gap-1 rounded-sm text-caption text-text-muted transition-colors hover:text-text max-md:min-h-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-          >
-            <ChevronRight
-              className={cx(
-                'size-3 transition-transform',
-                pluginOpen && 'rotate-90',
-              )}
-            />
-            Shape plugin snapshot at attempt time
-          </button>
-          {pluginOpen && (
-            <pre className="mt-2 max-h-56 overflow-y-auto whitespace-pre-wrap break-all rounded-sm bg-overlay-2 p-2.5 font-mono text-data">
-              {pluginJson}
-            </pre>
-          )}
-        </div>
-      )}
-
-      {/* Tier 3: raw */}
-      <div>
-        <button
-          type="button"
-          onClick={() => setRawOpen((v) => !v)}
-          aria-expanded={rawOpen}
-          className="inline-flex items-center gap-1 rounded-sm text-caption text-text-muted transition-colors hover:text-text max-md:min-h-10 focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-1"
-        >
-          <ChevronRight
-            className={cx(
-              'size-3 transition-transform',
-              rawOpen && 'rotate-90',
-            )}
-          />
-          Raw attempt record
-        </button>
-        {rawOpen && (
-          <pre className="mt-2 max-h-72 overflow-y-auto whitespace-pre-wrap break-all rounded-sm bg-overlay-2 p-2.5 font-mono text-data">
-            {rawJson}
-          </pre>
-        )}
-      </div>
     </div>
   );
 }

@@ -118,7 +118,6 @@ describe('WarmupCardMinimal current state', () => {
       const failure = makeAttempt({
         status,
         reason: 'auth_failed',
-        error_detail: 'token rejected',
       });
       const skipped = makeAttempt({ id: 'skip', status: 'skipped' });
       setSummaryQuery(makeSummary(skipped, [skipped, failure]), false);
@@ -128,7 +127,7 @@ describe('WarmupCardMinimal current state', () => {
         status === 'transient_failure' ? 'Degraded' : 'Down',
       );
       expect(screen.getByTestId('warmup-failure-slot').textContent).toContain(
-        'token rejected',
+        'Auth rejected (401)',
       );
     },
   );
@@ -137,7 +136,6 @@ describe('WarmupCardMinimal current state', () => {
     const failure = makeAttempt({
       status: 'permanent_failure',
       reason: 'auth_failed',
-      error_detail: 'token rejected',
     });
     const success = makeAttempt({ id: 'recovered' });
     setSummaryQuery(makeSummary(success, [success, failure]), false);
@@ -156,7 +154,6 @@ describe('WarmupCardMinimal current state', () => {
     const failure = makeAttempt({
       status: 'permanent_failure',
       reason: 'auth_failed',
-      error_detail: 'token rejected',
     });
     setSummaryQuery(makeSummary(failure), false);
     render(<WarmupCardMinimal upstream={{ ...upstream, ...flags }} />);
@@ -166,7 +163,7 @@ describe('WarmupCardMinimal current state', () => {
     );
     expect(screen.getByTestId('warmup-last').textContent).toContain('Failed');
     expect(screen.getByTestId('warmup-failure-slot').textContent).toContain(
-      'token rejected',
+      'Auth rejected (401)',
     );
   });
 

@@ -102,6 +102,7 @@ import {
   serverClockOffsetMillis,
 } from '../components/upstreams/codexCredits';
 import {
+  apiKeyRemediationMessage,
   isAnthropicBaseUrl,
   usageFixLine,
 } from '../components/upstreams/connect/apiKeyCopy';
@@ -2264,6 +2265,19 @@ export function DetailView({
           triggerSubscriptionMetadataRefresh.mutate(upstream.id, {
             onSuccess: () => toast.success('Metadata refreshed'),
             onError: (error) => {
+              if (
+                error instanceof ApiError &&
+                error.status === 409 &&
+                error.code === 'stale_oauth_credential'
+              ) {
+                toast.error(
+                  'Reconnect this upstream to refresh account metadata.',
+                  {
+                    action: { label: 'Reconnect', onClick: onConnect },
+                  },
+                );
+                return;
+              }
               const message =
                 error instanceof ApiError
                   ? error.message || `Request failed (${error.status})`
@@ -2958,20 +2972,9 @@ export function DetailView({
                 </Notice>
               ) : null}
               {isVertexCredential && vertexCredentialHealth === 'rejected' ? (
-                <Notice
-                  tone="danger"
-                  title="Credential rejected"
-                  action={
-                    <Button
-                      size="sm"
-                      iconLeft={<KeyRound />}
-                      onClick={() => setReplaceOpen(true)}
-                    >
-                      Replace credential
-                    </Button>
-                  }
-                >
-                  Replace the credential → get requests routing again.
+                <Notice tone="danger" title="Credential rejected">
+                  The admin console cannot replace Google credentials. A Vertex
+                  API-key upstream is available instead.
                 </Notice>
               ) : null}
               {isVertexCredential && vertexCredentialHealth === 'warning' ? (
@@ -3445,26 +3448,10 @@ export function DetailView({
                   </span>
                 </span>
               }
-              action={
-                vertexCredentialHealth === 'rejected' ? undefined : (
-                  <Button
-                    size="sm"
-                    iconLeft={<KeyRound />}
-                    onClick={() => setReplaceOpen(true)}
-                  >
-                    Replace credential
-                  </Button>
-                )
-              }
             >
               <DetailFacts>
                 <DetailFact label="Type">
                   {upstream.vertex?.credential_type ?? 'Unknown'}
-                </DetailFact>
-                <DetailFact label="Principal hint">
-                  {upstream.vertex?.principal_hint ??
-                    keyAccess?.key_hint ??
-                    '—'}
                 </DetailFact>
                 <DetailFact label="Quota project">
                   {upstream.vertex?.quota_project_id ? (
@@ -3472,17 +3459,13 @@ export function DetailView({
                       {upstream.vertex.quota_project_id}
                     </span>
                   ) : (
-                    <span>
-                      Not set
-                      <span className="mt-0.5 block text-caption text-text-faint">
-                        Add a quota project to the credential file → get
-                        requests billed to your project.
-                      </span>
-                    </span>
+                    <span>Not set</span>
                   )}
                 </DetailFact>
                 <DetailFact label="Last error">
-                  {keyAccess?.last_error ?? vertexCredentialError ?? '—'}
+                  {apiKeyRemediationMessage(keyAccess?.last_error) ??
+                    vertexCredentialError ??
+                    '—'}
                 </DetailFact>
               </DetailFacts>
               <DetailRows className="mt-3">

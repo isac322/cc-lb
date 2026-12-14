@@ -241,7 +241,7 @@ export interface OAuthConnectSession {
   complete: (code?: string) => Promise<ConnectOutcome | null>;
   completing: boolean;
   polling: boolean;
-  completeError: string | null;
+  completeError: { message: string; metadataRequiresReconnect?: true } | null;
   clearCompleteError: () => void;
   outcome: ConnectOutcome | null;
 }
@@ -276,7 +276,8 @@ export function useOAuthConnectSession(
   const [startNotice, setStartNotice] = useState<string | null>(null);
   const [completing, setCompleting] = useState(false);
   const [polling, setPolling] = useState(false);
-  const [completeError, setCompleteError] = useState<string | null>(null);
+  const [completeError, setCompleteError] =
+    useState<OAuthConnectSession['completeError']>(null);
   const [outcome, setOutcome] = useState<ConnectOutcome | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const generation = useRef(0);
@@ -431,7 +432,21 @@ export function useOAuthConnectSession(
                   );
             qc.setQueryData(qk.upstreamSubscriptionMetadata(upstreamId), meta);
             account = identityOfResult(meta);
-          } catch {
+          } catch (error) {
+            if (
+              error instanceof ApiError &&
+              error.status === 409 &&
+              error.code === 'stale_oauth_credential'
+            ) {
+              setCompleteError({
+                message: 'Reconnect to refresh account metadata.',
+                metadataRequiresReconnect: true,
+              });
+              setPolling(false);
+              phaseRef.current = 'expired';
+              setPhase('expired');
+              return null;
+            }
             account = null;
           }
         }
@@ -455,7 +470,7 @@ export function useOAuthConnectSession(
       } catch (error) {
         if (completionGeneration !== generation.current) return null;
         const message = oauthCompleteErrorMessage(error, provider);
-        setCompleteError(message);
+        setCompleteError({ message });
         setPolling(false);
         const errorCode = error instanceof ApiError ? error.code : null;
         const terminalDeviceError =

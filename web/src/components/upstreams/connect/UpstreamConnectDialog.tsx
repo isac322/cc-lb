@@ -111,7 +111,7 @@ export function UpstreamConnectDialog({
   );
 }
 
-/** Replace key or credential on an existing upstream. */
+/** Replace an API key on an existing upstream. */
 function ReplaceKeyDialogBody({
   upstream,
   onClose,
@@ -119,10 +119,7 @@ function ReplaceKeyDialogBody({
   upstream: Upstream;
   onClose: () => void;
 }) {
-  if (
-    upstream.kind === 'vertex_api_key' ||
-    upstream.kind === 'vertex_credential'
-  ) {
+  if (upstream.kind === 'vertex_api_key') {
     return <VertexReplaceDialogBody upstream={upstream} onClose={onClose} />;
   }
   return <LegacyReplaceKeyDialogBody upstream={upstream} onClose={onClose} />;
@@ -195,7 +192,7 @@ function VertexReplaceDialogBody({
       onOpenChange={(next) => {
         if (!next && !vertex.busy) onClose();
       }}
-      title={`Replace ${upstream.kind === 'vertex_credential' ? 'credential' : 'key'} for ${upstream.name}`}
+      title={`Replace key for ${upstream.name}`}
       description="The current connection keeps working until you save."
       size="lg"
       preventDismiss={vertex.busy}
@@ -293,8 +290,7 @@ function ConnectDialogBody({
     isCreate &&
     upstreamAuthMode(kind) === 'api_key' &&
     kind !== 'vertex_api_key';
-  const inVertexFlow =
-    isCreate && (kind === 'vertex_api_key' || kind === 'vertex_credential');
+  const inVertexFlow = isCreate && kind === 'vertex_api_key';
 
   const outcome = session.outcome;
   useEffect(() => {
@@ -371,7 +367,7 @@ function ConnectDialogBody({
     if (upstreamAuthMode(kind) === 'subscription') {
       setSessionWanted(true);
       setStep('signin');
-    } else if (kind === 'vertex_api_key' || kind === 'vertex_credential') {
+    } else if (kind === 'vertex_api_key') {
       setSessionWanted(false);
       setStep('vertex');
     } else {
@@ -675,7 +671,17 @@ function ConnectDialogBody({
                     }
                     onSubmit={(code) => void submitCode(code)}
                   />
-                  {session.authorizeUrl ? (
+                  {session.phase === 'expired' ? (
+                    <Button
+                      size="sm"
+                      onClick={() => {
+                        void session.restart();
+                        setStep('signin');
+                      }}
+                    >
+                      Sign in again
+                    </Button>
+                  ) : session.authorizeUrl ? (
                     <a
                       href={session.authorizeUrl}
                       target="_blank"
@@ -903,8 +909,7 @@ function KindStep({
     gemini: {
       subscription: 'Google AI Pro/Ultra via Gemini/Antigravity',
       apiKey: 'Google AI Studio',
-      googleCloud:
-        'Vertex AI with a project, service account or credential file',
+      googleCloud: 'Vertex AI Cloud and Express',
     },
     xai: {
       subscription: 'Grok subscription sign-in',
@@ -943,8 +948,8 @@ function KindStep({
         />
         {provider === 'gemini' ? (
           <KindOption
-            value="vertex_credential"
-            selected={kind === 'vertex_credential'}
+            value="vertex_api_key"
+            selected={kind === 'vertex_api_key'}
             icon={<UserRound className="w-4 h-4" strokeWidth={1.75} />}
             title="Google Cloud"
             description={descriptions.gemini.googleCloud}

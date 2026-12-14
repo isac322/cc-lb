@@ -121,7 +121,7 @@ const REJECTED: ApiKeyAccess = {
   ...ORG_OK,
   inference: 'denied',
   usage_report: 'not_applicable',
-  last_error: 'Anthropic answered 401 - invalid x-api-key.',
+  last_error: 'key_invalid',
 };
 const CHECK_FAILED: ApiKeyAccess = {
   ...ORG_OK,
@@ -131,7 +131,7 @@ const CHECK_FAILED: ApiKeyAccess = {
   inference: 'unverified',
   workspace_list: 'not_applicable',
   usage_report: 'not_applicable',
-  last_error: "Couldn't reach your endpoint — the key wasn't checked.",
+  last_error: 'probe_unreachable',
 };
 
 const BASE: Upstream = {
@@ -342,7 +342,7 @@ describe('UI-K-01 K1 rejected key', () => {
       .getAllByRole('alert')
       .find((el) => el.textContent?.includes('Anthropic rejected this key'));
     expect(alert?.textContent).toContain(
-      'Anthropic answered 401 - invalid x-api-key. Replace the key → requests through this upstream succeed again.',
+      'Check for a typo or an expired or deleted key. Replace the key → requests through this upstream succeed again.',
     );
     // One Replace key in the whole pane: the notice's.
     const replace = screen.getAllByRole('button', { name: 'Replace key' });
@@ -414,7 +414,7 @@ describe('UI-K-03 K3 last check failed', () => {
     );
     expect(notice?.getAttribute('role')).toBe('status');
     expect(notice?.textContent).toContain(
-      "Couldn't reach your endpoint — the key wasn't checked. Re-check → confirm the key works.",
+      'Could not reach the endpoint to check the key. Re-check → confirm the key works.',
     );
     const alerts = screen.getAllByRole('alert');
     expect(alerts).toHaveLength(1);
@@ -684,7 +684,6 @@ describe('Vertex admin web QA', () => {
         api_version: 'v1beta1',
         express: false,
         credential_type: null,
-        principal_hint: null,
         quota_project_id: null,
       },
       ...overrides,
@@ -700,7 +699,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: true,
           credential_type: null,
-          principal_hint: null,
           quota_project_id: null,
         },
       }),
@@ -722,7 +720,7 @@ describe('Vertex admin web QA', () => {
     ).toBeNull();
   });
 
-  test('QA-WEB-6 renders terminal replacement copy, transient warning, and no OAuth reconnect', () => {
+  test('QA-WEB-6 keeps Vertex health without exposing principals or offering credential replacement', () => {
     renderPane(
       vertex({
         kind: 'vertex_credential',
@@ -737,7 +735,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: false,
           credential_type: 'authorized_user',
-          principal_hint: 'operator@example.com',
           quota_project_id: null,
         },
       }),
@@ -746,17 +743,13 @@ describe('Vertex admin web QA', () => {
       0,
     );
     expect(
-      screen.getByRole('button', { name: 'Replace credential' }),
-    ).toBeDefined();
+      screen.queryByRole('button', { name: 'Replace credential' }),
+    ).toBeNull();
     expect(
-      screen.getByText('Replace the credential → get requests routing again.'),
+      screen.getByText(/The admin console cannot replace Google credentials/),
     ).toBeDefined();
     expect(screen.getByText('Quota project')).toBeDefined();
-    expect(
-      screen.getByText(
-        'Add a quota project to the credential file → get requests billed to your project.',
-      ),
-    ).toBeDefined();
+    expect(screen.queryByText('Principal hint')).toBeNull();
     fireEvent.click(
       screen.getByRole('button', { name: 'Vertex credential security' }),
     );
@@ -778,7 +771,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: false,
           credential_type: 'service_account',
-          principal_hint: 'svc@example.com',
           quota_project_id: 'runbear',
         },
       }),
@@ -786,14 +778,11 @@ describe('Vertex admin web QA', () => {
     expect(screen.getByText('Credential check warning')).toBeDefined();
     expect(screen.getByRole('button', { name: 'Re-check' })).toBeDefined();
     expect(
-      screen.queryByText(
-        'Replace the credential → get requests routing again.',
-      ),
+      screen.queryByText(/The admin console cannot replace Google credentials/),
     ).toBeNull();
-    // A healthy or warning credential can still be rotated from its section.
     expect(
-      screen.getAllByRole('button', { name: 'Replace credential' }),
-    ).toHaveLength(1);
+      screen.queryByRole('button', { name: 'Replace credential' }),
+    ).toBeNull();
   });
 
   test('Vertex credential Usage links to the project credits in Google Cloud', () => {
@@ -806,7 +795,6 @@ describe('Vertex admin web QA', () => {
           api_version: 'v1beta1',
           express: false,
           credential_type: 'service_account',
-          principal_hint: 'svc@example.com',
           quota_project_id: null,
         },
       }),

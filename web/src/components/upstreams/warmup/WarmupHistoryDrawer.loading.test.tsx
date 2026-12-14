@@ -38,8 +38,7 @@ function makeAttempt(
     replica_id: 'replica-1',
     lease_holder: 'replica-1',
     upstream_spec_revision: 1,
-    dialect_plugin_snapshot: null,
-    error_detail: null,
+    dialect_plugin: null,
     ...overrides,
   };
 }
@@ -140,7 +139,6 @@ describe('WarmupHistoryDrawer loading geometry', () => {
           status: 'permanent_failure',
           reason: 'auth_failed',
           http_status: 401,
-          error_detail: 'token rejected',
         }),
       ],
       false,
