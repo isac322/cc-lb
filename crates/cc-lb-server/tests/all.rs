@@ -5,6 +5,9 @@ mod backend_api_codex_ws;
 #[path = "keepalive_support/mod.rs"]
 mod keepalive_support;
 
+#[cfg(feature = "storage-sqlite")]
+#[path = "admin_profile_cli.rs"]
+mod admin_profile_cli;
 #[path = "admin_security_headers.rs"]
 mod admin_security_headers;
 #[path = "admin_separate_listener.rs"]

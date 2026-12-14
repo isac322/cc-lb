@@ -149,19 +149,59 @@ async fn m_pay_aud_shadow_and_denial_never_audit_bodies_or_wait_on_storage() {
         StatusCode::CREATED
     );
     let (_, observer) = call(&app, Some("observer"), "GET", session_path, None, None).await;
-    assert_eq!(
-        call(
+    for (mode, denial_count) in [("off", 1), ("shadow", 2)] {
+        if mode == "shadow" {
+            assert_eq!(
+                call(
+                    &app,
+                    Some("manager"),
+                    "POST",
+                    mode_path,
+                    Some(&observer["settings_etag"]),
+                    Some(json!({"from":"off","to":"shadow"}))
+                )
+                .await
+                .0,
+                StatusCode::OK
+            );
+        }
+        let (status, _) = call(
             &app,
-            Some("manager"),
+            Some("observer"),
             "POST",
-            mode_path,
-            Some(&observer["settings_etag"]),
-            Some(json!({"from":"off","to":"shadow"}))
+            roles_path,
+            None,
+            Some(json!({"key":"forbidden","name":"Forbidden","permissions":[]})),
         )
-        .await
-        .0,
-        StatusCode::OK
-    );
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "mode {mode}");
+        drain_audit_tasks(&auth).await;
+        for (action, count) in [("authz_denied", denial_count), ("shadow_would_deny", 0)] {
+            let rows = storage
+                .query_recent_audit(
+                    AuditQueryScope::AdminActionRoute {
+                        action,
+                        route: roles_path,
+                    },
+                    0,
+                    u64::MAX,
+                    10,
+                    true,
+                )
+                .await
+                .unwrap();
+            assert_eq!(rows.len(), count, "mode {mode}: {action}");
+            for row in rows {
+                assert_eq!(row.actor_subject.as_deref(), Some("observer"));
+                assert_eq!(
+                    row.payload,
+                    Some(
+                        json!({"method":"POST","path":roles_path,"permission":"admin_roles:write"})
+                    )
+                );
+            }
+        }
+    }
 
     let write_lock = storage.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
     let status = tokio::time::timeout(
@@ -174,6 +214,27 @@ async fn m_pay_aud_shadow_and_denial_never_audit_bodies_or_wait_on_storage() {
     assert_eq!(status, StatusCode::OK);
     write_lock.commit().await.unwrap();
     drain_audit_tasks(&auth).await;
+    let shadow_audit = storage
+        .query_recent_audit(
+            AuditQueryScope::AdminActionRoute {
+                action: "shadow_would_deny",
+                route: status_path,
+            },
+            0,
+            u64::MAX,
+            10,
+            true,
+        )
+        .await
+        .unwrap();
+    let [row] = shadow_audit.as_slice() else {
+        panic!("expected one would-deny audit for the allowed ordinary route");
+    };
+    assert_eq!(row.actor_subject.as_deref(), Some("observer"));
+    assert_eq!(
+        row.payload,
+        Some(json!({"method":"GET","path":status_path,"permission":"status:read"}))
+    );
 
     // An invalid key body keeps this shadow request side-effect free.
     let marker = "never-audited-credential";

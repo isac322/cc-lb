@@ -1,13 +1,13 @@
 use std::sync::Arc;
 
 use cc_lb_storage_api::{
-    AuditQueryScope, AuditStore, MetaStore, RBAC_BUILTIN_ADMIN_ID, RbacActorKind,
+    AuditQueryScope, AuditStore, MetaStore, RBAC_BUILTIN_ADMIN_ID, RbacActorKind, Storage,
 };
 use cc_lb_storage_sqlite::{SqliteStorage, open_sqlite};
 
 use super::*;
 use crate::auth::{AdminAuthProvider, ProviderOutcome, static_token::StaticTokenProvider};
-use crate::rbac::reconcile_startup;
+use crate::rbac::{reconcile_startup, tests::with_postgres};
 
 const ISSUER: &str = "https://identity.example";
 const ACCESS_HEADER: &str = "x-intended-access-jwt";
@@ -37,7 +37,12 @@ async fn enforced_policy() -> (SqliteStorage, RbacSnapshot) {
         .await
         .unwrap();
     store.initialize().await.unwrap();
-    reconcile_startup(&store, &access("aud1"), NOW)
+    let snapshot = seed_enforced_policy(&store).await;
+    (store, snapshot)
+}
+
+async fn seed_enforced_policy(store: &dyn Storage) -> RbacSnapshot {
+    reconcile_startup(store, &access("aud1"), NOW)
         .await
         .unwrap();
     let mut ops = vec![RbacWriteOp::UpdateSettings {
@@ -61,7 +66,7 @@ async fn enforced_policy() -> (SqliteStorage, RbacSnapshot) {
             role_id: RBAC_BUILTIN_ADMIN_ID.to_owned(),
         });
     }
-    let snapshot = store
+    store
         .rbac_write(
             &move |_| {
                 Ok(RbacWritePlan {
@@ -73,8 +78,7 @@ async fn enforced_policy() -> (SqliteStorage, RbacSnapshot) {
         )
         .await
         .unwrap()
-        .unwrap();
-    (store, snapshot)
+        .unwrap()
 }
 
 // The command's preflight seam uses the real chain and an isolated Access
@@ -143,13 +147,26 @@ fn rejected(result: Result<RbacSettingsRow, ProfileReplaceError>, reason: &str) 
 #[tokio::test]
 async fn m_pre_enforce_rechecks_the_verified_manager_under_the_lock() {
     let (store, before) = enforced_policy().await;
+    assert_preflight_rechecks_manager(&store, before).await;
+}
+
+#[tokio::test]
+async fn m_pre_enforce_rechecks_the_verified_manager_under_the_lock_postgres() {
+    with_postgres(async |store| {
+        let before = seed_enforced_policy(&store).await;
+        assert_preflight_rechecks_manager(&store, before).await;
+    })
+    .await;
+}
+
+async fn assert_preflight_rechecks_manager(store: &dyn Storage, before: RbacSnapshot) {
     let config = access("aud2");
     let unverified = AdmissionProfileReplacement::prepare(&config, None)
         .await
         .unwrap();
     rejected(
         unverified
-            .commit(&store, fingerprint(&before), before.settings.etag, NOW)
+            .commit(store, fingerprint(&before), before.settings.etag, NOW)
             .await,
         "manager_preflight_required",
     );
@@ -186,7 +203,7 @@ async fn m_pre_enforce_rechecks_the_verified_manager_under_the_lock() {
         .unwrap();
     rejected(
         alice
-            .commit(&store, fingerprint(&before), before.settings.etag, NOW)
+            .commit(store, fingerprint(&before), before.settings.etag, NOW)
             .await,
         "actor_disabled",
     );
@@ -194,7 +211,7 @@ async fn m_pre_enforce_rechecks_the_verified_manager_under_the_lock() {
 
     let bob = prepare_access("aud2:bob").await.unwrap();
     let committed = bob
-        .commit(&store, fingerprint(&before), before.settings.etag, NOW)
+        .commit(store, fingerprint(&before), before.settings.etag, NOW)
         .await
         .unwrap();
     let mut expected = disabled;
@@ -242,6 +259,19 @@ async fn m_pre_enforce_rechecks_the_verified_manager_under_the_lock() {
 #[tokio::test]
 async fn m_fp_replacement_rejects_stale_cas_and_wrong_epoch() {
     let (store, before) = enforced_policy().await;
+    assert_replacement_checks_cas_and_epoch(&store, before).await;
+}
+
+#[tokio::test]
+async fn m_fp_replacement_rejects_stale_cas_and_wrong_epoch_postgres() {
+    with_postgres(async |store| {
+        let before = seed_enforced_policy(&store).await;
+        assert_replacement_checks_cas_and_epoch(&store, before).await;
+    })
+    .await;
+}
+
+async fn assert_replacement_checks_cas_and_epoch(store: &dyn Storage, before: RbacSnapshot) {
     for (expected_fingerprint, expected_etag) in [
         ("0".repeat(64), before.settings.etag),
         (fingerprint(&before).to_owned(), before.settings.etag - 1),
@@ -249,7 +279,7 @@ async fn m_fp_replacement_rejects_stale_cas_and_wrong_epoch() {
         let replacement = prepare_access("aud2:bob").await.unwrap();
         rejected(
             replacement
-                .commit(&store, &expected_fingerprint, expected_etag, NOW)
+                .commit(store, &expected_fingerprint, expected_etag, NOW)
                 .await,
             "stale_profile_preconditions",
         );
@@ -277,7 +307,7 @@ async fn m_fp_replacement_rejects_stale_cas_and_wrong_epoch() {
         prepare_access("aud2:bob")
             .await
             .unwrap()
-            .commit(&store, fingerprint(&newer), newer.settings.etag, NOW)
+            .commit(store, fingerprint(&newer), newer.settings.etag, NOW)
             .await,
         "rbac_catalog_epoch_mismatch",
     );
