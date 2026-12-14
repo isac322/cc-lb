@@ -107,7 +107,7 @@ pub struct AdminCredentialArgs {
     /// Existing upstream ID to update; omit to create a new upstream.
     #[arg(long)]
     pub id: Option<String>,
-    /// JSON file containing the credential request body, or `-` for stdin.
+    /// JSON file (or `-` for stdin) with upstream fields, credentials, or destination.
     #[arg(long, value_name = "PATH")]
     pub input: PathBuf,
     /// Revision required when updating an existing upstream.

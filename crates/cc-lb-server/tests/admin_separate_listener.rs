@@ -319,6 +319,7 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
             "name": "cli-api-key-import",
             "kind": "anthropic_api_key",
             "api_key_value": "sk-ant-api03-cli-fixture-secret-1234567890",
+            "base_url": "http://127.0.0.1:9",
             "skip_preflight": true,
         }),
     )
@@ -326,6 +327,40 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
     let key_id = imported_key["id"].as_str().unwrap().parse().unwrap();
     let record = storage.get_by_id(key_id).await.unwrap().unwrap();
     assert!(record.api_key_ciphertext.is_some());
+    assert_eq!(
+        record.base_url.as_ref().unwrap().as_str(),
+        "http://127.0.0.1:9/"
+    );
+
+    let destination_only = cli_import(
+        &server,
+        "credential",
+        None,
+        None,
+        json!({
+            "name": "cli-prepare-destination",
+            "kind": "openai_oauth",
+            "base_url": "https://gateway.example.test/backend-api/codex",
+        }),
+    )
+    .await;
+    assert_eq!(
+        destination_only["base_url"],
+        "https://gateway.example.test/backend-api/codex"
+    );
+    let cleared = cli_import(
+        &server,
+        "credential",
+        Some((
+            destination_only["id"].as_str().unwrap(),
+            destination_only["spec_revision"].as_u64().unwrap(),
+        )),
+        None,
+        json!({"clear_base_url": true, "name": "cli-default-destination"}),
+    )
+    .await;
+    assert!(cleared["base_url"].is_null());
+    assert_eq!(cleared["name"], "cli-default-destination");
 
     let imported_google = cli_import(
         &server,
@@ -336,6 +371,7 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
             "name": "cli-vertex-import",
             "kind": "vertex_credential",
             "location": "global",
+            "base_url": "http://127.0.0.1:9/ignored",
             "skip_preflight": true,
             "google_credential": json!({
                 "type": "service_account",
@@ -346,6 +382,7 @@ async fn admin_credential_cli_imports_and_replaces_credentials() {
         }),
     )
     .await;
+    assert_eq!(imported_google["base_url"], "http://127.0.0.1:9/");
     let google_id = imported_google["id"].as_str().unwrap();
     let revision = imported_google["spec_revision"].as_u64().unwrap();
     assert_eq!(

@@ -485,7 +485,7 @@ if p_code not in (201, 409):
 
 u_code, u_body = send_json(
     "/admin/v1/upstreams",
-    {"name": "real_client", "kind": "anthropic_api_key", "base_url": f"http://127.0.0.1:{fake_port}"},
+    {"name": "real_client", "kind": "anthropic_api_key"},
     "admin-upstream.json",
 )
 if u_code != 201:
@@ -494,7 +494,7 @@ if u_code != 201:
 upstream = json.loads(u_body)
 install_code, _ = send_json(
     f"/admin/v1/upstreams/{upstream['id']}/api-key",
-    {"api_key_value": "sk-ant-test"},
+    {"api_key_value": "sk-ant-test", "base_url": f"http://127.0.0.1:{fake_port}"},
     "admin-upstream-key.json",
     method="PUT",
     if_match=f'W/"{upstream["spec_revision"]}"',

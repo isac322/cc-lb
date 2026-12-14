@@ -445,6 +445,13 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
         bodyText,
       });
 
+      const probePath = new URL(req.url, 'http://loopback').pathname;
+      if ((req.method === 'GET' && probePath === '/models') ||
+          (req.method === 'POST' && probePath.endsWith(':fetchAvailableModels'))) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end('{}');
+        return;
+      }
       if (req.method === 'GET' && req.url === '/v1/models') {
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ object: 'list', data: [{ id: 'gpt-5.2' }] }));
@@ -688,25 +695,23 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
   const oaKeyUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-openai-api-key',
     kind: 'openai_api_key',
-    base_url: mockBaseUrl,
     warmup_enabled: false,
   });
   assert.equal(oaKeyUp.status, 201, `create openai_api_key failed: ${oaKeyUp.text}`);
   const oaKeyUpstreamId = oaKeyUp.json.id;
   const oaKeyInstall = await adminCall('PUT', `/admin/v1/upstreams/${oaKeyUpstreamId}/api-key`,
-    { api_key_value: 'sk-openai-mock-secret' }, { 'If-Match': oaKeyUp.headers.get('etag') });
+    { api_key_value: 'sk-openai-mock-secret', base_url: mockBaseUrl }, { 'If-Match': oaKeyUp.headers.get('etag') });
   assert.equal(oaKeyInstall.status, 200, `install OpenAI API key failed: ${oaKeyInstall.text}`);
 
   const gmKeyUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-gemini-api-key',
     kind: 'gemini_api_key',
-    base_url: mockBaseUrl,
     warmup_enabled: false,
   });
   assert.equal(gmKeyUp.status, 201, `create gemini_api_key failed: ${gmKeyUp.text}`);
   const gmKeyUpstreamId = gmKeyUp.json.id;
   const gmKeyInstall = await adminCall('PUT', `/admin/v1/upstreams/${gmKeyUpstreamId}/api-key`,
-    { api_key_value: 'AIzaSyMockGeminiSecretKey123456' }, { 'If-Match': gmKeyUp.headers.get('etag') });
+    { api_key_value: 'AIzaSyMockGeminiSecretKey123456', base_url: mockBaseUrl }, { 'If-Match': gmKeyUp.headers.get('etag') });
   assert.equal(gmKeyInstall.status, 200, `install Gemini API key failed: ${gmKeyInstall.text}`);
   assert.equal(
     oaKeyInstall.headers.get('cache-control')?.includes('no-store'),
@@ -721,7 +726,6 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
   const invalidWarmupUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-invalid-openai-warmup',
     kind: 'openai_api_key',
-    base_url: mockBaseUrl,
     warmup_enabled: true,
   });
   assert.equal(invalidWarmupUp.status, 400, 'non-AnthropicOauth warmup_enabled:true must be rejected with 400');
@@ -732,12 +736,12 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
   const oaOauthUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-openai-oauth',
     kind: 'openai_oauth',
-    base_url: mockBaseUrl,
     warmup_enabled: false,
   });
   assert.equal(oaOauthUp.status, 201, `create openai_oauth failed: ${oaOauthUp.text}`);
   const oaOauthUpstreamId = oaOauthUp.json.id;
   const oaOauthInstall = await adminCall('PUT', `/admin/v1/upstreams/${oaOauthUpstreamId}/oauth-credential`, {
+    base_url: mockBaseUrl,
     oauth_tokens: {
       access_token: 'oa-oauth-mock-token',
       refresh_token: '',
@@ -759,12 +763,12 @@ test('live cc-lb binary E2E across all provider upstreams verifies 5-area backen
   const gmOauthUp = await adminCall('POST', '/admin/v1/upstreams', {
     name: 'e2e-gemini-oauth',
     kind: 'gemini_oauth',
-    base_url: mockBaseUrl,
     warmup_enabled: false,
   });
   assert.equal(gmOauthUp.status, 201, `create gemini_oauth failed: ${gmOauthUp.text}`);
   const gmOauthUpstreamId = gmOauthUp.json.id;
   const gmOauthInstall = await adminCall('PUT', `/admin/v1/upstreams/${gmOauthUpstreamId}/oauth-credential`, {
+    base_url: mockBaseUrl,
     oauth_tokens: {
       access_token: 'gm-oauth-mock-token',
       refresh_token: '',

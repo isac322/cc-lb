@@ -250,12 +250,16 @@ export function ApiKeyAccessSection({
           <StatusBadge key="b" tone="neutral" label="Estimated" />,
           <span key="l" className="text-text-muted">
             {foreignBase ? (
-              <>
-                {inlineLink("Use Anthropic's endpoint", () =>
-                  setEndpointEditing(true),
-                )}{' '}
-                → get reported usage.
-              </>
+              canReplace ? (
+                <>
+                  {inlineLink("Use Anthropic's endpoint", () =>
+                    setEndpointEditing(true),
+                  )}{' '}
+                  → get reported usage.
+                </>
+              ) : (
+                'Reported usage requires the Anthropic endpoint.'
+              )
             ) : access.usage_report === 'error' ? (
               <>
                 Anthropic didn't answer

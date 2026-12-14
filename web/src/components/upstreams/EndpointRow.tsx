@@ -9,7 +9,7 @@ import { useEffect, useRef, useState } from 'react';
 import { toast } from 'sonner';
 import { useOrdinaryPermission } from '../../lib/authSession';
 import { defaultEndpointFor } from '../../lib/providers';
-import { type Upstream, useUpdateUpstream } from '../../lib/queries';
+import { type Upstream, useUpdateUpstreamDestination } from '../../lib/queries';
 import { undoToast } from '../../lib/undoToast';
 import { DetailRow } from '../ui/DetailPane';
 import { Button, cx, INPUT_SM_CLASS } from '../ui/primitives';
@@ -17,9 +17,6 @@ import { isAnthropicBaseUrl } from './connect/apiKeyCopy';
 import { QUIET_LINK_CLASS } from './connect/parts';
 import { errorMessage } from './connect/useOAuthConnectSession';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from './staleRevision';
-
-const CLEAR_UNCONFIRMED =
-  'Server did not confirm the switch to the default endpoint; the custom URL may still be set.';
 
 const DEFAULT_LABELS = {
   anthropic_api_key: 'Anthropic',
@@ -93,7 +90,7 @@ export function EndpointRow({
   editing?: boolean;
   onEditingChange?: (editing: boolean) => void;
 }) {
-  const canEdit = useOrdinaryPermission()('upstreams:update');
+  const canEdit = useOrdinaryPermission()('upstream_credentials:update');
   const [ownEditing, setOwnEditing] = useState(false);
   const editing = canEdit && (editingProp ?? ownEditing);
   const setEditing = (next: boolean) => {
@@ -120,7 +117,7 @@ export function EndpointRow({
   const changeRef = useRef<HTMLButtonElement>(null);
   const refocusChange = useRef(false);
   // Failures render next to the input; Undo reports its own.
-  const update = useUpdateUpstream({ inlineError: true });
+  const update = useUpdateUpstreamDestination();
 
   // Opening (from Change or from Access's nudge) starts from the stored URL.
   const wasEditing = useRef(editing);
@@ -164,12 +161,6 @@ export function EndpointRow({
       },
       {
         onSuccess: (updated) => {
-          // Older backends ignore clear_base_url and still return the stored
-          // URL; treat that as unconfirmed and keep the editor open.
-          if (updated.base_url !== null) {
-            toast.error(CLEAR_UNCONFIRMED);
-            return;
-          }
           refocusChange.current = true;
           setEditing(false);
           if (!previous) return;

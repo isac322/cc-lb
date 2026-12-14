@@ -295,8 +295,7 @@ async fn create_upstream(harness: &mut Harness, name: &str) -> Uuid {
             "/admin/v1/upstreams",
             Some(json!({
                 "name": name,
-                "kind": "anthropic_api_key",
-                "base_url": "https://example.com"
+                "kind": "anthropic_api_key"
             })),
             None,
         ))

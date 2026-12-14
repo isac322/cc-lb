@@ -45,15 +45,15 @@ The binary owns the 51 permission names, risk labels and route/data boundaries. 
 | `config:export` | Download draft TOML with file secrets restored | No | ★ |
 | `config:update` | Put, validate and publish configuration drafts subject to deployment-owned exclusions | No | ★ |
 | `resources:export` | Bulk inventory including plugin chain config | No | |
-| `upstreams:create` | Create a row without credentials | No | |
-| `upstreams:update` | Update a row without credentials or detach its warmup dialect plugin | No | |
+| `upstreams:create` | Create a row without credentials or a destination override | No | |
+| `upstreams:update` | Update ordinary settings or detach a warmup dialect plugin; cannot change credentials or their destination override | No | |
 | `upstreams:delete` | Soft-delete an upstream | No | |
 | `upstreams:read_account` | Subscription metadata, OAuth status, limit-reset lists and redacted claim history | No | |
 | `upstreams:probe` | Preflight a caller-supplied key | No | |
 | `upstreams:probe_stored` | Recheck, workspaces and metadata refresh using a stored credential | No | |
 | `upstreams:warmup` | Fire warmup now | No | |
 | `upstreams:claim_limit_reset` | Spend a provider coupon | No | |
-| `upstream_credentials:update` | Install an API key, Google credential or OAuth bundle; start or complete OAuth; create an upstream from an OAuth draft | No | ★ |
+| `upstream_credentials:update` | Install a credential, set or clear its destination, start or complete OAuth, or create an upstream from an OAuth draft | No | ★ |
 | `openai_org_credential:read` | Organization credential hint, status and revision only | No | |
 | `openai_org_credential:update` | Install the deployment-wide OpenAI organization admin key | No | ★ |
 | `principals:create` | Create a principal without keepalive settings | No | |
@@ -115,7 +115,7 @@ Paths are relative to `/admin/v1`. The baseline has 99 routes: the session excep
 | `upstreams:probe` | `POST /upstreams/preflight` |
 | `upstreams:probe_stored` | `POST /upstreams/{id}/preflight`, `GET /upstreams/{id}/workspaces`, `POST /upstreams/{id}/subscription-metadata/refresh` |
 | `upstreams:read_account` | `GET /upstreams/{id}/subscription-metadata`, `GET /upstreams/{id}/oauth/status`, `GET /upstreams/limit-resets`, `GET /upstreams/{id}/limit-resets`, `GET /upstreams/{id}/limit-resets/history` |
-| `upstream_credentials:update` | `POST /upstreams/{id}/oauth/start`, `POST /upstreams/{id}/oauth/complete`, `POST /oauth/draft/start`, `POST /oauth/draft/complete`, `POST /upstreams/from-oauth-draft`, **new** `PUT /upstreams/{id}/api-key`, **new** `PUT /upstreams/{id}/google-credential`, **new** `PUT /upstreams/{id}/oauth-credential` |
+| `upstream_credentials:update` | `POST /upstreams/{id}/oauth/start`, `POST /upstreams/{id}/oauth/complete`, `POST /oauth/draft/start`, `POST /oauth/draft/complete`, `POST /upstreams/from-oauth-draft`, **new** `PUT /upstreams/{id}/api-key`, **new** `PUT /upstreams/{id}/google-credential`, **new** `PUT /upstreams/{id}/oauth-credential`, **new** `PUT /upstreams/{id}/destination` |
 | `upstreams:warmup` | `POST /upstreams/{id}/warmup/fire-now` |
 | `upstreams:claim_limit_reset` | `POST /upstreams/{id}/limit-resets/claim` |
 | `openai_org_credential:read` | `GET /openai/organization-credential` |
@@ -150,7 +150,7 @@ Paths are relative to `/admin/v1`. The baseline has 99 routes: the session excep
 #### Required data boundaries and splits
 
 - Config history returns revision and timestamp only. The editor redacts file secrets, including `oauth.antigravity.client_secret`, using the storage URL sentinel treatment. Expired-draft removal moves off the editor GET to a draft write or a startup sweep. Draft download restores file secrets and requires `config:export`, not `config:update` or `resources:export`. Inventory export retains arbitrary plugin chain config for backup, uses `oauth_credentials_present` only on upstream rows, and returns neither wasm nor key plaintext.
-- Ordinary upstream create, PUT and PATCH reject `api_key_value`, Google credentials and imported OAuth bundles. Install them on the dedicated credential routes. Empty upstreams use `upstreams:create`; creating from an OAuth draft requires only `upstream_credentials:update` because the row and token are inseparable. OAuth start returns bearer-class `state_token` and device `user_code` under that credential permission.
+- Ordinary upstream create, PUT and PATCH reject `api_key_value`, Google credentials, imported OAuth bundles, `base_url`, and `clear_base_url`, even if present as `null`. The destination is part of the credential boundary, including on an empty upstream. Install a credential and its destination in one write through the credential routes, or set or clear the override through `PUT /upstreams/{id}/destination` with `If-Match`. Regional Vertex project and location remain ordinary settings; without an override they select a Google endpoint. Empty upstreams use `upstreams:create`; creating from an OAuth draft requires only `upstream_credentials:update` because the row and token are inseparable. OAuth start returns bearer-class `state_token` and device `user_code` under that credential permission.
 - Account reads may expose email, account ID, plan or raw profile. Decrypting a token to obtain an account ID is not a provider call and does not make a metadata GET a probe. Remove `actor` from limit-reset claim history for everyone; retain outcomes and keep actor attribution on the audit route. Upstream usage stays on `usage:read`. Stored preflight, workspaces and metadata refresh are separate from pasted-key preflight; warmup and reset claim do not additionally require `upstreams:probe_stored`. Metadata refresh must not refresh or persist a token: a stale token returns `409`. Metadata GET does not acquire the refresh call. Remove `raw_summary` and `raw_fallback` from quota latest for all callers. Any later provider-document route would use `upstreams:read_account`, not a new raw quota permission.
 - Stop persisting Vertex `client_email`, `client_id` and `target_email` as `key_hint`; omit raw principal identifiers and `principal_hint` from upstream list and detail for all callers. On list, detail and both warmup GETs, expose only dialect plugin registry ID, wire version and `config_set`. Omit the warmup provider `error_detail` and keep the outcome enum. Return only the remediation code in `api_key_access.last_error`. A PATCH can replace dialect config or omit it to leave it unchanged. Any later readback goes on a GET under `plugin_chains:read`. Chain reads themselves retain arbitrary config; principal and default chain writes share `plugin_chains:update`.
 - Reject `cache_keepalive` on principal create and PATCH; use the dedicated keepalive route. Reject `?cascade=references` on the plain registry DELETE with `400`; use delete-with-references under `plugin_chains:update` alone, including deletion of the registry object. Wasm GC removes unreferenced blobs only. Federation identity unlink is distinct from rule mutation, and signing-key retirement is distinct from rotation.

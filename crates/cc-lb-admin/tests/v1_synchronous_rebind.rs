@@ -164,8 +164,7 @@ async fn assert_create_is_visible(app: axum::Router, holder: &DynamicViewHolder)
                 .body(Body::from(
                     json!({
                         "name": "sync-primary",
-                        "kind": "anthropic_api_key",
-                        "base_url": "https://example.com"
+                        "kind": "anthropic_api_key"
                     })
                     .to_string(),
                 ))

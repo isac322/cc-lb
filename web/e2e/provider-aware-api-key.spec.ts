@@ -79,7 +79,7 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
         kind: body.kind,
         enabled: true,
         spec_revision: 1,
-        base_url: body.base_url ?? null,
+        base_url: null,
         warmup_enabled: false,
         warmup_dialect_plugin: null,
         status: {
@@ -100,7 +100,11 @@ test('provider-aware API-key create flow at supported widths', async ({ page }) 
         ifMatch: request.headers()['if-match'],
         body: request.postDataJSON(),
       });
-      return json({ ...shell, spec_revision: 2 });
+      return json({
+        ...shell,
+        base_url: request.postDataJSON().base_url ?? null,
+        spec_revision: 2,
+      });
     }
     return json({});
   });

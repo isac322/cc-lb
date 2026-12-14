@@ -1443,7 +1443,6 @@ describe('save (UI-D-33, UI-R-03, D-UX1 inlineError)', () => {
     expect(create[0]?.body).toEqual({
       name: 'Anthropic API key',
       kind: 'anthropic_api_key',
-      base_url: null,
     });
     expect(keyWriteCalls()[0]?.body).toEqual({
       api_key_value: KEY,

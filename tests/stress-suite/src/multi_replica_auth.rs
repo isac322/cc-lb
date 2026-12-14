@@ -24,6 +24,7 @@ pub fn install_upstream_key(
     token: &str,
     created: &HttpResponse,
     key: &str,
+    fake_port: u16,
 ) -> Result<String, String> {
     let id = json_field(&created.body, "id")?;
     let etag = created
@@ -40,7 +41,11 @@ pub fn install_upstream_key(
             ("Content-Type", "application/json"),
             ("If-Match", etag),
         ],
-        &serde_json::json!({"api_key_value": key}).to_string(),
+        &serde_json::json!({
+            "api_key_value": key,
+            "base_url": format!("http://127.0.0.1:{fake_port}"),
+        })
+        .to_string(),
     )?;
     if installed.status != 200 {
         return Err(format!(

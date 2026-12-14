@@ -649,14 +649,11 @@ async fn seed_runtime(admin_addr: SocketAddr, upstream_addr: SocketAddr) -> Stri
         principal.body
     );
 
-    let upstream_body = format!(
-        r#"{{"name":"fake_anthropic","kind":"anthropic_api_key","base_url":"http://{upstream_addr}"}}"#
-    );
     let upstream = plain_json(
         admin_addr,
         "POST",
         "/admin/v1/upstreams",
-        &upstream_body,
+        r#"{"name":"fake_anthropic","kind":"anthropic_api_key"}"#,
         None,
     )
     .await
@@ -667,7 +664,7 @@ async fn seed_runtime(admin_addr: SocketAddr, upstream_addr: SocketAddr) -> Stri
         admin_addr,
         "PUT",
         &format!("/admin/v1/upstreams/{id}/api-key"),
-        r#"{"api_key_value":"sk-ant-test"}"#,
+        &format!(r#"{{"api_key_value":"sk-ant-test","base_url":"http://{upstream_addr}"}}"#),
         Some(upstream.etag.as_deref().expect("created upstream ETag")),
     )
     .await

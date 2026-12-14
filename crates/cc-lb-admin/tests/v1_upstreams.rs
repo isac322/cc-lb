@@ -238,50 +238,105 @@ async fn get_after_create_returns_etag_with_revision() {
     assert_eq!(response.headers.get(header::ETAG).unwrap(), "W/\"1\"");
 }
 
-async fn base_url_roundtrips_across_create_list_get_and_update_without_exposing_secret() {
+async fn base_url_roundtrips_through_destination_and_credential_routes() {
     let (_dir, storage) = new_store().await;
     let app = router(test_state(storage));
     let secret = "sk-ant-api03-base-url-roundtrip";
+    let custom_url = "https://gateway.example.com/v1/";
+    let replacement_url = "https://replacement.example.com/api/";
     let created = request(
         app.clone(),
         "POST",
         "/admin/v1/upstreams",
-        Some(json!({
-            "name": "base-url-roundtrip",
-            "kind": "anthropic_api_key",
-            "base_url": "https://gateway.example.com/v1/"
-        })),
+        Some(json!({"name": "base-url-roundtrip", "kind": "anthropic_api_key"})),
         None,
     )
     .await;
-
     assert_eq!(created.status, StatusCode::CREATED);
-    assert_eq!(
-        body(&created)["base_url"],
-        "https://gateway.example.com/v1/"
-    );
-    assert!(!body(&created).to_string().contains(secret));
-    let installed = install_key(app.clone(), &created, secret).await;
-    assert_eq!(installed.status, StatusCode::OK);
-    assert!(body(&installed).get("api_key_value").is_none());
-    assert!(!body(&installed).to_string().contains(secret));
-    let id = body(&installed)["id"].as_str().unwrap();
-    let base = body(&installed)["spec_revision"].as_u64().unwrap();
-    let rev = |n: u64| format!("W/\"{}\"", base + n - 1);
+    assert!(body(&created)["base_url"].is_null());
+    let id = body(&created)["id"].as_str().unwrap();
+    let uri = format!("/admin/v1/upstreams/{id}");
+    let destination = format!("{uri}/destination");
+    for (set, revision, status, error) in [
+        (
+            json!({ "base_url": custom_url }),
+            None,
+            StatusCode::PRECONDITION_REQUIRED,
+            "if_match_required",
+        ),
+        (
+            json!({ "base_url": custom_url }),
+            Some("0"),
+            StatusCode::CONFLICT,
+            "stale_revision",
+        ),
+        (
+            json!({ "base_url": custom_url, "clear_base_url": true }),
+            Some("1"),
+            StatusCode::BAD_REQUEST,
+            "conflicting_base_url",
+        ),
+        (
+            json!({ "base_url": null }),
+            Some("1"),
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+        ),
+    ] {
+        let rejected = request(app.clone(), "PUT", &destination, Some(set), revision).await;
+        assert_eq!(rejected.status, status);
+        assert_eq!(body(&rejected)["error"], error);
+    }
 
-    let detail = request(
+    let set = request(
         app.clone(),
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
-        None,
+        "PUT",
+        &destination,
+        Some(json!({ "base_url": custom_url })),
+        Some("1"),
     )
     .await;
-    assert_eq!(detail.status, StatusCode::OK);
-    assert_eq!(body(&detail)["base_url"], "https://gateway.example.com/v1/");
-    assert!(!body(&detail).to_string().contains(secret));
+    assert_eq!(set.status, StatusCode::OK);
+    assert_eq!(body(&set)["base_url"], custom_url);
+    assert_eq!(set.headers[header::ETAG], "W/\"2\"");
 
-    let list = request(app.clone(), "GET", "/admin/v1/upstreams", None, None).await;
+    let renamed = request(
+        app.clone(),
+        "PATCH",
+        &uri,
+        Some(json!({ "name": "base-url-renamed" })),
+        Some("2"),
+    )
+    .await;
+    assert_eq!(renamed.status, StatusCode::OK);
+    assert_eq!(body(&renamed)["base_url"], custom_url);
+    let cleared = request(
+        app.clone(),
+        "PUT",
+        &destination,
+        Some(json!({ "clear_base_url": true })),
+        Some("3"),
+    )
+    .await;
+    assert_eq!(cleared.status, StatusCode::OK);
+    assert!(body(&cleared)["base_url"].is_null());
+
+    let installed = request(
+        app.clone(),
+        "PUT",
+        &format!("{uri}/api-key"),
+        Some(json!({
+            "api_key_value": secret, "base_url": replacement_url, "skip_preflight": true
+        })),
+        Some("4"),
+    )
+    .await;
+    assert_eq!(installed.status, StatusCode::OK);
+    assert_eq!(installed.headers[header::ETAG], "W/\"5\"");
+
+    let detail = request(app.clone(), "GET", &uri, None, None).await;
+    let list = request(app, "GET", "/admin/v1/upstreams", None, None).await;
+    assert_eq!(detail.status, StatusCode::OK);
     assert_eq!(list.status, StatusCode::OK);
     let listed = body(&list)["upstreams"]
         .as_array()
@@ -289,177 +344,11 @@ async fn base_url_roundtrips_across_create_list_get_and_update_without_exposing_
         .iter()
         .find(|upstream| upstream["id"] == id)
         .unwrap();
-    assert_eq!(listed["base_url"], "https://gateway.example.com/v1/");
-    assert!(!listed.to_string().contains(secret));
-
-    let updated = request(
-        app.clone(),
-        "PUT",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "base_url": "https://replacement.example.com/api/", "skip_preflight": true })),
-        Some(rev(1).as_str()),
-    )
-    .await;
-    assert_eq!(updated.status, StatusCode::OK);
-    assert_eq!(
-        body(&updated)["base_url"],
-        "https://replacement.example.com/api/"
-    );
-    assert!(!body(&updated).to_string().contains(secret));
-
-    let reloaded = request(
-        app.clone(),
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(reloaded.status, StatusCode::OK);
-    assert_eq!(
-        body(&reloaded)["base_url"],
-        "https://replacement.example.com/api/"
-    );
-    assert!(!body(&reloaded).to_string().contains(secret));
-
-    let reloaded_list = request(app.clone(), "GET", "/admin/v1/upstreams", None, None).await;
-    assert_eq!(reloaded_list.status, StatusCode::OK);
-    let reloaded_listed = body(&reloaded_list)["upstreams"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|upstream| upstream["id"] == id)
-        .unwrap();
-    assert_eq!(
-        reloaded_listed["base_url"],
-        "https://replacement.example.com/api/"
-    );
-    assert!(!reloaded_listed.to_string().contains(secret));
-
-    let renamed = request(
-        app.clone(),
-        "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "name": "base-url-renamed" })),
-        Some(rev(2).as_str()),
-    )
-    .await;
-    assert_eq!(renamed.status, StatusCode::OK);
-    assert_eq!(
-        body(&renamed)["base_url"],
-        "https://replacement.example.com/api/"
-    );
-
-    // A stale precondition still conflicts even when the body only
-    // preserves the override.
-    let stale_preserve = request(
-        app.clone(),
-        "PUT",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "base_url": null })),
-        Some(rev(2).as_str()),
-    )
-    .await;
-    assert_eq!(stale_preserve.status, StatusCode::CONFLICT);
-
-    // Legacy clients send `base_url: null` on every save; it must
-    // preserve the override rather than clear it. A preserve-only
-    // update does not bump the spec revision.
-    let preserved = request(
-        app.clone(),
-        "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "base_url": null })),
-        Some(rev(3).as_str()),
-    )
-    .await;
-    assert_eq!(preserved.status, StatusCode::OK);
-    assert_eq!(
-        body(&preserved)["base_url"],
-        "https://replacement.example.com/api/"
-    );
-    assert!(!body(&preserved).to_string().contains(secret));
-
-    // A non-null base_url combined with clear_base_url is rejected
-    // before any mutation.
-    let contradictory = request(
-        app.clone(),
-        "PUT",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({
-            "base_url": "https://contradiction.example.com/",
-            "clear_base_url": true
-        })),
-        Some(rev(3).as_str()),
-    )
-    .await;
-    assert_eq!(contradictory.status, StatusCode::BAD_REQUEST);
-    assert_eq!(body(&contradictory)["error"], "conflicting_base_url");
-
-    // A stale precondition wins over body validation: the same
-    // contradictory body with an old If-Match conflicts and leaves
-    // the record untouched.
-    let stale_contradictory = request(
-        app.clone(),
-        "PUT",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({
-            "base_url": "https://contradiction.example.com/",
-            "clear_base_url": true
-        })),
-        Some(rev(2).as_str()),
-    )
-    .await;
-    assert_eq!(stale_contradictory.status, StatusCode::CONFLICT);
-
-    let after_reject = request(
-        app.clone(),
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(after_reject.status, StatusCode::OK);
-    assert_eq!(
-        body(&after_reject)["base_url"],
-        "https://replacement.example.com/api/"
-    );
-
-    // Clearing requires the explicit flag.
-    let cleared = request(
-        app.clone(),
-        "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "clear_base_url": true, "skip_preflight": true })),
-        Some(rev(3).as_str()),
-    )
-    .await;
-    assert_eq!(cleared.status, StatusCode::OK);
-    assert_eq!(body(&cleared)["base_url"], Value::Null);
-    assert!(!body(&cleared).to_string().contains(secret));
-
-    let cleared_detail = request(
-        app.clone(),
-        "GET",
-        &format!("/admin/v1/upstreams/{id}"),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(cleared_detail.status, StatusCode::OK);
-    assert_eq!(body(&cleared_detail)["base_url"], Value::Null);
-
-    let restored = request(
-        app,
-        "PUT",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "base_url": "https://restored.example.com/", "skip_preflight": true })),
-        Some(rev(4).as_str()),
-    )
-    .await;
-    assert_eq!(restored.status, StatusCode::OK);
-    assert_eq!(body(&restored)["base_url"], "https://restored.example.com/");
+    for upstream in [body(&installed), body(&detail), listed] {
+        assert_eq!(upstream["base_url"], replacement_url);
+        assert_eq!(upstream["spec_revision"], 5);
+        assert!(!upstream.to_string().contains(secret));
+    }
 }
 
 async fn list_paginates_with_x_total_count() {
@@ -506,7 +395,7 @@ async fn update_with_correct_if_match_returns_200_and_bumps_revision() {
         app,
         "PUT",
         &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "name": "primary-renamed", "base_url": "https://example.com" })),
+        Some(json!({ "name": "primary-renamed" })),
         Some("W/\"1\""),
     )
     .await;
@@ -548,7 +437,7 @@ async fn update_with_stale_if_match_returns_409_with_current_revision() {
         app,
         "PUT",
         &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "base_url": "https://example.com" })),
+        Some(json!({ "name": "stale-name" })),
         Some("0"),
     )
     .await;
@@ -568,7 +457,7 @@ async fn update_without_if_match_returns_428_precondition_required() {
         app,
         "PUT",
         &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({ "base_url": "https://example.com" })),
+        Some(json!({ "name": "stale-name" })),
         None,
     )
     .await;
@@ -1101,13 +990,24 @@ async fn provider_api_key_preflight_and_recheck_use_native_models_probe() {
             Some(json!({
                 "name": format!("provider-native-{index}"),
                 "kind": kind,
-                "base_url": prefixed_base_url,
             })),
             None,
         )
         .await;
         assert_eq!(created.status, StatusCode::CREATED, "{kind}");
-        let installed = install_key(app.clone(), &created, "provider-secret-key").await;
+        let id = body(&created)["id"].as_str().unwrap();
+        let installed = request(
+            app.clone(),
+            "PUT",
+            &format!("/admin/v1/upstreams/{id}/api-key"),
+            Some(json!({
+                "api_key_value": "provider-secret-key",
+                "base_url": prefixed_base_url,
+                "skip_preflight": true,
+            })),
+            Some(created.headers["etag"].to_str().unwrap()),
+        )
+        .await;
         assert_eq!(
             installed.status,
             StatusCode::OK,
@@ -1456,7 +1356,7 @@ async fn v1_upstreams_suite_part_1() {
     create_returns_201_with_body_and_location_header().await;
     create_with_invalid_name_returns_structured_bad_request().await;
     get_after_create_returns_etag_with_revision().await;
-    base_url_roundtrips_across_create_list_get_and_update_without_exposing_secret().await;
+    base_url_roundtrips_through_destination_and_credential_routes().await;
     list_paginates_with_x_total_count().await;
     update_with_correct_if_match_returns_200_and_bumps_revision().await;
     patch_flips_enabled_and_warmup_enabled_atomically().await;

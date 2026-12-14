@@ -212,7 +212,6 @@ async fn import_upstream_credential(
     let (upstream, wrote_spec) = if let Some(upstream) = existing {
         spec.retain(|field, value| match field.as_str() {
             "name"
-            | "base_url"
             | "location"
             | "express"
             | "api_version"
@@ -221,15 +220,16 @@ async fn import_upstream_credential(
             | "warmup_enabled"
             | "warmup_dialect_plugin"
             | "workspace_id" => !value.is_null(),
-            "clear_base_url" | "clear_workspace_id" => value.as_bool() != Some(false),
+            "clear_workspace_id" => value.as_bool() != Some(false),
+            "skip_preflight" => !value.is_null(),
             _ => false,
         });
         if spec.is_empty() {
             (upstream, false)
         } else {
-            if !oauth {
-                // The credential PUT checks the new key against the updated
-                // spec. Do not probe the old credential against the new host.
+            if matches!(credential.subresource, "api-key" | "google-credential") {
+                // The install checks the new credential against the saved spec
+                // and intended destination. Don't probe the previous pairing.
                 spec.insert("skip_preflight".to_owned(), Value::Bool(true));
             }
             let updated = api
@@ -309,6 +309,24 @@ fn split_credential(
     spec: &mut Map<String, Value>,
     create: bool,
 ) -> Result<Option<CredentialWrite>, AdminCliError> {
+    let base_url = spec.remove("base_url").filter(|value| !value.is_null());
+    if base_url.as_ref().is_some_and(|value| !value.is_string()) {
+        return Err(AdminCliError::InvalidInput("base_url must be a URL string"));
+    }
+    let clear_base_url = match spec.remove("clear_base_url") {
+        None | Some(Value::Null | Value::Bool(false)) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => {
+            return Err(AdminCliError::InvalidInput(
+                "clear_base_url must be a boolean",
+            ));
+        }
+    };
+    if base_url.is_some() && clear_base_url {
+        return Err(AdminCliError::InvalidInput(
+            "provide either base_url or clear_base_url, not both",
+        ));
+    }
     let tokens = spec.remove("oauth_tokens");
     let bundle = spec.remove("oauth_token_bundle");
     if tokens.is_some() && bundle.is_some() {
@@ -362,6 +380,7 @@ fn split_credential(
             move_field(spec, &mut body, "skip_preflight");
             "google-credential"
         }
+        (None, None, None) if base_url.is_some() || clear_base_url => "destination",
         (None, None, None) => return Ok(None),
         _ => {
             return Err(AdminCliError::InvalidInput(
@@ -369,6 +388,11 @@ fn split_credential(
             ));
         }
     };
+    if let Some(base_url) = base_url {
+        body.insert("base_url".to_owned(), base_url);
+    } else if clear_base_url {
+        body.insert("clear_base_url".to_owned(), Value::Bool(true));
+    }
     Ok(Some(CredentialWrite { subresource, body }))
 }
 

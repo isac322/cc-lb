@@ -442,11 +442,6 @@ export function useApiKeyConnect({
         upstream = await createUpstream.mutateAsync({
           name: name.trim(),
           kind,
-          ...(provider === 'anthropic'
-            ? { base_url: anthropicHost ? null : baseUrl.trim() }
-            : isDefaultEndpoint
-              ? {}
-              : { base_url: baseUrl.trim() }),
           ...((provider === 'openai' || provider === 'gemini') &&
           projectId.trim()
             ? { project_id: projectId.trim() }
@@ -459,6 +454,9 @@ export function useApiKeyConnect({
         spec_revision: upstream.spec_revision,
         body: {
           api_key_value: parsed.key,
+          ...(!opened && !isDefaultEndpoint
+            ? { base_url: baseUrl.trim() }
+            : {}),
           ...(provider === 'anthropic'
             ? workspace
               ? { workspace_id: workspace }
@@ -834,7 +832,7 @@ export function useApiKeyConnect({
           onOpenGuide={provider === 'anthropic' ? openGuide : undefined}
           busy={busy}
         />
-        {isReplace || createdShell.current ? null : (
+        {isReplace ? null : (
           <CustomEndpointDisclosure
             open={endpointOpen}
             value={baseUrl}

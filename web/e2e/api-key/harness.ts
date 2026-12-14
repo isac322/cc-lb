@@ -392,7 +392,6 @@ export const test = base.extend<Fixtures>({
       const res = await adminApi.request('POST', '/admin/v1/upstreams', {
         name: options.name ?? `e2e-${testInfo.testId.slice(0, 8)}-${n}`,
         kind: 'anthropic_api_key',
-        base_url: baseUrl,
       });
       if (res.status !== 201) {
         throw new Error(
@@ -405,6 +404,7 @@ export const test = base.extend<Fixtures>({
         `/admin/v1/upstreams/${upstream.id}/api-key`,
         {
           api_key_value: options.key,
+          base_url: baseUrl ?? undefined,
           workspace_id: options.workspaceId,
           skip_preflight: options.skipPreflight ?? false,
         },

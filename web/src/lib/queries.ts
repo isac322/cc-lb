@@ -76,11 +76,13 @@ import {
   triggerSubscriptionMetadataRefresh,
   type UpdateFederationIssuerInput,
   type UpdateFederationRuleInput,
+  type UpstreamDestinationRequest,
   type UpstreamKeyUsageResponse,
   type UpstreamOAuthStatusResponse,
   type UpstreamWorkspacesResponse,
   updateFederationIssuer,
   updateFederationRule,
+  updateUpstreamDestination,
   type VertexCredentialType,
 } from './api';
 
@@ -1174,7 +1176,6 @@ export function useCreditHistory(
 export interface CreateUpstreamRequest {
   name: string;
   kind: string;
-  base_url?: string | null;
   project_id?: string | null;
   location?: string | null;
   express?: boolean;
@@ -1213,15 +1214,12 @@ export function useDeleteUpstream() {
 }
 export interface UpdateUpstreamRequest {
   name?: string | null;
-  base_url?: string | null;
-  clear_base_url?: boolean;
   project_id?: string | null;
   location?: string | null;
   api_version?: 'v1' | 'v1beta1';
   /**
-   * Org-scoped API keys only; the server re-probes before persisting. Like
-   * `base_url`, `null` keeps the stored value: clearing needs
-   * `clear_workspace_id`.
+   * Org-scoped API keys only; the server re-probes before persisting.
+   * `null` keeps the stored value: clearing needs `clear_workspace_id`.
    */
   workspace_id?: string | null;
   clear_workspace_id?: boolean;
@@ -1273,16 +1271,39 @@ export function useUpdateUpstream({
       ),
     onSuccess: (_d, vars) => {
       qc.invalidateQueries({ queryKey: qk.upstreams });
-      // Key, workspace and endpoint edits change whose usage the card reads
-      // and which workspaces the key lists.
+      // Workspace and project edits change the usage read by the card.
       qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(vars.id) });
       qc.invalidateQueries({ queryKey: ['upstream-key-usage', vars.id] });
     },
   });
 }
 
+export function useUpdateUpstreamDestination() {
+  const qc = useQueryClient();
+  return useMutation({
+    meta: { inlineError: true },
+    mutationFn: ({
+      id,
+      body,
+      spec_revision,
+    }: {
+      id: string;
+      body: UpstreamDestinationRequest;
+      spec_revision: number;
+    }) => updateUpstreamDestination(id, spec_revision, body),
+    onSuccess: async (_response, { id }) => {
+      await Promise.all([
+        qc.invalidateQueries({ queryKey: qk.upstreams }),
+        qc.invalidateQueries({ queryKey: qk.upstreamWorkspaces(id) }),
+        qc.invalidateQueries({ queryKey: ['upstream-key-usage', id] }),
+      ]);
+    },
+  });
+}
+
 interface InstallUpstreamApiKeyRequest {
   api_key_value: string;
+  base_url?: string;
   workspace_id?: string;
   clear_workspace_id?: boolean;
   skip_preflight?: boolean;
@@ -1319,6 +1340,7 @@ export function useInstallUpstreamApiKey() {
 interface InstallUpstreamGoogleCredentialRequest {
   google_credential: string;
   vertex_credential_type: VertexCredentialType;
+  base_url?: string;
 }
 
 export function useInstallUpstreamGoogleCredential() {

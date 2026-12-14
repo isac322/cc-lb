@@ -40,7 +40,7 @@ macro_rules! route {
     };
 }
 
-const ORDINARY_ROUTES: [Route; 104] = [
+const ORDINARY_ROUTES: [Route; 105] = [
     route!(GET "/auth/session", RouteRule::Session),
     route!(GET "/audit" => "audit_logs:read"),
     route!(GET "/config/editor" => "config:read"),
@@ -77,6 +77,7 @@ const ORDINARY_ROUTES: [Route; 104] = [
     route!(PUT "/upstreams/{id}/api-key" => "upstream_credentials:update"),
     route!(PUT "/upstreams/{id}/google-credential" => "upstream_credentials:update"),
     route!(PUT "/upstreams/{id}/oauth-credential" => "upstream_credentials:update"),
+    route!(PUT "/upstreams/{id}/destination" => "upstream_credentials:update"),
     route!(POST "/upstreams/{id}/oauth/start" => "upstream_credentials:update"),
     route!(POST "/upstreams/{id}/oauth/complete" => "upstream_credentials:update"),
     route!(POST "/oauth/draft/start" => "upstream_credentials:update"),

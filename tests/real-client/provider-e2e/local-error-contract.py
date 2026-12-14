@@ -261,9 +261,10 @@ token_env = "CC_LB_ADMIN_TOKEN"
             raise AssertionError("cc-lb startup timed out")
         for provider in ("openai", "gemini"):
             value = self.admin("upstreams", {"name": "loopback-" + provider, "kind": provider + "_api_key",
-                                            "base_url": f"http://127.0.0.1:{self.server.server_port}", "warmup_enabled": False})
+                                            "warmup_enabled": False})
             self.admin(f"upstreams/{value['id']}/api-key",
-                       {"api_key_value": SYNTHETIC_KEY, "skip_preflight": True},
+                       {"api_key_value": SYNTHETIC_KEY, "skip_preflight": True,
+                        "base_url": f"http://127.0.0.1:{self.server.server_port}"},
                        method="PUT", if_match=f'W/"{value["spec_revision"]}"')
             self.upstreams[provider] = value["id"]
         principal = self.admin("principals", {"name": "local-error-contract", "kind": "machine", "allowed_models": [], "allowed_upstreams": list(self.upstreams.values()), "default_limits": []})

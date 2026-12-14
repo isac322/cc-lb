@@ -958,12 +958,17 @@ async function main() {
     const gemCreate = await adminCall(adminToken, 'POST', '/admin/v1/upstreams', {
       name: 'omp-local-gemini-oauth',
       kind: 'gemini_oauth',
-      base_url: 'https://daily-cloudcode-pa.googleapis.com',
       warmup_enabled: false,
     });
     if (gemCreate.status !== 201) throw new Error(`Create gemini_oauth failed: ${gemCreate.text}`);
     const geminiUpstreamId = gemCreate.json.id;
-    await installOAuthCredential(adminToken, geminiUpstreamId, gemCreate.headers.get('etag'), {
+    // Set the destination while no credential exists. The deliberate invalid
+    // seed must fail first on the proxy path, not in an install preflight.
+    const target = await adminCall(adminToken, 'PUT', `/admin/v1/upstreams/${geminiUpstreamId}/destination`, {
+      base_url: 'https://daily-cloudcode-pa.googleapis.com',
+    }, { 'If-Match': gemCreate.headers.get('etag') });
+    if (target.status !== 200) throw new Error(`Set Gemini destination failed: ${target.status}`);
+    await installOAuthCredential(adminToken, geminiUpstreamId, target.headers.get('etag'), {
       oauth_tokens: {
         access_token: 'invalid_initial_gemini_token_to_trigger_auto_reread',
         refresh_token: '',

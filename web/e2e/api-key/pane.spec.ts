@@ -136,16 +136,22 @@ test.describe('Access', () => {
 
     const row = access(page).getByTestId('upstream-endpoint-row');
     await expect(row).toContainText(fake.url);
+    const change = row.getByRole('button', { name: 'Change endpoint' });
+    await change.click();
     await expect(row).toContainText(
       'Requests and key checks go here instead of Anthropic.',
     );
-    const change = row.getByRole('button', { name: 'Change endpoint' });
-    await change.click();
     const field = row.getByLabel('Base URL');
     await expect(field).toBeFocused();
     const other = fake.url.replace('127.0.0.1', 'localhost');
     await field.fill(other);
+    const destination = page.waitForResponse(
+      (r) => r.request().method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
+    );
     await row.getByRole('button', { name: 'Save' }).click();
+    const saved = await destination;
+    expect(saved.status()).toBe(200);
+    expect(saved.request().headers()['if-match']).toBe(`W/"${upstream.spec_revision}"`);
 
     await expect.poll(() => toasts.texts()).toContain('Custom endpoint saved');
     await expect(row.getByRole('button', { name: 'Change endpoint' })).toBeFocused();
@@ -172,7 +178,7 @@ test.describe('Access', () => {
       spec_revision: upstream.spec_revision + 1,
     };
     await routeEnvelope(
-      new RegExp(`/admin/v1/upstreams/${upstream.id}$`),
+      new RegExp(`/admin/v1/upstreams/${upstream.id}/destination$`),
       200,
       cleared,
       'PUT',
@@ -182,14 +188,14 @@ test.describe('Access', () => {
     const row = access(page).getByTestId('upstream-endpoint-row');
     await row.getByRole('button', { name: 'Change endpoint' }).click();
     const put = page.waitForRequest(
-      (r) => r.method() === 'PUT' && r.url().endsWith(upstream.id),
+      (r) => r.method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
     );
     await row.getByRole('button', { name: 'Use default' }).click();
     expect((await put).postDataJSON()).toEqual({ clear_base_url: true });
     await expect.poll(() => toasts.texts()).toContain('Using the default endpoint');
 
     const undo = page.waitForRequest(
-      (r) => r.method() === 'PUT' && r.url().endsWith(upstream.id),
+      (r) => r.method() === 'PUT' && r.url().endsWith(`/${upstream.id}/destination`),
     );
     await page.getByRole('button', { name: 'Undo' }).click();
     expect((await undo).postDataJSON()).toEqual({ base_url: upstream.base_url });

@@ -650,12 +650,17 @@ test.describe('workspace step and Finish', () => {
     const created = await create;
     expect(created.status()).toBe(201);
     expect(created.request().postDataJSON()).not.toHaveProperty('api_key_value');
+    expect(created.request().postDataJSON()).not.toHaveProperty('base_url');
     const shell = await created.json();
+    expect(shell.base_url).toBeNull();
     const installed = await install;
     expect(installed.status()).toBe(200);
     expect(new URL(installed.url()).pathname).toBe(`/admin/v1/upstreams/${shell.id}/api-key`);
     expect(installed.request().headers()['if-match']).toBe(`W/"${shell.spec_revision}"`);
-    expect(installed.request().postDataJSON()).toMatchObject({ api_key_value: key });
+    expect(installed.request().postDataJSON()).toMatchObject({
+      api_key_value: key,
+      base_url: fake.url,
+    });
     await expect(dialog).toBeHidden();
     await expect(page).toHaveURL(/selectedId=/);
     await expect

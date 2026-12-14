@@ -397,10 +397,11 @@ def run(args):
             for provider in MODELS:
                 upstream = admin(opener, admin_base, token, "/admin/v1/upstreams", {
                     "name": f"sdk-loopback-{provider}", "kind": f"{provider}_api_key",
-                    "base_url": f"http://127.0.0.1:{fixture.server_port}", "warmup_enabled": False})
+                    "warmup_enabled": False})
                 admin(opener, admin_base, token, f"/admin/v1/upstreams/{upstream['id']}/api-key", {
                     "api_key_value": "sk-loopback-openai-fixture" if provider == "openai"
                                      else "AIza-loopback-gemini-fixture",
+                    "base_url": f"http://127.0.0.1:{fixture.server_port}",
                     "skip_preflight": True}, method="PUT", if_match=f'W/"{upstream["spec_revision"]}"')
                 upstreams[provider] = upstream["id"]
             for provider, model in MODELS.items():

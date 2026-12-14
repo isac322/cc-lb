@@ -42,6 +42,7 @@ vi.mock('../../lib/queries', async () => {
     ...actual,
     useRecheckApiKey: vi.fn(),
     useUpdateUpstream: vi.fn(),
+    useUpdateUpstreamDestination: vi.fn(),
     useUpstreamWorkspaces: vi.fn(),
   };
 });
@@ -116,6 +117,9 @@ beforeEach(() => {
     idleMutation({ mutate: recheckMutate }),
   );
   vi.mocked(queries.useUpdateUpstream).mockReturnValue(idleMutation());
+  vi.mocked(queries.useUpdateUpstreamDestination).mockReturnValue(
+    idleMutation(),
+  );
   vi.mocked(queries.useUpstreamWorkspaces).mockReturnValue(pendingQuery());
 });
 

@@ -228,12 +228,11 @@ impl ApiKeyHarness {
         }
     }
 
-    /// `POST /admin/v1/upstreams` without credentials; `base_url` defaults to the fake.
+    /// `POST /admin/v1/upstreams` without a credential or destination.
     pub async fn create_api_key_shell(&self, name: &str, extra: Value) -> HarnessResponse {
         let mut body = serde_json::json!({
             "name": name,
             "kind": "anthropic_api_key",
-            "base_url": self.fake_url.as_str(),
         });
         if let Value::Object(extra) = extra {
             body.as_object_mut()
@@ -251,18 +250,17 @@ impl ApiKeyHarness {
         mut options: Value,
     ) -> HarnessResponse {
         let key_fields = options.as_object_mut().expect("key options are an object");
-        let shell_fields = ["base_url", "kind"]
-            .into_iter()
-            .filter_map(|field| {
-                key_fields
-                    .remove(field)
-                    .map(|value| (field.to_owned(), value))
-            })
-            .collect();
+        let mut shell_fields = serde_json::Map::new();
+        if let Some(kind) = key_fields.remove("kind") {
+            shell_fields.insert("kind".to_owned(), kind);
+        }
         let shell = self
             .create_api_key_shell(name, Value::Object(shell_fields))
             .await;
         assert_eq!(shell.status, StatusCode::CREATED, "{}", shell.body);
+        key_fields
+            .entry("base_url")
+            .or_insert_with(|| Value::String(self.fake_url.to_string()));
         key_fields.insert("api_key_value".to_owned(), Value::String(key.to_owned()));
         self.put_api_key(shell.id(), &shell.etag(), options).await
     }
@@ -298,6 +296,16 @@ impl ApiKeyHarness {
         self.request(
             "PUT",
             &format!("{UPSTREAMS}/{id}"),
+            Some(body),
+            Some(if_match),
+        )
+        .await
+    }
+
+    pub async fn put_destination(&self, id: Uuid, if_match: &str, body: Value) -> HarnessResponse {
+        self.request(
+            "PUT",
+            &format!("{UPSTREAMS}/{id}/destination"),
             Some(body),
             Some(if_match),
         )

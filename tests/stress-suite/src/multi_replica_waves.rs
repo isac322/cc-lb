@@ -117,7 +117,7 @@ pub fn seed_runtime(ports: &[ReplicaPorts], fake_port: u16) -> Result<(), String
             ("Content-Type", "application/json"),
         ],
         &format!(
-            r#"{{"name":"stress-upstream","kind":"{}","base_url":"http://127.0.0.1:{fake_port}"}}"#,
+            r#"{{"name":"stress-upstream","kind":"{}"}}"#,
             ["anthropic", "_api_key"].concat()
         ),
     )?;
@@ -129,6 +129,7 @@ pub fn seed_runtime(ports: &[ReplicaPorts], fake_port: u16) -> Result<(), String
         ADMIN_TOKEN,
         &upstream,
         "sk-ant-stress",
+        fake_port,
     )?;
     let principal = request(
         address(ports[0].admin),

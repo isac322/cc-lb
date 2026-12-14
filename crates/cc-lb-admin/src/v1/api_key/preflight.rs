@@ -374,6 +374,30 @@ fn vertex_token_transport(state: &AdminState) -> std::sync::Arc<dyn TokenTranspo
     })
 }
 
+pub(in crate::v1) async fn vertex_api_key_preflight(
+    state: &AdminState,
+    config: &VertexUpstreamConfig,
+    base_url: Option<&Url>,
+    key: &NormalizedApiKey,
+) -> PreflightOutcome {
+    let default_origin;
+    let origin = match base_url {
+        Some(url) => url,
+        None => {
+            default_origin = vertex_default_origin(config);
+            &default_origin
+        }
+    };
+    let result = vertex_probe(state, origin, config, "x-goog-api-key", key.as_str()).await;
+    provider_outcome_with_hint(
+        key_hint(key.as_str()),
+        now_unix_secs(state),
+        UpstreamKind::VertexApiKey,
+        vertex_project_id(config),
+        result,
+    )
+}
+
 pub(crate) async fn vertex_credential_preflight(
     state: &AdminState,
     config: &VertexUpstreamConfig,
@@ -440,7 +464,6 @@ async fn vertex_preflight_with_transport(
             Ok::<Url, UpstreamError>(origin)
         })
         .transpose()?;
-    let base_url = custom.unwrap_or_else(|| vertex_default_origin(&config));
     match kind {
         UpstreamKind::VertexApiKey => {
             if body.google_credential.is_some() {
@@ -451,15 +474,7 @@ async fn vertex_preflight_with_transport(
             }
             let key = normalize_key_input(body.api_key_value.as_deref())?;
             gate_key(&key)?;
-            let result =
-                vertex_probe(state, &base_url, &config, "x-goog-api-key", key.as_str()).await;
-            Ok(provider_outcome_with_hint(
-                key_hint(key.as_str()),
-                now_unix_secs(state),
-                kind,
-                vertex_project_id(&config),
-                result,
-            ))
+            Ok(vertex_api_key_preflight(state, &config, custom.as_ref(), &key).await)
         }
         UpstreamKind::VertexCredential => {
             if body.api_key_value.is_some() {
@@ -480,6 +495,7 @@ async fn vertex_preflight_with_transport(
                     field: "google_credential".to_owned(),
                     reason: error.code().to_owned(),
                 })?;
+            let base_url = custom.unwrap_or_else(|| vertex_default_origin(&config));
             vertex_credential_outcome(state, &config, &base_url, &credential, transport()).await
         }
         _ => unreachable!(),

@@ -194,10 +194,10 @@ token_env = "CC_LB_ADMIN_TOKEN"
         record_resource(ledger, "process", str(process.pid), f"kill {process.pid}")
         eventually(lambda: admin(admin_port, "GET", "/admin/health"), "admin ready", 30)
         upstream = admin(admin_port, "POST", "/admin/v1/upstreams", {
-            "name": "sdk-openai", "kind": "openai_api_key",
-            "base_url": f"http://127.0.0.1:{provider.server_port}/"})
+            "name": "sdk-openai", "kind": "openai_api_key"})
         admin(admin_port, "PUT", f"/admin/v1/upstreams/{upstream['id']}/api-key",
-              {"api_key_value": PROVIDER_KEY, "skip_preflight": True},
+              {"api_key_value": PROVIDER_KEY, "skip_preflight": True,
+               "base_url": f"http://127.0.0.1:{provider.server_port}/"},
               if_match=f'W/"{upstream["spec_revision"]}"')
         principal = admin(admin_port, "POST", "/admin/v1/principals", {
             "name": "sdk-cache", "kind": "machine", "allowed_upstreams": [upstream["id"]]})

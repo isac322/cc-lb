@@ -848,7 +848,7 @@ export async function prepareSlice(opts) {
       ctx.recovered.upstreams = [...(ctx.recovered.upstreams ?? []), prior.id];
     } else {
       upstream = expectStatus(await admin(ctx, '/admin/v1/upstreams', 'POST', {
-        name: u.name, kind: cred.kind, base_url: baseUrl, warmup_enabled: false,
+        name: u.name, kind: cred.kind, warmup_enabled: false,
       }), [201], `create upstream ${u.name}`);
       await recordResource(ctx, {
         kind: 'qa_sqlite_row_upstream', id: `${upstream.id} (${u.name}) in ${ctx.storagePath}`,
@@ -857,7 +857,7 @@ export async function prepareSlice(opts) {
     }
     if (!prior || (!upstream.key_hint && !upstream.api_key_access)) {
       expectStatus(await admin(ctx, `/admin/v1/upstreams/${upstream.id}/api-key`, 'PUT', {
-        api_key_value: cred.apiKey, skip_preflight: true,
+        api_key_value: cred.apiKey, base_url: baseUrl, skip_preflight: true,
       }, { 'if-match': `W/"${upstream.spec_revision}"` }), [200], `install upstream key ${u.name}`);
     }
     ctx.upstreams.push({ id: upstream.id, name: u.name, provider: u.provider, kind: cred.kind, baseUrl, host: hostOf(baseUrl) });

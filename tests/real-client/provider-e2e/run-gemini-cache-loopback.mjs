@@ -238,6 +238,11 @@ function startProvider(port, listenerId) {
         'Managed client key leaked to provider',
       );
       check(!req.headers.authorization && !url.searchParams.has('key'), 'Unexpected auth transport at fake provider');
+      if (req.method === 'GET' && url.pathname === '/v1beta/models') {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ models: [{ name: 'models/gemini-2.5-flash' }] }));
+        return;
+      }
       if (req.method === 'POST' && url.pathname === CREATE) {
         check(plan, 'Unexpected unplanned create request');
         const current = plan;
@@ -416,10 +421,14 @@ async function setup(legacyAdmin) {
   clientKey = k.json.plaintext_key; // Memory only: never printed or written.
   const upstreams = {};
   for (const owner of ['A', 'B']) {
-    const credential = { api_key_value: providerKeys[owner], skip_preflight: true };
+    const credential = {
+      api_key_value: providerKeys[owner],
+      base_url: origin(PORT.provider),
+      skip_preflight: true,
+    };
     // The explicit historical modes seed a pre-RBAC binary before testing its behavior or upgrading it.
     const result = await admin('POST', '/admin/v1/upstreams', {
-      name: `loopback-${owner}`, kind: 'gemini_api_key', base_url: origin(PORT.provider),
+      name: `loopback-${owner}`, kind: 'gemini_api_key',
       warmup_enabled: false, ...(legacyAdmin ? credential : {}),
     });
     status(result, 201, `Create upstream ${owner}`);
@@ -680,7 +689,9 @@ async function newCases(ids) {
     },
     {
       label: 'Gemini base URL owner epoch mutation',
-      patch: { base_url: secondaryProviderOrigin, skip_preflight: true },
+      patch: { base_url: secondaryProviderOrigin },
+      write: { method: 'PUT', suffix: '/destination' },
+      probes: [['GET', '/v1beta/models'], ['POST', GENERATE], ['POST', COUNT]],
       listener: 'fake-provider-secondary',
       newName: 'cachedContents/epoch-after-base-url',
     },
@@ -699,7 +710,12 @@ async function newCases(ids) {
       const beforeMutation = journal.length;
       const updated = await writeUpstream(ids.A, mutation.patch, mutation.label, mutation.write);
       check(!updated.text.includes(providerKeys.C), `${mutation.label}: response exposed the rotated secret`);
-      noDispatch(beforeMutation, `${mutation.label} admin update`);
+      if (mutation.probes) {
+        const probes = journal.slice(beforeMutation).map(({ listener, owner, method, path }) => [listener, owner, method, path]);
+        assert.deepEqual(probes, mutation.probes.map(([method, path]) => [mutation.listener, 'C', method, path]));
+      } else {
+        noDispatch(beforeMutation, `${mutation.label} admin update`);
+      }
       if (mutation.projectId) {
         assert.equal(
           updated.json?.api_key_access?.project_id,

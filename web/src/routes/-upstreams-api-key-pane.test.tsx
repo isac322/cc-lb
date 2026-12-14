@@ -95,6 +95,7 @@ vi.mock('../lib/queries', async () => {
     useSubscriptionQuotaSeries: vi.fn(),
     useTriggerSubscriptionMetadataRefresh: vi.fn(),
     useUpdateUpstream: vi.fn(),
+    useUpdateUpstreamDestination: vi.fn(),
     useUpdateUpstreamWarmupSettings: vi.fn(),
     useUpstreamKeyUsage: vi.fn(),
     useUpstreamOAuthStatus: vi.fn(),
@@ -251,6 +252,9 @@ beforeEach(() => {
   Element.prototype.scrollIntoView = vi.fn();
   mockRecheck();
   vi.mocked(queries.useUpdateUpstream).mockReturnValue(idleMutation());
+  vi.mocked(queries.useUpdateUpstreamDestination).mockReturnValue(
+    idleMutation(),
+  );
   vi.mocked(queries.useUpstreamWorkspaces).mockReturnValue(pendingQuery());
   vi.mocked(queries.useDeleteUpstream).mockReturnValue(idleMutation());
   vi.mocked(queries.useUpdateUpstreamWarmupSettings).mockReturnValue(

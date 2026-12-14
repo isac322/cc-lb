@@ -418,10 +418,11 @@ token_env = "CC_LB_ADMIN_TOKEN"
                 return False
         self.until("server readiness", ready)
         seeded = self.admin("upstreams", {"name": "chat-terminal-loopback", "kind": "openai_api_key",
-            "base_url": f"http://127.0.0.1:{upstream.server_port}", "warmup_enabled": False})
+            "warmup_enabled": False})
         self.upstream_id = seeded["id"]
         self.admin(f"upstreams/{self.upstream_id}/api-key",
-            {"api_key_value": UPSTREAM_KEY, "skip_preflight": True},
+            {"api_key_value": UPSTREAM_KEY, "skip_preflight": True,
+             "base_url": f"http://127.0.0.1:{upstream.server_port}"},
             method="PUT", if_match=f'W/"{seeded["spec_revision"]}"')
         self.principal = self.admin("principals", {"name": "chat-terminal-loopback", "kind": "machine",
             "allowed_models": [MODEL], "allowed_upstreams": [self.upstream_id], "default_limits": []})["id"]

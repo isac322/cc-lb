@@ -1968,6 +1968,23 @@ export function completeOauthDraft(body: {
   return postJson('/admin/v1/oauth/draft/complete', body);
 }
 
+export type UpstreamDestinationRequest =
+  | { base_url: string; clear_base_url?: never }
+  | { clear_base_url: true; base_url?: never };
+
+export async function updateUpstreamDestination(
+  id: string,
+  revision: number,
+  body: UpstreamDestinationRequest,
+): Promise<Upstream> {
+  const response = await putJson<unknown, UpstreamDestinationRequest>(
+    `/admin/v1/upstreams/${id}/destination`,
+    body,
+    { ifMatch: revision },
+  );
+  return UpstreamSchema.parse(response);
+}
+
 export async function createUpstreamFromOauthDraft(body: {
   state_token: string;
   name: string;

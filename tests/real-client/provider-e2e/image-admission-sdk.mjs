@@ -340,10 +340,11 @@ async function main() {
   const upstreams = {};
   for (const providerName of ['openai', 'gemini']) {
     const upstream = await admin('/admin/v1/upstreams', {
-      name: `image-${providerName}`, kind: `${providerName}_api_key`, base_url: provider.url, warmup_enabled: false,
+      name: `image-${providerName}`, kind: `${providerName}_api_key`, warmup_enabled: false,
     });
     await admin(`/admin/v1/upstreams/${upstream.id}/api-key`, {
       api_key_value: providerName === 'openai' ? 'sk-loopback-image-fixture' : 'AIza-loopback-image-fixture',
+      base_url: provider.url,
       skip_preflight: true,
     }, { method: 'PUT', ifMatch: `W/"${upstream.spec_revision}"` });
     upstreams[providerName] = upstream.id;

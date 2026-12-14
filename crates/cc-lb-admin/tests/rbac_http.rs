@@ -214,6 +214,11 @@ fn has(value: &Value, permission: &str) -> bool {
 
 #[tokio::test]
 async fn oauth_import_requires_the_credential_grant_in_enforce() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
     let fixture = RbacTest::new().await;
     let manager = fixture.manager().await;
     let spec_writer = fixture.human("spec-writer");
@@ -260,7 +265,8 @@ async fn oauth_import_requires_the_credential_grant_in_enforce() {
     assert_eq!(status, StatusCode::CREATED, "{shell}");
     let uri = format!("/admin/v1/upstreams/{}", text(&shell, "id"));
     let revision = Some(num(&shell, "spec_revision"));
-    let body = json!({
+    let provider = MockServer::start().await;
+    let mut body = json!({
         "oauth_tokens": {
             "access_token": "fixture-oauth-access",
             "expires_at_unix_secs": 4_000_000_000u64,
@@ -279,6 +285,7 @@ async fn oauth_import_requires_the_credential_grant_in_enforce() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
 
     let route = format!("{uri}/oauth-credential");
+    body["base_url"] = json!(provider.uri());
     let (status, _, error) = fixture
         .request(
             Some(&spec_writer),
@@ -289,6 +296,44 @@ async fn oauth_import_requires_the_credential_grant_in_enforce() {
         )
         .await;
     assert_eq!(status, StatusCode::FORBIDDEN, "{error}");
+    assert!(provider.received_requests().await.unwrap().is_empty());
+
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .and(header("authorization", "Bearer fixture-oauth-access"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&provider)
+        .await;
+    let (status, _, _) = fixture
+        .request(
+            Some(&credential_writer),
+            "PUT",
+            &route,
+            revision,
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    let (status, _, unchanged) = fixture.request(None, "GET", &uri, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(unchanged["base_url"].is_null());
+    assert_eq!(unchanged["spec_revision"], shell["spec_revision"]);
+    let (_, _, oauth_status) = fixture
+        .request(None, "GET", &format!("{uri}/oauth/status"), None, None)
+        .await;
+    assert_eq!(oauth_status["has_credentials"], false);
+
+    let next = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/codex/models"))
+        .and(header("authorization", "Bearer fixture-oauth-access"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"models": []})))
+        .expect(1)
+        .mount(&next)
+        .await;
+    let custom = format!("{}/codex", next.uri());
+    body["base_url"] = json!(custom);
     let (status, _, imported) = fixture
         .request(
             Some(&credential_writer),
@@ -300,6 +345,143 @@ async fn oauth_import_requires_the_credential_grant_in_enforce() {
         .await;
     assert_eq!(status, StatusCode::OK, "{imported}");
     assert_eq!(imported["id"], shell["id"]);
+    assert_eq!(imported["base_url"], custom);
+}
+
+#[tokio::test]
+async fn only_credential_writers_can_change_the_upstream_destination_in_enforce() {
+    use wiremock::{
+        Mock, MockServer, ResponseTemplate,
+        matchers::{header, method, path},
+    };
+
+    let fixture = RbacTest::new().await;
+    let manager = fixture.manager().await;
+    let spec_writer = fixture.human("destination-spec-writer");
+    let credential_writer = fixture.human("destination-credential-writer");
+    for (token, role, permissions) in [
+        (
+            &spec_writer,
+            "destination-spec",
+            &["upstreams:create", "upstreams:update"][..],
+        ),
+        (
+            &credential_writer,
+            "destination-credential",
+            &["upstream_credentials:update"][..],
+        ),
+    ] {
+        let role = fixture.create(None, role, permissions).await;
+        fixture
+            .assign(&fixture.session(Some(token)).await, &role, false)
+            .await;
+    }
+    fixture.enter_enforce(&manager).await;
+
+    let next = MockServer::start().await;
+    let original = MockServer::start().await;
+    let (status, _, denied) = fixture
+        .request(
+            Some(&spec_writer),
+            "POST",
+            "/admin/v1/upstreams",
+            None,
+            Some(json!({
+                "name": "destination-shell",
+                "kind": "anthropic_api_key",
+                "base_url": next.uri(),
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+    assert_eq!(denied["field"], "base_url");
+    assert!(text(&denied, "reason").contains("/destination"));
+
+    let (status, _, shell) = fixture
+        .request(
+            Some(&spec_writer),
+            "POST",
+            "/admin/v1/upstreams",
+            None,
+            Some(json!({"name": "destination-shell", "kind": "anthropic_api_key"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{shell}");
+    assert!(shell["base_url"].is_null());
+    let uri = format!("/admin/v1/upstreams/{}", text(&shell, "id"));
+    let (status, _, installed) = fixture
+        .request(
+            Some(&credential_writer),
+            "PUT",
+            &format!("{uri}/api-key"),
+            Some(num(&shell, "spec_revision")),
+            Some(json!({
+                "api_key_value": "sk-ant-api03-qa-destination-fixture",
+                "base_url": original.uri(),
+                "skip_preflight": true,
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{installed}");
+    let revision = num(&installed, "spec_revision");
+    let destination = format!("{uri}/destination");
+    let set_base = json!({"base_url": next.uri()});
+    for (verb, body, field) in [
+        ("PUT", set_base.clone(), "base_url"),
+        ("PATCH", set_base.clone(), "base_url"),
+        ("PATCH", json!({"base_url": null}), "base_url"),
+        ("PATCH", json!({"clear_base_url": true}), "clear_base_url"),
+    ] {
+        let (status, _, denied) = fixture
+            .request(Some(&spec_writer), verb, &uri, Some(revision), Some(body))
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{denied}");
+        assert_eq!(denied["field"], field);
+        assert!(text(&denied, "reason").contains("/destination"));
+    }
+    let (status, _, _) = fixture
+        .request(
+            Some(&spec_writer),
+            "PUT",
+            &destination,
+            Some(revision),
+            Some(set_base.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(next.received_requests().await.unwrap().is_empty());
+
+    Mock::given(method("GET"))
+        .and(path("/v1/models"))
+        .and(header("x-api-key", "sk-ant-api03-qa-destination-fixture"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "data": [{"id": "claude-destination-test"}]
+        })))
+        .expect(1)
+        .mount(&next)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages/count_tokens"))
+        .and(header("x-api-key", "sk-ant-api03-qa-destination-fixture"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"input_tokens": 1})))
+        .expect(1)
+        .mount(&next)
+        .await;
+    let (status, headers, updated) = fixture
+        .request(
+            Some(&credential_writer),
+            "PUT",
+            &destination,
+            Some(revision),
+            Some(set_base),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{updated}");
+    assert_eq!(updated["base_url"], format!("{}/", next.uri()));
+    assert_eq!(updated["spec_revision"], revision + 1);
+    assert_eq!(updated["api_key_access"]["verified"], true);
+    assert_eq!(headers[header::ETAG], format!("W/\"{}\"", revision + 1));
+    assert!(original.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

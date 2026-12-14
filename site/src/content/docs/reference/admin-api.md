@@ -13,7 +13,7 @@ The [consistency contract](/docs/reference/source/consistency-contract/) lists w
 | Resource | Common endpoints |
 | --- | --- |
 | Upstreams | `POST /admin/v1/upstreams`, `GET /admin/v1/upstreams`, `PUT /admin/v1/upstreams/{id}`, `DELETE /admin/v1/upstreams/{id}` |
-| Upstream credentials | `PUT /admin/v1/upstreams/{id}/api-key`, `PUT /admin/v1/upstreams/{id}/google-credential`, `PUT /admin/v1/upstreams/{id}/oauth-credential` |
+| Upstream credentials | `PUT /admin/v1/upstreams/{id}/api-key`, `PUT /admin/v1/upstreams/{id}/google-credential`, `PUT /admin/v1/upstreams/{id}/oauth-credential`, `PUT /admin/v1/upstreams/{id}/destination` |
 | Principals | `POST /admin/v1/principals`, `GET /admin/v1/principals`, `PATCH /admin/v1/principals/{id}`, `PUT /admin/v1/principals/{id}/cache-keepalive` |
 | Keys | `POST /admin/v1/principals/{id}/keys`, revoke through the key lifecycle endpoint |
 | Plugins | `GET /admin/v1/plugins/registry`, `POST /admin/v1/plugins/wasm` |
@@ -26,6 +26,14 @@ Create upstreams without credentials. Install or replace an API key with
 JSON body containing `api_key_value`. The writer accepts `skip_preflight` and,
 for Anthropic, `workspace_id` or `clear_workspace_id`. It returns the updated
 upstream with a new `ETag`, not the key.
+
+All three credential writers accept optional `base_url` or `clear_base_url: true`
+to change the destination in the same write. Without a replacement credential,
+use `PUT /admin/v1/upstreams/{id}/destination` with the current `ETag` in
+`If-Match`. Send `{"base_url":"https://gateway.example.com"}` or
+`{"clear_base_url":true}` to restore the provider default. These routes map
+to `upstream_credentials:update`. Ordinary upstream create and update reject
+both destination fields.
 
 Principal create and PATCH reject `cache_keepalive`. To set or clear it, send
 the `cache_keepalive` object or `null` to

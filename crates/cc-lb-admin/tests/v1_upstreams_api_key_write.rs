@@ -260,9 +260,7 @@ async fn gate_06_gate_on_replace() {
 async fn gate_07_gate_on_custom_host() {
     let harness = harness().await;
     let base_url = custom_host(&harness);
-    let shell = harness
-        .create_api_key_shell("custom-gate", json!({"base_url": base_url}))
-        .await;
+    let shell = harness.create_api_key_shell("custom-gate", json!({})).await;
     assert_eq!(shell.status, StatusCode::CREATED);
     for (key, code) in [(ADM, "key_admin"), (OAT, "key_oat")] {
         let preflight = harness.preflight(key, json!({"base_url": base_url})).await;
@@ -271,7 +269,11 @@ async fn gate_07_gate_on_custom_host() {
         assert_eq!(codes(&preflight), vec![code.to_owned()]);
 
         let rejected = harness
-            .put_api_key(shell.id(), &shell.etag(), json!({"api_key_value": key}))
+            .put_api_key(
+                shell.id(),
+                &shell.etag(),
+                json!({"api_key_value": key, "base_url": base_url}),
+            )
             .await;
         assert_remediation(&rejected, StatusCode::BAD_REQUEST, code);
     }
@@ -386,7 +388,7 @@ async fn ws_06_malformed_workspace_id_is_never_sent() {
         .put_api_key(
             shell.id(),
             &shell.etag(),
-            json!({"api_key_value": ORG, "workspace_id": "wrkspc_P"}),
+            json!({"api_key_value": ORG, "workspace_id": "wrkspc_P", "base_url": harness.fake_url}),
         )
         .await;
     assert_eq!(installed.status, StatusCode::OK, "{}", installed.body);
@@ -433,7 +435,7 @@ async fn ws_08_bound_key_with_supplied_workspace() {
         .put_api_key(
             shell.id(),
             &shell.etag(),
-            json!({"api_key_value": BND, "workspace_id": "wrkspc_P"}),
+            json!({"api_key_value": BND, "workspace_id": "wrkspc_P", "base_url": harness.fake_url}),
         )
         .await;
     assert_flat(&install, StatusCode::BAD_REQUEST, "invalid_input");
@@ -478,14 +480,14 @@ async fn org_15_base_url_scheme_validation() {
             )
             .await;
         let api_key_put = harness
-            .put(
+            .put_destination(
                 api_key_id,
                 &etag(&harness, api_key_id).await,
                 json!({"base_url": bad}),
             )
             .await;
         let oauth_put = harness
-            .put(
+            .put_destination(
                 oauth_id,
                 &etag(&harness, oauth_id).await,
                 json!({"base_url": bad}),
@@ -534,7 +536,11 @@ async fn pf_02_key_handling_responses_are_never_cached() {
     assert_eq!(shell.status, StatusCode::CREATED, "{}", shell.body);
     let id = shell.id();
     let installed = harness
-        .put_api_key(id, &shell.etag(), json!({"api_key_value": PLAIN}))
+        .put_api_key(
+            id,
+            &shell.etag(),
+            json!({"api_key_value": PLAIN, "base_url": harness.fake_url}),
+        )
         .await;
     assert_eq!(installed.status, StatusCode::OK, "{}", installed.body);
     let replaced = harness
@@ -627,7 +633,11 @@ async fn crt_01_server_reprobes_and_rejects() {
     assert_eq!(harness.outbound_count(), 0);
     let before = harness.record(shell.id()).await;
     let response = harness
-        .put_api_key(shell.id(), &shell.etag(), json!({"api_key_value": BAD}))
+        .put_api_key(
+            shell.id(),
+            &shell.etag(),
+            json!({"api_key_value": BAD, "base_url": harness.fake_url}),
+        )
         .await;
     assert_remediation(&response, StatusCode::BAD_REQUEST, "key_invalid");
     assert_keyless_shell(&harness, shell.id()).await;
@@ -689,7 +699,11 @@ async fn crt_04_org_key_without_workspace() {
     let shell = harness.create_api_key_shell("org", json!({})).await;
     assert_eq!(shell.status, StatusCode::CREATED);
     let response = harness
-        .put_api_key(shell.id(), &shell.etag(), json!({"api_key_value": ORG}))
+        .put_api_key(
+            shell.id(),
+            &shell.etag(),
+            json!({"api_key_value": ORG, "base_url": harness.fake_url}),
+        )
         .await;
     assert_remediation(&response, StatusCode::BAD_REQUEST, "workspace_required");
     assert_keyless_shell(&harness, shell.id()).await;
@@ -709,7 +723,7 @@ async fn crt_05_workspace_not_found_or_malformed() {
             .put_api_key(
                 shell.id(),
                 &shell.etag(),
-                json!({"api_key_value": ORG, "workspace_id": workspace}),
+                json!({"api_key_value": ORG, "workspace_id": workspace, "base_url": harness.fake_url}),
             )
             .await;
         assert_remediation(&response, StatusCode::BAD_REQUEST, code);
@@ -724,7 +738,11 @@ async fn crt_06_forbidden_key_save_anyway() {
     let shell = harness.create_api_key_shell("frb", json!({})).await;
     assert_eq!(shell.status, StatusCode::CREATED);
     let first = harness
-        .put_api_key(shell.id(), &shell.etag(), json!({"api_key_value": FRB}))
+        .put_api_key(
+            shell.id(),
+            &shell.etag(),
+            json!({"api_key_value": FRB, "base_url": harness.fake_url}),
+        )
         .await;
     assert_remediation(&first, StatusCode::BAD_REQUEST, "key_forbidden");
     assert_keyless_shell(&harness, shell.id()).await;
@@ -733,7 +751,7 @@ async fn crt_06_forbidden_key_save_anyway() {
         .put_api_key(
             shell.id(),
             &shell.etag(),
-            json!({"api_key_value": FRB, "skip_preflight": true}),
+            json!({"api_key_value": FRB, "skip_preflight": true, "base_url": harness.fake_url}),
         )
         .await;
     assert_eq!(second.status, StatusCode::OK, "{}", second.body);
@@ -745,19 +763,18 @@ async fn crt_06_forbidden_key_save_anyway() {
 async fn crt_07_unreachable_then_save_without_checking() {
     let harness = harness().await;
     let down = closed_port_url().await;
-    let down_shell = harness
-        .create_api_key_shell("down", json!({"base_url": down}))
-        .await;
+    let down_shell = harness.create_api_key_shell("down", json!({})).await;
     assert_eq!(down_shell.status, StatusCode::CREATED);
     let refused = harness
         .put_api_key(
             down_shell.id(),
             &down_shell.etag(),
-            json!({"api_key_value": PLAIN}),
+            json!({"api_key_value": PLAIN, "base_url": down}),
         )
         .await;
     assert_remediation(&refused, StatusCode::BAD_GATEWAY, "probe_unreachable");
     assert_keyless_shell(&harness, down_shell.id()).await;
+    assert!(harness.record(down_shell.id()).await.base_url.is_none());
 
     let error_shell = harness.create_api_key_shell("error", json!({})).await;
     assert_eq!(error_shell.status, StatusCode::CREATED);
@@ -765,7 +782,7 @@ async fn crt_07_unreachable_then_save_without_checking() {
         .put_api_key(
             error_shell.id(),
             &error_shell.etag(),
-            json!({"api_key_value": DWN}),
+            json!({"api_key_value": DWN, "base_url": harness.fake_url}),
         )
         .await;
     assert_remediation(&server_error, StatusCode::BAD_GATEWAY, "probe_unreachable");
@@ -775,7 +792,7 @@ async fn crt_07_unreachable_then_save_without_checking() {
         .put_api_key(
             down_shell.id(),
             &down_shell.etag(),
-            json!({"api_key_value": PLAIN, "skip_preflight": true, "workspace_id": "wrkspc_P"}),
+            json!({"api_key_value": PLAIN, "skip_preflight": true, "workspace_id": "wrkspc_P", "base_url": down}),
         )
         .await;
     assert_eq!(saved.status, StatusCode::OK, "{}", saved.body);
@@ -893,7 +910,7 @@ async fn crt_09_ciphertext_is_bound_to_upstream_id() {
         .expect("swap b");
     for id in [a, b] {
         let response = harness
-            .put(
+            .put_destination(
                 id,
                 &etag(&harness, id).await,
                 json!({"base_url": custom_host(&harness)}),
@@ -924,7 +941,7 @@ async fn upd_legacy_stored_key_outside_input_rules_is_reused() {
             .id;
 
         let host = harness
-            .put(
+            .put_destination(
                 id,
                 &etag(&harness, id).await,
                 json!({"base_url": custom_host(&harness)}),
@@ -1036,7 +1053,7 @@ async fn unclassified_key_on_custom_host_keeps_workspace() {
     );
 
     let rehosted = harness
-        .put(
+        .put_destination(
             id,
             &etag(&harness, id).await,
             json!({"base_url": closed_port_url().await}),
@@ -1080,6 +1097,10 @@ async fn upd_01_if_match_is_checked_before_any_probe() {
         (
             format!("{UPSTREAMS}/{id}/api-key"),
             json!({"api_key_value": ORG, "workspace_id": "wrkspc_S"}),
+        ),
+        (
+            format!("{UPSTREAMS}/{id}/destination"),
+            json!({"base_url": custom_host(&harness)}),
         ),
     ] {
         let missing = harness.request("PUT", &uri, Some(body.clone()), None).await;
@@ -1200,7 +1221,7 @@ async fn upd_07_base_url_set_and_return_reprobes() {
     harness.recorder.clear();
 
     let away = harness
-        .put(
+        .put_destination(
             id,
             &etag(&harness, id).await,
             json!({"base_url": custom_host(&harness)}),
@@ -1236,7 +1257,7 @@ async fn upd_07_base_url_set_and_return_reprobes() {
     );
 
     let back = harness
-        .put(
+        .put_destination(
             id,
             &etag(&harness, id).await,
             json!({"base_url": harness.fake_url.as_str()}),
@@ -1252,7 +1273,7 @@ async fn upd_07_base_url_set_and_return_reprobes() {
     // A rejecting probe never fails a host-only PUT (D-Z8).
     let down = closed_port_url().await;
     let unreachable = harness
-        .put(id, &etag(&harness, id).await, json!({"base_url": down}))
+        .put_destination(id, &etag(&harness, id).await, json!({"base_url": down}))
         .await;
     assert_eq!(unreachable.status, StatusCode::OK, "{}", unreachable.body);
     assert_eq!(unreachable.body["api_key_access"]["verified"], false);
@@ -1449,7 +1470,7 @@ async fn sec_04_provider_echo_is_scrubbed_and_capped() {
     let preflight = harness.preflight(CANARY, json!({})).await;
     assert_no_key_material(&preflight.body.to_string(), CANARY);
     let put = harness
-        .put(
+        .put_destination(
             id,
             &etag(&harness, id).await,
             json!({"base_url": custom_host(&harness)}),
@@ -1666,18 +1687,25 @@ async fn auth_07_audit_rows_name_identity_action_and_facts() {
         json!({"workspace_id": "wrkspc_P"}),
     )
     .await;
-    let host = custom_host(&harness);
     let updated = harness
         .put(
             id,
             &etag(&harness, id).await,
-            json!({"workspace_id": "wrkspc_S", "base_url": host}),
+            json!({"workspace_id": "wrkspc_S"}),
         )
         .await;
     assert_eq!(updated.status, StatusCode::OK, "{}", updated.body);
+    let destination = harness
+        .put_destination(
+            id,
+            &updated.etag(),
+            json!({"base_url": custom_host(&harness)}),
+        )
+        .await;
+    assert_eq!(destination.status, StatusCode::OK, "{}", destination.body);
 
     let rows = harness.audit_rows().await;
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 5);
     let hint = "sk-ant-api03-...OOOO";
     let preflight = rows.iter().find(|row| row.route == PREFLIGHT);
     let shell = rows
@@ -1696,7 +1724,9 @@ async fn auth_07_audit_rows_name_identity_action_and_facts() {
     let install_route = format!("{update_route}/api-key");
     let install = rows.iter().find(|row| row.route == install_route);
     let update = rows.iter().find(|row| row.route == update_route);
-    for row in [preflight, install, update] {
+    let destination_route = format!("{update_route}/destination");
+    let destination = rows.iter().find(|row| row.route == destination_route);
+    for row in [preflight, install, update, destination] {
         let row = row.expect("audit row exists");
         assert!(row.actor.is_some());
         let action = row.admin_action.clone().unwrap_or_default();
@@ -1717,16 +1747,25 @@ async fn auth_07_audit_rows_name_identity_action_and_facts() {
         update_action.contains(&format!("id={id}")),
         "{update_action}"
     );
-    assert!(update_action.contains("base_url"), "{update_action}");
     assert!(update_action.contains("workspace_id"), "{update_action}");
-    let port = harness.fake_url.port().unwrap_or_default();
+    assert!(!update_action.contains("base_url"), "{update_action}");
+    let destination_action = destination.unwrap().admin_action.as_deref().unwrap();
     assert!(
-        update_action.contains(&format!("old_host=http://127.0.0.1:{port}")),
-        "{update_action}"
+        destination_action.contains("base_url"),
+        "{destination_action}"
     );
     assert!(
-        update_action.contains(&format!("new_host=http://localhost:{port}")),
-        "{update_action}"
+        !destination_action.contains("workspace_id"),
+        "{destination_action}"
+    );
+    let port = harness.fake_url.port().unwrap_or_default();
+    assert!(
+        destination_action.contains(&format!("old_host=http://127.0.0.1:{port}")),
+        "{destination_action}"
+    );
+    assert!(
+        destination_action.contains(&format!("new_host=http://localhost:{port}")),
+        "{destination_action}"
     );
 }
 
@@ -1963,7 +2002,7 @@ async fn host_change_rechecks_stored_provider_key() {
     )
     .await;
     let response = harness
-        .put(
+        .put_destination(
             id,
             &etag(&harness, id).await,
             json!({"base_url": custom_host(&harness)}),

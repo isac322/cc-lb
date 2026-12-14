@@ -59,14 +59,12 @@ async fn request(
         headers,
     )
 }
-async fn create_key_shell(app: &Router, name: &str, base_url: Option<&str>) -> Value {
+async fn create_key_shell(app: &Router, name: &str) -> Value {
     let (status, shell, _) = request(
         app,
         "POST",
         "/admin/v1/upstreams",
-        Some(
-            json!({"name": name, "kind": "vertex_api_key", "express": true, "base_url": base_url}),
-        ),
+        Some(json!({"name": name, "kind": "vertex_api_key", "express": true})),
         None,
     )
     .await;
@@ -221,7 +219,7 @@ async fn qa_adm_2_vertex_invalid_combinations_do_not_persist() {
 #[tokio::test]
 async fn qa_adm_3_list_and_get_never_decrypt_credentials() {
     let harness = spawn_api_key_harness().await;
-    let shell = create_key_shell(&harness.app, "qa-adm-3", None).await;
+    let shell = create_key_shell(&harness.app, "qa-adm-3").await;
     let (status, created, _) = install_key(&harness.app, &shell, "AIza-qa-adm-3", true).await;
     assert_eq!(status, StatusCode::OK);
     let id = created["id"].as_str().unwrap();
@@ -241,9 +239,9 @@ async fn qa_adm_3_list_and_get_never_decrypt_credentials() {
 }
 
 #[tokio::test]
-async fn qa_adm_4_update_without_replacement_rechecks_and_skip_is_honored() {
+async fn qa_adm_4_destination_change_rechecks_the_stored_key() {
     let harness = spawn_api_key_harness().await;
-    let shell = create_key_shell(&harness.app, "qa-adm-4", None).await;
+    let shell = create_key_shell(&harness.app, "qa-adm-4").await;
     let (status, created, _) = install_key(&harness.app, &shell, "AIza-qa-adm-4", true).await;
     assert_eq!(status, StatusCode::OK, "{created}");
     let expected_revision = created["spec_revision"].as_u64().unwrap() + 1;
@@ -261,14 +259,15 @@ async fn qa_adm_4_update_without_replacement_rechecks_and_skip_is_honored() {
     let probe_url = success_probe_server().await;
     let (status, updated, _) = request(
         &harness.app,
-        "PATCH",
-        &format!("/admin/v1/upstreams/{id}"),
-        Some(json!({"base_url":probe_url,"skip_preflight":true})),
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/destination"),
+        Some(json!({"base_url":probe_url})),
         Some(&etag),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{updated}");
     assert_eq!(updated["base_url"], probe_url);
+    assert_eq!(updated["api_key_access"]["verified"], true);
     assert_eq!(updated["spec_revision"], expected_revision);
     let (status, persisted, _) = request(
         &harness.app,
@@ -286,7 +285,7 @@ async fn qa_adm_4_update_without_replacement_rechecks_and_skip_is_honored() {
 #[tokio::test]
 async fn qa_adm_7_vertex_api_key_update_rejects_credential_json() {
     let harness = spawn_api_key_harness().await;
-    let shell = create_key_shell(&harness.app, "qa-adm-7", None).await;
+    let shell = create_key_shell(&harness.app, "qa-adm-7").await;
     let (status, value, _) = install_key(
         &harness.app,
         &shell,
@@ -565,7 +564,7 @@ async fn google_credential_put_installs_and_switches_types_with_matching_json() 
 #[tokio::test]
 async fn qa_adm_vertex_api_key_replacement_skip_preflight_updates_access_and_hint() {
     let harness = spawn_api_key_harness().await;
-    let shell = create_key_shell(&harness.app, "qa-adm-api-key-replacement", None).await;
+    let shell = create_key_shell(&harness.app, "qa-adm-api-key-replacement").await;
     let (status, created, _) =
         install_key(&harness.app, &shell, "AIza-old-vertex-key-1234", true).await;
     assert_eq!(status, StatusCode::OK, "{created}");
@@ -579,7 +578,7 @@ async fn qa_adm_vertex_api_key_replacement_skip_preflight_updates_access_and_hin
 #[tokio::test]
 async fn qa_adm_6_workspace_and_access_routes_are_allowlisted() {
     let harness = spawn_api_key_harness().await;
-    let created = create_key_shell(&harness.app, "qa-adm-6", None).await;
+    let created = create_key_shell(&harness.app, "qa-adm-6").await;
     let id = created["id"].as_str().unwrap();
     let (workspaces, _, _) = request(
         &harness.app,
@@ -659,9 +658,16 @@ async fn qa_err_4_vertex_preflight_maps_provider_statuses() {
         }
     }
     status.store(400, Ordering::Relaxed);
-    let shell = create_key_shell(&harness.app, "qa-err-4-unverified-create", Some(&base)).await;
-    let (status, installed, _) =
-        install_key(&harness.app, &shell, "AIza-qa-err-4-create", false).await;
+    let shell = create_key_shell(&harness.app, "qa-err-4-unverified-create").await;
+    let id = shell["id"].as_str().unwrap();
+    let (status, installed, _) = request(
+        &harness.app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/api-key"),
+        Some(json!({"api_key_value": "AIza-qa-err-4-create", "base_url": base})),
+        Some("1"),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{installed}");
     assert_eq!(installed["api_key_access"]["verified"], false);
 }
@@ -707,14 +713,24 @@ async fn qa_err_4_vertex_preflight_sends_count_tokens_only() {
             "kind": "vertex_api_key",
             "project_id": "project-qa-err-4",
             "location": "us-central1",
-            "base_url": format!("http://{address}/"),
         })),
         None,
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{shell}");
-    let (status, installed, _) =
-        install_key(&harness.app, &shell, "AIza-qa-err-4-count-only", false).await;
+    let id = shell["id"].as_str().unwrap();
+    let (status, installed, _) = request(
+        &harness.app,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/api-key"),
+        Some(json!({
+            "api_key_value": "AIza-qa-err-4-count-only",
+            "base_url": format!("http://{address}/ignored"),
+        })),
+        Some("1"),
+    )
+    .await;
+    assert_eq!(installed["base_url"], format!("http://{address}/"));
     assert_eq!(status, StatusCode::OK, "{installed}");
     assert_eq!(
         *seen.0.lock().unwrap(),
@@ -731,12 +747,17 @@ async fn qa_adm_vertex_unreachable_key_install_uses_probe_remediation() {
     let address = listener.local_addr().unwrap();
     drop(listener);
     let base = format!("http://{address}/");
-    let shell = create_key_shell(&harness.app, "qa-adm-vertex-unreachable", Some(&base)).await;
-    let (status, value, _) = install_key(
+    let shell = create_key_shell(&harness.app, "qa-adm-vertex-unreachable").await;
+    let id = shell["id"].as_str().unwrap();
+    let (status, value, _) = request(
         &harness.app,
-        &shell,
-        "AIza-qa-adm-vertex-unreachable",
-        false,
+        "PUT",
+        &format!("/admin/v1/upstreams/{id}/api-key"),
+        Some(json!({
+            "api_key_value": "AIza-qa-adm-vertex-unreachable",
+            "base_url": base,
+        })),
+        Some("1"),
     )
     .await;
     assert_eq!(status, StatusCode::BAD_GATEWAY, "{value}");
