@@ -2036,7 +2036,6 @@ describe('/upstreams mutation pending UX', () => {
     expect(create).toHaveBeenCalledWith({
       name: 'api-key-primary',
       kind: 'anthropic_api_key',
-      base_url: null,
     });
     expect(install).not.toHaveBeenCalled();
 
