@@ -233,6 +233,7 @@ impl Reconciler {
             && (!is_fast_retry || self.transient_retry_attempts_for(hash).is_some());
         if !hash_changed && !retry_transient {
             self.hydrate_upstream_rate_limit_cache().await;
+            self.hydrate_codex_model_catalog_cache().await;
             metrics::counter!("cclb_reconcile_total", "outcome" => "unchanged").increment(1);
             return Ok(());
         }
@@ -256,6 +257,7 @@ impl Reconciler {
             drop(current);
             drop(_rebuild_guard);
             self.hydrate_upstream_rate_limit_cache().await;
+            self.hydrate_codex_model_catalog_cache().await;
             metrics::counter!("cclb_reconcile_total", "outcome" => "unchanged").increment(1);
             return Ok(());
         }
@@ -367,6 +369,37 @@ impl Reconciler {
                 tracing::warn!(%error, "periodic upstream rate limit cache hydrate failed");
             }
         }
+    }
+
+    async fn hydrate_codex_model_catalog_cache(&self) {
+        let view = self.holder.load();
+        let upstreams = view.upstreams_snapshot();
+        if !upstreams
+            .iter()
+            .any(|u| u.kind == cc_lb_storage_api::UpstreamKind::OpenaiOauth)
+        {
+            return;
+        }
+        let metadata = match self
+            .stores
+            .upstream_subscription_metadata
+            .list_upstream_subscription_metadata()
+            .await
+        {
+            Ok(records) => records,
+            Err(error) => {
+                tracing::warn!(%error, "periodic codex catalog metadata load failed");
+                return;
+            }
+        };
+        crate::dynamic_view_builder::hydrate_codex_model_catalog_cache_into(
+            &self.stores,
+            upstreams,
+            &metadata,
+            &self.aead,
+            &view.codex_model_catalog_cache,
+        )
+        .await;
     }
 }
 

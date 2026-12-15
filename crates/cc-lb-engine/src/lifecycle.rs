@@ -843,6 +843,10 @@ impl Lifecycle {
         Arc::clone(&self.dynamic_view)
     }
 
+    pub(crate) fn now_unix_secs(&self) -> u64 {
+        unix_secs(self.clock.now())
+    }
+
     pub fn replica_identity(&self) -> Option<ReplicaIdentity> {
         self.config.replica_identity.clone()
     }
@@ -2225,6 +2229,7 @@ impl Lifecycle {
     #[allow(clippy::too_many_arguments)]
     fn collect_ordered_ws_fallback_candidates(
         &self,
+        view: &DynamicView,
         filters: &[Arc<dyn cc_lb_routing::FilterPlugin>],
         terminal_strategy: TerminalStrategy,
         ctx: &RequestContext,
@@ -2237,6 +2242,7 @@ impl Lifecycle {
         reserve_api_key_fallbacks: bool,
     ) -> Result<Vec<UpstreamCandidate>, self::routing::FilterPipelineFailure> {
         const MAX_WS_FALLBACK_CANDIDATES: usize = 16;
+        let now_unix_secs = now_unix_millis / 1_000;
         let mut fallback_candidates = Vec::new();
         let mut excluded = initially_excluded.to_vec();
         while fallback_candidates.len() < MAX_WS_FALLBACK_CANDIDATES {
@@ -2248,6 +2254,21 @@ impl Lifecycle {
             if remaining.is_empty() {
                 break;
             }
+            let remaining = self::routing::apply_codex_model_tier_soft_prefer(
+                view,
+                remaining,
+                ctx.canonical_model_id.as_str(),
+                ctx.requested_service_tier.as_deref(),
+                now_unix_secs,
+                |candidate| {
+                    !has_sub_pref
+                        || !subscription_hard_blocked(
+                            ctx.canonical_model_id.as_str(),
+                            candidate,
+                            now_unix_millis,
+                        )
+                },
+            );
             let next_result = execute_filter_pipeline(filters, ctx, principal, remaining);
             if let Some(failure) = next_result.failure {
                 return Err(failure);
@@ -2567,6 +2588,7 @@ impl Lifecycle {
             return Vec::new();
         }
         let Ok(ordered) = self.collect_ordered_ws_fallback_candidates(
+            &view,
             filters,
             pipeline.terminal.clone(),
             &ctx,
@@ -3871,9 +3893,19 @@ impl Lifecycle {
         if precomputed_ws_result.is_none()
             && target.is_none()
             && candidates.len() > 1
-            && (has_sub_pref || prewarm_hint_id.is_some())
+            && (has_sub_pref || prewarm_hint_id.is_some() || is_openai)
         {
             pre_filter_candidates = Some(candidates.clone());
+        }
+        if precomputed_ws_result.is_none() && target.is_none() && is_openai {
+            candidates = self::routing::apply_codex_model_tier_soft_prefer(
+                view,
+                candidates,
+                ctx.canonical_model_id.as_str(),
+                ctx.requested_service_tier.as_deref(),
+                now_unix_secs,
+                |candidate| !is_candidate_blocked(candidate),
+            );
         }
         let mut result = if let Some(precomputed) = precomputed_ws_result.take() {
             precomputed
@@ -4024,6 +4056,7 @@ impl Lifecycle {
             let selected_id = result.candidates[0].upstream_id;
             fallback_candidates = self
                 .collect_ordered_ws_fallback_candidates(
+                    view,
                     filters,
                     pipeline.terminal.clone(),
                     &ctx,
@@ -6009,6 +6042,98 @@ impl Lifecycle {
                 None,
             ));
         }
+        // Principal-scoped union response for OpenAI OAuth / Codex model
+        // catalog GETs when at least one eligible OAuth upstream has a fresh
+        // cached snapshot. Runs strictly after authentication (`&Authenticated`)
+        // and principal authorization, and never reuses a single upstream ETag.
+        let has_extra_catalog_query_params = ctx.query.as_deref().is_some_and(|q| {
+            q.split('&')
+                .filter(|part| !part.is_empty())
+                .any(|part| !part.starts_with("client_version="))
+        });
+        if precomputed_pipeline_result.is_none()
+            && request_affinity.is_none()
+            && request_capability == ProviderCapability::OpenaiModels
+            && ctx.method == http::Method::GET
+            && !has_extra_catalog_query_params
+            && !candidates.is_empty()
+            && (ctx.codex_backend
+                || candidates
+                    .iter()
+                    .all(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth))
+        {
+            let eligible_oauth_ids: Vec<Uuid> = candidates
+                .iter()
+                .filter(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth)
+                .map(|candidate| candidate.upstream_id)
+                .collect();
+            let now_unix_secs = unix_secs(self.clock.now());
+            let merged_catalog = view
+                .codex_model_catalog_cache
+                .read()
+                .union_codex_catalog(&eligible_oauth_ids, now_unix_secs);
+            if let Some(merged_catalog) = merged_catalog {
+                let principal_id = principal.id.clone();
+                let is_model_allowed =
+                    |model: &str| view.principal_view.is_model_allowed(&principal_id, model);
+                let is_codex_wire = ctx.codex_backend
+                    || crate::openai_compat::models::is_codex_catalog_query(ctx.query.as_deref());
+                let (status, body_bytes) = if is_codex_wire {
+                    let filtered = crate::openai_compat::models::codex_model_list(
+                        &merged_catalog,
+                        &is_model_allowed,
+                    )
+                    .unwrap_or_else(|| serde_json::json!({ "models": [] }));
+                    (
+                        StatusCode::OK,
+                        serde_json::to_vec(&filtered)
+                            .unwrap_or_else(|_| b"{\"models\":[]}".to_vec()),
+                    )
+                } else if ctx.path == "/v1/models" {
+                    let public = crate::openai_compat::models::public_model_list(
+                        &merged_catalog,
+                        &is_model_allowed,
+                    )
+                    .unwrap_or_else(|| serde_json::json!({ "object": "list", "data": [] }));
+                    (
+                        StatusCode::OK,
+                        serde_json::to_vec(&public)
+                            .unwrap_or_else(|_| b"{\"object\":\"list\",\"data\":[]}".to_vec()),
+                    )
+                } else {
+                    let id = ctx.path.rsplit('/').next().unwrap_or_default();
+                    if !is_model_allowed(id) {
+                        (
+                            StatusCode::NOT_FOUND,
+                            crate::openai_compat::models::model_not_found_body(id),
+                        )
+                    } else if let Some(public) = crate::openai_compat::models::public_model(
+                        &merged_catalog,
+                        id,
+                        &is_model_allowed,
+                    ) {
+                        (
+                            StatusCode::OK,
+                            serde_json::to_vec(&public).unwrap_or_else(|_| b"{}".to_vec()),
+                        )
+                    } else {
+                        (
+                            StatusCode::NOT_FOUND,
+                            crate::openai_compat::models::model_not_found_body(id),
+                        )
+                    }
+                };
+                if let Some(o) = observer.as_ref() {
+                    o.terminate_local(TerminalClassification::local(status));
+                }
+                let response = Response::builder()
+                    .status(status)
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body_bytes))
+                    .unwrap_or_else(|_| Response::new(Body::empty()));
+                return Ok(response);
+            }
+        }
         let counts_for_health_recovery = request_capability.counts_for_health_recovery()
             && !(request_capability == ProviderCapability::OpenaiResponses
                 && body_view.value().is_some_and(is_openai_prewarm_request));
@@ -6030,11 +6155,67 @@ impl Lifecycle {
                 }
                 candidates = partitioned.selected;
             }
+            let mut codex_soft_prefer_fallback: Option<Vec<cc_lb_domain::UpstreamCandidate>> = None;
+            if request_affinity.is_none()
+                && request_kind.provider() == cc_lb_domain::Provider::Openai
+            {
+                let has_sub_pref = filters
+                    .iter()
+                    .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
+                let now_unix_millis =
+                    u64::try_from(cc_lb_clock::unix_millis(self.clock.now())).unwrap_or(u64::MAX);
+                let now_unix_secs = now_unix_millis / 1_000;
+                let before_len = candidates.len();
+                let pre_narrow = candidates.clone();
+                candidates = if request_capability == ProviderCapability::OpenaiModels {
+                    self::routing::apply_codex_models_cold_start_prefer(
+                        &view,
+                        candidates,
+                        |candidate| {
+                            !has_sub_pref
+                                || !subscription_hard_blocked(
+                                    ctx.canonical_model_id.as_str(),
+                                    candidate,
+                                    now_unix_millis,
+                                )
+                        },
+                    )
+                } else {
+                    self::routing::apply_codex_model_tier_soft_prefer(
+                        &view,
+                        candidates,
+                        ctx.canonical_model_id.as_str(),
+                        ctx.requested_service_tier.as_deref(),
+                        now_unix_secs,
+                        |candidate| {
+                            !has_sub_pref
+                                || !subscription_hard_blocked(
+                                    ctx.canonical_model_id.as_str(),
+                                    candidate,
+                                    now_unix_millis,
+                                )
+                        },
+                    )
+                };
+                if candidates.len() < before_len {
+                    codex_soft_prefer_fallback = Some(pre_narrow);
+                }
+            }
             let mut result = if http_in_panic_mode {
                 run_panic_filter_pipeline(filters, &ctx, &principal, candidates)
             } else {
                 execute_filter_pipeline(filters, &ctx, &principal, candidates)
             };
+            if result.failure.is_none()
+                && result.candidates.is_empty()
+                && let Some(full_pool) = codex_soft_prefer_fallback
+            {
+                result = if http_in_panic_mode {
+                    run_panic_filter_pipeline(filters, &ctx, &principal, full_pool)
+                } else {
+                    execute_filter_pipeline(filters, &ctx, &principal, full_pool)
+                };
+            }
             if !http_in_panic_mode
                 && !degraded_fallback.is_empty()
                 && result.failure.is_none()
@@ -10309,9 +10490,23 @@ impl Lifecycle {
         *shaped_body_out = Some(shaped.body().clone());
         let openai_oauth_sent_service_tier = (upstream_kind == StorageUpstreamKind::OpenaiOauth)
             .then(|| {
+                let now_unix_secs = unix_secs(self.clock.now());
                 sonic_rs::get_from_slice(shaped.body(), &["service_tier"])
                     .ok()
                     .and_then(|value| sonic_rs::JsonValueTrait::as_str(&value).map(str::to_owned))
+                    .filter(|tier| {
+                        !self
+                            .dynamic_view
+                            .load()
+                            .codex_model_catalog_cache
+                            .read()
+                            .is_tier_known_unsupported(
+                                route.upstream_id,
+                                ctx.canonical_model_id.as_str(),
+                                tier,
+                                now_unix_secs,
+                            )
+                    })
             });
 
         let sign_start = Instant::now();

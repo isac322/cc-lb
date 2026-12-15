@@ -664,6 +664,9 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
             Some((record.upstream_id, bound.replay_team()?))
         })
         .collect();
+    let codex_model_catalog_cache = Arc::new(RwLock::new(
+        load_codex_model_catalog_cache(stores, &upstreams, &metadata, &aead).await,
+    ));
     let plan_info_by_upstream = load_plan_info_by_upstream(stores, metadata).await?;
     let now_unix_millis = i64::try_from(unix_millis(clock.now())).unwrap_or(i64::MAX);
     reconcile_upstream_plan_tiers(stores, now_unix_millis).await;
@@ -673,6 +676,7 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
         .upstream_status_snapshot(snapshot)
         .readiness_summary(readiness_summary)
         .upstream_rate_limit_cache(upstream_rate_limit_cache)
+        .codex_model_catalog_cache(codex_model_catalog_cache)
         .subscription_quota_cache(subscription_quota_cache)
         .subscription_quota_routing_max_staleness_secs(
             subscription_quota_routing_max_staleness_secs,

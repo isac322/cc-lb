@@ -13,6 +13,7 @@ use parking_lot::RwLock;
 use uuid::Uuid;
 
 use crate::api_keys::principal_view::PrincipalView;
+use crate::codex_model_catalog::CodexModelCatalogCache;
 use crate::traits::{
     NoopPromptCacheObservationSink, NoopSubscriptionQuotaCache, PromptCacheObservationSinkLike,
     SubscriptionQuotaCacheLike,
@@ -23,6 +24,7 @@ pub struct DynamicView {
     pub principal_view: Arc<PrincipalView>,
     pub upstream_status_snapshot: Arc<UpstreamStatusSnapshot>,
     pub upstream_rate_limit_cache: Arc<RwLock<UpstreamRateLimitCache>>,
+    pub codex_model_catalog_cache: Arc<RwLock<CodexModelCatalogCache>>,
     pub subscription_quota_cache: Arc<dyn SubscriptionQuotaCacheLike>,
     pub subscription_quota_routing_max_staleness_secs: u64,
     pub prompt_cache_observation_store: Option<Arc<dyn PromptCacheObservationStore>>,
@@ -283,6 +285,7 @@ pub struct DynamicViewBuilder {
     principal_view: Option<Arc<PrincipalView>>,
     upstream_status_snapshot: Option<Arc<UpstreamStatusSnapshot>>,
     upstream_rate_limit_cache: Option<Arc<RwLock<UpstreamRateLimitCache>>>,
+    codex_model_catalog_cache: Option<Arc<RwLock<CodexModelCatalogCache>>>,
     subscription_quota_cache: Option<Arc<dyn SubscriptionQuotaCacheLike>>,
     subscription_quota_routing_max_staleness_secs: Option<u64>,
     prompt_cache_observation_store: Option<Arc<dyn PromptCacheObservationStore>>,
@@ -303,6 +306,7 @@ impl DynamicViewBuilder {
             principal_view: None,
             upstream_status_snapshot: None,
             upstream_rate_limit_cache: None,
+            codex_model_catalog_cache: None,
             subscription_quota_cache: None,
             subscription_quota_routing_max_staleness_secs: None,
             prompt_cache_observation_store: None,
@@ -323,6 +327,7 @@ impl DynamicViewBuilder {
             principal_view: Some(Arc::clone(&view.principal_view)),
             upstream_status_snapshot: Some(Arc::clone(&view.upstream_status_snapshot)),
             upstream_rate_limit_cache: Some(Arc::clone(&view.upstream_rate_limit_cache)),
+            codex_model_catalog_cache: Some(Arc::clone(&view.codex_model_catalog_cache)),
             subscription_quota_cache: Some(Arc::clone(&view.subscription_quota_cache)),
             subscription_quota_routing_max_staleness_secs: Some(
                 view.subscription_quota_routing_max_staleness_secs,
@@ -434,6 +439,9 @@ impl DynamicViewBuilder {
             upstream_rate_limit_cache: self
                 .upstream_rate_limit_cache
                 .unwrap_or_else(|| Arc::new(RwLock::new(UpstreamRateLimitCache::default()))),
+            codex_model_catalog_cache: self
+                .codex_model_catalog_cache
+                .unwrap_or_else(|| Arc::new(RwLock::new(CodexModelCatalogCache::default()))),
             subscription_quota_cache: self
                 .subscription_quota_cache
                 .unwrap_or_else(|| Arc::new(NoopSubscriptionQuotaCache)),

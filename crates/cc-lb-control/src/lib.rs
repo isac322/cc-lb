@@ -10,6 +10,7 @@ pub mod anthropic_metadata;
 pub mod api_keys;
 pub mod audit_payload;
 pub mod audit_writer;
+pub mod codex_model_catalog;
 pub mod dynamic_view;
 pub mod event_bus;
 pub mod gemini_period_unknown_quota;

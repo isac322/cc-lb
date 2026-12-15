@@ -22,6 +22,8 @@ mod case_insensitive;
 mod circuit_breaker_isolation;
 #[path = "closed_to_open_on_failures.rs"]
 mod closed_to_open_on_failures;
+#[path = "codex_model_tier_routing.rs"]
+mod codex_model_tier_routing;
 #[path = "concurrent_guard_smoke.rs"]
 mod concurrent_guard_smoke;
 #[path = "half_open_concurrent_only_one_probe.rs"]

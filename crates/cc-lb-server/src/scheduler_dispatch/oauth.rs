@@ -47,9 +47,9 @@ use cc_lb_control::gemini_period_unknown_quota::{
 use cc_lb_control::xai_subscription::{FetchError, XaiSubscriptionObservation, xai_quota_fence};
 
 use crate::scheduler_dispatch::http::{
-    RefreshRequestError, build_refresh_request, decrypt_bundle, fetch_gemini_account_metadata,
-    fetch_gemini_quota, fetch_usage, gemini_summary_groups, send_refresh_request,
-    upstream_base_url,
+    RefreshRequestError, build_refresh_request, decrypt_bundle, fetch_codex_models,
+    fetch_gemini_account_metadata, fetch_gemini_quota, fetch_usage, gemini_summary_groups,
+    send_refresh_request, upstream_base_url,
 };
 use crate::scheduler_dispatch::storage::storage_scheduler_error;
 use crate::scheduler_dispatch::time::now_unix_millis;
@@ -1035,6 +1035,16 @@ impl SchedulerDispatch {
                 observed_at_unix_millis,
             )
             .await;
+            if is_openai {
+                self.refresh_codex_model_catalog_if_due(
+                    &upstream,
+                    &bundle,
+                    &fence,
+                    &response.body,
+                    observed_at_unix_secs,
+                )
+                .await;
+            }
         }
         if is_anthropic
             && self

@@ -797,6 +797,29 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         let filters = self
             .router_pipeline
             .filters_for(self.request_kind.provider());
+        if self.request_kind.provider() == cc_lb_domain::Provider::Openai {
+            let has_sub_pref = filters
+                .iter()
+                .any(|filter| filter.plugin_id() == BUILTIN_SUBSCRIPTION_PREFERENCE_ID);
+            let now_unix_millis =
+                u64::try_from(cc_lb_clock::unix_millis(lifecycle.clock.now())).unwrap_or(u64::MAX);
+            let now_unix_secs = now_unix_millis / 1_000;
+            candidates = apply_codex_model_tier_soft_prefer(
+                self.view,
+                candidates,
+                ctx.canonical_model_id.as_str(),
+                ctx.requested_service_tier.as_deref(),
+                now_unix_secs,
+                |candidate| {
+                    !has_sub_pref
+                        || !subscription_hard_blocked(
+                            ctx.canonical_model_id.as_str(),
+                            candidate,
+                            now_unix_millis,
+                        )
+                },
+            );
+        }
         let mut pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, candidates);
         if let Some(o) = self.observer {
             for error in pipeline_result.internal_errors.drain(..) {
@@ -907,5 +930,164 @@ pub(super) fn announce_attempt(
             attempt_num: *attempt_num,
             upstream_id,
         });
+    }
+}
+
+#[cfg(test)]
+mod codex_soft_prefer_tests {
+    use super::*;
+    use async_trait::async_trait;
+    use cc_lb_control::api_keys::principal_view::PrincipalView;
+    use cc_lb_control::{
+        CodexModelCatalogCache, DynamicViewBuilder, UpstreamStatusSnapshot,
+        parse_codex_models_snapshot,
+    };
+    use cc_lb_domain::Upstream;
+    use cc_lb_upstream::{
+        ApiKeyAwareSignerFactory, RetryDecision, ShapedRequest, SignedRequest, Signer, SignerError,
+        SignerFactory, SigningCapability, UpstreamError,
+    };
+    use parking_lot::RwLock;
+    use serde_json::json;
+
+    struct DummySignerFactory;
+    impl ApiKeyAwareSignerFactory for DummySignerFactory {
+        fn with_router_choice(&self, _: String) -> Arc<dyn SignerFactory> {
+            Arc::new(DummySignerFactory)
+        }
+    }
+    #[async_trait]
+    impl SignerFactory for DummySignerFactory {
+        async fn build(&self, _: &Upstream) -> Result<Arc<dyn Signer>, SignerError> {
+            Ok(Arc::new(DummySigner))
+        }
+    }
+    struct DummySigner;
+    #[async_trait]
+    impl Signer for DummySigner {
+        async fn sign(
+            &self,
+            shaped: ShapedRequest,
+            cap: &mut SigningCapability,
+        ) -> Result<SignedRequest, SignerError> {
+            Ok(SignedRequest::from_shaped(shaped, cap))
+        }
+        async fn on_unauthorized(&self, _: &UpstreamError) -> RetryDecision {
+            RetryDecision::Fail
+        }
+    }
+
+    fn candidate(id: Uuid, name: &str, kind: cc_lb_domain::UpstreamKind) -> UpstreamCandidate {
+        UpstreamCandidate {
+            upstream_id: id,
+            name: name.to_owned(),
+            kind,
+            subscription_quotas: Vec::new(),
+            observed_at_unix_secs: 1000,
+            cache_score: None,
+            base_url: None,
+            plan_capacity_ratio: None,
+            organization_type: None,
+            rate_limit_tier: None,
+            seat_tier: None,
+        }
+    }
+
+    fn view_with_cache(cache: CodexModelCatalogCache) -> Arc<DynamicView> {
+        DynamicViewBuilder::new(0)
+            .signer_factory(Arc::new(DummySignerFactory))
+            .principal_view(Arc::new(PrincipalView::from_db(&[], HashMap::new())))
+            .upstream_status_snapshot(Arc::new(UpstreamStatusSnapshot::default()))
+            .codex_model_catalog_cache(Arc::new(RwLock::new(cache)))
+            .build()
+    }
+
+    #[test]
+    fn soft_prefer_selects_tier1_and_falls_back_to_tier2_when_tier1_unusable() {
+        let pro = Uuid::new_v4();
+        let prolite = Uuid::new_v4();
+        let api_key = Uuid::new_v4();
+
+        let mut cache = CodexModelCatalogCache::default();
+        cache.upsert_snapshot(
+            parse_codex_models_snapshot(
+                pro,
+                Some("acct-pro".to_owned()),
+                "https://chatgpt.com/backend-api/codex".to_owned(),
+                1000,
+                &json!({"models": [{"slug": "gpt-6.2-sol", "service_tiers": ["priority", "ultrafast"]}]}),
+            )
+            .expect("pro snapshot"),
+        );
+        cache.upsert_snapshot(
+            parse_codex_models_snapshot(
+                prolite,
+                Some("acct-prolite".to_owned()),
+                "https://chatgpt.com/backend-api/codex".to_owned(),
+                1000,
+                &json!({"models": [{"slug": "gpt-6.2-sol", "service_tiers": ["priority"]}]}),
+            )
+            .expect("prolite snapshot"),
+        );
+        let view = view_with_cache(cache);
+
+        let pool = vec![
+            candidate(prolite, "prolite", cc_lb_domain::UpstreamKind::OpenaiOauth),
+            candidate(pro, "pro", cc_lb_domain::UpstreamKind::OpenaiOauth),
+            candidate(api_key, "api", cc_lb_domain::UpstreamKind::OpenaiApiKey),
+        ];
+
+        // When both are usable, Tier 1 (pro) wins and non-OAuth (api_key) is preserved.
+        let selected = apply_codex_model_tier_soft_prefer(
+            &view,
+            pool.clone(),
+            "gpt-6.2-sol",
+            Some("ultrafast"),
+            1010,
+            |_| true,
+        );
+        let ids: Vec<Uuid> = selected.iter().map(|c| c.upstream_id).collect();
+        assert_eq!(ids, vec![pro, api_key]);
+
+        // When Tier 1 (pro) is exhausted/unusable, soft-prefer falls back to healthy Tier 2 (prolite).
+        let fallback = apply_codex_model_tier_soft_prefer(
+            &view,
+            pool.clone(),
+            "gpt-6.2-sol",
+            Some("ultrafast"),
+            1010,
+            |c| c.upstream_id != pro,
+        );
+        let fallback_ids: Vec<Uuid> = fallback.iter().map(|c| c.upstream_id).collect();
+        assert_eq!(fallback_ids, vec![prolite, api_key]);
+
+        // When ALL OAuth candidates are unusable, returns full pool unchanged.
+        let all_unusable = apply_codex_model_tier_soft_prefer(
+            &view,
+            pool,
+            "gpt-6.2-sol",
+            Some("ultrafast"),
+            1010,
+            |_| false,
+        );
+        assert_eq!(all_unusable.len(), 3);
+    }
+
+    #[test]
+    fn cold_start_models_prefer_picks_broadest_plan() {
+        let pro = Uuid::new_v4();
+        let prolite = Uuid::new_v4();
+        let mut cache = CodexModelCatalogCache::default();
+        cache.set_plan(pro, Some("pro".to_owned()));
+        cache.set_plan(prolite, Some("prolite".to_owned()));
+        let view = view_with_cache(cache);
+
+        let pool = vec![
+            candidate(prolite, "prolite", cc_lb_domain::UpstreamKind::OpenaiOauth),
+            candidate(pro, "pro", cc_lb_domain::UpstreamKind::OpenaiOauth),
+        ];
+        let selected = apply_codex_models_cold_start_prefer(&view, pool, |_| true);
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].upstream_id, pro);
     }
 }
