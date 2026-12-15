@@ -101,6 +101,10 @@ async fn fake(State(state): State<FakeState>, req: Request) -> Response {
     if path == "/codex/realtime/calls" {
         return Body::from(b"native-sdp-response".as_slice()).into_response();
     }
+    if path == "/codex/images/generations" {
+        return Json(json!({"created": 1700000000, "data": [{"b64_json": "AAAA"}]}))
+            .into_response();
+    }
     if path == "/codex/responses" {
         let body = state.0.lock().unwrap().last().unwrap().2.clone();
         let value = serde_json::from_slice::<Value>(&body).ok();
@@ -111,6 +115,21 @@ async fn fake(State(state): State<FakeState>, req: Request) -> Response {
         {
             let s = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"context_length_exceeded\",\"message\":\"too long\"}}}\n\n";
             return Body::from(s).into_response();
+        }
+        if value
+            .as_ref()
+            .and_then(|value| value.get("input"))
+            .is_some_and(|input| input.to_string().contains("truncate_before_terminal"))
+        {
+            let s = concat!(
+                "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_trunc\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":1,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"partial\"}\n\n"
+            );
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(s))
+                .unwrap();
         }
         if value
             .as_ref()
@@ -1394,5 +1413,159 @@ event: response.completed\ndata: {{\"type\":\"response.completed\",\"sequence_nu
             assert!(tokio::time::Instant::now() < wait_deadline);
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn public_oauth_images_normalizes_codex_ua_and_originator_without_overwriting_explicit_originator()
+ {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = common::spawn_test_server_with_openai_budget("").await;
+    let fake = spawn().await;
+    let client = reqwest::Client::new();
+    setup(&server, &fake.base, &client).await;
+
+    // 1. Generic SDK client (no originator, Python-like User-Agent): must receive Codex UA + originator.
+    let res = client
+        .post(format!(
+            "http://{}/openai/v1/images/generations",
+            server.proxy_addr
+        ))
+        .bearer_auth(&server.managed_key.plaintext)
+        .header("user-agent", "python-urllib/3.12")
+        .json(&json!({"model": "gpt-image-2.5", "prompt": "a red square"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // 2. Caller that already supplies `originator`: preserve both originator and User-Agent.
+    let res2 = client
+        .post(format!(
+            "http://{}/openai/v1/images/generations",
+            server.proxy_addr
+        ))
+        .bearer_auth(&server.managed_key.plaintext)
+        .header("originator", "custom-originator")
+        .header("user-agent", "custom-client/2.0")
+        .json(&json!({"model": "gpt-image-2.5", "prompt": "a blue square"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), 200);
+
+    let recorded: Vec<_> = fake
+        .state
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(path, _, _)| path == "/codex/images/generations")
+        .cloned()
+        .collect();
+    assert_eq!(recorded.len(), 2);
+    fn header_val<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+        headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    }
+    assert_eq!(recorded[0].0, "/codex/images/generations");
+    assert_eq!(header_val(&recorded[0].1, "user-agent"), Some("codex-cli"));
+    assert_eq!(
+        header_val(&recorded[0].1, "originator"),
+        Some("codex_cli_rs")
+    );
+    assert_eq!(recorded[1].0, "/codex/images/generations");
+    assert_eq!(
+        header_val(&recorded[1].1, "user-agent"),
+        Some("custom-client/2.0")
+    );
+    assert_eq!(
+        header_val(&recorded[1].1, "originator"),
+        Some("custom-originator")
+    );
+
+    // 3. Verify telemetry (`client_app`) for request 1 was NOT polluted to `codex_cli_rs`.
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect(&format!("sqlite://{}", server.sqlite_path.display()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = sqlx::query(
+            "SELECT client_app FROM request_events_v1 WHERE model = 'gpt-image-2.5' ORDER BY id ASC",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        if rows.len() >= 2 {
+            let app0: Option<String> = rows[0].get("client_app");
+            assert_ne!(
+                app0.as_deref(),
+                Some("codex_cli_rs"),
+                "outbound Codex header normalization must not pollute client_app telemetry"
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn non_streaming_chat_truncated_sse_surfaces_incomplete_stream_message_in_502_and_event_log()
+{
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let server = common::spawn_test_server_with_openai_budget("").await;
+    let fake = spawn().await;
+    let client = reqwest::Client::new();
+    setup(&server, &fake.base, &client).await;
+
+    let res = client
+        .post(format!(
+            "http://{}/openai/v1/chat/completions",
+            server.proxy_addr
+        ))
+        .bearer_auth(&server.managed_key.plaintext)
+        .json(&json!({
+            "model": "gpt-6-luna",
+            "stream": false,
+            "messages": [{"role": "user", "content": "truncate_before_terminal"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 502);
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(
+        body["error"]["message"],
+        "upstream response ended before a terminal event"
+    );
+
+    let pool = SqlitePoolOptions::new()
+        .max_connections(2)
+        .connect(&format!("sqlite://{}", server.sqlite_path.display()))
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rows = sqlx::query(
+            "SELECT upstream_error_message FROM request_events_v1 WHERE model = 'gpt-6-luna' AND list_status = 502",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        if let Some(row) = rows.first() {
+            let msg: Option<String> = row.get("upstream_error_message");
+            assert_eq!(
+                msg.as_deref(),
+                Some("upstream response ended before a terminal event")
+            );
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }

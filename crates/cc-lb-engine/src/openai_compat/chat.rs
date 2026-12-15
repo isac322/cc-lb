@@ -11,6 +11,7 @@ use cc_lb_domain::{
     OpenaiOauthCompatPolicy,
 };
 use serde_json::{Map, Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -466,12 +467,18 @@ pub struct ChatStreamTranslator {
     created: i64,
     model: String,
     index: u32,
+    stream: bool,
     stop: Vec<String>,
     role_sent: bool,
     held: String,
     content: String,
     refusal: String,
+    streamed_text_by_item: HashMap<String, String>,
+    streamed_text_order: Vec<(String, usize)>,
+    streamed_refusal_by_item: HashMap<String, String>,
+    streamed_refusal_order: Vec<(String, usize)>,
     tool_calls: Vec<ToolCall>,
+    output_items: BTreeMap<usize, Value>,
     stopped: bool,
     terminal_seen: bool,
     finish_reason: Option<&'static str>,
@@ -487,12 +494,18 @@ impl ChatStreamTranslator {
             created,
             model: plan.model.clone(),
             index,
+            stream: plan.stream,
             stop: plan.stop.clone(),
             role_sent: false,
             held: String::new(),
             content: String::new(),
             refusal: String::new(),
+            streamed_text_by_item: HashMap::new(),
+            streamed_text_order: Vec::new(),
+            streamed_refusal_by_item: HashMap::new(),
+            streamed_refusal_order: Vec::new(),
             tool_calls: Vec::new(),
+            output_items: BTreeMap::new(),
             stopped: false,
             terminal_seen: false,
             finish_reason: None,
@@ -516,6 +529,25 @@ impl ChatStreamTranslator {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if !delta.is_empty() {
+                    let key = event
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !key.is_empty() && !self.streamed_text_by_item.contains_key(&key) {
+                        let output_index = event
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        self.streamed_text_order.push((key.clone(), output_index));
+                    }
+                    self.streamed_text_by_item
+                        .entry(key)
+                        .or_default()
+                        .push_str(delta);
+                }
                 self.push_text(delta)
             }
             "response.refusal.delta" => {
@@ -523,15 +555,45 @@ impl ChatStreamTranslator {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if !delta.is_empty() {
+                    let key = event
+                        .get("item_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_owned();
+                    if !key.is_empty() && !self.streamed_refusal_by_item.contains_key(&key) {
+                        let output_index = event
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        self.streamed_refusal_order
+                            .push((key.clone(), output_index));
+                    }
+                    self.streamed_refusal_by_item
+                        .entry(key)
+                        .or_default()
+                        .push_str(delta);
+                }
                 self.refusal.push_str(delta);
                 self.delta_chunk(json!({"refusal": delta}))
             }
             "response.output_item.added" => self.push_tool_start(event),
+            "response.output_item.done" => {
+                if let Some(item) = event.get("item") {
+                    let index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(self.output_items.len());
+                    self.output_items.insert(index, item.clone());
+                }
+                Vec::new()
+            }
             "response.function_call_arguments.delta" => self.push_tool_args(event),
             "response.completed" | "response.incomplete" => {
                 self.terminal_seen = true;
-                self.record_terminal(event);
-                Vec::new()
+                self.record_terminal(event)
             }
             "response.failed" | "error" => {
                 self.terminal_seen = true;
@@ -623,6 +685,10 @@ impl ChatStreamTranslator {
         let Some(item) = event.get("item") else {
             return Vec::new();
         };
+        self.push_tool_call_item(item)
+    }
+
+    fn push_tool_call_item(&mut self, item: &Value) -> Vec<Value> {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             return Vec::new();
         }
@@ -665,7 +731,7 @@ impl ChatStreamTranslator {
         )
     }
 
-    fn record_terminal(&mut self, event: &Value) {
+    fn record_terminal(&mut self, event: &Value) -> Vec<Value> {
         let response = event.get("response");
         self.usage = response.and_then(|response| response.get("usage")).cloned();
         let reason = response
@@ -677,6 +743,186 @@ impl ChatStreamTranslator {
             Some("content_filter") => Some("content_filter"),
             _ => None,
         };
+        let terminal_output = response
+            .and_then(|response| response.get("output"))
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty());
+        let fallback_items: Vec<(usize, Value)> = match terminal_output {
+            Some(items) => items.iter().cloned().enumerate().collect(),
+            None => std::mem::take(&mut self.output_items).into_iter().collect(),
+        };
+        if fallback_items.is_empty() {
+            return Vec::new();
+        }
+        if !self.stream {
+            return self.reconcile_buffered_terminal_items(&fallback_items);
+        }
+        let mut remaining_anon_text = self.streamed_text_by_item.remove("").unwrap_or_default();
+        let mut remaining_anon_refusal =
+            self.streamed_refusal_by_item.remove("").unwrap_or_default();
+        let mut chunks = Vec::new();
+        for (_, item) in &fallback_items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    let item_id = string_field(item, "id");
+                    let (item_text, item_refusal) = extract_message_text_and_refusal(item);
+                    if !item_text.is_empty() {
+                        let suffix = match self.streamed_text_by_item.get(&item_id) {
+                            Some(already) => item_text.strip_prefix(already.as_str()),
+                            None => {
+                                Some(reconcile_anon_prefix(&mut remaining_anon_text, &item_text))
+                            }
+                        };
+                        if let Some(suffix) = suffix
+                            && !suffix.is_empty()
+                        {
+                            chunks.extend(self.push_text(suffix));
+                            if self.stopped {
+                                return chunks;
+                            }
+                        }
+                    }
+                    if !item_refusal.is_empty() {
+                        let suffix = match self.streamed_refusal_by_item.get(&item_id) {
+                            Some(already) => item_refusal.strip_prefix(already.as_str()),
+                            None => Some(reconcile_anon_prefix(
+                                &mut remaining_anon_refusal,
+                                &item_refusal,
+                            )),
+                        };
+                        if let Some(suffix) = suffix
+                            && !suffix.is_empty()
+                        {
+                            self.refusal.push_str(suffix);
+                            chunks.extend(self.delta_chunk(json!({"refusal": suffix})));
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    chunks.extend(self.reconcile_tool_call_item(item));
+                }
+                _ => {}
+            }
+        }
+        chunks
+    }
+
+    fn reconcile_buffered_terminal_items(
+        &mut self,
+        fallback_items: &[(usize, Value)],
+    ) -> Vec<Value> {
+        let mut has_terminal_text = false;
+        let mut has_terminal_refusal = false;
+        let mut terminal_message_ids = std::collections::HashSet::new();
+        for (_, item) in fallback_items {
+            if item.get("type").and_then(Value::as_str) == Some("message") {
+                let item_id = string_field(item, "id");
+                if !item_id.is_empty() {
+                    terminal_message_ids.insert(item_id);
+                }
+                let (text, refusal) = extract_message_text_and_refusal(item);
+                if !text.is_empty() {
+                    has_terminal_text = true;
+                }
+                if !refusal.is_empty() {
+                    has_terminal_refusal = true;
+                }
+            }
+        }
+        enum BufferedItem<'a> {
+            MissingText(String),
+            MissingRefusal(String),
+            Terminal(&'a Value),
+        }
+        let mut ordered: BTreeMap<(usize, u8, usize), BufferedItem<'_>> = BTreeMap::new();
+        if has_terminal_text {
+            for (seq, (id, output_index)) in self.streamed_text_order.iter().enumerate() {
+                if !terminal_message_ids.contains(id)
+                    && let Some(text) = self.streamed_text_by_item.get(id)
+                {
+                    ordered.insert(
+                        (*output_index, 0, seq),
+                        BufferedItem::MissingText(text.clone()),
+                    );
+                }
+            }
+            self.content.clear();
+            self.held.clear();
+        }
+        if has_terminal_refusal {
+            for (seq, (id, output_index)) in self.streamed_refusal_order.iter().enumerate() {
+                if !terminal_message_ids.contains(id)
+                    && let Some(refusal) = self.streamed_refusal_by_item.get(id)
+                {
+                    ordered.insert(
+                        (*output_index, 1, seq),
+                        BufferedItem::MissingRefusal(refusal.clone()),
+                    );
+                }
+            }
+            self.refusal.clear();
+        }
+        for (seq, (output_index, item)) in fallback_items.iter().enumerate() {
+            ordered.insert((*output_index, 2, seq), BufferedItem::Terminal(item));
+        }
+        let mut chunks = Vec::new();
+        for entry in ordered.into_values() {
+            match entry {
+                BufferedItem::MissingText(text) => {
+                    chunks.extend(self.push_text(&text));
+                    if self.stopped {
+                        return chunks;
+                    }
+                }
+                BufferedItem::MissingRefusal(refusal) => {
+                    self.refusal.push_str(&refusal);
+                    chunks.extend(self.delta_chunk(json!({"refusal": refusal})));
+                }
+                BufferedItem::Terminal(item) => match item.get("type").and_then(Value::as_str) {
+                    Some("message") => {
+                        let (item_text, item_refusal) = extract_message_text_and_refusal(item);
+                        if !item_text.is_empty() {
+                            chunks.extend(self.push_text(&item_text));
+                            if self.stopped {
+                                return chunks;
+                            }
+                        }
+                        if !item_refusal.is_empty() {
+                            self.refusal.push_str(&item_refusal);
+                            chunks.extend(self.delta_chunk(json!({"refusal": item_refusal})));
+                        }
+                    }
+                    Some("function_call") => {
+                        chunks.extend(self.reconcile_tool_call_item(item));
+                    }
+                    _ => {}
+                },
+            }
+        }
+        chunks
+    }
+
+    fn reconcile_tool_call_item(&mut self, item: &Value) -> Vec<Value> {
+        let item_id = string_field(item, "id");
+        let call_id = string_field(item, "call_id");
+        let existing_index = self.tool_calls.iter().position(|existing| {
+            (!item_id.is_empty() && existing.item_id == item_id)
+                || (!call_id.is_empty() && existing.call_id == call_id)
+        });
+        let Some(index) = existing_index else {
+            return self.push_tool_call_item(item);
+        };
+        let args = string_field(item, "arguments");
+        if let Some(suffix) = args.strip_prefix(&self.tool_calls[index].arguments)
+            && !suffix.is_empty()
+        {
+            let suffix = suffix.to_owned();
+            self.tool_calls[index].arguments.push_str(&suffix);
+            return self.delta_chunk(
+                json!({"tool_calls": [{"index": index, "function": {"arguments": suffix}}]}),
+            );
+        }
+        Vec::new()
     }
 
     fn finish_reason_value(&self) -> &'static str {
@@ -742,6 +988,46 @@ impl ChatStreamTranslator {
         }
         Value::Object(message)
     }
+}
+
+fn extract_message_text_and_refusal(item: &Value) -> (String, String) {
+    let mut item_text = String::new();
+    let mut item_refusal = String::new();
+    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        item_text.push_str(text);
+                    }
+                }
+                Some("refusal") => {
+                    if let Some(refusal) = part.get("refusal").and_then(Value::as_str) {
+                        item_refusal.push_str(refusal);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (item_text, item_refusal)
+}
+
+fn reconcile_anon_prefix<'a>(remaining: &mut String, item_text: &'a str) -> &'a str {
+    if remaining.is_empty() {
+        return item_text;
+    }
+    if let Some(rest) = remaining.strip_prefix(item_text) {
+        *remaining = rest.to_owned();
+        return "";
+    }
+    if let Some(suffix) = item_text.strip_prefix(remaining.as_str()) {
+        remaining.clear();
+        return suffix;
+    }
+    // Streaming mode cannot prepend bytes before already-flushed deltas; skip
+    // unmatched earlier items rather than emitting them out of order.
+    ""
 }
 
 fn string_field(value: &Value, key: &str) -> String {
@@ -1477,5 +1763,218 @@ data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"default\
         assert!(first_id.starts_with("chatcmpl-"));
         assert!(first_created > 0);
         assert!(second_created >= first_created);
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_text_and_tool_calls_from_completed_output_without_deltas() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"from completed\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "from completed");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":1}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_from_output_item_done_when_completed_output_empty() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"from item done\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "from item done");
+        assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn chat_from_sse_does_not_duplicate_output_when_deltas_were_received() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"streamed\"}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "streamed");
+    }
+
+    #[test]
+    fn chat_from_sse_terminal_backfill_stops_after_stop_sequence() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&["STOP"])
+        };
+        let body = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"before STOP after\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "before ");
+        assert!(parsed["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_tool_arguments_when_added_without_argument_deltas() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":42}\"}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":42}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_terminal_tool_call_after_streamed_text() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"thinking...\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"thinking...\"}]},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"run\",\"arguments\":\"{\\\"ok\\\":true}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "thinking...");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_2"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"ok\":true}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_reconciles_partial_tool_args_and_separate_terminal_message_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"first \"}\n\n\
+data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"q\\\":\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first \"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]},{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":99}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "first second");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":99}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_reconciles_partial_text_delta_suffix_within_same_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hello\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "hello world");
+    }
+
+    #[test]
+    fn chat_from_sse_consumes_anonymous_delta_prefix_once_across_terminal_items() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":3,\"total_tokens\":4}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["content"],
+            "hellohello world"
+        );
+    }
+
+    #[test]
+    fn chat_from_sse_recovers_earlier_terminal_item_when_anonymous_delta_matches_later_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"second\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_preserves_streamed_item_absent_from_terminal_output() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"streamed \"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"terminal\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["content"],
+            "streamed terminal"
+        );
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_orders_missing_streamed_item_by_output_index() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":1,\"delta\":\"second\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_preserves_output_item_done_index_with_streamed_items() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_0\",\"output_index\":0,\"delta\":\"zero-\"}\n\n\
+data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":1,\"delta\":\"one-\"}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"two\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":3,\"total_tokens\":4}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "zero-one-two");
     }
 }
