@@ -762,7 +762,9 @@ impl ChatStreamTranslator {
                     if !item_text.is_empty() {
                         let suffix = match self.streamed_text_by_item.get(&item_id) {
                             Some(already) => item_text.strip_prefix(already.as_str()),
-                            None => reconcile_anon_prefix(&mut remaining_anon_text, &item_text),
+                            None => {
+                                Some(reconcile_anon_prefix(&mut remaining_anon_text, &item_text))
+                            }
                         };
                         if let Some(suffix) = suffix
                             && !suffix.is_empty()
@@ -776,9 +778,10 @@ impl ChatStreamTranslator {
                     if !item_refusal.is_empty() {
                         let suffix = match self.streamed_refusal_by_item.get(&item_id) {
                             Some(already) => item_refusal.strip_prefix(already.as_str()),
-                            None => {
-                                reconcile_anon_prefix(&mut remaining_anon_refusal, &item_refusal)
-                            }
+                            None => Some(reconcile_anon_prefix(
+                                &mut remaining_anon_refusal,
+                                &item_refusal,
+                            )),
                         };
                         if let Some(suffix) = suffix
                             && !suffix.is_empty()
@@ -885,19 +888,19 @@ impl ChatStreamTranslator {
     }
 }
 
-fn reconcile_anon_prefix<'a>(remaining: &mut String, item_text: &'a str) -> Option<&'a str> {
+fn reconcile_anon_prefix<'a>(remaining: &mut String, item_text: &'a str) -> &'a str {
     if remaining.is_empty() {
-        return Some(item_text);
+        return item_text;
     }
     if let Some(rest) = remaining.strip_prefix(item_text) {
         *remaining = rest.to_owned();
-        return Some("");
+        return "";
     }
     if let Some(suffix) = item_text.strip_prefix(remaining.as_str()) {
         remaining.clear();
-        return Some(suffix);
+        return suffix;
     }
-    None
+    item_text
 }
 
 fn string_field(value: &Value, key: &str) -> String {
@@ -1789,5 +1792,18 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1
             parsed["choices"][0]["message"]["content"],
             "hellohello world"
         );
+    }
+
+    #[test]
+    fn chat_from_sse_recovers_earlier_terminal_item_when_anonymous_delta_matches_later_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"second\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "secondfirst");
     }
 }
