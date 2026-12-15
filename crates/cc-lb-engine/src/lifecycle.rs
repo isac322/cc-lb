@@ -4635,7 +4635,7 @@ impl Lifecycle {
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys: Vec::new(),
             counts_for_health_recovery: true,
-            allow_codex_catalog_merge: false,
+            codex_catalog_eligible_oauth_ids: Vec::new(),
         };
         bind_upstream_affinity_keys(
             &context,
@@ -6070,7 +6070,7 @@ impl Lifecycle {
                 .filter(|part| !part.is_empty())
                 .any(|part| !part.starts_with("client_version="))
         });
-        if precomputed_pipeline_result.is_none()
+        let codex_catalog_eligible_oauth_ids: Vec<Uuid> = if precomputed_pipeline_result.is_none()
             && request_affinity.is_none()
             && request_capability == ProviderCapability::OpenaiModels
             && ctx.method == http::Method::GET
@@ -6081,16 +6081,20 @@ impl Lifecycle {
                     .iter()
                     .all(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth))
         {
-            let eligible_oauth_ids: Vec<Uuid> = candidates
+            candidates
                 .iter()
                 .filter(|candidate| candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth)
                 .map(|candidate| candidate.upstream_id)
-                .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if !codex_catalog_eligible_oauth_ids.is_empty() {
             let now_unix_secs = unix_secs(self.clock.now());
             let merged_catalog = view
                 .codex_model_catalog_cache
                 .read()
-                .union_codex_catalog(&eligible_oauth_ids, now_unix_secs);
+                .union_codex_catalog(&codex_catalog_eligible_oauth_ids, now_unix_secs);
             if let Some(merged_catalog) = merged_catalog {
                 let principal_id = principal.id.clone();
                 let is_model_allowed =
@@ -8212,7 +8216,7 @@ impl Lifecycle {
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys,
             counts_for_health_recovery,
-            allow_codex_catalog_merge: !has_extra_catalog_query_params,
+            codex_catalog_eligible_oauth_ids,
         };
         response = self
             .finish_success_response(
@@ -9202,7 +9206,9 @@ impl Lifecycle {
             );
         }
         if response_affinity_context.capability == ProviderCapability::OpenaiModels
-            && response_affinity_context.allow_codex_catalog_merge
+            && !response_affinity_context
+                .codex_catalog_eligible_oauth_ids
+                .is_empty()
             && compat_response_plan.is_none()
             && status.is_success()
             && !body_collect_failed
@@ -9227,12 +9233,8 @@ impl Lifecycle {
                     now_unix_secs,
                     value,
                 ) {
-                    let eligible_oauth_ids: Vec<Uuid> = view
-                        .upstreams_snapshot()
-                        .iter()
-                        .filter(|u| u.enabled && u.kind == StorageUpstreamKind::OpenaiOauth)
-                        .map(|u| u.id)
-                        .collect();
+                    let eligible_oauth_ids =
+                        &response_affinity_context.codex_catalog_eligible_oauth_ids;
                     let has_other_warm = {
                         let cache = view.codex_model_catalog_cache.read();
                         eligible_oauth_ids.iter().any(|id| {
@@ -9246,7 +9248,7 @@ impl Lifecycle {
                         view.codex_model_catalog_cache
                             .read()
                             .merge_live_with_cached_catalog(
-                                &eligible_oauth_ids,
+                                eligible_oauth_ids,
                                 &live_snapshot,
                                 now_unix_secs,
                             )
