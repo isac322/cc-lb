@@ -1673,9 +1673,29 @@ impl SchedulerDispatch {
             tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog persist failed");
             return;
         }
-        // Update the current DynamicView cache in place (re-loading in case a rebuild landed).
-        self.dynamic_view
-            .load()
+        // Re-verify fence after the awaited storage write before updating the
+        // live DynamicView cache so an account/destination replacement during
+        // the write cannot be overwritten with a stale snapshot.
+        if self
+            .validate_usage_poll_fence(upstream, fence)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let post_write_view = self.dynamic_view.load();
+        let still_matches = post_write_view
+            .upstreams_snapshot()
+            .iter()
+            .find(|u| u.id == upstream.id)
+            .and_then(|live| upstream_base_url(live).ok())
+            .is_some_and(|live_url| {
+                live_url.as_str().trim_end_matches('/') == base_url.as_str().trim_end_matches('/')
+            });
+        if !still_matches {
+            return;
+        }
+        post_write_view
             .codex_model_catalog_cache
             .write()
             .upsert_snapshot(snapshot);

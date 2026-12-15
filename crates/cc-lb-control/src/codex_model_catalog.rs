@@ -892,6 +892,14 @@ mod tests {
         let prolite_models = prolite_only["models"].as_array().expect("models");
         assert_eq!(prolite_models.len(), 2);
         assert_eq!(prolite_models[0]["service_tiers"], json!(["priority"]));
+
+        // Mixed warm + cold pool must NOT serve a partial union as authoritative.
+        let cold_pro = Uuid::new_v4();
+        assert!(
+            cache
+                .union_codex_catalog(&[prolite, cold_pro], 1010)
+                .is_none()
+        );
     }
 
     #[test]
