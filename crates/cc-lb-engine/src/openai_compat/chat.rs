@@ -11,6 +11,7 @@ use cc_lb_domain::{
     OpenaiOauthCompatPolicy,
 };
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -472,6 +473,7 @@ pub struct ChatStreamTranslator {
     content: String,
     refusal: String,
     tool_calls: Vec<ToolCall>,
+    output_items: BTreeMap<usize, Value>,
     stopped: bool,
     terminal_seen: bool,
     finish_reason: Option<&'static str>,
@@ -493,6 +495,7 @@ impl ChatStreamTranslator {
             content: String::new(),
             refusal: String::new(),
             tool_calls: Vec::new(),
+            output_items: BTreeMap::new(),
             stopped: false,
             terminal_seen: false,
             finish_reason: None,
@@ -527,11 +530,21 @@ impl ChatStreamTranslator {
                 self.delta_chunk(json!({"refusal": delta}))
             }
             "response.output_item.added" => self.push_tool_start(event),
+            "response.output_item.done" => {
+                if let Some(item) = event.get("item") {
+                    let index = event
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .and_then(|value| usize::try_from(value).ok())
+                        .unwrap_or(self.output_items.len());
+                    self.output_items.insert(index, item.clone());
+                }
+                Vec::new()
+            }
             "response.function_call_arguments.delta" => self.push_tool_args(event),
             "response.completed" | "response.incomplete" => {
                 self.terminal_seen = true;
-                self.record_terminal(event);
-                Vec::new()
+                self.record_terminal(event)
             }
             "response.failed" | "error" => {
                 self.terminal_seen = true;
@@ -623,6 +636,10 @@ impl ChatStreamTranslator {
         let Some(item) = event.get("item") else {
             return Vec::new();
         };
+        self.push_tool_call_item(item)
+    }
+
+    fn push_tool_call_item(&mut self, item: &Value) -> Vec<Value> {
         if item.get("type").and_then(Value::as_str) != Some("function_call") {
             return Vec::new();
         }
@@ -665,7 +682,7 @@ impl ChatStreamTranslator {
         )
     }
 
-    fn record_terminal(&mut self, event: &Value) {
+    fn record_terminal(&mut self, event: &Value) -> Vec<Value> {
         let response = event.get("response");
         self.usage = response.and_then(|response| response.get("usage")).cloned();
         let reason = response
@@ -677,6 +694,60 @@ impl ChatStreamTranslator {
             Some("content_filter") => Some("content_filter"),
             _ => None,
         };
+        if !self.content.is_empty()
+            || !self.refusal.is_empty()
+            || !self.tool_calls.is_empty()
+            || !self.held.is_empty()
+        {
+            return Vec::new();
+        }
+        let terminal_output = response
+            .and_then(|response| response.get("output"))
+            .and_then(Value::as_array)
+            .filter(|items| !items.is_empty());
+        let fallback_items: Vec<Value> = match terminal_output {
+            Some(items) => items.clone(),
+            None => std::mem::take(&mut self.output_items)
+                .into_values()
+                .collect(),
+        };
+        let mut chunks = Vec::new();
+        for item in &fallback_items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                        for part in parts {
+                            match part.get("type").and_then(Value::as_str) {
+                                Some("output_text") => {
+                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                                        chunks.extend(self.push_text(text));
+                                        if self.stopped {
+                                            return chunks;
+                                        }
+                                    }
+                                }
+                                Some("refusal") => {
+                                    if let Some(refusal) =
+                                        part.get("refusal").and_then(Value::as_str)
+                                        && !refusal.is_empty()
+                                    {
+                                        self.refusal.push_str(refusal);
+                                        chunks
+                                            .extend(self.delta_chunk(json!({"refusal": refusal})));
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Some("function_call") => {
+                    chunks.extend(self.push_tool_call_item(item));
+                }
+                _ => {}
+            }
+        }
+        chunks
     }
 
     fn finish_reason_value(&self) -> &'static str {
@@ -1477,5 +1548,68 @@ data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"default\
         assert!(first_id.starts_with("chatcmpl-"));
         assert!(first_created > 0);
         assert!(second_created >= first_created);
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_text_and_tool_calls_from_completed_output_without_deltas() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"from completed\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":1}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "from completed");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "lookup"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":1}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_from_output_item_done_when_completed_output_empty() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"from item done\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "from item done");
+        assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn chat_from_sse_does_not_duplicate_output_when_deltas_were_received() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"streamed\"}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"streamed\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"total_tokens\":2}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "streamed");
+    }
+
+    #[test]
+    fn chat_from_sse_terminal_backfill_stops_after_stop_sequence() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&["STOP"])
+        };
+        let body = b"data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"before STOP after\"}]},{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "before ");
+        assert!(parsed["choices"][0]["message"].get("tool_calls").is_none());
+        assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
     }
 }

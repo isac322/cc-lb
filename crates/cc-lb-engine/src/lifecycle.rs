@@ -9046,13 +9046,20 @@ impl Lifecycle {
                             Err(_) => Bytes::new(),
                         };
                     }
-                    Err(_) => {
+                    Err(error) => {
+                        tracing::warn!(
+                            upstream_id = %response_affinity_context.upstream_id,
+                            capability = ?response_affinity_context.capability,
+                            collect_error = ?error,
+                            upstream_body_bytes = downstream_body.len(),
+                            "buffered compatibility response conversion failed",
+                        );
                         parts.status = StatusCode::BAD_GATEWAY;
                         downstream_body = provider_error_body(
                             response_affinity_context.capability,
                             parts.status,
                             "server_error",
-                            "invalid compatibility response",
+                            error.public_message(),
                             None,
                         );
                     }
@@ -10179,6 +10186,26 @@ impl Lifecycle {
                 shaped_ctx
                     .downstream_headers
                     .remove(http::header::ACCEPT_ENCODING);
+            }
+            // Public OpenAI API clients routed to the ChatGPT Codex backend
+            // (`chatgpt.com/backend-api/codex/...`) do not send Codex client
+            // headers; Cloudflare on `chatgpt.com` rejects non-Codex/generic
+            // SDK `User-Agent` values with 403 `error code: 1010`. Preserve
+            // headers when the caller already identifies via `originator`, and
+            // skip Realtime calls targeting `api.openai.com`.
+            if !matches!(
+                capability,
+                ProviderCapability::OpenaiRealtimeCall | ProviderCapability::OpenaiRealtimeHangup
+            ) && !shaped_ctx.downstream_headers.contains_key("originator")
+            {
+                shaped_ctx.downstream_headers.insert(
+                    http::header::USER_AGENT,
+                    HeaderValue::from_static("codex-cli"),
+                );
+                shaped_ctx.downstream_headers.insert(
+                    HeaderName::from_static("originator"),
+                    HeaderValue::from_static("codex_cli_rs"),
+                );
             }
             if realtime_conversion {
                 shaped_ctx

@@ -1404,11 +1404,15 @@ impl ResponsesWebSocketGateway {
             .and_then(|id| self.owners.get(id))
             .filter(|owner| !owner.evicted_for_continuation)
             .cloned();
+        let request_path = self.request_path();
         let session_oauth = self.is_session_oauth_effective();
         if session_oauth
             && let Some(owner) = owner.as_ref()
             && owner.lane.as_deref() != lane.as_deref()
         {
+            if let Some(observer) = observer.as_ref() {
+                observe_admission_parsed_frame(observer, request_path, &frame, &body);
+            }
             return Err(WebSocketError::new(
                 400,
                 "previous_response_not_found",
@@ -1418,6 +1422,9 @@ impl ResponsesWebSocketGateway {
         }
         if owner.is_none() && session_oauth && previous.as_deref().is_some_and(|id| !id.is_empty())
         {
+            if let Some(observer) = observer.as_ref() {
+                observe_admission_parsed_frame(observer, request_path, &frame, &body);
+            }
             return Err(WebSocketError::new(
                 400,
                 "previous_response_not_found",
@@ -1429,6 +1436,9 @@ impl ResponsesWebSocketGateway {
             .as_ref()
             .is_some_and(|owner| owner.principal_id != auth.principal_id())
         {
+            if let Some(observer) = observer.as_ref() {
+                observe_admission_parsed_frame(observer, request_path, &frame, &body);
+            }
             return Err(WebSocketError::new(
                 400,
                 "previous_response_not_found",
@@ -1455,6 +1465,19 @@ impl ResponsesWebSocketGateway {
                 )
                 .await
         {
+            if let Some(observer) = observer.as_ref() {
+                observe_admission_parsed_frame(observer, request_path, &frame, &body);
+            }
+            tracing::info!(
+                request_id,
+                owner_upstream_id = %owner_ref.upstream_id,
+                previous_response_id = previous.as_deref().unwrap_or(""),
+                model = body
+                    .get("model")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(""),
+                "evicting Codex WebSocket response owner at admission for failover",
+            );
             self.evict_upstream_for_failover(owner_ref.upstream_id);
             return Err(WebSocketError::new(
                 400,
@@ -6972,6 +6995,43 @@ fn observe_authenticated_frame(observer: &LifecycleContext, info: cc_lb_lifecycl
     observer.emit_lifecycle(LifecycleEvent::AuthCompleted {
         event_id: observer.event_id().to_owned(),
         result: Ok(info),
+    });
+}
+
+fn observe_admission_parsed_frame(
+    observer: &LifecycleContext,
+    path: &str,
+    frame: &Bytes,
+    body: &Value,
+) {
+    observer.emit_lifecycle(LifecycleEvent::ParseCompleted {
+        event_id: observer.event_id().to_owned(),
+        result: Ok(cc_lb_lifecycle::ParseInfo {
+            path: path.to_owned(),
+            method: "GET".to_owned(),
+            model: body.get("model").and_then(Value::as_str).map(str::to_owned),
+            stream: true,
+            body_bytes: frame.len() as u64,
+            thinking_budget_tokens: None,
+            reasoning_effort: crate::responses_wire::reasoning_effort_from_responses_body(body),
+            thinking_level: None,
+            cache_breakpoints: Vec::new(),
+            cache_prefix_hash: None,
+            thread_id: None,
+            observed_session_id: None,
+            request_kind: None,
+            claude_agent_id: None,
+            claude_parent_agent_id: None,
+            parent_session_id: None,
+            client_app: None,
+            session_id_source: None,
+            message_id: None,
+            message_index: None,
+            message_count: None,
+            cache_control_message_indices: Vec::new(),
+            native_cache: None,
+            keepalive_session_key_hash: None,
+        }),
     });
 }
 
@@ -23285,6 +23345,72 @@ pub(crate) mod tests {
         assert!(
             xai_gw.session_overloaded_upstreams.is_empty(),
             "xAI WS must never enter session_overloaded_upstreams"
+        );
+    }
+
+    #[tokio::test]
+    async fn admission_previous_response_not_found_emits_parse_completed_with_model_and_body_bytes()
+    {
+        let fixture = PrewarmMultiUpstreamFixture::new().await;
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let mut assembler_rx = bus.attach_lifecycle_assembler(32);
+        let clock: cc_lb_clock::ClockHandle = Arc::new(cc_lb_clock::SystemClock);
+        let observer = LifecycleContext::new("ws-admit-prnf".to_owned(), bus, &clock);
+        observer.mark_authn_reached();
+
+        let mut gateway = fixture.gateway(HeaderMap::new());
+        gateway.session_oauth = true;
+
+        let body = serde_json::json!({
+            "type": "response.create",
+            "model": "gpt-6.2-sol",
+            "reasoning": { "effort": "high" },
+            "previous_response_id": "resp_missing_from_connection",
+            "store": false,
+            "input": []
+        });
+        let frame = Bytes::from(serde_json::to_vec(&body).unwrap());
+        let expected_len = frame.len() as u64;
+        let err = gateway
+            .admit_client(
+                fixture.auth.clone(),
+                frame,
+                body,
+                Some(observer.clone()),
+                "req-admit-prnf",
+                std::time::Instant::now(),
+                None,
+            )
+            .await
+            .expect_err("unknown previous_response_id on oauth session must return 400");
+        terminate_error(&observer, &err);
+        assert_eq!(err.status, 400);
+        assert_eq!(err.code, "previous_response_not_found");
+
+        let mut parse_info = None;
+        let mut terminated_msg = None;
+        while let Ok(event) = assembler_rx.try_recv() {
+            match event {
+                LifecycleEvent::ParseCompleted {
+                    result: Ok(info), ..
+                } => {
+                    parse_info = Some(info);
+                }
+                LifecycleEvent::RequestTerminated {
+                    internal_errors, ..
+                } => {
+                    terminated_msg = internal_errors.into_iter().find_map(|err| err.message);
+                }
+                _ => {}
+            }
+        }
+        let info = parse_info.expect("admit_client 400 must emit ParseCompleted");
+        assert_eq!(info.model.as_deref(), Some("gpt-6.2-sol"));
+        assert_eq!(info.body_bytes, expected_len);
+        assert_eq!(info.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(
+            terminated_msg.as_deref(),
+            Some("The previous response is not available on this connection")
         );
     }
 }
