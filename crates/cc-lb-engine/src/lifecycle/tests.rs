@@ -2855,6 +2855,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         owner_epoch: None,
         ttl_secs: 3_600,
         counts_for_health_recovery: true,
+        allow_codex_catalog_merge: false,
     };
     let response = lifecycle.relay_response(
         response,

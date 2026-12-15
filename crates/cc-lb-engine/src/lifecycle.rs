@@ -4635,6 +4635,7 @@ impl Lifecycle {
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys: Vec::new(),
             counts_for_health_recovery: true,
+            allow_codex_catalog_merge: false,
         };
         bind_upstream_affinity_keys(
             &context,
@@ -8211,6 +8212,7 @@ impl Lifecycle {
             ttl_secs: self.config.upstream_affinity_ttl.as_secs(),
             session_hint_keys,
             counts_for_health_recovery,
+            allow_codex_catalog_merge: !has_extra_catalog_query_params,
         };
         response = self
             .finish_success_response(
@@ -9200,6 +9202,7 @@ impl Lifecycle {
             );
         }
         if response_affinity_context.capability == ProviderCapability::OpenaiModels
+            && response_affinity_context.allow_codex_catalog_merge
             && compat_response_plan.is_none()
             && status.is_success()
             && !body_collect_failed
