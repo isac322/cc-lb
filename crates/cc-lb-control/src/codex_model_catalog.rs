@@ -461,9 +461,12 @@ impl CodexModelCatalogCache {
             .filter_map(|id| self.fresh_snapshot(*id, now_unix_secs))
             .collect();
         // Never serve a partial union as authoritative: if any eligible
-        // upstream is still cold or stale, fall back to upstream forwarding
-        // (which prefers cold upstreams first and merges the live response with
-        // cached snapshots) so models exclusive to cold accounts are not hidden.
+        // upstream is still cold or stale, fall back to single-upstream
+        // forwarding (which prefers the broadest cold plan and read-only
+        // merges any already-warm snapshots). Synchronous multi-upstream
+        // fan-out on the proxy hot path is intentionally avoided; the
+        // background OAuth scheduler warms all accounts off-path so steady-
+        // state calls serve the complete union locally.
         if snaps.len() != eligible_upstream_ids.len() {
             return None;
         }
