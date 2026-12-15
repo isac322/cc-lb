@@ -20,7 +20,9 @@ export interface ErrorCodeExplanation {
   known: boolean;
 }
 
-const KNOWN: Record<string, Omit<ErrorCodeExplanation, 'known'>> = {
+type ErrorCodeCopy = Omit<ErrorCodeExplanation, 'known'>;
+
+const KNOWN: Record<string, ErrorCodeCopy> = {
   body_too_large: {
     summary: 'The request body was larger than the proxy accepts.',
     nextStep: 'Send a smaller request.',
@@ -157,10 +159,89 @@ const KNOWN: Record<string, Omit<ErrorCodeExplanation, 'known'>> = {
     nextStep: null,
     target: null,
   },
+  model_not_allowed: {
+    summary:
+      'The requested model is not in this principal’s allowed models list.',
+    nextStep:
+      'Add the model to the principal’s allowed models, or switch the client to an allowed model.',
+    target: 'principal-limits',
+  },
+  principal_disabled: {
+    summary: 'This principal is disabled.',
+    nextStep:
+      'Re-enable the principal in Principals if it should continue sending requests.',
+    target: 'principal-limits',
+  },
+  key_revoked: {
+    summary: 'The proxy key used for this request has been revoked.',
+    nextStep:
+      'Issue a new proxy key or switch the client to an active credential.',
+    target: 'principal-limits',
+  },
+  key_expired: {
+    summary: 'The proxy key used for this request has expired.',
+    nextStep: 'Issue a new proxy key or rotate the client credential.',
+    target: 'principal-limits',
+  },
+  output_cap_exceeded: {
+    summary:
+      'The request’s output token bound violated a configured output-token cap.',
+    nextStep:
+      'Send a non-negative output token bound within the principal’s configured cap. If you need more output, raise the cap.',
+    target: 'principal-limits',
+  },
+  limit_unsatisfiable: {
+    summary:
+      'This single request’s estimated size exceeds the configured limit cap and cannot fit even in an empty window.',
+    nextStep: 'Reduce the request size or raise the principal’s limit cap.',
+    target: 'principal-limits',
+  },
+  limit_unavailable: {
+    summary:
+      'The proxy could not evaluate a configured rate, cost, or concurrency limit for this request.',
+    nextStep:
+      'Retry shortly; if it persists, check pricing catalog or limit storage health.',
+    target: null,
+  },
 };
 
-export function explainErrorCode(code: string): ErrorCodeExplanation {
-  const known = KNOWN[code];
+export const REQUEST_ERROR_CODES = Object.keys(KNOWN);
+
+// Older events used limit_rejected for several distinct admission failures.
+const LEGACY_LIMIT_REJECTIONS: Partial<Record<number, ErrorCodeCopy>> = {
+  400: {
+    summary: 'The request violated a configured output-token cap.',
+    nextStep: KNOWN.output_cap_exceeded.nextStep,
+    target: 'principal-limits',
+  },
+  401: {
+    summary: 'The proxy key used for this request was expired or revoked.',
+    nextStep: 'Rotate or reissue the client’s proxy key.',
+    target: 'principal-limits',
+  },
+  403: {
+    summary:
+      'A principal policy or access check rejected the request (such as an unallowed model or disabled principal).',
+    nextStep: 'Check the principal’s allowed models and enabled status.',
+    target: 'principal-limits',
+  },
+  503: {
+    summary: 'A limit backend or cost-estimation check was unavailable.',
+    nextStep:
+      'Retry shortly; if it persists, check limit storage or pricing catalog health.',
+    target: null,
+  },
+};
+
+export function explainErrorCode(
+  code: string,
+  status?: number | null,
+): ErrorCodeExplanation {
+  const legacy =
+    code === 'limit_rejected' && status != null
+      ? LEGACY_LIMIT_REJECTIONS[status]
+      : undefined;
+  const known = legacy ?? KNOWN[code];
   if (known) return { ...known, known: true };
   return {
     summary:

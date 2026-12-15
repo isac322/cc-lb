@@ -1,8 +1,12 @@
+use std::{fmt, sync::OnceLock};
+
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventListItem, RequestEventListQuery, StatusClass, StorageError,
-    StorageResult, model_filter_like_patterns,
+    RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
+    RequestEventStreamFilters, StatusClass, StorageError, StorageResult,
+    model_filter_like_patterns,
 };
 use sqlx::FromRow;
+use uuid::Uuid;
 
 use crate::SqliteStorage;
 use crate::map_sqlx_error;
@@ -106,7 +110,6 @@ const LIST_REQUEST_EVENTS_SQL_FILTERS: &str = "\
   AND (?3 IS NULL OR principal_id = ?3) \
   AND (?4 IS NULL OR lower(model) LIKE ?4 ESCAPE '\\' OR lower(model) LIKE ?16 ESCAPE '\\') \
   AND (?5 IS NULL OR upstream_id = ?5) \
-  AND (?17 IS NULL OR upstream_id IN (SELECT CAST(value AS TEXT) FROM json_each(?17))) \
   AND (?13 IS NULL OR thread_id = ?13) \
   AND (?6 IS NULL OR list_status BETWEEN ?6 AND ?7) \
   AND (?15 = 0 OR list_status >= 400 OR error_code IS NOT NULL) \
@@ -139,6 +142,86 @@ ORDER BY list_ts_ms DESC, \
          list_event_key DESC, \
          id DESC \
 LIMIT ?10";
+
+pub(super) struct ProviderEventFilter<'a> {
+    upstream_ids: &'a [Uuid],
+    unrouted_kinds: &'a [RequestEventKind],
+}
+
+impl<'a> ProviderEventFilter<'a> {
+    /// `None` means the provider scope cannot match any row.
+    pub(super) fn new(filters: &'a RequestEventStreamFilters) -> Option<Self> {
+        let Some(upstream_ids) = filters.provider_upstream_ids.as_deref() else {
+            return Some(Self {
+                upstream_ids: &[],
+                unrouted_kinds: &[],
+            });
+        };
+        let unrouted_kinds = filters
+            .provider_unrouted_event_kinds
+            .as_deref()
+            .unwrap_or_default();
+        (!upstream_ids.is_empty() || !unrouted_kinds.is_empty()).then_some(Self {
+            upstream_ids,
+            unrouted_kinds,
+        })
+    }
+
+    pub(super) fn json_binds(&self) -> impl Iterator<Item = StorageResult<String>> {
+        [
+            (!self.upstream_ids.is_empty()).then(|| serde_json::to_string(self.upstream_ids)),
+            (!self.unrouted_kinds.is_empty()).then(|| serde_json::to_string(self.unrouted_kinds)),
+        ]
+        .into_iter()
+        .flatten()
+        .map(|value| {
+            value.map_err(|error| StorageError::Fatal {
+                message: format!("request event provider filter serialization failed: {error}"),
+            })
+        })
+    }
+}
+
+/// Caches just the provider predicate shapes used by this statement.
+pub(super) struct ProviderEventSql([OnceLock<String>; 4]);
+
+impl ProviderEventSql {
+    pub(super) const fn new() -> Self {
+        Self([const { OnceLock::new() }; 4])
+    }
+
+    pub(super) fn statement(
+        &self,
+        filter: &ProviderEventFilter<'_>,
+        first_param: usize,
+        build: impl FnOnce(fmt::Arguments<'_>) -> String,
+    ) -> &str {
+        let [unscoped, routed, unrouted, both] = &self.0;
+        match (filter.upstream_ids.is_empty(), filter.unrouted_kinds.is_empty()) {
+            (true, true) => unscoped.get_or_init(|| build(format_args!(""))),
+            (false, true) => routed.get_or_init(|| {
+                build(format_args!(
+                    " AND upstream_id IN (SELECT CAST(value AS TEXT) FROM json_each(?{first_param}))"
+                ))
+            }),
+            (true, false) => unrouted.get_or_init(|| {
+                build(format_args!(
+                    " AND (upstream_id IS NULL AND event_kind IN \
+                           (SELECT value FROM json_each(?{first_param})))"
+                ))
+            }),
+            (false, false) => both.get_or_init(|| {
+                let kind_param = first_param + 1;
+                build(format_args!(
+                    " AND (upstream_id IN (SELECT CAST(value AS TEXT) FROM json_each(?{first_param})) \
+                           OR (upstream_id IS NULL AND event_kind IN \
+                              (SELECT value FROM json_each(?{kind_param}))))"
+                ))
+            }),
+        }
+        .as_str()
+    }
+}
 
 #[derive(FromRow)]
 pub(super) struct ListRow {
@@ -237,7 +320,10 @@ pub(super) async fn list_request_events(
         return Ok(Vec::new());
     }
 
-    let rows = bind_list_query(list_request_events_sql(query), query)?
+    let Some(provider_filter) = ProviderEventFilter::new(&query.filters) else {
+        return Ok(Vec::new());
+    };
+    let rows = bind_list_query(query, &provider_filter)?
         .fetch_all(storage.pool())
         .await
         .map_err(map_sqlx_error)?;
@@ -246,8 +332,8 @@ pub(super) async fn list_request_events(
 }
 
 fn bind_list_query<'q>(
-    sql: &'static str,
     query: &'q RequestEventListQuery,
+    provider_filter: &ProviderEventFilter<'_>,
 ) -> StorageResult<sqlx::query::QueryAs<'q, sqlx::Sqlite, ListRow, sqlx::sqlite::SqliteArguments>> {
     let (status_min, status_max) = query
         .filters
@@ -276,16 +362,8 @@ fn bind_list_query<'q>(
         .map_err(|error| StorageError::Fatal {
             message: format!("request event kind filter serialization failed: {error}"),
         })?;
-    let provider_upstream_ids_json = query
-        .filters
-        .provider_upstream_ids
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()
-        .map_err(|error| StorageError::Fatal {
-            message: format!("request event provider filter serialization failed: {error}"),
-        })?;
-    Ok(sqlx::query_as::<_, ListRow>(sql)
+    let sql = list_request_events_sql(query, provider_filter);
+    let mut statement = sqlx::query_as::<_, ListRow>(sql)
         .bind(u64_to_i64(
             query.since_unix_secs,
             "request event list since",
@@ -310,35 +388,40 @@ fn bind_list_query<'q>(
         .bind(event_kinds_json)
         .bind(i64::from(query.filters.errors_only))
         // Parameter `?16`: second arm of the model-pattern disjunction.
-        .bind(model_contains_pattern)
-        // Parameter `?17`: provider-qualified upstream ids as a JSON array.
-        .bind(provider_upstream_ids_json))
+        .bind(model_contains_pattern);
+    for value in provider_filter.json_binds() {
+        statement = statement.bind(value?);
+    }
+    Ok(statement)
 }
-fn list_request_events_sql(query: &RequestEventListQuery) -> &'static str {
-    static SQL: std::sync::LazyLock<[[String; 2]; 2]> = std::sync::LazyLock::new(|| {
-        [
-            LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME,
-            LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME,
-        ]
-        .map(|time_predicate| {
-            ["", LIST_REQUEST_EVENTS_EVENT_KIND_FILTER].map(|event_kind_predicate| {
-                [
-                    LIST_REQUEST_EVENTS_SQL_HEAD,
-                    time_predicate,
-                    " ",
-                    LIST_REQUEST_EVENTS_SQL_FILTERS,
-                    event_kind_predicate,
-                    LIST_REQUEST_EVENTS_SQL_TAIL,
-                ]
-                .concat()
-            })
-        })
-    });
+
+fn list_request_events_sql(
+    query: &RequestEventListQuery,
+    provider_filter: &ProviderEventFilter<'_>,
+) -> &'static str {
+    static BOUNDED: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
+    static UNBOUNDED: [ProviderEventSql; 2] = [const { ProviderEventSql::new() }; 2];
+
     // With no effective time bound, a ts skip-scan can materialize and sort
     // the whole log instead of reading one ordered page. Bounded windows
     // keep ts indexable so narrow historical/future reads still seek.
     let unbounded = query.since_unix_secs == 0 && query.until_unix_secs >= i64::MAX as u64;
-    SQL[usize::from(unbounded)][usize::from(query.filters.event_kinds.is_some())].as_str()
+    let ([all, with_kind], time_predicate) = if unbounded {
+        (&UNBOUNDED, LIST_REQUEST_EVENTS_SQL_UNBOUNDED_TIME)
+    } else {
+        (&BOUNDED, LIST_REQUEST_EVENTS_SQL_BOUNDED_TIME)
+    };
+    let (sql, event_kind_predicate) = if query.filters.event_kinds.is_some() {
+        (with_kind, LIST_REQUEST_EVENTS_EVENT_KIND_FILTER)
+    } else {
+        (all, "")
+    };
+    sql.statement(provider_filter, 17, |provider_predicate| {
+        format!(
+            "{LIST_REQUEST_EVENTS_SQL_HEAD}{time_predicate} \
+             {LIST_REQUEST_EVENTS_SQL_FILTERS}{event_kind_predicate}{provider_predicate}{LIST_REQUEST_EVENTS_SQL_TAIL}"
+        )
+    })
 }
 
 pub(super) async fn get_request_event(
@@ -383,19 +466,21 @@ pub(super) fn source_kind_filter(source_kind: Option<&str>) -> (bool, Option<&st
 mod tests {
     use std::sync::Arc;
 
-    use cc_lb_storage_api::{MetaStore, RequestEventKind, RequestEventStreamFilters};
+    use cc_lb_storage_api::{MetaStore, RequestEventHistogramQuery, RequestEventStore};
     use sqlx::{AssertSqlSafe, Execute, Row};
 
     use super::*;
 
     async fn explain_list(storage: &SqliteStorage, query: &RequestEventListQuery) -> Vec<String> {
-        let mut statement = bind_list_query(list_request_events_sql(query), query)
-            .expect("build production list query");
-        let sql = format!("EXPLAIN QUERY PLAN {}", list_request_events_sql(query));
+        let provider_filter =
+            ProviderEventFilter::new(&query.filters).expect("provider scope can match events");
+        let mut statement =
+            bind_list_query(query, &provider_filter).expect("build production list query");
         let arguments = statement
             .take_arguments()
             .expect("encode list arguments")
             .expect("list arguments");
+        let sql = format!("EXPLAIN QUERY PLAN {}", statement.sql().as_str());
         sqlx::query_with(AssertSqlSafe(sql), arguments)
             .fetch_all(storage.pool())
             .await
@@ -440,6 +525,127 @@ mod tests {
                 ..Default::default()
             },
             source_kind: source_kind.map(str::to_owned),
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_scope_filters_list_histogram_and_cursor_by_upstream_or_unrouted_kind() {
+        let temp_dir = tempfile::tempdir().expect("tempdir");
+        let database_url = format!(
+            "sqlite://{}",
+            temp_dir.path().join("providers.sqlite").display()
+        );
+        let storage = crate::open_sqlite(&database_url, Arc::new(cc_lb_clock::SystemClock))
+            .await
+            .expect("open sqlite");
+        storage.initialize().await.expect("initialize sqlite");
+
+        let ts = 1_900_000_000;
+        let upstream_id = Uuid::from_u128(1);
+        let messages = Some(RequestEventKind::Messages);
+        let responses = Some(RequestEventKind::OpenaiResponses);
+        for (request_id, upstream_id, event_kind) in [
+            ("routed", Some(upstream_id), responses),
+            ("unrouted", None, messages),
+            ("other-routed", Some(Uuid::from_u128(2)), messages),
+            ("other-unrouted", None, responses),
+            ("unclassified", None, None),
+        ] {
+            storage
+                .append_request_event(&RequestEvent {
+                    ts,
+                    ts_ms: Some(ts * 1_000),
+                    request_id: request_id.to_owned(),
+                    event_id: Some(request_id.to_owned()),
+                    upstream_id,
+                    event_kind,
+                    status: 403,
+                    ..Default::default()
+                })
+                .await
+                .expect("append event");
+        }
+        let cursor = storage
+            .current_request_event_cursor()
+            .await
+            .expect("current cursor");
+
+        let provider_scope = RequestEventStreamFilters {
+            provider_upstream_ids: Some(vec![upstream_id]),
+            provider_unrouted_event_kinds: Some(vec![RequestEventKind::Messages]),
+            ..Default::default()
+        };
+        let cases = [
+            (
+                RequestEventStreamFilters {
+                    upstream_id: Some(upstream_id),
+                    ..provider_scope.clone()
+                },
+                ["routed"].as_slice(),
+            ),
+            (
+                RequestEventStreamFilters {
+                    provider_unrouted_event_kinds: None,
+                    ..provider_scope.clone()
+                },
+                ["routed"].as_slice(),
+            ),
+            (
+                RequestEventStreamFilters {
+                    provider_upstream_ids: Some(Vec::new()),
+                    ..provider_scope.clone()
+                },
+                ["unrouted"].as_slice(),
+            ),
+            (
+                RequestEventStreamFilters {
+                    provider_upstream_ids: Some(Vec::new()),
+                    provider_unrouted_event_kinds: Some(Vec::new()),
+                    ..Default::default()
+                },
+                [].as_slice(),
+            ),
+            (provider_scope, ["routed", "unrouted"].as_slice()),
+        ];
+        for (filters, expected) in cases {
+            let mut list_query = timed_list_query(ts, ts, None, None, None, None);
+            list_query.filters = filters.clone();
+            let listed = storage
+                .list_request_events(&list_query)
+                .await
+                .expect("list events");
+            let mut listed_ids: Vec<_> = listed.iter().map(|row| row.request_id.as_str()).collect();
+            listed_ids.sort_unstable();
+            assert_eq!(listed_ids.as_slice(), expected, "list: {filters:?}");
+
+            let streamed = storage
+                .query_request_events_between_cursors(0, cursor, 10, &filters)
+                .await
+                .expect("cursor events");
+            let streamed_ids: Vec<_> = streamed
+                .iter()
+                .map(|(_, event)| event.request_id.as_str())
+                .collect();
+            assert_eq!(streamed_ids.as_slice(), expected, "cursor: {filters:?}");
+
+            let histogram = storage
+                .request_event_histogram(&RequestEventHistogramQuery {
+                    since_unix_secs: ts,
+                    until_unix_secs: ts,
+                    bucket_ms: 1_000,
+                    bucket_count: 1,
+                    filters,
+                    source_kind: None,
+                })
+                .await
+                .expect("histogram");
+            assert_eq!(
+                histogram
+                    .iter()
+                    .map(|bucket| bucket.total_count)
+                    .sum::<u64>(),
+                expected.len() as u64
+            );
         }
     }
 

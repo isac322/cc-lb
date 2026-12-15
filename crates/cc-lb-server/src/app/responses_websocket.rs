@@ -756,6 +756,10 @@ async fn send_responses_dispatch(
         ),
     };
     if let Some(error) = validation_error {
+        if error.is_local_admission_rejection() {
+            let ready = gateway.fail_dispatch(dispatch.turn_id, &error).await;
+            return (ready, vec![error]);
+        }
         let mut attempted = attempted_upstreams.clone();
         attempted.insert(upstream_id);
         return fail_dispatch_with_recovery_budget(
@@ -931,10 +935,7 @@ struct ConnectAttemptOutcome {
 }
 
 fn is_fatal_ws_connect_error(error: &WebSocketError) -> bool {
-    matches!(
-        error.code,
-        "authentication_error" | "reservation_expired" | "response_not_found" | "limit_rejected"
-    )
+    error.is_fatal_connect()
 }
 
 fn next_ws_candidate(

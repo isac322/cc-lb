@@ -196,6 +196,7 @@ fn kind_labels_cover_every_variant() {
             event_id: sample_event_id(),
             decision: LimitDecisionKind::Rejected {
                 reason: "quota".into(),
+                status: 429,
                 subject: LimitSubject {
                     principal_id: "p".into(),
                     key_id: "k".into(),

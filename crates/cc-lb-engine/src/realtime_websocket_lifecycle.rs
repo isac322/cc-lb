@@ -3,6 +3,7 @@ use crate::realtime_websocket::{
     RealtimeWebSocketKind, RealtimeWebSocketObservation, RealtimeWebSocketSession,
     RealtimeWebSocketTarget,
 };
+use crate::responses_websocket::WebSocketErrorOrigin;
 
 impl Lifecycle {
     pub fn begin_realtime_websocket(
@@ -140,9 +141,10 @@ impl Lifecycle {
             {
                 return Err(WebSocketError::new(
                     403,
-                    "model_not_allowed",
+                    error_codes::MODEL_NOT_ALLOWED,
                     "model is not allowed for this principal",
-                ));
+                )
+                .with_origin(WebSocketErrorOrigin::LocalPolicyOrValidation));
             }
             let allow_modelless = matches!(kind, RealtimeWebSocketKind::Openai)
                 && (call_id.is_some()
@@ -512,6 +514,7 @@ impl Lifecycle {
                     record,
                     auth.success(),
                     pricing_context,
+                    None,
                     || {
                         let use_image_rates = realtime_use_image_rates(kind);
                         let capability = classify_provider_capability(
@@ -530,12 +533,13 @@ impl Lifecycle {
                 .await
             {
                 Ok(limit) => limit,
-                Err(LimitRejectionErr { response, info }) => {
+                Err(LimitRejectionErr { info, .. }) => {
                     if let Some(observer) = observer.as_ref() {
                         observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
                             event_id: observer.event_id().to_owned(),
                             decision: cc_lb_lifecycle::LimitDecisionKind::Rejected {
-                                reason: info.reason_label.clone(),
+                                reason: info.error_code.to_owned(),
+                                status: info.status,
                                 subject: info.subject,
                                 request_summary: info.request_summary,
                                 route_summary: info.route_summary,
@@ -544,10 +548,11 @@ impl Lifecycle {
                         });
                     }
                     return Err(WebSocketError::new(
-                        response.status().as_u16(),
-                        error_codes::LIMIT_REJECTED,
-                        info.reason_label,
-                    ));
+                        info.status,
+                        info.error_code,
+                        info.client_message,
+                    )
+                    .with_origin(info.ws_origin));
                 }
             };
             let reservation_id = limit

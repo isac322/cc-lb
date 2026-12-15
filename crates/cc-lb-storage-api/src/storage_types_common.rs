@@ -25,6 +25,9 @@ pub struct RequestEventStreamFilters {
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
+    /// With a provider scope, also include rows with no upstream and one of
+    /// these stored event kinds.
+    pub provider_unrouted_event_kinds: Option<Vec<cc_lb_request_log::RequestEventKind>>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     /// Endpoint classification filter. `Some(kinds)` matches rows whose

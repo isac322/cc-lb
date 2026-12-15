@@ -1,6 +1,7 @@
 use cc_lb_storage_api::{
-    RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery, RequestProtocol,
-    StatusClass, StorageError, StorageResult, model_filter_like_patterns,
+    RequestEvent, RequestEventKind, RequestEventListItem, RequestEventListQuery,
+    RequestEventStreamFilters, RequestProtocol, StatusClass, StorageError, StorageResult,
+    model_filter_like_patterns,
 };
 use sqlx::{FromRow, Postgres, QueryBuilder};
 
@@ -205,6 +206,55 @@ pub(super) async fn list_request_events(
     rows.into_iter().map(list_row_to_item).collect()
 }
 
+/// Appends the provider predicate, or returns false if the scope cannot match.
+pub(super) fn push_provider_event_filter(
+    builder: &mut QueryBuilder<Postgres>,
+    filters: &RequestEventStreamFilters,
+    column_prefix: &'static str,
+) -> bool {
+    let Some(upstream_ids) = filters.provider_upstream_ids.as_deref() else {
+        return true;
+    };
+    let unrouted_kinds = filters
+        .provider_unrouted_event_kinds
+        .as_deref()
+        .unwrap_or_default();
+    if upstream_ids.is_empty() && unrouted_kinds.is_empty() {
+        return false;
+    }
+
+    let both = !upstream_ids.is_empty() && !unrouted_kinds.is_empty();
+    builder.push(if both { " AND (" } else { " AND " });
+    if !upstream_ids.is_empty() {
+        builder.push(column_prefix).push("upstream_id IN (");
+        let mut separated = builder.separated(", ");
+        for upstream_id in upstream_ids {
+            separated.push_bind(*upstream_id);
+        }
+        separated.push_unseparated(")");
+    }
+    if !unrouted_kinds.is_empty() {
+        if both {
+            builder.push(" OR ");
+        }
+        builder
+            .push("(")
+            .push(column_prefix)
+            .push("upstream_id IS NULL AND ")
+            .push(column_prefix)
+            .push("event_kind IN (");
+        let mut separated = builder.separated(", ");
+        for kind in unrouted_kinds {
+            separated.push_bind(kind.as_str());
+        }
+        separated.push_unseparated("))");
+    }
+    if both {
+        builder.push(")");
+    }
+    true
+}
+
 /// Builds the list statement behind `prefix` (empty for execution,
 /// `EXPLAIN …` for plan inspection), so plan tests see the exact production
 /// SQL. `None` means the page is empty without querying.
@@ -248,16 +298,8 @@ pub(super) fn list_request_events_query(
         builder.push(" AND r.upstream_id = ");
         builder.push_bind(upstream_id);
     }
-    if let Some(provider_upstream_ids) = query.filters.provider_upstream_ids.as_ref() {
-        if provider_upstream_ids.is_empty() {
-            return Ok(None);
-        }
-        builder.push(" AND r.upstream_id IN (");
-        let mut separated = builder.separated(", ");
-        for upstream_id in provider_upstream_ids {
-            separated.push_bind(*upstream_id);
-        }
-        separated.push_unseparated(")");
+    if !push_provider_event_filter(&mut builder, &query.filters, "r.") {
+        return Ok(None);
     }
     if let Some(thread_id) = query.filters.thread_id.as_deref() {
         builder.push(" AND r.thread_id = ");

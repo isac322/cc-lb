@@ -65,6 +65,7 @@ fn handle_event(audit_sink: &AuditWriterSink, event: LifecycleEvent) {
         event_id,
         decision:
             LimitDecisionKind::Rejected {
+                status,
                 subject,
                 request_summary,
                 route_summary,
@@ -84,12 +85,14 @@ fn handle_event(audit_sink: &AuditWriterSink, event: LifecycleEvent) {
         .increment(1);
         return;
     };
-    metrics::counter!(
-        "cclb_limit_hits_total",
-        "kind" => violation.clone(),
-        "key_id" => subject.key_id.clone()
-    )
-    .increment(1);
+    if status == StatusCode::TOO_MANY_REQUESTS.as_u16() {
+        metrics::counter!(
+            "cclb_limit_hits_total",
+            "kind" => violation.clone(),
+            "key_id" => subject.key_id.clone()
+        )
+        .increment(1);
+    }
     if violation == "Concurrent" {
         metrics::counter!(
             "cclb_concurrent_rejects_total",
@@ -105,7 +108,7 @@ fn handle_event(audit_sink: &AuditWriterSink, event: LifecycleEvent) {
         route: request_summary.path,
         upstream: route_summary.upstream_name,
         model: Some(request_summary.model),
-        status: StatusCode::TOO_MANY_REQUESTS.as_u16(),
+        status,
         input_tokens: None,
         output_tokens: None,
         duration_ms: 0,
@@ -154,6 +157,7 @@ mod tests {
     use cc_lb_storage_api::{
         AuditEntry as StoredAuditEntry, AuditQueryScope, AuditStore, StorageError, StorageResult,
     };
+    use metrics_util::debugging::{DebugValue, DebuggingRecorder};
     use std::sync::Mutex as StdMutex;
 
     #[derive(Default)]
@@ -205,21 +209,16 @@ mod tests {
         }
     }
 
-    fn eid(s: &str) -> String {
-        s.to_owned()
-    }
-
-    #[tokio::test(flavor = "current_thread")]
-    async fn rejected_limit_decision_enqueues_audit_entry() {
-        let (tx, rx) = mpsc::channel(16);
-        let audit_store = Arc::new(RecordingAuditStore::default());
-        let (audit_sink, audit_join) = spawn_audit_writer(audit_store.clone(), 16);
-        let handle = spawn_lifecycle_limit_rejection_audit_subscriber(rx, Arc::new(audit_sink));
-
-        tx.send(LifecycleEvent::LimitDecision {
-            event_id: eid("audit-a"),
+    fn rejected_decision(
+        status: StatusCode,
+        reason: &str,
+        violation: Option<&str>,
+    ) -> LifecycleEvent {
+        LifecycleEvent::LimitDecision {
+            event_id: "audit-a".into(),
             decision: LimitDecisionKind::Rejected {
-                reason: "quota_exceeded".into(),
+                reason: reason.into(),
+                status: status.as_u16(),
                 subject: LimitSubject {
                     principal_id: "principal-a".into(),
                     key_id: "key-a".into(),
@@ -232,9 +231,26 @@ mod tests {
                 route_summary: RouteSummary {
                     upstream_name: "upstream-a".into(),
                 },
-                limit_violation: Some("monthly_tokens".into()),
+                limit_violation: violation.map(str::to_owned),
             },
-        })
+        }
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn rejected_limit_decision_enqueues_audit_entry() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let (tx, rx) = mpsc::channel(16);
+        let audit_store = Arc::new(RecordingAuditStore::default());
+        let (audit_sink, audit_join) = spawn_audit_writer(audit_store.clone(), 16);
+        let handle = spawn_lifecycle_limit_rejection_audit_subscriber(rx, Arc::new(audit_sink));
+
+        tx.send(rejected_decision(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota_exceeded",
+            Some("monthly_tokens"),
+        ))
         .await
         .unwrap();
         drop(tx);
@@ -252,6 +268,50 @@ mod tests {
         assert_eq!(entry.model.as_deref(), Some("claude-sonnet-4"));
         assert_eq!(entry.status, StatusCode::TOO_MANY_REQUESTS.as_u16());
         assert_eq!(entry.limit_violation.as_deref(), Some("monthly_tokens"));
+        assert!(
+            snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .any(|(key, _, _, value)| {
+                    key.key().name() == "cclb_limit_hits_total"
+                        && matches!(value, DebugValue::Counter(1))
+                })
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn concurrent_limit_outage_is_audited_without_counting_a_limit_hit() {
+        let recorder = DebuggingRecorder::new();
+        let snapshotter = recorder.snapshotter();
+        let _recorder_guard = metrics::set_default_local_recorder(&recorder);
+        let (tx, rx) = mpsc::channel(16);
+        let audit_store = Arc::new(RecordingAuditStore::default());
+        let (audit_sink, audit_join) = spawn_audit_writer(audit_store.clone(), 16);
+        let handle = spawn_lifecycle_limit_rejection_audit_subscriber(rx, Arc::new(audit_sink));
+
+        tx.send(rejected_decision(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "concurrent request limit backend unavailable",
+            Some("Concurrent"),
+        ))
+        .await
+        .unwrap();
+        drop(tx);
+        handle.shutdown().await;
+        audit_join.await.unwrap();
+
+        let entries = audit_store.entries.lock().unwrap();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].status, StatusCode::SERVICE_UNAVAILABLE.as_u16());
+        assert_eq!(entries[0].limit_violation.as_deref(), Some("Concurrent"));
+        assert!(
+            !snapshotter
+                .snapshot()
+                .into_vec()
+                .into_iter()
+                .any(|(key, _, _, _)| key.key().name() == "cclb_limit_hits_total")
+        );
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -261,25 +321,11 @@ mod tests {
         let (audit_sink, audit_join) = spawn_audit_writer(audit_store.clone(), 16);
         let handle = spawn_lifecycle_limit_rejection_audit_subscriber(rx, Arc::new(audit_sink));
 
-        tx.send(LifecycleEvent::LimitDecision {
-            event_id: eid("audit-b"),
-            decision: LimitDecisionKind::Rejected {
-                reason: "quota_exceeded".into(),
-                subject: LimitSubject {
-                    principal_id: "principal-b".into(),
-                    key_id: "key-b".into(),
-                },
-                request_summary: LimitRequestSummary {
-                    model: String::new(),
-                    path: String::new(),
-                    method: String::new(),
-                },
-                route_summary: RouteSummary {
-                    upstream_name: String::new(),
-                },
-                limit_violation: None,
-            },
-        })
+        tx.send(rejected_decision(
+            StatusCode::TOO_MANY_REQUESTS,
+            "quota_exceeded",
+            None,
+        ))
         .await
         .unwrap();
         drop(tx);

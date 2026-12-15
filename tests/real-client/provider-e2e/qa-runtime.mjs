@@ -62,6 +62,18 @@ function sameLimits(a = [], b = []) {
   return JSON.stringify(a.map(key).sort()) === JSON.stringify(b.map(key).sort());
 }
 
+const LOCAL_ADMISSION_ERROR_CODES = new Set([
+  'limit_rejected',
+  'model_not_allowed',
+  'principal_disabled',
+  'principal_missing',
+  'key_revoked',
+  'key_expired',
+  'output_cap_exceeded',
+  'limit_unsatisfiable',
+  'limit_unavailable',
+]);
+
 const CRITICAL_DROP_REASONS = ['lifecycle_assembler_full', 'storage_error', 'subscription_quota_full'];
 const DROP_METRIC_RE = /(drop|_full|lagged|storage_error|overflow|queue_full)/i;
 const SECRET_KEY_RE = /(api[_-]?key(?!_id)|token|secret|authorization|password|plaintext|master)/i;
@@ -1154,17 +1166,19 @@ async function readJson(file) {
   try { return JSON.parse(await readFile(file, 'utf8')); } catch { return null; }
 }
 
-// Attempts = committed provider-bound events (upstream_id present) for this
-// principal, EXCLUDING local limit rejections (error_code 'limit_rejected'):
-// cc-lb selects an upstream before reserve, so those carry upstream_id but were
-// never dispatched. Provider 4xx/404/429 and transport failures still count.
+// Count committed events with an upstream_id, except local admission rejections.
+// A rejection after route selection can have an upstream_id without a dispatch.
+// Provider 4xx responses and transport failures still count.
 export async function budgetStatus(ctx) {
   const { events } = await drainDelta(ctx, 0, ctx.principalId ? { principal_id: ctx.principalId } : {});
   const byId = new Map();
   for (const e of events) byId.set(e.request_id || `${e.ts}-${byId.size}`, e);
-  const all = [...byId.values()];
-  const localLimitRejections = all.filter((e) => e.error_code === 'limit_rejected');
-  const attemptsEvents = all.filter((e) => e.upstream_id && e.error_code !== 'limit_rejected');
+  let localAdmissionRejections = 0;
+  const attemptsEvents = [];
+  for (const e of byId.values()) {
+    if (LOCAL_ADMISSION_ERROR_CODES.has(e.error_code)) localAdmissionRejections += 1;
+    else if (e.upstream_id) attemptsEvents.push(e);
+  }
   const costMicros = attemptsEvents.reduce((sum, e) => sum + (Number(e.cost_usd_micros) || 0), 0);
   // Unknown cost = a committed provider attempt without cost_usd_micros that may
   // have generated: 2xx, client-cancelled 499, or any attempt reporting tokens.
@@ -1182,7 +1196,7 @@ export async function budgetStatus(ctx) {
     costUsd: sliceCostUsd,
     costKnown: unpriced.length === 0,
     unpricedRequestIds: unpriced.map((e) => e.request_id),
-    localLimitRejections: localLimitRejections.length,
+    localAdmissionRejections,
     catalogPriced: ctx.costCatalog?.modelPriced === true,
     note: 'Only committed request events are counted; in-flight requests are invisible until committed (use waitForRequestEvents after each turn).',
   };
@@ -1395,16 +1409,16 @@ export async function ensureGeminiCliQuotaReady(ctx, {
     const page = await drainDelta(ctx, cursor, { principal_id: ctx.principalId });
     cursor = page.cursor;
     for (const e of page.events) seen.set(e.request_id || `${e.ts}-${seen.size}`, e);
-    providerEvents = [...seen.values()].filter((e) => e.error_code !== 'limit_rejected');
+    providerEvents = [...seen.values()].filter((e) => !LOCAL_ADMISSION_ERROR_CODES.has(e.error_code));
     if (providerEvents.length >= 1 || Date.now() >= evDeadline) break;
     await sleep(500);
   }
-  const localEvents = [...seen.values()].filter((e) => e.error_code === 'limit_rejected');
   await writeEvidence(path.join(ctx.evidenceDir, 'events-quota-probe.jsonl'),
     [...seen.values()].map((e) => JSON.stringify(redact(e))).join('\n') + (seen.size ? '\n' : ''));
   const ev = providerEvents[0];
   result.checks.events = {
-    baselineCursor: baseline.eventCursor, finalCursor: cursor, localLimitRejected: localEvents.length,
+    baselineCursor: baseline.eventCursor, finalCursor: cursor,
+    localAdmissionRejections: seen.size - providerEvents.length,
     providerEvents: providerEvents.length,
     event: ev ? { request_id: ev.request_id, status: ev.status, error_code: ev.error_code ?? null, upstream_id: ev.upstream_id ?? null,
       cost_usd_micros: ev.cost_usd_micros ?? null, input_tokens: ev.input_tokens ?? null, output_tokens: ev.output_tokens ?? null } : null,
