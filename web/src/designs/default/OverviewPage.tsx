@@ -344,7 +344,6 @@ const KPI_CELL_CLASS = [
 export function ValueTile({
   label,
   value,
-  valueSuffix,
   valueExact,
   legend,
   sub,
@@ -361,7 +360,6 @@ export function ValueTile({
 }: {
   label: string;
   value: React.ReactNode;
-  valueSuffix?: string;
   /**
    * Full-precision rendering of `value`, shown to screen readers and as the
    * hover `title` whenever the visible figure is a compacted form.
@@ -455,9 +453,6 @@ export function ValueTile({
             title={valueExact ?? undefined}
           >
             <span className="min-w-0 truncate">{value}</span>
-            {valueSuffix ? (
-              <span className="shrink-0">{valueSuffix}</span>
-            ) : null}
             {valueExact != null ? (
               <span className="sr-only">{` (${valueExact})`}</span>
             ) : null}
@@ -720,9 +715,7 @@ function PrincipalCostCell({
   const indeterminate = isIndeterminatePricing(principal.pricing_completeness);
   const qualifier = pricingQualifier(principal);
   const partial = principal.pricing_completeness === 'partial';
-  const text = indeterminate
-    ? '—'
-    : `${fmtPrincipalCost(totalMicros)}${partial ? '+' : ''}`;
+  const text = indeterminate ? '—' : fmtPrincipalCost(totalMicros);
   const exactText = indeterminate
     ? `${qualifier} for this window`
     : `${formatPrincipalCostMicros(totalMicros)}${partial ? ` (${qualifier})` : ''}`;
@@ -2480,9 +2473,6 @@ export function ProviderOverviewPage({
                         label="Cost at list price"
                         loading={summary.isPending}
                         value={noTraffic ? '—' : costValue}
-                        valueSuffix={
-                          !costIndeterminate && costPartial ? '+' : undefined
-                        }
                         valueExact={noTraffic ? undefined : costExact}
                         legend={
                           !noTraffic && (costIndeterminate || costPartial) ? (

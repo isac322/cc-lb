@@ -207,7 +207,7 @@ export function ApiUsageCard({
       const amount = fmtUsd(val * 1_000_000);
       if (pricing?.pricing_completeness !== 'partial') return amount;
       const qualifier = pricingQualifier(pricing);
-      return `${amount}+${qualifier ? ` (${qualifier})` : ''}`;
+      return `${amount}${qualifier ? ` (${qualifier})` : ''}`;
     }
     return val.toLocaleString();
   };
@@ -373,7 +373,7 @@ export function ApiUsageCard({
                     {month
                       ? isIndeterminatePricing(monthState)
                         ? '—'
-                        : `${fmtUsd(month.cost_usd_micros)}${monthState === 'partial' ? '+' : ''}`
+                        : fmtUsd(month.cost_usd_micros)
                       : 'No reading'}
                   </dd>
                   {isIndeterminatePricing(monthState) ||
@@ -473,7 +473,7 @@ export function ApiUsageCard({
                             title={qualifier}
                             aria-label={
                               qualifier
-                                ? `${fmtUsd(val * 1_000_000)}+ (${qualifier})`
+                                ? `${fmtUsd(val * 1_000_000)} (${qualifier})`
                                 : undefined
                             }
                           >
@@ -482,8 +482,9 @@ export function ApiUsageCard({
                             lastBucket?.[model.key] === undefined
                               ? '—'
                               : partial
-                                ? `${fmtUsd(val * 1_000_000)}+`
+                                ? fmtUsd(val * 1_000_000)
                                 : formatTooltip(val)}
+
                             {qualifier ? (
                               <span className="sr-only">{` (${qualifier})`}</span>
                             ) : null}

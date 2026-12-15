@@ -74,13 +74,13 @@ describe('PrincipalsActivity cost completeness', () => {
     [
       'legacy plus priced zero',
       { request_count: 2, priced_request_count: 1 },
-      '$0+',
+      '$0',
       'Partly priced',
     ],
     [
       'positive legacy',
       { virtual_cost_micros: 2_500_000 },
-      '$3+',
+      '$3',
       'Partly priced',
     ],
   ] as const)('keeps %s qualified', (_name, overrides, figure, caption) => {
@@ -124,9 +124,16 @@ describe('PrincipalsActivity cost completeness', () => {
       { ...bucket, unpriced_request_count: 1 },
     ]);
     const total = screen.getByTestId('principal-usage-total-cost');
-    expect(total.textContent).toBe('$3+');
-    expect(total.getAttribute('title')).toBe('Exact: $2.500000+');
+    expect(total.textContent).toBe('$3');
+    expect(total.getAttribute('title')).toBe('Exact: $2.500000');
     expect(screen.getByText('1 unpriced')).toBeDefined();
+    const rowCost = screen
+      .getByTestId('usage-row-cost')
+      .querySelector('[title]');
+    expect(rowCost?.textContent).toBe('$3');
+    expect(rowCost?.getAttribute('title')).toBe(
+      'Exact: $2.500000 (1 unpriced)',
+    );
   });
   it('preserves a known zero and legacy recorded costs', () => {
     const view = usage([{ ...bucket, priced_request_count: 1 }]);
@@ -137,8 +144,9 @@ describe('PrincipalsActivity cost completeness', () => {
     view.unmount();
     usage([{ ...bucket, virtual_cost_micros: 2_500_000 }]);
     expect(screen.getByTestId('principal-usage-total-cost').textContent).toBe(
-      '$3+',
+      '$3',
     );
+
     expect(screen.getByText('Partly priced')).toBeDefined();
   });
   it.each([

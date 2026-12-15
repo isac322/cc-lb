@@ -180,8 +180,10 @@ describe('PrincipalProviderTable pricing truth', () => {
       row('No usage', 'unmetered'),
     ]);
     const partial = screen.getAllByTestId('multi-provider-principal-row')[0];
-    expect(partial.textContent).toContain('$2.50+');
+    expect(partial.textContent).toContain('$2.50');
+    expect(partial.textContent).not.toContain('$2.50+');
     expect(partial.textContent).toContain('1 unpriced');
+
     expect(
       screen.getAllByTestId('multi-provider-principal-row')[1].textContent,
     ).toContain('$0.00');

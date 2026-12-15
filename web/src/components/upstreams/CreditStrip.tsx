@@ -316,7 +316,7 @@ export function CreditStrip({
               : month
                 ? isIndeterminatePricing(pricing)
                   ? '—'
-                  : `${fmtUsdCents(month.cost_usd_micros)}${pricing === 'partial' ? '+' : ''}`
+                  : fmtUsdCents(month.cost_usd_micros)
                 : NO_READING
           }
           sub={

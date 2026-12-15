@@ -334,13 +334,13 @@ export function PrincipalsActivity({
                     title={
                       isIndeterminatePricing(grandTotals.pricing_completeness)
                         ? undefined
-                        : `Exact: $${(grandTotals.cost / 1_000_000).toFixed(6)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`
+                        : `Exact: $${(grandTotals.cost / 1_000_000).toFixed(6)}`
                     }
                     className="text-display text-text"
                   >
                     {isIndeterminatePricing(grandTotals.pricing_completeness)
                       ? '—'
-                      : `${formatCostMicrosInteger(grandTotals.cost)}${grandTotals.pricing_completeness === 'partial' ? '+' : ''}`}
+                      : formatCostMicrosInteger(grandTotals.cost)}
                   </span>
                   {isIndeterminatePricing(grandTotals.pricing_completeness) ||
                   grandTotals.pricing_completeness === 'partial' ? (
@@ -355,14 +355,17 @@ export function PrincipalsActivity({
                   const indeterminate = isIndeterminatePricing(
                     totals.pricing_completeness,
                   );
-                  const suffix =
-                    totals.pricing_completeness === 'partial' ? '+' : '';
+                  const rowQualifier =
+                    totals.pricing_completeness === 'partial'
+                      ? pricingQualifier(totals)
+                      : undefined;
                   const costText = indeterminate
                     ? '—'
-                    : `${formatCostMicrosInteger(totals.cost)}${suffix}`;
+                    : formatCostMicrosInteger(totals.cost);
                   const exactTitle = indeterminate
                     ? undefined
-                    : `Exact: $${(totals.cost / 1_000_000).toFixed(6)}${suffix}`;
+                    : `Exact: $${(totals.cost / 1_000_000).toFixed(6)}${rowQualifier ? ` (${rowQualifier})` : ''}`;
+
                   return (
                     <div
                       key={`${principalId}-${provider}-cost`}

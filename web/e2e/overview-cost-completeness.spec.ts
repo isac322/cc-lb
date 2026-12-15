@@ -140,8 +140,9 @@ for (const width of [390, 768, 1440]) {
         const tile = page.getByTestId('overview-kpi-cost');
         await expect(tile).toBeVisible();
         const indeterminate = state === 'unpriced' || state === 'unknown';
-        const figure = `$${(amount / 1_000_000).toFixed(2)}${state === 'partial' ? '+' : ''}`;
+        const figure = `$${(amount / 1_000_000).toFixed(2)}`;
         await expect(tile.locator('[data-slot="value"]')).toContainText(indeterminate ? '—' : figure);
+        if (state === 'partial') await expect(tile.locator('[data-slot="value"]')).not.toContainText('+');
         const caption = CAPTION[state];
         if (caption) {
           const reason = tile.getByText(caption, { exact: true });
@@ -178,7 +179,8 @@ for (const width of [390, 768, 1440]) {
         const merged = page.getByTestId('multi-provider-principal-row');
         await expect(merged).toHaveCount(1);
         const totalCost = merged.locator('td').nth(1);
-        await expect(totalCost).toContainText(indeterminate ? '—' : `$${(amount * 2 / 1_000_000).toFixed(2)}${state === 'partial' ? '+' : ''}`);
+        await expect(totalCost).toContainText(indeterminate ? '—' : `$${(amount * 2 / 1_000_000).toFixed(2)}`);
+        if (state === 'partial') await expect(totalCost).not.toContainText('+');
         if (indeterminate) {
           const reason = merged.getByTitle(CAPTION[state]!).first();
           await expectNeutralReadable(reason);
@@ -233,22 +235,17 @@ for (const theme of ['dark', 'light'] as const) {
     await expect(tile).toBeVisible();
     await expect(neighbor).toBeVisible();
     await page.evaluate(() => document.fonts.ready);
-    await expect(tile.locator('[data-slot="value"]')).toContainText('$9000000000.00+');
+    await expect(tile.locator('[data-slot="value"]')).toContainText('$9000000000.00');
+    await expect(tile.locator('[data-slot="value"]')).not.toContainText('+');
     await expect(tile.getByTitle('$9000000000.00 (1 unpriced)')).toBeAttached();
-    const suffix = tile.getByText('+', { exact: true });
-    await expect(suffix).toBeVisible();
     expect(await tile.evaluate((element) => element.scrollWidth <= element.clientWidth)).toBe(true);
 
     const tileBox = await tile.boundingBox();
     const neighborBox = await neighbor.boundingBox();
-    const suffixBox = await suffix.boundingBox();
     expect(tileBox).not.toBeNull();
     expect(neighborBox).not.toBeNull();
-    expect(suffixBox).not.toBeNull();
     expect(tileBox!.y).toBe(neighborBox!.y);
     expect(tileBox!.x + tileBox!.width).toBeLessThanOrEqual(neighborBox!.x);
-    expect(suffixBox!.x).toBeGreaterThanOrEqual(tileBox!.x);
-    expect(suffixBox!.x + suffixBox!.width).toBeLessThanOrEqual(tileBox!.x + tileBox!.width);
   });
 }
 
@@ -258,8 +255,8 @@ for (const width of [390, 768, 1440]) {
       ['legacy all-zero/native omitted', {}, 'unknown', '—', 'Price unknown'],
       ['legacy plus unpriced', { request_count: 2, unpriced_request_count: 1 }, 'unknown', '—', 'Price unknown'],
       ['legacy plus auxiliary', { request_count: 2, unmetered_request_count: 1 }, 'unknown', '—', 'Price unknown'],
-      ['legacy plus priced zero', { request_count: 2, priced_request_count: 1 }, 'partial', '$0.00+', 'Partly priced'],
-      ['positive legacy', { virtual_cost_micros: 2_500_000 }, 'partial', '$2.50+', 'Partly priced'],
+      ['legacy plus priced zero', { request_count: 2, priced_request_count: 1 }, 'partial', '$0.00', 'Partly priced'],
+      ['positive legacy', { virtual_cost_micros: 2_500_000 }, 'partial', '$2.50', 'Partly priced'],
     ] as const) {
       test(`Forward-only ${name} at ${width}px in ${theme}`, async ({ page }) => {
         await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
@@ -299,8 +296,10 @@ for (const width of [390, 768, 1440]) {
         await page.goto('/?range=24h');
         const merged = page.getByTestId('multi-provider-principal-row');
         await expect(merged.locator('td').nth(1)).toContainText(
-          state === 'unknown' ? '—' : `$${(amount * 2 / 1_000_000).toFixed(2)}+`,
+          state === 'unknown' ? '—' : `$${(amount * 2 / 1_000_000).toFixed(2)}`,
         );
+        if (state === 'partial') await expect(merged.locator('td').nth(1)).not.toContainText('+');
+
         await expect(page.getByRole('columnheader', { name: 'Known-cost share' })).toBeVisible();
         if (state === 'unknown') {
           await expect(merged.locator('td').nth(2)).toHaveText('—');
