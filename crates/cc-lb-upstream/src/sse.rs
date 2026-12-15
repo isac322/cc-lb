@@ -140,6 +140,9 @@ pub struct SseDecoder {
     bom_pending: bool,
     /// Previous block ended with a lone `\r` at chunk end; absorb a following `\n`.
     swallow_lf: bool,
+    /// A swallowed `\n` from a split CRLF block terminator is sitting at the
+    /// start of `pending` and has not yet been merged into a subsequent block.
+    swallowed_lf_pending: bool,
     data_ranges: Vec<Range<usize>>,
     event_type: Option<Range<usize>>,
     last_event_id: Option<Range<usize>>,
@@ -156,6 +159,7 @@ impl SseDecoder {
             scan_from: 0,
             bom_pending: true,
             swallow_lf: false,
+            swallowed_lf_pending: false,
             data_ranges: Vec::new(),
             event_type: None,
             last_event_id: None,
@@ -194,7 +198,10 @@ impl SseDecoder {
             if self.swallow_lf {
                 match self.pending.get(self.scan_from) {
                     None => return Ok(None),
-                    Some(b'\n') => self.scan_from += 1,
+                    Some(b'\n') => {
+                        self.scan_from += 1;
+                        self.swallowed_lf_pending = true;
+                    }
                     Some(_) => {}
                 }
                 self.swallow_lf = false;
@@ -271,13 +278,13 @@ impl SseDecoder {
     fn dispatch(&mut self, block_end: usize) -> SseBlock {
         let raw = self.pending.split_to(block_end).freeze();
         self.scan_from = 0;
-        let data_ranges = std::mem::take(&mut self.data_ranges);
+        self.swallowed_lf_pending = false;
         let event_type = self.event_type.take();
         let last_event_id = self.last_event_id.take();
         let saw_comment = std::mem::take(&mut self.saw_comment);
         let saw_non_data_field = std::mem::take(&mut self.saw_non_data_field);
 
-        if data_ranges.is_empty() {
+        if self.data_ranges.is_empty() {
             let kind = if saw_comment {
                 NonDispatchKind::Comment
             } else if saw_non_data_field {
@@ -287,7 +294,7 @@ impl SseDecoder {
             };
             return SseBlock::NonDispatch(NonDispatchBlock { raw, kind });
         }
-        let data = match data_ranges.as_slice() {
+        let data = match self.data_ranges.as_slice() {
             [single] => raw.slice(single.clone()),
             ranges => {
                 let total = ranges.iter().map(|r| r.len()).sum::<usize>() + ranges.len() - 1;
@@ -301,6 +308,7 @@ impl SseDecoder {
                 Bytes::from(joined)
             }
         };
+        self.data_ranges.clear();
         SseBlock::Event(SseFrame {
             event_type: event_type.map(|r| raw.slice(r)),
             last_event_id: last_event_id.map(|r| raw.slice(r)),
@@ -324,6 +332,19 @@ impl SseDecoder {
         self.pending.iter().all(|b| matches!(b, b'\r' | b'\n'))
     }
 
+    /// Returns the trailing `\n` swallowed from a chunk-split CRLF block
+    /// terminator at EOF, if that single byte is all that remains pending.
+    pub fn take_swallowed_lf_tail(&mut self) -> Option<Bytes> {
+        if self.swallowed_lf_pending && self.pending.as_ref() == b"\n" {
+            self.pending.clear();
+            self.scan_from = 0;
+            self.swallowed_lf_pending = false;
+            Some(Bytes::from_static(b"\n"))
+        } else {
+            None
+        }
+    }
+
     /// Discards pending bytes and per-block parse state.
     ///
     /// BOM detection is not re-armed once the stream has started.
@@ -331,6 +352,7 @@ impl SseDecoder {
         self.pending.clear();
         self.scan_from = 0;
         self.swallow_lf = false;
+        self.swallowed_lf_pending = false;
         self.data_ranges.clear();
         self.event_type = None;
         self.last_event_id = None;
@@ -375,6 +397,20 @@ pub fn decode_sse_blocks(input: &[u8]) -> (Vec<SseBlock>, Option<Bytes>) {
         blocks.push(block);
     }
     (blocks, decoder.finish())
+}
+
+/// Decodes a complete byte buffer, returning only dispatched SSE events and
+/// discarding non-dispatch blocks incrementally without buffering them.
+pub fn decode_sse_events(input: &[u8]) -> (Vec<SseFrame>, Option<Bytes>) {
+    let mut decoder = SseDecoder::new(usize::MAX);
+    decoder.push(input);
+    let mut events = Vec::new();
+    while let Ok(Some(block)) = decoder.next_block() {
+        if let SseBlock::Event(frame) = block {
+            events.push(frame);
+        }
+    }
+    (events, decoder.finish())
 }
 
 #[cfg(test)]

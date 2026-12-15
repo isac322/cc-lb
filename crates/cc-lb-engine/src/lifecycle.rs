@@ -11128,6 +11128,7 @@ impl Lifecycle {
                             }
                             let hold_unsolicited_chunk = unsolicited_hold_pending;
                             let mut unsolicited_event_completed = false;
+                            let mut emitted_non_dispatch_in_chunk = false;
                                 while !raw_passthrough_current_chunk {
                                     if error_body_class != ErrorBodyClass::Sse {
                                         error_body_class =
@@ -11162,6 +11163,8 @@ impl Lifecycle {
                                                 // counts no semantic event, and records no
                                                 // provider error or completion.
                                                 if let Some(bytes) = keepalive {
+                                                    emitted_non_dispatch_in_chunk = true;
+                                                    raw_before_transform_output.clear();
                                                     batch_index = batch_index.saturating_add(1);
                                                     yield Ok::<Bytes, Infallible>(bytes);
                                                 }
@@ -12173,8 +12176,17 @@ impl Lifecycle {
                                         unsolicited_forwarded_bytes = sse_decoder.pending_len();
                                     }
                                 }
-                            } else if !transformed_output_started {
-                                raw_before_transform_output.push(data);
+                            } else if !transformed_output_started
+                                && protocol_codec.allows_raw_fail_open()
+                            {
+                                if emitted_non_dispatch_in_chunk {
+                                    if !sse_decoder.pending().is_empty() {
+                                        raw_before_transform_output
+                                            .push(Bytes::copy_from_slice(sse_decoder.pending()));
+                                    }
+                                } else {
+                                    raw_before_transform_output.push(data);
+                                }
                             }
                         }
                     }
@@ -13092,6 +13104,14 @@ impl Lifecycle {
                 {
                     deferred_terminal_chunks.push(body);
                 }
+            }
+            if upstream_body_eof
+                && (sse_transform_active || success_sse_affinity_gate)
+                && protocol_codec.is_identity()
+                && let Some(lf) = sse_decoder.take_swallowed_lf_tail()
+            {
+                batch_index = batch_index.saturating_add(1);
+                yield Ok::<Bytes, Infallible>(lf);
             }
             let mut keepalive_framing_complete = true;
             if native_sse_framing_error

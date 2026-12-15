@@ -608,11 +608,8 @@ fn decode_responses_renewal_usage(
     }
 
     let mut terminal_usage = None;
-    let (blocks, incomplete) = cc_lb_upstream::decode_sse_blocks(body);
-    for block in blocks {
-        let cc_lb_upstream::SseBlock::Event(frame) = block else {
-            continue;
-        };
+    let (frames, incomplete) = cc_lb_upstream::decode_sse_events(body);
+    for frame in frames {
         let event = ParsedSseFrame::parse(frame);
         let value = event.value().map_err(|_| "invalid OpenAI Responses SSE")?;
         if matches!(event.event_type(), Some("error" | "response.failed")) {

@@ -23,7 +23,7 @@ pub use retry::RetryDecision;
 pub use scrub::scrub_secret;
 pub use sse::{
     NonDispatchBlock, NonDispatchKind, NonUtf8EventName, SseBlock, SseDecodeError, SseDecoder,
-    SseFrame, decode_sse_blocks,
+    SseFrame, decode_sse_blocks, decode_sse_events,
 };
 pub use traits::{ApiKeyAwareSignerFactory, Signer, SignerFactory, UpstreamDialect};
 pub use transform::{

@@ -978,25 +978,20 @@ pub(crate) fn chat_completions_from_sse_bodies(
 /// A trailing unterminated block is dispatched as if the body ended with a
 /// blank line, matching how buffered (non-streaming) bodies are consumed.
 pub(crate) fn buffered_sse_frames(body: &[u8]) -> Vec<crate::sse_frame::ParsedSseFrame> {
-    let (blocks, tail) = cc_lb_upstream::decode_sse_blocks(body);
-    let tail_blocks = tail
+    let (frames, tail) = cc_lb_upstream::decode_sse_events(body);
+    let tail_frames = tail
         .filter(|tail| !tail.iter().all(u8::is_ascii_whitespace))
         .map(|tail| {
             let mut terminated = Vec::with_capacity(tail.len() + 2);
             terminated.extend_from_slice(&tail);
             terminated.extend_from_slice(b"\n\n");
-            cc_lb_upstream::decode_sse_blocks(&terminated).0
+            cc_lb_upstream::decode_sse_events(&terminated).0
         })
         .unwrap_or_default();
-    blocks
+    frames
         .into_iter()
-        .chain(tail_blocks)
-        .filter_map(|block| match block {
-            cc_lb_upstream::SseBlock::Event(frame) => {
-                Some(crate::sse_frame::ParsedSseFrame::parse(frame))
-            }
-            cc_lb_upstream::SseBlock::NonDispatch(_) => None,
-        })
+        .chain(tail_frames)
+        .map(crate::sse_frame::ParsedSseFrame::parse)
         .collect()
 }
 

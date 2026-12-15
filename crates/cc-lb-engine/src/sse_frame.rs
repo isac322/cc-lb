@@ -61,11 +61,8 @@ impl ParsedSseFrame {
     /// Parses the first dispatched event in `raw`, if any.
     #[cfg(test)]
     pub(crate) fn parse_raw_event(raw: &[u8]) -> Option<Self> {
-        let (blocks, _rest) = cc_lb_upstream::decode_sse_blocks(raw);
-        blocks.into_iter().find_map(|block| match block {
-            cc_lb_upstream::SseBlock::Event(frame) => Some(Self::parse(frame)),
-            cc_lb_upstream::SseBlock::NonDispatch(_) => None,
-        })
+        let (frames, _rest) = cc_lb_upstream::decode_sse_events(raw);
+        frames.into_iter().next().map(Self::parse)
     }
 
     /// Underlying decoded frame.

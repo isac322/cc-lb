@@ -34,11 +34,8 @@ impl ResponsesSseErrorContext {
         capability: ProviderCapability,
     ) -> TransformedSseOutput {
         let mut output = TransformedSseOutput::default();
-        let (blocks, _incomplete) = cc_lb_upstream::decode_sse_blocks(bytes);
-        for block in blocks {
-            let cc_lb_upstream::SseBlock::Event(frame) = block else {
-                continue;
-            };
+        let (frames, _incomplete) = cc_lb_upstream::decode_sse_events(bytes);
+        for frame in frames {
             let parsed = ParsedSseFrame::parse(frame);
             output.done |= parsed.is_done();
             if !output.completes_response {
