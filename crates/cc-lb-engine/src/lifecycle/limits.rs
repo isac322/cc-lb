@@ -47,6 +47,7 @@ fn admission_model_is_optional(capability: Option<ProviderCapability>) -> bool {
                 | ProviderCapability::XaiTts
                 | ProviderCapability::OpenaiModerations
                 | ProviderCapability::OpenaiCodexAuxiliary
+                | ProviderCapability::OpenaiRealtimeHangup
         )
     )
 }
