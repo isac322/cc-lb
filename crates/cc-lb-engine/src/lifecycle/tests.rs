@@ -2855,6 +2855,7 @@ async fn issue_1002_sse_relay_expires_from_dispatch_not_message_start()
         owner_epoch: None,
         ttl_secs: 3_600,
         counts_for_health_recovery: true,
+        codex_catalog_eligible_oauth_ids: Vec::new(),
     };
     let response = lifecycle.relay_response(
         response,

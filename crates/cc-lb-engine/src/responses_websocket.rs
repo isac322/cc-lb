@@ -5319,10 +5319,25 @@ impl ResponsesWebSocketGateway {
             .and_then(|cid| self.connection_oauth.get(&cid).copied())
             .unwrap_or(turn.prepared.oauth_transport);
         if is_oauth && let Some(usage) = turn.usage.as_mut() {
-            crate::usage_parser::apply_openai_oauth_service_tier(
-                usage,
-                turn.sent_service_tier.as_deref(),
-            );
+            let now_unix_secs = self.lifecycle.now_unix_secs();
+            let effective_sent = turn.sent_service_tier.as_deref().filter(|tier| {
+                let Some(upstream_id) = turn.upstream_id else {
+                    return true;
+                };
+                !self
+                    .lifecycle
+                    .dynamic_view()
+                    .load()
+                    .codex_model_catalog_cache
+                    .read()
+                    .is_tier_known_unsupported(
+                        upstream_id,
+                        turn.prepared.model.as_str(),
+                        tier,
+                        now_unix_secs,
+                    )
+            });
+            crate::usage_parser::apply_openai_oauth_service_tier(usage, effective_sent);
         }
         if let (Some(context), Some(usage)) = (
             turn.prepared.prompt_cache_observation_context.take(),

@@ -95,6 +95,15 @@ impl Provider {
                         .into_response();
                 }
                 let body;
+                if request.uri().path().ends_with("/models") {
+                    return (
+                        http::StatusCode::OK,
+                        axum::Json(json!({
+                            "models": [{"slug": "gpt-6.2-sol", "service_tiers": ["priority", "ultrafast"]}]
+                        })),
+                    )
+                        .into_response();
+                }
                 if inventory {
                     state.inventory_calls.fetch_add(1, Ordering::SeqCst);
                     assert_eq!(request.headers()["chatgpt-account-id"], "synthetic-workspace");

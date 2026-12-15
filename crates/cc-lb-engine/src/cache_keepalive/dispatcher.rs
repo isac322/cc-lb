@@ -249,10 +249,24 @@ impl KeepaliveDispatcher for AnthropicKeepaliveDispatcher {
                 let sent_service_tier = (upstream.kind == UpstreamKind::OpenaiOauth
                     && snapshot.surface.as_deref() == Some("responses"))
                 .then(|| {
+                    let now_unix_secs = cc_lb_clock::unix_secs(self.clock.now());
                     sonic_rs::get_from_slice(&keepalive_body, &["service_tier"])
                         .ok()
                         .and_then(|value| {
                             sonic_rs::JsonValueTrait::as_str(&value).map(str::to_owned)
+                        })
+                        .filter(|tier| {
+                            !self
+                                .dynamic_view
+                                .load()
+                                .codex_model_catalog_cache
+                                .read()
+                                .is_tier_known_unsupported(
+                                    snapshot.upstream_id,
+                                    snapshot.keepalive_model(),
+                                    tier,
+                                    now_unix_secs,
+                                )
                         })
                 });
                 let outcome = classify_success_body_with_surface(

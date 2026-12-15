@@ -23,6 +23,26 @@ pub fn catalog_query_for_public(query: Option<&str>) -> String {
     }
 }
 
+/// Filter a native Codex catalog (`{"models": [...]}`) by principal model
+/// allowlist while preserving every entry field verbatim.
+pub fn codex_model_list(catalog: &Value, is_model_allowed: &dyn Fn(&str) -> bool) -> Option<Value> {
+    let models = catalog.get("models")?.as_array()?;
+    let filtered: Vec<Value> = models
+        .iter()
+        .filter(|entry| {
+            entry
+                .get("slug")
+                .or_else(|| entry.get("id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(is_model_allowed)
+        })
+        .cloned()
+        .collect();
+    Some(json!({ "models": filtered }))
+}
+
 pub fn public_model_list(
     catalog: &Value,
     is_model_allowed: &dyn Fn(&str) -> bool,
