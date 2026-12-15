@@ -34,8 +34,8 @@ describe('CreditStrip pricing availability', () => {
     ['legacy all-zero/native omitted', 0, 0, 0, 0, '—', 'Price unknown'],
     ['legacy plus unpriced', 0, 1, 0, 0, '—', 'Price unknown'],
     ['legacy plus auxiliary', 0, 0, 1, 0, '—', 'Price unknown'],
-    ['legacy plus priced zero', 1, 0, 0, 0, '$0.00+', 'Partly priced'],
-    ['positive legacy', 0, 0, 0, 2_500_000, '$2.50+', 'Partly priced'],
+    ['legacy plus priced zero', 1, 0, 0, 0, '$0.00', 'Partly priced'],
+    ['positive legacy', 0, 0, 0, 2_500_000, '$2.50', 'Partly priced'],
   ] as const)(
     'keeps %s honest in estimated credits',
     (_name, priced, unpriced, unmetered, cost, figure, caption) => {
@@ -99,7 +99,10 @@ describe('CreditStrip pricing availability', () => {
     );
     expect(
       container.querySelector('[data-cell="Credits used"]')?.textContent,
-    ).toContain('$2.50+');
+    ).toContain('$2.50');
+    expect(
+      container.querySelector('[data-cell="Credits used"]')?.textContent,
+    ).not.toContain('$2.50+');
     expect(screen.getByText('Partly priced')).toBeDefined();
   });
   it.each(['known_zero', 'unmetered', undefined] as const)(

@@ -43,9 +43,8 @@ function CostValue({
 }) {
   const indeterminate = isIndeterminatePricing(pricing.pricing_completeness);
   const qualifier = pricingQualifier(pricing);
-  const text = indeterminate
-    ? '—'
-    : `${fmtCost(micros)}${pricing.pricing_completeness === 'partial' ? '+' : ''}`;
+  const text = indeterminate ? '—' : fmtCost(micros);
+
   return (
     <span
       className={

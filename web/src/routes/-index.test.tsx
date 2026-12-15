@@ -3957,13 +3957,13 @@ describe('Overview list-price completeness', () => {
     [
       'legacy plus priced zero',
       { request_count: 2, priced_request_count: 1 },
-      '$0.00+',
+      '$0.00',
       'Partly priced',
     ],
     [
       'positive legacy',
       { virtual_cost_micros: 2_500_000 },
-      '$2.50+',
+      '$2.50',
       'Partly priced',
     ],
   ] as const)(
@@ -4069,7 +4069,7 @@ describe('Overview list-price completeness', () => {
   );
 
   it.each([2_500_000, 9_000_000_000_000_000])(
-    'qualifies partial totals and cost hover at %d micros without losing the suffix',
+    'qualifies partial totals and cost hover at %d micros without a trailing plus',
     (amount) => {
       mockResolvedKpiQueries();
       const pricing = {
@@ -4095,14 +4095,12 @@ describe('Overview list-price completeness', () => {
       const tile = screen.getByTestId('overview-kpi-cost');
       const value = `$${(amount / 1_000_000).toFixed(2)}`;
       const exact = `${value} (1 unpriced)`;
-      expect(tile.textContent).toContain(`${value}+`);
+      expect(tile.textContent).toContain(value);
+      expect(tile.textContent).not.toContain(`${value}+`);
       const figure = within(tile).getByTitle(exact);
       expect(figure.getAttribute('title')).toBe(exact);
       expect(within(figure).getByText(value, { exact: true }).className).toBe(
         'min-w-0 truncate',
-      );
-      expect(within(figure).getByText('+', { exact: true }).className).toBe(
-        'shrink-0',
       );
       expect(within(figure).getByText(`(${exact})`).className).toBe('sr-only');
       expect(within(tile).getByText('1 unpriced').className).toBe(
@@ -4202,10 +4200,11 @@ describe('Overview list-price completeness', () => {
     expect(costTrigger('Zero').getAttribute('aria-label')).not.toContain(
       'No list price',
     );
-    expect(costTrigger('Partial').textContent).toContain('$1.00+');
+    expect(costTrigger('Partial').textContent).toBe('$1.00');
     expect(costTrigger('Partial').getAttribute('aria-label')).toContain(
       '1 unpriced',
     );
+
     fireEvent.click(screen.getByRole('button', { name: /^Cost$/ }));
     expect(names()).toEqual(['Zero', 'Partial', 'Unknown', 'Unpriced']);
   });
