@@ -474,9 +474,9 @@ pub struct ChatStreamTranslator {
     content: String,
     refusal: String,
     streamed_text_by_item: HashMap<String, String>,
-    streamed_text_order: Vec<String>,
+    streamed_text_order: Vec<(String, usize)>,
     streamed_refusal_by_item: HashMap<String, String>,
-    streamed_refusal_order: Vec<String>,
+    streamed_refusal_order: Vec<(String, usize)>,
     tool_calls: Vec<ToolCall>,
     output_items: BTreeMap<usize, Value>,
     stopped: bool,
@@ -536,7 +536,12 @@ impl ChatStreamTranslator {
                         .unwrap_or_default()
                         .to_owned();
                     if !key.is_empty() && !self.streamed_text_by_item.contains_key(&key) {
-                        self.streamed_text_order.push(key.clone());
+                        let output_index = event
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        self.streamed_text_order.push((key.clone(), output_index));
                     }
                     self.streamed_text_by_item
                         .entry(key)
@@ -557,7 +562,13 @@ impl ChatStreamTranslator {
                         .unwrap_or_default()
                         .to_owned();
                     if !key.is_empty() && !self.streamed_refusal_by_item.contains_key(&key) {
-                        self.streamed_refusal_order.push(key.clone());
+                        let output_index = event
+                            .get("output_index")
+                            .and_then(Value::as_u64)
+                            .and_then(|value| usize::try_from(value).ok())
+                            .unwrap_or(0);
+                        self.streamed_refusal_order
+                            .push((key.clone(), output_index));
                     }
                     self.streamed_refusal_by_item
                         .entry(key)
@@ -817,61 +828,74 @@ impl ChatStreamTranslator {
                 }
             }
         }
-        let missing_streamed_text: Vec<String> = if has_terminal_text {
-            self.streamed_text_order
-                .iter()
-                .filter(|id| !terminal_message_ids.contains(*id))
-                .filter_map(|id| self.streamed_text_by_item.get(id).cloned())
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let missing_streamed_refusal: Vec<String> = if has_terminal_refusal {
-            self.streamed_refusal_order
-                .iter()
-                .filter(|id| !terminal_message_ids.contains(*id))
-                .filter_map(|id| self.streamed_refusal_by_item.get(id).cloned())
-                .collect()
-        } else {
-            Vec::new()
-        };
+        enum BufferedItem<'a> {
+            MissingText(String),
+            MissingRefusal(String),
+            Terminal(&'a Value),
+        }
+        let mut ordered: BTreeMap<(usize, u8, usize), BufferedItem<'_>> = BTreeMap::new();
         if has_terminal_text {
+            for (seq, (id, output_index)) in self.streamed_text_order.iter().enumerate() {
+                if !terminal_message_ids.contains(id)
+                    && let Some(text) = self.streamed_text_by_item.get(id)
+                {
+                    ordered.insert(
+                        (*output_index, 0, seq),
+                        BufferedItem::MissingText(text.clone()),
+                    );
+                }
+            }
             self.content.clear();
             self.held.clear();
         }
         if has_terminal_refusal {
+            for (seq, (id, output_index)) in self.streamed_refusal_order.iter().enumerate() {
+                if !terminal_message_ids.contains(id)
+                    && let Some(refusal) = self.streamed_refusal_by_item.get(id)
+                {
+                    ordered.insert(
+                        (*output_index, 1, seq),
+                        BufferedItem::MissingRefusal(refusal.clone()),
+                    );
+                }
+            }
             self.refusal.clear();
         }
+        for (idx, item) in fallback_items.iter().enumerate() {
+            ordered.insert((idx, 2, idx), BufferedItem::Terminal(item));
+        }
         let mut chunks = Vec::new();
-        for text in &missing_streamed_text {
-            chunks.extend(self.push_text(text));
-            if self.stopped {
-                return chunks;
-            }
-        }
-        for refusal in &missing_streamed_refusal {
-            self.refusal.push_str(refusal);
-            chunks.extend(self.delta_chunk(json!({"refusal": refusal})));
-        }
-        for item in fallback_items {
-            match item.get("type").and_then(Value::as_str) {
-                Some("message") => {
-                    let (item_text, item_refusal) = extract_message_text_and_refusal(item);
-                    if !item_text.is_empty() {
-                        chunks.extend(self.push_text(&item_text));
-                        if self.stopped {
-                            return chunks;
+        for entry in ordered.into_values() {
+            match entry {
+                BufferedItem::MissingText(text) => {
+                    chunks.extend(self.push_text(&text));
+                    if self.stopped {
+                        return chunks;
+                    }
+                }
+                BufferedItem::MissingRefusal(refusal) => {
+                    self.refusal.push_str(&refusal);
+                    chunks.extend(self.delta_chunk(json!({"refusal": refusal})));
+                }
+                BufferedItem::Terminal(item) => match item.get("type").and_then(Value::as_str) {
+                    Some("message") => {
+                        let (item_text, item_refusal) = extract_message_text_and_refusal(item);
+                        if !item_text.is_empty() {
+                            chunks.extend(self.push_text(&item_text));
+                            if self.stopped {
+                                return chunks;
+                            }
+                        }
+                        if !item_refusal.is_empty() {
+                            self.refusal.push_str(&item_refusal);
+                            chunks.extend(self.delta_chunk(json!({"refusal": item_refusal})));
                         }
                     }
-                    if !item_refusal.is_empty() {
-                        self.refusal.push_str(&item_refusal);
-                        chunks.extend(self.delta_chunk(json!({"refusal": item_refusal})));
+                    Some("function_call") => {
+                        chunks.extend(self.reconcile_tool_call_item(item));
                     }
-                }
-                Some("function_call") => {
-                    chunks.extend(self.reconcile_tool_call_item(item));
-                }
-                _ => {}
+                    _ => {}
+                },
             }
         }
         chunks
@@ -1923,5 +1947,18 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_2
             parsed["choices"][0]["message"]["content"],
             "streamed terminal"
         );
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_orders_missing_streamed_item_by_output_index() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_2\",\"output_index\":1,\"delta\":\"second\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
     }
 }
