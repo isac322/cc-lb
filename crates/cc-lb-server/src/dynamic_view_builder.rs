@@ -691,6 +691,98 @@ pub async fn build_dynamic_view_with_scope_and_rate_limit_cache(
     Ok(builder.build())
 }
 
+pub(crate) async fn hydrate_codex_model_catalog_cache_into(
+    stores: &Stores,
+    upstreams: &[UpstreamRecord],
+    subscription_metadata: &[cc_lb_storage_api::UpstreamSubscriptionMetadataRecord],
+    aead: &AeadService,
+    cache: &RwLock<cc_lb_control::CodexModelCatalogCache>,
+) {
+    let mut live_fences: HashMap<Uuid, (Option<String>, String)> = HashMap::new();
+    let mut plans: HashMap<Uuid, String> = HashMap::new();
+    let metadata_by_upstream: HashMap<
+        Uuid,
+        &cc_lb_storage_api::UpstreamSubscriptionMetadataRecord,
+    > = subscription_metadata
+        .iter()
+        .map(|record| (record.upstream_id, record))
+        .collect();
+
+    for upstream in upstreams {
+        if upstream.kind != UpstreamKind::OpenaiOauth {
+            continue;
+        }
+        let tokens = upstream
+            .oauth_credentials
+            .as_ref()
+            .and_then(|creds| creds.decrypt(aead, upstream.id.as_bytes()).ok());
+        let account_id = tokens.as_ref().and_then(|bundle| bundle.account_id.clone());
+        let base_url = upstream
+            .base_url
+            .as_ref()
+            .map(url::Url::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("https://chatgpt.com/backend-api/codex")
+            .to_owned();
+        live_fences.insert(upstream.id, (account_id.clone(), base_url));
+
+        let plan_from_metadata = metadata_by_upstream
+            .get(&upstream.id)
+            .and_then(|meta| meta.raw_bootstrap.as_deref())
+            .and_then(|raw| {
+                let (identity, _generation) =
+                    cc_lb_oauth_protocol::oauth_account_from_bootstrap(Some(raw));
+                let bound = match (account_id.as_deref(), identity.account_id.as_deref()) {
+                    (Some(a), Some(b)) => a == b,
+                    (None, _) | (_, None) => true,
+                };
+                bound.then_some(identity.plan).flatten()
+            });
+        let plan_from_token = tokens.as_ref().and_then(|bundle| {
+            cc_lb_oauth_protocol::openai_identity_from_token(&bundle.access_token).plan
+        });
+        if let Some(plan) = plan_from_metadata.or(plan_from_token) {
+            plans.insert(upstream.id, plan);
+        }
+    }
+
+    let mut snapshots = Vec::with_capacity(live_fences.len());
+    for upstream_id in live_fences.keys() {
+        let key = cc_lb_control::codex_model_catalog_meta_key(*upstream_id);
+        match stores
+            .anthropic_compatibility_kv
+            .get_compatibility_kv(&key)
+            .await
+        {
+            Ok(Some(record)) => {
+                if let Ok(snapshot) =
+                    serde_json::from_str::<cc_lb_control::CodexModelCatalogSnapshot>(&record.value)
+                {
+                    snapshots.push(snapshot);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%upstream_id, %error, "codex model catalog kv load failed");
+            }
+        }
+    }
+    cache.write().hydrate(snapshots, plans, &live_fences);
+}
+
+async fn load_codex_model_catalog_cache(
+    stores: &Stores,
+    upstreams: &[UpstreamRecord],
+    subscription_metadata: &[cc_lb_storage_api::UpstreamSubscriptionMetadataRecord],
+    aead: &AeadService,
+) -> cc_lb_control::CodexModelCatalogCache {
+    let cache = RwLock::new(cc_lb_control::CodexModelCatalogCache::default());
+    hydrate_codex_model_catalog_cache_into(stores, upstreams, subscription_metadata, aead, &cache)
+        .await;
+    cache.into_inner()
+}
+
 async fn load_plan_info_by_upstream(
     stores: &Stores,
     subscription_metadata: Vec<cc_lb_storage_api::UpstreamSubscriptionMetadataRecord>,

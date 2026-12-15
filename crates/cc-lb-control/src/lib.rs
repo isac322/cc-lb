@@ -28,6 +28,14 @@ pub mod xai_subscription;
 
 pub use audit_payload::AuditPayload;
 pub use audit_writer::{AuditDropped, AuditEntry, AuditWriterSink, spawn_audit_writer};
+pub use codex_model_catalog::{
+    CODEX_MODEL_CATALOG_MAX_STALENESS_SECS, CODEX_MODEL_CATALOG_META_PREFIX, CodexCapabilityTier,
+    CodexCatalogModelEntry, CodexModelCatalogCache, CodexModelCatalogSnapshot,
+    DEFAULT_CODEX_MODEL_CATALOG_REFRESH_INTERVAL_SECS, PlanSeedDrift, codex_model_catalog_meta_key,
+    cold_start_plan_catalog_priority, cold_start_plan_supports_service_tier,
+    detect_plan_seed_drift, parse_codex_models_snapshot,
+    upstream_id_from_codex_model_catalog_meta_key,
+};
 pub use dynamic_view::{
     ApplyStatus, DynamicView, DynamicViewBuilder, DynamicViewHolder, UpstreamRateLimitCache,
     UpstreamReadinessSummary, UpstreamStatusEntry, UpstreamStatusSnapshot,

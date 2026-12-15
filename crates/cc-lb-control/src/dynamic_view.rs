@@ -367,6 +367,11 @@ impl DynamicViewBuilder {
         self
     }
 
+    pub fn codex_model_catalog_cache(mut self, cache: Arc<RwLock<CodexModelCatalogCache>>) -> Self {
+        self.codex_model_catalog_cache = Some(cache);
+        self
+    }
+
     pub fn subscription_quota_cache(mut self, cache: Arc<dyn SubscriptionQuotaCacheLike>) -> Self {
         self.subscription_quota_cache = Some(cache);
         self

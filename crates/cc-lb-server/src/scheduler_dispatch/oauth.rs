@@ -1541,6 +1541,146 @@ impl SchedulerDispatch {
         }
     }
 
+    async fn refresh_codex_model_catalog_if_due(
+        &self,
+        upstream: &UpstreamRecord,
+        bundle: &OAuthTokenBundle,
+        fence: &super::limit_resets::UsagePollFence,
+        usage_body: &[u8],
+        now_unix_secs: u64,
+    ) {
+        let base_url = match upstream_base_url(upstream) {
+            Ok(url) => url,
+            Err(error) => {
+                tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog base_url invalid");
+                return;
+            }
+        };
+        let plan = sonic_rs::from_slice::<serde_json::Value>(usage_body)
+            .ok()
+            .and_then(|val| metadata_text(val.get("plan_type")))
+            .or_else(|| openai_identity_from_token(&bundle.access_token).plan);
+        let cache = Arc::clone(&self.dynamic_view.load().codex_model_catalog_cache);
+        if let Some(plan_value) = plan.clone() {
+            cache.write().set_plan(upstream.id, Some(plan_value));
+        }
+        let due = cache.read().should_refresh(
+            upstream.id,
+            bundle.account_id.as_deref(),
+            base_url.as_str(),
+            now_unix_secs,
+            cc_lb_control::DEFAULT_CODEX_MODEL_CATALOG_REFRESH_INTERVAL_SECS,
+        );
+        if !due {
+            return;
+        }
+        let user_agent = "codex-cli";
+        let response = match fetch_codex_models(
+            &self.http,
+            &base_url,
+            &bundle.access_token,
+            bundle.account_id.as_deref(),
+            user_agent,
+            &self.cancel,
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(error) => {
+                tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog fetch failed");
+                return;
+            }
+        };
+        if !response.status.is_success() {
+            tracing::warn!(
+                upstream_id = %upstream.id,
+                status = response.status.as_u16(),
+                "codex model catalog fetch returned non-success status"
+            );
+            return;
+        }
+        if self
+            .validate_usage_poll_fence(upstream, fence)
+            .await
+            .is_err()
+        {
+            return;
+        }
+        // Fence against destination (`base_url`) or upstream deletion landing
+        // while the `/codex/models` fetch was in flight.
+        let current_view = self.dynamic_view.load();
+        let live_base_matches = current_view
+            .upstreams_snapshot()
+            .iter()
+            .find(|u| u.id == upstream.id)
+            .and_then(|live| upstream_base_url(live).ok())
+            .is_some_and(|live_url| {
+                live_url.as_str().trim_end_matches('/') == base_url.as_str().trim_end_matches('/')
+            });
+        if !live_base_matches {
+            return;
+        }
+        let value = match sonic_rs::from_slice::<serde_json::Value>(&response.body) {
+            Ok(value) => value,
+            Err(error) => {
+                tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog body invalid JSON");
+                return;
+            }
+        };
+        let Some(snapshot) = cc_lb_control::parse_codex_models_snapshot(
+            upstream.id,
+            bundle.account_id.clone(),
+            base_url.as_str().to_owned(),
+            now_unix_secs,
+            &value,
+        ) else {
+            tracing::warn!(upstream_id = %upstream.id, "codex model catalog body had no valid models");
+            return;
+        };
+        for drift in cc_lb_control::detect_plan_seed_drift(plan.as_deref(), &snapshot) {
+            metrics::counter!(
+                "cc_lb_codex_plan_seed_drift_total",
+                "plan" => drift.plan.clone(),
+                "service_tier" => drift.service_tier
+            )
+            .increment(1);
+            tracing::warn!(
+                upstream_id = %upstream.id,
+                plan = drift.plan.as_str(),
+                service_tier = drift.service_tier,
+                seed_expected = drift.seed_expected,
+                observed = drift.observed,
+                "codex /models observation disagreed with cold-start plan seed"
+            );
+        }
+        let serialized = match serde_json::to_string(&snapshot) {
+            Ok(serialized) => serialized,
+            Err(error) => {
+                tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog serialize failed");
+                return;
+            }
+        };
+        if let Err(error) = self
+            .storage
+            .put_compatibility_kv_value(
+                &cc_lb_control::codex_model_catalog_meta_key(upstream.id),
+                &serialized,
+                now_unix_secs,
+                Some(base_url.as_str()),
+            )
+            .await
+        {
+            tracing::warn!(upstream_id = %upstream.id, %error, "codex model catalog persist failed");
+            return;
+        }
+        // Update the current DynamicView cache in place (re-loading in case a rebuild landed).
+        self.dynamic_view
+            .load()
+            .codex_model_catalog_cache
+            .write()
+            .upsert_snapshot(snapshot);
+    }
+
     /// Persists the polled `cedar_ember` block so every replica — not just
     /// the one that polled — can serve it. Best-effort: a failed write is
     /// retried by the next tick.

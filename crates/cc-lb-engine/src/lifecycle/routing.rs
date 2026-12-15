@@ -641,6 +641,137 @@ pub(super) fn route_info_for_routed(
     }
 }
 
+/// Applies 4-tier soft-prefer capability selection to OpenAI OAuth candidates
+/// for `(canonical_model, requested_service_tier)`.
+///
+/// Precedence contract:
+/// - Non-`OpenaiOauth` candidates (such as `OpenaiApiKey`) are never dropped.
+/// - Among `OpenaiOauth` candidates, selects the highest `CodexCapabilityTier`
+///   (`ModelAndTierSupported` -> `ModelSupported` -> `Unknown` ->
+///   `ModelUnsupported`) that contains at least one *usable* (not hard-blocked
+///   and not degraded/rate-limited) candidate, so an exhausted Tier-1 upstream
+///   never shadows a healthy Tier-2 fallback.
+/// - When no `OpenaiOauth` candidate is usable in any tier, returns the input
+///   unchanged so existing exhaustion/overage/API-key-fallback semantics run
+///   unmodified.
+pub(super) fn apply_codex_model_tier_soft_prefer(
+    view: &DynamicView,
+    candidates: Vec<UpstreamCandidate>,
+    canonical_model: &str,
+    requested_service_tier: Option<&str>,
+    now_unix_secs: u64,
+    is_usable: impl Fn(&UpstreamCandidate) -> bool,
+) -> Vec<UpstreamCandidate> {
+    if candidates.len() <= 1 || canonical_model.is_empty() {
+        return candidates;
+    }
+    let oauth_count = candidates
+        .iter()
+        .filter(|c| c.kind == cc_lb_domain::UpstreamKind::OpenaiOauth)
+        .count();
+    if oauth_count <= 1 {
+        return candidates;
+    }
+    let cache = view.codex_model_catalog_cache.read();
+    let classified: Vec<(
+        UpstreamCandidate,
+        Option<cc_lb_control::CodexCapabilityTier>,
+    )> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let tier = (candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth).then(|| {
+                cache.classify_candidate(
+                    candidate.upstream_id,
+                    canonical_model,
+                    requested_service_tier,
+                    now_unix_secs,
+                )
+            });
+            (candidate, tier)
+        })
+        .collect();
+    drop(cache);
+
+    let best_usable_tier = classified
+        .iter()
+        .filter_map(|(candidate, tier)| {
+            let tier = (*tier)?;
+            is_usable(candidate).then_some(tier)
+        })
+        .min();
+
+    let Some(best_tier) = best_usable_tier else {
+        return classified
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect();
+    };
+
+    classified
+        .into_iter()
+        .filter_map(|(candidate, tier)| match tier {
+            None => Some(candidate),
+            Some(t) if t == best_tier => Some(candidate),
+            Some(_) => None,
+        })
+        .collect()
+}
+
+/// Cold-start preference for `GET /models` forwarding when no cached
+/// `/codex/models` snapshots exist yet: prefers the broadest `plan_type`
+/// (`pro` > `enterprise`/`business` > `prolite`/`team`/`plus`) among usable
+/// OpenAI OAuth candidates.
+pub(super) fn apply_codex_models_cold_start_prefer(
+    view: &DynamicView,
+    candidates: Vec<UpstreamCandidate>,
+    is_usable: impl Fn(&UpstreamCandidate) -> bool,
+) -> Vec<UpstreamCandidate> {
+    if candidates.len() <= 1 {
+        return candidates;
+    }
+    let oauth_count = candidates
+        .iter()
+        .filter(|c| c.kind == cc_lb_domain::UpstreamKind::OpenaiOauth)
+        .count();
+    if oauth_count <= 1 {
+        return candidates;
+    }
+    let cache = view.codex_model_catalog_cache.read();
+    let ranked: Vec<(UpstreamCandidate, Option<u8>)> = candidates
+        .into_iter()
+        .map(|candidate| {
+            let rank = (candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth).then(|| {
+                cc_lb_control::cold_start_plan_catalog_priority(
+                    cache.plan_for(candidate.upstream_id),
+                )
+            });
+            (candidate, rank)
+        })
+        .collect();
+    drop(cache);
+
+    let best_usable_rank = ranked
+        .iter()
+        .filter_map(|(candidate, rank)| {
+            let rank = (*rank)?;
+            is_usable(candidate).then_some(rank)
+        })
+        .max();
+
+    let Some(best_rank) = best_usable_rank else {
+        return ranked.into_iter().map(|(candidate, _)| candidate).collect();
+    };
+
+    ranked
+        .into_iter()
+        .filter_map(|(candidate, rank)| match rank {
+            None => Some(candidate),
+            Some(r) if r == best_rank => Some(candidate),
+            Some(_) => None,
+        })
+        .collect()
+}
+
 pub(super) fn vertex_scope(record: &UpstreamRecord) -> Option<(String, String)> {
     match record.vertex.as_ref()?.target {
         cc_lb_domain::VertexTarget::Regional {
