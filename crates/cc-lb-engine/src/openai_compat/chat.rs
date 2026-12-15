@@ -694,13 +694,6 @@ impl ChatStreamTranslator {
             Some("content_filter") => Some("content_filter"),
             _ => None,
         };
-        if !self.content.is_empty()
-            || !self.refusal.is_empty()
-            || !self.tool_calls.is_empty()
-            || !self.held.is_empty()
-        {
-            return Vec::new();
-        }
         let terminal_output = response
             .and_then(|response| response.get("output"))
             .and_then(Value::as_array)
@@ -711,6 +704,8 @@ impl ChatStreamTranslator {
                 .into_values()
                 .collect(),
         };
+        let had_text = !self.content.is_empty() || !self.held.is_empty();
+        let had_refusal = !self.refusal.is_empty();
         let mut chunks = Vec::new();
         for item in &fallback_items {
             match item.get("type").and_then(Value::as_str) {
@@ -718,7 +713,7 @@ impl ChatStreamTranslator {
                     if let Some(parts) = item.get("content").and_then(Value::as_array) {
                         for part in parts {
                             match part.get("type").and_then(Value::as_str) {
-                                Some("output_text") => {
+                                Some("output_text") if !had_text => {
                                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                                         chunks.extend(self.push_text(text));
                                         if self.stopped {
@@ -726,7 +721,7 @@ impl ChatStreamTranslator {
                                         }
                                     }
                                 }
-                                Some("refusal") => {
+                                Some("refusal") if !had_refusal => {
                                     if let Some(refusal) =
                                         part.get("refusal").and_then(Value::as_str)
                                         && !refusal.is_empty()
@@ -742,12 +737,32 @@ impl ChatStreamTranslator {
                     }
                 }
                 Some("function_call") => {
-                    chunks.extend(self.push_tool_call_item(item));
+                    chunks.extend(self.reconcile_tool_call_item(item));
                 }
                 _ => {}
             }
         }
         chunks
+    }
+
+    fn reconcile_tool_call_item(&mut self, item: &Value) -> Vec<Value> {
+        let item_id = string_field(item, "id");
+        let call_id = string_field(item, "call_id");
+        let existing_index = self.tool_calls.iter().position(|existing| {
+            (!item_id.is_empty() && existing.item_id == item_id)
+                || (!call_id.is_empty() && existing.call_id == call_id)
+        });
+        let Some(index) = existing_index else {
+            return self.push_tool_call_item(item);
+        };
+        let args = string_field(item, "arguments");
+        if self.tool_calls[index].arguments.is_empty() && !args.is_empty() {
+            self.tool_calls[index].arguments.push_str(&args);
+            return self.delta_chunk(
+                json!({"tool_calls": [{"index": index, "function": {"arguments": args}}]}),
+            );
+        }
+        Vec::new()
     }
 
     fn finish_reason_value(&self) -> &'static str {
@@ -1615,5 +1630,45 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"mes
         assert_eq!(parsed["choices"][0]["message"]["content"], "before ");
         assert!(parsed["choices"][0]["message"].get("tool_calls").is_none());
         assert_eq!(parsed["choices"][0]["finish_reason"], "stop");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_tool_arguments_when_added_without_argument_deltas() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":42}\"}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":42}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_backfills_terminal_tool_call_after_streamed_text() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"thinking...\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"thinking...\"}]},{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"run\",\"arguments\":\"{\\\"ok\\\":true}\"}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "thinking...");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_2"
+        );
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"ok\":true}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
     }
 }
