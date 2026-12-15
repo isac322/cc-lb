@@ -1219,13 +1219,11 @@ impl DispatchFixture {
     }
 }
 
-/// A loopback URL whose port is guaranteed closed: the listener is bound and
-/// immediately dropped, so any request fails fast without real network use.
+/// A loopback URL on privileged port 1 (outside the OS ephemeral port range),
+/// which fails fast with `ECONNREFUSED` and cannot collide with concurrent
+/// `127.0.0.1:0` test listeners under parallel nextest execution.
 fn refused_token_url() -> Url {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
-    let addr = listener.local_addr().expect("local addr");
-    drop(listener);
-    Url::parse(&format!("http://{addr}/oauth/token")).expect("token url")
+    Url::parse("http://127.0.0.1:1/oauth/token").expect("token url")
 }
 
 /// Counts `get_by_id` calls; `LazyRefresher::refresh_one` fetches the upstream
