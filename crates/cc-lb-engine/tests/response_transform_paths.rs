@@ -4607,7 +4607,7 @@ async fn handle_authenticated(
         .authenticate(request.headers())
         .await
         .expect("test request authenticates");
-    lifecycle.handle(request, &auth).await
+    Box::pin(lifecycle.handle(request, &auth)).await
 }
 
 fn binary_response_request(path: &str) -> http::Request<Bytes> {

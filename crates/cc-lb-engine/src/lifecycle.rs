@@ -10435,6 +10435,7 @@ impl Lifecycle {
         })
     }
 
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn relay_response(
         &self,
@@ -10658,8 +10659,9 @@ impl Lifecycle {
         let stream_body_io_timing = response_body_timing.clone();
         let downstream_poll_timing = response_body_timing;
         let has_retry_after_header = parts.headers.get(RETRY_AFTER).is_some();
-        let protocol_codec =
-            protocol_codec::ProtocolCodec::from_compat_plan(compat_response_plan.as_ref());
+        let protocol_codec = Box::new(protocol_codec::ProtocolCodec::from_compat_plan(
+            compat_response_plan.as_ref(),
+        ));
         let stream = async_stream::stream! {
             let mut protocol_codec = protocol_codec;
             let custom_sse_hook = transform_ctx.effective_sse_event_transform_hook();
@@ -10691,8 +10693,9 @@ impl Lifecycle {
             let mut probe_guard = probe_guard;
             let mut health_recorded = health_recorded;
             let mut stream_overload_recorded = stream_overload_recorded;
-            let mut sse_decoder =
-                cc_lb_upstream::SseDecoder::new(incomplete_sse_event_budget_bytes);
+            let mut sse_decoder = Box::new(cc_lb_upstream::SseDecoder::new(
+                incomplete_sse_event_budget_bytes,
+            ));
             let precomputed_usage_present = response_affinity_context.precomputed_usage.is_some();
             let mut usage = response_affinity_context
                 .precomputed_usage
@@ -11129,6 +11132,7 @@ impl Lifecycle {
                             let hold_unsolicited_chunk = unsolicited_hold_pending;
                             let mut unsolicited_event_completed = false;
                             let mut emitted_non_dispatch_in_chunk = false;
+                            let mut fail_open_remaining_chunk: Option<Bytes> = None;
                                 while !raw_passthrough_current_chunk {
                                     if error_body_class != ErrorBodyClass::Sse {
                                         error_body_class =
@@ -11143,22 +11147,10 @@ impl Lifecycle {
                                             non_dispatch,
                                         ))) => {
                                             if sse_transform_active {
-                                                let keepalive = match protocol_codec
-                                                    .on_non_dispatch(&non_dispatch)
-                                                {
-                                                    protocol_codec::ProtocolCodecOutput::Keepalive(
-                                                        bytes,
-                                                    )
-                                                    | protocol_codec::ProtocolCodecOutput::Emit(
-                                                        bytes,
-                                                    ) => Some(bytes),
-                                                    protocol_codec::ProtocolCodecOutput::Passthrough => {
-                                                        Some(non_dispatch.raw().clone())
-                                                    }
-                                                    protocol_codec::ProtocolCodecOutput::Drop => {
-                                                        None
-                                                    }
-                                                };
+                                                let keepalive = eval_non_dispatch_keepalive(
+                                                    &protocol_codec,
+                                                    &non_dispatch,
+                                                );
                                                 // A keepalive commits no client output,
                                                 // counts no semantic event, and records no
                                                 // provider error or completion.
@@ -11665,30 +11657,17 @@ impl Lifecycle {
                                     let mut outgoing_completes_response = event_completes_response;
                                     let mut outgoing_done = parsed_event.is_done();
                                     let outgoing = if let Some(response_headers) = response_headers.as_ref() {
-                                        let outcome = match protocol_codec.on_event(&parsed_event) {
-                                            Ok(protocol_codec::ProtocolCodecOutput::Passthrough) => {
-                                                if sse_transform_hook.is_some() {
-                                                    transform_sse_event_frame(
-                                                        sse_transform_hook,
-                                                        &transform_ctx,
-                                                        &event_ctx,
-                                                        status,
-                                                        response_headers,
-                                                        parsed_event.frame(),
-                                                    )
-                                                } else {
-                                                    SseTransformOutcome::Emit(raw.clone())
-                                                }
-                                            }
-                                            Ok(
-                                                protocol_codec::ProtocolCodecOutput::Emit(bytes)
-                                                | protocol_codec::ProtocolCodecOutput::Keepalive(bytes),
-                                            ) => SseTransformOutcome::EmitTransformed(bytes),
-                                            Ok(protocol_codec::ProtocolCodecOutput::Drop) => {
-                                                SseTransformOutcome::Drop
-                                            }
-                                            Err(error) => SseTransformOutcome::Error(error),
-                                        };
+                                        let outcome = eval_sse_event_transform(
+                                            &mut protocol_codec,
+                                            sse_transform_hook,
+                                            &transform_ctx,
+                                            &event_ctx,
+                                            status,
+                                            response_headers,
+                                            &parsed_event,
+                                            &raw,
+                                        );
+                                        drop(parsed_event);
                                         match outcome {
                                             outcome @ (SseTransformOutcome::Emit(_)
                                             | SseTransformOutcome::EmitTransformed(_)) => {
@@ -11769,6 +11748,15 @@ impl Lifecycle {
                                                     yield Ok::<Bytes, Infallible>(frame);
                                                     break 'upstream;
                                                 }
+                                                if emitted_non_dispatch_in_chunk {
+                                                    let pending = sse_decoder.pending();
+                                                    let mut suffix =
+                                                        Vec::with_capacity(raw.len() + pending.len());
+                                                    suffix.extend_from_slice(&raw);
+                                                    suffix.extend_from_slice(pending);
+                                                    fail_open_remaining_chunk =
+                                                        Some(Bytes::from(suffix));
+                                                }
                                                 parse_sse_events_active = false;
                                                 sse_decoder.clear();
                                                 sse_transform_active = false;
@@ -11835,6 +11823,15 @@ impl Lifecycle {
                                                     );
                                                     yield Ok::<Bytes, Infallible>(frame);
                                                     break 'upstream;
+                                                }
+                                                if emitted_non_dispatch_in_chunk {
+                                                    let pending = sse_decoder.pending();
+                                                    let mut suffix =
+                                                        Vec::with_capacity(raw.len() + pending.len());
+                                                    suffix.extend_from_slice(&raw);
+                                                    suffix.extend_from_slice(pending);
+                                                    fail_open_remaining_chunk =
+                                                        Some(Bytes::from(suffix));
                                                 }
                                                 parse_sse_events_active = false;
                                                 sse_decoder.clear();
@@ -12170,7 +12167,9 @@ impl Lifecycle {
                                         {
                                             downstream_drop_guard.mark_response_content_started();
                                         }
-                                        yield Ok::<Bytes, Infallible>(data);
+                                        yield Ok::<Bytes, Infallible>(
+                                            fail_open_remaining_chunk.unwrap_or(data),
+                                        );
                                     }
                                     if unsolicited_sse_affinity_hold_eligible {
                                         unsolicited_forwarded_bytes = sse_decoder.pending_len();
@@ -12178,6 +12177,8 @@ impl Lifecycle {
                                 }
                             } else if !transformed_output_started
                                 && protocol_codec.allows_raw_fail_open()
+                                && downstream_stream_is_identity
+                                && !success_sse_affinity_gate
                             {
                                 if emitted_non_dispatch_in_chunk {
                                     if !sse_decoder.pending().is_empty() {
@@ -12323,18 +12324,10 @@ impl Lifecycle {
                                         continue;
                                     }
                                     if sse_transform_active {
-                                        let keepalive = match protocol_codec
-                                            .on_non_dispatch(&non_dispatch)
-                                        {
-                                            protocol_codec::ProtocolCodecOutput::Keepalive(bytes)
-                                            | protocol_codec::ProtocolCodecOutput::Emit(bytes) => {
-                                                Some(bytes)
-                                            }
-                                            protocol_codec::ProtocolCodecOutput::Passthrough => {
-                                                Some(non_dispatch.raw().clone())
-                                            }
-                                            protocol_codec::ProtocolCodecOutput::Drop => None,
-                                        };
+                                        let keepalive = eval_non_dispatch_keepalive(
+                                            &protocol_codec,
+                                            &non_dispatch,
+                                        );
                                         if let Some(bytes) = keepalive {
                                             batch_index = batch_index.saturating_add(1);
                                             yield Ok::<Bytes, Infallible>(bytes);
@@ -12704,30 +12697,17 @@ impl Lifecycle {
                                         }
                                         break;
                                     };
-                                    let outcome = match protocol_codec.on_event(&parsed_event) {
-                                        Ok(protocol_codec::ProtocolCodecOutput::Passthrough) => {
-                                            if sse_transform_hook.is_some() {
-                                                transform_sse_event_frame(
-                                                    sse_transform_hook,
-                                                    &transform_ctx,
-                                                    &event_ctx,
-                                                    status,
-                                                    response_headers,
-                                                    parsed_event.frame(),
-                                                )
-                                            } else {
-                                                SseTransformOutcome::Emit(raw.clone())
-                                            }
-                                        }
-                                        Ok(
-                                            protocol_codec::ProtocolCodecOutput::Emit(bytes)
-                                            | protocol_codec::ProtocolCodecOutput::Keepalive(bytes),
-                                        ) => SseTransformOutcome::EmitTransformed(bytes),
-                                        Ok(protocol_codec::ProtocolCodecOutput::Drop) => {
-                                            SseTransformOutcome::Drop
-                                        }
-                                        Err(error) => SseTransformOutcome::Error(error),
-                                    };
+                                    let outcome = eval_sse_event_transform(
+                                        &mut protocol_codec,
+                                        sse_transform_hook,
+                                        &transform_ctx,
+                                        &event_ctx,
+                                        status,
+                                        response_headers,
+                                        &parsed_event,
+                                        &raw,
+                                    );
+                                    drop(parsed_event);
                                     match outcome {
                                         outcome @ (SseTransformOutcome::Emit(_)
                                         | SseTransformOutcome::EmitTransformed(_)) => {
@@ -13097,7 +13077,7 @@ impl Lifecycle {
                 stream_provider_error_forwarded = true;
                 batch_index = batch_index.saturating_add(1);
                 if let Some(body) = std::mem::replace(
-                    &mut sse_decoder,
+                    sse_decoder.as_mut(),
                     cc_lb_upstream::SseDecoder::new(incomplete_sse_event_budget_bytes),
                 )
                 .finish()
@@ -13593,8 +13573,60 @@ impl Lifecycle {
         };
         Response::from_parts(
             parts,
-            Body::from_stream(TimedResponseStream::new(stream, downstream_poll_timing)),
+            Body::from_stream(TimedResponseStream::new(
+                Box::pin(stream),
+                downstream_poll_timing,
+            )),
         )
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn eval_sse_event_transform(
+    protocol_codec: &mut protocol_codec::ProtocolCodec,
+    sse_transform_hook: Option<&dyn SseEventTransformHook>,
+    transform_ctx: &ResponseTransformContext,
+    event_ctx: &RequestEventContext,
+    status: StatusCode,
+    response_headers: &HeaderMap,
+    parsed_event: &crate::sse_frame::ParsedSseFrame,
+    raw: &Bytes,
+) -> SseTransformOutcome {
+    match protocol_codec.on_event(parsed_event) {
+        Ok(protocol_codec::ProtocolCodecOutput::Passthrough) => {
+            if sse_transform_hook.is_some() {
+                transform_sse_event_frame(
+                    sse_transform_hook,
+                    transform_ctx,
+                    event_ctx,
+                    status,
+                    response_headers,
+                    parsed_event.frame(),
+                )
+            } else {
+                SseTransformOutcome::Emit(raw.clone())
+            }
+        }
+        Ok(
+            protocol_codec::ProtocolCodecOutput::Emit(bytes)
+            | protocol_codec::ProtocolCodecOutput::Keepalive(bytes),
+        ) => SseTransformOutcome::EmitTransformed(bytes),
+        Ok(protocol_codec::ProtocolCodecOutput::Drop) => SseTransformOutcome::Drop,
+        Err(error) => SseTransformOutcome::Error(error),
+    }
+}
+
+#[inline(never)]
+fn eval_non_dispatch_keepalive(
+    protocol_codec: &protocol_codec::ProtocolCodec,
+    non_dispatch: &cc_lb_upstream::NonDispatchBlock,
+) -> Option<Bytes> {
+    match protocol_codec.on_non_dispatch(non_dispatch) {
+        protocol_codec::ProtocolCodecOutput::Keepalive(bytes)
+        | protocol_codec::ProtocolCodecOutput::Emit(bytes) => Some(bytes),
+        protocol_codec::ProtocolCodecOutput::Passthrough => Some(non_dispatch.raw().clone()),
+        protocol_codec::ProtocolCodecOutput::Drop => None,
     }
 }
 
