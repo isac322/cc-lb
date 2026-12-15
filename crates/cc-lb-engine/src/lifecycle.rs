@@ -2254,6 +2254,8 @@ impl Lifecycle {
             if remaining.is_empty() {
                 break;
             }
+            let before_len = remaining.len();
+            let pre_narrow = remaining.clone();
             let remaining = self::routing::apply_codex_model_tier_soft_prefer(
                 view,
                 remaining,
@@ -2269,7 +2271,11 @@ impl Lifecycle {
                         )
                 },
             );
-            let next_result = execute_filter_pipeline(filters, ctx, principal, remaining);
+            let narrowed = remaining.len() < before_len;
+            let mut next_result = execute_filter_pipeline(filters, ctx, principal, remaining);
+            if narrowed && next_result.failure.is_none() && next_result.candidates.is_empty() {
+                next_result = execute_filter_pipeline(filters, ctx, principal, pre_narrow);
+            }
             if let Some(failure) = next_result.failure {
                 return Err(failure);
             }
@@ -3897,7 +3903,10 @@ impl Lifecycle {
         {
             pre_filter_candidates = Some(candidates.clone());
         }
+        let mut ws_soft_prefer_fallback: Option<Vec<UpstreamCandidate>> = None;
         if precomputed_ws_result.is_none() && target.is_none() && is_openai {
+            let before_len = candidates.len();
+            let pre_narrow = candidates.clone();
             candidates = self::routing::apply_codex_model_tier_soft_prefer(
                 view,
                 candidates,
@@ -3906,6 +3915,9 @@ impl Lifecycle {
                 now_unix_secs,
                 |candidate| !is_candidate_blocked(candidate),
             );
+            if candidates.len() < before_len {
+                ws_soft_prefer_fallback = Some(pre_narrow);
+            }
         }
         let mut result = if let Some(precomputed) = precomputed_ws_result.take() {
             precomputed
@@ -3929,6 +3941,12 @@ impl Lifecycle {
         } else {
             execute_filter_pipeline(filters, &ctx, &principal, candidates)
         };
+        if result.failure.is_none()
+            && result.candidates.is_empty()
+            && let Some(full_pool) = ws_soft_prefer_fallback
+        {
+            result = execute_filter_pipeline(filters, &ctx, &principal, full_pool);
+        }
         if let Some(ref failure) = result.failure {
             return Err(websocket_filter_error(failure));
         }

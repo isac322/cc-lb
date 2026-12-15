@@ -432,11 +432,18 @@ impl CodexModelCatalogCache {
         eligible_upstream_ids: &[Uuid],
         now_unix_secs: u64,
     ) -> Option<Value> {
+        if eligible_upstream_ids.is_empty() {
+            return None;
+        }
         let mut snaps: Vec<&CodexModelCatalogSnapshot> = eligible_upstream_ids
             .iter()
             .filter_map(|id| self.fresh_snapshot(*id, now_unix_secs))
             .collect();
-        if snaps.is_empty() {
+        // Never serve a partial union as authoritative: if any eligible
+        // upstream is still cold or stale, fall back to upstream forwarding
+        // (which prefers the broadest plan) so models exclusive to that
+        // upstream are not hidden or 404'd.
+        if snaps.len() != eligible_upstream_ids.len() {
             return None;
         }
 

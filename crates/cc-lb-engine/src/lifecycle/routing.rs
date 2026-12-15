@@ -928,6 +928,7 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
         let filters = self
             .router_pipeline
             .filters_for(self.request_kind.provider());
+        let mut codex_soft_prefer_fallback: Option<Vec<UpstreamCandidate>> = None;
         if self.request_kind.provider() == cc_lb_domain::Provider::Openai {
             let has_sub_pref = filters
                 .iter()
@@ -935,6 +936,8 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
             let now_unix_millis =
                 u64::try_from(cc_lb_clock::unix_millis(lifecycle.clock.now())).unwrap_or(u64::MAX);
             let now_unix_secs = now_unix_millis / 1_000;
+            let before_len = candidates.len();
+            let pre_narrow = candidates.clone();
             candidates = apply_codex_model_tier_soft_prefer(
                 self.view,
                 candidates,
@@ -950,8 +953,17 @@ impl<'v, 'a> FailoverRouter<'v, 'a> {
                         )
                 },
             );
+            if candidates.len() < before_len {
+                codex_soft_prefer_fallback = Some(pre_narrow);
+            }
         }
         let mut pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, candidates);
+        if pipeline_result.failure.is_none()
+            && pipeline_result.candidates.is_empty()
+            && let Some(full_pool) = codex_soft_prefer_fallback
+        {
+            pipeline_result = execute_filter_pipeline(filters, ctx, self.principal, full_pool);
+        }
         if let Some(o) = self.observer {
             for error in pipeline_result.internal_errors.drain(..) {
                 o.record_internal_error(error);
