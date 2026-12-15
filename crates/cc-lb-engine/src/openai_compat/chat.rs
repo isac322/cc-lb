@@ -957,7 +957,9 @@ fn reconcile_anon_prefix<'a>(remaining: &mut String, item_text: &'a str) -> &'a 
         remaining.clear();
         return suffix;
     }
-    item_text
+    // Streaming mode cannot prepend bytes before already-flushed deltas; skip
+    // unmatched earlier items rather than emitting them out of order.
+    ""
 }
 
 fn string_field(value: &Value, key: &str) -> String {
