@@ -1561,6 +1561,10 @@ data: {\"type\":\"response.completed\",\"response\":{\"service_tier\":\"default\
         let parsed: Value = serde_json::from_slice(&output).expect("json");
         assert_eq!(parsed["choices"][0]["message"]["content"], "from completed");
         assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["id"],
+            "call_1"
+        );
+        assert_eq!(
             parsed["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
             "lookup"
         );
