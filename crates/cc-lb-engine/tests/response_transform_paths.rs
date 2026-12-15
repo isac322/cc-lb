@@ -742,11 +742,11 @@ async fn gemini_oauth_stream_json_error_reaches_client_unchanged() {
     }
 }
 
-/// A custom hook that rewrites a leading blank event commits the stream to
-/// transformed SSE; the JSON that follows must not be appended raw.
+/// A custom hook that rewrites a leading dispatched SSE event commits the
+/// stream to transformed SSE; the JSON that follows must not be appended raw.
 async fn gemini_oauth_stream_json_error_after_rewritten_event_stays_sse() {
     let (status, received) = gemini_oauth_stream_error_with_hook(
-        &[b"\n\n", br#"{"error":{"code":429}}"#],
+        &[b"data: {}\n\n", br#"{"error":{"code":429}}"#],
         Some(Arc::new(GeminiSseMarkerTransform::default())),
     )
     .await;
@@ -834,7 +834,7 @@ async fn gemini_oauth_gzip_stream_non_json_error_stays_sse() {
             if framed {
                 assert!(received.starts_with(relayed));
                 let text = std::str::from_utf8(&received).expect("SSE output is utf8");
-                assert!(text.contains("incomplete event after transform output"));
+                assert!(text.contains("incomplete event before transform output"));
             } else {
                 assert_eq!(received, Bytes::from_static(relayed));
             }
@@ -896,9 +896,7 @@ async fn gemini_oauth_stream_sse_error_starting_with_brace_stays_sse() {
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         assert!(received.starts_with(relayed));
         let text = std::str::from_utf8(&received).expect("relayed events are utf8");
-        assert!(text.contains(
-            "upstream SSE response ended with an incomplete event after transform output"
-        ));
+        assert!(text.contains("upstream SSE response ended with an incomplete event"));
     }
 
     // Bodies that are not one complete JSON document relay their completed
@@ -910,14 +908,14 @@ async fn gemini_oauth_stream_sse_error_starting_with_brace_stays_sse() {
         assert_eq!(received, Bytes::from_static(body));
     }
 
-    // Whitespace-only error bodies: completed blank events reach the client
-    // as sent, a lone line break is dropped, and other whitespace is an
-    // unterminated event.
+    // Whitespace-only error bodies: WHATWG blank-line non-dispatch blocks reach
+    // the client byte-identically without invoking hooks, and other whitespace
+    // is an unterminated event.
     for (body, expected) in [
         (&b"\n\n"[..], &b"\n\n"[..]),
         (b"\r\n\r\n", b"\r\n\r\n"),
-        (b"\n", b""),
-        (b"\r\n", b""),
+        (b"\n", b"\n"),
+        (b"\r\n", b"\r\n"),
     ] {
         let (status, received) = gemini_oauth_stream_error(&[body]).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
@@ -929,15 +927,16 @@ async fn gemini_oauth_stream_sse_error_starting_with_brace_stays_sse() {
         let text = std::str::from_utf8(&received).expect("error frame is utf8");
         assert!(text.contains("incomplete event before transform output"));
     }
-    // A completed blank event goes through the transform like any event,
-    // so trailing whitespace is reported after transform output.
+    // Blank non-dispatch blocks do not invoke hooks or set
+    // transformed_output_started (ADR 0007 amendment), so trailing whitespace
+    // is reported before transform output.
     for body in [&b"\n\n "[..], b"\r\n\r\n\t"] {
         let (status, received) = gemini_oauth_stream_error(&[body]).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
         let blank = &body[..body.len() - 1];
         assert!(received.starts_with(blank));
         let text = std::str::from_utf8(&received).expect("error frame is utf8");
-        assert!(text.contains("incomplete event after transform output"));
+        assert!(text.contains("incomplete event before transform output"));
     }
 }
 

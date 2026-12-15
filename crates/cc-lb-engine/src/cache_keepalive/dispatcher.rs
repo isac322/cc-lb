@@ -592,13 +592,12 @@ struct KeepaliveResponseBody {
 }
 
 fn decode_responses_renewal_usage(
-    mut body: &[u8],
+    body: &[u8],
     mode: RenewalMode,
 ) -> Result<crate::usage_parser::UsageCounts, &'static str> {
     use crate::provider_capability::UsageShape;
-    use crate::usage_parser::{
-        find_sse_event_end, observe_non_stream_json_value_for_shape, parse_sse_event,
-    };
+    use crate::sse_frame::ParsedSseFrame;
+    use crate::usage_parser::observe_non_stream_json_value_for_shape;
 
     if matches!(mode, RenewalMode::Json) {
         let value =
@@ -609,9 +608,12 @@ fn decode_responses_renewal_usage(
     }
 
     let mut terminal_usage = None;
-    while let Some(end) = find_sse_event_end(body) {
-        let event = parse_sse_event(&body[..end]);
-        body = &body[end..];
+    let (blocks, incomplete) = cc_lb_upstream::decode_sse_blocks(body);
+    for block in blocks {
+        let cc_lb_upstream::SseBlock::Event(frame) = block else {
+            continue;
+        };
+        let event = ParsedSseFrame::parse(frame);
         let value = event.value().map_err(|_| "invalid OpenAI Responses SSE")?;
         if matches!(event.event_type(), Some("error" | "response.failed")) {
             return Err("OpenAI Responses renewal failed");
@@ -637,7 +639,7 @@ fn decode_responses_renewal_usage(
             );
         }
     }
-    if !body.iter().all(u8::is_ascii_whitespace) {
+    if incomplete.is_some_and(|rest| !rest.iter().all(u8::is_ascii_whitespace)) {
         return Err("incomplete OpenAI Responses SSE event");
     }
     terminal_usage.ok_or("OpenAI Responses SSE ended before a terminal event")

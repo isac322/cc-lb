@@ -415,18 +415,18 @@ fn sanitize_response_headers_except(headers: &mut HeaderMap, preserve: impl Fn(&
     }
 }
 
-pub(crate) fn transform_sse_event_bytes(
+pub(crate) fn transform_sse_event_frame(
     hook: Option<&dyn SseEventTransformHook>,
     transform_ctx: &ResponseTransformContext,
     event_ctx: &RequestEventContext,
     response_status: StatusCode,
     response_headers: &HeaderMap,
-    raw: Bytes,
+    frame: &cc_lb_upstream::SseFrame,
 ) -> SseTransformOutcome {
     let Some(hook) = hook else {
         return SseTransformOutcome::FailOpen;
     };
-    let Some(event) = parse_sse_event(raw.clone()) else {
+    let Ok(event) = frame.to_plugin_event() else {
         return SseTransformOutcome::FailOpen;
     };
     match hook.transform_sse_event(TransformSseEventRequest {
@@ -438,9 +438,9 @@ pub(crate) fn transform_sse_event_bytes(
         canonical_model_id: event_ctx.canonical_model_id.clone(),
         response_status,
         response_headers: response_headers.clone(),
-        event: event.clone(),
+        event,
     }) {
-        Ok(TransformSseEventResult::Unchanged) => SseTransformOutcome::Emit(raw),
+        Ok(TransformSseEventResult::Unchanged) => SseTransformOutcome::Emit(frame.raw().clone()),
         Ok(TransformSseEventResult::Replace { events }) => match format_sse_events(&events) {
             Ok(bytes) => SseTransformOutcome::EmitTransformed(bytes),
             Err(error) => SseTransformOutcome::Error(error),
@@ -450,29 +450,7 @@ pub(crate) fn transform_sse_event_bytes(
     }
 }
 
-fn parse_sse_event(raw: Bytes) -> Option<SseEvent> {
-    let text = std::str::from_utf8(&raw).ok()?;
-    let mut event = String::new();
-    let mut data = Vec::new();
-    for line in text.lines() {
-        if let Some(name) = line.strip_prefix("event:") {
-            event = name.trim_start().to_owned();
-            continue;
-        }
-        if let Some(payload) = line.strip_prefix("data:") {
-            if !data.is_empty() {
-                data.push(b'\n');
-            }
-            data.extend_from_slice(payload.trim_start().as_bytes());
-        }
-    }
-    Some(SseEvent {
-        event,
-        data: Bytes::from(data),
-    })
-}
-
-fn format_sse_events(events: &[SseEvent]) -> Result<Bytes, ResponseTransformError> {
+pub(crate) fn format_sse_events(events: &[SseEvent]) -> Result<Bytes, ResponseTransformError> {
     let mut output = Vec::new();
     for event in events {
         if !event.event.is_empty() {

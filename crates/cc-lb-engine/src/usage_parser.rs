@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::provider_capability::UsageShape;
+pub(crate) use crate::sse_frame::ParsedSseFrame;
 use cc_lb_upstream::Signer;
 use serde_json::Value;
 
@@ -290,188 +291,11 @@ pub(crate) struct NonStreamObservation {
     pub(crate) canonical_error: Option<CanonicalUpstreamError>,
 }
 
-/// Find the byte offset of the next SSE event terminator (`\n\n`, `\r\r`, or
-/// `\r\n\r\n`) in `buffer`. Returns the index immediately after the terminator,
-/// or `None` if the buffer does not yet contain a full event.
-pub(crate) fn find_sse_event_end(buffer: &[u8]) -> Option<usize> {
-    let mut index = 0;
-    while index < buffer.len() {
-        if buffer[index] == b'\n' && buffer.get(index + 1) == Some(&b'\n') {
-            return Some(index + 2);
-        }
-        if buffer[index] == b'\r' {
-            if buffer.get(index + 1) == Some(&b'\r') {
-                return Some(index + 2);
-            }
-            if buffer.get(index + 1) == Some(&b'\n')
-                && buffer.get(index + 2) == Some(&b'\r')
-                && buffer.get(index + 3) == Some(&b'\n')
-            {
-                return Some(index + 4);
-            }
-        }
-        index += 1;
-    }
-    None
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum SseEventParseError {
-    InvalidData,
-}
-
-/// One SSE frame split into its borrowed event metadata and parsed JSON payload.
-///
-/// The joined payload is parsed once so usage, provider-error, affinity, and
-/// keepalive observers can share the same JSON tree.
-#[derive(Debug)]
-pub(crate) struct ParsedSseEvent<'a> {
-    event_name: Option<&'a [u8]>,
-    named_error: bool,
-    done: bool,
-    value: Result<Option<Value>, SseEventParseError>,
-}
-
-impl ParsedSseEvent<'_> {
-    pub(crate) fn event_name(&self) -> Option<&[u8]> {
-        self.event_name
-    }
-
-    pub(crate) fn event_type(&self) -> Option<&str> {
-        self.value
-            .as_ref()
-            .ok()
-            .and_then(|value| value.as_ref())
-            .and_then(|value| value.get("type"))
-            .and_then(Value::as_str)
-            .or_else(|| {
-                self.event_name
-                    .and_then(|name| std::str::from_utf8(name).ok())
-            })
-    }
-
-    pub(crate) fn value(&self) -> Result<Option<&Value>, SseEventParseError> {
-        self.value
-            .as_ref()
-            .map(Option::as_ref)
-            .map_err(|error| *error)
-    }
-    pub(crate) fn is_done(&self) -> bool {
-        self.done
-    }
-
-    pub(crate) fn has_finished_choices(&self) -> bool {
-        self.value()
-            .ok()
-            .flatten()
-            .and_then(|value| value.get("choices"))
-            .and_then(Value::as_array)
-            .is_some_and(|choices| {
-                !choices.is_empty()
-                    && choices.iter().all(|choice| {
-                        choice
-                            .get("finish_reason")
-                            .and_then(Value::as_str)
-                            .is_some()
-                    })
-            })
-    }
-}
-
-/// Parse one complete SSE frame.
-///
-/// A single `data:` line is parsed directly from the input buffer. Multiline
-/// data allocates only for the required SSE newline joining.
-pub(crate) fn parse_sse_event(raw_event: &[u8]) -> ParsedSseEvent<'_> {
-    let Ok(text) = std::str::from_utf8(raw_event) else {
-        return ParsedSseEvent {
-            event_name: sse_event_name(raw_event),
-            named_error: false,
-            value: Err(SseEventParseError::InvalidData),
-            done: false,
-        };
-    };
-    let (event_name, named_error) = scan_sse_event_metadata(text);
-    let mut data_lines = text.split(['\r', '\n']).filter_map(sse_data_line);
-    let Some(first) = data_lines.next() else {
-        return ParsedSseEvent {
-            event_name,
-            named_error,
-            done: false,
-            value: Ok(None),
-        };
-    };
-    let Some(second) = data_lines.next() else {
-        let value = if first.trim() == "[DONE]" {
-            Ok(None)
-        } else {
-            sonic_rs::from_str::<Value>(first)
-                .map(Some)
-                .map_err(|_| SseEventParseError::InvalidData)
-        };
-        return ParsedSseEvent {
-            event_name,
-            named_error,
-            done: first.trim() == "[DONE]",
-            value,
-        };
-    };
-
-    let mut payload = String::with_capacity(raw_event.len());
-    payload.push_str(first);
-    payload.push('\n');
-    payload.push_str(second);
-    for line in data_lines {
-        payload.push('\n');
-        payload.push_str(line);
-    }
-    let value = if payload.trim() == "[DONE]" {
-        Ok(None)
-    } else {
-        sonic_rs::from_str::<Value>(&payload)
-            .map(Some)
-            .map_err(|_| SseEventParseError::InvalidData)
-    };
-    ParsedSseEvent {
-        event_name,
-        named_error,
-        done: payload.trim() == "[DONE]",
-        value,
-    }
-}
-
-fn sse_data_line(line: &str) -> Option<&str> {
-    line.strip_prefix("data:")
-        .map(|data| data.strip_prefix(' ').unwrap_or(data))
-}
-
-fn scan_sse_event_metadata(text: &str) -> (Option<&[u8]>, bool) {
-    let mut event_name = None;
-    let mut named_error = false;
-    for line in text.split(['\r', '\n']) {
-        let Some(name) = line.strip_prefix("event:") else {
-            continue;
-        };
-        event_name.get_or_insert(name.trim_ascii().as_bytes());
-        named_error |= name.trim() == "error";
-    }
-    (event_name, named_error)
-}
-
-/// Extract the first raw `event: <name>` line from one SSE event.
-pub(crate) fn sse_event_name(raw_event: &[u8]) -> Option<&[u8]> {
-    raw_event
-        .split(|byte| matches!(*byte, b'\r' | b'\n'))
-        .filter_map(|line| line.strip_prefix(b"event:"))
-        .map(|name| name.trim_ascii())
-        .next()
-}
-
 /// Merge usage carried by one parsed SSE event into `usage`. Returns flags
 /// for which boundary events were observed (so callers can record timing).
 #[cfg(test)]
 pub(crate) fn accumulate_sse_usage(
-    event: &ParsedSseEvent<'_>,
+    event: &ParsedSseFrame,
     usage: &mut UsageCounts,
 ) -> SseUsageUpdate {
     accumulate_sse_usage_inner(event, usage, None, ServiceTierMergePolicy::Standard)
@@ -479,7 +303,7 @@ pub(crate) fn accumulate_sse_usage(
 
 #[cfg(test)]
 pub(crate) fn accumulate_sse_usage_for_shape(
-    event: &ParsedSseEvent<'_>,
+    event: &ParsedSseFrame,
     usage: &mut UsageCounts,
     shape: UsageShape,
 ) -> SseUsageUpdate {
@@ -492,7 +316,7 @@ pub(crate) fn accumulate_sse_usage_for_shape(
 }
 
 pub(crate) fn accumulate_sse_usage_for_shape_with_policy(
-    event: &ParsedSseEvent<'_>,
+    event: &ParsedSseFrame,
     usage: &mut UsageCounts,
     shape: UsageShape,
     policy: ServiceTierMergePolicy,
@@ -513,14 +337,14 @@ pub(crate) fn accumulate_sse_usage_value_for_shape_with_policy(
 }
 
 fn accumulate_sse_usage_inner(
-    event: &ParsedSseEvent<'_>,
+    event: &ParsedSseFrame,
     usage: &mut UsageCounts,
     shape: Option<UsageShape>,
     policy: ServiceTierMergePolicy,
 ) -> SseUsageUpdate {
     let mut update = SseUsageUpdate::default();
     if let Ok(Some(value)) = event.value() {
-        accumulate_sse_usage_value(value, event.event_name, usage, &mut update, shape, policy);
+        accumulate_sse_usage_value(value, event.event_name(), usage, &mut update, shape, policy);
     }
     update
 }
@@ -1492,28 +1316,28 @@ pub(crate) fn observe_http_error_body(body: &[u8]) -> Option<CanonicalUpstreamEr
 /// emission. Returns the upstream error's `type` and `message` if found, with
 /// `signer`'s secret masked before the message cap is applied.
 pub(crate) fn detect_mid_stream_error(
-    event: &ParsedSseEvent<'_>,
+    event: &ParsedSseFrame,
     signer: &dyn Signer,
 ) -> Option<UpstreamStreamError> {
     detect_mid_stream_error_with(event, Some(signer))
 }
 
 fn detect_mid_stream_error_with(
-    event: &ParsedSseEvent<'_>,
+    event: &ParsedSseFrame,
     signer: Option<&dyn Signer>,
 ) -> Option<UpstreamStreamError> {
     let value = event.value().ok().flatten()?;
     let type_str = value.get("type").and_then(Value::as_str);
     let top_level_error = value.get("error").filter(|error| !error.is_null());
     let is_response_failed = type_str == Some("response.failed")
-        || event.event_name == Some(b"response.failed")
+        || event.event_name() == Some(b"response.failed")
         || (value.get("object").and_then(Value::as_str) == Some("response")
             && value.get("status").and_then(Value::as_str) == Some("failed"));
     let nested_response_error = value
         .get("response")
         .and_then(|resp| resp.get("error"))
         .filter(|error| !error.is_null());
-    if !event.named_error
+    if !event.is_named_error()
         && type_str != Some("error")
         && top_level_error.is_none()
         && !is_response_failed
@@ -1575,7 +1399,7 @@ fn detect_mid_stream_error_with(
 /// Detect an abnormal `stop_reason` on a `message_delta` SSE event. Returns
 /// `Some` only for `refusal` and `model_context_window_exceeded`; every other
 /// stop reason and every other event type returns `None`.
-pub(crate) fn detect_abnormal_stop(event: &ParsedSseEvent<'_>) -> Option<AbnormalStop> {
+pub(crate) fn detect_abnormal_stop(event: &ParsedSseFrame) -> Option<AbnormalStop> {
     let value = event.value().ok().flatten()?;
     if value.get("type").and_then(Value::as_str) != Some("message_delta") {
         return None;
@@ -1744,6 +1568,13 @@ pub(crate) fn cache_creation_split(flat: u64, nested: Option<&Value>) -> (u64, u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sse_frame::SseEventParseError;
+
+    fn parse_sse_event(raw: &[u8]) -> ParsedSseFrame {
+        ParsedSseFrame::parse_raw_event(raw)
+            .or_else(|| ParsedSseFrame::parse_raw_event(&[raw, b"\n\n".as_slice()].concat()))
+            .expect("one dispatched SSE event")
+    }
 
     fn raw_event(payload: &str) -> Vec<u8> {
         let mut out = Vec::new();
@@ -2181,7 +2012,7 @@ mod tests {
 
         let error = detect_mid_stream_error_with(&event, None).expect("later event:error detected");
 
-        assert_eq!(event.event_name(), Some(b"message_delta".as_slice()));
+        assert_eq!(event.event_name(), Some("\u{a0}error\u{a0}".as_bytes()));
         assert_eq!(error.error_type.as_deref(), Some("overloaded_error"));
         assert_eq!(error.error_message.as_deref(), Some("later named error"));
     }
@@ -3115,21 +2946,6 @@ mod tests {
         });
         let stop = detect_abnormal_stop_non_stream(&value).expect("abnormal stop");
         assert_eq!(stop.stop_reason, "refusal");
-    }
-
-    #[test]
-    fn find_sse_event_end_lf_lf() {
-        assert_eq!(find_sse_event_end(b"event: a\ndata: b\n\n"), Some(18));
-    }
-
-    #[test]
-    fn find_sse_event_end_crlf_crlf() {
-        assert_eq!(find_sse_event_end(b"event: a\r\ndata: b\r\n\r\n"), Some(21));
-    }
-
-    #[test]
-    fn find_sse_event_end_incomplete() {
-        assert_eq!(find_sse_event_end(b"event: a\ndata: b\n"), None);
     }
 
     #[test]

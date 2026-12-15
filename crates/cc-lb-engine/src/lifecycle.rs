@@ -2,6 +2,7 @@ mod compat_realtime;
 mod compat_request;
 mod compat_response;
 mod gemini_native;
+mod protocol_codec;
 pub(crate) use compat_request::CompatResponsePlan;
 #[path = "realtime_websocket_lifecycle.rs"]
 mod realtime_websocket_lifecycle;
@@ -58,6 +59,7 @@ use self::routing::{
 pub use self::routing::{native_route_dialect, observe_rate_limits};
 use self::streaming::{
     ANTHROPIC_PROVIDER_STATE_MARKER_PROBE_BYTES, ErrorBodyClass, SINGLE_OWNER_AMBIGUOUS_MESSAGE,
+    SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES, SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION,
     SseDownstreamBoundaryTracker, UPSTREAM_AFFINITY_KEY_LIMIT_MESSAGE,
     UPSTREAM_AFFINITY_NOT_ESTABLISHED_MESSAGE, UPSTREAM_AFFINITY_TARGET_INELIGIBLE_MESSAGE,
     UPSTREAM_AFFINITY_UNAVAILABLE_MESSAGE, UPSTREAM_BUFFERED_BODY_FAILED_MESSAGE,
@@ -73,7 +75,7 @@ use self::streaming::{
     is_upstream_response_decode_error, keepalive_http_end_is_terminal, make_stream_error_frame,
     maybe_emit_chunk_heartbeat, new_activity_heartbeat_interval, observe_sse_lifecycle_markers,
     observe_sse_terminal_event, response_from_collected, scrubbed_upstream_error_body,
-    semantic_body_bytes, semantic_terminal_event_type, split_sse_event, sse_buffer_is_blank,
+    semantic_body_bytes, semantic_terminal_event_type,
     sse_bytes_may_carry_anthropic_provider_state, timed_body_frame_with_heartbeat,
     unsolicited_anthropic_sse_affinity_keys, upstream_end_after_message_stop_is_acceptable,
 };
@@ -117,7 +119,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use axum::body::Body as AxumBody;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use cc_lb_config::UpstreamAffinityConfig;
 #[cfg(test)]
 use cc_lb_control::dynamic_view::DynamicViewBuilder;
@@ -213,7 +215,7 @@ use crate::response_transform::{
     ComposedSseResponseTransformHook, GEMINI_OAUTH_RESPONSE_TRANSFORM, ResponseTransformContext,
     SseTransformOutcome, apply_buffered_transform_result, make_response_transform_error_frame,
     sanitize_downstream_response_headers, sanitize_downstream_stream_headers,
-    sanitized_response_headers_for_plugin, transform_sse_event_bytes, translate_vertex_response,
+    sanitized_response_headers_for_plugin, transform_sse_event_frame, translate_vertex_response,
     unwrap_gemini_code_assist_body,
 };
 use crate::responses_websocket::{
@@ -246,7 +248,7 @@ use crate::upstream_affinity::{
 use crate::usage_decoder::{UsageDecoder, decode_full_body};
 #[cfg(test)]
 use crate::usage_parser::accumulate_sse_usage;
-use crate::usage_parser::{self, UsageCounts, parse_sse_event};
+use crate::usage_parser::{self, UsageCounts};
 use cc_lb_clock::{Clock, ClockHandle, unix_millis, unix_secs};
 use cc_lb_control::RequestEventBus;
 use cc_lb_control::api_keys::builtin_authn::{AuthnSuccess, BuiltinAuthError, BuiltinAuthn};
@@ -10656,27 +10658,10 @@ impl Lifecycle {
         let stream_body_io_timing = response_body_timing.clone();
         let downstream_poll_timing = response_body_timing;
         let has_retry_after_header = parts.headers.get(RETRY_AFTER).is_some();
-        let chat_sse_hook = compat_response_plan.as_ref().and_then(|plan| {
-            if let CompatResponseKind::Chat { plan } = &plan.kind
-                && plan.stream
-            {
-                Some(crate::openai_compat::chat::ChatSseTransformHook::new(
-                    plan.clone(),
-                ))
-            } else {
-                None
-            }
-        });
-        let compat_sse_hook: Option<Box<dyn SseEventTransformHook>> =
-            compat_response_plan.as_ref().and_then(|plan| {
-                compat_response::normalize_stream_events(plan).then(|| {
-                    Box::new(compat_response::CompatSseTransformHook {
-                        echo_metadata: compat_response::stream_echo_metadata(plan).cloned(),
-                        normalize_events: true,
-                    }) as Box<dyn SseEventTransformHook>
-                })
-            });
+        let protocol_codec =
+            protocol_codec::ProtocolCodec::from_compat_plan(compat_response_plan.as_ref());
         let stream = async_stream::stream! {
+            let mut protocol_codec = protocol_codec;
             let custom_sse_hook = transform_ctx.effective_sse_event_transform_hook();
             let composed_sse_hook = custom_sse_hook.map(|custom| {
                 ComposedSseResponseTransformHook {
@@ -10684,11 +10669,11 @@ impl Lifecycle {
                     custom,
                 }
             });
+            // Protocol translation (Chat/Responses compatibility) lives in
+            // `protocol_codec`; this hook only carries plugin transforms.
             let sse_transform_hook: Option<&dyn SseEventTransformHook> =
-                if let Some(chat) = chat_sse_hook.as_ref() {
-                    Some(chat as &dyn SseEventTransformHook)
-                } else if let Some(compat) = compat_sse_hook.as_ref() {
-                    Some(compat.as_ref() as &dyn SseEventTransformHook)
+                if !protocol_codec.is_identity() {
+                    None
                 } else if transform_ctx.gemini_oauth {
                     composed_sse_hook
                         .as_ref()
@@ -10706,7 +10691,8 @@ impl Lifecycle {
             let mut probe_guard = probe_guard;
             let mut health_recorded = health_recorded;
             let mut stream_overload_recorded = stream_overload_recorded;
-            let mut buffer = BytesMut::new();
+            let mut sse_decoder =
+                cc_lb_upstream::SseDecoder::new(incomplete_sse_event_budget_bytes);
             let precomputed_usage_present = response_affinity_context.precomputed_usage.is_some();
             let mut usage = response_affinity_context
                 .precomputed_usage
@@ -10820,14 +10806,11 @@ impl Lifecycle {
                     None => {
                         upstream_body_eof = true;
                         if sse_transform_active
-                            && let Some(chat_hook) = chat_sse_hook.as_ref()
-                            && let Some(event) = chat_hook.truncated_error_event()
+                            && let Some(bytes) = protocol_codec.on_eof()
                         {
                             stream_provider_error_seen = true;
                             stream_provider_error_forwarded = true;
-                            yield Ok::<Bytes, Infallible>(
-                                crate::openai_compat::chat::sse_event_bytes(&event),
-                            );
+                            yield Ok::<Bytes, Infallible>(bytes);
                         }
                         let mut held_json = error_body_class == ErrorBodyClass::JsonCandidate;
                         if held_json && !matches!(usage_decoder, UsageDecoder::Identity) {
@@ -10836,8 +10819,8 @@ impl Lifecycle {
                                     .finish();
                             held_json = match &finished {
                                 Ok(tail) => {
-                                    let mut whole = Vec::with_capacity(buffer.len() + tail.len());
-                                    whole.extend_from_slice(&buffer);
+                                    let mut whole = Vec::with_capacity(sse_decoder.pending_len() + tail.len());
+                                    whole.extend_from_slice(sse_decoder.pending());
                                     whole.extend_from_slice(tail);
                                     held_error_body_is_json(&whole)
                                 }
@@ -10852,13 +10835,13 @@ impl Lifecycle {
                                             &mut upstream_error_body_truncated,
                                         );
                                     }
-                                    buffer.extend_from_slice(&tail);
+                                    sse_decoder.push(&tail);
                                     Ok(Vec::new())
                                 }
                                 other => other,
                             });
                         } else if held_json {
-                            held_json = held_error_body_is_json(&buffer);
+                            held_json = held_error_body_is_json(sse_decoder.pending());
                         }
                         // EOF ends JSON candidacy. A held body that is not one
                         // complete document is parsed as SSE through this chunk
@@ -10937,7 +10920,7 @@ impl Lifecycle {
                                         );
                                     }
                                     if parse_sse_events_active {
-                                        buffer.extend_from_slice(&plaintext);
+                                        sse_decoder.push(&plaintext);
                                         if unsolicited_sse_affinity_hold_eligible
                                             && !unsolicited_hold_pending
                                         {
@@ -10945,10 +10928,13 @@ impl Lifecycle {
                                                 .saturating_sub(
                                                     ANTHROPIC_PROVIDER_STATE_MARKER_PROBE_BYTES,
                                                 )
-                                                .min(buffer.len());
+                                                .min(sse_decoder.pending_len());
                                             unsolicited_hold_pending =
                                                 sse_bytes_may_carry_anthropic_provider_state(
-                                                    &buffer[probe_start..],
+                                                    sse_decoder
+                                                        .pending()
+                                                        .get(probe_start..)
+                                                        .unwrap_or_default(),
                                                 );
                                         }
                                     }
@@ -10991,7 +10977,7 @@ impl Lifecycle {
                                                 || (response_affinity_context.capability.is_chat_completions_wire()
                                                     && stream_provider_error_forwarded),
                                             upstream_diagnostics.warning_recorded(),
-                                            &buffer,
+                                            sse_decoder.pending(),
                                         )
                                     {
                                         let classification = classify_stream_error(&error);
@@ -11010,12 +10996,12 @@ impl Lifecycle {
                                         );
                                         upstream_error_body_decode_failed = true;
                                         parse_sse_events_active = false;
-                                        buffer.clear();
+                                        sse_decoder.clear();
                                         break 'upstream;
                                     }
                                     upstream_error_body_decode_failed = true;
                                     parse_sse_events_active = false;
-                                    buffer.clear();
+                                    sse_decoder.clear();
                                     if stream_provider_error_forwarded {
                                         break 'upstream;
                                     }
@@ -11098,6 +11084,7 @@ impl Lifecycle {
                                     if sse_transform_active {
                                         if transformed_output_started
                                             || !downstream_stream_is_identity
+                                            || !protocol_codec.allows_raw_fail_open()
                                         {
                                             let transform_error =
                                                 ResponseTransformError::Runtime {
@@ -11144,16 +11131,77 @@ impl Lifecycle {
                                 while !raw_passthrough_current_chunk {
                                     if error_body_class != ErrorBodyClass::Sse {
                                         error_body_class =
-                                            classify_error_body(error_body_class, &buffer);
+                                            classify_error_body(error_body_class, sse_decoder.pending());
                                         if error_body_class == ErrorBodyClass::JsonCandidate {
                                             break;
                                         }
                                     }
-                                    let Some(end) = usage_parser::find_sse_event_end(&buffer) else {
-                                        break;
+                                    let frame = match sse_decoder.next_block() {
+                                        Ok(Some(cc_lb_upstream::SseBlock::Event(frame))) => frame,
+                                        Ok(Some(cc_lb_upstream::SseBlock::NonDispatch(
+                                            non_dispatch,
+                                        ))) => {
+                                            if sse_transform_active {
+                                                let keepalive = match protocol_codec
+                                                    .on_non_dispatch(&non_dispatch)
+                                                {
+                                                    protocol_codec::ProtocolCodecOutput::Keepalive(
+                                                        bytes,
+                                                    )
+                                                    | protocol_codec::ProtocolCodecOutput::Emit(
+                                                        bytes,
+                                                    ) => Some(bytes),
+                                                    protocol_codec::ProtocolCodecOutput::Passthrough => {
+                                                        Some(non_dispatch.raw().clone())
+                                                    }
+                                                    protocol_codec::ProtocolCodecOutput::Drop => {
+                                                        None
+                                                    }
+                                                };
+                                                // A keepalive commits no client output,
+                                                // counts no semantic event, and records no
+                                                // provider error or completion.
+                                                if let Some(bytes) = keepalive {
+                                                    batch_index = batch_index.saturating_add(1);
+                                                    yield Ok::<Bytes, Infallible>(bytes);
+                                                }
+                                            } else if success_sse_affinity_gate {
+                                                let raw = non_dispatch.raw().clone();
+                                                downstream_sse_boundary.observe(&raw);
+                                                batch_index = batch_index.saturating_add(1);
+                                                if defer_terminal_raw_chunk {
+                                                    deferred_terminal_chunks.push(raw);
+                                                } else {
+                                                    yield Ok::<Bytes, Infallible>(raw);
+                                                }
+                                            } else if hold_unsolicited_chunk {
+                                                let raw = non_dispatch.raw().clone();
+                                                let forwarded =
+                                                    std::mem::take(&mut unsolicited_forwarded_bytes);
+                                                unsolicited_event_completed = true;
+                                                let outgoing = raw.slice(forwarded.min(raw.len())..);
+                                                if !outgoing.is_empty() {
+                                                    downstream_sse_boundary.observe(&outgoing);
+                                                    batch_index = batch_index.saturating_add(1);
+                                                    if defer_terminal_raw_chunk {
+                                                        deferred_terminal_chunks.push(outgoing);
+                                                    } else {
+                                                        yield Ok::<Bytes, Infallible>(outgoing);
+                                                    }
+                                                }
+                                            }
+                                            // Plain passthrough relays the whole chunk below.
+                                            continue;
+                                        }
+                                        // `None` waits for more bytes; an oversized
+                                        // incomplete block is handled by the budget check
+                                        // after this loop.
+                                        Ok(None) | Err(cc_lb_upstream::SseDecodeError::BlockTooLarge { .. }) => {
+                                            break;
+                                        }
                                     };
-                                let raw = split_sse_event(&mut buffer, end);
-                                let parsed_event = parse_sse_event(&raw);
+                                let raw = frame.raw().clone();
+                                let parsed_event = crate::sse_frame::ParsedSseFrame::parse(frame);
                                 if matches!(
                                     response_affinity_context.capability,
                                     ProviderCapability::OpenaiResponses
@@ -11329,7 +11377,7 @@ impl Lifecycle {
                                                     });
                                             }
                                             parse_sse_events_active = false;
-                                            buffer.clear();
+                                            sse_decoder.clear();
                                             raw_before_transform_output.clear();
                                             if !stream_provider_error_forwarded {
                                                 let frame = make_stream_error_frame(
@@ -11424,7 +11472,7 @@ impl Lifecycle {
                                         stream_affinity_error = Some(affinity_stream_error());
                                     }
                                     parse_sse_events_active = false;
-                                    buffer.clear();
+                                    sse_decoder.clear();
                                     raw_before_transform_output.clear();
                                     if !stream_provider_error_forwarded
                                         && (success_sse_affinity_gate
@@ -11614,14 +11662,31 @@ impl Lifecycle {
                                     let mut outgoing_completes_response = event_completes_response;
                                     let mut outgoing_done = parsed_event.is_done();
                                     let outgoing = if let Some(response_headers) = response_headers.as_ref() {
-                                        match transform_sse_event_bytes(
-                                            sse_transform_hook,
-                                            &transform_ctx,
-                                            &event_ctx,
-                                            status,
-                                            response_headers,
-                                            raw.clone(),
-                                        ) {
+                                        let outcome = match protocol_codec.on_event(&parsed_event) {
+                                            Ok(protocol_codec::ProtocolCodecOutput::Passthrough) => {
+                                                if sse_transform_hook.is_some() {
+                                                    transform_sse_event_frame(
+                                                        sse_transform_hook,
+                                                        &transform_ctx,
+                                                        &event_ctx,
+                                                        status,
+                                                        response_headers,
+                                                        parsed_event.frame(),
+                                                    )
+                                                } else {
+                                                    SseTransformOutcome::Emit(raw.clone())
+                                                }
+                                            }
+                                            Ok(
+                                                protocol_codec::ProtocolCodecOutput::Emit(bytes)
+                                                | protocol_codec::ProtocolCodecOutput::Keepalive(bytes),
+                                            ) => SseTransformOutcome::EmitTransformed(bytes),
+                                            Ok(protocol_codec::ProtocolCodecOutput::Drop) => {
+                                                SseTransformOutcome::Drop
+                                            }
+                                            Err(error) => SseTransformOutcome::Error(error),
+                                        };
+                                        match outcome {
                                             outcome @ (SseTransformOutcome::Emit(_)
                                             | SseTransformOutcome::EmitTransformed(_)) => {
                                                 let transformed =
@@ -11664,13 +11729,14 @@ impl Lifecycle {
                                             SseTransformOutcome::FailOpen => {
                                                 if stream_provider_error_forwarded {
                                                     parse_sse_events_active = false;
-                                                    buffer.clear();
+                                                    sse_decoder.clear();
                                                     raw_before_transform_output.clear();
                                                     break 'upstream;
                                                 }
                                                 if success_sse_affinity_gate
                                                     || transformed_output_started
                                                     || !downstream_stream_is_identity
+                                                    || !protocol_codec.allows_raw_fail_open()
                                                 {
                                                     let error = ResponseTransformError::Runtime {
                                                         reason: if transformed_output_started {
@@ -11701,7 +11767,7 @@ impl Lifecycle {
                                                     break 'upstream;
                                                 }
                                                 parse_sse_events_active = false;
-                                                buffer.clear();
+                                                sse_decoder.clear();
                                                 sse_transform_active = false;
                                                 keepalive_raw_passthrough_active = true;
                                                 raw_passthrough_current_chunk = true;
@@ -11726,13 +11792,14 @@ impl Lifecycle {
                                                 );
                                                 if stream_provider_error_forwarded {
                                                     parse_sse_events_active = false;
-                                                    buffer.clear();
+                                                    sse_decoder.clear();
                                                     raw_before_transform_output.clear();
                                                     break 'upstream;
                                                 }
                                                 if success_sse_affinity_gate
                                                     || transformed_output_started
                                                     || !downstream_stream_is_identity
+                                                    || !protocol_codec.allows_raw_fail_open()
                                                 {
                                                     let frame = if success_sse_affinity_gate {
                                                         // The affinity gate must not expose transform
@@ -11767,7 +11834,7 @@ impl Lifecycle {
                                                     break 'upstream;
                                                 }
                                                 parse_sse_events_active = false;
-                                                buffer.clear();
+                                                sse_decoder.clear();
                                                 sse_transform_active = false;
                                                 keepalive_raw_passthrough_active = true;
                                                 raw_passthrough_current_chunk = true;
@@ -11837,10 +11904,7 @@ impl Lifecycle {
                                         stream_provider_error_forwarded = true;
                                     }
                                     yield Ok::<Bytes, Infallible>(outgoing);
-                                    let chat_should_stop = chat_sse_hook
-                                        .as_ref()
-                                        .is_some_and(|hook| hook.should_stop_upstream());
-                                    if chat_should_stop {
+                                    if protocol_codec.should_stop_upstream() {
                                         if !outgoing_done && !outgoing_completes_response {
                                             stream_provider_error_forwarded = true;
                                         }
@@ -11919,18 +11983,24 @@ impl Lifecycle {
                                     }
                                 }
                             }
+                            sse_decoder.trim_capacity(
+                                SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES,
+                                SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION,
+                            );
                             if hold_unsolicited_chunk && unsolicited_event_completed {
                                 // The held candidate completed: re-probe the new
                                 // partial event, which this chunk alone delivered.
                                 unsolicited_hold_pending =
-                                    sse_bytes_may_carry_anthropic_provider_state(&buffer);
+                                    sse_bytes_may_carry_anthropic_provider_state(sse_decoder.pending());
                             }
                             if hold_unsolicited_chunk && !unsolicited_hold_pending {
                                 // Back to the raw passthrough: relay the held
                                 // remainder, which carries no provider state.
-                                let start = unsolicited_forwarded_bytes.min(buffer.len());
-                                let tail = Bytes::copy_from_slice(&buffer[start..]);
-                                unsolicited_forwarded_bytes = buffer.len();
+                                let start = unsolicited_forwarded_bytes.min(sse_decoder.pending_len());
+                                let tail = Bytes::copy_from_slice(
+                                    sse_decoder.pending().get(start..).unwrap_or_default(),
+                                );
+                                unsolicited_forwarded_bytes = sse_decoder.pending_len();
                                 if !tail.is_empty() {
                                     downstream_sse_boundary.observe(&tail);
                                     batch_index = batch_index.saturating_add(1);
@@ -11942,17 +12012,17 @@ impl Lifecycle {
                                 }
                             }
                             if parse_sse_events_active
-                                && buffer.len() > incomplete_sse_event_budget_bytes
+                                && sse_decoder.pending_len() > incomplete_sse_event_budget_bytes
                             {
                                 tracing::warn!(
                                     parent: &stream_span,
                                     request_id = %event_ctx.request_id,
-                                    buffered_bytes = buffer.len(),
+                                    buffered_bytes = sse_decoder.pending_len(),
                                     budget_bytes = incomplete_sse_event_budget_bytes,
                                     "stopping SSE parsing: incomplete event exceeds configured body-derived budget"
                                 );
                                 parse_sse_events_active = false;
-                                buffer.clear();
+                                sse_decoder.clear();
                                 unsolicited_forwarded_bytes = 0;
                                 if stream_provider_error_forwarded {
                                     break 'upstream;
@@ -11992,7 +12062,8 @@ impl Lifecycle {
                                 if sse_transform_active {
                                     if !stream_provider_error_forwarded
                                         && (transformed_output_started
-                                            || !downstream_stream_is_identity)
+                                            || !downstream_stream_is_identity
+                                            || !protocol_codec.allows_raw_fail_open())
                                     {
                                         let error = ResponseTransformError::Runtime {
                                             reason: if transformed_output_started {
@@ -12099,7 +12170,7 @@ impl Lifecycle {
                                         yield Ok::<Bytes, Infallible>(data);
                                     }
                                     if unsolicited_sse_affinity_hold_eligible {
-                                        unsolicited_forwarded_bytes = buffer.len();
+                                        unsolicited_forwarded_bytes = sse_decoder.pending_len();
                                     }
                                 }
                             } else if !transformed_output_started {
@@ -12146,7 +12217,7 @@ impl Lifecycle {
                                     || (response_affinity_context.capability.is_chat_completions_wire()
                                         && stream_provider_error_forwarded),
                                 upstream_diagnostics.warning_recorded(),
-                                &buffer,
+                                sse_decoder.pending(),
                             );
                         upstream_diagnostics.record_body_end(
                             cc_lb_lifecycle::UpstreamBodyEnd::TransportError,
@@ -12225,19 +12296,61 @@ impl Lifecycle {
                         );
                     }
                     if parse_sse_events_active {
-                        buffer.extend_from_slice(&tail);
+                        sse_decoder.push(&tail);
                         loop {
                             if error_body_class != ErrorBodyClass::Sse {
-                                error_body_class = classify_error_body(error_body_class, &buffer);
+                                error_body_class = classify_error_body(error_body_class, sse_decoder.pending());
                                 if error_body_class == ErrorBodyClass::JsonCandidate {
                                     break;
                                 }
                             }
-                            let Some(end) = usage_parser::find_sse_event_end(&buffer) else {
-                                break;
+                            let frame = match sse_decoder.next_block() {
+                                Ok(Some(cc_lb_upstream::SseBlock::Event(frame))) => frame,
+                                Ok(Some(cc_lb_upstream::SseBlock::NonDispatch(non_dispatch))) => {
+                                    if !(success_sse_affinity_gate || unsolicited_hold_pending) {
+                                        continue;
+                                    }
+                                    if sse_transform_active {
+                                        let keepalive = match protocol_codec
+                                            .on_non_dispatch(&non_dispatch)
+                                        {
+                                            protocol_codec::ProtocolCodecOutput::Keepalive(bytes)
+                                            | protocol_codec::ProtocolCodecOutput::Emit(bytes) => {
+                                                Some(bytes)
+                                            }
+                                            protocol_codec::ProtocolCodecOutput::Passthrough => {
+                                                Some(non_dispatch.raw().clone())
+                                            }
+                                            protocol_codec::ProtocolCodecOutput::Drop => None,
+                                        };
+                                        if let Some(bytes) = keepalive {
+                                            batch_index = batch_index.saturating_add(1);
+                                            yield Ok::<Bytes, Infallible>(bytes);
+                                        }
+                                        continue;
+                                    }
+                                    let raw = non_dispatch.raw().clone();
+                                    let outgoing = if success_sse_affinity_gate {
+                                        raw
+                                    } else {
+                                        let forwarded =
+                                            std::mem::take(&mut unsolicited_forwarded_bytes);
+                                        raw.slice(forwarded.min(raw.len())..)
+                                    };
+                                    if !outgoing.is_empty() {
+                                        downstream_sse_boundary.observe(&outgoing);
+                                        batch_index = batch_index.saturating_add(1);
+                                        yield Ok::<Bytes, Infallible>(outgoing);
+                                    }
+                                    continue;
+                                }
+                                // An oversized final block reaches the budget check below.
+                                Ok(None) | Err(cc_lb_upstream::SseDecodeError::BlockTooLarge { .. }) => {
+                                    break;
+                                }
                             };
-                            let raw = split_sse_event(&mut buffer, end);
-                            let parsed_event = parse_sse_event(&raw);
+                            let raw = frame.raw().clone();
+                            let parsed_event = crate::sse_frame::ParsedSseFrame::parse(frame);
                             if matches!(
                                 response_affinity_context.capability,
                                 ProviderCapability::OpenaiResponses
@@ -12327,7 +12440,7 @@ impl Lifecycle {
                                             );
                                         }
                                         parse_sse_events_active = false;
-                                        buffer.clear();
+                                        sse_decoder.clear();
                                         raw_before_transform_output.clear();
                                         if !stream_provider_error_forwarded {
                                             let frame = make_stream_error_frame(
@@ -12408,7 +12521,7 @@ impl Lifecycle {
                                     );
                                 }
                                 parse_sse_events_active = false;
-                                buffer.clear();
+                                sse_decoder.clear();
                                 raw_before_transform_output.clear();
                                 if !stream_provider_error_forwarded
                                     && (success_sse_affinity_gate
@@ -12579,14 +12692,31 @@ impl Lifecycle {
                                         }
                                         break;
                                     };
-                                    match transform_sse_event_bytes(
-                                        sse_transform_hook,
-                                        &transform_ctx,
-                                        &event_ctx,
-                                        status,
-                                        response_headers,
-                                        raw.clone(),
-                                    ) {
+                                    let outcome = match protocol_codec.on_event(&parsed_event) {
+                                        Ok(protocol_codec::ProtocolCodecOutput::Passthrough) => {
+                                            if sse_transform_hook.is_some() {
+                                                transform_sse_event_frame(
+                                                    sse_transform_hook,
+                                                    &transform_ctx,
+                                                    &event_ctx,
+                                                    status,
+                                                    response_headers,
+                                                    parsed_event.frame(),
+                                                )
+                                            } else {
+                                                SseTransformOutcome::Emit(raw.clone())
+                                            }
+                                        }
+                                        Ok(
+                                            protocol_codec::ProtocolCodecOutput::Emit(bytes)
+                                            | protocol_codec::ProtocolCodecOutput::Keepalive(bytes),
+                                        ) => SseTransformOutcome::EmitTransformed(bytes),
+                                        Ok(protocol_codec::ProtocolCodecOutput::Drop) => {
+                                            SseTransformOutcome::Drop
+                                        }
+                                        Err(error) => SseTransformOutcome::Error(error),
+                                    };
+                                    match outcome {
                                         outcome @ (SseTransformOutcome::Emit(_)
                                         | SseTransformOutcome::EmitTransformed(_)) => {
                                             let transformed =
@@ -12674,15 +12804,19 @@ impl Lifecycle {
                                 yield Ok::<Bytes, Infallible>(outgoing);
                             }
                         }
-                        if buffer.len() > incomplete_sse_event_budget_bytes {
+                        sse_decoder.trim_capacity(
+                            SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES,
+                            SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION,
+                        );
+                        if sse_decoder.pending_len() > incomplete_sse_event_budget_bytes {
                             tracing::warn!(
                                 parent: &stream_span,
                                 request_id = %event_ctx.request_id,
-                                buffered_bytes = buffer.len(),
+                                buffered_bytes = sse_decoder.pending_len(),
                                 budget_bytes = incomplete_sse_event_budget_bytes,
                                 "stopping SSE parsing: final incomplete event exceeds configured body-derived budget"
                             );
-                            buffer.clear();
+                            sse_decoder.clear();
                             if !stream_provider_error_forwarded
                                 && (success_sse_affinity_gate || unsolicited_hold_pending)
                             {
@@ -12712,6 +12846,7 @@ impl Lifecycle {
                             {
                                 if transformed_output_started
                                     || !downstream_stream_is_identity
+                                    || !protocol_codec.allows_raw_fail_open()
                                 {
                                     let error = ResponseTransformError::Runtime {
                                         reason: if transformed_output_started {
@@ -12800,7 +12935,7 @@ impl Lifecycle {
                                 || (response_affinity_context.capability.is_chat_completions_wire()
                                     && stream_provider_error_forwarded),
                             false,
-                            &buffer,
+                            sse_decoder.pending(),
                         )
                     {
                         // #663: the upstream body ended after cc-lb parsed message_stop,
@@ -12931,7 +13066,7 @@ impl Lifecycle {
             }
             // A held error body that is complete, valid JSON is the provider's
             // error response: relay it unchanged. A candidate that fails
-            // validation stays in `buffer` and reaches the framing error below.
+            // validation stays in the SSE decoder and reaches the framing error below.
             // Any blank events before it already passed through unchanged.
             // The body is the response's last bytes, so it joins the final
             // flush after the terminal proof below, like other final frames.
@@ -12944,21 +13079,26 @@ impl Lifecycle {
                 && !stream_upstream_error_frame_emitted
                 && stream_transform_error.is_none()
                 && stream_affinity_error.is_none()
-                && held_error_body_is_json(&buffer)
+                && held_error_body_is_json(sse_decoder.pending())
             {
                 raw_before_transform_output.clear();
                 stream_provider_error_forwarded = true;
                 batch_index = batch_index.saturating_add(1);
-                deferred_terminal_chunks.push(buffer.split().freeze());
+                if let Some(body) = std::mem::replace(
+                    &mut sse_decoder,
+                    cc_lb_upstream::SseDecoder::new(incomplete_sse_event_budget_bytes),
+                )
+                .finish()
+                {
+                    deferred_terminal_chunks.push(body);
+                }
             }
             let mut keepalive_framing_complete = true;
             if native_sse_framing_error
                 || (upstream_is_sse
                     && (!upstream_error_status || sse_transform_active)
                     && parse_sse_events_active
-                    && buffer
-                        .iter()
-                        .any(|byte| !matches!(byte, b'\r' | b'\n'))
+                    && !sse_decoder.is_pending_blank()
                     && stream_upstream_error.is_none()
                     && !stream_provider_error_forwarded
                     && !stream_upstream_error_frame_emitted
@@ -13017,7 +13157,7 @@ impl Lifecycle {
                         deferred_terminal_chunks.push(frame);
                     }
                 }
-                buffer.clear();
+                sse_decoder.clear();
             }
             if upstream_is_sse
                 && status.is_success()
@@ -13026,7 +13166,7 @@ impl Lifecycle {
                 && (semantic_terminal_event_type(response_affinity_context.capability).is_some()
                     || response_affinity_context.capability.is_chat_completions_wire())
                 && !semantic_completion_emitted
-                && sse_buffer_is_blank(&buffer)
+                && sse_decoder.is_pending_blank()
                 && !downstream_drop_guard.has_abnormal_stop()
                 && !stream_provider_error_seen
                 && !stream_provider_error_forwarded
@@ -13115,7 +13255,7 @@ impl Lifecycle {
                 && !upstream_error_body_decode_failed
                 && transform_decode_supported
                 && keepalive_framing_complete
-                && sse_buffer_is_blank(&buffer)
+                && sse_decoder.is_pending_blank()
                 && (!upstream_is_sse || parse_sse_events_active)
                 && keepalive_http_end_is_terminal(
                     response_affinity_context.capability,

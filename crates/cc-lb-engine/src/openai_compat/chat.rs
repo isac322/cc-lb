@@ -11,7 +11,6 @@ use cc_lb_domain::{
     OpenaiOauthCompatPolicy,
 };
 use serde_json::{Map, Value, json};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -548,6 +547,16 @@ impl ChatStreamTranslator {
         }
     }
 
+    /// Completion id echoed in every chunk.
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Creation timestamp echoed in every chunk.
+    pub(crate) fn created(&self) -> i64 {
+        self.created
+    }
+
     /// The output reached a stop sequence; the caller may end the upstream request.
     pub fn stopped(&self) -> bool {
         self.stopped
@@ -853,133 +862,14 @@ pub fn usage_chunk(completion_id: &str, created: i64, model: &str, usage: &Value
     })
 }
 
-/// Stateful per-request Responses-to-Chat SSE translator.
-pub(crate) struct ChatSseTransformHook {
-    state: Mutex<ChatHookState>,
-}
-
-struct ChatHookState {
-    plan: ChatPlan,
-    translator: ChatStreamTranslator,
-    finalized: bool,
-}
-
-impl ChatSseTransformHook {
-    /// Creates a streaming translator for one chat choice.
-    pub(crate) fn new(plan: ChatPlan) -> Self {
-        let (completion_id, created) = new_identity();
-        let translator = ChatStreamTranslator::new(&plan, completion_id, created, 0);
-        Self {
-            state: Mutex::new(ChatHookState {
-                plan,
-                translator,
-                finalized: false,
-            }),
-        }
-    }
-
-    fn lock_state(&self) -> std::sync::MutexGuard<'_, ChatHookState> {
-        self.state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Whether the upstream body can be closed after the latest event.
-    pub(crate) fn should_stop_upstream(&self) -> bool {
-        self.lock_state().finalized
-    }
-
-    /// Emits a public error event when upstream EOF preceded a terminal event.
-    pub(crate) fn truncated_error_event(&self) -> Option<cc_lb_upstream::SseEvent> {
-        let mut state = self.lock_state();
-        if state.finalized || state.translator.terminal_seen() {
-            return None;
-        }
-        state.finalized = true;
-        Some(json_sse_event(&json!({
-            "error": {
-                "message": "upstream response ended before a terminal event",
-                "type": "server_error",
-                "param": null,
-                "code": "server_error"
-            }
-        })))
-    }
-}
-
-impl cc_lb_upstream::SseEventTransformHook for ChatSseTransformHook {
-    fn transform_sse_event(
-        &self,
-        request: cc_lb_upstream::TransformSseEventRequest,
-    ) -> Result<cc_lb_upstream::TransformSseEventResult, cc_lb_upstream::ResponseTransformError>
-    {
-        let mut state = self.lock_state();
-        if state.finalized {
-            return Ok(cc_lb_upstream::TransformSseEventResult::Drop);
-        }
-        if request.event.data == Bytes::from_static(b"[DONE]") {
-            return Ok(cc_lb_upstream::TransformSseEventResult::Drop);
-        }
-        let event = sonic_rs::from_slice::<Value>(&request.event.data).map_err(|error| {
-            cc_lb_upstream::ResponseTransformError::Runtime {
-                reason: format!("invalid Responses SSE event: {error}"),
-            }
-        })?;
-        let chunks = state.translator.push(&event);
-        if state.translator.failure().is_some() {
-            state.finalized = true;
-            return Ok(cc_lb_upstream::TransformSseEventResult::Replace {
-                events: vec![failure_sse_event(&event)],
-            });
-        }
-
-        let terminal = state.translator.terminal_seen();
-        let stopped = state.translator.stopped();
-        let mut output = chunks
-            .into_iter()
-            .map(|chunk| json_sse_event(&chunk))
-            .collect::<Vec<_>>();
-        if terminal || stopped {
-            output.extend(
-                state
-                    .translator
-                    .finish()
-                    .into_iter()
-                    .map(|chunk| json_sse_event(&chunk)),
-            );
-            if terminal
-                && state.plan.include_usage
-                && let Some(usage) = state.translator.usage()
-            {
-                output.push(json_sse_event(&usage_chunk(
-                    &state.translator.id,
-                    state.translator.created,
-                    &state.plan.model,
-                    &usage,
-                )));
-            }
-            output.push(cc_lb_upstream::SseEvent {
-                event: String::new(),
-                data: Bytes::from_static(b"[DONE]"),
-            });
-            state.finalized = true;
-        }
-        if output.is_empty() {
-            Ok(cc_lb_upstream::TransformSseEventResult::Drop)
-        } else {
-            Ok(cc_lb_upstream::TransformSseEventResult::Replace { events: output })
-        }
-    }
-}
-
-fn json_sse_event(value: &Value) -> cc_lb_upstream::SseEvent {
+pub(crate) fn json_sse_event(value: &Value) -> cc_lb_upstream::SseEvent {
     cc_lb_upstream::SseEvent {
         event: String::new(),
         data: Bytes::from(serde_json::to_vec(value).unwrap_or_default()),
     }
 }
 
-fn failure_sse_event(event: &Value) -> cc_lb_upstream::SseEvent {
+pub(crate) fn failure_sse_event(event: &Value) -> cc_lb_upstream::SseEvent {
     let mut aggregator = crate::openai_compat::response::SseAggregator::new(None);
     aggregator.push(event);
     let body = match aggregator.finish() {
@@ -998,22 +888,6 @@ fn failure_sse_event(event: &Value) -> cc_lb_upstream::SseEvent {
         event: String::new(),
         data: Bytes::from(body),
     }
-}
-/// Formats one unnamed compatibility SSE event for EOF error delivery.
-pub(crate) fn sse_event_bytes(event: &cc_lb_upstream::SseEvent) -> Bytes {
-    let mut output = Vec::new();
-    if !event.event.is_empty() {
-        output.extend_from_slice(b"event: ");
-        output.extend_from_slice(event.event.as_bytes());
-        output.extend_from_slice(b"\n");
-    }
-    for line in event.data.split(|byte| *byte == b'\n') {
-        output.extend_from_slice(b"data: ");
-        output.extend_from_slice(line);
-        output.extend_from_slice(b"\n");
-    }
-    output.extend_from_slice(b"\n");
-    Bytes::from(output)
 }
 /// Error encountered while merging buffered chat fan-out responses.
 #[derive(Debug)]
@@ -1037,20 +911,17 @@ pub(crate) fn chat_completions_from_sse_bodies(
 
     for (index, body) in bodies.iter().enumerate() {
         let mut translator = ChatStreamTranslator::new(plan, id.clone(), created, index as u32);
-        for payload in sse_payloads(body) {
-            if payload == b"[DONE]" {
-                continue;
-            }
-            let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+        for frame in buffered_sse_frames(body) {
+            let crate::sse_frame::SsePayload::Json(event) = frame.payload() else {
                 continue;
             };
             if translator.failure().is_none() {
-                stream_chunks.extend(translator.push(&event));
+                stream_chunks.extend(translator.push(event));
             }
             if translator.failure().is_some() {
                 return Err(ChatSseMergeError::Failed {
                     attempt_index: index,
-                    event,
+                    event: event.clone(),
                 });
             }
         }
@@ -1102,64 +973,31 @@ pub(crate) fn chat_completions_from_sse_bodies(
     Ok(output)
 }
 
-pub(crate) fn sse_payloads(body: &[u8]) -> Vec<Vec<u8>> {
-    let mut payloads = Vec::new();
-    let mut start = 0;
-    while start < body.len() {
-        let Some(end) = sse_event_end(&body[start..]) else {
-            break;
-        };
-        let frame_end = start + end;
-        if let Some(payload) = sse_data(&body[start..frame_end]) {
-            payloads.push(payload);
-        }
-        start = frame_end;
-    }
-    if start < body.len()
-        && let Some(payload) = sse_data(&body[start..])
-    {
-        payloads.push(payload);
-    }
-    payloads
-}
-
-pub(crate) fn sse_event_end(buffer: &[u8]) -> Option<usize> {
-    let lf = buffer
-        .windows(2)
-        .position(|window| window == b"\n\n")
-        .map(|index| (index, 2));
-    let crlf = buffer
-        .windows(4)
-        .position(|window| window == b"\r\n\r\n")
-        .map(|index| (index, 4));
-    let (index, width) = match (lf, crlf) {
-        (Some(left), Some(right)) => {
-            if left.0 <= right.0 {
-                left
-            } else {
-                right
+/// Decodes a complete buffered SSE body into parsed frames.
+///
+/// A trailing unterminated block is dispatched as if the body ended with a
+/// blank line, matching how buffered (non-streaming) bodies are consumed.
+pub(crate) fn buffered_sse_frames(body: &[u8]) -> Vec<crate::sse_frame::ParsedSseFrame> {
+    let (blocks, tail) = cc_lb_upstream::decode_sse_blocks(body);
+    let tail_blocks = tail
+        .filter(|tail| !tail.iter().all(u8::is_ascii_whitespace))
+        .map(|tail| {
+            let mut terminated = Vec::with_capacity(tail.len() + 2);
+            terminated.extend_from_slice(&tail);
+            terminated.extend_from_slice(b"\n\n");
+            cc_lb_upstream::decode_sse_blocks(&terminated).0
+        })
+        .unwrap_or_default();
+    blocks
+        .into_iter()
+        .chain(tail_blocks)
+        .filter_map(|block| match block {
+            cc_lb_upstream::SseBlock::Event(frame) => {
+                Some(crate::sse_frame::ParsedSseFrame::parse(frame))
             }
-        }
-        (Some(value), None) | (None, Some(value)) => value,
-        (None, None) => return None,
-    };
-    Some(index + width)
-}
-
-pub(crate) fn sse_data(frame: &[u8]) -> Option<Vec<u8>> {
-    let text = std::str::from_utf8(frame).ok()?;
-    let mut data = Vec::new();
-    for line in text.lines() {
-        let line = line.strip_suffix('\r').unwrap_or(line);
-        let Some(value) = line.strip_prefix("data:") else {
-            continue;
-        };
-        if !data.is_empty() {
-            data.push(b'\n');
-        }
-        data.extend_from_slice(value.strip_prefix(' ').unwrap_or(value).as_bytes());
-    }
-    (!data.is_empty()).then_some(data)
+            cc_lb_upstream::SseBlock::NonDispatch(_) => None,
+        })
+        .collect()
 }
 
 /// Responses usage and service tier extracted from Responses SSE events.
@@ -1191,11 +1029,8 @@ pub(crate) fn responses_usage_from_sse_with_policy(
     let mut total = None;
     let mut service_tier: Option<String> = None;
     let mut service_tier_source = crate::usage_parser::ServiceTierSource::None;
-    for payload in sse_payloads(body) {
-        if payload == b"[DONE]" {
-            continue;
-        }
-        let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+    for frame in buffered_sse_frames(body) {
+        let crate::sse_frame::SsePayload::Json(event) = frame.payload() else {
             continue;
         };
         if let Some(usage) = event
@@ -1211,7 +1046,7 @@ pub(crate) fn responses_usage_from_sse_with_policy(
                     policy,
                 );
             }
-            if let Some(tier) = crate::usage_parser::service_tier_from_envelope(&event) {
+            if let Some(tier) = crate::usage_parser::service_tier_from_envelope(event) {
                 crate::usage_parser::merge_service_tier_slot(
                     &mut service_tier,
                     &mut service_tier_source,
@@ -1224,7 +1059,7 @@ pub(crate) fn responses_usage_from_sse_with_policy(
                 Some(existing) => add_responses_usage(existing, usage),
                 None => total = Some(usage.clone()),
             }
-        } else if let Some(tier) = crate::usage_parser::service_tier_from_envelope(&event) {
+        } else if let Some(tier) = crate::usage_parser::service_tier_from_envelope(event) {
             crate::usage_parser::merge_service_tier_slot(
                 &mut service_tier,
                 &mut service_tier_source,
@@ -1582,18 +1417,6 @@ data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\"
         assert_eq!(value["choices"][1]["message"]["content"], "b");
     }
 
-    #[test]
-    fn chat_hook_reports_truncated_stream() {
-        let hook = ChatSseTransformHook::new(plan(&[]));
-        let event = hook.truncated_error_event().expect("truncated event");
-        assert!(event.event.is_empty());
-        assert_eq!(
-            sonic_rs::from_slice::<Value>(&event.data).expect("error JSON")["error"]["type"],
-            "server_error"
-        );
-        assert!(hook.should_stop_upstream());
-        assert!(hook.truncated_error_event().is_none());
-    }
     #[test]
     fn fanout_stream_emits_usage_then_done() {
         let plan = ChatPlan {

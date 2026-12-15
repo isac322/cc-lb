@@ -11,11 +11,11 @@ use crate::body_io_timing::BodyIoTiming;
 use crate::cache_keepalive::{
     LifecycleKeepalive, LifecycleKeepaliveContext, StreamingKeepaliveResponse,
 };
+use crate::sse_frame::ParsedSseFrame;
 use crate::terminal_observer::{
     LifecycleContext, StreamErrorClassification, StreamTerminationCause, StreamTerminationOutcome,
     UpstreamErrorCode, numeric_attribute,
 };
-use crate::usage_parser::ParsedSseEvent;
 
 const CLIENT_CLOSED_STATUS: u16 = 499;
 
@@ -81,7 +81,7 @@ impl StreamCompletionOwner {
         }
     }
 
-    fn observe(&mut self, event: &ParsedSseEvent<'_>) {
+    fn observe(&mut self, event: &ParsedSseFrame) {
         if let Some(response) = self.response.as_mut() {
             response.observe(event);
         }
@@ -195,7 +195,7 @@ impl DownstreamStreamDropGuard {
             .is_some_and(|owner| owner.response.is_some())
     }
 
-    pub(crate) fn observe_keepalive(&mut self, event: &ParsedSseEvent<'_>) {
+    pub(crate) fn observe_keepalive(&mut self, event: &ParsedSseFrame) {
         if let Some(owner) = self.keepalive_completion.as_mut() {
             owner.observe(event);
         }

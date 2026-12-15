@@ -8,6 +8,7 @@ mod error;
 mod request;
 mod retry;
 mod scrub;
+mod sse;
 mod traits;
 mod transform;
 mod url;
@@ -20,6 +21,10 @@ pub use request::{
 };
 pub use retry::RetryDecision;
 pub use scrub::scrub_secret;
+pub use sse::{
+    NonDispatchBlock, NonDispatchKind, NonUtf8EventName, SseBlock, SseDecodeError, SseDecoder,
+    SseFrame, decode_sse_blocks,
+};
 pub use traits::{ApiKeyAwareSignerFactory, Signer, SignerFactory, UpstreamDialect};
 pub use transform::{
     GeminiEnvelopeHook, GeminiEnvelopeRequest, GeminiEnvelopeResult, RealtimeFrameDirection,

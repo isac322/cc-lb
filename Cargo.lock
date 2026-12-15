@@ -1775,6 +1775,7 @@ dependencies = [
  "cc-lb-domain",
  "cc-lb-workspace-hack",
  "http",
+ "proptest",
  "thiserror 2.0.21",
  "url",
  "uuid",

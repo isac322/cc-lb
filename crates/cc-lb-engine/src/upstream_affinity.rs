@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 
 use crate::provider_capability::{ProviderCapability, safe_openai_resource_path};
+use crate::sse_frame::ParsedSseFrame;
 use crate::usage_decoder::decode_full_body;
-use crate::usage_parser::ParsedSseEvent;
 use cc_lb_storage_api::{UpstreamAffinityKey, UpstreamAffinityKind};
 use http::{HeaderMap, StatusCode};
 use serde_json::{Map, Value};
@@ -290,7 +290,7 @@ pub(crate) fn gemini_cached_content_expiry(
 /// Extracts the provider-owned state a single successful SSE event creates.
 pub(crate) fn extract_response_affinity_keys_from_sse_event(
     capability: ProviderCapability,
-    event: &ParsedSseEvent<'_>,
+    event: &ParsedSseFrame,
     principal_id: &str,
 ) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
     if !matches!(
@@ -1163,6 +1163,35 @@ pub(crate) fn is_openai_invalid_encrypted_content_http_error(
 mod tests {
     use super::*;
 
+    fn parse_sse_event(raw: &[u8]) -> ParsedSseFrame {
+        ParsedSseFrame::parse_raw_event(raw)
+            .or_else(|| ParsedSseFrame::parse_raw_event(&[raw, b"\n\n".as_slice()].concat()))
+            .expect("one dispatched SSE event")
+    }
+
+    #[test]
+    fn empty_sse_data_yields_no_keys_but_invalid_data_errors() {
+        let empty = parse_sse_event(b"event: content_block_start\ndata:\n\n");
+        assert_eq!(
+            extract_response_affinity_keys_from_sse_event(
+                ProviderCapability::AnthropicMessages,
+                &empty,
+                "principal-sse",
+            ),
+            Ok(ResponseAffinityKeys::default())
+        );
+
+        let broken = parse_sse_event(b"event: content_block_start\ndata: {broken\n\n");
+        assert_eq!(
+            extract_response_affinity_keys_from_sse_event(
+                ProviderCapability::AnthropicMessages,
+                &broken,
+                "principal-sse",
+            ),
+            Err(UpstreamAffinityExtractionError::InvalidSseData)
+        );
+    }
+
     fn request_enables_anthropic_web_search(value: &Value) -> bool {
         request_observes_response_affinity(ProviderCapability::AnthropicMessages, value)
     }
@@ -1175,7 +1204,7 @@ mod tests {
     }
 
     fn extract_anthropic_web_search_affinity_keys_from_sse_event(
-        event: &ParsedSseEvent<'_>,
+        event: &ParsedSseFrame,
         principal_id: &str,
     ) -> Result<Vec<UpstreamAffinityKey>, UpstreamAffinityExtractionError> {
         extract_response_affinity_keys_from_sse_event(
@@ -1355,7 +1384,7 @@ mod tests {
         let raw = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"web_search_tool_result\",\"content\":[{\"encrypted_content\":\"opaque-sse\"}]}}\n\n";
         let ignored = b"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"content_block\":{\"type\":\"web_search_tool_result\",\"content\":[{\"encrypted_content\":\"opaque-delta\"}]}}\n\n";
 
-        let event = crate::usage_parser::parse_sse_event(raw);
+        let event = parse_sse_event(raw);
         let keys =
             extract_anthropic_web_search_affinity_keys_from_sse_event(&event, "principal-sse")
                 .expect("extracts");
@@ -1366,7 +1395,7 @@ mod tests {
             keys[0].value_sha256,
             <[u8; 32]>::from(Sha256::digest(b"opaque-sse"))
         );
-        let ignored_event = crate::usage_parser::parse_sse_event(ignored);
+        let ignored_event = parse_sse_event(ignored);
         assert!(
             extract_anthropic_web_search_affinity_keys_from_sse_event(
                 &ignored_event,
@@ -1381,7 +1410,7 @@ mod tests {
     fn joins_multiline_sse_data_before_parsing_json() {
         let raw = b"event: content_block_start\ndata: {\"type\":\"content_block_start\",\ndata: \"content_block\":{\"type\":\"web_search_tool_result\",\ndata: \"content\":[{\"encrypted_content\":\"opaque-multiline\"}]}}\n\n";
 
-        let event = crate::usage_parser::parse_sse_event(raw);
+        let event = parse_sse_event(raw);
         let keys =
             extract_anthropic_web_search_affinity_keys_from_sse_event(&event, "principal-sse")
                 .expect("multiline data parses");
@@ -1397,7 +1426,7 @@ mod tests {
     fn parses_cr_only_sse_events() {
         let raw = b"event: content_block_start\rdata: {\"type\":\"content_block_start\",\"content_block\":{\"type\":\"web_search_tool_result\",\"content\":[{\"encrypted_content\":\"opaque-cr\"}]}}\r\r";
 
-        let event = crate::usage_parser::parse_sse_event(raw);
+        let event = parse_sse_event(raw);
         let keys =
             extract_anthropic_web_search_affinity_keys_from_sse_event(&event, "principal-sse")
                 .expect("CR-only event parses");
@@ -1541,7 +1570,7 @@ mod tests {
             &serde_json::json!({"contents": []}),
         ));
 
-        let created = crate::usage_parser::parse_sse_event(
+        let created = parse_sse_event(
             b"event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_sse\",\"object\":\"response\"}}\n\n",
         );
         let keys = extract_response_affinity_keys_from_sse_event(
@@ -1555,7 +1584,7 @@ mod tests {
             HashSet::from([(UpstreamAffinityKind::OpenaiResponseId, digest("resp_sse"))])
         );
         assert_eq!(keys.stored_response_id, Some(digest("resp_sse")));
-        let reasoning = crate::usage_parser::parse_sse_event(
+        let reasoning = parse_sse_event(
             b"event: response.output_item.done\ndata: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"opaque-sse-reasoning\"}}\n\n",
         );
         let keys = extract_response_affinity_keys_from_sse_event(
@@ -1572,7 +1601,7 @@ mod tests {
             )])
         );
         assert_eq!(keys.stored_response_id, None);
-        let delta = crate::usage_parser::parse_sse_event(
+        let delta = parse_sse_event(
             b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"hi\"}\n\n",
         );
         assert!(
@@ -1828,10 +1857,10 @@ mod tests {
 
     #[test]
     fn extracts_anthropic_container_from_message_start_and_delta_sse() {
-        let start = crate::usage_parser::parse_sse_event(
+        let start = parse_sse_event(
             b"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"container\":{\"id\":\"container_start\"},\"content\":[]}}\n\n",
         );
-        let delta = crate::usage_parser::parse_sse_event(
+        let delta = parse_sse_event(
             b"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"container\":{\"id\":\"container_delta\",\"expires_at\":\"2026-10-18T00:00:00Z\"}}}\n\n",
         );
         let start_keys =
