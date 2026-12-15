@@ -472,6 +472,95 @@ async fn cold_start_models_request_forwards_to_pro_plan_first() {
 }
 
 #[tokio::test]
+async fn mixed_warm_and_cold_models_request_warms_cold_upstream_and_returns_union() {
+    let prolite = Uuid::from_u128(10);
+    let pro = Uuid::from_u128(11);
+    let upstreams = vec![
+        oauth_upstream(prolite, "ChatGPT Pro 100"),
+        oauth_upstream(pro, "ChatGPT Pro 200"),
+    ];
+
+    // Prolite is already warm, while Pro 200 is cold.
+    let mut cache = CodexModelCatalogCache::default();
+    cache.set_plan(prolite, Some("prolite".to_owned()));
+    cache.set_plan(pro, Some("pro".to_owned()));
+    cache.upsert_snapshot(
+        parse_codex_models_snapshot(
+            prolite,
+            None,
+            "https://chatgpt.com/backend-api/codex".to_owned(),
+            NOW,
+            &json!({
+                "models": [
+                    {"slug": "gpt-6.2-sol", "service_tiers": ["priority"]},
+                    {"slug": "gpt-6.1-mini", "service_tiers": ["priority"]}
+                ]
+            }),
+        )
+        .expect("prolite snap"),
+    );
+
+    let dispatcher = Arc::new(MockDispatcher::new(HashMap::from([(
+        pro,
+        vec![MockReply::Json(
+            StatusCode::OK,
+            json!({
+                "models": [
+                    {"slug": "gpt-6.2-sol", "service_tiers": ["priority", "ultrafast"]},
+                    {"slug": "gpt-6.2-pro-only", "service_tiers": ["ultrafast"]}
+                ]
+            }),
+        )],
+    )])));
+    let lifecycle =
+        build_lifecycle(upstreams, cache, Vec::new(), Arc::clone(&dispatcher), None).await;
+
+    // 1. First request forwards to the cold Pro 200, warms it, and returns the union of BOTH.
+    let mut req1 = Request::builder()
+        .method("GET")
+        .uri("/v1/models?client_version=0.171.0")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::new())
+        .expect("req1");
+    req1.extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Openai));
+    req1.extensions_mut()
+        .insert(cc_lb_engine::CodexBackendSurface);
+    let (status1, headers1, bytes1) = send(&lifecycle, req1).await;
+    assert_eq!(status1, StatusCode::OK);
+    assert!(headers1.get("etag").is_none());
+    assert_eq!(dispatcher.seen_upstreams(), vec![pro]);
+    let body1: Value = serde_json::from_slice(&bytes1).expect("json");
+    let models1 = body1["models"].as_array().expect("models");
+    let slugs1: Vec<&str> = models1.iter().filter_map(|m| m["slug"].as_str()).collect();
+    assert_eq!(
+        slugs1,
+        vec!["gpt-6.2-sol", "gpt-6.2-pro-only", "gpt-6.1-mini"]
+    );
+    assert_eq!(
+        models1[0]["service_tiers"],
+        json!(["priority", "ultrafast"])
+    );
+
+    // 2. Second request is now fully warm and served locally with zero upstream calls.
+    let mut req2 = Request::builder()
+        .method("GET")
+        .uri("/v1/models?client_version=0.171.0")
+        .header("x-api-key", managed_api_key())
+        .body(Bytes::new())
+        .expect("req2");
+    req2.extensions_mut()
+        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Openai));
+    req2.extensions_mut()
+        .insert(cc_lb_engine::CodexBackendSurface);
+    let (status2, _headers2, bytes2) = send(&lifecycle, req2).await;
+    assert_eq!(status2, StatusCode::OK);
+    assert_eq!(dispatcher.seen_upstreams(), vec![pro]);
+    let body2: Value = serde_json::from_slice(&bytes2).expect("json");
+    assert_eq!(body2, body1);
+}
+
+#[tokio::test]
 async fn unauthenticated_models_request_rejects_before_catalog_union() {
     let pro = Uuid::new_v4();
     let upstreams = vec![oauth_upstream(pro, "ChatGPT Pro 200")];

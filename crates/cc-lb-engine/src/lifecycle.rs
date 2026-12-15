@@ -9199,6 +9199,78 @@ impl Lifecycle {
                 None,
             );
         }
+        if response_affinity_context.capability == ProviderCapability::OpenaiModels
+            && compat_response_plan.is_none()
+            && status.is_success()
+            && !body_collect_failed
+            && let Some(value) = response_body_json.as_ref()
+        {
+            let view = self.dynamic_view.load();
+            if let Some(routed) = view.upstreams_snapshot().iter().find(|u| {
+                u.id == response_affinity_context.upstream_id
+                    && u.kind == StorageUpstreamKind::OpenaiOauth
+            }) {
+                let base_url = routed
+                    .base_url
+                    .as_ref()
+                    .map(url::Url::as_str)
+                    .unwrap_or("https://chatgpt.com/backend-api/codex")
+                    .to_owned();
+                let now_unix_secs = unix_secs(self.clock.now());
+                if let Some(live_snapshot) = cc_lb_control::parse_codex_models_snapshot(
+                    routed.id,
+                    None,
+                    base_url,
+                    now_unix_secs,
+                    value,
+                ) {
+                    let eligible_oauth_ids: Vec<Uuid> = view
+                        .upstreams_snapshot()
+                        .iter()
+                        .filter(|u| u.enabled && u.kind == StorageUpstreamKind::OpenaiOauth)
+                        .map(|u| u.id)
+                        .collect();
+                    let has_other_warm = {
+                        let cache = view.codex_model_catalog_cache.read();
+                        eligible_oauth_ids.iter().any(|id| {
+                            *id != routed.id && cache.has_fresh_snapshot(*id, now_unix_secs)
+                        })
+                    };
+                    let merged = if has_other_warm {
+                        view.codex_model_catalog_cache
+                            .read()
+                            .merge_live_with_cached_catalog(
+                                &eligible_oauth_ids,
+                                &live_snapshot,
+                                now_unix_secs,
+                            )
+                    } else {
+                        None
+                    };
+                    view.codex_model_catalog_cache
+                        .write()
+                        .upsert_snapshot(live_snapshot);
+                    if let Some(merged) = merged {
+                        let principal_id = response_affinity_context.principal_id.as_str();
+                        let is_model_allowed =
+                            |model: &str| view.principal_view.is_model_allowed(principal_id, model);
+                        if let Some(filtered) = crate::openai_compat::models::codex_model_list(
+                            &merged,
+                            &is_model_allowed,
+                        ) && let Ok(merged_bytes) = serde_json::to_vec(&filtered)
+                        {
+                            downstream_body = Bytes::from(merged_bytes);
+                            parts.headers.remove(http::header::ETAG);
+                            parts.headers = sanitize_downstream_response_headers(
+                                std::mem::take(&mut parts.headers),
+                                downstream_body.len(),
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if !body_collect_failed {
             if compat_compact_pending {
                 if parts.status.is_success() {
