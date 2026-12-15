@@ -48,6 +48,7 @@ export const REQUEST_EVENT_KINDS_BY_PROVIDER: Record<
     'gemini_count_tokens',
     'chat_completions',
     'embeddings',
+    'images',
     'gemini_predict',
   ],
   xai: ['openai_responses', 'chat_completions', 'images', 'audio'],

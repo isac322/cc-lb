@@ -378,6 +378,79 @@ describe('RequestEventDrawer', () => {
     );
   });
 
+  it.each([
+    {
+      status: 403,
+      errorCode: 'model_not_allowed',
+      summary:
+        'The requested model is not in this principal’s allowed models list.',
+      nextStep:
+        'Add the model to the principal’s allowed models, or switch the client to an allowed model.',
+    },
+    {
+      status: 403,
+      errorCode: 'limit_rejected',
+      summary:
+        'A principal policy or access check rejected the request (such as an unallowed model or disabled principal).',
+      nextStep: 'Check the principal’s allowed models and enabled status.',
+    },
+    {
+      status: 401,
+      errorCode: 'limit_rejected',
+      summary: 'The proxy key used for this request was expired or revoked.',
+      nextStep: 'Rotate or reissue the client’s proxy key.',
+    },
+    {
+      status: 400,
+      errorCode: 'limit_rejected',
+      summary: 'The request violated a configured output-token cap.',
+      nextStep:
+        'Send a non-negative output token bound within the principal’s configured cap. If you need more output, raise the cap.',
+    },
+    {
+      status: 503,
+      errorCode: 'limit_rejected',
+      summary: 'A limit backend or cost-estimation check was unavailable.',
+      nextStep:
+        'Retry shortly; if it persists, check limit storage or pricing catalog health.',
+    },
+    {
+      status: 429,
+      errorCode: 'limit_rejected',
+      summary: 'A rate limit on this principal or key rejected the request.',
+      nextStep:
+        'Wait for the window to reset, or raise the principal’s limits.',
+    },
+  ])(
+    'explains $errorCode with HTTP $status',
+    ({ status, errorCode, summary, nextStep }) => {
+      const event = {
+        event_id: 'evt_admission_rejection',
+        request_id: 'req_admission_rejection',
+        ts: 1718553120,
+        status,
+        duration_ms: 3,
+        error_code: errorCode,
+        _phase: 'final',
+      } satisfies RequestEventWithPhase;
+
+      render(
+        <RequestEventDrawer
+          event={event}
+          principalName={null}
+          onClose={() => {}}
+        />,
+      );
+
+      expect(screen.getByText(summary)).toBeDefined();
+      expect(screen.getByText(nextStep)).toBeDefined();
+      if (status !== 429) {
+        expect(screen.queryByText(/rate limit on this principal/i)).toBeNull();
+        expect(screen.queryByText(/wait for the window to reset/i)).toBeNull();
+      }
+    },
+  );
+
   it('keeps an unknown error code visible behind a generic sentence', () => {
     vi.stubGlobal(
       'fetch',

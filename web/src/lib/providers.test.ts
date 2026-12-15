@@ -155,7 +155,7 @@ describe('request event provider taxonomy', () => {
     ['embeddings', ['openai', 'gemini']],
     ['moderations', ['openai']],
     ['audio', ['openai', 'xai']],
-    ['images', ['openai', 'xai']],
+    ['images', ['openai', 'gemini', 'xai']],
     ['codex_auxiliary', ['openai']],
     ['gemini_predict', ['gemini']],
     ['models', []],

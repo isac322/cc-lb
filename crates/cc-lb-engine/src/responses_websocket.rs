@@ -60,10 +60,21 @@ struct WebSocketErrorExtra {
     raw_provider_frames: Option<Box<[WebSocketWireFrame]>>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum WebSocketErrorOrigin {
+    #[default]
+    UpstreamOrProtocol,
+    LocalAuth,
+    LocalPolicyOrValidation,
+    LocalQuotaLimit,
+    LocalLimitUnavailable,
+}
+
 #[derive(Clone, Debug)]
 pub struct WebSocketError {
     pub status: u16,
     pub code: &'static str,
+    pub origin: WebSocketErrorOrigin,
     // Rare detail fields are boxed so every `Result<_, WebSocketError>` stays small.
     pub native_code: Option<Box<str>>,
     pub message: String,
@@ -77,12 +88,54 @@ impl WebSocketError {
         Self {
             status,
             code,
+            origin: WebSocketErrorOrigin::UpstreamOrProtocol,
             param: None,
             native_code: None,
             message: message.into(),
             stream_id: None,
             extra: None,
         }
+    }
+
+    pub const fn with_origin(mut self, origin: WebSocketErrorOrigin) -> Self {
+        self.origin = origin;
+        self
+    }
+
+    pub const fn is_local_admission_rejection(&self) -> bool {
+        matches!(
+            self.origin,
+            WebSocketErrorOrigin::LocalAuth
+                | WebSocketErrorOrigin::LocalPolicyOrValidation
+                | WebSocketErrorOrigin::LocalQuotaLimit
+                | WebSocketErrorOrigin::LocalLimitUnavailable
+        )
+    }
+
+    pub const fn is_fatal_connect(&self) -> bool {
+        const LIMIT_REJECTED_CODE: &[u8] = error_codes::LIMIT_REJECTED.as_bytes();
+
+        self.is_local_admission_rejection()
+            || matches!(
+                self.code.as_bytes(),
+                b"authentication_error"
+                    | b"reservation_expired"
+                    | b"response_not_found"
+                    | LIMIT_REJECTED_CODE
+            )
+    }
+
+    fn is_upstream_connect_failure(&self) -> bool {
+        !self.is_fatal_connect()
+            && (matches!(self.status, 401 | 429)
+                || matches!(
+                    self.code,
+                    "upstream_unavailable"
+                        | "upstream_connection_closed"
+                        | "upstream_signing_failed"
+                        | error_codes::ROUTE_NO_UPSTREAM_AFTER_FILTER
+                        | error_codes::UPSTREAM_AFFINITY_UNAVAILABLE
+                ))
     }
 
     pub fn with_native_code(mut self, code: impl Into<String>) -> Self {
@@ -5265,9 +5318,17 @@ impl ResponsesWebSocketGateway {
     fn settle_turn(&mut self, mut turn: Turn, error: Option<&WebSocketError>) {
         self.used_bytes = self.used_bytes.saturating_sub(turn.charged_bytes);
         let complete = error.is_none();
+        let local_rejection = error.filter(|error| error.is_local_admission_rejection());
+        let status = local_rejection.map_or(StatusCode::SWITCHING_PROTOCOLS, |error| {
+            StatusCode::from_u16(error.status).unwrap_or(StatusCode::BAD_GATEWAY)
+        });
         let (outcome, cause) = match error {
             None => (
                 StreamTerminationOutcome::Completed,
+                StreamTerminationCause::None,
+            ),
+            Some(_) if local_rejection.is_some() => (
+                StreamTerminationOutcome::ProxyError,
                 StreamTerminationCause::None,
             ),
             Some(error) if error.code == "client_closed_request" => (
@@ -5310,9 +5371,7 @@ impl ResponsesWebSocketGateway {
         );
         turn.metrics.io_timing.stop();
         let finalize_started = std::time::Instant::now();
-        let latency = turn
-            .metrics
-            .latency(StatusCode::SWITCHING_PROTOCOLS.as_u16());
+        let latency = turn.metrics.latency(status.as_u16());
         latency.record_on_span(&turn.prepared.span);
         let is_oauth = turn
             .connection_id
@@ -5388,70 +5447,86 @@ impl ResponsesWebSocketGateway {
             if let Some(delta_ms) = latency.stream_first_content_delta_ms {
                 observer.set_first_content_delta_ms(delta_ms);
             }
-            observer.emit_lifecycle(LifecycleEvent::StreamCompleted {
-                event_id: observer.event_id().to_owned(),
-                result: if complete {
-                    Ok(cc_lb_lifecycle::StreamSuccess {
-                        usage: usage
-                            .as_ref()
-                            .map(|usage| usage_snapshot(usage.clone()))
-                            .unwrap_or_default(),
-                        usage_present: usage.is_some(),
-                        sse_event_count: 0,
-                        body_bytes: Some(latency.total_bytes),
-                        body_chunk_count: Some(latency.stream_event_count),
-                        first_body_chunk_ms: latency.stream_first_output_ms,
-                        stream_message_start_ms: latency.stream_message_start_ms,
-                        stream_content_block_start_ms: latency.stream_content_block_start_ms,
-                        stream_first_content_delta_ms: latency.stream_first_content_delta_ms,
-                        stream_last_content_delta_ms: latency.stream_last_content_delta_ms,
-                        stream_message_stop_ms: latency.stream_message_stop_ms,
-                        stream_last_chunk_ms: latency.stream_last_output_ms,
-                        stream_total_ms: Some(latency.stream_total_ms),
-                        content_delta_count: Some(latency.content_delta_count),
-                        ping_count: Some(latency.ping_count),
-                        stream_inter_output_avg_ms: latency.stream_inter_output_avg_ms,
-                        inter_token_avg_ms: latency.inter_token_avg_ms,
-                        provider_session_id: latency.provider_session_id.clone(),
-                        provider_connection_id: latency.provider_connection_id.clone(),
-                    })
-                } else {
-                    Err(cc_lb_lifecycle::StreamError {
-                        error_type: error
-                            .map(|error| {
-                                error
-                                    .native_code
-                                    .as_deref()
-                                    .unwrap_or(error.code)
-                                    .to_owned()
-                            })
-                            .unwrap_or_else(|| "responses_stream_incomplete".to_owned()),
-                        error_message: error.map(|error| error.message.clone()).unwrap_or_else(
-                            || "Responses WebSocket stream ended before completion".to_owned(),
-                        ),
-                        body_bytes: Some(latency.total_bytes),
-                        body_chunk_count: Some(latency.stream_event_count),
-                        first_body_chunk_ms: latency.stream_first_output_ms,
-                        stream_last_chunk_ms: latency.stream_last_chunk_ms,
-                        stream_total_ms: Some(latency.stream_total_ms),
-                        ping_count: Some(latency.ping_count),
-                        stream_inter_output_avg_ms: latency.stream_inter_output_avg_ms,
-                        provider_session_id: latency.provider_session_id.clone(),
-                        provider_connection_id: latency.provider_connection_id.clone(),
-                        ..Default::default()
-                    })
-                },
-            });
+            // Stream errors populate upstream diagnostics. A local rejection
+            // belongs only in the terminal outcome.
+            if local_rejection.is_none() {
+                observer.emit_lifecycle(LifecycleEvent::StreamCompleted {
+                    event_id: observer.event_id().to_owned(),
+                    result: if complete {
+                        Ok(cc_lb_lifecycle::StreamSuccess {
+                            usage: usage
+                                .as_ref()
+                                .map(|usage| usage_snapshot(usage.clone()))
+                                .unwrap_or_default(),
+                            usage_present: usage.is_some(),
+                            sse_event_count: 0,
+                            body_bytes: Some(latency.total_bytes),
+                            body_chunk_count: Some(latency.stream_event_count),
+                            first_body_chunk_ms: latency.stream_first_output_ms,
+                            stream_message_start_ms: latency.stream_message_start_ms,
+                            stream_content_block_start_ms: latency.stream_content_block_start_ms,
+                            stream_first_content_delta_ms: latency.stream_first_content_delta_ms,
+                            stream_last_content_delta_ms: latency.stream_last_content_delta_ms,
+                            stream_message_stop_ms: latency.stream_message_stop_ms,
+                            stream_last_chunk_ms: latency.stream_last_output_ms,
+                            stream_total_ms: Some(latency.stream_total_ms),
+                            content_delta_count: Some(latency.content_delta_count),
+                            ping_count: Some(latency.ping_count),
+                            stream_inter_output_avg_ms: latency.stream_inter_output_avg_ms,
+                            inter_token_avg_ms: latency.inter_token_avg_ms,
+                            provider_session_id: latency.provider_session_id.clone(),
+                            provider_connection_id: latency.provider_connection_id.clone(),
+                        })
+                    } else {
+                        Err(cc_lb_lifecycle::StreamError {
+                            error_type: error
+                                .map(|error| error.native_code.as_deref().unwrap_or(error.code))
+                                .unwrap_or("responses_stream_incomplete")
+                                .to_owned(),
+                            error_message: error.map(|error| error.message.clone()).unwrap_or_else(
+                                || "Responses WebSocket stream ended before completion".to_owned(),
+                            ),
+                            body_bytes: Some(latency.total_bytes),
+                            body_chunk_count: Some(latency.stream_event_count),
+                            first_body_chunk_ms: latency.stream_first_output_ms,
+                            stream_last_chunk_ms: latency.stream_last_output_ms,
+                            stream_total_ms: Some(latency.stream_total_ms),
+                            ping_count: Some(latency.ping_count),
+                            stream_inter_output_avg_ms: latency.stream_inter_output_avg_ms,
+                            provider_session_id: latency.provider_session_id.clone(),
+                            provider_connection_id: latency.provider_connection_id.clone(),
+                            ..Default::default()
+                        })
+                    },
+                });
+            }
             // The subscriber owns settlement from this point, including an
             // interrupted response with measured usage. Drop must not refund it.
             if let Some(reservation) = turn.prepared.reservation.take() {
                 reservation.handoff_after_response();
             }
-            match (error, complete) {
-                (Some(error), _) if error.code == "client_closed_request" => {
+            match error {
+                Some(error) if local_rejection.is_some() => observer.set_failure(InternalFailure {
+                    status,
+                    error_code: error.code,
+                    error: cc_lb_domain::InternalError {
+                        stage: if error.origin == WebSocketErrorOrigin::LocalAuth {
+                            cc_lb_domain::InternalErrorStage::Authn
+                        } else {
+                            cc_lb_domain::InternalErrorStage::Router
+                        },
+                        kind: if status.is_server_error() {
+                            cc_lb_domain::InternalErrorKind::Unavailable
+                        } else {
+                            cc_lb_domain::InternalErrorKind::InvalidInput
+                        },
+                        message: Some(error.message.clone()),
+                    },
+                }),
+                Some(error) if error.code == "client_closed_request" => {
                     observer.set_client_closed(StatusCode::SWITCHING_PROTOCOLS);
                 }
-                (Some(error), _)
+                Some(error)
                     if error.native_code.is_some()
                         || error.code == "upstream_connection_closed" =>
                 {
@@ -5460,7 +5535,7 @@ impl ResponsesWebSocketGateway {
                         UpstreamErrorCode::StreamError,
                     );
                 }
-                (Some(_), _) => observer.set_failure(InternalFailure {
+                Some(_) => observer.set_failure(InternalFailure {
                     status: StatusCode::SWITCHING_PROTOCOLS,
                     error_code: UpstreamErrorCode::StreamError.as_str(),
                     error: cc_lb_domain::InternalError {
@@ -5469,11 +5544,7 @@ impl ResponsesWebSocketGateway {
                         message: Some("Responses WebSocket relay failed".to_owned()),
                     },
                 }),
-                (None, true) => observer.set_success_status(StatusCode::SWITCHING_PROTOCOLS),
-                (None, false) => observer.set_upstream_error(
-                    StatusCode::SWITCHING_PROTOCOLS,
-                    UpstreamErrorCode::StreamError,
-                ),
+                None => observer.set_success_status(StatusCode::SWITCHING_PROTOCOLS),
             }
             observer.finalize_attempt_funding(
                 turn.attempt_num.max(1),
@@ -6286,32 +6357,15 @@ impl ResponsesWebSocketGateway {
         error: &WebSocketError,
         relay_pool: &WsRelayPoolSnapshot,
     ) -> (Vec<WebSocketDispatch>, Option<WebSocketError>) {
-        let failed_id = failed_upstream_id.or_else(|| {
-            self.turns
-                .get(&turn_id)
-                .and_then(|turn| turn.upstream_id.or(turn.initial_selected_upstream_id))
-        });
-        let upstream_failure = (error.status == 429 && error.code != error_codes::LIMIT_REJECTED)
-            || (error.status == 401 && error.code != "authentication_error")
-            || matches!(
-                error.code,
-                "upstream_unavailable"
-                    | "upstream_connection_closed"
-                    | "upstream_signing_failed"
-                    | "route_no_upstream_after_filter"
-                    | "upstream_affinity_unavailable"
-            );
-        let recoverable_turn = self.turns.get(&turn_id).is_some_and(|turn| {
-            !turn.sent && !turn.response_created && !turn.provider_frame_forwarded
-        });
-        let not_uncommitted_recovery = self
-            .turns
-            .get(&turn_id)
-            .is_some_and(|turn| turn.suppressed_failover_error.is_none());
-        if upstream_failure
-            && recoverable_turn
-            && not_uncommitted_recovery
-            && let Some(failed_id) = failed_id
+        if error.is_upstream_connect_failure()
+            && let Some(turn) = self.turns.get(&turn_id)
+            && !turn.sent
+            && !turn.response_created
+            && !turn.provider_frame_forwarded
+            && turn.suppressed_failover_error.is_none()
+            && let Some(failed_id) = failed_upstream_id
+                .or(turn.upstream_id)
+                .or(turn.initial_selected_upstream_id)
         {
             if let Some((ready, recovery_error)) = self
                 .try_recover_codex_previous_response_failover(turn_id, failed_id)
@@ -6355,7 +6409,8 @@ impl ResponsesWebSocketGateway {
                 return (vec![retry_dispatch], None);
             }
         }
-        if error.code != "authentication_error"
+        if !error.is_local_admission_rejection()
+            && error.code != "authentication_error"
             && let Some(suppressed) = self.turns.get_mut(&turn_id).and_then(|turn| {
                 Self::clear_suppressed_failover_error_on_turn(&mut self.used_bytes, turn)
             })
@@ -8146,6 +8201,36 @@ pub(crate) mod tests {
         assert_eq!(error.native_code.as_deref(), Some("server_error"));
         assert_eq!(error.message, "native failure");
         assert_eq!(error.stream_id.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn local_admission_origin_preserves_wire_bytes_and_stops_failover() {
+        assert!(
+            std::mem::size_of::<WebSocketError>() <= 14 * std::mem::size_of::<usize>(),
+            "error origin must fit in existing padding"
+        );
+        let error = WebSocketError::new(
+            403,
+            error_codes::MODEL_NOT_ALLOWED,
+            "model is not allowed for this principal",
+        );
+        let original_wire = error.to_bytes();
+        let error = error.with_origin(WebSocketErrorOrigin::LocalPolicyOrValidation);
+
+        assert!(error.is_local_admission_rejection());
+        assert!(error.is_fatal_connect());
+        assert!(!error.is_upstream_connect_failure());
+        assert_eq!(error.to_bytes(), original_wire);
+
+        let error = WebSocketError::new(
+            429,
+            error_codes::LIMIT_UNSATISFIABLE,
+            "request cannot fit configured cap",
+        );
+        assert!(error.is_upstream_connect_failure());
+        let error = error.with_origin(WebSocketErrorOrigin::LocalQuotaLimit);
+        assert!(error.is_fatal_connect());
+        assert!(!error.is_upstream_connect_failure());
     }
 
     #[test]
@@ -12843,36 +12928,24 @@ pub(crate) mod tests {
                 .await
                 .expect_err("verbatim OAuth body exceeds the 200-token limit");
             assert_eq!(err.status, 429);
-            assert_eq!(err.code, "limit_rejected");
+            assert_eq!(err.code, error_codes::LIMIT_UNSATISFIABLE);
         }
+    }
+
+    struct DeferredWsFixture {
+        lifecycle: Lifecycle,
+        auth: crate::Authenticated,
+        headers: HeaderMap,
+        api_key_id: Uuid,
+        oauth_a_id: Uuid,
+        build_calls: Arc<std::sync::atomic::AtomicUsize>,
+        request_events: Arc<dyn cc_lb_storage_api::RequestEventStore>,
     }
 
     async fn setup_deferred_ws_fixture(
         limits: Vec<Limit>,
-    ) -> (
-        Arc<Lifecycle>,
-        crate::Authenticated,
-        HeaderMap,
-        Uuid,
-        Uuid,
-        Uuid,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
-        setup_deferred_ws_fixture_with_estimator(limits, None).await
-    }
-
-    async fn setup_deferred_ws_fixture_with_estimator(
-        limits: Vec<Limit>,
         limit_cost_estimator: Option<Arc<dyn crate::LimitCostEstimator>>,
-    ) -> (
-        Arc<Lifecycle>,
-        crate::Authenticated,
-        HeaderMap,
-        Uuid,
-        Uuid,
-        Uuid,
-        Arc<std::sync::atomic::AtomicUsize>,
-    ) {
+    ) -> DeferredWsFixture {
         use cc_lb_control::api_keys::builtin_authn::BuiltinAuthn;
         use cc_lb_control::api_keys::key_store::{CreateParams, KeyStore};
         use cc_lb_control::api_keys::principal_view::{
@@ -12943,7 +13016,7 @@ pub(crate) mod tests {
             .initialize()
             .await
             .expect("migrate deferred ws test db");
-        let keys = Arc::new(KeyStore::new(storage));
+        let keys = Arc::new(KeyStore::new(storage.clone()));
         let (_record, secret) = keys
             .create(
                 DIRECT_PRINCIPAL,
@@ -13038,16 +13111,15 @@ pub(crate) mod tests {
         if let Some(estimator) = limit_cost_estimator {
             builder = builder.with_limit_cost_estimator(estimator);
         }
-        let lifecycle = Arc::new(builder);
-        (
-            lifecycle,
+        DeferredWsFixture {
+            lifecycle: builder,
             auth,
             headers,
             api_key_id,
             oauth_a_id,
-            oauth_b_id,
             build_calls,
-        )
+            request_events: storage,
+        }
     }
 
     #[tokio::test]
@@ -13055,13 +13127,24 @@ pub(crate) mod tests {
      {
         use std::sync::atomic::Ordering;
 
-        let (lifecycle, auth, headers, api_key_id, oauth_a_id, _oauth_b_id, build_calls) =
-            setup_deferred_ws_fixture(vec![Limit {
+        let DeferredWsFixture {
+            lifecycle,
+            auth,
+            headers,
+            api_key_id,
+            oauth_a_id,
+            build_calls,
+            ..
+        } = setup_deferred_ws_fixture(
+            vec![Limit {
                 kind: LimitKind::TotalTokens,
                 window_secs: 60,
                 cap_micros: 4_500,
-            }])
-            .await;
+            }],
+            None,
+        )
+        .await;
+        let lifecycle = Arc::new(lifecycle);
 
         let bloated_cipher = format!("gAAAAAB_mixed_owner_{}", "Z".repeat(20_000));
         let reasoning_frame = Bytes::from(
@@ -13183,7 +13266,7 @@ pub(crate) mod tests {
                 "PreparedWsConnectJob::run must reject oversized restored body before signing",
             );
         assert_eq!(prep_err.status, 429);
-        assert_eq!(prep_err.code, "limit_rejected");
+        assert_eq!(prep_err.code, error_codes::LIMIT_UNSATISFIABLE);
         assert_eq!(
             build_calls.load(Ordering::SeqCst),
             0,
@@ -13194,20 +13277,29 @@ pub(crate) mod tests {
             .await
             .expect_err("deferred limit resize on restored verbatim body must also hit tight cap");
         assert_eq!(err.status, 429);
-        assert_eq!(err.code, "limit_rejected");
+        assert_eq!(err.code, error_codes::LIMIT_UNSATISFIABLE);
     }
 
     #[tokio::test]
     async fn deferred_unestablished_enforces_concurrency_limit_at_admission_before_connect() {
         use std::sync::atomic::Ordering;
 
-        let (lifecycle, auth, headers, _api_key_id, _oauth_a_id, _oauth_b_id, build_calls) =
-            setup_deferred_ws_fixture(vec![Limit {
+        let DeferredWsFixture {
+            lifecycle,
+            auth,
+            headers,
+            build_calls,
+            ..
+        } = setup_deferred_ws_fixture(
+            vec![Limit {
                 kind: LimitKind::Concurrent,
                 window_secs: 0,
                 cap_micros: 1,
-            }])
-            .await;
+            }],
+            None,
+        )
+        .await;
+        let lifecycle = Arc::new(lifecycle);
 
         let frame = Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -13257,7 +13349,8 @@ pub(crate) mod tests {
             .await
             .expect_err("second turn must reject at admission while first holds concurrency slot");
         assert_eq!(err.status, 429);
-        assert_eq!(err.code, "limit_rejected");
+        assert_eq!(err.code, error_codes::LIMIT_REJECTED);
+        assert!(err.is_local_admission_rejection());
         assert_eq!(
             build_calls.load(Ordering::SeqCst),
             0,
@@ -13285,8 +13378,14 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn deferred_unestablished_charges_both_copies_against_byte_cap_and_releases_on_restore_commit_or_cancel()
      {
-        let (lifecycle, auth, headers, api_key_id, _oauth_a_id, _oauth_b_id, _build_calls) =
-            setup_deferred_ws_fixture(Vec::new()).await;
+        let DeferredWsFixture {
+            lifecycle,
+            auth,
+            headers,
+            api_key_id,
+            ..
+        } = setup_deferred_ws_fixture(Vec::new(), None).await;
+        let lifecycle = Arc::new(lifecycle);
 
         let bloated_cipher = format!("gAAAAAB_byte_cap_{}", "X".repeat(20_000));
         let make_frame = |stream_id: &str| {
@@ -19929,6 +20028,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn ws_failover_between_api_key_and_oauth_resizes_limit_reservation_for_pricing_context() {
         use cc_lb_pricing::{CatalogSnapshot, CatalogStatus, Pricing, TierRate, UsdPerMillion};
+        use cc_lb_storage_api::RequestEventStreamFilters;
         use std::collections::BTreeMap;
         use std::sync::atomic::Ordering;
 
@@ -20050,16 +20150,31 @@ pub(crate) mod tests {
         });
 
         // 45M sits between 3x API ultrafast (~30M) and 6x OAuth Included ultrafast (~60M).
-        let (lifecycle, auth, headers, api_key_id, oauth_a_id, _oauth_b_id, build_calls) =
-            setup_deferred_ws_fixture_with_estimator(
-                vec![Limit {
-                    kind: LimitKind::CostUsd,
-                    window_secs: 60,
-                    cap_micros: 45_000_000,
-                }],
-                Some(Arc::new(LocalCatalogEstimator { catalog })),
-            )
-            .await;
+        let DeferredWsFixture {
+            lifecycle,
+            auth,
+            headers,
+            api_key_id,
+            oauth_a_id,
+            build_calls,
+            request_events,
+        } = setup_deferred_ws_fixture(
+            vec![Limit {
+                kind: LimitKind::CostUsd,
+                window_secs: 60,
+                cap_micros: 45_000_000,
+            }],
+            Some(Arc::new(LocalCatalogEstimator { catalog })),
+        )
+        .await;
+        let bus = Arc::new(cc_lb_control::InMemoryBus::new());
+        let assembler = cc_lb_event_pipeline::spawn_request_event_assembler(
+            bus.attach_lifecycle_assembler(32),
+            request_events.clone(),
+            None,
+            Arc::new(cc_lb_observability::NoopMetricsHook),
+        );
+        let lifecycle = Arc::new(lifecycle.with_event_bus(bus));
 
         let frame = Bytes::from(
             serde_json::to_vec(&serde_json::json!({
@@ -20108,7 +20223,7 @@ pub(crate) mod tests {
             .err()
             .expect("pre-send fallback to 6x OAuth must resize and exceed 45M cap");
         assert_eq!(prep_err.status, 429);
-        assert_eq!(prep_err.code, "limit_rejected");
+        assert_eq!(prep_err.code, error_codes::LIMIT_UNSATISFIABLE);
         assert_eq!(build_calls.load(Ordering::SeqCst), 0);
 
         let pre_err = gw
@@ -20116,7 +20231,7 @@ pub(crate) mod tests {
             .await
             .expect_err("validate_candidate_for_send on OAuth must exceed 45M cap");
         assert_eq!(pre_err.status, 429);
-        assert_eq!(pre_err.code, "limit_rejected");
+        assert_eq!(pre_err.code, error_codes::LIMIT_UNSATISFIABLE);
 
         // Post-send live 429 failover after commit_send_attempt must ALSO keep and resize limits.
         gw.assign_connection(dispatch.turn_id, 1, api_key_id, "api-key-primary");
@@ -20159,14 +20274,55 @@ pub(crate) mod tests {
             .validate_candidate_for_send(dispatch.turn_id, oauth_a_id, None, false)
             .await
             .expect_err("live failover from 3x API to 6x OAuth must resize and hit 45M cap");
-        assert_eq!(live_err.status, 429);
-        assert_eq!(live_err.code, "limit_rejected");
+        assert!(live_err.is_local_admission_rejection());
 
-        gw.fail_dispatch(
-            dispatch.turn_id,
-            &WebSocketError::new(429, "limit_rejected", "cleanup"),
-        )
-        .await;
+        let prepared = &gw.turns[&dispatch.turn_id].prepared;
+        let limit_engine = prepared
+            .limit_engine
+            .clone()
+            .expect("limit engine is configured");
+        let reservation_id = prepared
+            .reservation
+            .as_ref()
+            .expect("resize rejection leaves the prior reservation held")
+            .id()
+            .to_owned();
+        let (ready, error) = gw
+            .fail_dispatch_with_recovery(dispatch.turn_id, Some(oauth_a_id), &live_err)
+            .await;
+        assert!(ready.is_empty());
+        let error = error.expect("emit the local rejection instead of the original provider error");
+        assert_eq!(error.status, 429);
+        assert_eq!(error.code, error_codes::LIMIT_UNSATISFIABLE);
+        assert!(
+            limit_engine.refund_by_id(&reservation_id),
+            "the terminal handoff must leave the reservation for the subscriber"
+        );
+
+        assembler.shutdown().await;
+        let cursor = request_events
+            .current_request_event_cursor()
+            .await
+            .expect("read request event cursor");
+        let events = request_events
+            .query_request_events_between_cursors(
+                0,
+                cursor,
+                2,
+                &RequestEventStreamFilters::default(),
+            )
+            .await
+            .expect("read persisted WebSocket terminal");
+        let [(_, event)] = events.as_slice() else {
+            panic!("expected one WebSocket terminal, got {}", events.len());
+        };
+        assert_eq!(event.status, 429);
+        assert_eq!(
+            event.error_code.as_deref(),
+            Some(error_codes::LIMIT_UNSATISFIABLE)
+        );
+        assert_eq!(event.upstream_error_type, None);
+        assert_eq!(event.upstream_error_message, None);
     }
 
     #[tokio::test]
@@ -20527,8 +20683,7 @@ pub(crate) mod tests {
                 .body_bytes
                 .is_empty()
         );
-        // 1) Mutate body to larger payload on same upstream (`body_resize_pending = true`):
-        //    must still enforce bound subject's 5_000-token cap -> 429 `limit_rejected`.
+        // 1) Resizing on the same upstream must still enforce the bound subject's 5,000-token cap.
         let bloated_body = Arc::new(serde_json::json!({
             "type": "response.create",
             "model": "gpt-6.2-sol",
@@ -20564,7 +20719,7 @@ pub(crate) mod tests {
             .err()
             .expect("same-upstream resize must enforce bound subject limit even when ctx.body_bytes is empty");
         assert_eq!(same_err.status, 429);
-        assert_eq!(same_err.code, "limit_rejected");
+        assert_eq!(same_err.code, error_codes::LIMIT_UNSATISFIABLE);
 
         // 2) Revalidation failure (`revalidate_limit_subject -> None`) must fail closed (401),
         //    never silently return Ok.
@@ -20660,7 +20815,7 @@ pub(crate) mod tests {
             .err()
             .expect("revalidation must enforce freshly tightened CostUsd cap");
         assert_eq!(tightened_err.status, 429);
-        assert_eq!(tightened_err.code, "limit_rejected");
+        assert_eq!(tightened_err.code, error_codes::LIMIT_UNSATISFIABLE);
 
         // 5) Failover rejection on CostUsd cap when OAuth 6x crosses 9M cap:
         //    max_output_tokens=180_000 at $30/M = 5.4M API vs $60/M = 10.8M OAuth.
@@ -20712,13 +20867,9 @@ pub(crate) mod tests {
             .err()
             .expect("failover resize to OAuth 6x must reject when exceeding CostUsd cap");
         assert_eq!(failover_cost_err.status, 429);
-        assert_eq!(failover_cost_err.code, "limit_rejected");
+        assert_eq!(failover_cost_err.code, error_codes::LIMIT_UNSATISFIABLE);
 
-        gw2.fail_dispatch(
-            d2.turn_id,
-            &WebSocketError::new(429, "limit_rejected", "cleanup"),
-        )
-        .await;
+        gw2.fail_dispatch(d2.turn_id, &failover_cost_err).await;
     }
 
     #[tokio::test]
@@ -21077,7 +21228,7 @@ pub(crate) mod tests {
                 "failover to OpenaiApiKey must apply >272K surcharge and reject under 7.5M cap",
             );
         assert_eq!(api_err.status, 429);
-        assert_eq!(api_err.code, "limit_rejected");
+        assert_eq!(api_err.code, error_codes::LIMIT_UNSATISFIABLE);
 
         // Failover to `oauth_b_id` MUST remain exempt (~5.8M < 7.5M cap) and emit openai_oauth on assign.
         gw.validate_candidate_for_send(dispatch.turn_id, oauth_b_id, None, false)

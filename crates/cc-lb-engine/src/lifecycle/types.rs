@@ -855,7 +855,11 @@ pub(super) struct LimitRejectionInfo {
     pub(super) request_summary: cc_lb_lifecycle::LimitRequestSummary,
     pub(super) route_summary: cc_lb_lifecycle::RouteSummary,
     pub(super) limit_violation: Option<String>,
-    pub(super) reason_label: String,
+    pub(super) error_code: &'static str,
+    pub(super) client_message: String,
+    pub(super) status: u16,
+    pub(super) terminal_classification: Option<crate::terminal_observer::TerminalClassification>,
+    pub(super) ws_origin: crate::responses_websocket::WebSocketErrorOrigin,
 }
 
 pub(super) struct LimitRejectionErr {

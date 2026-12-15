@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use cc_lb_request_log::RequestEventKind;
 use cc_lb_storage_api::{
     PricingCompleteness, PricingCompletenessInput, Provider, Storage, StorageError, UpstreamStore,
     UsageRollup, UsageRollupResolution, derive_pricing_completeness,
@@ -26,6 +27,50 @@ impl ProviderFamily {
             Self::Openai => "openai",
             Self::Gemini => "gemini",
             Self::Xai => "xai",
+        }
+    }
+
+    fn unrouted_event_kinds(self) -> &'static [RequestEventKind] {
+        use RequestEventKind::{
+            Audio, ChatCompletions, CodexAuxiliary, Completions, CountTokens, Embeddings, Files,
+            GeminiCountTokens, GeminiGenerateContent, GeminiPredict, Images, Messages, Models,
+            Moderations, OpenaiResponses, Other,
+        };
+
+        match self {
+            Self::Anthropic => &[Messages, CountTokens, Completions, Models, Other],
+            Self::Openai => &[
+                OpenaiResponses,
+                CountTokens,
+                ChatCompletions,
+                Completions,
+                Embeddings,
+                Moderations,
+                Audio,
+                Images,
+                CodexAuxiliary,
+                Models,
+                Files,
+                Other,
+            ],
+            Self::Gemini => &[
+                GeminiGenerateContent,
+                GeminiCountTokens,
+                GeminiPredict,
+                ChatCompletions,
+                Embeddings,
+                Images,
+                Models,
+                Other,
+            ],
+            Self::Xai => &[
+                OpenaiResponses,
+                ChatCompletions,
+                Images,
+                Audio,
+                Models,
+                Other,
+            ],
         }
     }
 }
@@ -72,6 +117,7 @@ pub(crate) fn parse_provider_families(
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ProviderScope {
     pub(crate) upstream_ids: Option<Vec<Uuid>>,
+    pub(crate) unrouted_event_kinds: Option<Vec<RequestEventKind>>,
     pub(crate) family_by_upstream: HashMap<Uuid, ProviderFamily>,
 }
 
@@ -95,7 +141,18 @@ pub(crate) async fn resolve_provider_scope(
     if families.is_none() && !include_all {
         return Ok(ProviderScope::none());
     }
-    let requested = families.map(|families| families.iter().copied().collect::<HashSet<_>>());
+    let unrouted_event_kinds = families.map(|families| {
+        let mut kinds = Vec::new();
+        for &kind in families
+            .iter()
+            .flat_map(|family| family.unrouted_event_kinds())
+        {
+            if !kinds.contains(&kind) {
+                kinds.push(kind);
+            }
+        }
+        kinds
+    });
     let mut after = None;
     let mut records = Vec::new();
     loop {
@@ -117,10 +174,7 @@ pub(crate) async fn resolve_provider_scope(
             continue;
         }
         let family = ProviderFamily::from(record.kind.provider());
-        if requested
-            .as_ref()
-            .is_some_and(|requested| !requested.contains(&family))
-        {
+        if families.is_some_and(|families| !families.contains(&family)) {
             continue;
         }
         if let Some(ids) = upstream_ids.as_mut() {
@@ -132,6 +186,7 @@ pub(crate) async fn resolve_provider_scope(
     }
     Ok(ProviderScope {
         upstream_ids,
+        unrouted_event_kinds,
         family_by_upstream,
     })
 }
@@ -1102,6 +1157,22 @@ mod tests {
     const ALIGNED_HOUR_UNIX_SECS: u64 = 8 * 24 * HOUR_SECS;
     const ALIGNED_MINUTE_UNIX_SECS: u64 = ALIGNED_HOUR_UNIX_SECS + MINUTE_SECS;
     const UNALIGNED_NOW_UNIX_SECS: u64 = ALIGNED_HOUR_UNIX_SECS + 1;
+
+    #[test]
+    fn provider_scope_includes_unrouted_endpoint_events() {
+        let cases = [
+            (ProviderFamily::Openai, RequestEventKind::CountTokens),
+            (ProviderFamily::Gemini, RequestEventKind::Images),
+            (ProviderFamily::Anthropic, RequestEventKind::Messages),
+        ];
+
+        for (family, kind) in cases {
+            assert!(
+                family.unrouted_event_kinds().contains(&kind),
+                "{family:?} scope excludes unrouted {kind:?} events"
+            );
+        }
+    }
 
     #[test]
     fn unaligned_auto_step_windows_include_the_current_partial_bucket() {

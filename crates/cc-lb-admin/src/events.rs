@@ -50,6 +50,7 @@ pub struct RecentEventsParams {
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
+    pub provider_unrouted_event_kinds: Option<Vec<RequestEventKind>>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     pub source_kind: Option<String>,
@@ -63,6 +64,7 @@ pub struct StreamFilters {
     pub model: Option<String>,
     pub upstream_id: Option<Uuid>,
     pub provider_upstream_ids: Option<Vec<Uuid>>,
+    pub provider_unrouted_event_kinds: Option<Vec<RequestEventKind>>,
     pub status_class: Option<StatusClass>,
     pub errors_only: bool,
     pub source_kind: Option<String>,
@@ -185,6 +187,7 @@ pub fn parse_recent_params(
         model: filters.model,
         upstream_id: filters.upstream_id,
         provider_upstream_ids: filters.provider_upstream_ids,
+        provider_unrouted_event_kinds: filters.provider_unrouted_event_kinds,
         status_class: filters.status_class,
         errors_only: filters.errors_only,
         source_kind: filters.source_kind,
@@ -335,6 +338,7 @@ pub fn parse_stream_filters(map: &HashMap<String, String>) -> Result<StreamFilte
             None => None,
         },
         provider_upstream_ids: None,
+        provider_unrouted_event_kinds: None,
         status_class: match map.get("status_class") {
             Some(value) if value == "errors" => None,
             Some(value) => Some(parse_status_class(value)?),
@@ -383,12 +387,17 @@ pub fn apply_filters_to_event(event: &RequestEvent, filters: &StreamFilters) -> 
     {
         return false;
     }
-    if let Some(provider_upstream_ids) = filters.provider_upstream_ids.as_ref()
-        && !event
-            .upstream_id
-            .is_some_and(|id| provider_upstream_ids.contains(&id))
-    {
-        return false;
+    if let Some(ids) = filters.provider_upstream_ids.as_deref() {
+        let matches = match event.upstream_id {
+            Some(id) => ids.contains(&id),
+            None => filters
+                .provider_unrouted_event_kinds
+                .as_deref()
+                .is_some_and(|kinds| event.event_kind.is_some_and(|kind| kinds.contains(&kind))),
+        };
+        if !matches {
+            return false;
+        }
     }
     if let Some(status_class) = filters.status_class
         && !status_class.matches(event.status)
@@ -462,6 +471,7 @@ impl RecentEventsParams {
             model: self.model.clone(),
             upstream_id: self.upstream_id,
             provider_upstream_ids: self.provider_upstream_ids.clone(),
+            provider_unrouted_event_kinds: self.provider_unrouted_event_kinds.clone(),
             status_class: self.status_class,
             errors_only: self.errors_only,
             source_kind: self.source_kind.clone(),
@@ -476,7 +486,7 @@ impl RecentEventsParams {
             until_ts_ms: self.until_ts_ms,
             until_event_id: self.until_event_id.clone(),
             limit: self.limit,
-            filters: self.stream_filters().storage_filters(),
+            filters: self.stream_filters().into_storage_filters(),
             source_kind: self.source_kind.clone(),
         }
     }
@@ -497,21 +507,23 @@ impl HistogramParams {
 
 impl StreamFilters {
     pub fn storage_filters(&self) -> RequestEventStreamFilters {
+        self.clone().into_storage_filters()
+    }
+
+    fn into_storage_filters(self) -> RequestEventStreamFilters {
+        let exclude_renewal = self.source_kind.is_none() && self.event_kinds.is_none();
         RequestEventStreamFilters {
-            principal_id: self.principal_id.clone(),
-            thread_id: self.thread_id.clone(),
-            model: self.model.clone(),
+            principal_id: self.principal_id,
+            thread_id: self.thread_id,
+            model: self.model,
             upstream_id: self.upstream_id,
-            provider_upstream_ids: self.provider_upstream_ids.clone(),
+            provider_upstream_ids: self.provider_upstream_ids,
+            provider_unrouted_event_kinds: self.provider_unrouted_event_kinds,
             status_class: self.status_class,
             errors_only: self.errors_only,
-            event_kinds: self.event_kinds.clone(),
-            source_kind: self
-                .source_kind
-                .as_ref()
-                .filter(|source_kind| source_kind.as_str() != "all")
-                .cloned(),
-            exclude_renewal: self.source_kind.is_none() && self.event_kinds.is_none(),
+            event_kinds: self.event_kinds,
+            source_kind: self.source_kind.filter(|source_kind| source_kind != "all"),
+            exclude_renewal,
         }
     }
 }

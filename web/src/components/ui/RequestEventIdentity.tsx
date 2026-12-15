@@ -433,6 +433,7 @@ export function RequestEventIdentity({
             <span className="text-text-muted">Error</span>
             <ErrorExplanation
               code={event.error_code}
+              status={event.status}
               warn={outcome.type === 'client_disconnected'}
               principalId={event.principal_id ?? null}
               upstreamId={event.upstream_id ?? null}
@@ -452,16 +453,18 @@ const TARGET_LABEL: Record<ErrorCodeTarget, string> = {
 
 function ErrorExplanation({
   code,
+  status,
   warn,
   principalId,
   upstreamId,
 }: {
   code: string;
+  status: number | null;
   warn: boolean;
   principalId: string | null;
   upstreamId: string | null;
 }) {
-  const explanation = explainErrorCode(code);
+  const explanation = explainErrorCode(code, status);
   const target = explanation.target;
   const link =
     target === 'upstream'

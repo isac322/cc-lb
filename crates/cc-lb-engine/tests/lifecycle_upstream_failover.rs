@@ -3820,7 +3820,7 @@ async fn responses_websocket_output_cap_rejects_missing_max_output_tokens_before
         .await
         .expect_err("missing max_output_tokens must be rejected");
     assert_eq!(error.status, 400);
-    assert_eq!(error.code, "limit_rejected");
+    assert_eq!(error.code, "output_cap_exceeded");
     assert_eq!(error.stream_id.as_deref(), Some("main"));
     assert!(
         dispatch.hosts.lock().unwrap().is_empty(),

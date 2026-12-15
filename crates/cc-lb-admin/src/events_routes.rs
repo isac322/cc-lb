@@ -79,6 +79,7 @@ pub async fn handle_recent_events(
             }
         };
     params.provider_upstream_ids = scope.upstream_ids;
+    params.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
     match build_recent_events_payload(storage.as_ref(), &params).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -119,6 +120,7 @@ pub async fn handle_events_histogram(
             }
         };
     params.filters.provider_upstream_ids = scope.upstream_ids;
+    params.filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
     match build_histogram_payload(storage.as_ref(), &params).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -155,6 +157,7 @@ pub async fn handle_events_delta(
             }
         };
     query.filters.provider_upstream_ids = scope.upstream_ids;
+    query.filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
     match build_delta_events_payload(storage.as_ref(), &query).await {
         Ok(payload) => Json(payload).into_response(),
         Err(EventsError::Storage(error)) => {
@@ -195,6 +198,7 @@ pub async fn handle_events_stream(
             }
         };
     filters.provider_upstream_ids = scope.upstream_ids;
+    filters.provider_unrouted_event_kinds = scope.unrouted_event_kinds;
 
     record_sse_reconnect();
 
@@ -582,6 +586,8 @@ fn apply_filters_to_partial(partial: &RequestEventPartial, filters: &StreamFilte
     {
         return false;
     }
+    // An unrouted partial may still select an upstream. Use ingress kinds
+    // for provider attribution only after finalization.
     if let Some(provider_upstream_ids) = filters.provider_upstream_ids.as_ref()
         && !partial
             .upstream_id
@@ -684,6 +690,36 @@ fn internal_error(error: &str) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_scoped_tail_includes_matching_unrouted_finals() {
+        let filters = StreamFilters {
+            provider_upstream_ids: Some(Vec::new()),
+            provider_unrouted_event_kinds: Some(vec![RequestEventKind::Messages]),
+            ..Default::default()
+        };
+        for (event_kind, expected) in [
+            (Some(RequestEventKind::Messages), true),
+            (Some(RequestEventKind::OpenaiResponses), false),
+            (None, false),
+        ] {
+            let update = RequestEventUpdate::final_(
+                RequestEvent {
+                    event_kind,
+                    status: 403,
+                    ..Default::default()
+                },
+                1,
+            );
+            assert_eq!(apply_filters_to_update(&update, &filters), expected);
+        }
+
+        let pending = RequestEventUpdate::partial(RequestEventPartial {
+            event_kind: Some(RequestEventKind::Messages),
+            ..Default::default()
+        });
+        assert!(!apply_filters_to_update(&pending, &filters));
+    }
 
     #[test]
     fn live_tail_kind_sets_match_partials_and_finals_with_the_same_precedence() {

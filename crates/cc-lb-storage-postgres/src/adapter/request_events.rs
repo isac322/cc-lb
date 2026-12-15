@@ -10,7 +10,9 @@ use chrono::{DateTime, Utc};
 use sqlx::{Postgres, QueryBuilder, Row};
 use std::time::Duration;
 
-use super::request_event_list_sql::{self, parse_event_kind, parse_protocol, status_class_range};
+use super::request_event_list_sql::{
+    self, parse_event_kind, parse_protocol, push_provider_event_filter, status_class_range,
+};
 use crate::{
     adapter::{
         PostgresStorage, i64_to_u64, u64_to_i64, unix_secs_to_datetime, unix_secs_to_datetime_opt,
@@ -185,16 +187,8 @@ impl RequestEventStore for PostgresStorage {
             builder.push(" AND upstream_id = ");
             builder.push_bind(upstream_id);
         }
-        if let Some(provider_upstream_ids) = filters.provider_upstream_ids.as_ref() {
-            if provider_upstream_ids.is_empty() {
-                return Ok(Vec::new());
-            }
-            builder.push(" AND upstream_id IN (");
-            let mut separated = builder.separated(", ");
-            for upstream_id in provider_upstream_ids {
-                separated.push_bind(*upstream_id);
-            }
-            separated.push_unseparated(")");
+        if !push_provider_event_filter(&mut builder, filters, "") {
+            return Ok(Vec::new());
         }
         if let Some(status_class) = filters.status_class {
             let (status_min, status_max) = status_class_range(status_class);
@@ -395,6 +389,10 @@ async fn request_event_histogram(
         return Ok(Vec::new());
     }
 
+    let Some(mut builder) = request_event_histogram_query("", query)? else {
+        return Ok(Vec::new());
+    };
+
     let bucket_count = usize::try_from(query.bucket_count).map_err(|_| StorageError::Fatal {
         message: "request event histogram bucket_count cannot be represented as usize".to_owned(),
     })?;
@@ -405,10 +403,6 @@ async fn request_event_histogram(
             range_start_ms.saturating_add((index as u64).saturating_mul(query.bucket_ms));
         bucket.bucket_start_unix_secs = bucket_start_ms / 1_000;
     }
-
-    let Some(mut builder) = request_event_histogram_query("", query)? else {
-        return Ok(Vec::new());
-    };
 
     let rows = builder
         .build_query_as::<(i64, i64, i64)>()
@@ -521,16 +515,8 @@ fn request_event_histogram_query(
         builder.push(" AND r.upstream_id = ");
         builder.push_bind(upstream_id);
     }
-    if let Some(provider_upstream_ids) = query.filters.provider_upstream_ids.as_ref() {
-        if provider_upstream_ids.is_empty() {
-            return Ok(None);
-        }
-        builder.push(" AND r.upstream_id IN (");
-        let mut separated = builder.separated(", ");
-        for upstream_id in provider_upstream_ids {
-            separated.push_bind(*upstream_id);
-        }
-        separated.push_unseparated(")");
+    if !push_provider_event_filter(&mut builder, &query.filters, "r.") {
+        return Ok(None);
     }
     if let Some(thread_id) = query.filters.thread_id.as_deref() {
         builder.push(" AND r.thread_id = ");

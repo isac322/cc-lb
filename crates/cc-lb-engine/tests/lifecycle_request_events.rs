@@ -438,14 +438,15 @@ async fn concurrent_limit_denial_emits_one_rejected_decision_without_reserved_or
             cc_lb_lifecycle::LifecycleEvent::LimitDecision { decision, .. } => match decision {
                 cc_lb_lifecycle::LimitDecisionKind::Rejected {
                     reason,
+                    status,
                     subject,
                     request_summary,
                     route_summary,
                     limit_violation,
-                    ..
                 } => {
                     rejected += 1;
                     assert_eq!(reason, "limit_rejected");
+                    assert_eq!(status, 429);
                     assert_eq!(subject.principal_id, "principal-test");
                     assert_eq!(subject.key_id, "key-test");
                     assert_eq!(request_summary.model, "claude-test");

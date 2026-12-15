@@ -43,9 +43,9 @@ use self::identity::{
     request_identity_metadata,
 };
 use self::limits::{
-    ActiveLimit, LimitRequest, admission_fanout_multiplier, attach_limit_headers_from_engine,
-    attach_limit_headers_from_record, estimate_routing_gross_prompt_tokens,
-    limit_rejection_response, limit_retry_after_secs, limit_violation_name,
+    ActiveLimit, LimitRequest, admission_fanout_multiplier, admission_model_for_request,
+    attach_limit_headers_from_engine, attach_limit_headers_from_record,
+    estimate_routing_gross_prompt_tokens, extract_requested_max_tokens, limit_rejection_response,
     use_image_rates_for_admission,
 };
 pub(crate) use self::limits::{INPUT_ESTIMATE_MAX_BYTES, INPUT_ESTIMATE_MAX_NODES};
@@ -106,6 +106,7 @@ pub use self::types::{
     is_multipart_operation,
 };
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, hash_map::DefaultHasher};
 use std::convert::Infallible;
 use std::fmt::Write as _;
@@ -144,10 +145,10 @@ use cc_lb_request_log::{
 use cc_lb_routing::{FilterError, FilterOutput, FilterPlugin, RouteDecision};
 use cc_lb_routing_trace::{RoutingTrace, StageDecision, TerminalDecision};
 use cc_lb_storage_api::{
-    PrincipalKind as DbPrincipalKind, PrincipalKindLite, PromptCacheObservationRecord,
-    ProviderPromptCacheObservationRecord, StoredApiKeyRecord, ThreadStickySubagentStore,
-    UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind, UpstreamAffinityStore,
-    UpstreamRateLimitObservationRecord, UpstreamRecord,
+    KeyStatus as StoredKeyStatus, PrincipalKind as DbPrincipalKind, PrincipalKindLite,
+    PromptCacheObservationRecord, ProviderPromptCacheObservationRecord, StoredApiKeyRecord,
+    ThreadStickySubagentStore, UpstreamAffinityBinding, UpstreamAffinityKey, UpstreamAffinityKind,
+    UpstreamAffinityStore, UpstreamRateLimitObservationRecord, UpstreamRecord,
     upstream::UpstreamKind as StorageUpstreamKind,
 };
 #[cfg(test)]
@@ -220,7 +221,8 @@ use crate::response_transform::{
 };
 use crate::responses_websocket::{
     DeferredWebSocketLimitContext, PreparedWebSocketTurn, WebSocketCandidate, WebSocketError,
-    WebSocketIngress, WebSocketPluginRequest, WsOwnerFailoverFallback, WsUnknownReasoningPlan,
+    WebSocketErrorOrigin, WebSocketIngress, WebSocketPluginRequest, WsOwnerFailoverFallback,
+    WsUnknownReasoningPlan,
 };
 use crate::sse_error_frame::{
     ResponsesSseErrorContext, make_provider_error_frame, make_responses_failed_frame,
@@ -256,7 +258,7 @@ use cc_lb_control::api_keys::limit_engine::{
     LimitEngine, RejectReason, Reservation as LimitReservation,
 };
 use cc_lb_control::api_keys::principal_view::{
-    PrincipalSpecCached, PrincipalView, RouterPipelineCache,
+    PrincipalSpecCached, PrincipalStatus, PrincipalView, RouterPipelineCache,
 };
 use cc_lb_control::api_keys::types::{Limit, LimitKind};
 use cc_lb_control::dynamic_view::{DynamicView, DynamicViewHolder};
@@ -1698,7 +1700,9 @@ impl Lifecycle {
                 )
                 .await
                 .inspect_err(|error| {
-                    if let Some(observer) = observer.as_ref() {
+                    if !error.is_local_admission_rejection()
+                        && let Some(observer) = observer.as_ref()
+                    {
                         observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::RouteCompleted {
                             event_id: observer.event_id().to_owned(),
                             result: Err(
@@ -2650,6 +2654,7 @@ impl Lifecycle {
                 record,
                 authn_success,
                 pricing_context,
+                None,
                 || {
                     body_view.limit_request(
                         &ctx.canonical_model_id,
@@ -2883,9 +2888,10 @@ impl Lifecycle {
         {
             return Err(WebSocketError::new(
                 403,
-                "model_not_allowed",
+                error_codes::MODEL_NOT_ALLOWED,
                 "model is not allowed for this principal",
-            ));
+            )
+            .with_origin(WebSocketErrorOrigin::LocalPolicyOrValidation));
         }
         let is_openai = capability == ProviderCapability::OpenaiResponses;
         let has_connection_owner = matches!(
@@ -5010,6 +5016,92 @@ impl Lifecycle {
         } else {
             compat_request::api_key_only_features(body_view.value(), request_capability)
         };
+        let mut verified_admission_model = None;
+        if self.limit_engine.is_some() && principal_view.has_model_allowlist(&principal.id) {
+            let fallback_model = if request_capability.provider() == Provider::Gemini {
+                request_model.as_deref().unwrap_or_default()
+            } else {
+                path_model.as_deref().map_or("", |model| {
+                    canonical_model_id(request_capability.provider(), model)
+                })
+            };
+            let admission_model = admission_model_for_request(
+                body_view.value(),
+                fallback_model,
+                Some(request_capability),
+            );
+            let has_model = !admission_model.is_empty();
+            if has_model && principal_view.is_model_allowed(&principal.id, &admission_model) {
+                // The body can be rewritten before admission; keep the checked
+                // model independently of it, reusing the request model if equal.
+                verified_admission_model = Some(match request_model.as_deref() {
+                    Some(model) if model == admission_model.as_ref() => Cow::Borrowed(model),
+                    _ if admission_model.as_ref() == "unknown" => Cow::Borrowed("unknown"),
+                    _ => Cow::Owned(admission_model.into_owned()),
+                });
+            } else if has_model
+                && let Some(subject_provider) = self.limit_subject_provider.as_ref()
+                && let Some(subject) = subject_provider
+                    .limit_subject(&ctx, &principal, success)
+                    .await
+            {
+                let requested_max_tokens =
+                    extract_requested_max_tokens(body_view.value(), Some(request_capability));
+                let reason = early_model_rejection_reason(
+                    &principal_view,
+                    &subject,
+                    self.clock.as_ref(),
+                    requested_max_tokens,
+                );
+                let (response, rejection) = limit_rejection_response(
+                    request_capability,
+                    reason,
+                    &admission_model,
+                    &subject.principal_id,
+                );
+                if let Some(o) = observer.as_ref() {
+                    let model = admission_model.into_owned();
+                    let path = ctx.path.clone();
+                    let method = ctx.method.as_str().to_owned();
+                    o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::ParseCompleted {
+                        event_id: o.event_id().to_owned(),
+                        result: Ok(cc_lb_lifecycle::ParseInfo {
+                            path: path.clone(),
+                            method: method.clone(),
+                            model: Some(model.clone()),
+                            stream: body_view.stream(),
+                            body_bytes: ctx.body_bytes.len() as u64,
+                            ..Default::default()
+                        }),
+                    });
+                    o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
+                        event_id: o.event_id().to_owned(),
+                        decision: cc_lb_lifecycle::LimitDecisionKind::Rejected {
+                            reason: rejection.error_code.to_owned(),
+                            status: rejection.status.as_u16(),
+                            subject: cc_lb_lifecycle::LimitSubject {
+                                principal_id: subject.principal_id,
+                                key_id: subject.key_id,
+                            },
+                            request_summary: cc_lb_lifecycle::LimitRequestSummary {
+                                model,
+                                path,
+                                method,
+                            },
+                            route_summary: cc_lb_lifecycle::RouteSummary {
+                                upstream_name: String::new(),
+                            },
+                            limit_violation: None,
+                        },
+                    });
+                    o.set_termination_timings(Some(duration_to_ms(started.elapsed())), None, None);
+                    if let Some(classification) = rejection.terminal_classification {
+                        o.terminate_local(classification);
+                    }
+                }
+                return Ok(response);
+            }
+        }
         let prompt_cache_token_scope = prompt_cache_token_scope(&ctx.downstream_headers);
         let prompt_cache_analysis = match body_view.value_arc() {
             // Prompt-cache tokenization models Anthropic `cache_control`
@@ -6842,6 +6934,7 @@ impl Lifecycle {
                         routed.record,
                         success,
                         pricing_context,
+                        verified_admission_model.as_deref(),
                         || {
                             replacement_request.unwrap_or_else(|| {
                                 body_view.limit_request(
@@ -6874,7 +6967,8 @@ impl Lifecycle {
                             o.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
                                 event_id: o.event_id().to_owned(),
                                 decision: cc_lb_lifecycle::LimitDecisionKind::Rejected {
-                                    reason: info.reason_label.clone(),
+                                    reason: info.error_code.to_owned(),
+                                    status: info.status,
                                     subject: info.subject,
                                     request_summary: info.request_summary,
                                     route_summary: info.route_summary,
@@ -6882,15 +6976,19 @@ impl Lifecycle {
                                 },
                             });
                             o.set_termination_timings(Some(proxy_setup_ms), None, None);
-                            o.terminate_failure(InternalFailure {
-                                status,
-                                error_code: error_codes::LIMIT_REJECTED,
-                                error: InternalError {
-                                    stage: InternalErrorStage::Router,
-                                    kind: InternalErrorKind::Unavailable,
-                                    message: Some(info.reason_label),
-                                },
-                            });
+                            if let Some(classification) = info.terminal_classification {
+                                o.terminate_local(classification);
+                            } else {
+                                o.terminate_failure(InternalFailure {
+                                    status,
+                                    error_code: info.error_code,
+                                    error: InternalError {
+                                        stage: InternalErrorStage::Router,
+                                        kind: InternalErrorKind::Unavailable,
+                                        message: Some(info.client_message),
+                                    },
+                                });
+                            }
                         }
                         return Ok(response);
                     }
@@ -8381,18 +8479,14 @@ impl Lifecycle {
         limit_request: &LimitRequest,
         reason: RejectReason,
     ) -> LimitRejectionErr {
-        let limit_violation = limit_violation_name(&reason).map(str::to_owned);
-        let retry_after_seconds = limit_retry_after_secs(reason.clone());
-        let reason_label = "limit_rejected".to_owned();
         let capability =
             crate::provider_capability::classify(&ctx.method, &ctx.path, ctx.provider_scope)
                 .unwrap_or(ProviderCapability::AnthropicMessages);
-        let mut response = limit_rejection_response(
+        let (mut response, rejection) = limit_rejection_response(
             capability,
             reason,
             &limit_request.model,
             &subject.principal_id,
-            retry_after_seconds,
         );
         attach_limit_headers_from_record(
             response.headers_mut(),
@@ -8415,8 +8509,12 @@ impl Lifecycle {
             route_summary: cc_lb_lifecycle::RouteSummary {
                 upstream_name: upstream_record.name.clone(),
             },
-            limit_violation,
-            reason_label,
+            limit_violation: rejection.limit_violation.map(str::to_owned),
+            error_code: rejection.error_code,
+            client_message: rejection.client_message,
+            status: rejection.status.as_u16(),
+            terminal_classification: rejection.terminal_classification,
+            ws_origin: rejection.ws_origin,
         };
         LimitRejectionErr { response, info }
     }
@@ -8425,12 +8523,13 @@ impl Lifecycle {
         observer: Option<&LifecycleContext>,
         err: LimitRejectionErr,
     ) -> WebSocketError {
-        let LimitRejectionErr { response, info } = err;
+        let LimitRejectionErr { info, .. } = err;
         if let Some(observer) = observer {
             observer.emit_lifecycle(cc_lb_lifecycle::LifecycleEvent::LimitDecision {
                 event_id: observer.event_id().to_owned(),
                 decision: cc_lb_lifecycle::LimitDecisionKind::Rejected {
-                    reason: info.reason_label.clone(),
+                    reason: info.error_code.to_owned(),
+                    status: info.status,
                     subject: info.subject,
                     request_summary: info.request_summary,
                     route_summary: info.route_summary,
@@ -8438,11 +8537,8 @@ impl Lifecycle {
                 },
             });
         }
-        WebSocketError::new(
-            response.status().as_u16(),
-            error_codes::LIMIT_REJECTED,
-            info.reason_label,
-        )
+        WebSocketError::new(info.status, info.error_code, info.client_message)
+            .with_origin(info.ws_origin)
     }
 
     #[allow(clippy::result_large_err)]
@@ -8465,6 +8561,7 @@ impl Lifecycle {
         upstream_record: &UpstreamRecord,
         authn_success: &AuthnSuccess,
         pricing_context: cc_lb_pricing::PricingContext,
+        verified_admission_model: Option<&str>,
         make_limit_request: impl FnOnce() -> LimitRequest,
     ) -> Result<Option<ActiveLimit>, LimitRejectionErr> {
         let (Some(limit_engine), Some(subject_provider)) = (
@@ -8490,18 +8587,36 @@ impl Lifecycle {
                 pricing_context,
             );
 
-        match limit_engine
-            .reserve_async(
-                view,
-                &subject.record,
-                &subject.principal_id,
-                &limit_request.model,
-                limit_request.max_tokens,
-                max_input_estimate,
-                cost_estimate,
-            )
-            .await
+        // The HTTP caller supplies the same view snapshot used for the check.
+        // The limit subject and effective model must also match.
+        let result = if verified_admission_model == Some(limit_request.model.as_str())
+            && subject.principal_id == principal.id
         {
+            limit_engine
+                .reserve_async_with_verified_model(
+                    view,
+                    &subject.record,
+                    &subject.principal_id,
+                    &limit_request.model,
+                    limit_request.max_tokens,
+                    max_input_estimate,
+                    cost_estimate,
+                )
+                .await
+        } else {
+            limit_engine
+                .reserve_async(
+                    view,
+                    &subject.record,
+                    &subject.principal_id,
+                    &limit_request.model,
+                    limit_request.max_tokens,
+                    max_input_estimate,
+                    cost_estimate,
+                )
+                .await
+        };
+        match result {
             Ok(reservation) => {
                 tracing::Span::current().record("cc_lb.limit.decision", "allowed");
                 Ok(Some(ActiveLimit {
@@ -8526,7 +8641,7 @@ impl Lifecycle {
                 let span = tracing::Span::current();
                 span.record("cc_lb.limit.decision", "rejected");
                 span.record("otel.status_code", "ERROR");
-                span.record("error.type", error_codes::LIMIT_REJECTED);
+                span.record("error.type", err.info.error_code);
                 if let Some(violation) = err.info.limit_violation.as_deref() {
                     span.record("cc_lb.limit.violation", violation);
                 }
@@ -14113,4 +14228,85 @@ fn collect_http_session_hint_keys(
         return Vec::new();
     }
     collect_provider_session_hint_keys(capability.provider(), body, headers, observed_session_id)
+}
+
+fn early_model_rejection_reason(
+    view: &PrincipalView,
+    subject: &AuthLimitSubject,
+    clock: &dyn Clock,
+    requested_max_tokens: Option<i64>,
+) -> RejectReason {
+    // Match the reservation engine's principal, key, and negative-output precedence.
+    match view.principal_status(&subject.principal_id) {
+        PrincipalStatus::Missing => RejectReason::PrincipalMissing,
+        PrincipalStatus::Disabled => RejectReason::PrincipalDisabled,
+        PrincipalStatus::Active if subject.record.status == StoredKeyStatus::Revoked => {
+            RejectReason::KeyRevoked
+        }
+        PrincipalStatus::Active
+            if subject
+                .record
+                .expires_at_unix_secs
+                .is_some_and(|expires_at| unix_secs(clock.now()) > expires_at) =>
+        {
+            RejectReason::Expired
+        }
+        PrincipalStatus::Active if requested_max_tokens.is_some_and(|requested| requested < 0) => {
+            RejectReason::InvalidOutputCap {
+                requested: requested_max_tokens.unwrap_or_default(),
+            }
+        }
+        PrincipalStatus::Active => RejectReason::ModelNotAllowed,
+    }
+}
+
+#[cfg(test)]
+mod early_model_gate_tests {
+    use super::*;
+
+    #[test]
+    fn early_model_denial_preserves_principal_and_key_rejection_precedence() {
+        let clock = cc_lb_clock::TestClock::new_at_secs(100);
+        let disabled =
+            PrincipalView::for_tests("principal", false, Vec::new(), Vec::new(), HashMap::new());
+        let active =
+            PrincipalView::for_tests("principal", true, Vec::new(), Vec::new(), HashMap::new());
+        let mut subject = AuthLimitSubject {
+            principal_id: "missing".to_owned(),
+            key_id: String::new(),
+            record: StoredApiKeyRecord {
+                status: StoredKeyStatus::Revoked,
+                expires_at_unix_secs: Some(99),
+                ..Default::default()
+            },
+        };
+
+        assert_eq!(
+            early_model_rejection_reason(&active, &subject, &clock, Some(-1)),
+            RejectReason::PrincipalMissing,
+        );
+        subject.principal_id = "principal".to_owned();
+        assert_eq!(
+            early_model_rejection_reason(&disabled, &subject, &clock, Some(-1)),
+            RejectReason::PrincipalDisabled,
+        );
+        assert_eq!(
+            early_model_rejection_reason(&active, &subject, &clock, Some(-1)),
+            RejectReason::KeyRevoked,
+        );
+        subject.record.status = StoredKeyStatus::Active;
+        assert_eq!(
+            early_model_rejection_reason(&active, &subject, &clock, Some(-1)),
+            RejectReason::Expired,
+        );
+        subject.record.expires_at_unix_secs = Some(100);
+        assert_eq!(
+            early_model_rejection_reason(&active, &subject, &clock, Some(-1)),
+            RejectReason::InvalidOutputCap { requested: -1 },
+        );
+        assert_eq!(
+            early_model_rejection_reason(&active, &subject, &clock, Some(100)),
+            RejectReason::ModelNotAllowed,
+        );
+    }
 }
