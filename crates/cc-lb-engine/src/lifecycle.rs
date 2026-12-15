@@ -12021,6 +12021,10 @@ impl Lifecycle {
                                     budget_bytes = incomplete_sse_event_budget_bytes,
                                     "stopping SSE parsing: incomplete event exceeds configured body-derived budget"
                                 );
+                                if emitted_non_dispatch_in_chunk {
+                                    fail_open_remaining_chunk =
+                                        Some(Bytes::copy_from_slice(sse_decoder.pending()));
+                                }
                                 parse_sse_events_active = false;
                                 sse_decoder.clear();
                                 unsolicited_forwarded_bytes = 0;
@@ -12111,6 +12115,7 @@ impl Lifecycle {
                                 }
                             }
                             if !sse_transform_active {
+                                let data = fail_open_remaining_chunk.unwrap_or(data);
                                 if !success_sse_affinity_gate && !hold_unsolicited_chunk {
                                     // Chunk fanout stays inline — high-volume, not bus-worthy.
                                     if upstream_is_sse && downstream_stream_is_identity {
@@ -12167,9 +12172,7 @@ impl Lifecycle {
                                         {
                                             downstream_drop_guard.mark_response_content_started();
                                         }
-                                        yield Ok::<Bytes, Infallible>(
-                                            fail_open_remaining_chunk.unwrap_or(data),
-                                        );
+                                        yield Ok::<Bytes, Infallible>(data);
                                     }
                                     if unsolicited_sse_affinity_hold_eligible {
                                         unsolicited_forwarded_bytes = sse_decoder.pending_len();
