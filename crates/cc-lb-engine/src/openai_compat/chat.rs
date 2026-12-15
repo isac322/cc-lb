@@ -747,11 +747,9 @@ impl ChatStreamTranslator {
             .and_then(|response| response.get("output"))
             .and_then(Value::as_array)
             .filter(|items| !items.is_empty());
-        let fallback_items: Vec<Value> = match terminal_output {
-            Some(items) => items.clone(),
-            None => std::mem::take(&mut self.output_items)
-                .into_values()
-                .collect(),
+        let fallback_items: Vec<(usize, Value)> = match terminal_output {
+            Some(items) => items.iter().cloned().enumerate().collect(),
+            None => std::mem::take(&mut self.output_items).into_iter().collect(),
         };
         if fallback_items.is_empty() {
             return Vec::new();
@@ -763,7 +761,7 @@ impl ChatStreamTranslator {
         let mut remaining_anon_refusal =
             self.streamed_refusal_by_item.remove("").unwrap_or_default();
         let mut chunks = Vec::new();
-        for item in &fallback_items {
+        for (_, item) in &fallback_items {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     let item_id = string_field(item, "id");
@@ -809,11 +807,14 @@ impl ChatStreamTranslator {
         chunks
     }
 
-    fn reconcile_buffered_terminal_items(&mut self, fallback_items: &[Value]) -> Vec<Value> {
+    fn reconcile_buffered_terminal_items(
+        &mut self,
+        fallback_items: &[(usize, Value)],
+    ) -> Vec<Value> {
         let mut has_terminal_text = false;
         let mut has_terminal_refusal = false;
         let mut terminal_message_ids = std::collections::HashSet::new();
-        for item in fallback_items {
+        for (_, item) in fallback_items {
             if item.get("type").and_then(Value::as_str) == Some("message") {
                 let item_id = string_field(item, "id");
                 if !item_id.is_empty() {
@@ -861,8 +862,8 @@ impl ChatStreamTranslator {
             }
             self.refusal.clear();
         }
-        for (idx, item) in fallback_items.iter().enumerate() {
-            ordered.insert((idx, 2, idx), BufferedItem::Terminal(item));
+        for (seq, (output_index, item)) in fallback_items.iter().enumerate() {
+            ordered.insert((*output_index, 2, seq), BufferedItem::Terminal(item));
         }
         let mut chunks = Vec::new();
         for entry in ordered.into_values() {
@@ -1960,5 +1961,20 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1
         let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
         let parsed: Value = serde_json::from_slice(&output).expect("json");
         assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_preserves_output_item_done_index_with_streamed_items() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_0\",\"output_index\":0,\"delta\":\"zero-\"}\n\n\
+data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":1,\"delta\":\"one-\"}\n\n\
+data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"two\"}]}}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":3,\"total_tokens\":4}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "zero-one-two");
     }
 }
