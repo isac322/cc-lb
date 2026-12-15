@@ -1175,20 +1175,30 @@ fn provider_signed_paths_outside_codex_responses_are_unchanged() {
 
 const TEST_MODEL: &str = "claude-sonnet-4-5-20250929";
 
+/// Parses one complete test SSE event.
+fn parse_sse_event(raw: &[u8]) -> crate::sse_frame::ParsedSseFrame {
+    crate::sse_frame::ParsedSseFrame::parse_raw_event(raw).expect("dispatched SSE event")
+}
+
 #[test]
-fn sse_event_split_reuses_allocation_and_releases_oversized_remainder() {
+fn sse_decoder_yields_event_and_keeps_partial_remainder_after_trim() {
     let event = b"event: ping\ndata: {\"type\":\"ping\"}\n\n";
-    let mut buffer = BytesMut::with_capacity(SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES * 2);
-    buffer.extend_from_slice(event);
-    buffer.extend_from_slice(b"partial");
-    let input_ptr = buffer.as_ptr();
+    let mut decoder = cc_lb_upstream::SseDecoder::new(usize::MAX);
+    decoder.push(event);
+    decoder.push(b"partial");
 
-    let raw = split_sse_event(&mut buffer, event.len());
+    let block = decoder
+        .next_block()
+        .expect("decode")
+        .expect("complete block");
+    decoder.trim_capacity(
+        SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES,
+        super::streaming::SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION,
+    );
 
-    assert_eq!(raw.as_ptr(), input_ptr, "split event must reuse allocation");
-    assert_eq!(raw.as_ref(), event);
-    assert_eq!(buffer.as_ref(), b"partial");
-    assert!(buffer.capacity() <= SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES);
+    assert_eq!(block.raw().as_ref(), event);
+    assert_eq!(decoder.pending(), b"partial");
+    assert!(decoder.next_block().expect("decode").is_none());
 }
 
 #[test]
@@ -5558,28 +5568,28 @@ fn gzip_encoded_sse_stream_yields_usage_via_decoder() {
     );
     assert!(decoder.is_active(), "gzip decoder should be active");
 
-    let mut buffer: Vec<u8> = Vec::new();
+    let mut sse_decoder = cc_lb_upstream::SseDecoder::new(usize::MAX);
     let mut usage = UsageCounts::default();
     let mut events_seen = 0_u64;
+    let mut drain = |sse_decoder: &mut cc_lb_upstream::SseDecoder, usage: &mut UsageCounts| {
+        while let Some(block) = sse_decoder.next_block().expect("decode SSE") {
+            if let cc_lb_upstream::SseBlock::Event(frame) = block {
+                let event = crate::sse_frame::ParsedSseFrame::parse(frame);
+                let _ = accumulate_sse_usage(&event, usage);
+                events_seen += 1;
+            }
+        }
+    };
 
     for chunk in compressed.chunks(7) {
         let plaintext = decoder.push(chunk).expect("decode chunk");
-        buffer.extend_from_slice(&plaintext);
-        while let Some(end) = usage_parser::find_sse_event_end(&buffer) {
-            let raw = buffer.drain(..end).collect::<Vec<u8>>();
-            let event = parse_sse_event(&raw);
-            let _ = accumulate_sse_usage(&event, &mut usage);
-            events_seen += 1;
-        }
+        sse_decoder.push(&plaintext);
+        drain(&mut sse_decoder, &mut usage);
     }
     let tail = decoder.finish().expect("decoder finish");
-    buffer.extend_from_slice(&tail);
-    while let Some(end) = usage_parser::find_sse_event_end(&buffer) {
-        let raw = buffer.drain(..end).collect::<Vec<u8>>();
-        let event = parse_sse_event(&raw);
-        let _ = accumulate_sse_usage(&event, &mut usage);
-        events_seen += 1;
-    }
+    sse_decoder.push(&tail);
+    drain(&mut sse_decoder, &mut usage);
+    drop(drain);
 
     assert_eq!(
         events_seen, 4,
@@ -6715,29 +6725,27 @@ async fn attempt_sign_failure_records_signer_stage() {
 
 #[test]
 fn sse_completion_follows_each_provider_terminal_event() {
-    let message_stop = usage_parser::parse_sse_event(
-        b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
-    );
-    let response_completed = usage_parser::parse_sse_event(
+    let message_stop =
+        parse_sse_event(b"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n");
+    let response_completed = parse_sse_event(
             b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\"}}\n\n",
         );
-    let response_incomplete = usage_parser::parse_sse_event(
+    let response_incomplete = parse_sse_event(
             b"event: response.incomplete\ndata: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n\n",
         );
-    let response_incomplete_named_without_type = usage_parser::parse_sse_event(
+    let response_incomplete_named_without_type = parse_sse_event(
             b"event: response.incomplete\ndata: {\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n\n",
         );
-    let response_incomplete_data_only = usage_parser::parse_sse_event(
+    let response_incomplete_data_only = parse_sse_event(
             b"data: {\"type\":\"response.incomplete\",\"response\":{\"id\":\"resp_1\",\"usage\":{\"input_tokens\":12,\"output_tokens\":7}}}\n\n",
         );
     let response_incomplete_malformed =
-        usage_parser::parse_sse_event(b"event: response.incomplete\ndata: {not-json}\n\n");
-    let response_incomplete_empty =
-        usage_parser::parse_sse_event(b"event: response.incomplete\ndata:\n\n");
-    let response_delta = usage_parser::parse_sse_event(
+        parse_sse_event(b"event: response.incomplete\ndata: {not-json}\n\n");
+    let response_incomplete_empty = parse_sse_event(b"event: response.incomplete\ndata:\n\n");
+    let response_delta = parse_sse_event(
             b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n",
         );
-    let gemini_chunk = usage_parser::parse_sse_event(
+    let gemini_chunk = parse_sse_event(
             b"data: {\"candidates\":[{\"finishReason\":\"STOP\",\"content\":{\"parts\":[{\"text\":\"hi\",\"thoughtSignature\":\"sig\"}]}}]}\n\n",
         );
 
@@ -6895,19 +6903,21 @@ fn usage_shape_completion_keeps_provider_and_payload_boundaries() {
         b"event: message_stop\n\n",
         b"event: message_stop\ndata: {\"type\":\"message_delta\"}\n\n",
     ] {
-        assert!(!sse_event_completes_response(
-            ProviderCapability::AnthropicMessages,
-            &parse_sse_event(raw),
-        ));
+        assert!(
+            !crate::sse_frame::ParsedSseFrame::parse_raw_event(raw).is_some_and(|event| {
+                sse_event_completes_response(ProviderCapability::AnthropicMessages, &event)
+            })
+        );
     }
     for raw in [
         b"event: response.completed\ndata: {bad-json}\n\n".as_slice(),
         b"event: response.completed\n\n",
     ] {
-        assert!(!sse_event_completes_response(
-            ProviderCapability::OpenaiResponses,
-            &parse_sse_event(raw),
-        ));
+        assert!(
+            !crate::sse_frame::ParsedSseFrame::parse_raw_event(raw).is_some_and(|event| {
+                sse_event_completes_response(ProviderCapability::OpenaiResponses, &event)
+            })
+        );
     }
     assert!(sse_event_completes_response(
         ProviderCapability::OpenaiResponses,
@@ -11030,4 +11040,153 @@ async fn xai_websocket_binds_record_the_grok_team() {
         Some(&cc_lb_control::xai_subscription::replay_epoch(team))
     );
     assert_eq!(epochs.get(&key.id), Some(&0));
+}
+
+/// Streams `sse` from an `openai_oauth` upstream to a `/v1/chat/completions`
+/// client and returns the HTTP status, wire body, and terminal reason.
+async fn stream_chat_completions_from_responses_sse(
+    sse: String,
+) -> (StatusCode, Bytes, cc_lb_lifecycle::TerminationReason) {
+    let bus = Arc::new(cc_lb_control::event_bus::InMemoryBus::new());
+    let mut rx = subscribe_lifecycle(&bus);
+    let view = provenance_view(
+        failure_principal_view("principal-test", default_artifacts()),
+        Arc::new(TestSignerFactory),
+        vec![upstream_record_with_kind(StorageRecordKind::OpenaiOauth)],
+    );
+    let dispatcher = Arc::new(QueueDispatch::new(vec![Ok(Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/event-stream")
+        .body(Body::from(sse))
+        .expect("response builds"))]));
+    let lifecycle = provenance_lifecycle(view, dispatcher, &bus);
+    let mut req = Request::builder()
+        .method(http::Method::POST)
+        .uri("/v1/chat/completions")
+        .header("x-api-key", failure_key_fixture().plaintext.as_str())
+        .body(Bytes::from_static(
+            br#"{"model":"gpt-test","stream":true,"messages":[{"role":"user","content":"hi"}]}"#,
+        ))
+        .expect("request builds");
+    req.extensions_mut()
+        .insert(ProviderScope(cc_lb_domain::Provider::Openai));
+    let auth = lifecycle
+        .authenticate(req.headers())
+        .await
+        .expect("request authenticates");
+    let response = lifecycle
+        .handle(req, &auth)
+        .await
+        .expect("lifecycle handles request");
+    let (status, body) = collect_response_body(response).await;
+    let reason = terminal_snapshot(&drain_events(&mut rx)).reason;
+    (status, body, reason)
+}
+
+const RESPONSES_CREATED: &str = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"created_at\":1,\"model\":\"gpt-test\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+const RESPONSES_IN_PROGRESS: &str = "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"created_at\":1,\"model\":\"gpt-test\",\"status\":\"in_progress\",\"output\":[]}}\n\n";
+const RESPONSES_TEXT_DELTA: &str = "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"hello\"}\n\n";
+const RESPONSES_COMPLETED: &str = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"created_at\":1,\"model\":\"gpt-test\",\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]}],\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4}}}\n\n";
+
+fn assert_no_raw_responses_leak(body: &str) {
+    assert!(
+        !body.contains("response.created")
+            && !body.contains("response.in_progress")
+            && !body.contains("response.output_text.delta")
+            && !body.contains("response.completed"),
+        "raw Responses SSE leaked to the Chat client: {body}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_forwards_canonical_keepalive_for_non_dispatch_blocks_mid_stream() {
+    let sse = [
+        RESPONSES_CREATED,
+        RESPONSES_IN_PROGRESS,
+        ": keep-alive\n\n",
+        "\n\n",
+        "event: ping\n\n",
+        "data:\n\n",
+        RESPONSES_TEXT_DELTA,
+        RESPONSES_COMPLETED,
+    ]
+    .concat();
+    let (status, body, reason) = stream_chat_completions_from_responses_sse(sse).await;
+    let body = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert!(
+        body.contains(":\n\n"),
+        "keepalive must reach the client: {body}"
+    );
+    assert!(
+        !body.contains("keep-alive"),
+        "upstream comment text must be canonicalized: {body}"
+    );
+    assert!(
+        body.contains("chat.completion.chunk"),
+        "chat chunks missing: {body}"
+    );
+    assert!(body.contains("\"hello\""), "text delta missing: {body}");
+    assert!(body.contains("data: [DONE]\n\n"), "[DONE] missing: {body}");
+    assert_no_raw_responses_leak(&body);
+    assert_eq!(
+        reason,
+        cc_lb_lifecycle::TerminationReason::Success,
+        "body={body}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_keepalive_before_response_created_is_forwarded_without_raw_leak() {
+    let sse = [
+        ": keep-alive\n\n",
+        RESPONSES_CREATED,
+        RESPONSES_TEXT_DELTA,
+        RESPONSES_COMPLETED,
+    ]
+    .concat();
+    let (status, body, reason) = stream_chat_completions_from_responses_sse(sse).await;
+    let body = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert!(
+        body.starts_with(":\n\n"),
+        "keepalive must lead the stream: {body}"
+    );
+    assert!(body.contains("data: [DONE]\n\n"), "[DONE] missing: {body}");
+    assert_no_raw_responses_leak(&body);
+    assert_eq!(
+        reason,
+        cc_lb_lifecycle::TerminationReason::Success,
+        "body={body}"
+    );
+}
+
+#[tokio::test]
+async fn chat_stream_malformed_event_before_response_created_fails_closed() {
+    let sse = [
+        "data: {broken\n\n",
+        RESPONSES_CREATED,
+        RESPONSES_TEXT_DELTA,
+        RESPONSES_COMPLETED,
+    ]
+    .concat();
+    let (status, body, reason) = stream_chat_completions_from_responses_sse(sse).await;
+    let body = String::from_utf8_lossy(&body);
+
+    assert_eq!(status, StatusCode::OK, "body={body}");
+    assert!(
+        body.starts_with("event: error\n") && body.contains("response_transform_error"),
+        "malformed upstream event must emit classified transform error frame: {body}"
+    );
+    assert_no_raw_responses_leak(&body);
+    assert!(
+        !body.contains("data: [DONE]"),
+        "stream must not complete: {body}"
+    );
+    assert!(
+        matches!(reason, cc_lb_lifecycle::TerminationReason::ErrorCode(_)),
+        "transform failure must terminate with an error: {reason:?}; body={body}"
+    );
 }

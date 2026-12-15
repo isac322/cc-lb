@@ -67,6 +67,8 @@ pub(crate) mod responses_wire;
 #[cfg(not(loom))]
 mod sse_error_frame;
 #[cfg(not(loom))]
+mod sse_frame;
+#[cfg(not(loom))]
 pub mod subscription_quota_events;
 #[cfg(not(loom))]
 pub mod terminal_observer;

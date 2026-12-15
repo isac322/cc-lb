@@ -8,7 +8,9 @@ use std::convert::Infallible;
 
 use crate::lifecycle::compat_request::{CompatResponseKind, CompatResponsePlan};
 use crate::openai_compat;
-use crate::openai_compat::chat::{sse_data, sse_event_end, sse_payloads};
+use crate::openai_compat::chat::buffered_sse_frames;
+use crate::sse_frame::{ParsedSseFrame, SsePayload};
+use cc_lb_upstream::{SseBlock, SseDecoder};
 
 pub(crate) const CHAT_STREAM_PREFIX_CAP_BYTES: usize = 1024 * 1024;
 
@@ -207,11 +209,8 @@ fn finish_aggregate_response(
 
     let mut aggregator = openai_compat::response::SseAggregator::new(echo_metadata);
     let mut pre_terminal_tier = crate::usage_parser::UsageCounts::default();
-    for payload in sse_payloads(body) {
-        if payload == b"[DONE]" {
-            continue;
-        }
-        let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+    for frame in buffered_sse_frames(body) {
+        let SsePayload::Json(event) = frame.payload() else {
             continue;
         };
         if event
@@ -220,14 +219,14 @@ fn finish_aggregate_response(
             .is_some_and(|event_type| !openai_compat::response::drop_sse_event(event_type))
         {
             crate::usage_parser::accumulate_sse_usage_value_for_shape_with_policy(
-                &event,
+                event,
                 None,
                 &mut pre_terminal_tier,
                 crate::provider_capability::UsageShape::OpenaiResponses,
                 tier_policy,
             );
         }
-        aggregator.push(&event);
+        aggregator.push(event);
         if aggregator.has_terminal() {
             break;
         }
@@ -317,7 +316,7 @@ pub(crate) async fn inspect_pre_output_overload(
     }
     let (parts, mut body) = response.into_parts();
     let mut held = Vec::new();
-    let mut scan = Vec::new();
+    let mut decoder = SseDecoder::new(usize::MAX);
     loop {
         let (frame, frame_ready_at) = next_body_frame_timed(&mut body, timing.as_deref_mut()).await;
         let Some(frame) = frame else {
@@ -336,13 +335,13 @@ pub(crate) async fn inspect_pre_output_overload(
         let remaining_cap = cap.saturating_sub(held.len());
         let inspect_len = data.len().min(remaining_cap);
         held.extend_from_slice(&data);
-        scan.extend_from_slice(&data[..inspect_len]);
-        while let Some(end) = sse_event_end(&scan) {
-            let event = scan.drain(..end).collect::<Vec<_>>();
-            let Some(payload) = sse_data(&event) else {
+        decoder.push(&data[..inspect_len]);
+        while let Ok(Some(block)) = decoder.next_block() {
+            let SseBlock::Event(frame) = block else {
                 continue;
             };
-            if payload == b"[DONE]" {
+            let parsed = ParsedSseFrame::parse(frame);
+            if parsed.is_done() {
                 if let (Some(stats), Some(ready_at)) = (timing.as_deref_mut(), frame_ready_at) {
                     stats.record_process_since(ready_at);
                 }
@@ -350,12 +349,12 @@ pub(crate) async fn inspect_pre_output_overload(
                     parts, held, body,
                 )));
             }
-            let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+            let SsePayload::Json(event) = parsed.payload() else {
                 continue;
             };
-            match openai_compat::response::classify_early_event(&event) {
+            match openai_compat::response::classify_early_event(event) {
                 openai_compat::response::EarlyEvent::Overloaded { retry_after } => {
-                    let (status, err_body, parsed_retry_after) = chat_failure(&event).unwrap_or((
+                    let (status, err_body, parsed_retry_after) = chat_failure(event).unwrap_or((
                         StatusCode::SERVICE_UNAVAILABLE,
                         serde_json::to_vec(&json!({
                             "error": {
@@ -406,13 +405,13 @@ pub(crate) async fn inspect_pre_output_overload(
 /// Returns `true` if a buffered SSE or JSON body already emitted an output-bearing event.
 pub(crate) fn buffered_body_has_output(headers: &HeaderMap, body: &[u8]) -> bool {
     if is_sse_content_type(headers) {
-        for payload in sse_payloads(body) {
-            if payload == b"[DONE]" {
+        for frame in buffered_sse_frames(body) {
+            if frame.is_done() {
                 return true;
             }
-            if let Ok(event) = sonic_rs::from_slice::<Value>(&payload)
+            if let SsePayload::Json(event) = frame.payload()
                 && matches!(
-                    openai_compat::response::classify_early_event(&event),
+                    openai_compat::response::classify_early_event(event),
                     openai_compat::response::EarlyEvent::Output
                 )
             {
@@ -444,7 +443,7 @@ pub(crate) async fn inspect_truncation_response(
     let (parts, body) = response.into_parts();
     let mut body = body;
     let mut held = Vec::new();
-    let mut scan = Vec::new();
+    let mut decoder = SseDecoder::new(usize::MAX);
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| CollectError::BodyRead)?;
         let Ok(data) = frame.into_data() else {
@@ -454,20 +453,20 @@ pub(crate) async fn inspect_truncation_response(
         let inspect_len = data.len().min(remaining_cap);
         let inspect_slice = &data[..inspect_len];
         held.extend_from_slice(&data);
-        scan.extend_from_slice(inspect_slice);
+        decoder.push(inspect_slice);
         let mut output_started = false;
-        while let Some(end) = sse_event_end(&scan) {
-            let event = scan.drain(..end).collect::<Vec<_>>();
-            let Some(payload) = sse_data(&event) else {
+        while let Ok(Some(block)) = decoder.next_block() {
+            let SseBlock::Event(frame) = block else {
                 continue;
             };
-            if payload == b"[DONE]" {
+            let parsed = ParsedSseFrame::parse(frame);
+            if parsed.is_done() {
                 continue;
             }
-            let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+            let SsePayload::Json(event) = parsed.payload() else {
                 continue;
             };
-            match openai_compat::response::classify_early_event(&event) {
+            match openai_compat::response::classify_early_event(event) {
                 openai_compat::response::EarlyEvent::Output => {
                     output_started = true;
                     break;
@@ -526,11 +525,11 @@ pub(crate) async fn inspect_chat_stream_response(
     let (parts, body) = response.into_parts();
     let mut body = body;
     // Held frames keep their original `Bytes` (no copy). Only the unparsed
-    // tail is copied into `scan`, and the budget is checked before a frame is
+    // tail is copied into the decoder, and the budget is checked before a frame is
     // retained, so the prefix never holds more than `cap` bytes plus one frame.
     let mut held: Vec<Bytes> = Vec::new();
     let mut held_len = 0usize;
-    let mut scan = Vec::new();
+    let mut decoder = SseDecoder::new(usize::MAX);
     let mut decided = false;
     while !decided {
         let Some(frame) = body.frame().await else {
@@ -546,18 +545,18 @@ pub(crate) async fn inspect_chat_stream_response(
             held.push(data);
             break;
         }
-        scan.extend_from_slice(&data);
+        decoder.push(&data);
         held.push(data);
-        while let Some(end) = sse_event_end(&scan) {
-            let event = scan.drain(..end).collect::<Vec<_>>();
-            let Some(payload) = sse_data(&event) else {
+        while let Ok(Some(block)) = decoder.next_block() {
+            let SseBlock::Event(frame) = block else {
                 continue;
             };
-            if payload == b"[DONE]" {
+            let parsed = ParsedSseFrame::parse(frame);
+            if parsed.is_done() {
                 decided = true;
                 break;
             }
-            let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+            let SsePayload::Json(event) = parsed.payload() else {
                 continue;
             };
             let kind = event
@@ -565,7 +564,7 @@ pub(crate) async fn inspect_chat_stream_response(
                 .and_then(Value::as_str)
                 .unwrap_or_default();
             if matches!(kind, "response.failed" | "error") {
-                let (status, body, retry_after) = chat_failure(&event).unwrap_or((
+                let (status, body, retry_after) = chat_failure(event).unwrap_or((
                     StatusCode::INTERNAL_SERVER_ERROR,
                     serde_json::to_vec(&json!({
                         "error": {
@@ -658,16 +657,13 @@ fn chat_from_sse(
     let mut translator =
         crate::openai_compat::chat::ChatStreamTranslator::new(plan, id.clone(), created, 0);
     let mut stream_chunks = Vec::new();
-    for payload in sse_payloads(body) {
-        if payload == b"[DONE]" {
-            continue;
-        }
-        let Ok(event) = sonic_rs::from_slice::<Value>(&payload) else {
+    for frame in buffered_sse_frames(body) {
+        let SsePayload::Json(event) = frame.payload() else {
             continue;
         };
-        stream_chunks.extend(translator.push(&event));
+        stream_chunks.extend(translator.push(event));
         if translator.failure().is_some() {
-            let (status, body, retry_after) = chat_failure(&event).unwrap_or((
+            let (status, body, retry_after) = chat_failure(event).unwrap_or((
                 StatusCode::INTERNAL_SERVER_ERROR,
                 serde_json::to_vec(&json!({
                     "error": {
@@ -936,49 +932,8 @@ pub(crate) fn requires_buffered_response(plan: &CompatResponsePlan) -> bool {
     }
 }
 
-pub(crate) fn stream_echo_metadata(plan: &CompatResponsePlan) -> Option<&Value> {
-    match &plan.kind {
-        CompatResponseKind::ResponsesStream { echo_metadata } => echo_metadata.as_ref(),
-        _ => None,
-    }
-}
-
 pub(crate) fn normalize_stream_events(plan: &CompatResponsePlan) -> bool {
     matches!(&plan.kind, CompatResponseKind::ResponsesStream { .. })
-}
-pub(crate) struct CompatSseTransformHook {
-    pub(crate) echo_metadata: Option<Value>,
-    pub(crate) normalize_events: bool,
-}
-
-impl cc_lb_upstream::SseEventTransformHook for CompatSseTransformHook {
-    fn transform_sse_event(
-        &self,
-        request: cc_lb_upstream::TransformSseEventRequest,
-    ) -> Result<cc_lb_upstream::TransformSseEventResult, cc_lb_upstream::ResponseTransformError>
-    {
-        if self.normalize_events && openai_compat::response::drop_sse_event(&request.event.event) {
-            return Ok(cc_lb_upstream::TransformSseEventResult::Drop);
-        }
-        let Some(metadata) = self.echo_metadata.as_ref() else {
-            return Ok(cc_lb_upstream::TransformSseEventResult::Unchanged);
-        };
-        let Ok(mut value) = sonic_rs::from_slice::<Value>(&request.event.data) else {
-            return Ok(cc_lb_upstream::TransformSseEventResult::Unchanged);
-        };
-        openai_compat::response::echo_metadata_into(&mut value, metadata);
-        let data = serde_json::to_vec(&value).map_err(|error| {
-            cc_lb_upstream::ResponseTransformError::Runtime {
-                reason: format!("failed to encode compatibility SSE event: {error}"),
-            }
-        })?;
-        Ok(cc_lb_upstream::TransformSseEventResult::Replace {
-            events: vec![cc_lb_upstream::SseEvent {
-                event: request.event.event,
-                data: Bytes::from(data),
-            }],
-        })
-    }
 }
 
 fn is_sse_content_type(headers: &HeaderMap) -> bool {
@@ -1007,13 +962,21 @@ mod tests {
     }
 
     #[test]
-    fn sse_payloads_accept_crlf_delimiters() {
-        let body = b"data: {\"type\":\"response.completed\"}\r\n\r\n\
-data: [DONE]\r\n\r\n";
-        let payloads = sse_payloads(body);
-        assert_eq!(payloads.len(), 2);
-        assert_eq!(payloads[0], br#"{"type":"response.completed"}"#);
-        assert_eq!(payloads[1], b"[DONE]");
+    fn buffered_sse_frames_accept_lf_crlf_and_cr_delimiters() {
+        for body in [
+            &b"data: {\"type\":\"response.completed\"}\n\ndata: [DONE]\n\n"[..],
+            &b"data: {\"type\":\"response.completed\"}\r\n\r\ndata: [DONE]\r\n\r\n"[..],
+            &b"data: {\"type\":\"response.completed\"}\r\rdata: [DONE]\r\r"[..],
+            &b"data: {\"type\":\"response.completed\"}\n\ndata: [DONE]"[..],
+        ] {
+            let frames = buffered_sse_frames(body);
+            assert_eq!(frames.len(), 2, "{body:?}");
+            assert_eq!(
+                frames[0].payload(),
+                &SsePayload::Json(json!({"type": "response.completed"}))
+            );
+            assert!(frames[1].is_done(), "{body:?}");
+        }
     }
 
     #[test]

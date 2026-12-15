@@ -20,7 +20,7 @@ use cc_lb_storage_api::upstream::UpstreamKind;
 use cc_lb_storage_api::{CacheKeepaliveCompletionTicket, CacheKeepaliveConfigSnapshot, CacheTtl};
 
 use crate::lifecycle::RequestCacheMetadata;
-use crate::usage_parser::ParsedSseEvent;
+use crate::sse_frame::ParsedSseFrame;
 
 use super::display_reason::CacheKeepaliveDisplayReason;
 use super::session_key::SessionId;
@@ -1281,7 +1281,7 @@ pub(crate) struct StreamingKeepaliveResponse {
     openai_response: Option<Value>,
     content_blocks: Vec<Value>,
     stop_reason: Option<String>,
-    pending_sse_bytes: Vec<u8>,
+    sse_decoder: Option<cc_lb_upstream::SseDecoder>,
     sse_observation_disabled: bool,
     compaction_only: bool,
     compaction_observed: bool,
@@ -1299,73 +1299,36 @@ impl StreamingKeepaliveResponse {
         &mut self,
         bytes: &[u8],
         max_pending_sse_bytes: usize,
-        mut observe_event: impl FnMut(&ParsedSseEvent<'_>),
+        mut observe_event: impl FnMut(&ParsedSseFrame),
     ) {
         if self.sse_observation_disabled {
             return;
         }
-        let mut bytes = bytes;
-        if !self.pending_sse_bytes.is_empty() {
-            // The longest event delimiter is CRLF CRLF. Check its possible
-            // boundary overlap before scanning the incoming chunk directly.
-            let suffix_len = self.pending_sse_bytes.len().min(3);
-            let prefix_len = bytes.len().min(3);
-            let mut boundary = [0_u8; 6];
-            boundary[..suffix_len].copy_from_slice(
-                &self.pending_sse_bytes[self.pending_sse_bytes.len() - suffix_len..],
-            );
-            boundary[suffix_len..suffix_len + prefix_len].copy_from_slice(&bytes[..prefix_len]);
-            let completing_len =
-                crate::usage_parser::find_sse_event_end(&boundary[..suffix_len + prefix_len])
-                    .filter(|end| *end > suffix_len)
-                    .map(|end| end - suffix_len)
-                    .or_else(|| crate::usage_parser::find_sse_event_end(bytes));
-            let Some(completing_len) = completing_len else {
-                if self.pending_sse_bytes.len().saturating_add(bytes.len()) > max_pending_sse_bytes
-                {
-                    self.pending_sse_bytes.clear();
-                    self.sse_observation_disabled = true;
-                } else {
-                    self.pending_sse_bytes.extend_from_slice(bytes);
+        let mut decoder = self
+            .sse_decoder
+            .take()
+            .unwrap_or_else(|| cc_lb_upstream::SseDecoder::new(max_pending_sse_bytes));
+        decoder.push(bytes);
+        loop {
+            match decoder.next_block() {
+                Ok(Some(cc_lb_upstream::SseBlock::Event(frame))) => {
+                    let event = ParsedSseFrame::parse(frame);
+                    observe_event(&event);
+                    self.observe(&event);
                 }
-                return;
-            };
-
-            // Join only the split event, not the rest of a potentially large
-            // batch. Complete events are observed before budgeting the tail.
-            let mut event_bytes = std::mem::take(&mut self.pending_sse_bytes);
-            event_bytes.extend_from_slice(&bytes[..completing_len]);
-            {
-                let event = crate::usage_parser::parse_sse_event(&event_bytes);
-                observe_event(&event);
-                self.observe(&event);
-            }
-            if event_bytes.capacity() <= max_pending_sse_bytes {
-                event_bytes.clear();
-                self.pending_sse_bytes = event_bytes;
-            }
-            bytes = &bytes[completing_len..];
-        }
-
-        let mut offset = 0;
-        while let Some(end) = crate::usage_parser::find_sse_event_end(&bytes[offset..]) {
-            let end = offset + end;
-            let event = crate::usage_parser::parse_sse_event(&bytes[offset..end]);
-            observe_event(&event);
-            self.observe(&event);
-            offset = end;
-        }
-        if offset < bytes.len() {
-            let pending = &bytes[offset..];
-            if pending.len() > max_pending_sse_bytes {
-                self.sse_observation_disabled = true;
-            } else {
-                self.pending_sse_bytes.extend_from_slice(pending);
+                Ok(Some(cc_lb_upstream::SseBlock::NonDispatch(_))) => {}
+                Ok(None) => break,
+                Err(cc_lb_upstream::SseDecodeError::BlockTooLarge { .. }) => {
+                    decoder.clear();
+                    self.sse_observation_disabled = true;
+                    return;
+                }
             }
         }
+        self.sse_decoder = Some(decoder);
     }
 
-    pub(crate) fn observe(&mut self, event: &ParsedSseEvent<'_>) {
+    pub(crate) fn observe(&mut self, event: &ParsedSseFrame) {
         let Ok(Some(value)) = event.value() else {
             return;
         };
@@ -1680,6 +1643,12 @@ const KEEPALIVE_OPENAI_OAUTH_SNAPSHOT_URL: &str = "https://chatgpt.com/backend-a
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parse_sse_event(raw: &[u8]) -> ParsedSseFrame {
+        ParsedSseFrame::parse_raw_event(raw)
+            .or_else(|| ParsedSseFrame::parse_raw_event(&[raw, b"\n\n".as_slice()].concat()))
+            .expect("one dispatched SSE event")
+    }
     use cc_lb_control::api_keys::principal_view::PrincipalView;
     use cc_lb_control::dynamic_view::{DynamicViewBuilder, DynamicViewHolder};
     use cc_lb_domain::Upstream;
@@ -1704,7 +1673,7 @@ mod tests {
                     compaction_only: true,
                     ..StreamingKeepaliveResponse::default()
                 };
-                response.observe(&crate::usage_parser::parse_sse_event(
+                response.observe(&parse_sse_event(
                     b"event: message_start\ndata: {\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"large response\"}],\"usage\":{\"input_tokens\":12}}}\n\n",
                 ));
                 if emitted {
@@ -1712,7 +1681,7 @@ mod tests {
                     response.observe_emitted(&terminal[..split], 1024, |_| {});
                     response.observe_emitted(&terminal[split..], 1024, |_| {});
                 } else {
-                    response.observe(&crate::usage_parser::parse_sse_event(terminal));
+                    response.observe(&parse_sse_event(terminal));
                 }
                 assert!(response.message.is_none());
                 assert!(response.openai_response.is_none());
@@ -2456,10 +2425,10 @@ mod tests {
     #[test]
     fn streaming_message_start_becomes_response_body_for_classifier() {
         let mut response = StreamingKeepaliveResponse::default();
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: message_start\ndata: {\"message\":{\"id\":\"m\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"cache_read_input_tokens\":2}}}\n\n",
         ));
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: message_delta\ndata: {\"usage\":{\"cache_creation_input_tokens\":3},\"delta\":{\"stop_reason\":\"tool_use\"}}\n\n",
         ));
 
@@ -2488,7 +2457,7 @@ mod tests {
     #[test]
     fn streaming_openai_response_completed_becomes_response_body_for_keepalive() {
         let mut response = StreamingKeepaliveResponse::default();
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-5.6\",\"usage\":{\"input_tokens\":1200,\"output_tokens\":16,\"input_tokens_details\":{\"cached_tokens\":1100}}}}\n\n",
         ));
         let value = response.into_value().expect("response.completed captured");
@@ -2506,14 +2475,14 @@ mod tests {
             br#"data: {"type":"response.incomplete","response":{"model":"gpt-5.6","usage":{"input_tokens":11}}}"#,
         ] {
             let mut response = StreamingKeepaliveResponse::default();
-            response.observe(&crate::usage_parser::parse_sse_event(event));
+            response.observe(&parse_sse_event(event));
             assert_eq!(response.into_value().unwrap()["model"], "gpt-5.6");
         }
     }
     #[test]
     fn streaming_named_incomplete_without_type_becomes_response_body() {
         let mut response = StreamingKeepaliveResponse::default();
-        response.observe(&crate::usage_parser::parse_sse_event(
+        response.observe(&parse_sse_event(
             b"event: response.incomplete\ndata: {\"response\":{\"model\":\"gpt-5.6\",\"usage\":{\"input_tokens\":12}}}\n\n",
         ));
         assert_eq!(response.into_value().unwrap()["model"], "gpt-5.6");
@@ -2571,7 +2540,7 @@ mod tests {
         response.observe_emitted(b"xxxxx", 4, |_| {});
 
         assert!(response.sse_observation_disabled);
-        assert!(response.pending_sse_bytes.is_empty());
+        assert!(response.sse_decoder.is_none());
     }
 
     #[test]

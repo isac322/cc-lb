@@ -18,3 +18,4 @@ uuid = { workspace = true }
 
 [dev-dependencies]
 cc-lb-workspace-hack.workspace = true
+proptest.workspace = true

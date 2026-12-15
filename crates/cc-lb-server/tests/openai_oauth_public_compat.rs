@@ -114,6 +114,27 @@ async fn fake(State(state): State<FakeState>, req: Request) -> Response {
         }
         if value
             .as_ref()
+            .and_then(|value| value.get("input"))
+            .is_some_and(|input| input.to_string().contains("keepalive_and_empty_data"))
+        {
+            let s = concat!(
+                ": pre-created keepalive\n\n",
+                "event: response.created\ndata: {\"type\":\"response.created\",\"sequence_number\":0,\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"sequence_number\":1,\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"status\":\"in_progress\",\"output\":[]}}\n\n",
+                ": keep-alive\n\n",
+                "event: ping\n\n",
+                "data:\n\n",
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"sequence_number\":2,\"item_id\":\"msg_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"ok\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"sequence_number\":3,\"response\":{\"id\":\"resp_ka\",\"object\":\"response\",\"status\":\"completed\",\"service_tier\":\"default\",\"usage\":{\"input_tokens\":3,\"output_tokens\":1,\"total_tokens\":4},\"output\":[]}}\n\n"
+            );
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header("content-type", "text/event-stream")
+                .body(Body::from(s))
+                .unwrap();
+        }
+        if value
+            .as_ref()
             .and_then(|value| value.get("force_error"))
             .is_some()
         {
@@ -535,6 +556,53 @@ async fn openai_oauth_public_responses_and_models() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404);
+}
+
+#[tokio::test]
+async fn openai_oauth_chat_stream_forwards_keepalive_and_ignores_empty_data() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let s = common::spawn_test_server_with_openai_budget("").await;
+    let f = spawn().await;
+    let c = reqwest::Client::new();
+    setup(&s, &f.base, &c).await;
+    let key = &s.managed_key.plaintext;
+    let response = c
+        .post(format!(
+            "http://{}/openai/v1/chat/completions",
+            s.proxy_addr
+        ))
+        .bearer_auth(key)
+        .json(&json!({
+            "model": "gpt-test",
+            "messages": [{"role":"user","content":"keepalive_and_empty_data"}],
+            "stream": true,
+        }))
+        .send()
+        .await
+        .unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(status, 200, "body={body}");
+    assert!(
+        body.contains(":\n\n"),
+        "expected canonical SSE keepalive comment in body={body}"
+    );
+    assert!(
+        !body.contains("keep-alive") && !body.contains("pre-created"),
+        "upstream comment text must not leak downstream: {body}"
+    );
+    assert!(
+        !body.contains("response.created") && !body.contains("invalid Responses SSE event"),
+        "must not leak raw Responses SSE or transform error: {body}"
+    );
+    assert!(
+        body.contains("\"content\":\"ok\""),
+        "expected translated chat content delta in body={body}"
+    );
+    assert!(
+        body.contains("data: [DONE]\n\n"),
+        "expected [DONE] sentinel in body={body}"
+    );
 }
 
 #[tokio::test]

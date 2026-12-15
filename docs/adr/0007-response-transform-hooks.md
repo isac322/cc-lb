@@ -186,3 +186,10 @@ For the official Anthropic API-key/OAuth route, the host may omit the exact firs
 - Transforming proxy-generated internal errors by default.
 - Changing existing filter/shape/observe schemas.
 - Implementing the subscription-launderer reverse mapper itself in this ADR; this ADR defines the interface it will use.
+
+## Amendment (2026-12-15): Host-owned WHATWG SSE framing, keepalive forwarding, and protocol translation boundary
+
+- The host decodes upstream SSE streams with one incremental decoder that follows WHATWG HTML §9.2.5/§9.2.6 (`cc-lb-upstream::SseDecoder`) and parses each dispatched event's JSON payload once (`ParsedSseFrame`).
+- Non-dispatchable SSE blocks are host-owned: comments, blank blocks, and blocks with only `event:`, `id:`, or `retry:` fields and no `data:` line. They never reach `SseEventTransformHook` plugins or protocol translators.
+- When a translating `ProtocolCodec` (non-`Identity`) is active and the upstream emits a non-dispatchable keepalive or comment block before stream finalization, the host forwards a canonical SSE comment (`:\n\n`) downstream. This prevents idle proxy timeouts during long reasoning windows. The canonical comment carries no semantic payload, never leaks upstream comment text, and does not set `transformed_output_started`. When `ProtocolCodec` is `Identity` (including native passthrough with plugin hooks), non-dispatchable blocks pass through byte-identically without invoking hooks or setting `transformed_output_started`.
+- Mandatory protocol translation, such as OpenAI OAuth `/v1/chat/completions` over `/v1/responses` and public `/v1/responses` normalization, is a dedicated host `ProtocolCodec` pipeline stage, not an `SseEventTransformHook` plugin slot. Raw passthrough fail-open is permitted only when `ProtocolCodec` is `Identity`.

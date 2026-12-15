@@ -114,7 +114,7 @@ On SQLite builds without `dbstat`, do not mistake the whole DB's `page_count × 
 
 ### Shared SSE parsing and preserved input semantics
 
-- Parse each well-formed SSE event once into `ParsedSseEvent`; usage, provider-error, affinity, and keepalive reference the same value.
+- Parse each well-formed SSE event once into `ParsedSseFrame`; usage, provider-error, affinity, and keepalive reference the same value.
 - A single `data:` line parses the original slice directly. Only well-formed multiline produces a joined string.
 - Preserved the existing observers' tolerance for abnormal input. On the exception path where joined JSON fails, legacy line values are collected once: usage merges them in order, error uses the last value, and keepalive uses the first. Affinity does not use this fallback and fails as before.
 - Unicode leading whitespace and a trailing `event: error` also preserve the existing error/accounting semantics.

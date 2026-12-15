@@ -299,7 +299,7 @@ pub(super) fn make_stream_error_frame(
         return frame;
     }
 
-    let mut separated = BytesMut::with_capacity(2 + frame.len());
+    let mut separated = bytes::BytesMut::with_capacity(2 + frame.len());
     separated.extend_from_slice(b"\n\n");
     separated.extend_from_slice(&frame);
     separated.freeze()
@@ -311,17 +311,6 @@ pub(super) const fn decompression_output_budget_bytes(body_cap_bytes: usize) -> 
 
 pub(super) const fn incomplete_sse_event_budget_bytes(body_cap_bytes: usize) -> usize {
     body_cap_bytes.saturating_mul(INCOMPLETE_SSE_EVENT_BUDGET_BODY_CAP_MULTIPLIER)
-}
-
-pub(super) fn split_sse_event(buffer: &mut BytesMut, end: usize) -> Bytes {
-    let raw = buffer.split_to(end).freeze();
-    let retained_capacity = buffer.capacity();
-    if retained_capacity > SSE_BUFFER_MAX_RETAINED_CAPACITY_BYTES
-        && raw.len() < retained_capacity / SSE_BUFFER_SMALL_EVENT_CAPACITY_FRACTION
-    {
-        *buffer = BytesMut::from(buffer.as_ref());
-    }
-    raw
 }
 
 pub(super) fn semantic_body_bytes(body: &Bytes, plaintext: std::borrow::Cow<'_, [u8]>) -> Bytes {
@@ -431,7 +420,7 @@ pub(super) fn affinity_stream_error() -> cc_lb_lifecycle::StreamError {
 /// bound for this response are skipped, so stateless events keep the exact
 /// ungated passthrough.
 pub(super) fn unsolicited_anthropic_sse_affinity_keys(
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
     principal_id: &str,
     bound_keys: &HashSet<UpstreamAffinityKey>,
 ) -> Result<ResponseAffinityKeys, UpstreamAffinityExtractionError> {
@@ -485,7 +474,7 @@ pub(super) fn sse_bytes_may_carry_anthropic_provider_state(bytes: &[u8]) -> bool
 /// semantic text frames.
 pub(super) fn is_semantic_content_frame(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
 ) -> bool {
     let value = event.value().ok().flatten();
     let non_empty_string = |value: Option<&Value>| {
@@ -573,7 +562,7 @@ pub(super) fn is_semantic_content_frame(
 /// are bound once the upstream stream completes cleanly.
 pub(crate) fn sse_event_completes_response(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
 ) -> bool {
     match capability.usage_shape() {
         crate::provider_capability::UsageShape::AnthropicMessages => {
@@ -617,7 +606,7 @@ pub(crate) fn sse_event_completes_response(
 
 pub(crate) fn keepalive_event_reaches_upstream_terminal(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
 ) -> bool {
     if event.value().ok().flatten().is_some_and(|value| {
         if value.get("object").and_then(Value::as_str) == Some("response")
@@ -711,7 +700,7 @@ pub(super) const fn semantic_terminal_event_type(
 
 pub(super) fn observe_sse_terminal_event(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
     usage_message_stop: bool,
     semantic_message_stop_seen: &mut bool,
     message_stop_at: &mut Option<Instant>,
@@ -794,7 +783,7 @@ pub(super) fn observe_sse_terminal_event(
 
 pub(super) fn observe_sse_lifecycle_markers(
     capability: ProviderCapability,
-    event: &usage_parser::ParsedSseEvent<'_>,
+    event: &crate::sse_frame::ParsedSseFrame,
     message_start_at: &mut Option<Instant>,
     content_block_start_at: &mut Option<Instant>,
     ping_count: &mut u64,
@@ -1103,9 +1092,9 @@ pub(super) fn classify_error_body(class: ErrorBodyClass, buffer: &[u8]) -> Error
             None => return ErrorBodyClass::Pending,
             Some(b'{' | b'[') => ErrorBodyClass::JsonCandidate,
             Some(byte) if !byte.is_ascii_whitespace() => return ErrorBodyClass::Sse,
-            Some(_) => match usage_parser::find_sse_event_end(buffer) {
+            Some(_) => match first_sse_block(buffer) {
                 // A completed blank event is split and passed through normally.
-                Some(end) if buffer[..end].iter().all(u8::is_ascii_whitespace) => {
+                Some(block) if block.raw().iter().all(u8::is_ascii_whitespace) => {
                     return ErrorBodyClass::Pending;
                 }
                 // Otherwise the first non-whitespace byte decides (` {`,
@@ -1132,6 +1121,13 @@ pub(super) fn classify_error_body(class: ErrorBodyClass, buffer: &[u8]) -> Error
     } else {
         ErrorBodyClass::Sse
     }
+}
+
+/// First terminated SSE block in `buffer`, if any.
+fn first_sse_block(buffer: &[u8]) -> Option<cc_lb_upstream::SseBlock> {
+    let mut decoder = cc_lb_upstream::SseDecoder::new(usize::MAX);
+    decoder.push(buffer);
+    decoder.next_block().ok().flatten()
 }
 
 /// Whether `buffer` is a prefix of some valid JSON document.
@@ -1439,7 +1435,8 @@ mod upstream_error_scrub_tests {
                 .map(|error| error.into_parts(&signer()))
                 .unwrap_or_default();
             let raw = format!("event: error\ndata: {body}\n\n");
-            let event = parse_sse_event(raw.as_bytes());
+            let event = crate::sse_frame::ParsedSseFrame::parse_raw_event(raw.as_bytes())
+                .expect("dispatched SSE event");
             let streamed = usage_parser::detect_mid_stream_error(&event, &signer())
                 .and_then(|error| error.error_message);
             for stored in [buffered, streamed] {
@@ -1458,7 +1455,11 @@ mod keepalive_terminal_proof_tests {
         ProviderCapability, StatusCode, keepalive_event_reaches_upstream_terminal,
         keepalive_http_end_is_terminal,
     };
-    use crate::usage_parser::parse_sse_event;
+    use crate::sse_frame::ParsedSseFrame;
+
+    fn parse_sse_event(raw: &[u8]) -> ParsedSseFrame {
+        ParsedSseFrame::parse_raw_event(raw).expect("dispatched SSE event")
+    }
 
     #[test]
     fn explicit_provider_failures_are_terminal_without_success() {

@@ -1,5 +1,6 @@
 use crate::error_format::provider_error_body;
 use crate::provider_capability::ProviderCapability;
+use crate::sse_frame::ParsedSseFrame;
 use bytes::{Bytes, BytesMut};
 use http::StatusCode;
 use serde_json::json;
@@ -33,10 +34,9 @@ impl ResponsesSseErrorContext {
         capability: ProviderCapability,
     ) -> TransformedSseOutput {
         let mut output = TransformedSseOutput::default();
-        let mut offset = 0;
-        while let Some(end) = crate::usage_parser::find_sse_event_end(&bytes[offset..]) {
-            let end = offset + end;
-            let parsed = crate::usage_parser::parse_sse_event(&bytes[offset..end]);
+        let (frames, _incomplete) = cc_lb_upstream::decode_sse_events(bytes);
+        for frame in frames {
+            let parsed = ParsedSseFrame::parse(frame);
             output.done |= parsed.is_done();
             if !output.completes_response {
                 output.completes_response =
@@ -94,7 +94,6 @@ impl ResponsesSseErrorContext {
                     self.observe_value(value, true);
                 }
             }
-            offset = end;
         }
         output
     }
@@ -215,7 +214,7 @@ mod tests {
                               response_id: Option<&str>,
                               sequence_number: u64| {
             let frame = make_responses_failed_frame(context, "test_error", "test failure");
-            let parsed = crate::usage_parser::parse_sse_event(&frame);
+            let parsed = ParsedSseFrame::parse_raw_event(&frame).expect("dispatched event");
             let value = parsed.value().unwrap().unwrap();
             assert_eq!(value["type"], "response.failed");
             assert_eq!(
