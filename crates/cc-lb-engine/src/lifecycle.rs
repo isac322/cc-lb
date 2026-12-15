@@ -9236,6 +9236,9 @@ impl Lifecycle {
                             *id != routed.id && cache.has_fresh_snapshot(*id, now_unix_secs)
                         })
                     };
+                    // Read-only merge with already-warm scheduler snapshots;
+                    // never mutate `codex_model_catalog_cache` on the request
+                    // hot path (scheduler owns account-fenced writes).
                     let merged = if has_other_warm {
                         view.codex_model_catalog_cache
                             .read()
@@ -9247,9 +9250,6 @@ impl Lifecycle {
                     } else {
                         None
                     };
-                    view.codex_model_catalog_cache
-                        .write()
-                        .upsert_snapshot(live_snapshot);
                     if let Some(merged) = merged {
                         let principal_id = response_affinity_context.principal_id.as_str();
                         let is_model_allowed =

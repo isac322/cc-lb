@@ -542,22 +542,15 @@ async fn mixed_warm_and_cold_models_request_warms_cold_upstream_and_returns_unio
         json!(["priority", "ultrafast"])
     );
 
-    // 2. Second request is now fully warm and served locally with zero upstream calls.
-    let mut req2 = Request::builder()
-        .method("GET")
-        .uri("/v1/models?client_version=0.171.0")
-        .header("x-api-key", managed_api_key())
-        .body(Bytes::new())
-        .expect("req2");
-    req2.extensions_mut()
-        .insert(cc_lb_engine::ProviderScope(cc_lb_domain::Provider::Openai));
-    req2.extensions_mut()
-        .insert(cc_lb_engine::CodexBackendSurface);
-    let (status2, _headers2, bytes2) = send(&lifecycle, req2).await;
-    assert_eq!(status2, StatusCode::OK);
-    assert_eq!(dispatcher.seen_upstreams(), vec![pro]);
-    let body2: Value = serde_json::from_slice(&bytes2).expect("json");
-    assert_eq!(body2, body1);
+    // Hot path must not mutate the shared cache (scheduler owns fenced writes).
+    assert!(
+        !lifecycle
+            .dynamic_view()
+            .load()
+            .codex_model_catalog_cache
+            .read()
+            .has_fresh_snapshot(pro, NOW)
+    );
 }
 
 #[tokio::test]
