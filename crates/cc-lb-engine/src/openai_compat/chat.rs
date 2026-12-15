@@ -467,6 +467,7 @@ pub struct ChatStreamTranslator {
     created: i64,
     model: String,
     index: u32,
+    stream: bool,
     stop: Vec<String>,
     role_sent: bool,
     held: String,
@@ -491,6 +492,7 @@ impl ChatStreamTranslator {
             created,
             model: plan.model.clone(),
             index,
+            stream: plan.stream,
             stop: plan.stop.clone(),
             role_sent: false,
             held: String::new(),
@@ -730,6 +732,12 @@ impl ChatStreamTranslator {
                 .into_values()
                 .collect(),
         };
+        if fallback_items.is_empty() {
+            return Vec::new();
+        }
+        if !self.stream {
+            return self.reconcile_buffered_terminal_items(&fallback_items);
+        }
         let mut remaining_anon_text = self.streamed_text_by_item.remove("").unwrap_or_default();
         let mut remaining_anon_refusal =
             self.streamed_refusal_by_item.remove("").unwrap_or_default();
@@ -738,27 +746,7 @@ impl ChatStreamTranslator {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
                     let item_id = string_field(item, "id");
-                    let mut item_text = String::new();
-                    let mut item_refusal = String::new();
-                    if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                        for part in parts {
-                            match part.get("type").and_then(Value::as_str) {
-                                Some("output_text") => {
-                                    if let Some(text) = part.get("text").and_then(Value::as_str) {
-                                        item_text.push_str(text);
-                                    }
-                                }
-                                Some("refusal") => {
-                                    if let Some(refusal) =
-                                        part.get("refusal").and_then(Value::as_str)
-                                    {
-                                        item_refusal.push_str(refusal);
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
+                    let (item_text, item_refusal) = extract_message_text_and_refusal(item);
                     if !item_text.is_empty() {
                         let suffix = match self.streamed_text_by_item.get(&item_id) {
                             Some(already) => item_text.strip_prefix(already.as_str()),
@@ -789,6 +777,52 @@ impl ChatStreamTranslator {
                             self.refusal.push_str(suffix);
                             chunks.extend(self.delta_chunk(json!({"refusal": suffix})));
                         }
+                    }
+                }
+                Some("function_call") => {
+                    chunks.extend(self.reconcile_tool_call_item(item));
+                }
+                _ => {}
+            }
+        }
+        chunks
+    }
+
+    fn reconcile_buffered_terminal_items(&mut self, fallback_items: &[Value]) -> Vec<Value> {
+        let mut has_terminal_text = false;
+        let mut has_terminal_refusal = false;
+        for item in fallback_items {
+            if item.get("type").and_then(Value::as_str) == Some("message") {
+                let (text, refusal) = extract_message_text_and_refusal(item);
+                if !text.is_empty() {
+                    has_terminal_text = true;
+                }
+                if !refusal.is_empty() {
+                    has_terminal_refusal = true;
+                }
+            }
+        }
+        if has_terminal_text {
+            self.content.clear();
+            self.held.clear();
+        }
+        if has_terminal_refusal {
+            self.refusal.clear();
+        }
+        let mut chunks = Vec::new();
+        for item in fallback_items {
+            match item.get("type").and_then(Value::as_str) {
+                Some("message") => {
+                    let (item_text, item_refusal) = extract_message_text_and_refusal(item);
+                    if !item_text.is_empty() {
+                        chunks.extend(self.push_text(&item_text));
+                        if self.stopped {
+                            return chunks;
+                        }
+                    }
+                    if !item_refusal.is_empty() {
+                        self.refusal.push_str(&item_refusal);
+                        chunks.extend(self.delta_chunk(json!({"refusal": item_refusal})));
                     }
                 }
                 Some("function_call") => {
@@ -886,6 +920,29 @@ impl ChatStreamTranslator {
         }
         Value::Object(message)
     }
+}
+
+fn extract_message_text_and_refusal(item: &Value) -> (String, String) {
+    let mut item_text = String::new();
+    let mut item_refusal = String::new();
+    if let Some(parts) = item.get("content").and_then(Value::as_array) {
+        for part in parts {
+            match part.get("type").and_then(Value::as_str) {
+                Some("output_text") => {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        item_text.push_str(text);
+                    }
+                }
+                Some("refusal") => {
+                    if let Some(refusal) = part.get("refusal").and_then(Value::as_str) {
+                        item_refusal.push_str(refusal);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    (item_text, item_refusal)
 }
 
 fn reconcile_anon_prefix<'a>(remaining: &mut String, item_text: &'a str) -> &'a str {
@@ -1804,6 +1861,6 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1
 data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
         let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
         let parsed: Value = serde_json::from_slice(&output).expect("json");
-        assert_eq!(parsed["choices"][0]["message"]["content"], "secondfirst");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
     }
 }
