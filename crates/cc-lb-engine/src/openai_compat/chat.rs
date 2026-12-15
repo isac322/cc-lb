@@ -730,6 +730,9 @@ impl ChatStreamTranslator {
                 .into_values()
                 .collect(),
         };
+        let mut remaining_anon_text = self.streamed_text_by_item.remove("").unwrap_or_default();
+        let mut remaining_anon_refusal =
+            self.streamed_refusal_by_item.remove("").unwrap_or_default();
         let mut chunks = Vec::new();
         for item in &fallback_items {
             match item.get("type").and_then(Value::as_str) {
@@ -757,13 +760,11 @@ impl ChatStreamTranslator {
                         }
                     }
                     if !item_text.is_empty() {
-                        let already = self
-                            .streamed_text_by_item
-                            .get(&item_id)
-                            .or_else(|| self.streamed_text_by_item.get(""))
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        if let Some(suffix) = item_text.strip_prefix(already)
+                        let suffix = match self.streamed_text_by_item.get(&item_id) {
+                            Some(already) => item_text.strip_prefix(already.as_str()),
+                            None => reconcile_anon_prefix(&mut remaining_anon_text, &item_text),
+                        };
+                        if let Some(suffix) = suffix
                             && !suffix.is_empty()
                         {
                             chunks.extend(self.push_text(suffix));
@@ -773,13 +774,13 @@ impl ChatStreamTranslator {
                         }
                     }
                     if !item_refusal.is_empty() {
-                        let already = self
-                            .streamed_refusal_by_item
-                            .get(&item_id)
-                            .or_else(|| self.streamed_refusal_by_item.get(""))
-                            .map(String::as_str)
-                            .unwrap_or("");
-                        if let Some(suffix) = item_refusal.strip_prefix(already)
+                        let suffix = match self.streamed_refusal_by_item.get(&item_id) {
+                            Some(already) => item_refusal.strip_prefix(already.as_str()),
+                            None => {
+                                reconcile_anon_prefix(&mut remaining_anon_refusal, &item_refusal)
+                            }
+                        };
+                        if let Some(suffix) = suffix
                             && !suffix.is_empty()
                         {
                             self.refusal.push_str(suffix);
@@ -882,6 +883,21 @@ impl ChatStreamTranslator {
         }
         Value::Object(message)
     }
+}
+
+fn reconcile_anon_prefix<'a>(remaining: &mut String, item_text: &'a str) -> Option<&'a str> {
+    if remaining.is_empty() {
+        return Some(item_text);
+    }
+    if let Some(rest) = remaining.strip_prefix(item_text) {
+        *remaining = rest.to_owned();
+        return Some("");
+    }
+    if let Some(suffix) = item_text.strip_prefix(remaining.as_str()) {
+        remaining.clear();
+        return Some(suffix);
+    }
+    None
 }
 
 fn string_field(value: &Value, key: &str) -> String {
@@ -1757,5 +1773,21 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1
         let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
         let parsed: Value = serde_json::from_slice(&output).expect("json");
         assert_eq!(parsed["choices"][0]["message"]["content"], "hello world");
+    }
+
+    #[test]
+    fn chat_from_sse_consumes_anonymous_delta_prefix_once_across_terminal_items() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello\"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hello world\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":3,\"total_tokens\":4}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["content"],
+            "hellohello world"
+        );
     }
 }
