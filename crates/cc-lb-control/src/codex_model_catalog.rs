@@ -236,6 +236,7 @@ pub fn detect_plan_seed_drift(
 pub struct CodexModelCatalogCache {
     snapshots: HashMap<Uuid, CodexModelCatalogSnapshot>,
     plans: HashMap<Uuid, String>,
+    last_attempt_unix_secs: HashMap<Uuid, u64>,
 }
 
 impl CodexModelCatalogCache {
@@ -282,6 +283,21 @@ impl CodexModelCatalogCache {
     pub fn remove_upstream(&mut self, upstream_id: Uuid) {
         self.snapshots.remove(&upstream_id);
         self.plans.remove(&upstream_id);
+        self.last_attempt_unix_secs.remove(&upstream_id);
+    }
+
+    /// Records a background refresh attempt timestamp so repeated failures or
+    /// non-catalog responses back off for `refresh_interval_secs`.
+    pub fn record_refresh_attempt(&mut self, upstream_id: Uuid, now_unix_secs: u64) {
+        self.last_attempt_unix_secs
+            .entry(upstream_id)
+            .and_modify(|ts| *ts = (*ts).max(now_unix_secs))
+            .or_insert(now_unix_secs);
+    }
+
+    /// Returns `true` when `upstream_id` currently has a fresh snapshot.
+    pub fn has_fresh_snapshot(&self, upstream_id: Uuid, now_unix_secs: u64) -> bool {
+        self.fresh_snapshot(upstream_id, now_unix_secs).is_some()
     }
 
     /// Hydrates the cache from durable `meta_kv` snapshots and OAuth plans,
@@ -336,6 +352,11 @@ impl CodexModelCatalogCache {
         now_unix_secs: u64,
         refresh_interval_secs: u64,
     ) -> bool {
+        if let Some(&last_attempt) = self.last_attempt_unix_secs.get(&upstream_id)
+            && now_unix_secs.saturating_sub(last_attempt) < refresh_interval_secs
+        {
+            return false;
+        }
         let Some(existing) = self.snapshots.get(&upstream_id) else {
             return true;
         };
@@ -435,15 +456,41 @@ impl CodexModelCatalogCache {
         if eligible_upstream_ids.is_empty() {
             return None;
         }
-        let mut snaps: Vec<&CodexModelCatalogSnapshot> = eligible_upstream_ids
+        let snaps: Vec<&CodexModelCatalogSnapshot> = eligible_upstream_ids
             .iter()
             .filter_map(|id| self.fresh_snapshot(*id, now_unix_secs))
             .collect();
         // Never serve a partial union as authoritative: if any eligible
         // upstream is still cold or stale, fall back to upstream forwarding
-        // (which prefers the broadest plan) so models exclusive to that
-        // upstream are not hidden or 404'd.
+        // (which prefers cold upstreams first and merges the live response with
+        // cached snapshots) so models exclusive to cold accounts are not hidden.
         if snaps.len() != eligible_upstream_ids.len() {
+            return None;
+        }
+
+        self.merge_snapshots(snaps)
+    }
+
+    /// Merges a freshly fetched live `/codex/models` snapshot with all other
+    /// fresh cached snapshots in `eligible_upstream_ids` so a mixed warm/cold
+    /// pool immediately returns a merged union rather than one upstream's view.
+    pub fn merge_live_with_cached_catalog(
+        &self,
+        eligible_upstream_ids: &[Uuid],
+        live_snapshot: &CodexModelCatalogSnapshot,
+        now_unix_secs: u64,
+    ) -> Option<Value> {
+        let mut snaps: Vec<&CodexModelCatalogSnapshot> = eligible_upstream_ids
+            .iter()
+            .filter(|id| **id != live_snapshot.upstream_id)
+            .filter_map(|id| self.fresh_snapshot(*id, now_unix_secs))
+            .collect();
+        snaps.push(live_snapshot);
+        self.merge_snapshots(snaps)
+    }
+
+    fn merge_snapshots(&self, mut snaps: Vec<&CodexModelCatalogSnapshot>) -> Option<Value> {
+        if snaps.is_empty() {
             return None;
         }
 

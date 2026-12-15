@@ -329,8 +329,20 @@ async fn openai_existing_poll_backfills_real_plan_and_preserves_name_and_quota()
             .any(|snapshot| snapshot.window == "overage" && snapshot.credits.is_some())
     );
     let recorded = requests.lock().expect("log");
-    assert_eq!(recorded.len(), 8);
-    for pair in recorded.as_chunks::<2>().0 {
+    // Background poll refreshes `/backend-api/codex/models` once on cold start
+    // and backs off on subsequent ticks within the refresh interval.
+    let models_calls = recorded
+        .iter()
+        .filter(|path| path.as_str() == "/backend-api/codex/models")
+        .count();
+    assert_eq!(models_calls, 1);
+    let usage_and_credits: Vec<&str> = recorded
+        .iter()
+        .map(String::as_str)
+        .filter(|path| *path != "/backend-api/codex/models")
+        .collect();
+    assert_eq!(usage_and_credits.len(), 8);
+    for pair in usage_and_credits.as_chunks::<2>().0 {
         assert_eq!(pair[0], "/backend-api/wham/usage");
         assert_eq!(pair[1], "/backend-api/wham/rate-limit-reset-credits");
     }

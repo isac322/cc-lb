@@ -6189,6 +6189,7 @@ impl Lifecycle {
                     self::routing::apply_codex_models_cold_start_prefer(
                         &view,
                         candidates,
+                        now_unix_secs,
                         |candidate| {
                             !has_sub_pref
                                 || !subscription_hard_blocked(

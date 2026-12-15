@@ -724,6 +724,7 @@ pub(super) fn apply_codex_model_tier_soft_prefer(
 pub(super) fn apply_codex_models_cold_start_prefer(
     view: &DynamicView,
     candidates: Vec<UpstreamCandidate>,
+    now_unix_secs: u64,
     is_usable: impl Fn(&UpstreamCandidate) -> bool,
 ) -> Vec<UpstreamCandidate> {
     if candidates.len() <= 1 {
@@ -737,13 +738,17 @@ pub(super) fn apply_codex_models_cold_start_prefer(
         return candidates;
     }
     let cache = view.codex_model_catalog_cache.read();
-    let ranked: Vec<(UpstreamCandidate, Option<u8>)> = candidates
+    // Prefer cold upstreams first (so a mixed warm/cold pool warms the missing
+    // upstream on the live request), breaking ties by broadest `plan_type`.
+    let ranked: Vec<(UpstreamCandidate, Option<(bool, u8)>)> = candidates
         .into_iter()
         .map(|candidate| {
             let rank = (candidate.kind == cc_lb_domain::UpstreamKind::OpenaiOauth).then(|| {
-                cc_lb_control::cold_start_plan_catalog_priority(
+                let is_cold = !cache.has_fresh_snapshot(candidate.upstream_id, now_unix_secs);
+                let plan_rank = cc_lb_control::cold_start_plan_catalog_priority(
                     cache.plan_for(candidate.upstream_id),
-                )
+                );
+                (is_cold, plan_rank)
             });
             (candidate, rank)
         })
@@ -1229,7 +1234,7 @@ mod codex_soft_prefer_tests {
             candidate(prolite, "prolite", cc_lb_domain::UpstreamKind::OpenaiOauth),
             candidate(pro, "pro", cc_lb_domain::UpstreamKind::OpenaiOauth),
         ];
-        let selected = apply_codex_models_cold_start_prefer(&view, pool, |_| true);
+        let selected = apply_codex_models_cold_start_prefer(&view, pool, 1000, |_| true);
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].upstream_id, pro);
     }

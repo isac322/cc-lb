@@ -1574,6 +1574,9 @@ impl SchedulerDispatch {
         if !due {
             return;
         }
+        cache
+            .write()
+            .record_refresh_attempt(upstream.id, now_unix_secs);
         let user_agent = "codex-cli";
         let response = match fetch_codex_models(
             &self.http,
