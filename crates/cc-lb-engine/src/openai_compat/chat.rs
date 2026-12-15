@@ -11,7 +11,7 @@ use cc_lb_domain::{
     OpenaiOauthCompatPolicy,
 };
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
@@ -472,6 +472,10 @@ pub struct ChatStreamTranslator {
     held: String,
     content: String,
     refusal: String,
+    streamed_text_items: HashSet<String>,
+    streamed_refusal_items: HashSet<String>,
+    saw_anonymous_text_delta: bool,
+    saw_anonymous_refusal_delta: bool,
     tool_calls: Vec<ToolCall>,
     output_items: BTreeMap<usize, Value>,
     stopped: bool,
@@ -494,6 +498,10 @@ impl ChatStreamTranslator {
             held: String::new(),
             content: String::new(),
             refusal: String::new(),
+            streamed_text_items: HashSet::new(),
+            streamed_refusal_items: HashSet::new(),
+            saw_anonymous_text_delta: false,
+            saw_anonymous_refusal_delta: false,
             tool_calls: Vec::new(),
             output_items: BTreeMap::new(),
             stopped: false,
@@ -519,6 +527,14 @@ impl ChatStreamTranslator {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if !delta.is_empty() {
+                    match event.get("item_id").and_then(Value::as_str) {
+                        Some(item_id) if !item_id.is_empty() => {
+                            self.streamed_text_items.insert(item_id.to_owned());
+                        }
+                        _ => self.saw_anonymous_text_delta = true,
+                    }
+                }
                 self.push_text(delta)
             }
             "response.refusal.delta" => {
@@ -526,6 +542,14 @@ impl ChatStreamTranslator {
                     .get("delta")
                     .and_then(Value::as_str)
                     .unwrap_or_default();
+                if !delta.is_empty() {
+                    match event.get("item_id").and_then(Value::as_str) {
+                        Some(item_id) if !item_id.is_empty() => {
+                            self.streamed_refusal_items.insert(item_id.to_owned());
+                        }
+                        _ => self.saw_anonymous_refusal_delta = true,
+                    }
+                }
                 self.refusal.push_str(delta);
                 self.delta_chunk(json!({"refusal": delta}))
             }
@@ -710,10 +734,22 @@ impl ChatStreamTranslator {
         for item in &fallback_items {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
+                    let item_id = string_field(item, "id");
+                    let item_had_text = if item_id.is_empty() {
+                        had_text
+                    } else {
+                        self.saw_anonymous_text_delta || self.streamed_text_items.contains(&item_id)
+                    };
+                    let item_had_refusal = if item_id.is_empty() {
+                        had_refusal
+                    } else {
+                        self.saw_anonymous_refusal_delta
+                            || self.streamed_refusal_items.contains(&item_id)
+                    };
                     if let Some(parts) = item.get("content").and_then(Value::as_array) {
                         for part in parts {
                             match part.get("type").and_then(Value::as_str) {
-                                Some("output_text") if !had_text => {
+                                Some("output_text") if !item_had_text => {
                                     if let Some(text) = part.get("text").and_then(Value::as_str) {
                                         chunks.extend(self.push_text(text));
                                         if self.stopped {
@@ -721,7 +757,7 @@ impl ChatStreamTranslator {
                                         }
                                     }
                                 }
-                                Some("refusal") if !had_refusal => {
+                                Some("refusal") if !item_had_refusal => {
                                     if let Some(refusal) =
                                         part.get("refusal").and_then(Value::as_str)
                                         && !refusal.is_empty()
@@ -756,10 +792,13 @@ impl ChatStreamTranslator {
             return self.push_tool_call_item(item);
         };
         let args = string_field(item, "arguments");
-        if self.tool_calls[index].arguments.is_empty() && !args.is_empty() {
-            self.tool_calls[index].arguments.push_str(&args);
+        if let Some(suffix) = args.strip_prefix(&self.tool_calls[index].arguments)
+            && !suffix.is_empty()
+        {
+            let suffix = suffix.to_owned();
+            self.tool_calls[index].arguments.push_str(&suffix);
             return self.delta_chunk(
-                json!({"tool_calls": [{"index": index, "function": {"arguments": args}}]}),
+                json!({"tool_calls": [{"index": index, "function": {"arguments": suffix}}]}),
             );
         }
         Vec::new()
@@ -1668,6 +1707,26 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"mes
         assert_eq!(
             parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
             "{\"ok\":true}"
+        );
+        assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
+    }
+
+    #[test]
+    fn chat_from_sse_reconciles_partial_tool_args_and_separate_terminal_message_item() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"first \"}\n\n\
+data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"\"}}\n\n\
+data: {\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"delta\":\"{\\\"q\\\":\"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"first \"}]},{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"second\"}]},{\"id\":\"fc_1\",\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"lookup\",\"arguments\":\"{\\\"q\\\":99}\"}],\"usage\":{\"input_tokens\":2,\"output_tokens\":3,\"total_tokens\":5}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(parsed["choices"][0]["message"]["content"], "first second");
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"q\":99}"
         );
         assert_eq!(parsed["choices"][0]["finish_reason"], "tool_calls");
     }
