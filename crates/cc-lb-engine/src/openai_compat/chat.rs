@@ -474,7 +474,9 @@ pub struct ChatStreamTranslator {
     content: String,
     refusal: String,
     streamed_text_by_item: HashMap<String, String>,
+    streamed_text_order: Vec<String>,
     streamed_refusal_by_item: HashMap<String, String>,
+    streamed_refusal_order: Vec<String>,
     tool_calls: Vec<ToolCall>,
     output_items: BTreeMap<usize, Value>,
     stopped: bool,
@@ -499,7 +501,9 @@ impl ChatStreamTranslator {
             content: String::new(),
             refusal: String::new(),
             streamed_text_by_item: HashMap::new(),
+            streamed_text_order: Vec::new(),
             streamed_refusal_by_item: HashMap::new(),
+            streamed_refusal_order: Vec::new(),
             tool_calls: Vec::new(),
             output_items: BTreeMap::new(),
             stopped: false,
@@ -531,6 +535,9 @@ impl ChatStreamTranslator {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    if !key.is_empty() && !self.streamed_text_by_item.contains_key(&key) {
+                        self.streamed_text_order.push(key.clone());
+                    }
                     self.streamed_text_by_item
                         .entry(key)
                         .or_default()
@@ -549,6 +556,9 @@ impl ChatStreamTranslator {
                         .and_then(Value::as_str)
                         .unwrap_or_default()
                         .to_owned();
+                    if !key.is_empty() && !self.streamed_refusal_by_item.contains_key(&key) {
+                        self.streamed_refusal_order.push(key.clone());
+                    }
                     self.streamed_refusal_by_item
                         .entry(key)
                         .or_default()
@@ -791,8 +801,13 @@ impl ChatStreamTranslator {
     fn reconcile_buffered_terminal_items(&mut self, fallback_items: &[Value]) -> Vec<Value> {
         let mut has_terminal_text = false;
         let mut has_terminal_refusal = false;
+        let mut terminal_message_ids = std::collections::HashSet::new();
         for item in fallback_items {
             if item.get("type").and_then(Value::as_str) == Some("message") {
+                let item_id = string_field(item, "id");
+                if !item_id.is_empty() {
+                    terminal_message_ids.insert(item_id);
+                }
                 let (text, refusal) = extract_message_text_and_refusal(item);
                 if !text.is_empty() {
                     has_terminal_text = true;
@@ -802,6 +817,24 @@ impl ChatStreamTranslator {
                 }
             }
         }
+        let missing_streamed_text: Vec<String> = if has_terminal_text {
+            self.streamed_text_order
+                .iter()
+                .filter(|id| !terminal_message_ids.contains(*id))
+                .filter_map(|id| self.streamed_text_by_item.get(id).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let missing_streamed_refusal: Vec<String> = if has_terminal_refusal {
+            self.streamed_refusal_order
+                .iter()
+                .filter(|id| !terminal_message_ids.contains(*id))
+                .filter_map(|id| self.streamed_refusal_by_item.get(id).cloned())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if has_terminal_text {
             self.content.clear();
             self.held.clear();
@@ -810,6 +843,16 @@ impl ChatStreamTranslator {
             self.refusal.clear();
         }
         let mut chunks = Vec::new();
+        for text in &missing_streamed_text {
+            chunks.extend(self.push_text(text));
+            if self.stopped {
+                return chunks;
+            }
+        }
+        for refusal in &missing_streamed_refusal {
+            self.refusal.push_str(refusal);
+            chunks.extend(self.delta_chunk(json!({"refusal": refusal})));
+        }
         for item in fallback_items {
             match item.get("type").and_then(Value::as_str) {
                 Some("message") => {
@@ -1864,5 +1907,21 @@ data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_1
         let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
         let parsed: Value = serde_json::from_slice(&output).expect("json");
         assert_eq!(parsed["choices"][0]["message"]["content"], "firstsecond");
+    }
+
+    #[test]
+    fn chat_from_sse_buffered_preserves_streamed_item_absent_from_terminal_output() {
+        let plan = ChatPlan {
+            stream: false,
+            ..plan(&[])
+        };
+        let body = b"data: {\"type\":\"response.output_text.delta\",\"item_id\":\"msg_1\",\"delta\":\"streamed \"}\n\n\
+data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"terminal\"}]}],\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let output = chat_completions_from_sse_bodies(&plan, &[body.as_slice()]).expect("chat");
+        let parsed: Value = serde_json::from_slice(&output).expect("json");
+        assert_eq!(
+            parsed["choices"][0]["message"]["content"],
+            "streamed terminal"
+        );
     }
 }
