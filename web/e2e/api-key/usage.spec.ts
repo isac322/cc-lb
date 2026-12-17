@@ -310,7 +310,11 @@ test.describe('API usage card', () => {
     await expect(card(page).getByText('Last report', { exact: true })).toBeVisible();
     await expect(page.getByTestId('api-key-usage-mode')).toContainText('Stopped');
     await card(page).getByRole('button', { name: 'API usage provenance' }).click();
-    await expect(page.getByText(/reports stopped/)).toBeVisible();
+    await expect(
+      page.getByText('Last tokens reported by Anthropic · reports stopped', {
+        exact: true,
+      }),
+    ).toBeVisible();
   });
 
   // UI-U-14: two 5xx ticks → stale, no fix, never a role fix.

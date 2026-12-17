@@ -77,22 +77,12 @@ async function withScenario(
   run: (scenario: Scenario) => Promise<void>,
 ): Promise<void> {
   const tag = `subscription-preference-${provider}-${randomUUID()}`;
+  // Visibility depends on the allowed upstream kind, not its connection
+  // status. Create only the spec so no provider credentials can be used.
   const upstream = await createJson<Upstream>(request, '/upstreams', {
     name: tag,
     kind: `${provider}_oauth`,
     warmup_enabled: false,
-    base_url: 'http://127.0.0.1:9',
-    ...(provider === 'anthropic'
-      ? {}
-      : {
-          oauth_token_bundle: {
-            access_token: 'test-access-token',
-            refresh_token: 'test-refresh-token',
-            expires_at_unix_secs: 4000000000,
-            scopes: [],
-          },
-        }),
-    ...(provider === 'gemini' ? { project_id: 'test-project' } : {}),
   });
   let createdPrincipalId: string | undefined;
   try {

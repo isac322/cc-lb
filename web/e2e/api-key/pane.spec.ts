@@ -84,15 +84,20 @@ test.describe('key notices', () => {
     const k1 = page
       .getByRole('alert')
       .filter({ hasText: 'Your endpoint rejected this key' });
+    await expect(
+      k1.getByText('Your endpoint rejected this key', { exact: true }),
+    ).toBeVisible();
     await expect(k1).toContainText(
-      'Your endpoint rejected this key. Check the key and the Base URL. Replace the key → requests through this upstream succeed again.',
+      'Check for a typo or an expired or deleted key. Replace the key → requests through this upstream succeed again.',
     );
     await expect(k1).not.toContainText('Anthropic');
     await expect(page.getByRole('button', { name: 'Replace key' })).toHaveCount(1);
-    await expect(access(page).getByRole('status')).toHaveText('Key rejected');
-    await expect(access(page)).toContainText(
-      'Workspace and usage reports appear after a successful check.',
-    );
+    const section = access(page);
+    await expect(section.getByRole('status')).toHaveText('Key rejected');
+    await expect(section).toContainText('Last attempt');
+    await expect(section.getByText('Endpoint', { exact: true })).toBeVisible();
+    await expect(section.getByText('Workspace', { exact: true })).toHaveCount(0);
+    await expect(section.getByTestId('api-key-usage-mode')).toHaveCount(0);
     expect(await toasts.errorCount()).toBe(0);
   });
 

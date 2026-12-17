@@ -571,7 +571,12 @@ test.describe('Router Pipeline', () => {
     await expect(advancedTab).toHaveAttribute('aria-selected', 'true');
 
     await expect(basicTab).toBeInViewport();
+    await basicTab.hover();
+    await expect(page.getByRole('tooltip')).toContainText(
+      'Basic requires a router chain containing only subscription-preference.',
+    );
     await basicTab.click({ force: true });
+    await expect(advancedTab).toHaveAttribute('aria-selected', 'true');
     await expect(
       page
         .getByText(

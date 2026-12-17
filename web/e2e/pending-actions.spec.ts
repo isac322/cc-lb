@@ -124,6 +124,9 @@ async function installPrincipalFixtures(page: Page) {
     if (method === 'GET' && pathname === '/admin/health') {
       return json(200, HEALTH_RESPONSE);
     }
+    if (method === 'GET' && pathname === '/admin/v1/status') {
+      return json(200, { ...HEALTH_RESPONSE, proxy_keys_disabled: false, upstreams: [] });
+    }
     if (method === 'GET' && pathname === '/admin/v1/auth/session') {
       return json(200, {
         authority: 'e2e',
