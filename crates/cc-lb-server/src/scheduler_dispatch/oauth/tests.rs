@@ -1724,10 +1724,11 @@ async fn oauth_usage_tick_reuses_latest_version_across_concurrent_accounts() {
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = Url::parse(&format!("http://{}/", listener.local_addr().unwrap())).unwrap();
-    let SchedulerBackend::Sqlite(scheduler) = &fixture.dispatch.backend else {
-        panic!("fixture requires SQLite");
+    let cursors = match &fixture.dispatch.backend {
+        SchedulerBackend::Sqlite(sqlite) => OAuthUsagePollCursorsStore::new(sqlite.pool().clone()),
+        #[cfg(feature = "storage-postgres")]
+        SchedulerBackend::Postgres(_) => panic!("DispatchFixture uses SQLite"),
     };
-    let cursors = OAuthUsagePollCursorsStore::new(scheduler.pool().clone());
     let mut accounts = Vec::new();
     for _ in 0..ACCOUNTS {
         let account =

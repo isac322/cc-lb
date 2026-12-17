@@ -563,6 +563,36 @@ async fn principal_totals_by_provider(
     apply_private_revalidation(Json(ResponseBody { providers }).into_response(), None)
 }
 
+async fn dashboard_revision(storage: &dyn Storage) -> Option<Arc<str>> {
+    match storage.usage_rollup_revision().await {
+        Ok(revision) => revision.map(Arc::from),
+        Err(error) => {
+            tracing::warn!(%error, "dashboard ETag revision read failed");
+            None
+        }
+    }
+}
+
+fn bad_request(error: &str) -> Response {
+    (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
+}
+
+fn service_unavailable(error: &str) -> Response {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({ "error": error })),
+    )
+        .into_response()
+}
+
+fn internal_error(error: &str) -> Response {
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        Json(json!({ "error": error })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -726,34 +756,4 @@ mod tests {
         assert_eq!(seen.first(), Some(&ids.to_vec()));
         assert_eq!(seen.len(), 5);
     }
-}
-
-async fn dashboard_revision(storage: &dyn Storage) -> Option<Arc<str>> {
-    match storage.usage_rollup_revision().await {
-        Ok(revision) => revision.map(Arc::from),
-        Err(error) => {
-            tracing::warn!(%error, "dashboard ETag revision read failed");
-            None
-        }
-    }
-}
-
-fn bad_request(error: &str) -> Response {
-    (StatusCode::BAD_REQUEST, Json(json!({ "error": error }))).into_response()
-}
-
-fn service_unavailable(error: &str) -> Response {
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        Json(json!({ "error": error })),
-    )
-        .into_response()
-}
-
-fn internal_error(error: &str) -> Response {
-    (
-        StatusCode::INTERNAL_SERVER_ERROR,
-        Json(json!({ "error": error })),
-    )
-        .into_response()
 }
