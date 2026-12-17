@@ -12,6 +12,7 @@ import {
   useUpstreamCatalog,
 } from '../../../lib/queries';
 import { Button, Field, INPUT_CLASS, Notice } from '../../ui/primitives';
+import { Select } from '../../ui/Select';
 import { isStaleRevision, STALE_EDITOR_MESSAGE } from '../staleRevision';
 import {
   buildWifConfig,
@@ -67,9 +68,14 @@ export function useWifConnect({
   const createUpstream = useCreateUpstream();
   const installWif = useInstallUpstreamWifCredential();
   const isReplace = replace !== null;
+  const [geminiTargetKind, setGeminiTargetKind] = useState<
+    'vertex_credential' | 'gemini_api_key'
+  >('vertex_credential');
   const effectiveKind: UpstreamKind =
     replace?.kind ??
-    wifUpstreamKindForProvider(provider) ??
+    (provider === 'gemini'
+      ? geminiTargetKind
+      : wifUpstreamKindForProvider(provider)) ??
     'anthropic_api_key';
   const effectiveProvider = providerOf(effectiveKind);
 
@@ -206,6 +212,29 @@ export function useWifConnect({
             value={name}
             disabled={busy}
             onChange={(e) => setName(e.target.value)}
+          />
+        </Field>
+      ) : null}
+
+      {!isReplace && provider === 'gemini' ? (
+        <Field label="Google WIF API target">
+          <Select
+            aria-label="Google WIF API target"
+            value={geminiTargetKind}
+            options={[
+              { value: 'vertex_credential', label: 'Vertex AI (Cloud)' },
+              {
+                value: 'gemini_api_key',
+                label: 'Gemini Direct API (experimental)',
+              },
+            ]}
+            disabled={busy}
+            className="w-full"
+            onChange={(next) =>
+              setGeminiTargetKind(
+                next as 'vertex_credential' | 'gemini_api_key',
+              )
+            }
           />
         </Field>
       ) : null}

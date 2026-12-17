@@ -9,10 +9,13 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod aws_source;
+mod azure_source;
 mod file_source;
 mod gcp_source;
 mod k8s_source;
 mod policy;
+mod spiffe_source;
 mod transport;
 
 use std::sync::Arc;
@@ -22,10 +25,13 @@ use cc_lb_credential_runtime::CredentialMinter;
 use cc_lb_domain::{UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource};
 use cc_lb_wif::{Stage2Transport, SubjectTokenProvider, TwoStageWifMinter, WifError};
 
+pub use aws_source::{AwsCredentials, AwsStsSubjectProvider};
+pub use azure_source::AzureImdsSubjectProvider;
 pub use file_source::{FileSubjectTokenProvider, read_jailed_file};
 pub use gcp_source::{GcpMetadataMode, GcpMetadataSubjectProvider};
 pub use k8s_source::K8sTokenRequestProvider;
 pub use policy::{WifRuntimeError, ensure_source_allowed_by_config, validate_wif_base_url};
+pub use spiffe_source::SpiffeSocketSubjectProvider;
 pub use transport::{HardenedHttpsTransport, LocalPlatformTransport};
 
 /// Constructs a Stage 1 [`SubjectTokenProvider`] from `config`, gated by `runtime_cfg`.
@@ -86,11 +92,37 @@ pub fn create_subject_provider(
             )?;
             Ok(Arc::new(provider))
         }
-        WifSubjectSource::AwsSts { .. }
-        | WifSubjectSource::AzureImds { .. }
-        | WifSubjectSource::SpiffeSocket { .. } => Err(WifRuntimeError::Config(
-            "this Stage 1 source adapter is not yet enabled in this build".to_owned(),
-        )),
+        WifSubjectSource::AwsSts { audience, region } => {
+            let provider =
+                AwsStsSubjectProvider::new(audience, region.as_deref(), stage1_transport)?;
+            Ok(Arc::new(provider))
+        }
+        WifSubjectSource::AzureImds {
+            resource,
+            client_id,
+            object_id,
+            msi_res_id,
+        } => {
+            let provider = AzureImdsSubjectProvider::new(
+                resource,
+                client_id.clone(),
+                object_id.clone(),
+                msi_res_id.clone(),
+                stage1_transport,
+            )?;
+            Ok(Arc::new(provider))
+        }
+        WifSubjectSource::SpiffeSocket {
+            audience,
+            spiffe_id,
+        } => {
+            let provider = SpiffeSocketSubjectProvider::new(
+                runtime_cfg.spiffe_socket_path.as_ref(),
+                audience.clone(),
+                spiffe_id.clone(),
+            )?;
+            Ok(Arc::new(provider))
+        }
     }
 }
 
@@ -149,6 +181,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use bytes::Bytes;
     use cc_lb_config::UpstreamWifConfig;
     use cc_lb_domain::{UpstreamKind, WifConfig, WifExchangeConfig, WifSubjectSource};
     use cc_lb_wif::{
@@ -506,5 +539,172 @@ mod tests {
         );
         // Silence unused import warning for Stage2Response in test scope
         let _ = std::mem::size_of::<Stage2Response>();
+    }
+
+    #[tokio::test]
+    async fn aws_imdsv2_succeeds_and_never_falls_back_to_imdsv1() {
+        let saw_imds_v1_fallback = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&saw_imds_v1_fallback);
+        let (base_url, handle) = spawn_http_test_server(move |req| {
+            let path = req.uri().path();
+            if req.method() == Method::PUT && path == "/latest/api/token" {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"v2-session-tok")))
+                    .unwrap();
+            }
+            if req.headers().get("x-aws-ec2-metadata-token").and_then(|v| v.to_str().ok())
+                != Some("v2-session-tok")
+            {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                return Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            if path == "/latest/meta-data/iam/security-credentials/" {
+                return Response::builder()
+                    .status(StatusCode::OK)
+                    .body(Full::new(Bytes::from_static(b"cc-lb-role")))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(
+                    br#"{"AccessKeyId":"AKIATEST","SecretAccessKey":"secret-key","Token":"sess-tok"}"#,
+                )))
+                .unwrap()
+        })
+        .await;
+
+        let provider = AwsStsSubjectProvider::new(
+            "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a",
+            Some("us-east-1"),
+            Arc::new(LocalPlatformTransport::new()),
+        )
+        .unwrap()
+        .with_imds_base_url(base_url);
+        let subject = provider.fetch_subject_token().await.unwrap();
+        assert_eq!(subject.kind, SubjectTokenKind::AwsSigV4Json);
+        assert!(!saw_imds_v1_fallback.load(std::sync::atomic::Ordering::SeqCst));
+        handle.abort();
+
+        // IMDSv2 PUT rejected -> must error immediately without calling GET security-credentials
+        let saw_get_after_put_fail = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag2 = Arc::clone(&saw_get_after_put_fail);
+        let (fail_url, fail_handle) = spawn_http_test_server(move |req| {
+            if req.method() == Method::GET {
+                flag2.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            Response::builder()
+                .status(StatusCode::FORBIDDEN)
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        })
+        .await;
+        let fail_provider = AwsStsSubjectProvider::new(
+            "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/a",
+            Some("us-east-1"),
+            Arc::new(LocalPlatformTransport::new()),
+        )
+        .unwrap()
+        .with_imds_base_url(fail_url);
+        assert!(fail_provider.fetch_subject_token().await.is_err());
+        assert!(!saw_get_after_put_fail.load(std::sync::atomic::Ordering::SeqCst));
+        fail_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn azure_imds_requires_metadata_header_and_parses_jwt() {
+        let (base_url, handle) = spawn_http_test_server(|req| {
+            let hdr = req.headers().get("metadata").and_then(|v| v.to_str().ok());
+            let query = req.uri().query().unwrap_or_default();
+            if hdr != Some("true") || !query.contains("resource=api%3A%2F%2FAzureADTokenExchange") {
+                return Response::builder()
+                    .status(StatusCode::BAD_REQUEST)
+                    .body(Full::new(Bytes::new()))
+                    .unwrap();
+            }
+            Response::builder()
+                .status(StatusCode::OK)
+                .body(Full::new(Bytes::from_static(
+                    br#"{"access_token":"header.azure.sig","expires_on":"1800000000"}"#,
+                )))
+                .unwrap()
+        })
+        .await;
+
+        let provider = AzureImdsSubjectProvider::new(
+            "api://AzureADTokenExchange",
+            Some("client-123".to_owned()),
+            None,
+            None,
+            Arc::new(LocalPlatformTransport::new()),
+        )
+        .unwrap()
+        .with_base_url(base_url);
+        let subject = provider.fetch_subject_token().await.unwrap();
+        assert_eq!(subject.kind, SubjectTokenKind::Jwt);
+        assert_eq!(subject.token.as_str(), "header.azure.sig");
+        assert_eq!(subject.expires_at_unix_secs, Some(1_800_000_000));
+        handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn spiffe_socket_fetches_jwt_svid_over_h2_unix_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("agent.sock");
+        let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+        let server_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let mut conn = h2::server::handshake(stream).await.unwrap();
+                while let Some(Ok((mut req, mut respond))) = conn.accept().await {
+                    assert_eq!(req.uri().path(), "/SpiffeWorkloadAPI/FetchJWTSVID");
+                    assert_eq!(
+                        req.headers()
+                            .get("workload.spiffe.io")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("true")
+                    );
+                    while let Some(Ok(_)) = req.body_mut().data().await {}
+                    let mut svid = Vec::new();
+                    svid.extend_from_slice(&[0x0a, 12]);
+                    svid.extend_from_slice(b"spiffe://t/w");
+                    svid.extend_from_slice(&[0x12, 16]);
+                    svid.extend_from_slice(b"hdr.spiffe.proof");
+                    let mut payload = Vec::new();
+                    payload.push(0x0a);
+                    payload.push(u8::try_from(svid.len()).unwrap());
+                    payload.extend_from_slice(&svid);
+                    let mut frame = vec![0u8];
+                    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+                    frame.extend_from_slice(&payload);
+
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let mut send = respond.send_response(resp, false).unwrap();
+                    send.send_data(Bytes::from(frame), false).unwrap();
+                    let mut trailers = http::HeaderMap::new();
+                    trailers.insert("grpc-status", "0".parse().unwrap());
+                    send.send_trailers(trailers).unwrap();
+                }
+            }
+        });
+
+        let provider = SpiffeSocketSubjectProvider::new(
+            Some(&sock_path),
+            vec!["https://api.anthropic.com".to_owned()],
+            None,
+        )
+        .unwrap();
+        let subject = provider.fetch_subject_token().await.unwrap();
+        assert_eq!(subject.kind, SubjectTokenKind::Jwt);
+        assert_eq!(subject.token.as_str(), "hdr.spiffe.proof");
+        server_task.abort();
     }
 }

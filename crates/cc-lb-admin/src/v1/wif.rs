@@ -203,12 +203,6 @@ pub(super) async fn validate_and_preflight_wif(
             reason: format!("upstream kind `{}` does not support WIF", kind.as_str()),
         });
     }
-    if kind == UpstreamKind::GeminiApiKey {
-        return Err(UpstreamError::InvalidInput {
-            field: "kind".to_owned(),
-            reason: "gemini direct WIF will be enabled in the next release step".to_owned(),
-        });
-    }
     wif_config
         .validate_for_kind(kind)
         .map_err(|error| UpstreamError::InvalidInput {

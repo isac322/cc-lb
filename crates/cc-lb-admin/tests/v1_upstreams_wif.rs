@@ -319,6 +319,7 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
         enabled: true,
         allowed_file_roots: vec![temp.path().to_path_buf()],
         allowed_upstream_hosts: vec!["127.0.0.1".to_owned(), "proxy.internal.example".to_owned()],
+        allow_cloud_metadata: true,
         ..UpstreamWifConfig::default()
     })
     .await;
@@ -410,4 +411,39 @@ async fn put_wif_credential_transitions_stored_secret_atomically_and_validates_d
         good_dest.body["base_url"],
         "https://proxy.internal.example/"
     );
+
+    // (GeminiApiKey, Wif) creation succeeds when cloud metadata is enabled in deployment config.
+    let gemini_wif = send(
+        &app,
+        "POST",
+        "/admin/v1/upstreams",
+        Some(json!({
+            "name": "gemini-direct-wif",
+            "kind": "gemini_api_key",
+            "credential_mode": "wif",
+            "skip_preflight": true,
+            "wif_config": {
+                "version": 1,
+                "subject_source": {
+                    "kind": "gcp_metadata",
+                    "service_account": "default",
+                    "audience": ""
+                },
+                "exchange": {
+                    "kind": "google_direct_metadata",
+                    "scopes": ["https://www.googleapis.com/auth/generative-language.retriever"]
+                }
+            }
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(
+        gemini_wif.status,
+        StatusCode::CREATED,
+        "{}",
+        gemini_wif.body
+    );
+    assert_eq!(gemini_wif.body["kind"], "gemini_api_key");
+    assert_eq!(gemini_wif.body["credential_mode"], "wif");
 }
