@@ -80,6 +80,7 @@ async fn single_key_last_used_respects_exact_bounds_and_principal() -> Result<()
     let result = async {
         let storage =
             PostgresStorage::new(fixture.pool.clone(), Arc::new(cc_lb_clock::SystemClock));
+        storage.initialize().await?;
         let since = BASE_TS_SECS;
         let until = since + 2;
         for (i, (principal, key, ts)) in [
