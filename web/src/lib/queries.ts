@@ -18,7 +18,6 @@ import {
 } from '@tanstack/react-query';
 import { useMemo, useRef } from 'react';
 import {
-  type AggregateResponse,
   type AnthropicWorkspace,
   ApiError,
   type Upstream as ApiUpstream,
@@ -63,6 +62,7 @@ import {
   type OAuthStartResponse,
   type OAuthTokenMode,
   type PoolHistoryResponse,
+  type PrincipalTotalsByProviderResponse,
   patchJson,
   postJson,
   preflightApiKey,
@@ -115,7 +115,6 @@ export const POLLING_INTERVALS = {
   SUMMARY_MS: 5_000,
   USAGE_MS: 5_000,
   QUOTA_LATEST_MS: 5_000,
-  QUOTA_AGGREGATE_MS: 30_000,
   QUOTA_SERIES_MS: 30_000,
   QUOTA_POOL_HISTORY_MS: 30_000,
   STATUS_MS: 15_000,
@@ -289,16 +288,12 @@ interface QuotaQueryIdentity {
   readonly source?: string;
   readonly providers?: string;
   readonly provider?: ProviderFamily;
+  readonly projection?: 'chart' | 'overview';
 }
 
 function hasSameQuotaIdentity(
   previousQueryKey: readonly unknown[] | undefined,
-  resource:
-    | 'latest'
-    | 'series'
-    | 'aggregate'
-    | 'pool-history'
-    | 'credit-history',
+  resource: 'latest' | 'series' | 'pool-history' | 'credit-history',
   currentParams: QuotaQueryIdentity,
 ): boolean {
   const previousParams = previousQueryKey?.[2];
@@ -317,7 +312,8 @@ function hasSameQuotaIdentity(
     previous.windows === currentParams.windows &&
     previous.source === currentParams.source &&
     previous.providers === currentParams.providers &&
-    previous.provider === currentParams.provider
+    previous.provider === currentParams.provider &&
+    previous.projection === currentParams.projection
   );
 }
 
@@ -357,6 +353,8 @@ function hasSameEventFilters(
 // ─────────────────────────────────────────────────────────────────────────────
 // Query keys
 
+const UPSTREAM_OAUTH_STATUS_KEY = ['upstream-oauth-status'] as const;
+
 export const qk = {
   health: ['health'] as const,
   status: ['status'] as const,
@@ -381,6 +379,8 @@ export const qk = {
       providers ?? null,
       principalId ?? null,
     ] as const,
+  principalTotalsByProvider: (range: string, step: string, providers: string) =>
+    ['principal-totals-by-provider', range, step, providers] as const,
   upstreams: ['upstreams'] as const,
   upstreamCatalog: ['upstream-catalog'] as const,
   upstreamWorkspaces: (id: string) => ['upstream-workspaces', id] as const,
@@ -400,7 +400,9 @@ export const qk = {
     ['events', filters] as const,
   audit: (filters: Record<string, string | undefined>) =>
     ['audit', filters] as const,
-  upstreamOauthStatus: (id: string) => ['upstream-oauth-status', id] as const,
+  upstreamOauthStatuses: UPSTREAM_OAUTH_STATUS_KEY,
+  upstreamOauthStatus: (id: string) =>
+    [...UPSTREAM_OAUTH_STATUS_KEY, id] as const,
   upstreamSubscriptionMetadata: (id: string) =>
     ['upstream-subscription-metadata', id] as const,
   configEditor: ['config', 'editor'] as const,
@@ -409,8 +411,6 @@ export const qk = {
     ['subscription-quota', 'latest', params] as const,
   subscriptionQuotaSeries: (params: Record<string, any>) =>
     ['subscription-quota', 'series', params] as const,
-  subscriptionQuotaAggregate: (params: Record<string, any>) =>
-    ['subscription-quota', 'aggregate', params] as const,
   subscriptionQuotaPoolHistory: (params: Record<string, any>) =>
     ['subscription-quota', 'pool-history', params] as const,
   subscriptionCreditHistory: (params: Record<string, unknown>) =>
@@ -562,6 +562,38 @@ export function useUsage(
     POLLING_INTERVALS.USAGE_MS,
   );
 }
+/** The caller supplies the effective providers shown in the principal table. */
+export function usePrincipalTotalsByProvider(
+  range: string,
+  step: string,
+  providers: readonly ProviderFamily[],
+) {
+  const providerKey = providers.join(',');
+  return usePolledData(
+    {
+      queryKey: qk.principalTotalsByProvider(range, step, providerKey),
+      enabled: providerKey !== '',
+      queryFn: ({ signal }) => {
+        const params = new URLSearchParams({
+          range,
+          step,
+          group_by: 'principal',
+          projection: 'totals',
+          by_provider: 'true',
+          providers: providerKey,
+        });
+        return getJson<PrincipalTotalsByProviderResponse>(
+          `/admin/v1/dashboard/usage?${params.toString()}`,
+          { signal },
+        );
+      },
+      placeholderData: (previousData, previousQuery) =>
+        previousQuery?.queryKey[3] === providerKey ? previousData : undefined,
+    },
+    POLLING_INTERVALS.USAGE_MS,
+  );
+}
+
 /** Full inventory stays in one cache entry; preview filtering is observer-local. */
 export function useUpstreams() {
   const { previewProviders } = usePreviewControls();
@@ -823,7 +855,7 @@ export function useUpstreamOAuthStatus(id: string | null | undefined) {
         { signal },
       ),
     placeholderData: (previousData, previousQuery) =>
-      previousQuery?.queryKey[0] === 'upstream-oauth-status' &&
+      previousQuery?.queryKey[0] === qk.upstreamOauthStatuses[0] &&
       previousQuery.queryKey[1] === (id ?? '')
         ? previousData
         : undefined,
@@ -1001,70 +1033,25 @@ export function useSubscriptionQuotaSeries(params: {
   );
 }
 
-export function useSubscriptionQuotaAggregate(params: {
-  upstreamIds?: string;
-  windows?: string;
-  source?: string;
-  provider?: ProviderFamily;
-  maxStalenessSecs?: number;
-  enabled?: boolean;
-}) {
-  const providers = useEffectiveProviders(
-    params.provider === undefined ? undefined : [params.provider],
-  );
-  const provider =
-    params.provider !== undefined && providers?.includes(params.provider)
-      ? params.provider
-      : undefined;
-  const scopedParams = {
-    ...params,
-    enabled: undefined,
-    provider: params.provider,
-    providers: providers?.join(','),
-  };
-  const enabled =
-    params.enabled !== false &&
-    (params.provider === undefined
-      ? providers === undefined || providers.includes('anthropic')
-      : provider !== undefined);
-  const searchParams = new URLSearchParams();
-  if (params.upstreamIds) searchParams.set('upstream_ids', params.upstreamIds);
-  if (params.windows) searchParams.set('windows', params.windows);
-  if (params.source) searchParams.set('source', params.source);
-  if (provider) searchParams.set('provider', provider);
-  if (params.maxStalenessSecs !== undefined)
-    searchParams.set('max_staleness_secs', String(params.maxStalenessSecs));
-
-  return usePolledData(
-    {
-      queryKey: qk.subscriptionQuotaAggregate(scopedParams),
-      enabled,
-      queryFn: ({ signal }) =>
-        getJson<AggregateResponse>(
-          `/admin/v1/subscription-quotas/aggregate?${searchParams.toString()}`,
-          { signal },
-        ),
-      placeholderData: (previousData, previousQuery) =>
-        hasSameQuotaIdentity(previousQuery?.queryKey, 'aggregate', scopedParams)
-          ? previousData
-          : undefined,
-    },
-    POLLING_INTERVALS.QUOTA_AGGREGATE_MS,
-  );
-}
-
 type PoolHistoryQueryData = PoolHistoryResponse & {
   readonly range_secs: number;
 };
 
-export function useSubscriptionQuotaPoolHistory(params: {
-  windows?: string;
-  rangeSecs: number;
-  windowQuantumSecs?: number;
-  maxPointsPerSeries?: number;
-  provider?: ProviderFamily;
-  enabled?: boolean;
-}) {
+export function useSubscriptionQuotaPoolHistory(
+  params: {
+    windows?: string;
+    rangeSecs: number;
+    provider?: ProviderFamily;
+    enabled?: boolean;
+  } & (
+    | { projection: 'overview' }
+    | {
+        projection?: 'chart';
+        windowQuantumSecs?: number;
+        maxPointsPerSeries?: number;
+      }
+  ),
+) {
   const providers = useEffectiveProviders(
     params.provider === undefined ? undefined : [params.provider],
   );
@@ -1088,12 +1075,14 @@ export function useSubscriptionQuotaPoolHistory(params: {
       queryKey: qk.subscriptionQuotaPoolHistory(scopedParams),
       enabled,
       queryFn: async ({ signal }) => {
-        const quantumSecs = params.windowQuantumSecs ?? 0;
+        const overview = params.projection === 'overview';
+        const quantumSecs = overview ? 60 : (params.windowQuantumSecs ?? 0);
         const searchParams = new URLSearchParams();
-        searchParams.set('series_projection', 'chart');
+        searchParams.set('series_projection', params.projection ?? 'chart');
         if (params.windows) searchParams.set('windows', params.windows);
         if (provider) searchParams.set('provider', provider);
         if (
+          overview ||
           provider === 'openai' ||
           provider === 'gemini' ||
           provider === 'xai'
@@ -1114,7 +1103,7 @@ export function useSubscriptionQuotaPoolHistory(params: {
           );
           searchParams.set('until_unix_secs', String(untilUnixSecs));
         }
-        if (params.maxPointsPerSeries !== undefined)
+        if (!overview && params.maxPointsPerSeries !== undefined)
           searchParams.set(
             'max_points_per_series',
             String(params.maxPointsPerSeries),
@@ -1125,7 +1114,7 @@ export function useSubscriptionQuotaPoolHistory(params: {
         );
         return {
           ...response,
-          range_secs: params.rangeSecs,
+          range_secs: response.range_secs ?? params.rangeSecs,
         } satisfies PoolHistoryQueryData;
       },
       placeholderData: (previousData, previousQuery) =>

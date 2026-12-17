@@ -2,13 +2,7 @@ import { cleanup, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PoolRetentionRow } from '../components/upstreams/quotaWindowVisibility';
-import type {
-  AggregateProviderLotResponse,
-  AggregateResponse,
-  AggregateWindowResponse,
-  PoolHistoryWindowResponse,
-  QuotaSnapshot,
-} from '../lib/api';
+import type { PoolHistoryWindowResponse, QuotaSnapshot } from '../lib/api';
 import * as queries from '../lib/queries';
 import { successQuery } from '../lib/test-utils/hook-results';
 import { ProviderPoolCard } from './ProviderPoolCard';
@@ -22,7 +16,6 @@ vi.mock('@tanstack/react-router', async () => ({
 }));
 vi.mock('../lib/queries', async () => ({
   ...(await vi.importActual('../lib/queries')),
-  useSubscriptionQuotaAggregate: vi.fn(),
   useSubscriptionQuotaPoolHistory: vi.fn(),
 }));
 // Each stroke renders its plotted points as `unix:value|…` so the test reads
@@ -57,75 +50,29 @@ vi.mock('recharts', () => ({
   CartesianGrid: () => null,
   ReferenceArea: () => null,
   ReferenceLine: () => null,
-  Tooltip: () => null,
+  usePlotArea: () => null,
 }));
 
 afterEach(cleanup);
 
-function lot(
-  window: string,
-  upstream: string,
-  observedAtUnixSecs: number,
-  state = 'fresh',
-): AggregateProviderLotResponse {
-  return {
-    upstream_id: upstream,
-    upstream_name: upstream,
-    window,
-    source: 'api',
-    state,
-    provider_start_unix_secs: null,
-    provider_reset_unix_secs: NOW + 3600,
-    observed_at_unix_millis: observedAtUnixSecs * 1000,
-    utilization: 0.5,
-    capacity_estimate_tokens: 1000,
-    used_before_cc_window_tokens: 0,
-    capacity_to_now_tokens_estimate: 500,
-    projected_capacity_tokens_estimate: 1000,
-    confidence: 'high',
-    capacity_ratio: 1,
-  };
-}
-
-function aggregateWindow(
-  window: string,
-  lots: AggregateProviderLotResponse[],
-): AggregateWindowResponse {
-  return {
-    window,
-    cc_window_start_unix_secs: NOW - 3600,
-    cc_window_reset_unix_secs: NOW + 3600,
-    pool_pace_fraction: 0.5,
-    next_reset_unix_secs: NOW + 3600,
-    used_tokens: 100,
-    utilization: 0.5,
-    utilization_percent: 50,
-    capacity_to_now_tokens_estimate: 500,
-    projected_capacity_tokens_estimate: 1000,
-    remaining_to_now_tokens_estimate: 500,
-    confidence: 'high',
-    contributing_upstreams: lots.length,
-    stale_upstreams: 0,
-    missing_capacity_upstreams: 0,
-    provider_lots: lots,
-    caveats: [],
-  };
-}
-
 function historyWindow(
   window: string,
   points: readonly (readonly [number, number])[],
+  stale = 0,
 ): PoolHistoryWindowResponse {
   const last = points.at(-1);
   return {
     window,
-    latest: {
+    latest: null,
+    current: {
       snapshot_at_unix_secs: NOW,
-      utilization: (last?.[1] ?? 0) / 100,
+      next_reset_unix_secs: NOW + 3600,
+      pool_pace_fraction: 0.5,
+      utilization: last ? last[1] / 100 : null,
       utilization_percent: last?.[1] ?? null,
       contributing_upstreams: 2,
       eligible_upstreams: 2,
-      stale_upstreams: 0,
+      stale_upstreams: stale,
       max_observed_at_unix_millis: NOW * 1000,
       oldest_observed_at_unix_millis: (NOW - 30) * 1000,
       max_staleness_secs: 300,
@@ -187,38 +134,24 @@ function upstreamRow(
 }
 
 function renderCard({
-  lots,
   history,
   rows,
   pending = false,
   error = false,
+  staleFiveHour = 0,
 }: {
-  lots: Record<'gemini_5h' | 'gemini_7d', AggregateProviderLotResponse[]>;
   history: Record<'gemini_5h' | 'gemini_7d', [number, number][]>;
   rows: PoolRetentionRow[];
   pending?: boolean;
   error?: boolean;
+  staleFiveHour?: number;
 }) {
-  const aggregate: AggregateResponse = {
-    now_unix_secs: NOW,
-    window_anchor_unix_secs: NOW,
-    max_staleness_secs: 300,
-    upstream_count: 2,
-    caveats: [],
-    windows: [
-      aggregateWindow('gemini_5h', lots.gemini_5h),
-      aggregateWindow('gemini_7d', lots.gemini_7d),
-    ],
-  };
-  vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue(
-    successQuery(aggregate),
-  );
   vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue(
     successQuery({
       now_unix_secs: NOW,
       range_secs: 86_400,
       windows: [
-        historyWindow('gemini_5h', history.gemini_5h),
+        historyWindow('gemini_5h', history.gemini_5h, staleFiveHour),
         historyWindow('gemini_7d', history.gemini_7d),
       ],
     }),
@@ -240,10 +173,6 @@ function renderCard({
 }
 
 describe('Gemini pool card flags accounts retaining an earlier reading', () => {
-  const lots = {
-    gemini_5h: [lot('gemini_5h', 'a', T1), lot('gemini_5h', 'b', NOW)],
-    gemini_7d: [lot('gemini_7d', 'a', NOW), lot('gemini_7d', 'b', NOW)],
-  };
   const fiveHour: [number, number][] = [
     [T1, 20],
     [NOW - 3600, 35],
@@ -288,7 +217,6 @@ describe('Gemini pool card flags accounts retaining an earlier reading', () => {
 
   it('states how many accounts have a retained reading, leaving the pool figure as reported', () => {
     const { legend } = renderCard({
-      lots,
       history,
       rows: [
         upstreamRow('a', [T1, NOW]),
@@ -303,9 +231,24 @@ describe('Gemini pool card flags accounts retaining an earlier reading', () => {
     expectPoolUnchanged(legend);
   });
 
+  it('distinguishes stale members from accounts retaining an earlier reading', () => {
+    const { legend } = renderCard({
+      history,
+      rows: [upstreamRow('a', [T1, NOW]), upstreamRow('b', [NOW, NOW])],
+      staleFiveHour: 2,
+    });
+    expect(warning(legend, 'gemini_5h')).toContain(
+      "2 accounts' readings are stale. 1 account's reading is from an earlier poll",
+    );
+    expect(warning(legend, 'gemini_7d')).toBeNull();
+    expect(
+      legend('gemini_5h')?.querySelector('[data-slot="pool-quota-legend-used"]')
+        ?.textContent,
+    ).toBe('90%');
+  });
+
   it('notes both windows when the later poll returned only raw meters', () => {
     const { legend } = renderCard({
-      lots,
       history,
       rows: [upstreamRow('a', [T1, T1], NOW)],
     });
@@ -318,7 +261,6 @@ describe('Gemini pool card flags accounts retaining an earlier reading', () => {
 
   it('healthy control: no note', () => {
     const { legend } = renderCard({
-      lots,
       history,
       rows: [upstreamRow('a', [NOW, NOW], NOW), upstreamRow('b', [NOW, NOW])],
     });
@@ -328,7 +270,6 @@ describe('Gemini pool card flags accounts retaining an earlier reading', () => {
 
   it('says retained readings went unchecked when /latest failed', () => {
     const { legend } = renderCard({
-      lots,
       history,
       rows: [upstreamRow('a', [T1, NOW])],
       error: true,
@@ -343,7 +284,6 @@ describe('Gemini pool card flags accounts retaining an earlier reading', () => {
 
   it('says nothing while /latest is pending', () => {
     const { legend } = renderCard({
-      lots,
       history,
       rows: [upstreamRow('a', [T1, NOW])],
       pending: true,

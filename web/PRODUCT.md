@@ -40,6 +40,7 @@ The embedded admin web is where operators verify pool health, inspect quota move
   - `/access`
   - `/settings`
 - Configured auth providers verify admin identities. Access shows enrolled identities, role assignments, pending role updates, and the fleet's authorization mode. The server enforces the policy; Audit records who changed it.
+- Operators can inspect pool usage at any minute in the selected range. Use the last recorded percentage while collection is healthy. Leave gaps when observation stops or a provider withdraws a window.
 
 ## Capabilities and Constraints
 

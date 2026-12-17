@@ -452,16 +452,6 @@ async function installProviderFixture(
         })),
       });
     }
-    if (path === '/admin/v1/subscription-quotas/aggregate') {
-      return json({
-        now_unix_secs: NOW,
-        window_anchor_unix_secs: NOW - 86400,
-        max_staleness_secs: 300,
-        upstream_count: fleet.length,
-        windows: [],
-        caveats: [],
-      });
-    }
     if (path === '/admin/v1/subscription-quotas/pool-history') {
       return json({ now_unix_secs: NOW, windows: [] });
     }

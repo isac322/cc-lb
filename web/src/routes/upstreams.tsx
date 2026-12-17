@@ -171,7 +171,6 @@ import {
 import { fmtChartTooltipTs, formatCount } from '../lib/format';
 import { isGenerationRequestKind } from '../lib/logRows';
 import {
-  classifyOAuthReconnect,
   isTerminalOAuthReconnectReason,
   type OAuthReconnectNudge,
   REFRESH_EXPIRING_SOON_SECS,
@@ -1070,8 +1069,8 @@ function UpstreamsPage() {
       }
     : flatListView;
 
-  const selected =
-    scopedRows.find((row) => row.upstream.id === selectedId)?.upstream ?? null;
+  const selectedRow = scopedRows.find((row) => row.upstream.id === selectedId);
+  const selected = selectedRow?.upstream ?? null;
   // `resetScroll: false`: the router's scroll restoration would otherwise
   // snap the list pane back to its top on every selection, so arrowing to
   // a row below the fold would leave it out of view.
@@ -1489,6 +1488,7 @@ function UpstreamsPage() {
           <DetailView
             key={selected.id}
             upstream={selected}
+            reconnectNudge={selectedRow?.nudge}
             onBack={() => select(undefined)}
             onConnect={() =>
               setConnectTarget({ mode: 'reconnect', upstream: selected })
@@ -1664,9 +1664,9 @@ function oauthBadge(
   lastApplyError: string | null | undefined,
   nowUnixSecs: number,
 ): OAuthBadge {
-  if (!entry || entry.status === 'wrong_kind')
+  if (entry?.status === 'wrong_kind')
     return { tone: 'neutral', label: 'Unknown' };
-  if (entry.status === 'corrupted')
+  if (entry?.status === 'corrupted')
     return { tone: 'danger', label: 'Reconnect required' };
   if (reconnect?.tone === 'danger')
     return {
@@ -1678,6 +1678,7 @@ function oauthBadge(
           ? 'Login expired'
           : 'Reconnect required',
     };
+  if (!entry) return { tone: 'neutral', label: 'Unknown' };
   if (!entry.has_credentials || entry.status === 'missing')
     return { tone: 'neutral', label: 'Not connected' };
   if (lastApplyError)
@@ -1777,10 +1778,12 @@ function PaymentWarning({
 
 export function DetailView({
   upstream,
+  reconnectNudge = null,
   onBack,
   onConnect,
 }: {
   upstream: Upstream;
+  reconnectNudge?: OAuthReconnectNudge | null;
   onBack: () => void;
   /** Opens the shared connect dialog for this provider. */
   onConnect: () => void;
@@ -2163,13 +2166,6 @@ export function DetailView({
   const hasBoundToken = Boolean(principalEntry);
   // Credential status needs `upstreams:read_account`; a denial is not a failure.
   const oauthStatusDenied = isPermissionDenied(upstreamOAuthQ.error);
-  const reconnectNudge = isSubscription
-    ? classifyOAuthReconnect(
-        upstreamOAuthQ.data,
-        upstream.status.last_apply_error,
-        nowUnixSecs,
-      )
-    : null;
   const oauthStatusBadge: OAuthBadge =
     upstreamOAuthQ.isError && reconnectNudge?.tone !== 'danger'
       ? { tone: 'danger', label: 'Unavailable' }

@@ -33,6 +33,7 @@ const mocks = vi.hoisted(() => {
     isPending: true,
     isPlaceholderData: false,
     isFetching: true,
+    isError: false,
     error: null as Error | null,
     refetch: vi.fn(),
   };
@@ -167,6 +168,7 @@ describe('useRequestEventsFeed', () => {
       limit: 500,
     };
     mocks.recent.isPending = false;
+    mocks.recent.isPlaceholderData = false;
     mocks.recent.isFetching = false;
     mocks.recent.error = null;
     mocks.recent.refetch.mockReset();
@@ -177,6 +179,177 @@ describe('useRequestEventsFeed', () => {
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  it('waits for the current history watermark instead of seeding a new scope from placeholder data', () => {
+    mocks.recent.data = {
+      events: [makeEvent(500)],
+      observed: true,
+      count: 1,
+      limit: 50,
+      cursor: 900,
+    };
+    const client = new QueryClient();
+    const { rerender } = renderHook(
+      ({ principal }) =>
+        useRequestEventsFeed({
+          filters: { principal_id: principal },
+          initialHistoryLimit: 50,
+          mode: 'infinite',
+        }),
+      {
+        initialProps: { principal: 'principal-a' },
+        wrapper: makeWrapper(client),
+      },
+    );
+    expect(mocks.useLiveEventStream).toHaveBeenLastCalledWith(
+      { principal_id: 'principal-a' },
+      { enabled: true, seedCursor: '900' },
+    );
+
+    mocks.recent.isPlaceholderData = true;
+    rerender({ principal: 'principal-b' });
+    expect(mocks.useLiveEventStream).toHaveBeenLastCalledWith(
+      { principal_id: 'principal-b' },
+      { enabled: false },
+    );
+
+    mocks.recent.isPlaceholderData = false;
+    mocks.recent.data = {
+      events: [],
+      observed: true,
+      count: 0,
+      limit: 50,
+      cursor: 901,
+    };
+    rerender({ principal: 'principal-b' });
+    expect(mocks.useLiveEventStream).toHaveBeenLastCalledWith(
+      { principal_id: 'principal-b' },
+      { enabled: true, seedCursor: '901' },
+    );
+  });
+
+  it('fills the next 50-row window even when live events arrived since the first page', async () => {
+    mocks.recent.data = {
+      events: Array.from({ length: 50 }, (_, offset) =>
+        makeEvent(500 - offset),
+      ),
+      observed: true,
+      count: 50,
+      limit: 50,
+      cursor: 600,
+    };
+    const client = new QueryClient();
+    const older = Promise.withResolvers<RecentEventsPayload>();
+    client.fetchQuery = vi.fn(() => older.promise) as typeof client.fetchQuery;
+
+    const { result, rerender } = renderHook(
+      () => useRequestEventsFeed({ initialHistoryLimit: 50, mode: 'infinite' }),
+      { wrapper: makeWrapper(client) },
+    );
+    expect(result.current.pageRows).toHaveLength(50);
+    mocks.live.eventsMap.set('event-501', {
+      phase: 'final',
+      event: makeEvent(501),
+    });
+    mocks.live.version += 1;
+    rerender();
+
+    let loading: Promise<void> | undefined;
+    act(() => {
+      loading = result.current.loadMore();
+    });
+    expect(client.fetchQuery).toHaveBeenCalledOnce();
+    expect(mocks.recentEventsPageQueryOptions).toHaveBeenLastCalledWith(
+      {},
+      { kind: 'cursor', limit: 50, ts_ms: 451, event_id: 'event-451' },
+    );
+    await act(async () => {
+      // This final also appears in the history response. Use the same identity.
+      mocks.live.eventsMap.set('event-449', {
+        phase: 'final',
+        event: makeEvent(449),
+      });
+      mocks.live.version += 1;
+      rerender();
+      older.resolve({
+        events: Array.from({ length: 50 }, (_, offset) =>
+          makeEvent(450 - offset),
+        ),
+        observed: true,
+        count: 50,
+        limit: 50,
+        cursor: 700,
+      });
+      await loading;
+    });
+    expect(result.current.pageRows.map((row) => row.event_id)).toEqual(
+      Array.from({ length: 100 }, (_, offset) => `event-${501 - offset}`),
+    );
+    expect(mocks.useLiveEventStream).toHaveBeenLastCalledWith(
+      {},
+      { enabled: true, seedCursor: '600' },
+    );
+  });
+
+  it('keeps the new scope at its first page when an older request resolves late', async () => {
+    mocks.recent.data = {
+      events: Array.from({ length: 50 }, (_, offset) =>
+        makeEvent(500 - offset),
+      ),
+      observed: true,
+      count: 50,
+      limit: 50,
+      cursor: 600,
+    };
+    const client = new QueryClient();
+    const older = Promise.withResolvers<RecentEventsPayload>();
+    client.fetchQuery = vi.fn(() => older.promise) as typeof client.fetchQuery;
+    const { result, rerender } = renderHook(
+      ({ principal }) =>
+        useRequestEventsFeed({
+          filters: { principal_id: principal },
+          initialHistoryLimit: 50,
+          mode: 'infinite',
+        }),
+      {
+        initialProps: { principal: 'principal-a' },
+        wrapper: makeWrapper(client),
+      },
+    );
+    let loading: Promise<void> | undefined;
+    act(() => {
+      loading = result.current.loadMore();
+    });
+    expect(result.current.loadingNext).toBe(true);
+
+    mocks.recent.data = {
+      events: [{ ...makeEvent(100), principal_id: 'principal-b' }],
+      observed: true,
+      count: 1,
+      limit: 50,
+      cursor: 700,
+    };
+    rerender({ principal: 'principal-b' });
+    await act(async () => {
+      older.resolve({
+        events: [makeEvent(450)],
+        observed: true,
+        count: 1,
+        limit: 50,
+      });
+      await loading;
+    });
+    expect(result.current.rows.map((row) => row.event_id)).toEqual([
+      'event-100',
+    ]);
+    expect(result.current.visibleCount).toBe(50);
+    expect(result.current.hasMore).toBe(false);
+    expect(result.current.loadingNext).toBe(false);
+    expect(mocks.useLiveEventStream).toHaveBeenLastCalledWith(
+      { principal_id: 'principal-b' },
+      { enabled: true, seedCursor: '700' },
+    );
   });
 
   it('retains 500 history rows in 50-row pages and anchors the next cursor to history', async () => {

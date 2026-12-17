@@ -3,6 +3,8 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AUTH_TOKEN_KEY } from '../lib/auth';
 import { useAuthSessionContext } from '../lib/authSession';
+import { qk } from '../lib/queries';
+import { queryClient } from '../lib/queryClient';
 import { ENROLLED_SESSION_POLICY } from '../lib/test-utils/sessionPolicy';
 import { AuthRequiredGate } from './AuthRequiredGate';
 
@@ -35,6 +37,7 @@ describe('AuthRequiredGate', () => {
 
   afterEach(() => {
     cleanup();
+    queryClient.clear();
     localStorage.clear();
     vi.unstubAllGlobals();
   });
@@ -72,6 +75,67 @@ describe('AuthRequiredGate', () => {
 
     expect(await screen.findByText('Protected content')).toBeDefined();
     expect(screen.getByText('alice:external')).toBeDefined();
+  });
+
+  it('evicts OAuth inventory and detail when account permission is revoked or the session ends', async () => {
+    let mayReadAccount = true;
+    let signedOut = false;
+    const fetchMock = vi.fn(async () =>
+      signedOut
+        ? unauthorizedResponse('external')
+        : Response.json({
+            authority: 'https://access.example.com',
+            subject: 'alice',
+            kind: 'human',
+            provider_id: 'cloudflare',
+            email: null,
+            display_name: null,
+            ...ENROLLED_SESSION_POLICY,
+            mode: 'enforce',
+            permissions: mayReadAccount
+              ? ['upstreams:read', 'upstreams:read_account']
+              : ['upstreams:read'],
+            expires_at_unix_secs: null,
+            auth_mode: 'external',
+          }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    render(
+      <AuthRequiredGate>
+        <SessionConsumer />
+      </AuthRequiredGate>,
+    );
+    await screen.findByText('alice:external');
+
+    const detail = qk.upstreamOauthStatus('oauth-1');
+    const seedCache = () => {
+      queryClient.setQueryData(qk.upstreams, {
+        upstreams: [{ oauth_reconnect: { status: 'active' } }],
+      });
+      queryClient.setQueryData(detail, { status: 'active' });
+      queryClient.setQueryData(qk.status, { version: 'unrelated' });
+    };
+    seedCache();
+    mayReadAccount = false;
+    fireEvent.focus(window);
+    await vi.waitFor(() =>
+      expect(queryClient.getQueryData(qk.upstreams)).toBeUndefined(),
+    );
+    expect(queryClient.getQueryData(detail)).toBeUndefined();
+    expect(queryClient.getQueryData(qk.status)).toEqual({
+      version: 'unrelated',
+    });
+    expect(screen.getByText('alice:external')).toBeDefined();
+
+    seedCache();
+    signedOut = true;
+    fireEvent.focus(window);
+    await screen.findByRole('heading', {
+      name: 'External authentication required',
+    });
+    expect(screen.queryByText('alice:external')).toBeNull();
+    expect(queryClient.getQueryData(qk.upstreams)).toBeUndefined();
+    expect(queryClient.getQueryData(detail)).toBeUndefined();
   });
 
   it('tells a disabled person their access is disabled instead of offering a retry', async () => {

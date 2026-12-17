@@ -5,6 +5,7 @@ import {
   fireEvent,
   render,
   screen,
+  waitFor,
   within,
 } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
@@ -25,7 +26,6 @@ import DefaultOverviewPage, {
   ValueTile,
 } from '../designs/default/OverviewPage';
 import type {
-  AggregateResponse,
   DashboardSummaryResponse,
   DashboardUsageResponse,
   PoolHistoryResponse,
@@ -33,6 +33,7 @@ import type {
   Upstream,
   UsageBucket,
 } from '../lib/api';
+import { ApiError } from '../lib/api';
 import { getWindowColor } from '../lib/colors';
 import * as queries from '../lib/queries';
 import { pendingQuery, successQuery } from '../lib/test-utils/hook-results';
@@ -49,7 +50,6 @@ vi.mock('../lib/queries', async () => {
     usePrincipals: vi.fn(),
     useRecentEventsPage: vi.fn(),
     recentEventsPageQueryOptions: vi.fn(),
-    useSubscriptionQuotaAggregate: vi.fn(),
     useSubscriptionQuotaPoolHistory: vi.fn(),
     useSummary: vi.fn(),
     useUsage: vi.fn(),
@@ -207,11 +207,6 @@ vi.mock('@tanstack/react-router', async () => {
 const rechartsMock = vi.hoisted(() => ({
   areaChartRenderCount: 0,
   data: [] as readonly Record<string, unknown>[],
-  /** When set, the Tooltip mock renders its `content` with this hover. */
-  tooltip: null as null | {
-    label: number;
-    payload: readonly Record<string, unknown>[];
-  },
 }));
 
 vi.mock('recharts', () => ({
@@ -268,16 +263,8 @@ vi.mock('recharts', () => ({
   CartesianGrid: () => null,
   ReferenceArea: () => null,
   ReferenceLine: () => null,
-  Tooltip: ({
-    content,
-  }: {
-    content?: (props: Record<string, unknown>) => ReactNode;
-  }) =>
-    rechartsMock.tooltip && content ? (
-      <foreignObject data-testid="pool-quota-tooltip">
-        {content({ active: true, ...rechartsMock.tooltip })}
-      </foreignObject>
-    ) : null,
+  Tooltip: () => null,
+  usePlotArea: () => ({ x: 44, y: 16, width: 550, height: 180 }),
   YAxis: () => null,
 }));
 
@@ -467,8 +454,13 @@ function poolHistoryResponse(
       { window: '7d_fable', value: utilizationPercent + 20 },
     ].map(({ window, value }) => ({
       window,
-      latest: {
+      latest: null,
+      current: {
         snapshot_at_unix_secs: nowUnixSecs - 30,
+        next_reset_unix_secs: nowUnixSecs + 3600,
+        pool_pace_fraction: null,
+        max_staleness_secs: 300,
+        oldest_observed_at_unix_millis: (nowUnixSecs - 30) * 1000,
         utilization: value / 100,
         utilization_percent: value,
         contributing_upstreams: 1,
@@ -486,56 +478,6 @@ function poolHistoryResponse(
   };
 }
 
-function aggregateResponse(
-  nowUnixSecs: number,
-  utilizationPercent: number,
-): AggregateResponse {
-  return {
-    now_unix_secs: nowUnixSecs,
-    window_anchor_unix_secs: nowUnixSecs,
-    max_staleness_secs: 300,
-    upstream_count: 1,
-    caveats: [],
-    windows: ['5h', '7d', '7d_fable'].map((window) => ({
-      window,
-      cc_window_start_unix_secs: nowUnixSecs - 3600,
-      cc_window_reset_unix_secs: nowUnixSecs + 3600,
-      pool_pace_fraction: null,
-      next_reset_unix_secs: nowUnixSecs + 3600,
-      used_tokens: 100,
-      utilization: utilizationPercent / 100,
-      utilization_percent: utilizationPercent,
-      capacity_to_now_tokens_estimate: 500,
-      projected_capacity_tokens_estimate: 1000,
-      remaining_to_now_tokens_estimate: 400,
-      confidence: 'high',
-      contributing_upstreams: 1,
-      stale_upstreams: 0,
-      missing_capacity_upstreams: 0,
-      provider_lots: [
-        {
-          upstream_id: 'upstream-1',
-          upstream_name: 'Upstream One',
-          window,
-          source: 'oauth',
-          state: 'ready',
-          provider_start_unix_secs: nowUnixSecs - 3600,
-          provider_reset_unix_secs: nowUnixSecs + 3600,
-          observed_at_unix_millis: nowUnixSecs * 1000,
-          utilization: utilizationPercent / 100,
-          capacity_estimate_tokens: 1000,
-          used_before_cc_window_tokens: 0,
-          capacity_to_now_tokens_estimate: 500,
-          projected_capacity_tokens_estimate: 1000,
-          confidence: 'high',
-          capacity_ratio: 1,
-        },
-      ],
-      caveats: [],
-    })),
-  };
-}
-
 function mockRequestEventsFeed(
   events: readonly RequestEvent[] = [],
   {
@@ -546,19 +488,22 @@ function mockRequestEventsFeed(
     version?: number;
   } = {},
 ) {
-  vi.mocked(queries.useRecentEventsPage).mockReturnValue({
-    data: {
-      events,
-      observed: true,
-      count: events.length,
-      limit: 500,
-    },
-    isPending: false,
-    isPlaceholderData: false,
-    isFetching: false,
-    error: null,
-    refetch: vi.fn(),
-  } as never);
+  vi.mocked(queries.useRecentEventsPage).mockImplementation(
+    (_filters, pageParam) =>
+      ({
+        data: {
+          events,
+          observed: true,
+          count: events.length,
+          limit: pageParam.limit,
+        },
+        isPending: false,
+        isPlaceholderData: false,
+        isFetching: false,
+        error: null,
+        refetch: vi.fn(),
+      }) as never,
+  );
   vi.mocked(queries.recentEventsPageQueryOptions).mockImplementation(
     (_filters, pageParam) =>
       ({
@@ -609,11 +554,6 @@ function mockPendingOverviewQueries() {
     isPlaceholderData: false,
   } as never);
   vi.mocked(queries.usePrincipalNameMap).mockReturnValue(new Map());
-  vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-    data: undefined,
-    isPending: true,
-    isPlaceholderData: false,
-  } as never);
   vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
     data: undefined,
     isPending: true,
@@ -623,18 +563,6 @@ function mockPendingOverviewQueries() {
 }
 
 function mockResolvedEmptyQuotaQueries() {
-  vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-    data: {
-      now_unix_secs: POOL_HISTORY_NOW,
-      window_anchor_unix_secs: POOL_HISTORY_NOW,
-      max_staleness_secs: 300,
-      upstream_count: 0,
-      windows: [],
-      caveats: [],
-    },
-    isPending: false,
-    isPlaceholderData: false,
-  } as never);
   vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
     data: {
       now_unix_secs: POOL_HISTORY_NOW,
@@ -785,7 +713,6 @@ beforeEach(() => {
   window.localStorage.clear();
   routerMock.search = { range: '24h' };
   rechartsMock.areaChartRenderCount = 0;
-  rechartsMock.tooltip = null;
   observerMock.callback = null;
   // Configured API-key upstreams keep overview tests outside the first-run gate
   // without starting the reconnect summary's OAuth queries.
@@ -1032,16 +959,61 @@ describe('Pool quota aligned readout', () => {
     },
   );
 
-  it('renders only the OpenAI window with quota data', () => {
-    const aggregate = aggregateResponse(POOL_HISTORY_NOW, 60);
-    const history = poolHistoryResponse(POOL_HISTORY_NOW, 18);
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
+  it('renders current Anthropic quota, reset, and pace with empty recorded history', () => {
+    const now = POOL_HISTORY_NOW;
+    vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: {
-        ...aggregate,
-        windows: aggregate.windows.filter((entry) => entry.window === '7d'),
+        now_unix_secs: now,
+        range_secs: 604800,
+        windows: [
+          {
+            window: '5h',
+            latest: null,
+            current: {
+              snapshot_at_unix_secs: now,
+              utilization: 0.52,
+              utilization_percent: 52,
+              stale_upstreams: 1,
+              contributing_upstreams: 1,
+              eligible_upstreams: 2,
+              max_observed_at_unix_millis: now * 1000,
+              max_staleness_secs: 300,
+              pool_pace_fraction: 0.21,
+              next_reset_unix_secs: now + 7200,
+            },
+            series: [],
+          },
+        ],
       },
       isPending: false,
     } as never);
+    render(
+      <ProviderPoolCard
+        compact
+        hasSubscription
+        provider="anthropic"
+        rangeSecs={604800}
+      />,
+    );
+    const [row] = screen.getAllByTestId('pool-quota-legend-slot');
+    expect(row?.getAttribute('aria-label')).toContain(
+      '5-hour window, 52% used, resets in 2h',
+    );
+    expect(
+      row
+        ?.querySelector('[data-slot="pace-marker"]')
+        ?.getAttribute('data-pace-pct'),
+    ).toBe('21');
+    expect(
+      row?.querySelector('[data-slot="warn-hint"]')?.getAttribute('aria-label'),
+    ).toContain("1 account's reading is stale");
+    expect(
+      screen.getByText('No timeline data yet for this range'),
+    ).toBeDefined();
+  });
+
+  it('renders only the OpenAI window with quota data', () => {
+    const history = poolHistoryResponse(POOL_HISTORY_NOW, 18);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: {
         ...history,
@@ -1062,17 +1034,7 @@ describe('Pool quota aligned readout', () => {
   });
 
   it('renders only 5h and 7d when an Anthropic pool has no Fable data', () => {
-    const aggregate = aggregateResponse(POOL_HISTORY_NOW, 60);
     const history = poolHistoryResponse(POOL_HISTORY_NOW, 18);
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: {
-        ...aggregate,
-        windows: aggregate.windows.filter(
-          (entry) => entry.window !== '7d_fable',
-        ),
-      },
-      isPending: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: {
         ...history,
@@ -1098,10 +1060,6 @@ describe('Pool quota aligned readout', () => {
   });
 
   it('renders all three Anthropic windows when Fable data is present', () => {
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregateResponse(POOL_HISTORY_NOW, 60),
-      isPending: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: poolHistoryResponse(POOL_HISTORY_NOW, 18),
       isPending: false,
@@ -1120,10 +1078,6 @@ describe('Pool quota aligned readout', () => {
   });
 
   it('keeps the Anthropic default window rows while loading', () => {
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: undefined,
-      isPending: true,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: undefined,
       isPending: true,
@@ -1161,7 +1115,6 @@ describe('Provider pool observation freshness', () => {
   // Query subscriptions, not parent prop changes, refresh memoized pool cards.
   // Publish immutable snapshots so recovery exercises that same update path.
   const readingListeners = new Set<() => void>();
-  let aggregateReading = successQuery(aggregateResponse(POOL_HISTORY_NOW, 92));
   let historyReading = successQuery(poolHistoryResponse(POOL_HISTORY_NOW, 40));
   const subscribeToReadings = (listener: () => void) => {
     readingListeners.add(listener);
@@ -1179,29 +1132,6 @@ describe('Provider pool observation freshness', () => {
       rangeSecs = 86400,
     }: { age?: number; stale?: number; now?: number; rangeSecs?: number } = {},
   ) {
-    // The live aggregate still has its existing weighting; it must not supply
-    // the provider history's current fresh-only value.
-    const aggregate = aggregateResponse(now, 92);
-    const nextAggregate = successQuery<AggregateResponse>({
-      ...aggregate,
-      windows: aggregate.windows.slice(0, 1).map((entry) => ({
-        ...entry,
-        window,
-        provider_lots: [
-          {
-            ...entry.provider_lots[0],
-            window,
-            state: 'stale',
-            observed_at_unix_millis: (now - 86400) * 1000,
-          },
-          {
-            ...entry.provider_lots[0],
-            window,
-            observed_at_unix_millis: now * 1000,
-          },
-        ],
-      })),
-    });
     const nextHistory = successQuery<
       PoolHistoryResponse & { readonly range_secs: number }
     >({
@@ -1210,8 +1140,11 @@ describe('Provider pool observation freshness', () => {
       windows: [
         {
           window,
-          latest: {
+          latest: null,
+          current: {
             snapshot_at_unix_secs: now,
+            pool_pace_fraction: null,
+            next_reset_unix_secs: null,
             utilization: value == null ? null : value / 100,
             utilization_percent: value,
             contributing_upstreams: value == null ? 0 : 1,
@@ -1231,14 +1164,10 @@ describe('Provider pool observation freshness', () => {
         },
       ],
     });
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockImplementation(() =>
-      useSyncExternalStore(subscribeToReadings, () => aggregateReading),
-    );
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockImplementation(() =>
       useSyncExternalStore(subscribeToReadings, () => historyReading),
     );
     act(() => {
-      aggregateReading = nextAggregate;
       historyReading = nextHistory;
       for (const listener of readingListeners) listener();
     });
@@ -1371,7 +1300,7 @@ describe('Provider pool observation freshness', () => {
             within(card)
               .getByTestId(`pool-quota-area-${window}`)
               .getAttribute('d'),
-          ).toBe('3600:40|3900:|4500:40');
+          ).toBe('3600:40|3899:40|3900:|4500:40|4501:');
 
           mockProviderReading(window, 40, series, {
             now: 7200,
@@ -1381,7 +1310,7 @@ describe('Provider pool observation freshness', () => {
             within(card)
               .getByTestId(`pool-quota-area-${window}`)
               .getAttribute('d'),
-          ).toBe('3600:40|3900:|4500:40|7200:40');
+          ).toBe('3600:40|3899:40|3900:|4500:40|7200:40');
           expect(
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
@@ -1407,7 +1336,7 @@ describe('Provider pool observation freshness', () => {
             within(card)
               .getByTestId(`pool-quota-area-${window}`)
               .getAttribute('d'),
-          ).toBe('3600:40|4500:40');
+          ).toBe('3600:40|4500:40|4501:');
           expect(
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
@@ -1433,7 +1362,7 @@ describe('Provider pool observation freshness', () => {
             within(card)
               .getByTestId(`pool-quota-area-${window}`)
               .getAttribute('d'),
-          ).toBe('900:|3600:40');
+          ).toBe('900:|3600:40|3601:');
           expect(
             card.querySelector('[data-slot="pool-quota-legend-used"]')
               ?.textContent,
@@ -1458,7 +1387,7 @@ describe('Provider pool observation freshness', () => {
             within(card)
               .getByTestId(`pool-quota-area-${window}`)
               .getAttribute('d'),
-          ).toBe('900:|3600:40');
+          ).toBe('900:|3600:40|3601:');
 
           mockProviderReading(
             window,
@@ -1473,7 +1402,7 @@ describe('Provider pool observation freshness', () => {
             within(card)
               .getByTestId(`pool-quota-area-${window}`)
               .getAttribute('d'),
-          ).toBe('3600:40');
+          ).toBe('3600:40|3601:');
 
           mockProviderReading(window, 64, [[0, 40]], {
             now: 4500,
@@ -1488,7 +1417,7 @@ describe('Provider pool observation freshness', () => {
   );
 
   it.each(providers)(
-    'keeps $provider $window current with empty or null history, ignoring historical lots',
+    'keeps $provider $window current with empty or null recorded history',
     ({ provider, window }) => {
       mockProviderReading(window, 23, []);
       const { rerender } = render(
@@ -1525,8 +1454,8 @@ describe('Provider pool observation freshness', () => {
         card.querySelector('[data-slot="pool-quota-legend-used"]')?.textContent,
       ).toBe('23%');
       expect(
-        within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
-      ).toBe(`${POOL_HISTORY_NOW - 60}:`);
+        within(card).getByText('No timeline data yet for this range'),
+      ).toBeDefined();
     },
   );
 
@@ -1557,7 +1486,7 @@ describe('Provider pool observation freshness', () => {
       ).toContain('text-warn-text');
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
-      ).toBe(`${POOL_HISTORY_NOW - 60}:88`);
+      ).toBe(`${POOL_HISTORY_NOW - 60}:88|${POOL_HISTORY_NOW - 59}:`);
     },
   );
 
@@ -1588,7 +1517,9 @@ describe('Provider pool observation freshness', () => {
       expect(card.querySelector('[data-slot="warn-hint"]')).not.toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
-      ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
+      ).toBe(
+        `${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 61}:64|${POOL_HISTORY_NOW - 60}:`,
+      );
 
       mockProviderReading(window, 64, series);
       rerender(
@@ -1605,7 +1536,9 @@ describe('Provider pool observation freshness', () => {
       expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
-      ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
+      ).toBe(
+        `${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 61}:64|${POOL_HISTORY_NOW - 60}:`,
+      );
 
       rerender(
         <ProviderPoolCard
@@ -1619,7 +1552,9 @@ describe('Provider pool observation freshness', () => {
       ).toBe('64%');
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
-      ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
+      ).toBe(
+        `${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 61}:64|${POOL_HISTORY_NOW - 60}:`,
+      );
     },
   );
 
@@ -1671,7 +1606,9 @@ describe('Provider pool observation freshness', () => {
       expect(card.querySelector('[data-slot="warn-hint"]')).not.toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
-      ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
+      ).toBe(
+        `${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 61}:64|${POOL_HISTORY_NOW - 60}:`,
+      );
 
       mockProviderReading(window, 64, series);
       rerender(
@@ -1685,14 +1622,13 @@ describe('Provider pool observation freshness', () => {
       expect(card.querySelector('[data-slot="warn-hint"]')).toBeNull();
       expect(
         within(card).getByTestId(`pool-quota-area-${window}`).getAttribute('d'),
-      ).toBe(`${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 60}:`);
+      ).toBe(
+        `${POOL_HISTORY_NOW - 120}:64|${POOL_HISTORY_NOW - 61}:64|${POOL_HISTORY_NOW - 60}:`,
+      );
     },
   );
 
   it('preserves healthy Anthropic history headline and boundary carry', () => {
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue(
-      successQuery(aggregateResponse(POOL_HISTORY_NOW, 92)),
-    );
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue(
       successQuery(
         poolHistoryResponse(POOL_HISTORY_NOW, 18, POOL_HISTORY_NOW - 60),
@@ -1719,33 +1655,20 @@ describe('Provider pool observation freshness', () => {
 
 describe('Overview pool quota usage', () => {
   it('leads with the pool chart, legend reads used with its reset, captions qualify it', () => {
-    const base = aggregateResponse(POOL_HISTORY_NOW, 60);
     const used: Record<string, number> = { '5h': 12, '7d': 83, '7d_fable': 97 };
-    const aggregate: AggregateResponse = {
-      ...base,
-      windows: base.windows.map((entry) => ({
-        ...entry,
-        utilization_percent: used[entry.window] ?? null,
-        missing_capacity_upstreams: entry.window === '7d' ? 2 : 0,
-        provider_lots: entry.provider_lots.map((lot) => ({
-          ...lot,
-          state: 'stale',
-        })),
-      })),
-    };
     const history = poolHistoryResponse(POOL_HISTORY_NOW, 12);
     history.windows = history.windows.map((entry) => ({
       ...entry,
-      latest: entry.latest
-        ? { ...entry.latest, utilization_percent: used[entry.window] ?? null }
+      current: entry.current
+        ? {
+            ...entry.current,
+            utilization_percent: used[entry.window] ?? null,
+            missing_metadata_upstreams: entry.window === '7d' ? 2 : 0,
+            stale_upstreams: 1,
+          }
         : null,
     }));
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: history,
       isPending: false,
@@ -1810,14 +1733,8 @@ describe('Overview pool quota usage', () => {
     const initialNow = POOL_HISTORY_NOW;
     const refreshedNow = initialNow + 60;
     const snapshot = initialNow - 300;
-    const initialAggregate = aggregateResponse(initialNow, 24);
     const initialHistory = poolHistoryResponse(initialNow, 24, snapshot, 86400);
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: initialAggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: initialHistory,
       isPending: false,
@@ -1831,18 +1748,12 @@ describe('Overview pool quota usage', () => {
     expect(screen.getByTestId('pool-quota-card').textContent).not.toMatch(
       /snapshots ·|→|across upstreams/,
     );
-    const refreshedAggregate = aggregateResponse(refreshedNow, 24);
     const refreshedHistory = poolHistoryResponse(
       refreshedNow,
       24,
       snapshot,
       86400,
     );
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: refreshedAggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: refreshedHistory,
       isPending: false,
@@ -1855,22 +1766,18 @@ describe('Overview pool quota usage', () => {
     );
   });
 
-  it('carries the raw latest utilization at the right edge when the final bucket preserves a higher peak', () => {
+  it('shows a different live utilization without painting it into the recorded series', () => {
     const now = POOL_HISTORY_NOW;
     const bucketStart = now - 120;
     const latestAt = now - 30;
-    const aggregate = aggregateResponse(now, 20);
-    aggregate.windows = aggregate.windows.filter(
-      (entry) => entry.window === '7d_fable',
-    );
     const history = poolHistoryResponse(now, 40, bucketStart, 86400);
     history.windows = history.windows
       .filter((entry) => entry.window === '7d_fable')
       .map((entry) => ({
         ...entry,
-        latest: entry.latest
+        current: entry.current
           ? {
-              ...entry.latest,
+              ...entry.current,
               snapshot_at_unix_secs: latestAt,
               utilization: 0.2,
               utilization_percent: 20,
@@ -1884,11 +1791,6 @@ describe('Overview pool quota usage', () => {
         ],
       }));
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: history,
       isPending: false,
@@ -1899,7 +1801,7 @@ describe('Overview pool quota usage', () => {
 
     expect(
       screen.getByTestId('pool-quota-area-7d_fable').getAttribute('d'),
-    ).toBe(`${bucketStart}:40|${now}:20`);
+    ).toBe(`${bucketStart}:40|${bucketStart + 1}:`);
     expect(
       screen.getByTestId('pool-quota-legend-slot').getAttribute('aria-label'),
     ).toBe('7-day (Fable) window, 20% used, resets in 1h');
@@ -1911,18 +1813,9 @@ describe('Overview pool quota usage', () => {
     const rangeSecs = 3600;
     const rangeStart = now - rangeSecs;
     const snapshot = rangeStart - 300;
-    const aggregate = aggregateResponse(now, 27);
-    aggregate.windows = aggregate.windows.filter(
-      (entry) => entry.window === '5h',
-    );
     const history = poolHistoryResponse(now, 27, snapshot, rangeSecs);
     history.windows = history.windows.filter((entry) => entry.window === '5h');
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: history,
       isPending: false,
@@ -1951,24 +1844,18 @@ describe('Overview pool quota usage', () => {
     const now = POOL_HISTORY_NOW;
     const rangeSecs = 3600;
     const staleSnapshot = now - 7200;
-    const aggregate = aggregateResponse(now, 27);
     const history = poolHistoryResponse(now, 27, now - 3900, rangeSecs);
     history.windows = history.windows.map((entry) => ({
       ...entry,
-      latest: entry.latest
+      current: entry.current
         ? {
-            ...entry.latest,
+            ...entry.current,
             snapshot_at_unix_secs: staleSnapshot,
-            max_observed_at_unix_millis: staleSnapshot * 1000,
+            oldest_observed_at_unix_millis: staleSnapshot * 1000,
           }
         : null,
     }));
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: history,
       isPending: false,
@@ -1986,20 +1873,11 @@ describe('Overview pool quota usage', () => {
       '7d': true,
       '7d_fable': true,
     };
-    const aggregate = aggregateResponse(POOL_HISTORY_NOW, 40);
-    aggregate.windows = aggregate.windows.filter(
-      (entry) => returnedWindows[entry.window] === true,
-    );
     const history = poolHistoryResponse(POOL_HISTORY_NOW, 40);
     history.windows = history.windows.filter(
       (entry) => returnedWindows[entry.window] === true,
     );
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: history,
       isPending: false,
@@ -2023,20 +1901,11 @@ describe('Overview pool quota usage', () => {
 
   it('keeps 5h in a mixed sparse-window pool response', () => {
     const returnedWindows: Record<string, true> = { '5h': true, '7d': true };
-    const aggregate = aggregateResponse(POOL_HISTORY_NOW, 40);
-    aggregate.windows = aggregate.windows.filter(
-      (entry) => returnedWindows[entry.window] === true,
-    );
     const history = poolHistoryResponse(POOL_HISTORY_NOW, 40);
     history.windows = history.windows.filter(
       (entry) => returnedWindows[entry.window] === true,
     );
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: history,
       isPending: false,
@@ -2097,44 +1966,41 @@ describe('Overview pool quota usage', () => {
     }
   });
 
-  it('lists each window once in the hover tooltip, in legend order', () => {
+  it('reads the exact selected minute and lists each window once in legend order', () => {
     mockResolvedKpiQueries();
+    const history = poolHistoryResponse(POOL_HISTORY_NOW, 12);
+    for (const entry of history.windows) {
+      entry.series.push({
+        snapshot_at_unix_secs: POOL_HISTORY_NOW - 86400 + 120,
+        utilization_percent: 90,
+      });
+    }
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
-      data: poolHistoryResponse(POOL_HISTORY_NOW, 12),
+      data: history,
       isPending: false,
       isPlaceholderData: false,
     } as never);
-    // What Recharts hands custom content: an entry for every Area in paint
-    // order, the fill pass (`tooltipType="none"`) included.
-    const values: Record<string, number> = {
-      '7d': 66,
-      '7d_fable': 62,
-      '5h': 14,
-    };
-    rechartsMock.tooltip = {
-      label: POOL_HISTORY_NOW - 60,
-      payload: [
-        ...Object.entries(values).map(([dataKey, value]) => ({
-          dataKey,
-          value,
-          type: 'none',
-        })),
-        ...Object.entries(values).map(([dataKey, value]) => ({
-          dataKey,
-          value,
-        })),
-      ],
-    };
-
     render(<OverviewPage />);
+    const control = screen.getByRole('slider', {
+      name: 'Pool quota history minute',
+    });
+    fireEvent.focus(control);
+    fireEvent.keyDown(control, { key: 'Home' });
+    expect(screen.getByTestId('pool-quota-tooltip').textContent).not.toContain(
+      '% used',
+    );
+    fireEvent.keyDown(control, { key: 'ArrowRight' });
+    expect(screen.getByTestId('pool-quota-tooltip').textContent).toContain(
+      kpiTooltipTimestamp(POOL_HISTORY_NOW - 86400 + 60),
+    );
 
     const rows = within(screen.getByTestId('pool-quota-tooltip')).getAllByText(
       /% used$/,
     );
     expect(rows.map((row) => row.parentElement?.textContent)).toEqual([
-      '5h window14% used',
-      '7d window66% used',
-      '7d (Fable) window62% used',
+      '5h window12% used',
+      '7d window22% used',
+      '7d (Fable) window32% used',
     ]);
   });
 
@@ -2149,15 +2015,7 @@ describe('Overview pool quota usage', () => {
   });
   it('filters the single-provider Overview legend to present windows', () => {
     mockResolvedKpiQueries();
-    const base = aggregateResponse(POOL_HISTORY_NOW, 60);
     const history = poolHistoryResponse(POOL_HISTORY_NOW, 18);
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: {
-        ...base,
-        windows: base.windows.filter((entry) => entry.window !== '7d_fable'),
-      },
-      isPending: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: {
         ...history,
@@ -2490,46 +2348,29 @@ describe('Overview loading geometry', () => {
     expect(screen.getAllByTestId('top-principal-skeleton-row')).toHaveLength(5);
   });
 
-  it.each([
-    ['aggregate', true, false],
-    ['history', false, true],
-  ])(
-    'keeps the pool chart structured while the %s query is pending',
-    (_queryName, aggregatePending, historyPending) => {
-      mockPendingOverviewQueries();
-      vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-        data: aggregatePending ? undefined : { upstream_count: 0, windows: [] },
-        isPending: aggregatePending,
-        isPlaceholderData: false,
-      } as never);
-      vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
-        data: historyPending ? undefined : { windows: [], range_secs: 86400 },
-        isPending: historyPending,
-        isPlaceholderData: false,
-      } as never);
+  it('keeps the pool chart structured while history is pending', () => {
+    mockPendingOverviewQueries();
+    render(<OverviewPage />);
 
-      render(<OverviewPage />);
+    const card = screen.getByTestId('pool-quota-card');
+    expect(card.getAttribute('aria-busy')).toBe('true');
+    // Pending is not "no reading": nothing claims the pool is empty.
+    expect(card.textContent).not.toContain('No reading');
+    expect(card.textContent).not.toContain('No timeline data yet');
+    const legendSlots = card.querySelectorAll(
+      '[data-testid="pool-quota-legend-slot"]',
+    );
+    expect(Array.from(legendSlots, (slot) => slot.textContent?.trim())).toEqual(
+      ['5h', '7d', '7d (Fable)'],
+    );
+    for (const slot of legendSlots) {
+      expect(slot.querySelector('.skeleton')).not.toBeNull();
+    }
 
-      const card = screen.getByTestId('pool-quota-card');
-      expect(card.getAttribute('aria-busy')).toBe('true');
-      // Pending is not "no reading": nothing claims the pool is empty.
-      expect(card.textContent).not.toContain('No reading');
-      expect(card.textContent).not.toContain('No timeline data yet');
-      const legendSlots = card.querySelectorAll(
-        '[data-testid="pool-quota-legend-slot"]',
-      );
-      expect(
-        Array.from(legendSlots, (slot) => slot.textContent?.trim()),
-      ).toEqual(['5h', '7d', '7d (Fable)']);
-      for (const slot of legendSlots) {
-        expect(slot.querySelector('.skeleton')).not.toBeNull();
-      }
-
-      const chartSlot = screen.getByTestId('pool-quota-chart-slot');
-      expect(chartSlot.className).toContain('lg:h-[320px]');
-      expect(chartSlot.querySelector('.skeleton')).not.toBeNull();
-    },
-  );
+    const chartSlot = screen.getByTestId('pool-quota-chart-slot');
+    expect(chartSlot.className).toContain('lg:h-[320px]');
+    expect(chartSlot.querySelector('.skeleton')).not.toBeNull();
+  });
 
   it('keeps the pool chart mounted when pending resolves to legitimate no-data', () => {
     mockPendingOverviewQueries();
@@ -2560,14 +2401,8 @@ describe('Overview loading geometry', () => {
     vi.useFakeTimers();
     vi.setSystemTime(POOL_HISTORY_NOW * 1000);
     try {
-      const initialAggregate = aggregateResponse(POOL_HISTORY_NOW, 20);
       const initialHistory = poolHistoryResponse(POOL_HISTORY_NOW, 20);
       mockResolvedKpiQueries();
-      vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-        data: initialAggregate,
-        isPending: false,
-        isPlaceholderData: false,
-      } as never);
       vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
         data: initialHistory,
         isPending: false,
@@ -2594,11 +2429,6 @@ describe('Overview loading geometry', () => {
       expect(principalRow.textContent).toContain('Principal Alpha');
       expect(principalRow.textContent).toContain('$3.00');
 
-      vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-        data: initialAggregate,
-        isPending: false,
-        isPlaceholderData: true,
-      } as never);
       vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
         data: initialHistory,
         isPending: false,
@@ -2640,11 +2470,6 @@ describe('Overview loading geometry', () => {
           })),
         })),
       };
-      vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-        data: aggregateResponse(POOL_HISTORY_NOW + 60, 55),
-        isPending: false,
-        isPlaceholderData: false,
-      } as never);
       vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
         data: poolHistoryResponse(POOL_HISTORY_NOW + 60, 55),
         isPending: false,
@@ -2672,18 +2497,12 @@ describe('Overview loading geometry', () => {
   });
 
   it('drives every usage query from one range and keeps the pool plot context while 1h expands to 7d', () => {
-    const initialAggregate = aggregateResponse(POOL_HISTORY_NOW, 20);
     const initialHistory = poolHistoryResponse(
       POOL_HISTORY_NOW,
       20,
       POOL_HISTORY_NOW - 1800,
     );
     mockResolvedKpiQueries();
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: initialAggregate,
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: initialHistory,
       isPending: false,
@@ -2697,11 +2516,6 @@ describe('Overview loading geometry', () => {
     expect(chartInstance).not.toBeNull();
     const principalRow = screen.getByTestId('top-principal-row');
 
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: initialAggregate,
-      isPending: false,
-      isPlaceholderData: true,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: initialHistory,
       isPending: false,
@@ -2745,11 +2559,6 @@ describe('Overview loading geometry', () => {
       POOL_HISTORY_NOW - 900,
       3600,
     );
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregateResponse(POOL_HISTORY_NOW + 60, 35),
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: oneHourHistory,
       isPending: false,
@@ -2775,11 +2584,6 @@ describe('Overview loading geometry', () => {
       ]),
     );
 
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregateResponse(POOL_HISTORY_NOW + 60, 35),
-      isPending: false,
-      isPlaceholderData: true,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: oneHourHistory,
       isPending: false,
@@ -2811,11 +2615,6 @@ describe('Overview loading geometry', () => {
       POOL_HISTORY_NOW - 6 * 86400,
       604800,
     );
-    vi.mocked(queries.useSubscriptionQuotaAggregate).mockReturnValue({
-      data: aggregateResponse(POOL_HISTORY_NOW + 120, 55),
-      isPending: false,
-      isPlaceholderData: false,
-    } as never);
     vi.mocked(queries.useSubscriptionQuotaPoolHistory).mockReturnValue({
       data: sevenDayHistory,
       isPending: false,
@@ -2924,11 +2723,15 @@ describe('Overview loading geometry', () => {
     ts: 500 - index,
   }));
 
-  it('mounts only the newest 50 retained requests in the real table', () => {
+  it('requests and mounts only the newest 50 requests in the real table', () => {
     mockResolvedKpiQueries();
-    mockRequestEventsFeed(RETAINED_HISTORY);
+    mockRequestEventsFeed(RETAINED_HISTORY.slice(0, 50));
     render(<OverviewPage />);
 
+    expect(queries.useRecentEventsPage).toHaveBeenCalledWith(
+      expect.anything(),
+      { kind: 'initial', limit: 50 },
+    );
     const table = screen
       .getByLabelText('View request request-500')
       .closest('table');
@@ -2947,12 +2750,36 @@ describe('Overview loading geometry', () => {
     );
   });
 
-  it('scrolls the newest requests up to the retained 500, then trims the oldest for live arrivals', () => {
+  it('fetches 50 requests per scroll up to 500, then trims the oldest for live arrivals', async () => {
     mockResolvedKpiQueries();
     const history = RETAINED_HISTORY;
-    mockRequestEventsFeed(history);
+    mockRequestEventsFeed(history.slice(0, 50));
+    vi.mocked(queries.recentEventsPageQueryOptions).mockImplementation(
+      (filters, pageParam) => {
+        if (pageParam.kind !== 'cursor') throw new Error('Expected a cursor');
+        const start =
+          history.findIndex(
+            (event) => event.request_id === pageParam.event_id,
+          ) + 1;
+        const events = history.slice(start, start + pageParam.limit);
+        return {
+          queryKey: ['events', filters, pageParam],
+          queryFn: async () => ({
+            events,
+            observed: true,
+            count: events.length,
+            limit: pageParam.limit,
+          }),
+        } as never;
+      },
+    );
+    const eventClient = new QueryClient();
     const { rerender } = render(<OverviewPage />, {
-      wrapper: RowOnlyRequestEventsTable,
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={eventClient}>
+          <RowOnlyRequestEventsTable>{children}</RowOnlyRequestEventsTable>
+        </QueryClientProvider>
+      ),
     });
 
     const table = screen
@@ -2978,21 +2805,34 @@ describe('Overview loading geometry', () => {
       screen.queryByRole('navigation', { name: 'Log pagination' }),
     ).toBeNull();
 
-    act(() => intersectSentinel());
-    expect(rowIds()).toEqual(labels(history.slice(0, 100)));
-    for (let pass = 1; pass < 9; pass += 1) {
+    expect(queries.recentEventsPageQueryOptions).not.toHaveBeenCalled();
+    for (let loaded = 50; loaded < 500; loaded += 50) {
       act(() => intersectSentinel());
+      await waitFor(() =>
+        expect(rowIds()).toEqual(labels(history.slice(0, loaded + 50))),
+      );
+      expect(queries.recentEventsPageQueryOptions).toHaveBeenLastCalledWith(
+        expect.anything(),
+        {
+          kind: 'cursor',
+          limit: 50,
+          ts_ms: (501 - loaded) * 1_000,
+          event_id: `request-${501 - loaded}`,
+        },
+      );
     }
-    expect(rowIds()).toEqual(labels(history));
     // At the cap the sentinel never asks the backend for older pages.
     act(() => intersectSentinel());
     expect(rowIds()).toEqual(labels(history));
-    expect(queries.recentEventsPageQueryOptions).not.toHaveBeenCalled();
+    expect(queries.recentEventsPageQueryOptions).toHaveBeenCalledTimes(9);
 
     const liveMap: LiveEventMap = new Map([
       ['live-501', { phase: 'final', event: finalLiveEvent(501) }],
     ]);
-    mockRequestEventsFeed(history, { liveEventsMap: liveMap, version: 1 });
+    mockRequestEventsFeed(history.slice(0, 50), {
+      liveEventsMap: liveMap,
+      version: 1,
+    });
     rerender(<OverviewPage />);
 
     // The cap still holds: the live arrival takes the head and pushes the
@@ -3334,18 +3174,19 @@ describe('Overview OAuth reconnect summary', () => {
     },
   };
 
-  it('warns instead of going silent when the OAuth status check fails', async () => {
+  it('warns instead of going silent when the OAuth inventory refetch fails', async () => {
     mockResolvedKpiQueries();
     vi.mocked(queries.useUpstreams).mockReturnValue({
       data: { upstreams: [oauthUpstream] },
       isPending: false,
+      isError: true,
+      error: new ApiError(500, 'internal', null, 'Inventory unavailable'),
       isPlaceholderData: false,
     } as never);
 
     render(<OverviewPage />);
 
-    // jsdom cannot reach the status endpoint, so the real nudge query errors
-    // and the summary must surface that rather than rendering nothing.
+    // An inventory failure must remain visible even with cached upstream rows.
     expect(await screen.findByText('OAuth status check failed')).toBeDefined();
     expect(
       screen.getByTestId('overview-kpi-tokens-legend').textContent,

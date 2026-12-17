@@ -1,12 +1,20 @@
 import { Link, useNavigate, useSearch } from '@tanstack/react-router';
 import { ArrowDown, ArrowUp, Coins } from 'lucide-react';
-import { memo, type ReactNode, useEffect, useMemo, useState } from 'react';
+import {
+  memo,
+  type PointerEvent,
+  type ReactNode,
+  useEffect,
+  useMemo,
+  useState,
+} from 'react';
+import { createPortal } from 'react-dom';
 import {
   Area,
   AreaChart,
   CartesianGrid,
   ReferenceLine,
-  Tooltip as RTooltip,
+  usePlotArea,
   XAxis,
   YAxis,
 } from 'recharts';
@@ -22,7 +30,6 @@ import {
 import { CostFigure } from '../../components/ui/CostFigure';
 import {
   CHART_AXIS,
-  CHART_CURSOR,
   CHART_GRID,
   SeriesFillGradient,
   SPARKLINE_SECONDARY_DASH,
@@ -80,10 +87,8 @@ import {
   useUpstreamUsageData,
 } from '../../components/upstreams/UpstreamUsageTable';
 import {
-  type AggregateResponse,
   type CreditPoolHistory,
   isPermissionDenied,
-  isXaiQuotaWindow,
   type PoolHistoryWindowResponse,
   type RequestEventKind,
   windowLabel,
@@ -116,7 +121,6 @@ import {
 import {
   usePrincipalNameMap,
   usePrincipals,
-  useSubscriptionQuotaAggregate,
   useSubscriptionQuotaPoolHistory,
   useSummary,
   useUsage,
@@ -140,19 +144,17 @@ import {
   accountsReadingPhrase,
   buildPoolQuotaChartData,
   formatResetIn,
-  freshProviderPoolQuotaChartData,
-  latestPoolQuotaSnapshotUnix,
   missingCapacityUpstreams,
   POOL_QUOTA_WINDOWS,
   type PoolQuotaChartRow,
   type PoolQuotaLatest,
   type PoolQuotaWindow,
+  poolQuotaPointAt,
   poolQuotaResponseLatest,
   poolQuotaWindowsPresent,
   poolWindowPace,
   poolWindowResets,
   poolWindowStaleNotes,
-  visiblePoolQuotaChartData,
 } from '../../routes/-overviewPoolQuota';
 
 type Range = TimePreset;
@@ -199,19 +201,6 @@ const GEMINI_POOL_WINDOW_LABELS = {
   third_party_5h: windowLabel('third_party_5h'),
   third_party_7d: windowLabel('third_party_7d'),
 } as const;
-
-function presentPoolQuotaWindows(
-  defaults: readonly PoolQuotaWindow[],
-  aggregate: AggregateResponse | undefined,
-  history: readonly PoolHistoryWindowResponse[] | undefined,
-  loading: boolean,
-): PoolQuotaWindow[] {
-  if (loading && !defaults.some(isXaiQuotaWindow)) return [...defaults];
-  return poolQuotaWindowsPresent(history, aggregate, defaults, true);
-}
-
-const POOL_HISTORY_WINDOW_QUANTUM_SECS = 1800;
-const POOL_HISTORY_MAX_POINTS_PER_SERIES = 1000;
 
 function fmtMs(n: number | undefined | null): string {
   if (n == null) return '—';
@@ -514,7 +503,8 @@ export function ValueTile({
           <Skeleton className="h-7" />
         ) : hasChart ? (
           <div
-            className="relative h-full w-full"
+            // Keep the pointer on this stable box when polling replaces SVG paths.
+            className="relative h-full w-full [&_*]:pointer-events-none"
             data-testid={`overview-kpi-chart-${chartId}`}
             onMouseLeave={() => onActiveIndexChange?.(null)}
             onMouseMove={handleMove}
@@ -1260,8 +1250,6 @@ type PoolQuotaChartProps = {
   rangeStartUnix: number;
   rangeEndUnix: number;
   latest: PoolQuotaLatest;
-  /** Live provider pools: the current `/pool-history` reading per window. */
-  liveHistory?: readonly PoolHistoryWindowResponse[];
   windows?: readonly PoolQuotaWindow[];
 };
 
@@ -1382,7 +1370,8 @@ export function poolWindowCaveats(
  */
 const PoolQuotaUsage = memo(function PoolQuotaUsage({
   chart,
-  aggregate,
+  liveHistory,
+  reportedWeighting,
   loading,
   windowLabels,
   windows,
@@ -1393,7 +1382,8 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
   provider,
 }: {
   chart: PoolQuotaChartProps;
-  aggregate: AggregateResponse | undefined;
+  liveHistory?: readonly PoolHistoryWindowResponse[];
+  reportedWeighting?: 'plan' | 'equal';
   loading: boolean;
   windowLabels?: Partial<Record<PoolQuotaWindow, string>>;
   windows?: readonly PoolQuotaWindow[];
@@ -1403,20 +1393,13 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
   /** Gemini only: per-upstream `/latest` rows for retained-reading caveats. */
   retention?: PoolRetentionSource;
   creditHistory?: CreditPoolHistory;
-  /** Scoped provider: its weighting applies until `/aggregate` reports one. */
+  /** Scoped provider: its weighting applies until history reports one. */
   provider?: ProviderFamily;
 }) {
   const { effective: timeZone } = useTimezone();
-  const resets = poolWindowResets(aggregate);
-  const paces = poolWindowPace(aggregate);
-  const missingCapacity = missingCapacityUpstreams(aggregate);
-  const serverNow = chart.liveHistory
-    ? chart.rangeEndUnix
-    : (aggregate?.now_unix_secs ?? null);
-  // Anthropic pools are plan-weighted, every other provider's equal-weighted;
-  // the aggregate states it once loaded.
-  const reportedWeighting =
-    aggregate && 'weighting' in aggregate ? aggregate.weighting : undefined;
+  const resets = poolWindowResets(liveHistory);
+  const paces = poolWindowPace(liveHistory);
+  const missingCapacity = missingCapacityUpstreams(liveHistory);
   const weighting =
     reportedWeighting === 'equal' ||
     (reportedWeighting == null &&
@@ -1430,12 +1413,7 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
     ? {}
     : poolWindowCaveats(
         rowWindows,
-        poolWindowStaleNotes(
-          rowWindows,
-          chart.liveHistory
-            ? { kind: 'history', history: chart.liveHistory }
-            : { kind: 'aggregate', aggregate },
-        ),
+        poolWindowStaleNotes(liveHistory),
         retention,
       );
   return (
@@ -1460,7 +1438,7 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
           latest={chart.latest}
           resets={resets}
           paces={paces}
-          nowUnixSecs={serverNow}
+          nowUnixSecs={chart.rangeEndUnix}
           timeZone={timeZone}
           loading={loading}
           windowLabels={windowLabels}
@@ -1489,6 +1467,134 @@ const PoolQuotaUsage = memo(function PoolQuotaUsage({
 });
 
 const POOL_QUOTA_WINDOW_SET = new Set<string>(POOL_QUOTA_WINDOWS);
+const POOL_MINUTE_SECS = 60;
+
+function PoolQuotaHover({
+  host,
+  seriesData,
+  rangeStartUnix,
+  rangeEndUnix,
+  windows,
+  windowLabels,
+}: {
+  host: HTMLDivElement;
+  seriesData: readonly PoolQuotaChartRow[];
+  rangeStartUnix: number;
+  rangeEndUnix: number;
+  windows: readonly PoolQuotaWindow[];
+  windowLabels?: Partial<Record<PoolQuotaWindow, string>>;
+}) {
+  const plot = usePlotArea();
+  const [selected, setSelected] = useState<number | null>(null);
+  const firstMinute = Math.ceil(rangeStartUnix / POOL_MINUTE_SECS);
+  const lastMinute = Math.floor(rangeEndUnix / POOL_MINUTE_SECS);
+  if (!plot || plot.width <= 0 || firstMinute > lastMinute) return null;
+  const minute = Math.max(
+    firstMinute,
+    Math.min(lastMinute, selected ?? lastMinute),
+  );
+  const unix = minute * POOL_MINUTE_SECS;
+  const point = poolQuotaPointAt(seriesData, unix);
+  const offset = (unix - rangeStartUnix) / (rangeEndUnix - rangeStartUnix);
+  const label = fmtChartTooltip(unix);
+  const values = windows.map((window) => {
+    const value = point?.[window];
+    return {
+      window,
+      label: windowLabels?.[window] ?? windowLabel(window),
+      used: value != null ? `${formatQuotaPercent(value)} used` : '—',
+    };
+  });
+  const hoverMinute = (event: PointerEvent<HTMLDivElement>) => {
+    const rect = event.currentTarget.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const ratio = (event.clientX - rect.left) / rect.width;
+    const at = Math.floor(
+      (rangeStartUnix + ratio * (rangeEndUnix - rangeStartUnix)) /
+        POOL_MINUTE_SECS,
+    );
+    setSelected(Math.max(firstMinute, Math.min(lastMinute, at)));
+  };
+  return createPortal(
+    <div
+      aria-label="Pool quota history minute"
+      aria-valuemin={firstMinute}
+      aria-valuemax={lastMinute}
+      aria-valuenow={minute}
+      aria-valuetext={`${label}. ${values.map((entry) => `${entry.label}: ${entry.used}`).join('; ')}`}
+      className="absolute z-20 focus-visible:outline-2 focus-visible:outline-accent"
+      data-slot="pool-history-hover"
+      role="slider"
+      style={{
+        left: plot.x,
+        top: plot.y,
+        width: plot.width,
+        height: plot.height,
+      }}
+      tabIndex={0}
+      onBlur={() => setSelected(null)}
+      onFocus={() => setSelected((value) => value ?? lastMinute)}
+      onKeyDown={(event) => {
+        const next =
+          event.key === 'ArrowLeft' || event.key === 'ArrowDown'
+            ? minute - 1
+            : event.key === 'ArrowRight' || event.key === 'ArrowUp'
+              ? minute + 1
+              : event.key === 'Home'
+                ? firstMinute
+                : event.key === 'End'
+                  ? lastMinute
+                  : null;
+        if (next == null) return;
+        event.preventDefault();
+        setSelected(Math.max(firstMinute, Math.min(lastMinute, next)));
+      }}
+      onPointerLeave={() => setSelected(null)}
+      onPointerDown={hoverMinute}
+      onPointerMove={hoverMinute}
+    >
+      {selected != null ? (
+        <>
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-y-0 border-l border-strong"
+            style={{ left: `${offset * 100}%` }}
+          />
+          <div
+            className="glass-strong pointer-events-none absolute top-2 w-40 rounded-md px-3 py-2 text-caption text-text"
+            data-testid="pool-quota-tooltip"
+            style={
+              offset < 0.5
+                ? { left: `${offset * 100}%` }
+                : { right: `${(1 - offset) * 100}%` }
+            }
+          >
+            <div className="mb-1.5 tabular-nums text-text-muted">{label}</div>
+            {values.map(({ window, label: windowName, used }) => (
+              <div
+                key={window}
+                className="flex items-center justify-between gap-2 py-0.5"
+                data-slot="pool-tooltip-row"
+              >
+                <span
+                  className="inline-flex items-center gap-1.5 text-text-muted"
+                  title={windowLabel(window, { long: true })}
+                >
+                  <WindowChip window={window} />
+                  {windowName} window
+                </span>
+                <span className="shrink-0 font-medium tabular-nums">
+                  {used}
+                </span>
+              </div>
+            ))}
+          </div>
+        </>
+      ) : null}
+    </div>,
+    host,
+  );
+}
 
 export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
   seriesData,
@@ -1505,6 +1611,7 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
   windowLabels?: Partial<Record<PoolQuotaWindow, string>>;
 }) {
   const gradientPrefix = `pool-fill-${useChartId()}`;
+  const [hoverHost, setHoverHost] = useState<HTMLDivElement | null>(null);
   // Back to front: the long windows first, 5h (the fastest mover) on top.
   const windows = requestedWindows
     ? [
@@ -1521,13 +1628,14 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
     ...windows.filter((window) => !POOL_QUOTA_WINDOW_SET.has(window)),
   ];
   return (
-    <div className="absolute inset-0 min-h-0 min-w-0">
+    <div className="absolute inset-0 min-h-0 min-w-0" ref={setHoverHost}>
       {!seriesData.length ? (
         <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center text-body text-text-muted">
           No timeline data yet for this range
         </div>
       ) : null}
       <AreaChart
+        accessibilityLayer={false}
         responsive
         className="size-full"
         data={seriesData}
@@ -1575,64 +1683,23 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
           stroke="none"
           ifOverflow="extendDomain"
         />
-        <RTooltip
-          cursor={CHART_CURSOR}
-          filterNull={false}
-          content={({ active, payload, label }) => {
-            if (!active) return null;
-            const labelUnix = Number(label);
-            const quotaPoint = seriesData.find(
-              (point) => point.unix === labelUnix,
-            );
-            return (
-              <div className="glass-strong min-w-40 rounded-md px-3 py-2 text-caption text-text">
-                <div className="mb-1.5 tabular-nums text-text-muted">
-                  {fmtChartTooltip(labelUnix)}
-                </div>
-                {tooltipWindows.map((window) => {
-                  const alignedValue =
-                    quotaPoint != null && window in quotaPoint
-                      ? quotaPoint[window]
-                      : undefined;
-                  const value =
-                    alignedValue === undefined
-                      ? payload?.find(
-                          (entry) => String(entry.dataKey) === window,
-                        )?.value
-                      : alignedValue;
-                  const shortLabel =
-                    windowLabels?.[window] ?? windowLabel(window);
-                  return (
-                    <div
-                      key={window}
-                      className="flex items-center justify-between gap-3 py-0.5"
-                      data-slot="pool-tooltip-row"
-                    >
-                      <span
-                        className="inline-flex items-center gap-1.5 text-text-muted"
-                        title={windowLabel(window, { long: true })}
-                      >
-                        <WindowChip window={window} />
-                        {shortLabel} window
-                      </span>
-                      <span className="font-medium tabular-nums">
-                        {typeof value === 'number'
-                          ? `${formatQuotaPercent(value)} used`
-                          : '—'}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          }}
-        />
+        {hoverHost && seriesData.length > 0 ? (
+          <PoolQuotaHover
+            key={rangeEndUnix - rangeStartUnix}
+            host={hoverHost}
+            seriesData={seriesData}
+            rangeStartUnix={rangeStartUnix}
+            rangeEndUnix={rangeEndUnix}
+            windows={tooltipWindows}
+            windowLabels={windowLabels}
+          />
+        ) : null}
         {windows.map((window) => (
           <Area
             key={`fill-${window}`}
             data={seriesData}
             yAxisId="quota"
-            type="monotone"
+            type="stepAfter"
             dataKey={window}
             stroke="none"
             fill={`url(#${gradientPrefix}-${window})`}
@@ -1648,7 +1715,7 @@ export const PoolQuotaThemedChart = memo(function PoolQuotaThemedChart({
             key={`stroke-${window}`}
             data={seriesData}
             yAxisId="quota"
-            type="monotone"
+            type="stepAfter"
             dataKey={window}
             stroke={getWindowColor(window).stroke}
             strokeWidth={POOL_STROKE_WIDTH}
@@ -1942,7 +2009,7 @@ export function ProviderOverviewPage({
     filters: overviewEventFilters(scopedProvider),
     providers: scopedProvider ? [scopedProvider] : undefined,
     mode: 'infinite',
-    initialHistoryLimit: 500,
+    initialHistoryLimit: 50,
     pageSize: 50,
     maxRetained: 500,
     live: true,
@@ -1966,25 +2033,15 @@ export function ProviderOverviewPage({
           ? XAI_QUOTA_WINDOWS
           : OPENAI_POOL_CHART_WINDOWS;
 
-  const quotaAggregate = useSubscriptionQuotaAggregate({
-    windows: poolWindows,
-    provider: scopedProvider,
-    source: 'merged',
-    enabled: showPoolQuota,
-  });
-
   const seriesRangeSecs = RANGE_SECONDS[range];
   const quotaPoolHistory = useSubscriptionQuotaPoolHistory({
     windows: poolWindows,
     provider: scopedProvider,
     rangeSecs: seriesRangeSecs,
-    windowQuantumSecs: POOL_HISTORY_WINDOW_QUANTUM_SECS,
-    maxPointsPerSeries: POOL_HISTORY_MAX_POINTS_PER_SERIES,
+    projection: 'overview',
     enabled: showPoolQuota,
   });
-  const quotaLoading =
-    (quotaAggregate.data === undefined && quotaAggregate.isPending) ||
-    (quotaPoolHistory.data === undefined && quotaPoolHistory.isPending);
+  const quotaLoading = quotaPoolHistory.isPending;
 
   // KPI Data
   const totals = summary.data?.totals;
@@ -2142,37 +2199,24 @@ export function ProviderOverviewPage({
   const displayedPoolHistoryRangeSecs =
     quotaPoolHistory.data?.range_secs ?? seriesRangeSecs;
   const normalizedPoolHistoryWindows = quotaPoolHistory.data?.windows;
-  const normalizedPoolAggregate = quotaAggregate.data;
-  const liveProviderHistory =
-    scopedProvider === 'openai' ||
-    scopedProvider === 'gemini' ||
-    scopedProvider === 'xai';
   const visiblePoolWindows = useMemo(
     () =>
-      presentPoolQuotaWindows(
-        poolChartWindows,
-        normalizedPoolAggregate,
+      poolQuotaWindowsPresent(
         normalizedPoolHistoryWindows,
+        poolChartWindows,
         quotaLoading,
       ),
-    [
-      normalizedPoolAggregate,
-      normalizedPoolHistoryWindows,
-      poolChartWindows,
-      quotaLoading,
-    ],
+    [normalizedPoolHistoryWindows, poolChartWindows, quotaLoading],
   );
   const poolPlaceholders = useMemo(
     () =>
       poolGroupPlaceholders(
         poolChartWindows,
         visiblePoolWindows,
-        normalizedPoolAggregate,
         normalizedPoolHistoryWindows,
         quotaLoading,
       ),
     [
-      normalizedPoolAggregate,
       normalizedPoolHistoryWindows,
       poolChartWindows,
       quotaLoading,
@@ -2205,53 +2249,23 @@ export function ProviderOverviewPage({
       poolUpstreamUsage.quotaError,
     ],
   );
-  const chartData = useMemo(
-    () => buildPoolQuotaChartData(normalizedPoolHistoryWindows),
-    [normalizedPoolHistoryWindows],
-  );
-  const latestPoolQuotaSnapshotUnixSecs = useMemo(
-    () => latestPoolQuotaSnapshotUnix(normalizedPoolHistoryWindows),
-    [normalizedPoolHistoryWindows],
-  );
   const visibleChartData = useMemo(
     () =>
-      (liveProviderHistory
-        ? freshProviderPoolQuotaChartData(
-            chartData,
-            poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
-            poolHistoryNowUnixSecs,
-            normalizedPoolHistoryWindows,
-          )
-        : visiblePoolQuotaChartData(
-            chartData,
-            poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
-            poolHistoryNowUnixSecs,
-            latestPoolQuotaSnapshotUnixSecs,
-            normalizedPoolHistoryWindows,
-          )
-      ).map((row) => {
-        const sparseRow: PoolQuotaChartRow = { unix: row.unix };
-        for (const window of visiblePoolWindows) {
-          if (window in row) sparseRow[window] = row[window];
-        }
-        return sparseRow;
+      buildPoolQuotaChartData(normalizedPoolHistoryWindows, {
+        windows: visiblePoolWindows,
+        rangeStartUnix: poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
+        rangeEndUnix: poolHistoryNowUnixSecs,
       }),
     [
-      chartData,
       displayedPoolHistoryRangeSecs,
-      latestPoolQuotaSnapshotUnixSecs,
-      liveProviderHistory,
       normalizedPoolHistoryWindows,
       poolHistoryNowUnixSecs,
       visiblePoolWindows,
     ],
   );
   const chartLatest = useMemo(
-    () =>
-      poolQuotaResponseLatest(normalizedPoolHistoryWindows, visibleChartData, {
-        requireVisibleHistory: !liveProviderHistory,
-      }),
-    [liveProviderHistory, normalizedPoolHistoryWindows, visibleChartData],
+    () => poolQuotaResponseLatest(normalizedPoolHistoryWindows),
+    [normalizedPoolHistoryWindows],
   );
   const poolQuotaChart = useMemo<PoolQuotaChartProps>(
     () => ({
@@ -2259,15 +2273,10 @@ export function ProviderOverviewPage({
       rangeStartUnix: poolHistoryNowUnixSecs - displayedPoolHistoryRangeSecs,
       rangeEndUnix: poolHistoryNowUnixSecs,
       latest: chartLatest,
-      liveHistory: liveProviderHistory
-        ? normalizedPoolHistoryWindows
-        : undefined,
     }),
     [
       chartLatest,
       displayedPoolHistoryRangeSecs,
-      liveProviderHistory,
-      normalizedPoolHistoryWindows,
       poolHistoryNowUnixSecs,
       visibleChartData,
     ],
@@ -2406,14 +2415,24 @@ export function ProviderOverviewPage({
               />
             </header>
             <div className="md:divide-y md:divide-subtle">
-              {isPermissionDenied(quotaAggregate.error) ? (
+              {showPoolQuota && isPermissionDenied(quotaPoolHistory.error) ? (
                 <UsageBlock title="Pool quota usage">
                   <PermissionState headingLevel={3} />
                 </UsageBlock>
+              ) : showPoolQuota && quotaPoolHistory.isError ? (
+                <UsageBlock title="Pool quota usage">
+                  <p
+                    className="py-8 text-body-sm text-danger-text"
+                    role="alert"
+                  >
+                    Quota data could not be loaded. Refresh to try again.
+                  </p>
+                </UsageBlock>
               ) : showPoolQuota ? (
                 <PoolQuotaUsage
-                  aggregate={normalizedPoolAggregate}
                   chart={poolQuotaChart}
+                  liveHistory={normalizedPoolHistoryWindows}
+                  reportedWeighting={quotaPoolHistory.data?.weighting}
                   loading={quotaLoading}
                   windowLabels={poolWindowLabels}
                   windows={visiblePoolWindows}

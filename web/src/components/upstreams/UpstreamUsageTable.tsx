@@ -301,7 +301,7 @@ export function useUpstreamUsageData(
     provider === undefined ? undefined : { providers: [provider] },
     'totals',
   );
-  const { nudges } = useOAuthReconnectNudges(upstreams);
+  const { nudges } = useOAuthReconnectNudges(upstreams, upstreamsQ.error);
   const claimingIds = useMutationState({
     filters: {
       mutationKey: LIMIT_RESET_CLAIM_MUTATION_KEY,

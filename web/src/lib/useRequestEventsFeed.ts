@@ -435,8 +435,9 @@ export function useRequestEventsFeed(
   // Connect the tail only once the history it merges with has answered, and
   // resume it from that history's watermark: every event committed after the
   // history snapshot is replayed, so none fall between the two.
-  const historySettled = recent.data !== undefined || recent.isError;
-  const historyWatermark = recent.data?.cursor;
+  const historyPage = recent.isPlaceholderData ? undefined : recent.data;
+  const historySettled = historyPage !== undefined || recent.isError;
+  const historyWatermark = historyPage?.cursor;
   const live = useLiveEventStream(liveFilters, {
     enabled: liveEnabled && historySettled && !isPermissionDenied(recent.error),
     seedCursor:
@@ -505,13 +506,13 @@ export function useRequestEventsFeed(
     : visibleCount;
 
   useEffect(() => {
-    if (recent.data === undefined || recent.isPlaceholderData) return;
-    const events = recent.data.events;
+    if (historyPage === undefined) return;
+    const events = historyPage.events;
     setHistoryEvents((current) =>
       mergeHistoryEvents(current, events, maxRetained),
     );
-    if (events.length < recent.data.limit) setHistoryExhausted(true);
-  }, [recent.data, recent.isPlaceholderData, maxRetained]);
+    if (events.length < historyPage.limit) setHistoryExhausted(true);
+  }, [historyPage, maxRetained]);
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: The SSE reducer mutates eventsMap in place; version is its content revision.
   const rangedLiveEvents = useMemo(
@@ -555,6 +556,10 @@ export function useRequestEventsFeed(
     historyTailCursor !== undefined &&
     activeHistoryEvents.length < maxRetained;
   const retainedBeyondWindow = filteredRows.length > renderLimit;
+  const nextRenderLimit = Math.min(renderLimit + pageSize, maxRetained);
+  const canRevealNextWindow =
+    retainedBeyondWindow &&
+    (!canFetchOlder || filteredRows.length >= nextRenderLimit);
   const infiniteHasMore =
     infinite &&
     renderLimit < maxRetained &&
@@ -562,8 +567,8 @@ export function useRequestEventsFeed(
 
   const loadOlder = useCallback(async () => {
     if (!infinite || loadInFlightRef.current) return;
-    if (retainedBeyondWindow) {
-      setVisibleCount((current) => Math.min(current + pageSize, maxRetained));
+    if (canRevealNextWindow) {
+      setVisibleCount(nextRenderLimit);
       return;
     }
     if (
@@ -596,8 +601,8 @@ export function useRequestEventsFeed(
         mergeHistoryEvents(current, older.events, maxRetained),
       );
       if (older.events.length < limit) setHistoryExhausted(true);
-      if (older.events.length > 0) {
-        setVisibleCount((current) => Math.min(current + pageSize, maxRetained));
+      if (older.events.length > 0 || retainedBeyondWindow) {
+        setVisibleCount(nextRenderLimit);
       }
     } catch (error) {
       if (requestGeneration === requestGenerationRef.current) {
@@ -614,12 +619,13 @@ export function useRequestEventsFeed(
   }, [
     activeHistoryEvents.length,
     canFetchOlder,
+    canRevealNextWindow,
     historyFilters,
     historyTailEventId,
     historyTailTs,
     infinite,
     maxRetained,
-    pageSize,
+    nextRenderLimit,
     queryClient,
     retainedBeyondWindow,
   ]);
@@ -857,7 +863,7 @@ export function useRequestEventsFeed(
     rows,
     filteredRows,
     pageRows,
-    firstPageEvents: recent.data?.events,
+    firstPageEvents: historyPage?.events,
     historyFilters,
     loading:
       historyFilters.providers !== '' &&

@@ -177,7 +177,7 @@ type UsageFixtureResponse = {
 
 type OverviewFixtureOptions = {
   holdFirstUsage?: boolean;
-  usageResponse: (requestNumber: number) => UsageFixtureResponse;
+  usageResponse: () => UsageFixtureResponse;
 };
 
 type OverviewFixtures = {
@@ -199,6 +199,18 @@ async function installOverviewFixtures(
 
   await page.addInitScript(() => {
     window.localStorage.setItem('cc-lb-admin-token', 'mock-token');
+  });
+
+  page.on('response', (response) => {
+    const url = new URL(response.url());
+    if (
+      url.pathname === '/admin/v1/dashboard/usage' &&
+      url.searchParams.get('group_by') === 'principal' &&
+      url.searchParams.get('providers') === 'anthropic'
+    ) {
+      usageUrls.push(response.url());
+      usageRequestTimes.push(Date.now());
+    }
   });
 
   await page.route('**/admin/**', async (route) => {
@@ -315,27 +327,14 @@ async function installOverviewFixtures(
           series: [],
         });
       }
-      usageUrls.push(request.url());
-      usageRequestTimes.push(Date.now());
-      const requestNumber = usageUrls.length;
-      if (options.holdFirstUsage && requestNumber === 1) {
+      if (options.holdFirstUsage) {
         await firstUsageGate;
       }
-      const response = options.usageResponse(requestNumber);
+      const response = options.usageResponse();
       return json(response.status, response.body);
     }
     if (pathname === '/admin/v1/events/recent') {
       return json(200, { events: [], observed: true, count: 0, limit: 200 });
-    }
-    if (pathname === '/admin/v1/subscription-quotas/aggregate') {
-      return json(200, {
-        now_unix_secs: BUCKET_START + 3_600,
-        window_anchor_unix_secs: BUCKET_START,
-        max_staleness_secs: 300,
-        upstream_count: 0,
-        windows: [],
-        caveats: [],
-      });
     }
     if (pathname === '/admin/v1/subscription-quotas/pool-history') {
       return json(200, {
@@ -427,16 +426,13 @@ test('renders and refreshes principal total and component costs without reloadin
 }) => {
   test.setTimeout(45_000);
   const { adminResponseErrors, pageErrors } = trackBrowserErrors(page);
+  let principalUsage = firstPrincipalUsage;
   const fixtures = await installOverviewFixtures(page, {
     holdFirstUsage: true,
-    usageResponse: (requestNumber) => ({
-      status: 200,
-      body:
-        requestNumber === 1 ? firstPrincipalUsage : refreshedPrincipalUsage,
-    }),
+    usageResponse: () => ({ status: 200, body: principalUsage }),
   });
 
-  await page.goto('/');
+  await page.goto('/providers/anthropic?range=7d');
   await expect(page.getByText('Top principals', { exact: true })).toBeVisible();
 
   // Hold the first usage response long enough to prove the card keeps its
@@ -446,7 +442,7 @@ test('renders and refreshes principal total and component costs without reloadin
   await expect(
     page.getByText('No usage in the last 7d', { exact: true }),
   ).toHaveCount(0);
-  await expect.poll(() => fixtures.usageUrls().length).toBe(1);
+  expect(fixtures.usageUrls()).toHaveLength(0);
   fixtures.releaseFirstUsage();
 
   const row = page.getByTestId('top-principal-row');
@@ -475,6 +471,7 @@ test('renders and refreshes principal total and component costs without reloadin
       .principalTotalsRefreshProbe = 'alive';
   });
   const fetchCountBeforePoll = fixtures.usageUrls().length;
+  principalUsage = refreshedPrincipalUsage;
 
   await expect
     .poll(() => fixtures.usageUrls().length, {
@@ -524,7 +521,7 @@ test('renders the Top principals empty state for an empty totals response', asyn
     usageResponse: () => ({ status: 200, body: emptyPrincipalUsage }),
   });
 
-  await page.goto('/');
+  await page.goto('/providers/anthropic?range=7d');
   await expect(page.getByText('Top principals', { exact: true })).toBeVisible();
   await expect(
     page.getByText('No usage in the last 7d', { exact: true }),
@@ -542,9 +539,10 @@ test('recovers the Top principals totals after an initial usage error', async ({
 }) => {
   test.setTimeout(45_000);
   const { adminResponseErrors, pageErrors } = trackBrowserErrors(page);
+  let failUsage = true;
   const fixtures = await installOverviewFixtures(page, {
-    usageResponse: (requestNumber) =>
-      requestNumber <= 2
+    usageResponse: () =>
+      failUsage
         ? {
             status: 500,
             body: { message: 'Principal totals unavailable' },
@@ -552,7 +550,7 @@ test('recovers the Top principals totals after an initial usage error', async ({
         : { status: 200, body: refreshedPrincipalUsage },
   });
 
-  await page.goto('/');
+  await page.goto('/providers/anthropic?range=7d');
   await expect(page.getByText('Top principals', { exact: true })).toBeVisible();
 
   // The query client retries once. Both failed HTTP attempts must settle into
@@ -568,6 +566,7 @@ test('recovers the Top principals totals after an initial usage error', async ({
     '500 /admin/v1/dashboard/usage',
   ]);
   expect(fixtures.usageUrls()).toHaveLength(2);
+  failUsage = false;
 
   await page.evaluate(() => {
     (window as Window & { principalTotalsErrorRecoveryProbe?: string })

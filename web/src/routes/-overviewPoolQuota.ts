@@ -1,9 +1,4 @@
-import {
-  type AggregateResponse,
-  isXaiQuotaWindow,
-  type PoolHistoryWindowResponse,
-  XAI_QUOTA_WINDOWS,
-} from '../lib/api';
+import { isXaiQuotaWindow, type PoolHistoryWindowResponse } from '../lib/api';
 
 export const POOL_QUOTA_WINDOWS = ['5h', '7d', '7d_fable'] as const;
 /** Window keys used by the pool quota chart and readout. */
@@ -22,90 +17,30 @@ export type PoolQuotaLatest = Record<PoolQuotaWindow, number | null>;
  */
 export function poolQuotaWindowsPresent(
   history: readonly PoolHistoryWindowResponse[] | undefined,
-  aggregate?: AggregateResponse,
-  defaults: readonly PoolQuotaWindow[] = POOL_QUOTA_WINDOWS,
-  requireData = false,
+  defaults: readonly PoolQuotaWindow[],
+  loading: boolean,
 ): PoolQuotaWindow[] {
-  const returned = new Set<string>();
-  for (const entry of history ?? []) returned.add(entry.window);
-  for (const entry of aggregate?.windows ?? []) returned.add(entry.window);
+  if (loading && !defaults.some(isXaiQuotaWindow)) return [...defaults];
   return defaults.filter((window) => {
-    const historyWindow = history?.find(
-      (candidate) => candidate.window === window,
-    );
-    const xai = isXaiQuotaWindow(window);
-    const latest = historyWindow?.latest;
-    // Live provider history knows current eligibility; aggregate lots may
-    // include an older, now superseded provider window.
-    if (!xai && latest?.max_staleness_secs != null) {
-      return latest.eligible_upstreams > 0;
-    }
-    const aggregateWindow = aggregate?.windows.find(
-      (candidate) => candidate.window === window,
-    );
-    if (xai) {
-      if (
-        latest?.max_staleness_secs != null &&
-        latest.eligible_upstreams === 0
-      ) {
-        return false;
-      }
+    const entry = history?.find((candidate) => candidate.window === window);
+    const current = entry?.current;
+    if (current?.eligible_upstreams === 0) return false;
+    if (isXaiQuotaWindow(window)) {
       return (
-        (latest?.utilization_percent != null &&
-          Number.isFinite(latest.utilization_percent)) ||
-        (aggregateWindow?.utilization_percent != null &&
-          Number.isFinite(aggregateWindow.utilization_percent)) ||
-        ((latest == null || latest.stale_upstreams > 0) &&
-          historyWindow?.series.some(
-            (point) =>
-              point.utilization_percent != null &&
-              Number.isFinite(point.utilization_percent),
+        Number.isFinite(current?.utilization_percent) ||
+        ((current == null || current.stale_upstreams > 0) &&
+          entry?.series.some((point) =>
+            Number.isFinite(point.utilization_percent),
           ) === true)
       );
     }
-    const providerLots = aggregateWindow?.provider_lots ?? [];
-    if (
-      providerLots.length > 0 &&
-      providerLots.every((lot) => lot.state === 'absent')
-    ) {
-      return false;
-    }
-    if (!requireData) return returned.has(window);
     return (
-      aggregateWindow?.utilization_percent != null ||
-      (historyWindow?.latest?.eligible_upstreams ?? 0) > 0 ||
-      (aggregateWindow?.next_reset_unix_secs ?? 0) > 0 ||
-      (historyWindow?.series.length ?? 0) > 0
+      (current?.eligible_upstreams ?? 0) > 0 ||
+      Number.isFinite(current?.utilization_percent) ||
+      (current?.next_reset_unix_secs ?? 0) > 0 ||
+      (entry?.series.length ?? 0) > 0
     );
   });
-}
-
-function windowKeys(
-  windows: readonly Pick<PoolHistoryWindowResponse, 'window'>[] | undefined,
-): string[] {
-  const keys: string[] = [];
-  for (const entry of windows ?? []) {
-    if (entry.window === 'unified') continue;
-    if (!keys.includes(entry.window)) keys.push(entry.window);
-  }
-  return keys.length > 0 ? keys : [...POOL_QUOTA_WINDOWS];
-}
-
-const POOL_AGGREGATE_WINDOWS = new Set([
-  ...POOL_QUOTA_WINDOWS,
-  'gemini_5h',
-  'gemini_7d',
-  'third_party_5h',
-  'third_party_7d',
-  ...XAI_QUOTA_WINDOWS,
-]);
-
-function aggregateWindowKeys(
-  windows: readonly Pick<PoolHistoryWindowResponse, 'window'>[] | undefined,
-): string[] {
-  return windowKeys(windows).filter((window) =>
-    POOL_AGGREGATE_WINDOWS.has(window),
-  );
 }
 
 function clampPoolQuotaPercent(used: number | null | undefined): number | null {
@@ -114,277 +49,127 @@ function clampPoolQuotaPercent(used: number | null | undefined): number | null {
     : null;
 }
 
-/**
- * Pool history as used percent: each bucket plots the pool utilization,
- * clamped to 0-100 so an over-limit reading pins to the top of the plot
- * instead of leaving it. Rows stay sparse: a window absent from the response
- * never becomes a null-valued chart series.
- */
-export function buildPoolQuotaChartData(
-  windows: readonly PoolHistoryWindowResponse[] | undefined,
-): PoolQuotaChartRow[] {
-  const keys = windowKeys(windows);
-  const buckets = new Map<number, PoolQuotaChartRow>();
-  for (const window of keys) {
-    const series =
-      windows?.find((entry) => entry.window === window)?.series ?? [];
-    for (const point of series) {
-      let row = buckets.get(point.snapshot_at_unix_secs);
-      if (!row) {
-        row = { unix: point.snapshot_at_unix_secs };
-        for (const key of keys) row[key] = null;
-        buckets.set(point.snapshot_at_unix_secs, row);
-      }
-      row[window] = clampPoolQuotaPercent(point.utilization_percent);
-      buckets.set(point.snapshot_at_unix_secs, row);
-    }
-  }
-  return Array.from(buckets.values()).sort(
-    (left, right) => left.unix - right.unix,
-  );
-}
-
-/**
- * Maximum idle gap across which a pool snapshot may be step-held to the range
- * boundary: the backend's 3,600s unchanged-utilization heartbeat plus 300s of
- * cron/poll/bucket slack. Beyond this age, snapshot collection was interrupted
- * and the chart must not fabricate a live flat line across the outage.
- */
+/** One unchanged-reading heartbeat plus 300 seconds of scheduling slack. */
 export const POOL_QUOTA_HEARTBEAT_CARRY_SECS = 3_600 + 300;
 
 /**
- * Clip persisted history without substituting current readings or extending
- * the tail. A bounded predecessor anchors the left edge only when the next
- * persisted point confirms collection continued within one heartbeat.
- * Snapshot counts disable anchoring so a clipped point is not counted twice.
+ * Build step geometry from recorded values only. Each window advances on its
+ * own clock. Extra vertices clip the geometry and break the line; they are
+ * not observations, and never use the current readout as a sample.
  */
-export function recordedPoolQuotaChartData(
-  rows: readonly PoolQuotaChartRow[],
-  rangeStartUnix: number,
-  rangeEndUnix: number,
-  { anchorPredecessor = true }: { anchorPredecessor?: boolean } = {},
+export function buildPoolQuotaChartData(
+  history: readonly PoolHistoryWindowResponse[] | undefined,
+  {
+    windows,
+    rangeStartUnix: start,
+    rangeEndUnix: end,
+  }: {
+    windows: readonly PoolQuotaWindow[];
+    rangeStartUnix: number;
+    rangeEndUnix: number;
+  },
 ): PoolQuotaChartRow[] {
-  if (rangeStartUnix > rangeEndUnix) return [];
+  if (start > end) return [];
+  const points = new Map<number, PoolQuotaChartRow>();
+  const put = (unix: number, window: PoolQuotaWindow, value: number | null) => {
+    const row = points.get(unix);
+    if (row) row[window] = value;
+    else points.set(unix, { unix, [window]: value });
+  };
+  let hasValue = false;
+  for (const window of windows) {
+    const entry = history?.find((candidate) => candidate.window === window);
+    if (!entry) continue;
+    for (const [index, point] of entry.series.entries()) {
+      const unix = point.snapshot_at_unix_secs;
+      const value = clampPoolQuotaPercent(point.utilization_percent);
+      if (unix > end) break;
+      const next = entry.series[index + 1];
+      const nextUnix = next?.snapshot_at_unix_secs ?? Number.POSITIVE_INFINITY;
+      const carryEnd = unix + POOL_QUOTA_HEARTBEAT_CARRY_SECS;
+      const continues = nextUnix <= carryEnd;
+      const carriesToEnd =
+        !next && canCarryToNow(entry, unix, end, point.utilization_percent);
+      if (unix < start && ((!continues && !carriesToEnd) || nextUnix <= start))
+        continue;
+      put(Math.max(unix, start), window, value);
+      if (value == null) continue;
+      hasValue = true;
 
-  let predecessor: PoolQuotaChartRow | undefined;
-  const visible: PoolQuotaChartRow[] = [];
-  for (const row of rows) {
-    if (row.unix < rangeStartUnix) {
-      predecessor = row;
-    } else if (row.unix <= rangeEndUnix) {
-      visible.push(row);
-    }
-  }
-
-  const first = visible[0];
-  if (
-    anchorPredecessor &&
-    predecessor &&
-    first &&
-    first.unix > rangeStartUnix &&
-    first.unix - predecessor.unix <= POOL_QUOTA_HEARTBEAT_CARRY_SECS
-  ) {
-    visible.unshift({ ...predecessor, unix: rangeStartUnix });
-  }
-  return visible;
-}
-
-/**
- * Hold an unchanged provider reading to the response clock only while its
- * recorded tail and actual member observations are fresh. Synthetic points
- * preserve recorded values and never replace null history after recovery.
- */
-export function freshProviderPoolQuotaChartData(
-  rows: readonly PoolQuotaChartRow[],
-  rangeStartUnix: number,
-  rangeEndUnix: number,
-  windows: readonly PoolHistoryWindowResponse[] | undefined,
-): PoolQuotaChartRow[] {
-  const visible = recordedPoolQuotaChartData(
-    rows,
-    rangeStartUnix,
-    rangeEndUnix,
-  );
-  const last = visible.at(-1);
-  if (!last || last.unix >= rangeEndUnix) return visible;
-
-  const tail: PoolQuotaChartRow = { unix: rangeEndUnix };
-  for (const key of Object.keys(last)) {
-    if (key === 'unix') continue;
-    tail[key] = null;
-    const entry = windows?.find((window) => window.window === key);
-    const recorded = entry?.series.find(
-      (point) => point.snapshot_at_unix_secs === last.unix,
-    );
-    const current = entry?.latest;
-    const observed = current?.oldest_observed_at_unix_millis;
-    const maxAge = current?.max_staleness_secs;
-    const used = current?.utilization_percent;
-    if (
-      last[key] != null &&
-      recorded?.utilization_percent != null &&
-      Number.isFinite(recorded.utilization_percent) &&
-      rangeEndUnix - recorded.snapshot_at_unix_secs <=
-        POOL_QUOTA_HEARTBEAT_CARRY_SECS &&
-      observed != null &&
-      Number.isFinite(observed) &&
-      maxAge != null &&
-      Number.isFinite(maxAge) &&
-      maxAge >= 0 &&
-      observed <= rangeEndUnix * 1000 &&
-      rangeEndUnix - observed / 1000 <= maxAge &&
-      current?.stale_upstreams === 0 &&
-      used != null &&
-      Number.isFinite(used) &&
-      Math.abs(used / 100 - recorded.utilization_percent / 100) < 0.001
-    ) {
-      tail[key] = last[key];
-    }
-  }
-  if (hasPoolQuotaValue(tail)) visible.push(tail);
-  return visible;
-}
-
-function hasPoolQuotaValue(row: PoolQuotaChartRow): boolean {
-  return Object.entries(row).some(
-    ([key, value]) =>
-      key !== 'unix' && typeof value === 'number' && Number.isFinite(value),
-  );
-}
-export function latestPoolQuotaSnapshotUnix(
-  windows: readonly PoolHistoryWindowResponse[] | undefined,
-): number | null {
-  let latestUnix: number | null = null;
-  for (const entry of windows ?? []) {
-    const ts = entry.latest?.snapshot_at_unix_secs;
-    if (typeof ts === 'number' && Number.isFinite(ts)) {
-      latestUnix = latestUnix === null ? ts : Math.max(latestUnix, ts);
-    }
-  }
-  return latestUnix;
-}
-
-function buildCarriedPoolQuotaRow(
-  baseRow: PoolQuotaChartRow,
-  targetUnix: number,
-  rangeEndUnix: number,
-  windows?: readonly PoolHistoryWindowResponse[],
-): PoolQuotaChartRow {
-  if (!windows) {
-    return { ...baseRow, unix: targetUnix };
-  }
-  const carried: PoolQuotaChartRow = { unix: targetUnix };
-  for (const window of Object.keys(baseRow).filter((key) => key !== 'unix')) {
-    if (baseRow[window] == null) {
-      carried[window] = null;
-      continue;
-    }
-    const latest = windows.find((entry) => entry.window === window)?.latest;
-    const latestUnix = latest?.snapshot_at_unix_secs;
-    const windowLatestIsFresh =
-      typeof latestUnix === 'number' &&
-      Number.isFinite(latestUnix) &&
-      latestUnix <= rangeEndUnix &&
-      rangeEndUnix - latestUnix <= POOL_QUOTA_HEARTBEAT_CARRY_SECS;
-    carried[window] = windowLatestIsFresh
-      ? clampPoolQuotaPercent(latest?.utilization_percent)
-      : null;
-  }
-  return carried;
-}
-
-export function visiblePoolQuotaChartData(
-  rows: readonly PoolQuotaChartRow[],
-  rangeStartUnix: number,
-  rangeEndUnix: number,
-  latestSnapshotUnixSecs?: number | null,
-  windows?: readonly PoolHistoryWindowResponse[],
-): PoolQuotaChartRow[] {
-  if (!rows.length || rangeStartUnix > rangeEndUnix) return [];
-
-  let leadingRow: PoolQuotaChartRow | undefined;
-  const visible: PoolQuotaChartRow[] = [];
-  for (const row of rows) {
-    if (row.unix < rangeStartUnix) {
-      leadingRow = row;
-    } else if (row.unix <= rangeEndUnix) {
-      visible.push(row);
-    }
-  }
-
-  const firstInRange = visible[0];
-  const effectiveLatestUnix =
-    latestSnapshotUnixSecs === undefined
-      ? ((visible.at(-1) ?? leadingRow)?.unix ?? null)
-      : latestSnapshotUnixSecs;
-  const latestIsFresh =
-    effectiveLatestUnix !== null &&
-    effectiveLatestUnix <= rangeEndUnix &&
-    rangeEndUnix - effectiveLatestUnix <= POOL_QUOTA_HEARTBEAT_CARRY_SECS;
-
-  if (
-    leadingRow &&
-    hasPoolQuotaValue(leadingRow) &&
-    firstInRange?.unix !== rangeStartUnix
-  ) {
-    const canClampLeading = firstInRange
-      ? firstInRange.unix - leadingRow.unix <= POOL_QUOTA_HEARTBEAT_CARRY_SECS
-      : latestIsFresh &&
-        rangeStartUnix - leadingRow.unix <= POOL_QUOTA_HEARTBEAT_CARRY_SECS;
-    if (canClampLeading) {
-      const clampedRow = firstInRange
-        ? { ...leadingRow, unix: rangeStartUnix }
-        : buildCarriedPoolQuotaRow(
-            leadingRow,
-            rangeStartUnix,
-            rangeEndUnix,
-            windows,
-          );
-      if (hasPoolQuotaValue(clampedRow)) {
-        visible.unshift(clampedRow);
+      if (continues && nextUnix <= end && next?.utilization_percent != null)
+        continue;
+      const lastVisible = next
+        ? Math.min(carryEnd, nextUnix - 1, end)
+        : carriesToEnd
+          ? end
+          : unix;
+      if (lastVisible >= start) put(lastVisible, window, value);
+      if (lastVisible < end && lastVisible + 1 < nextUnix) {
+        put(lastVisible + 1, window, null);
       }
     }
   }
+  if (!hasValue) return [];
 
-  const lastRow = visible.at(-1);
-  if (
-    lastRow &&
-    lastRow.unix < rangeEndUnix &&
-    hasPoolQuotaValue(lastRow) &&
-    latestIsFresh
-  ) {
-    const tailRow = buildCarriedPoolQuotaRow(
-      lastRow,
-      rangeEndUnix,
-      rangeEndUnix,
-      windows,
-    );
-    if (hasPoolQuotaValue(tailRow)) {
-      visible.push(tailRow);
+  const values: PoolQuotaLatest = {};
+  for (const window of windows) values[window] = null;
+  const rows = [...points.values()].sort((a, b) => a.unix - b.unix);
+  for (const row of rows) {
+    for (const window of windows) {
+      if (window in row) values[window] = row[window];
+      else row[window] = values[window];
     }
   }
+  return rows;
+}
 
-  return visible;
+function canCarryToNow(
+  entry: PoolHistoryWindowResponse,
+  unix: number,
+  now: number,
+  utilization: number | null,
+): boolean {
+  const live = entry.current;
+  const observed = live?.oldest_observed_at_unix_millis;
+  const maxAge = live?.max_staleness_secs;
+  const used = live?.utilization_percent;
+  return (
+    now - unix <= POOL_QUOTA_HEARTBEAT_CARRY_SECS &&
+    observed != null &&
+    Number.isFinite(observed) &&
+    observed <= now * 1000 &&
+    maxAge != null &&
+    Number.isFinite(maxAge) &&
+    maxAge >= 0 &&
+    now - observed / 1000 <= maxAge &&
+    live?.stale_upstreams === 0 &&
+    used != null &&
+    utilization != null &&
+    Math.abs(used / 100 - utilization / 100) < 0.001
+  );
+}
+
+/** Step value at an instant; no backward fill before the first reading. */
+export function poolQuotaPointAt(
+  rows: readonly PoolQuotaChartRow[],
+  unix: number,
+): PoolQuotaChartRow | undefined {
+  let low = 0;
+  let high = rows.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if ((rows[mid]?.unix ?? Number.POSITIVE_INFINITY) <= unix) low = mid + 1;
+    else high = mid;
+  }
+  return rows[low - 1];
 }
 
 export function poolQuotaResponseLatest(
   windows: readonly PoolHistoryWindowResponse[] | undefined,
-  visibleRows: readonly PoolQuotaChartRow[],
-  { requireVisibleHistory = true }: { requireVisibleHistory?: boolean } = {},
 ): PoolQuotaLatest {
   const latest: PoolQuotaLatest = {};
-  for (const window of POOL_QUOTA_WINDOWS) latest[window] = null;
-  for (const window of windowKeys(windows)) {
-    latest[window] = null;
-    if (
-      requireVisibleHistory &&
-      !visibleRows.some((row) => row[window] != null)
-    ) {
-      continue;
-    }
-    latest[window] =
-      windows?.find((entry) => entry.window === window)?.latest
-        ?.utilization_percent ?? null;
+  for (const window of windows ?? []) {
+    latest[window.window] = window.current?.utilization_percent ?? null;
   }
   return latest;
 }
@@ -396,95 +181,49 @@ export function accountsReadingPhrase(count: number): string {
     : `${count} accounts' readings are`;
 }
 
-/**
- * Per pool window, a plain-language note when readings behind its figure are
- * stale. Live provider pools read the current `/pool-history` reading;
- * aggregate pools count lots that are stale by state or older than the
- * server's staleness limit.
- */
 export function poolWindowStaleNotes(
-  windows: readonly PoolQuotaWindow[],
-  source:
-    | {
-        kind: 'history';
-        history: readonly PoolHistoryWindowResponse[] | undefined;
-      }
-    | { kind: 'aggregate'; aggregate: AggregateResponse | undefined },
+  history: readonly PoolHistoryWindowResponse[] | undefined,
 ): Partial<Record<PoolQuotaWindow, string>> {
   const notes: Partial<Record<PoolQuotaWindow, string>> = {};
-  for (const window of windows) {
-    let count = 0;
-    if (source.kind === 'history') {
-      count =
-        source.history?.find((entry) => entry.window === window)?.latest
-          ?.stale_upstreams ?? 0;
-    } else {
-      const aggregate = source.aggregate;
-      const entry = aggregate?.windows.find(
-        (candidate) => candidate.window === window,
-      );
-      count = (entry?.provider_lots ?? []).filter(
-        (lot) =>
-          lot.state === 'stale' ||
-          (aggregate != null &&
-            lot.observed_at_unix_millis != null &&
-            aggregate.max_staleness_secs > 0 &&
-            aggregate.now_unix_secs - lot.observed_at_unix_millis / 1000 >
-              aggregate.max_staleness_secs),
-      ).length;
-    }
+  for (const { window, current } of history ?? []) {
+    const count = current?.stale_upstreams ?? 0;
     if (count > 0) notes[window] = `${accountsReadingPhrase(count)} stale`;
   }
   return notes;
 }
 
-/**
- * Soonest account reset in each pool window (`next_reset_unix_secs`), or
- * `null` when no account has an upcoming reset.
- */
+/** Soonest account reset in each pool window, if reported. */
 export function poolWindowResets(
-  aggregate: AggregateResponse | undefined,
+  history: readonly PoolHistoryWindowResponse[] | undefined,
 ): Record<PoolQuotaWindow, number | null> {
   const resets: Record<PoolQuotaWindow, number | null> = {};
-  for (const window of aggregateWindowKeys(aggregate?.windows)) {
-    const entry = aggregate?.windows.find(
-      (candidate) => candidate.window === window,
-    );
-    resets[window] = entry?.next_reset_unix_secs ?? null;
+  for (const { window, current } of history ?? []) {
+    const reset = current?.next_reset_unix_secs;
+    resets[window] = reset != null && Number.isFinite(reset) ? reset : null;
   }
   return resets;
 }
 
 /** Server-weighted elapsed account-window fractions as even pace (0-100). */
 export function poolWindowPace(
-  aggregate: AggregateResponse | undefined,
+  history: readonly PoolHistoryWindowResponse[] | undefined,
 ): Record<PoolQuotaWindow, number | null> {
   const paces: Record<PoolQuotaWindow, number | null> = {};
-  for (const window of aggregateWindowKeys(aggregate?.windows)) {
-    const fraction = aggregate?.windows.find(
-      (candidate) => candidate.window === window,
-    )?.pool_pace_fraction;
+  for (const { window, current } of history ?? []) {
+    const fraction = current?.pool_pace_fraction;
     paces[window] =
       fraction != null && Number.isFinite(fraction) ? fraction * 100 : null;
   }
   return paces;
 }
 
-/**
- * Upstreams whose share of the pool cannot be sized: the most any pool
- * window reports as `missing_capacity_upstreams`.
- */
+/** Highest count of upstreams without sizing metadata across pool windows. */
 export function missingCapacityUpstreams(
-  aggregate: AggregateResponse | undefined,
+  history: readonly PoolHistoryWindowResponse[] | undefined,
 ): number {
   let missing = 0;
-  for (const window of aggregateWindowKeys(aggregate?.windows)) {
-    const entry = aggregate?.windows.find(
-      (candidate) => candidate.window === window,
-    );
-    if (entry && entry.missing_capacity_upstreams > missing) {
-      missing = entry.missing_capacity_upstreams;
-    }
+  for (const { current } of history ?? []) {
+    missing = Math.max(missing, current?.missing_metadata_upstreams ?? 0);
   }
   return missing;
 }

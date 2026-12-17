@@ -193,10 +193,6 @@ export async function installFixtures(
           })),
       });
     }
-    if (path === '/admin/v1/subscription-quotas/aggregate') return json({
-      now_unix_secs: NOW, window_anchor_unix_secs: NOW - 86400, max_staleness_secs: 300,
-      upstream_count: upstreams.length, windows: [], caveats: [],
-    });
     if (path === '/admin/v1/subscription-quotas/pool-history') return json({ now_unix_secs: NOW, windows: [] });
     if (path === '/admin/v1/subscription-quotas/series') return json({
       since_unix_secs: Number(url.searchParams.get('since_unix_secs')),

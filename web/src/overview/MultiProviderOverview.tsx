@@ -14,15 +14,20 @@ import {
 } from '../components/ui/RequestEventsFeed';
 import { useUpstreamUsageData } from '../components/upstreams/UpstreamUsageTable';
 import { PoolWeightingHelp, UsageBlock } from '../designs/default/OverviewPage';
-import { type DashboardUsageResponse, isPermissionDenied } from '../lib/api';
+import { isPermissionDenied } from '../lib/api';
 import { GENERATION_REQUEST_EVENT_KINDS } from '../lib/logRows';
+import { useEffectiveProviders } from '../lib/previewControls';
 import {
   PROVIDER_LABELS,
   type ProviderFamily,
   providerOf,
   useInstallation,
 } from '../lib/providers';
-import { usePrincipalNameMap, useUpstreams, useUsage } from '../lib/queries';
+import {
+  usePrincipalNameMap,
+  usePrincipalTotalsByProvider,
+  useUpstreams,
+} from '../lib/queries';
 import {
   TIME_PRESET_OPTIONS,
   TIME_PRESET_SECONDS,
@@ -47,7 +52,7 @@ function LiveRequestsSection({
     filters: { event_kind_set: GENERATION_REQUEST_EVENT_KINDS },
     providers,
     mode: 'infinite',
-    initialHistoryLimit: 500,
+    initialHistoryLimit: 50,
     pageSize: 50,
     maxRetained: 500,
     live: true,
@@ -74,70 +79,44 @@ function LiveRequestsSection({
   );
 }
 
-type UsageResult = {
-  data: DashboardUsageResponse | undefined;
-  isPending: boolean;
-  isError: boolean;
-  error: Error | null;
-};
-
 function stepFor(range: TimePreset): 'hour' | 'minute' {
   return range === '7d' || range === '24h' ? 'hour' : 'minute';
 }
 function PrincipalUsageSection({
   range,
-  providers,
+  providers: installedProviders,
   principalNames,
 }: {
   range: TimePreset;
   providers: readonly ProviderFamily[];
   principalNames: Map<string, string>;
 }) {
-  const step = stepFor(range);
-  const anthropicUsage = useUsage(
-    range,
-    step,
-    'principal',
-    undefined,
-    'totals',
-    { providers: providers.includes('anthropic') ? ['anthropic'] : [] },
-  );
-  const openaiUsage = useUsage(range, step, 'principal', undefined, 'totals', {
-    providers: providers.includes('openai') ? ['openai'] : [],
-  });
-  const geminiUsage = useUsage(range, step, 'principal', undefined, 'totals', {
-    providers: providers.includes('gemini') ? ['gemini'] : [],
-  });
-  const xaiUsage = useUsage(range, step, 'principal', undefined, 'totals', {
-    providers: providers.includes('xai') ? ['xai'] : [],
-  });
-  const usageQueries: Record<ProviderFamily, UsageResult> = {
-    anthropic: anthropicUsage,
-    openai: openaiUsage,
-    gemini: geminiUsage,
-    xai: xaiUsage,
-  };
-  const usageByProvider = useMemo(
-    () =>
-      ({
-        anthropic: anthropicUsage.data,
-        openai: openaiUsage.data,
-        gemini: geminiUsage.data,
-        xai: xaiUsage.data,
-      }) as Partial<Record<ProviderFamily, DashboardUsageResponse | undefined>>,
-    [anthropicUsage.data, openaiUsage.data, geminiUsage.data, xaiUsage.data],
-  );
-  const rows = useMemo(
-    () => mergePrincipalProviderUsage(usageByProvider, principalNames),
-    [principalNames, usageByProvider],
-  );
-  const anyLoading = providers.some(
-    (provider) => usageQueries[provider].isPending,
-  );
-  const anyError = providers.some((provider) => usageQueries[provider].isError);
-  const denied = providers.some((provider) =>
-    isPermissionDenied(usageQueries[provider].error),
-  );
+  const providers =
+    useEffectiveProviders(installedProviders) ?? installedProviders;
+  const usage = usePrincipalTotalsByProvider(range, stepFor(range), providers);
+  const byProvider = usage.data?.providers;
+  const denied =
+    isPermissionDenied(usage.error) ||
+    providers.some((provider) => {
+      const result = byProvider?.[provider];
+      return result && 'status' in result && result.status === 403;
+    });
+  const anyError =
+    usage.isError ||
+    (byProvider !== undefined &&
+      providers.some((provider) => {
+        const result = byProvider[provider];
+        return !result || 'error' in result;
+      }));
+  const rows = useMemo(() => {
+    if (!byProvider || anyError || denied) return [];
+    const usageByProvider = Object.fromEntries(
+      Object.entries(byProvider).flatMap(([provider, result]) =>
+        result && 'data' in result ? [[provider, result.data] as const] : [],
+      ),
+    );
+    return mergePrincipalProviderUsage(usageByProvider, principalNames);
+  }, [byProvider, principalNames, anyError, denied]);
   return (
     <UsageBlock
       bleed
@@ -158,7 +137,7 @@ function PrincipalUsageSection({
       ) : (
         <PrincipalProviderTable
           error={anyError}
-          loading={anyLoading}
+          loading={providers.length > 0 && usage.isPending}
           providers={providers}
           rows={rows}
           tableClassName="md:[&_td:first-child]:pl-6 md:[&_td:last-child]:pr-6 md:[&_th:first-child]:pl-6 md:[&_th:last-child]:pr-6"

@@ -23,6 +23,8 @@ import {
   setAdminToken,
 } from '../lib/auth';
 import { AuthSessionProvider } from '../lib/authSession';
+import { qk } from '../lib/queries';
+import { queryClient } from '../lib/queryClient';
 import { BrandMark } from './layout/Sidebar';
 import { Button, cx, INPUT_CLASS, Spinner } from './ui/primitives';
 
@@ -45,6 +47,27 @@ type SessionState =
   | { status: 'disabled' }
   | { status: 'error' };
 
+function oauthCacheScope({
+  authority,
+  subject,
+  kind,
+  mode,
+  permissions,
+}: AuthSession) {
+  return JSON.stringify([
+    authority,
+    subject,
+    kind,
+    mode !== 'enforce' || permissions.includes('upstreams:read'),
+    mode !== 'enforce' || permissions.includes('upstreams:read_account'),
+  ]);
+}
+
+function evictOAuthQueries() {
+  queryClient.removeQueries({ queryKey: qk.upstreams, exact: true });
+  queryClient.removeQueries({ queryKey: qk.upstreamOauthStatuses });
+}
+
 export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const [sessionState, setSessionState] = useState<SessionState>({
     status: 'loading',
@@ -53,6 +76,12 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
   const [submitting, setSubmitting] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
   const requestSequence = useRef(0);
+  const previousOAuthScope = useRef<string | null>(null);
+  const endOAuthSession = useCallback(() => {
+    if (previousOAuthScope.current == null) return;
+    evictOAuthQueries();
+    previousOAuthScope.current = null;
+  }, []);
 
   const showRequired = useCallback((storedTokenRejected: boolean) => {
     setSessionState({ status: 'required', storedTokenRejected });
@@ -71,6 +100,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       let sentStoredToken = Boolean(getAdminToken());
       let retriedWithoutToken = false;
       if (showLoading) {
+        endOAuthSession();
         setSessionState({ status: 'loading' });
       }
 
@@ -78,10 +108,14 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
         try {
           const session = await getAuthSession();
           if (requestId !== requestSequence.current) return 'loading';
+          const scope = oauthCacheScope(session);
+          if (previousOAuthScope.current !== scope) evictOAuthQueries();
+          previousOAuthScope.current = scope;
           setSessionState({ status: 'authenticated', session });
           return 'authenticated';
         } catch (error) {
           if (requestId !== requestSequence.current) return 'loading';
+          endOAuthSession();
           if (error instanceof ApiError && error.status === 401) {
             const authMode = getUnauthorizedAuthMode(error);
             if (
@@ -118,7 +152,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
         }
       }
     },
-    [showRequired],
+    [endOAuthSession, showRequired],
   );
 
   useEffect(() => {
@@ -130,6 +164,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
     const onAuthRequired = (event: Event) => {
       const detail = (event as CustomEvent<AuthRequiredEventDetail>).detail;
       requestSequence.current += 1;
+      endOAuthSession();
       clearAdminToken();
       if (detail?.authMode === 'external') {
         if (detail.hadToken) {
@@ -155,7 +190,7 @@ export function AuthRequiredGate({ children }: { children: ReactNode }) {
       window.removeEventListener('storage', onStorage);
       window.removeEventListener(AUTH_REQUIRED_EVENT, onAuthRequired);
     };
-  }, [loadSession, showRequired]);
+  }, [endOAuthSession, loadSession, showRequired]);
 
   const refreshSession = useCallback(async () => {
     await loadSession(false);

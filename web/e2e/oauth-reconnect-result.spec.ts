@@ -156,17 +156,6 @@ async function installFixtures(page: Page, current: CurrentCase) {
       });
     if (pathname === '/admin/v1/subscription-quotas/latest')
       return json(200, { now_unix_secs: Math.floor(Date.now() / 1000), max_staleness_secs: 300, upstreams: [{ upstream_id: UPSTREAM_ID, windows: [] }] });
-    if (pathname === '/admin/v1/subscription-quotas/aggregate') {
-      const now = Math.floor(Date.now() / 1000);
-      return json(200, {
-        now_unix_secs: now,
-        window_anchor_unix_secs: now - 86400,
-        max_staleness_secs: 300,
-        upstream_count: 1,
-        windows: [],
-        caveats: [],
-      });
-    }
     if (pathname === '/admin/v1/subscription-quotas/credit-history') {
       const now = Math.floor(Date.now() / 1000);
       return json(200, {
